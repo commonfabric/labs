@@ -93,7 +93,7 @@ impl Resolver<'_> {
         let access = self.access(store)?;
         let limit = self
             .verified
-            .and_then(|verified| verified.limit_as(self.actor));
+            .and_then(|verified| verified.limit(self.space, self.roles));
         if self.space != request.space || !ids.contains(self.space, request.instance) {
             return None;
         }

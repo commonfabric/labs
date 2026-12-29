@@ -763,7 +763,12 @@ impl Verified {
     }
 
     pub(crate) fn permits(&self, lineage: LineageId, verb: &str) -> bool {
-        self.cap().can_write()
+        self.permits_role(lineage, verb, Role::Writer)
+    }
+
+    /// Checks the verb and its minimum role against this delegation.
+    pub(crate) fn permits_role(&self, lineage: LineageId, verb: &str, required: Role) -> bool {
+        self.cap() >= required
             && self
                 .authority
                 .scope
@@ -930,19 +935,32 @@ impl Verified {
         members: &SpaceRoles,
     ) -> Granted {
         let scope = self.read.as_ref().map(|(_, read)| &read.scope);
-        Granted {
-            person: Atom::User(crate::auth::did(&person.0)),
-            limit: scope.map_or(Some(vec![]), |scope| Self::named(scope, space, members)),
-        }
+        // A grant for a Home alone confers no membership in the space
+        // that consumes its wishes.
+        let here = self.reader(&space) == Some(person);
+        let facts = Self::reader_facts(person, space, here.then_some(members));
+        let limit = if here {
+            scope.map_or(Some(vec![]), |scope| Self::named(scope, space, members))
+        } else {
+            self.limit_as(person)
+        };
+        Granted { facts, limit }
+    }
+
+    fn reader_facts(
+        person: PrincipalId,
+        space: [u8; 32],
+        members: Option<&SpaceRoles>,
+    ) -> Vec<Atom> {
+        let name = crate::auth::did(&person.0);
+        let member = reader_fact(space, &name, members.and_then(|roles| role(person, roles)));
+        let person = [Atom::User(name.clone()), Atom::DisplayableToUser(name)];
+        person.into_iter().chain(member).collect()
     }
 
     fn named(scope: &Scope, space: [u8; 32], members: &SpaceRoles) -> Option<ReadLimit> {
         let facts = |person: &MlDsa65Did| {
-            let name = person.to_string();
-            let role = role(PrincipalId(person.digest()), members);
-            let member = reader_fact(space, &name, role);
-            let person = [Atom::User(name.clone()), Atom::DisplayableToUser(name)];
-            person.into_iter().chain(member).collect()
+            Self::reader_facts(PrincipalId(person.digest()), space, Some(members))
         };
         Some(scope.reads.as_ref()?.iter().map(facts).collect())
     }
@@ -985,7 +1003,7 @@ impl Verified {
             return Err(ReasonClass::Evidence);
         }
         let access = self.role(space, members).ok_or(ReasonClass::NotFound)?;
-        let required = event.requires.max(Role::Writer);
+        let required = event.requires;
         let person = role(self.access_principal(), members);
         if person.is_none_or(|role| role < required) {
             return Err(ReasonClass::missing_role(person, required));

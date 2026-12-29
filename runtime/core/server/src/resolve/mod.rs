@@ -528,7 +528,7 @@ impl Resolver<'_> {
             &[],
             labels.position(),
             self.verified
-                .and_then(|auth| auth.limit_as(self.actor))
+                .and_then(|auth| auth.limit(self.space, self.roles))
                 .as_ref(),
         )
     }

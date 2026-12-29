@@ -253,6 +253,7 @@ struct Instance<'a> {
     creator: Text,
 
     sessions: Map<usize, Map<RowKey, SessionRow>>,
+    columns: Map<(usize, RowKey, FieldId), Datum>,
     rooms: Map<FieldUse, presence::Room>,
 }
 struct Runner<'a> {

@@ -285,7 +285,15 @@ impl Homes {
             let root = found.map(|(_, root)| root);
             let waits = root.is_none() && self.waits(person.0);
             if let Some(root) = &root {
-                world.wishes.designate(address, root.clone());
+                world.wishes.designate(
+                    address,
+                    Arc::new(SessionRoot {
+                        root: root.clone(),
+                        auth: auth.clone(),
+                        direct: None,
+                        reader: Some(person),
+                    }),
+                );
             } else if waits {
                 world.wishes.close(address, person.0);
             }
@@ -1256,21 +1264,26 @@ impl Roots {
     }
 
     /// The labels that the session's profile or the person whom it reads for may
-    /// read here (IDENT-24). It asks no limit: the values of an instance's inputs
-    /// keep their labels, and the limits apply to those.
+    /// read here (IDENT-24). A handler keeps the profile's own authority.
+    /// The other person's authority always comes with the grant's limit.
     pub(super) fn admits(
         &self,
         actor: ActingSession,
         labels: &LabelStore,
         time: u64,
     ) -> impl Fn(&FactoredLabel) -> bool + use<> {
-        let readers = [Some(actor.principal), self.reader(actor)]
-            .into_iter()
-            .flatten();
-        let readers: Vec<_> = readers
-            .map(|reader| crate::describe::clearance_at(reader, labels, time, None))
-            .collect();
-        move |label| readers.iter().any(|reader| reader.allows(label))
+        let own = crate::describe::clearance_at(actor.principal, labels, time, None);
+        let granted = self.reader(actor).map(|person| {
+            let grant = self.sessions[&actor.id].reading_as(person, self.space, &self.roles);
+            let principal = commonfabric_core_kernel::make_principal(time, &grant.facts);
+            commonfabric_core_kernel::Clearance::new(
+                &principal,
+                &[],
+                labels.position(),
+                grant.limit.as_ref(),
+            )
+        });
+        move |label| own.allows(label) || granted.as_ref().is_some_and(|c| c.allows(label))
     }
 
     /// Whether the session may know of an instance.
@@ -1329,7 +1342,12 @@ impl Roots {
         Some(
             permits(actor.principal, self.limit(actor))
                 || self.reader(actor).is_some_and(|person| {
-                    permits(person, auth.and_then(|auth| auth.limit_as(person)))
+                    permits(
+                        person,
+                        auth.and_then(|auth| {
+                            auth.reading_as(person, self.space, &self.roles).limit
+                        }),
+                    )
                 }),
         )
     }

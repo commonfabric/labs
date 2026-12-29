@@ -49,7 +49,9 @@ and a read limit. `Peer::access` in `server/src/directory/routing.rs` applies
 spaces and role on each use, so a revoked delegation ends at the next use. The
 read limit is part of the `Clearance`, so the kernel applies it wherever it
 decides about a value. `admits_space` (`server/src/session/chain.rs`) applies it
-to data without a label. The other tests ask for the kind of session:
+to data without a label. At admission, `Verified::read` also checks the scope of
+the profile or of the grant with `admits_label` or `admits_read_label`.
+The other tests ask for the kind of session:
 
 | Where | What an agent, or any narrowed session, is refused | Target |
 | --- | --- | --- |
@@ -86,8 +88,9 @@ tested elsewhere, only if the provider's entry names a `destination`.
 nothing, and adds the whole label to the conversation. `projection` in
 `harness/fabric/src/views.rs` knows the label of every row and every field that
 it reads, and joins them into one. The server already leaves out what the
-session may not read. But one row above the limit of the harness itself hides
-the list. The join keeps only the evidence that all rows share, so a list of
+session may not read, applying the session limit to individual values.
+The harness checks its own limit against the joined label of the tool result.
+One row above that limit can therefore hide the list. The join keeps only the evidence that all rows share, so a list of
 messages does not say who wrote which. A tool that answers several requests at
 once has the same two problems.
 

@@ -167,12 +167,13 @@ impl Clearance {
         self
     }
 
-    /// The facts of each person as whom the session reads.
+    /// Every set of facts whose policy exchange can affect this decision,
+    /// including those of the people named by a read limit.
     pub(crate) fn facts(&self) -> impl Iterator<Item = &[Atom]> {
-        self.requirements
-            .readers
-            .iter()
-            .map(|reader| &*reader.facts)
+        self.requirements.readers.iter().flat_map(|reader| {
+            let named = reader.limit.iter().flatten().map(Vec::as_slice);
+            std::iter::once(reader.facts.as_slice()).chain(named)
+        })
     }
 
     pub(crate) fn requires_evidence(&self) -> bool {

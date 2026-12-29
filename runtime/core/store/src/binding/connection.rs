@@ -90,7 +90,7 @@ pub(super) const BUSY_TIMEOUT: Duration = Duration::from_secs(30);
 
 pub(crate) struct Database {
     reader_version: Cell<Option<(i64, u64)>>,
-    pub(crate) instance: Cell<Option<crate::instances::Instance>>,
+    pub(crate) instance: std::cell::RefCell<Option<crate::instances::StoredInstance>>,
     pub(super) saved_lock: std::cell::RefCell<Option<super::source::SavedLock>>,
     pub(super) declarations: std::cell::RefCell<Option<super::DeclarationCache>>,
     pub(crate) labels: std::cell::RefCell<crate::labels::LabelCache>,

@@ -95,12 +95,11 @@ impl member::Source for Members {
                 let Ok(store) = LabelStore::load(snapshot) else {
                     return Ok(());
                 };
-                let clearance = crate::describe::clearance(actor, &store, None);
                 let visible = |class| {
                     store
                         .label(class)
                         .and_then(|l| store.dictionary().resolve(l).ok())
-                        .is_some_and(|l| clearance.allows(l))
+                        .is_some_and(|l| request.clearance.allows(l) && request.display.allows(l))
                 };
                 let context = ProviderRead {
                     catalog,
@@ -194,11 +193,14 @@ impl ProviderRead<'_> {
             actor,
             &mut labels,
         )?;
-        let browser = BrowserSession {
-            principal: request.viewer.clone(),
-            id: vec![],
-        };
-        let (session, display) = policy.session(&browser, 0, &labels).ok()?;
+        let session = commonfabric_core_exec::cfc::Session::authenticated(
+            request.viewer.as_str().into(),
+            labels.public(),
+            request.clearance.clone(),
+            policy.partition.to_le_bytes().to_vec(),
+            vec![],
+            request.time.try_into().ok()?,
+        );
         let bindings = BTreeMap::new();
         let authority = BTreeMap::new();
         let evaluator = Evaluator::new(
@@ -209,7 +211,7 @@ impl ProviderRead<'_> {
             &bindings,
             &authority,
         );
-        member::inputs(&evaluator, view, &display, handle, &mut labels).ok()
+        member::inputs(&evaluator, view, request.display, handle, &mut labels).ok()
     }
 }
 

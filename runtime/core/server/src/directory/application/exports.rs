@@ -414,6 +414,10 @@ impl SourceRead<'_> {
         let mut nested = nested?;
         // What did not fit was not opened.
         let levels = levels.min(trail.room());
+        let (session, display) = nested
+            .policy
+            .session(&nested.session, 0, &nested.labels)
+            .ok()?;
         let frame = nested.frame(installed.hash)?;
         let mut labels = LabelDictionary::new();
         let audience = labels.intern(audience.clone()).ok()?;
@@ -445,6 +449,19 @@ impl SourceRead<'_> {
                         &mut counters,
                     )
                     .ok()?;
+                // Check each part of the source field before it gets the
+                // receiving space's audience.
+                for clearance in [session.clearance(), &display] {
+                    if !commonfabric_core_exec::cfc::readable(
+                        &export.datum,
+                        clearance,
+                        &mut nested.labels,
+                    )
+                    .ok()?
+                    {
+                        return None;
+                    }
+                }
                 let value = commonfabric_core_exec::across::transfer_observing(
                     &export.datum,
                     &nested.labels,

@@ -997,8 +997,19 @@ fn t_share_9_senders_see_only_their_own_outcomes_and_explicitly_named_rows() {
         assert_eq!(s.check_sender_commit(actor, Some(Sender)), Ok(()));
     }
     assert!(s.admits_verb(A, None));
-    assert!(!admit_sender_verb(Reader, None));
+    assert!(admit_sender_verb(Reader, None));
     assert!(admit_sender_verb(Writer, None));
+}
+
+#[test]
+fn a_write_needs_the_role_for_its_scope_or_the_declared_role() {
+    use commonfabric_core_exec::space_instance::needed_role;
+    use commonfabric_core_ir::plan::Scope::{PerSession, PerSpace, PerUser};
+    for declared in [None, Some(Owner), Some(Sender)] {
+        assert_eq!(needed_role(PerSession, declared), None);
+        assert_eq!(needed_role(PerUser, declared), declared.or(Some(Reader)));
+        assert_eq!(needed_role(PerSpace, declared), declared.or(Some(Writer)));
+    }
 }
 
 #[test]

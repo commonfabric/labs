@@ -1049,7 +1049,7 @@ impl Preview {
             },
             super::outside_url,
         );
-        if needs_address {
+        if needs_address || (!peer.verified.list_reason && views::has_reason(&image)) {
             return None;
         }
         // Speculative setters require per-space state and no policy bindings.

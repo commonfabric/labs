@@ -120,6 +120,7 @@ pub enum Display {
 pub struct Reader<'a> {
     pub scope: Scope,
     pub facts: &'a [Atom],
+    pub limit: Option<&'a commonfabric_core_kernel::ReadLimit>,
     pub required: &'a BTreeMap<FieldId, Vec<IntegrityPattern>>,
 }
 
@@ -293,7 +294,7 @@ impl Mirror {
         }
         let image = self.image.as_ref().ok_or(Unavailable(Missing::Lease))?;
         let principal = make_principal((now + self.lease.skew_allowance_ms) / 1000, reader.facts);
-        let clearance = Clearance::new(&principal, &[], Default::default(), None);
+        let clearance = Clearance::new(&principal, &[], Default::default(), reader.limit);
         if !clearance.allows(&image.labels) {
             return Err(Refusal);
         }
@@ -305,7 +306,7 @@ impl Mirror {
                 let Some(field) = row.fields.get(id) else {
                     continue;
                 };
-                let floor = Clearance::new(&principal, required, Default::default(), None);
+                let floor = Clearance::new(&principal, required, Default::default(), reader.limit);
                 if !floor.allows(field.labels.first().ok_or(Refusal)?) {
                     return Err(Refusal);
                 }

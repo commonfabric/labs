@@ -1280,10 +1280,7 @@ impl Read<'_> {
                 walk,
                 Err(Refusal::Refused | Refusal::InvalidInput | Refusal::Missing)
             ) && ((self.host.has_instances(self.policy.instance) || demand.reads_members)
-                && world
-                    .member_unavailable
-                    .values()
-                    .any(|v| !matches!(*v.value, commonfabric_core_exec::Value::Bool(false)))
+                && world.lacks_member()
                 || provider::hides_instance_input(plan, world, session.clearance(), dictionary)?)
             {
                 // A page with an instance input that this reader may not read

@@ -295,6 +295,7 @@ fn viewer() -> Viewer<'static> {
         grant: A,
         now: 0,
         facts: &[],
+        limit: None,
         required: std::sync::LazyLock::force(&EMPTY),
     }
 }

@@ -936,7 +936,17 @@ impl BrowserBindings {
                 let plan = asset.installed.verified();
                 if providers.contains(&provider)
                     || plan.interface.delegate.is_none()
-                        && !slots.clone().any(|&slot| reader.accepts_slot(slot, &plan))
+                        && !slots.clone().any(|slot| {
+                            let contract = &reader.interface.requires[slot];
+                            contract
+                                .outputs
+                                .values()
+                                .any(|field| reader.gives_field(field, &plan))
+                                || contract
+                                    .queries
+                                    .values()
+                                    .any(|query| reader.member_query(query, &plan).is_some())
+                        })
                 {
                     continue;
                 }
@@ -1153,13 +1163,17 @@ impl BrowserBindings {
         let instance = *provider.as_bytes();
         let root = self.root.as_ref().ok_or("Missing image")?;
         let identity = self.identity.as_ref().ok_or("Missing identity")?;
+        let limit = match read {
+            Some(read) => read.policy.access.limit.clone(),
+            None => self.roots.limit(actor),
+        };
         let Some(policy) = self.reader_policy(
             instance,
             plan,
             labels,
             actor,
             time.saturating_mul(1000).try_into()?,
-            read.and_then(|read| read.policy.access.limit.as_ref()),
+            limit.as_ref(),
         )?
         else {
             return Ok(Err(UnavailableReason::Refused));
@@ -1460,7 +1474,6 @@ impl BrowserBindings {
             } else {
                 sources.insert(edge.instance, (edge, Label::default(), None));
             }
-            let mut supplied = BTreeMap::new();
             for (edge, path, selected) in sources.into_values() {
                 let unavailable = |parent: &mut world::Projection, reason| {
                     if let Some(members) = &selected {
@@ -1527,7 +1540,7 @@ impl BrowserBindings {
                     interface,
                     selected,
                     audience: audience.clone(),
-                    path: path.clone(),
+                    path,
                     access: self.roots.access(actor).ok_or("Missing read access")?,
                 };
                 // A query may run after this projection returns. Its dictionary
@@ -1539,7 +1552,7 @@ impl BrowserBindings {
                 } else {
                     &mut guard.dictionary
                 };
-                let projected = reader.project_input(
+                arguments.extend(reader.project_input(
                     name,
                     &mark,
                     site,
@@ -1550,30 +1563,8 @@ impl BrowserBindings {
                     Some(dictionary),
                     &mut parent.world,
                     &caller,
-                );
-                match projected {
-                    Ok(projected) => supplied.extend(projected),
-                    Err(error) => {
-                        let Some(unfit) = error.downcast_ref() else {
-                            return Err(error);
-                        };
-                        // The other providers of a spread do not count then.
-                        supplied.clear();
-                        diagnostics::unfit(unfit);
-                        let known = passed_on(&mut parent.dictionary, &audience, path)?;
-                        crate::directory::application::unavailable_instance(
-                            &mut parent.world,
-                            &consumer,
-                            id,
-                            interface,
-                            known,
-                            UnavailableReason::Error,
-                        );
-                        break;
-                    }
-                }
+                )?);
             }
-            arguments.extend(supplied);
             // Members withheld above still need their reasons.
             reader.declaration().input_arguments(
                 name,
@@ -1916,15 +1907,12 @@ impl<'a, 'r> Neighbors<'a, 'r> {
                 crate::directory::application::unavailable_member(world, slot, known, reason);
             }
             owners.found.into_values().collect()
-        } else if reader.accepts_slot(interface, &plan) {
+        } else {
             let members = composition::MemberSelection {
                 fields: contract.outputs.keys().copied().collect(),
                 queries: contract.queries.keys().copied().collect(),
             };
             vec![(&edge, Label::default(), members)]
-        } else {
-            diagnostics::unfit(&composition::Unfit::new(reader, &plan));
-            return Ok(Some(UnavailableReason::Error));
         };
         for (owner, path, members) in owners {
             let provider = host.programs.get(PlanHash(owner.provider));
@@ -2004,10 +1992,7 @@ impl<'a, 'r> Neighbors<'a, 'r> {
                 session,
             );
             if let Err(error) = projected {
-                match error.downcast_ref() {
-                    Some(unfit) => diagnostics::unfit(unfit),
-                    None => diagnostics::provider(&*error),
-                }
+                diagnostics::provider(&*error);
                 // The other providers of a wrapper do not count then.
                 let known = passed_on(labels, &existence, path)?;
                 crate::directory::application::unavailable_instance(

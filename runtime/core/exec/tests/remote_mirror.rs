@@ -320,6 +320,7 @@ fn viewer() -> Viewer<'static> {
     Viewer {
         user: "ada",
         facts: &[],
+        limit: None,
         grant: GRANT,
         now: 0,
         required: &EMPTY,
@@ -329,6 +330,7 @@ fn reader() -> Reader<'static> {
     Reader {
         scope: PEER,
         facts: &[],
+        limit: None,
         required: &EMPTY,
     }
 }
@@ -640,10 +642,13 @@ fn viewer_classes_and_field_authors_match_the_durable_read() {
             }],
         )])
     };
-    for (facts, required, allowed) in [
-        (&facts[..], floor("bea"), true),
-        (&facts[..], floor("ada"), false),
-        (&[][..], floor("bea"), false),
+    let team = vec![facts.to_vec()];
+    for (facts, required, limit, allowed) in [
+        (&facts[..], floor("bea"), None, true),
+        (&facts[..], floor("bea"), Some(&team), true),
+        (&facts[..], floor("bea"), Some(&vec![]), false),
+        (&facts[..], floor("ada"), None, false),
+        (&[][..], floor("bea"), None, false),
     ] {
         let source = Stage::execute(
             Some(&stage),
@@ -651,6 +656,7 @@ fn viewer_classes_and_field_authors_match_the_durable_read() {
             &q,
             &Viewer {
                 facts,
+                limit,
                 required: &required,
                 ..viewer()
             },
@@ -658,6 +664,7 @@ fn viewer_classes_and_field_authors_match_the_durable_read() {
         let local = mirror.read(
             &Reader {
                 facts,
+                limit,
                 required: &required,
                 ..reader()
             },

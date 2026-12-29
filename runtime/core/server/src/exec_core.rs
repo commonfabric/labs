@@ -1344,9 +1344,10 @@ impl BrowserBindings {
         let world = &mut projection.world;
         let homes = self.roots.attach(actor, plan, world);
         let connection = self.browser(actor);
-        let (mut session, viewer) = checked(policy.session(&connection, 0, dictionary))?;
+        let (mut session, actor_display) = checked(policy.session(&connection, 0, dictionary))?;
         let limit = self.roots.limit(actor);
-        let viewer = checked(told(&policy, limit, &connection, dictionary))?.unwrap_or(viewer);
+        let viewer = checked(told(&policy, limit, &connection, dictionary))?
+            .unwrap_or_else(|| actor_display.clone());
         if let Some(directory) = &self.installations[&policy.instance].selection.directory {
             session.bind_owner(subject(directory.creator).as_str().into());
         }
@@ -1378,9 +1379,19 @@ impl BrowserBindings {
             {
                 return decline(ReasonClass::Unsupported(Unsupported::Linked));
             }
-            if !world.may_receive_presence(dictionary, &viewer, input) {
+            if !world.may_receive_presence(dictionary, &actor_display, input) {
                 return decline(ReasonClass::Policy);
             }
+            // An edit can run without telling its sender the version of
+            // the text or whether the supplied base was current.
+            let disclose = world.may_receive_presence(dictionary, &viewer, input);
+            let declined = |reason| {
+                if disclose {
+                    decline(reason)
+                } else {
+                    finish(Disposition::Undisclosed)
+                }
+            };
             let mut result = EventOverlay::new(EventOutcome::Accepted(vec![]));
             dispatch::Edits::seed_text(
                 &dispatch::Transaction {
@@ -1419,11 +1430,11 @@ impl BrowserBindings {
             ) {
                 Ok(Ok(version)) => version,
                 Ok(Err(commonfabric_core_ir::collaborative::Error::Stale)) => {
-                    return decline(ReasonClass::Expired);
+                    return declined(ReasonClass::Expired);
                 }
-                Ok(Err(_)) => return decline(ReasonClass::Invalid),
+                Ok(Err(_)) => return declined(ReasonClass::Invalid),
                 Err(error) if error.is::<binding::Error>() => return Err(error),
-                Err(_) => return decline(ReasonClass::Policy),
+                Err(_) => return declined(ReasonClass::Policy),
             };
             let partition = result.upserts.last().ok_or("Missing text row")?.1.partition;
             let disposition = Disposition::Committed {
@@ -1434,6 +1445,11 @@ impl BrowserBindings {
                 },
                 result: Shown::Value(Stored::Int(version.try_into()?)),
                 minted: vec![],
+            };
+            let disposition = if disclose {
+                disposition
+            } else {
+                Disposition::Undisclosed
             };
             result.commit_decision = EventOutcome::Invocation {
                 applied: true,
@@ -5600,18 +5616,9 @@ fn check_delivery(
         return Ok(now..=through.get());
     }
     let label = observation.map(|o| o.label).unwrap_or_default();
-    // A handler can use the person's private home input through a
-    // reads-for grant. Require the live grant again on every delivery.
-    // It confers no additional access to local rows.
-    let show_detail = FactoredLabel::try_from(label.clone()).is_ok_and(|shape| {
-        allows(&shape)
-            || authority.is_some_and(|authority| {
-                authority.read_home().is_some_and(|person| {
-                    let limit = authority.limit_as(person);
-                    crate::describe::clearance(person, &labels, limit.as_ref()).allows(&shape)
-                })
-            })
-    });
+    // A grant to read a Home gives no role for the sender's event
+    // (IDENT-24). The detail is a separate delivery to that sender.
+    let show_detail = FactoredLabel::try_from(label.clone()).is_ok_and(|shape| allows(&shape));
     // An ID alone stands for the row that has it, in whichever relation.
     let mut visible_in = |id: &[u8; 32], relation: Option<RelationKey>| -> HostResult<bool> {
         for key in snapshot.relations() {

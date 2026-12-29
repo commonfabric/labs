@@ -575,7 +575,15 @@ impl Live {
         branch: Option<u64>,
     ) -> bool {
         let allows = |person| {
-            let limit = peer.verified.limit_as(person);
+            let limit = if person == peer.session.principal {
+                peer.limit(self)
+            } else {
+                let members =
+                    commonfabric_core_exec::roles::SpaceRoles::new(self.core.store().members());
+                peer.verified
+                    .reading_as(person, self.core.space_id(), &members)
+                    .limit
+            };
             crate::describe::clearance(person, labels, limit.as_ref()).allows(label)
         };
         direct && allows(peer.session.principal)

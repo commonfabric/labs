@@ -271,6 +271,24 @@ mod tests {
             let who = Clearance::new(&make_principal(0, &facts), &[], position, Some(&limit));
             assert_eq!(check_of(labels.check_read(&who, &ballot)), expected);
         }
+        // The reader's own exchange succeeds, but evaluating the limit
+        // exhausts the exchange budget. The kernel must report the fault.
+        let many = (0..65)
+            .map(|i| Atom::SpaceReader {
+                space: [3; 32],
+                principal: i.to_string(),
+            })
+            .collect();
+        let who = Clearance::new(
+            &make_principal(0, &member("ada")),
+            &[],
+            MemoPosition::default(),
+            Some(&vec![many]),
+        );
+        assert_eq!(
+            labels.check_read(&who, &ballot),
+            Err(KernelFault::Exchange(ExchangeFailure::Exhausted))
+        );
     }
 
     #[test]

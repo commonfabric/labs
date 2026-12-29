@@ -19,7 +19,7 @@ pub struct Access {
 /// A person as whom a session of somebody else reads, within the grant's limit.
 #[derive(Clone, PartialEq, Eq)]
 pub struct Granted {
-    pub person: Atom,
+    pub facts: Vec<Atom>,
     pub limit: Option<ReadLimit>,
 }
 
@@ -38,9 +38,7 @@ impl Access {
                 None => own,
             };
             match &self.granted {
-                Some(Granted { person, limit }) => {
-                    own.or_as(std::slice::from_ref(person), limit.as_ref())
-                }
+                Some(Granted { facts, limit }) => own.or_as(facts, limit.as_ref()),
                 None => own,
             }
         };

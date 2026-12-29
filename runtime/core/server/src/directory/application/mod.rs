@@ -1720,7 +1720,7 @@ impl Execution<'_> {
                 .flat_map(|(&key, rows)| rows.keys().map(move |&id| (key, id)))
                 .collect::<std::collections::BTreeSet<_>>();
             if installed.ui.is_some() {
-                contextual = context::resolve(&branch, actor, installed, &store, base)?;
+                contextual = context::resolve(&branch, actor, installed, &store, base, limit)?;
                 for (&(key, _), row) in &contextual {
                     collect(key, row.clone().into());
                 }
@@ -2062,9 +2062,18 @@ impl Execution<'_> {
             }
         }
         let clearance = crate::describe::clearance_at(actor, &store, time, limit);
-        let as_person = delegated.map(|person| {
-            let limit = peer.and_then(|peer| peer.verified.limit_as(person));
-            crate::describe::clearance_at(person, &store, time, limit.as_ref())
+        let as_person = delegated.zip(peer).map(|(person, peer)| {
+            let members = SpaceRoles::new(self.store.members());
+            let grant = peer
+                .verified
+                .reading_as(person, self.application.space_id, &members);
+            let principal = commonfabric_core_kernel::make_principal(time, &grant.facts);
+            commonfabric_core_kernel::Clearance::new(
+                &principal,
+                &[],
+                store.position(),
+                grant.limit.as_ref(),
+            )
         });
         // The page that reads the root can hold a grant for its person's home alone,
         // and such a grant does not extend to the rows of this space.
@@ -2906,10 +2915,8 @@ impl Execution<'_> {
                 // that the session may not read, so what it reads in the home is
                 // withheld from a page that has such a row.
                 if admitted || delegated.is_some() {
-                    let members = commonfabric_core_exec::roles::SpaceRoles::new(
-                        self.core?.store().members(),
-                    );
-                    let space = self.core?.space_id();
+                    let members = SpaceRoles::new(self.store.members());
+                    let space = self.application.space_id;
                     policy.access.granted = Some(auth.reading_as(person, space, &members));
                 }
             }

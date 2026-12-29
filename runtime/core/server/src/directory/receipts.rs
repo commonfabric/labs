@@ -440,13 +440,6 @@ impl Live {
                 Some(observed) => label = observed,
                 None => receipt.disposition = call::Disposition::Undisclosed,
             }
-        } else if !peer
-            .verified
-            .admits_space(&commonfabric_core_exec::roles::SpaceRoles::new(
-                self.core.store().members(),
-            ))
-        {
-            receipt.disposition = call::Disposition::Undisclosed;
         }
         if handler == SpaceVerbId::Instantiate as u32
             && let call::Disposition::Committed {
@@ -460,7 +453,7 @@ impl Live {
                 let handle = classes.label(class).ok_or("Unknown existence class")?;
                 let shape = classes.dictionary().resolve(handle)?;
                 let person = peer.session.principal;
-                let limit = peer.verified.limit_as(person);
+                let limit = peer.limit(self);
                 if !crate::describe::clearance(person, &classes, limit.as_ref()).allows(shape)
                     || !shape.exchange_units().is_empty()
                 {
