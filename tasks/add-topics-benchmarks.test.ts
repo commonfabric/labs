@@ -26,7 +26,7 @@ describe("add-topics-benchmarks", () => {
       [key + "switchCold"]: timing,
       [key + "switchNext"]: timing,
       [key + "search"]: timing,
-      [key + "comment.local"]: timing,
+      [key + "commentNext.local"]: timing,
       [key + "saveAlone"]: timing,
     },
   };

@@ -199,8 +199,9 @@ results for 90 days.
   the first visit to a new server and also includes the first read of the board.
   "Server already running" is a second person's visit, and is the one to compare
   with a deployed server. "Save a comment in the test page" runs from the click
-  to the comment on that page, while a second person has the board open. The
-  benchmark starts the server anew for each sample.
+  to the comment on that page, while a second person has the board open. Both
+  times of a save leave out the first save on a new server, which also prepares
+  the board for writing. The benchmark starts the server anew for each sample.
 
 - The job then opens pattern pages in the web shell and presses their controls
   with `deno task bench-pages`, and `tasks/add-page-benchmarks.ts` adds the times

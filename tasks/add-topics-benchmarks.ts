@@ -37,7 +37,7 @@ const actions = {
   switchCold: "open the largest topic in the list",
   switchNext: "open the next largest topic in the list",
   search: "search the board for a word",
-  "comment.local": "save a comment in the test page",
+  "commentNext.local": "save a comment in the test page",
   saveAlone: "save a comment without a page",
 };
 

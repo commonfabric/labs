@@ -494,6 +494,7 @@ async function viewer(
           ],
         react: demo.handlers["fabrichat/rows.tsx#react"],
       };
+      expected.commentNext = expected.comment;
       handler = expected[key];
       if (!Number.isInteger(handler)) {
         throw new Error("Missing handler for " + key);
@@ -560,7 +561,7 @@ export async function browserSample(
       stage = key;
       const peerTab = key === "thread" ||
           (demo.name === "topics" &&
-            !["comment", "add", "reference"].includes(key))
+            !["comment", "commentNext", "add", "reference"].includes(key))
         ? undefined
         : bob;
       await page.evaluate(arm, { ...target, event });
@@ -801,12 +802,22 @@ export async function browserSample(
         const peer = bob.page;
         const from = first.numericId;
         await go(peer, read(first), () => link(peer, sidebar, from).click());
-        const comment = "Comment " + token;
-        await input(page, "Comment").fill(comment);
-        await measure("comment", {
-          selector: "article ol li:last-child p",
-          expected: comment,
-        }, () => button("Post Comment").click());
+        const comment = "Next comment " + token;
+        // The first save after a server starts also prepares the board for
+        // writing. The next one is what a save costs on a running server.
+        for (
+          const [key, text] of [
+            ["comment", "Comment " + token],
+            ["commentNext", comment],
+          ]
+        ) {
+          stage = key + " setup";
+          await input(page, "Comment").fill(text);
+          await measure(key, {
+            selector: "article ol li:last-child p",
+            expected: text,
+          }, () => button("Post Comment").click());
+        }
 
         stage = "mention setup";
         const { target, term, matches } = mentionTarget(demo.topics, first);
