@@ -8100,7 +8100,8 @@ fn scoped_handles_and_identity_reads_keep_their_labels() {
             fields: [(KEY, Datum::new(Value::Int(2), hidden))].into(),
         },
     );
-    assert_eq!(read(&w, &mut labels), Err(Refusal::Missing));
+    assert!(matches!(read(&w, &mut labels), Err(Refusal::Denied(denied))
+        if denied.check() == commonfabric_core_kernel::Check::Readers));
 }
 
 #[test]
