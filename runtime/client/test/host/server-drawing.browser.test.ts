@@ -25,7 +25,10 @@ function state() {
 }
 
 /** Loads a server drawing and leaves the core's paint under test control. */
-async function drawing(visit: (page: Page) => Promise<void>, style = "") {
+async function drawing(
+  visit: (page: Page) => Promise<void>,
+  markup = "<main></main>",
+) {
   const { js } = await buildShell("test/host/server-drawing.fixture.ts");
   const body = new TextDecoder().decode(js);
   await chrome(async (page) => {
@@ -37,7 +40,7 @@ async function drawing(visit: (page: Page) => Promise<void>, style = "") {
           : route.fulfill({
             contentType: "text/html",
             body:
-              `<!doctype html><main style="${style}"></main><script type=module>import * as module from "/main.js";globalThis.fixture = module</script>`,
+              `<!doctype html>${markup}<script type=module>import * as module from "/main.js";globalThis.fixture = module</script>`,
           }),
     );
     await visit(page);
@@ -45,11 +48,32 @@ async function drawing(visit: (page: Page) => Promise<void>, style = "") {
 }
 
 describe("the server's drawing", { ignore: unitOnly }, () => {
-  for (const clipped of [false, true]) {
+  for (
+    const [name, markup, opened] of [
+      [
+        "asks for a visible part before the first intersection report",
+        "<main></main>",
+        true,
+      ],
+      [
+        "leaves a clipped part for the observer",
+        '<main style="height:0;overflow:hidden"></main>',
+        false,
+      ],
+      [
+        "opens a visible part inside nested shadow roots",
+        "<main data-shadow></main>",
+        true,
+      ],
+      [
+        "leaves a covered shadow host for the observer",
+        '<main data-shadow></main><div style="position:fixed;inset:0"></div>',
+        false,
+      ],
+    ] as const
+  ) {
     it(
-      clipped
-        ? "leaves a clipped part for the observer"
-        : "asks for a visible part before the first intersection report",
+      name,
       () =>
         drawing(async (page) => {
           await page.addInitScript(() => {
@@ -64,13 +88,13 @@ describe("the server's drawing", { ignore: unitOnly }, () => {
           const result = await page.evaluate(() => {
             const f: typeof fixture = Reflect.get(globalThis, "fixture");
             return {
-              places: document.querySelectorAll("cf-part").length,
               opened: f.waits(),
               reports: f.reports,
             };
           });
-          expect(result).toEqual({ places: 1, opened: !clipped, reports: [] });
-        }, clipped ? "height:0;overflow:hidden" : ""),
+          expect(await page.locator("cf-part").count()).toBe(1);
+          expect(result).toEqual({ opened, reports: [] });
+        }, markup),
     );
   }
 

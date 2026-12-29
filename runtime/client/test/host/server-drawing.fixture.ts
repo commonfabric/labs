@@ -199,9 +199,17 @@ const transport: RowTransport = {
   close() {},
 };
 
+const root = document.querySelector("main")!;
+if (root.hasAttribute("data-shadow")) {
+  const outer = document.createElement("div");
+  const inner = document.createElement("div");
+  root.replaceWith(outer);
+  outer.attachShadow({ mode: "open" }).append(inner);
+  inner.attachShadow({ mode: "open" }).append(root);
+}
 const host = new RowClientHost({
   document,
-  root: document.querySelector("main")!,
+  root,
   transport,
   sessionId: "a4".repeat(32),
   core: {

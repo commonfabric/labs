@@ -24,6 +24,16 @@ interface Place {
   notice?: HTMLElement;
 }
 
+/** Each enclosing shadow host must also be visible at the same point. */
+function hitsPlace(element: Element, x: number, y: number): boolean {
+  const root = element.getRootNode();
+  if (root instanceof ShadowRoot) {
+    return root.elementFromPoint?.(x, y) === element &&
+      hitsPlace(root.host, x, y);
+  }
+  return root instanceof Document && root.elementFromPoint(x, y) === element;
+}
+
 interface Session {
   view(id: number): ViewSubscription | undefined;
   subscribe(view: ViewSubscription): void;
@@ -257,9 +267,7 @@ export class Parts {
       const endX = Math.min(innerWidth, right);
       const endY = Math.min(innerHeight, bottom);
       if (x >= endX || y >= endY) return false;
-      const root = element.getRootNode();
-      return (root instanceof Document || root instanceof ShadowRoot) &&
-        root.elementFromPoint((x + endX) / 2, (y + endY) / 2) === element;
+      return hitsPlace(element, (x + endX) / 2, (y + endY) / 2);
     });
     for (const place of visible) this.#load(place);
   }
