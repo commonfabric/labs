@@ -1652,22 +1652,26 @@ impl BrowserBindings {
                     }
                 }
             }
-            let returned = client::session_values(
+            let peer = self.roots.sessions.get(&actor.id);
+            let returned = client::tab_changes(
                 plan,
                 handler,
                 world,
                 &run,
-                policy.instance,
-                policy.partition,
+                (policy.instance, policy.partition),
                 dictionary,
+                client::ListDelivery {
+                    told: peer.map_or(client::Told::Nothing, |peer| peer.told()),
+                    bytes: commonfabric_core_abi::list_change_bytes,
+                },
             );
-            if let Some(values) = returned {
+            if let Some(changes) = returned {
                 self.session_results.insert(
                     request.ingress(),
                     client::SessionResult {
                         event: message.client_event_id.clone(),
                         plan: verified.hash(),
-                        values,
+                        changes,
                     },
                 );
             }
@@ -3627,6 +3631,10 @@ impl Bindings for BrowserBindings {
             .map_err(|error| {
                 let error = match error.downcast::<dispatch::NewClasses>() {
                     Ok(new) => {
+                        // The next attempt can write different controls or
+                        // return no session values at all.
+                        self.session_edits.remove(&request.ingress());
+                        self.session_results.remove(&request.ingress());
                         worlds.new_classes = new.0;
                         return binding::Error::Format("Missing label classes");
                     }

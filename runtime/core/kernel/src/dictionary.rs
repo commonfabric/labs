@@ -470,17 +470,17 @@ impl LabelDictionary {
             .filter(|atom| atom.names_writer())
             .cloned()
             .collect();
+        let result = self.resolve(computed)?;
         if integrity.is_empty() {
             return Ok(computed.clone());
         }
-        let computed = self.resolve(computed)?;
-        integrity.extend_from_slice(computed.integrity());
+        integrity.extend_from_slice(result.integrity());
         self.intern(FactoredLabel::new(
             crate::Label {
-                confidentiality: computed.confidentiality().to_vec(),
+                confidentiality: result.confidentiality().to_vec(),
                 integrity,
             },
-            computed.exchange_units().to_vec(),
+            result.exchange_units().to_vec(),
         )?)
     }
 
@@ -1073,6 +1073,8 @@ mod tests {
             assert_eq!(dictionary.resolve(&unknown), Err(fault));
             assert_eq!(dictionary.join_ids(&unknown, &public), Err(fault));
             assert_eq!(dictionary.join_ids(&public, &unknown), Err(fault));
+            assert_eq!(dictionary.with_writer(&unknown, &public), Err(fault));
+            assert_eq!(dictionary.with_writer(&public, &unknown), Err(fault));
             assert_eq!(dictionary.shared_integrity(&unknown, &public), Err(fault));
             assert_eq!(dictionary.shared_integrity(&public, &unknown), Err(fault));
             assert_eq!(dictionary.can_write_ids(&unknown, &public), Err(fault));

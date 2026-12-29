@@ -776,7 +776,8 @@ fn prepared_view(
 #[test]
 fn a_directory_scan_activates_only_its_owner_and_reloads_after_a_write() -> HostResult<()> {
     let dir = tempfile::tempdir()?;
-    let (mut core, mut store, mut labels, actor, request) = prepared_scan(dir.path());
+    let (mut core, mut store, mut labels, actor, mut request) = prepared_scan(dir.path());
+    request.window.count = 50;
     let instance: [u8; 32] = request.instance.as_slice().try_into()?;
     let hash = store
         .read(|s| s.instance(Id::from_bytes(instance)))?
@@ -797,7 +798,9 @@ fn a_directory_scan_activates_only_its_owner_and_reloads_after_a_write() -> Host
         store.write(|w| w.upsert(relation, &row))?;
         Ok(())
     };
-    write(&mut store, 1, instance)?;
+    for id in 10..50 {
+        write(&mut store, id, instance)?;
+    }
     write(&mut store, 2, [3; 32])?;
     let mut worlds = Worlds::default();
     let count = |core: &ExecSpaceCore| {
@@ -807,6 +810,7 @@ fn a_directory_scan_activates_only_its_owner_and_reloads_after_a_write() -> Host
     };
     {
         let sequencer = Sequencer::open(&mut store, Default::default())?;
+        sequencer.store().take_work();
         let read = CoreRead {
             worlds: &mut worlds,
             sequencer: &sequencer,
@@ -816,7 +820,12 @@ fn a_directory_scan_activates_only_its_owner_and_reloads_after_a_write() -> Host
             core.subscribe(read, actor, request)?,
             ViewReply::Delivery(_)
         ));
-        assert_eq!(count(&core), 1);
+        assert_eq!(count(&core), 40);
+        let work = sequencer.store().take_work();
+        // The reference projection can read the rows a second time.
+        // Neither projection needs a separate scan for the IDs.
+        assert!(work.rows_decoded >= 40, "{work:?}");
+        assert!(work.rows_read < work.rows_decoded + 40, "{work:?}");
         assert!(
             core.image
                 .as_ref()
@@ -849,7 +858,68 @@ fn a_directory_scan_activates_only_its_owner_and_reloads_after_a_write() -> Host
         &mut vec![],
     )?;
     assert_eq!(frame.deltas.len(), 1);
-    assert_eq!(count(&core), 2);
+    assert_eq!(count(&core), 41);
+    Ok(())
+}
+
+#[test]
+fn a_directory_row_can_reference_a_target_in_a_later_batch() -> HostResult<()> {
+    let mut plan = fixture();
+    scan_template(&mut plan, REL, ROW);
+    let link = FieldId(2);
+    let mut column = plan.relations[&REL].fields[&KEY].clone();
+    column.ty = field(REF);
+    column.ty.optional = true;
+    let TypeDef::Row { fields } = &mut plan.types[ROW.0 as usize] else {
+        unreachable!()
+    };
+    fields.insert(link, column.ty.clone());
+    plan.relations
+        .get_mut(&REL)
+        .unwrap()
+        .fields
+        .insert(link, column);
+
+    let dir = tempfile::tempdir()?;
+    let (mut core, mut store, mut labels, actor, request) = prepared_plan(dir.path(), &plan);
+    let instance: [u8; 32] = request.instance.as_slice().try_into()?;
+    let state = core.bindings.installations.get_mut(&instance).unwrap();
+    Arc::make_mut(&mut state.selection).directory = Some(install::DirectoryInputs::unbound(
+        instance,
+        actor.principal,
+        executable_hash(&plan).unwrap(),
+    ));
+    let relation = key(&plan, REL);
+    let indexes = store.indexes(relation)?;
+    let id = |n: u32| {
+        let mut bytes = [1; 32];
+        bytes[28..].copy_from_slice(&n.to_be_bytes());
+        bytes
+    };
+    store.write(|w| {
+        for n in 0..=512 {
+            let mut row = empty(id(n), instance, 0, &indexes);
+            row.version = 1;
+            row.fields.insert(KEY.0, Stored::Int(i64::from(n)));
+            if n == 0 {
+                row.fields.insert(link.0, Stored::Ref(id(512)));
+            }
+            w.upsert(relation, &row)?;
+        }
+        Ok(())
+    })?;
+    let sequencer = Sequencer::open(&mut store, Default::default())?;
+    let read = CoreRead {
+        worlds: &mut Worlds::default(),
+        sequencer: &sequencer,
+        labels: &mut labels,
+    };
+    assert!(matches!(
+        core.subscribe(read, actor, request)?,
+        ViewReply::Delivery(_)
+    ));
+    let views = core.bindings.peers[&actor.id].recipient.views(1).unwrap();
+    assert_eq!(views[&(VIEW, 0)].rows.len(), 10);
     Ok(())
 }
 

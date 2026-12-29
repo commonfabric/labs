@@ -5965,6 +5965,167 @@ fn display_destinations_own_their_columns_across_templates() {
     }
 }
 
+/// A preview needs no review. When a control uses it, the entire act
+/// belongs to that control and no other control can borrow its fields.
+#[test]
+fn membership_act_disclosures_belong_to_their_control() {
+    let mut plan = query_fixture();
+    let principal = TypeId(plan.types.len() as u32);
+    plan.types.push(TypeDef::Principal);
+    let check = |plan: &ExecutablePlan| {
+        let budget = schema::Budget::default();
+        let schema = Schema::new(plan, vec![], &budget, false).unwrap();
+        let template = &plan.templates[&TEMPLATE];
+        schema.access_disclosures(template, &template.reviewed_sites())
+    };
+    let mut properties = PlanTable::new();
+    let mut disclosed = PlanKeys::new();
+    for (index, (name, ty, kind)) in [
+        ("accessAct", STRING, ""),
+        ("accessSpace", STRING, ""),
+        ("accessSubject", principal, "principal"),
+        ("accessRole", STRING, "string"),
+        ("accessMembers", NUMBER, "number"),
+        ("accessLimit", NUMBER, "number"),
+        ("accessUntil", NUMBER, "number"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let hole = HoleId(index as u32);
+        disclosed.insert(hole);
+        let (ty, property) = if kind.is_empty() {
+            (ty, Attribute::Hole { hole })
+        } else {
+            let union = TypeId(plan.types.len() as u32);
+            plan.types.push(TypeDef::Union {
+                cases: [(0, ty), (1, BOOL)].into(),
+            });
+            let shape = ValueShape {
+                name: "".into(),
+                kind: "union".into(),
+                fields: [kind, "boolean"]
+                    .into_iter()
+                    .map(|kind| ValueShape {
+                        name: "".into(),
+                        kind: kind.into(),
+                        fields: vec![],
+                    })
+                    .collect(),
+            };
+            (
+                union,
+                Attribute::Named {
+                    hole,
+                    shape: shape.into(),
+                },
+            )
+        };
+        properties.insert(Text::from(name), property);
+        plan.templates.get_mut(&TEMPLATE).unwrap().holes.insert(
+            hole,
+            Hole {
+                field: FieldId(hole.0),
+                ty,
+                sink: SinkClass::ComponentProperty {
+                    property: name.into(),
+                },
+            },
+        );
+    }
+    let display = TemplateNode::Component {
+        component: "cf-access".into(),
+        properties,
+        children: vec![],
+        events: PlanTable::new(),
+    };
+    let button = |plan: &mut ExecutablePlan, children: Vec<TemplateNode>| {
+        let TemplateNode::Element {
+            children: inside, ..
+        } = &mut plan.templates.get_mut(&TEMPLATE).unwrap().root
+        else {
+            unreachable!()
+        };
+        *inside = children;
+    };
+    // Check the renderer's restoration of case names as well as ownership.
+    let mut preview = plan.clone();
+    let row = TypeId(preview.types.len() as u32);
+    let fields = preview.templates[&TEMPLATE]
+        .holes
+        .values()
+        .map(|hole| (hole.field, field(hole.ty)))
+        .collect();
+    preview.types.push(TypeDef::Row { fields });
+    preview.views.get_mut(&VIEW).unwrap().row_type = row;
+    preview.handlers.get_mut(&RECEIVE).unwrap().bound = false;
+    preview.templates.get_mut(&TEMPLATE).unwrap().root = display.clone();
+    let valid = |plan: &ExecutablePlan| {
+        let budget = schema::Budget::default();
+        Schema::new(plan, vec![], &budget, false)
+            .unwrap()
+            .templates(PlanKeys::new())
+            .map(|_| ())
+    };
+    assert_eq!(valid(&preview), Ok(()));
+    let TemplateNode::Component { properties, .. } =
+        &mut preview.templates.get_mut(&TEMPLATE).unwrap().root
+    else {
+        unreachable!()
+    };
+    let Attribute::Named { shape, .. } = properties.get_mut(&Text::from("accessSubject")).unwrap()
+    else {
+        unreachable!()
+    };
+    shape.fields[0].kind = "string".into();
+    assert_eq!(valid(&preview), Err(InvalidTemplate));
+    let mut constant = display.clone();
+    let TemplateNode::Component { properties, .. } = &mut constant else {
+        unreachable!()
+    };
+    properties.insert(
+        "accessRole".into(),
+        Attribute::Constant {
+            value: ConstantId(0),
+        },
+    );
+    button(&mut plan, vec![constant]);
+    assert_eq!(check(&plan), Err(InvalidTemplate));
+    button(&mut plan, vec![display.clone()]);
+    assert_eq!(check(&plan), Ok(()));
+    event_mut(&mut plan).target = EventBindingTarget::Reviewed {
+        handler: RECEIVE,
+        node: 0,
+        discloses: disclosed,
+    };
+    assert_eq!(check(&plan), Ok(()));
+    let mut wrong = plan.clone();
+    button(&mut wrong, vec![display.clone(), display.clone()]);
+    assert_eq!(check(&wrong), Err(InvalidTemplate));
+    let mut wrong = plan.clone();
+    wrong
+        .templates
+        .get_mut(&TEMPLATE)
+        .unwrap()
+        .holes
+        .get_mut(&HoleId(2))
+        .unwrap()
+        .ty = STRING;
+    assert_eq!(check(&wrong), Err(InvalidTemplate));
+    let mut outside = plan.clone();
+    button(&mut outside, vec![]);
+    let template = outside.templates.get_mut(&TEMPLATE).unwrap();
+    template.root = TemplateNode::Fragment {
+        children: vec![template.root.clone(), display],
+    };
+    assert_eq!(check(&outside), Err(InvalidEventBinding));
+    let EventBindingTarget::Reviewed { discloses, .. } = &mut event_mut(&mut plan).target else {
+        unreachable!()
+    };
+    discloses.pop_first();
+    assert_eq!(check(&plan), Err(InvalidEventBinding));
+}
+
 #[test]
 fn sinks_match_every_template_use_site() {
     let mut plan = query_fixture();

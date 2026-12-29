@@ -88,9 +88,11 @@ impl<'a> Lower<'a, '_> {
             // needs the tag to tell them apart.
             TypeDef::Union { cases }
                 if !guest
-                    && !cases
+                    && (!cases
                         .values()
-                        .any(|ty| self.plan.types[ty.0 as usize] == TypeDef::Principal) =>
+                        .any(|ty| self.plan.types[ty.0 as usize] == TypeDef::Principal)
+                        // The absence of a subject is a boolean, never a name.
+                        || (cases.len() == 2 && cases.values().any(|ty| self.plan.types[ty.0 as usize] == TypeDef::Bool))) =>
             {
                 for ty in cases.values() {
                     children.push(self.value_shape(f, *ty, "".into(), guest)?);

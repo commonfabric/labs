@@ -2520,6 +2520,20 @@ on the button. Use `discloses={[state.savedDate, state.savedItems]}` when
 the date and item list are the two strings under review. Show each disclosed
 value in the same template.
 
+To show a membership change, put `<cf-access value={act}/>` inside the
+button and list the same value in `discloses={[act]}`. For example, use
+`const act = { act: "invite", subject: guest, role: "writer", space: room } as const`
+where `guest` is a principal and `room` is the space's public DID. The host supplies
+the names the viewer knows. A name in the button's own text cannot name the
+person or the space in this display.
+
+An `Access` value describes one change. Use `give` or `invite` with a
+`subject` and a `role` of `reader`, `writer`, or `owner`. Use `take` with
+a `subject`, `delete` with the number of `members`, or `link` with a `role`,
+a positive `limit` on uses and an expiration time `until` in Unix milliseconds.
+Every act names its `space`. Each act in the press has its own display. The
+display itself changes no membership. Use `cf-space-act` for a space operation.
+
 In a list, the event can also send other fields of the item that the control is
 in. An example is `onClick={() => reserve({ price: slot.price })}` on a control
 that discloses `slot.name`. If the price is another one when the event arrives,
@@ -2769,10 +2783,11 @@ confirmed result separate.
   mark. A helper that slices the text or builds a new URL loses it. A draft
   that waits in `PerSession` state until a button stores it does not count.
   Let the control's own event, such as `oncf-submit`, store the address.
-  If the pattern also exports the handler, an address that a caller passes to it
-  does not count either. Any other URL is composed by code, and its link does
-  not open. That includes a slice, a template, a literal that code chooses, and
-  one that comes from another server.
+  The control's event still counts when the pattern also exports the handler.
+  An address that another program passes through the exported verb does not
+  count. Any other URL is composed by code, and its link does not open. That
+  includes a slice, a template, a literal that code chooses, and one that comes
+  from another server.
 - To request navigation to a new row's address, end the handler with
   `return open(row)`. The result is `Opened<T>`. Only a confirmed gesture in
   the originating mounted view requests navigation. Other callers receive
