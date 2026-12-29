@@ -12,13 +12,13 @@ use commonfabric_core_ir::plan::{
     QueryDef, QueryEdge, QueryId, QueryNode, RelationDef, RelationId, RelationSource, RowKind,
     RowSetMode, Scope, StorageClass, Text, TypeDef, TypeId, ViewInput, atom_kind, executable_hash,
 };
-use commonfabric_core_kernel::{Atom, IntegrityAtom, Label};
+use commonfabric_core_kernel::{Atom, IntegrityAtom, IntegrityPattern, KernelFault, Label};
 use commonfabric_core_store::{
     binding::{self, Row, RowLabels, SenderLimits, Store, Writer},
     events::{AdmissionConfig, EventAdmission, IngressReservations, PrincipalId},
     history::{
-        Branch, Error, HOST, Input, Location, RewindReport, SkipReason, UndoReport, merge_branch,
-        recover, rewind_to_timestamp_ms, undo,
+        Branch, Error, FloorFailure, HOST, Input, Location, RecoveryRefusalReport, RewindReport,
+        SkipReason, UndoReport, merge_branch, recover, rewind_to_timestamp_ms, undo,
     },
     instances::Instance,
     labels::{ConsumedClaim, Grant, LabelStore, PolicyKey},
@@ -213,6 +213,7 @@ fn event(ingress: u64) -> QueuedEvent {
         evidence: None,
         admitted_at_ms: 10,
         random_seed: [0; 32],
+        provenance: None,
     }
 }
 
@@ -556,6 +557,31 @@ fn a_restored_index_entry_has_the_label_of_the_column_that_the_table_orders_by()
     let restored = get(&store, written.id[0]).unwrap();
     assert_eq!(restored.fields, written.fields);
     assert!(entry_is_private(&store, &restored));
+}
+
+/// A merge that changes a policy gives each row its labels again. The version of
+/// a created instance orders the index by another column than the table does.
+#[test]
+fn a_merged_policy_keeps_the_label_of_the_column_that_the_table_orders_by() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = created(&dir.path().join("space"), &[indexed(2)]);
+    store.install_plan(&indexed(1)).unwrap();
+    let class = private(&mut store);
+    let mut written = owned(0)[0].clone();
+    written.field_labels.insert(1, class);
+    written.visibility.insert(Index::Declared(1), class);
+    submit_owned(&mut store, 1, vec![written.clone()]);
+
+    let mut branch = Branch::fork(&mut store, OWNER, 9, 0).unwrap();
+    let readers = declaration(&["member"], None);
+    branch.tighten(&mut store, OWNER, P, readers).unwrap();
+    let report = merge_branch(&mut store, &branch, input(2), |_, _| unreachable!()).unwrap();
+    assert!(report.policy_batch.is_some());
+    let merged = get(&store, written.id[0]).unwrap();
+    let labels = LabelStore::open(&store).unwrap();
+    let entry = labels.class_shape(merged.visibility[&Index::Declared(1)]);
+    let writer = vec![Atom::User("writer".into())];
+    assert!(entry.unwrap().confidentiality().contains(&writer));
 }
 
 /// The first own row of a person can be on a branch. The main line then has no
@@ -1694,6 +1720,20 @@ fn undo_skips_unsequenced_drift() {
 }
 
 #[test]
+fn a_branch_rejects_a_version_guard_without_changing_its_log() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut s = setup(&dir.path().join("test"));
+    let mut branch = Branch::fork(&mut s, OWNER, 9, 0).unwrap();
+    let mut overlay = writes(vec![row(1, 9)], &[]);
+    overlay.version_guards.push((R, [1; 32], None));
+    assert!(matches!(
+        branch.record(&mut s, event(1), overlay),
+        Err(Error::UnsupportedOverlay)
+    ));
+    assert!(Branch::open(&s, OWNER, 9).unwrap().events().is_empty());
+}
+
+#[test]
 fn branch_denial_discards_writes_and_effects() {
     let dir = tempfile::tempdir().unwrap();
     let mut s = setup(&dir.path().join("test"));
@@ -1886,9 +1926,11 @@ fn branch_step_replay_restores_the_signer_and_shared_argument() {
         drain(store, 1);
         let db = rusqlite::Connection::open(dir.path().join(name)).unwrap();
         let refs = || {
-            db.query_row("SELECT coalesce(sum(refs),0) FROM blobs", [], |r| {
-                r.get::<_, u64>(0)
-            })
+            db.query_row(
+                "SELECT coalesce(sum(refs % (1 << 60)),0) FROM blobs",
+                [],
+                |r| r.get::<_, u64>(0),
+            )
             .unwrap()
         };
         assert_eq!(refs(), 1);
@@ -2365,4 +2407,79 @@ fn rewound_store_passes_format_upgrade_replay_plan_check() {
     }
     let s = Store::open(&path).unwrap();
     assert_eq!(ids(&s), [1, 2, 9]);
+}
+
+/// A server logs these texts. They say where an error is by the number of a
+/// relation, field, policy or batch, and name no row, person or required claim.
+#[test]
+fn the_text_of_an_error_names_places_by_number_only() {
+    const PERSON: PrincipalId = PrincipalId([0xab; 32]);
+    const DID: &str = "did:key:zSomebody";
+    let row = Location {
+        relation: RelationKey {
+            lineage: LineageId([0xcd; 32]),
+            relation: RelationId(41),
+        },
+        id: [0xef; 32],
+        field: None,
+    };
+    let field = Location {
+        field: Some(42),
+        ..row
+    };
+    let policy = (row.relation.lineage, PolicyId(43));
+    let failures = |location| {
+        vec![FloorFailure {
+            location,
+            policy,
+            required: IntegrityPattern::AuthoredBy {
+                sender: Some(DID.into()),
+                message_id: None,
+            },
+        }]
+    };
+    let recovery = |failures| {
+        Error::RecoveryRefused(RecoveryRefusalReport {
+            target: 47,
+            failures,
+        })
+    };
+    let outside = Error::OutsideHistory {
+        target: 44,
+        floor: 45,
+        head: 46,
+    };
+    let errors: [(Error, &[u32]); 19] = [
+        (binding::Error::WalBudgetExceeded.into(), &[]),
+        (KernelFault::LabelIdsExhausted.into(), &[]),
+        (Error::Unauthorized(PERSON), &[]),
+        (outside, &[44, 45, 46]),
+        (Error::NoEventAtGenesis, &[]),
+        (Error::PolicyUnavailable(policy), &[43]),
+        (Error::PolicyLoosening(policy), &[43]),
+        (Error::AmbiguousPlan(row.relation), &[41]),
+        (Error::Undecoded(row.relation.lineage), &[]),
+        (Error::WriteDenied(row), &[41]),
+        (Error::WriteDenied(field), &[41, 42]),
+        (Error::Undeclared(field), &[41, 42]),
+        (Error::Floors(failures(row)), &[41]),
+        (Error::Floors(vec![]), &[]),
+        (recovery(failures(field)), &[41, 42]),
+        (recovery(vec![]), &[]),
+        (Error::StaleBranch, &[]),
+        (Error::InvalidBranch, &[]),
+        (Error::UnsupportedOverlay, &[]),
+    ];
+    for (error, numbers) in errors {
+        let text = error.to_string();
+        let named: Vec<u32> = text
+            .split(|c: char| !c.is_ascii_digit())
+            .filter_map(|digits| digits.parse().ok())
+            .collect();
+        assert_eq!(named, numbers, "{text}");
+        for hidden in [DID, "abab", "cdcd", "efef", "171", "205", "239"] {
+            assert!(!text.contains(hidden), "{text}");
+        }
+        assert!(text.contains(' '), "{text}");
+    }
 }

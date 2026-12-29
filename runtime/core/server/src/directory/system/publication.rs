@@ -81,14 +81,18 @@ fn publish_patterns(
         signature: vec![],
     };
     genesis.sign(key)?;
+    let dir = &directory.shared;
+    // One turn for everything, because the sweep for idle spaces can take the
+    // space as soon as its turn ends.
+    let mut turn = dir
+        .available(id)
+        .map_err(|e| format!("Publication space unavailable: {e}"))?;
     if !matches!(
-        directory.create(session.principal, &genesis)?,
+        dir.create_in_turn(session.principal, &genesis, &mut turn, Vec::new())?,
         CreateResult::Created { .. }
     ) {
         return Err("Cannot open the deployment publication space".into());
     }
-    let dir = &directory.shared;
-    let mut turn = dir.available(id).map_err(|_| "Publication space busy")?;
     turn.slot.wake(dir, id)?;
     let live = turn.slot.live.as_mut().ok_or("Missing publication space")?;
     let mut refused = BTreeMap::new();
@@ -186,6 +190,7 @@ fn publish_patterns(
         dir.policy.supplied.load(&live.core, session.principal)?;
     }
     checkpoint(&dir.space_root(id), id, live.core.store())?;
+    turn.finish_permit()?;
     drop(turn);
     directory.park_idle(std::time::Duration::ZERO)?;
     Ok(refused)
@@ -204,6 +209,70 @@ fn install(
         live.save_system(session, pattern.plan.header.lineage, request, compiled)?;
     }
     Ok(plan)
+}
+
+#[test]
+fn a_waiting_turn_does_not_stop_the_publication_at_startup() {
+    use crate::interconnect::{GateRefusal, GateTable, InterconnectGate, WritePermit};
+    use futures_util::future::BoxFuture;
+    use std::{
+        future::pending,
+        sync::{Arc, Mutex},
+        task::{Context, Waker},
+    };
+
+    /// Lets `next` wait for the space during each turn that the gate admits.
+    #[derive(Default)]
+    struct Waiting {
+        table: GateTable,
+        next: Mutex<Option<BoxFuture<'static, ()>>>,
+    }
+
+    impl InterconnectGate for Waiting {
+        fn check(&self, space: &str, epoch: u64) -> Result<(), GateRefusal> {
+            self.table.check(space, epoch)
+        }
+
+        fn admit_write(&self, space: &str, epoch: u64) -> Result<WritePermit, GateRefusal> {
+            self.table.admit_write(space, epoch)
+        }
+
+        fn admit_local(&self, space: &str) -> Result<WritePermit, GateRefusal> {
+            if let Some(next) = &mut *self.next.lock().unwrap() {
+                let mut context = Context::from_waker(Waker::noop());
+                assert!(next.as_mut().poll(&mut context).is_pending());
+            }
+            self.table.admit_local(space)
+        }
+
+        fn changes(&self, space: &str) -> tokio::sync::watch::Receiver<()> {
+            self.table.changes(space)
+        }
+
+        fn drained<'a>(&'a self, space: &str) -> BoxFuture<'a, ()> {
+            self.table.drained(space)
+        }
+    }
+
+    let root = tempfile::tempdir().unwrap();
+    let key = SigningKey::from_seed(&[9; 32]);
+    let id = key.did().digest();
+    let policy = crate::directory::CreationPolicy {
+        creators: [(key.did().to_string(), 1)].into(),
+        ..Default::default()
+    };
+    let gate = Arc::new(Waiting::default());
+    gate.table.open(&crate::auth::did(&id), 1);
+    let dir = Directory::gated(root.path(), policy, Some(gate.clone())).unwrap();
+    let shared = dir.shared.weak.upgrade().unwrap();
+    *gate.next.lock().unwrap() = Some(Box::pin(async move {
+        let _turn = shared.projection_turn(id).await;
+        pending().await
+    }));
+    let published = publish_patterns(&dir, &key, &[]);
+    assert!(dir.shared.available(id).is_err(), "Nothing waited");
+    gate.next.lock().unwrap().take();
+    assert!(published.unwrap().is_empty());
 }
 
 #[tokio::test]

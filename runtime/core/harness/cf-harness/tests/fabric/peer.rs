@@ -16,8 +16,8 @@ use commonfabric_core_protocol::{
     outcome_query::{OutcomeQuery, Settled, SettledState, installation_target},
     payload::{evidence, server},
     protocol::{
-        ClientMessage, EventMessage, EventOutcome, FirstMessage, FrameMessage, Outcome,
-        ServerMessage, SubscribeMessage,
+        ClientMessage, Dictionaries, EventMessage, EventOutcome, FirstMessage, FrameMessage,
+        Outcome, ServerMessage, SubscribeMessage,
     },
     resolve::{self, Resolve, Resolved, ResolvedMessage},
     session::{Closing, Control, Limits, Refused},
@@ -308,6 +308,7 @@ impl Peer {
                         } else {
                             let result = if case == Case::PrivateApproval {
                                 outcome::Outcome {
+                                    not_kept: vec![],
                                     observation: Some(Box::new(ObservationLabel {
                                         id: 2,
                                         label: self.private(),
@@ -472,6 +473,7 @@ impl Peer {
                             ));
                             Outcome::Receipt(Box::new(outcome::Outcome {
                                 disposition: Disposition::Refused { reason },
+                                not_kept: vec![],
                                 observation: Some(Box::new(ObservationLabel {
                                     id: 2,
                                     label: self.private(),
@@ -480,6 +482,7 @@ impl Peer {
                             }))
                         } else if case == Case::Paired {
                             Outcome::Receipt(Box::new(outcome::Outcome {
+                                not_kept: vec![],
                                 observation: Some(Box::new(ObservationLabel {
                                     id: 2,
                                     label: self.private(),
@@ -528,7 +531,7 @@ impl Peer {
                                         (2, Data::Bytes(INBOX.to_vec())),
                                     ]
                                 });
-                                send(&mut ws, baseline(seq, sub, rows.into()));
+                                send(&mut ws, baseline(seq, sub, plan, rows.into()));
                                 continue;
                             }
                             6 => {
@@ -568,7 +571,7 @@ impl Peer {
                             }
                             _ => panic!("Unexpected query"),
                         };
-                        baseline(seq, sub, vec![fields])
+                        baseline(seq, sub, plan, vec![fields])
                     }
                     ClientMessage::Unsubscribe(_) => {
                         seq -= 1;
@@ -672,6 +675,7 @@ fn committed(id: Id, result: Data) -> outcome::Outcome {
             result: Shown::Value(result),
             minted: vec![],
         },
+        not_kept: vec![],
         observation: None,
     }
 }
@@ -785,7 +789,19 @@ fn exports(instance: Id, plan: PlanHash) -> Vec<Export> {
     }
 }
 
-fn baseline(seq: u64, sub: SubscribeMessage, rows: Vec<Vec<(u32, Data)>>) -> Vec<u8> {
+fn baseline(
+    seq: u64,
+    sub: SubscribeMessage,
+    plan: PlanHash,
+    rows: Vec<Vec<(u32, Data)>>,
+) -> Vec<u8> {
+    // The server says of a list of the space whether more rows follow.
+    let mut dictionaries = Dictionaries::default();
+    if sub.view == 4 {
+        let (id, view) = (sub.sub_id.to_le_bytes(), sub.view.to_le_bytes());
+        let parts = [&id[..], &sub.instance[..], &plan.0[..], &view[..], &[0][..]];
+        dictionaries.identifiers = parts.concat();
+    }
     let mut w = Writer::payload();
     for n in [0, 1, sub.view, 0, rows.len() as u32] {
         w.u32(n).unwrap();
@@ -813,7 +829,7 @@ fn baseline(seq: u64, sub: SubscribeMessage, rows: Vec<Vec<(u32, Data)>>) -> Vec
         sub_id: sub.sub_id,
         request_id: sub.request_id,
         positions: Default::default(),
-        dictionaries: Default::default(),
+        dictionaries,
         rows: w.finish(),
         support_rows: vec![],
         changes: None,

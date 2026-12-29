@@ -158,8 +158,8 @@ mod index {
     }
 
     impl EmbeddingIndex {
-        /// Installs the demand of an index. Its writes count for the principal of
-        /// their event, even when there are no subscriptions.
+        /// Installs the demand of an index. Writes count for the person who
+        /// sent the event, or for the visitors together, even without a subscription.
         pub fn new(site: Site, binding: EmbeddingBinding, policy: Binding) -> Result<Self> {
             if binding.dimension == 0
                 || binding.sink_id != policy.sink_id
@@ -197,9 +197,16 @@ mod index {
                 .try_into()
                 .map_err(|_| Error::Format("Negative request time"))?;
             let person = PrincipalId(event.principal);
+            let store = outbox.store();
+            let roles = crate::roles::SpaceRoles::new(store.members());
+            // A standalone index has no space genesis. Its counts belong to
+            // the instance of the index alone.
+            let space = store
+                .space_genesis()?
+                .map_or(self.site.instance, |g| g.space_id);
             let asking = Asking {
                 person,
-                payer: person,
+                payer: roles.payer(space, person),
             };
             for (id, change) in changes {
                 let demand = self.demand(id);

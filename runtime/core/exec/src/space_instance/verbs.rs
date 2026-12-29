@@ -127,7 +127,8 @@ impl SpaceInstance {
             let decision = if verb == SpaceVerb::Leave {
                 self.check(session, verb, None).map(|_| None)
             } else if !role.is_owner() {
-                Err(Reason::new(ReasonClass::Policy))
+                let missing = ReasonClass::missing_role(Some(role), Role::Owner);
+                Err(Reason::new(missing))
             } else if matches!(verb, SpaceVerb::Withdraw(_)) {
                 Ok(None)
             } else if matches!(verb, SpaceVerb::Delete(_)) && evidence.is_none() {
@@ -246,9 +247,7 @@ impl SpaceInstance {
                 return Err(guard());
             }
             SpaceVerb::Grant(subject, role) => {
-                if (subject == Subject::Everyone && role.is_owner())
-                    || (role == Role::Sender && !self.sender_role_enabled)
-                {
+                if subject == Subject::Everyone && role.is_owner() {
                     return Err(guard());
                 }
                 (subject, Some(role), ChangeCause::Grant)
@@ -294,6 +293,7 @@ impl SpaceInstance {
 /// Uniform DATA-61 refusal for a missing, deleted or inaccessible space.
 pub fn not_found(event: &[u8]) -> Outcome {
     Outcome {
+        not_kept: vec![],
         observation: None,
         event: Some(event.to_vec()),
         request: None,

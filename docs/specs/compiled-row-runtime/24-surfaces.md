@@ -262,7 +262,7 @@ engine holds no relation, verb, or route for it (SHARE-2).
 | Withdraw an invitation and keep its members | SHARE-7, SHARE-12 | `withdraw` stops later redemptions and removes no entry, and an issuer's invitations end when the issuer stops being an owner. |
 | Tell "joined" from "ready to show" | SHARE-9, SHARE-18 | A committed `redeem` returns the role and the root's address, and opening the root is a separate step that redeems nothing. |
 | Keep the list of a person's spaces | SPACE-24, SHARE-18, SHARE-2 | The list is rows in the home space, written after `create` and after `redeem` with client event identifiers derived from the space or the invitation. |
-| Offer a space to a person who shares none | SHARE-14, SHARE-15, SHARE-16, SHARE-17 | The sender grants or invites, then sends an event to a verb of the person's home pattern that admits the `sender` role, and reads only its own outcome. |
+| Offer a space to a person who shares none | SHARE-14, SHARE-15, SHARE-17 | The sender grants or invites, then sends an event to a verb of the person's home pattern that admits the `sender` role, and reads only its own outcome. |
 | Accept offers with no client connected | SHARE-19, VIEW-63 | A rule of the home pattern lists a new offer on the server. |
 | Show a roster in a room | SPACE-21, LANG-129 | The room's pattern reads the list of members as its viewer, and keeps rows of its own for what it adds about each member. |
 | Give every guest of one meeting the same room | SHARE-2 | A pattern's verb records the first space registered for a key and returns it, as the product protocols table states. |
@@ -366,6 +366,7 @@ deployment.
 | Configure, stop, and restart a server | SERVER-42, SERVER-45, CONN-17 | Configuration is one file with overrides from the environment, a shutdown loses no acknowledged event, and sessions receive `closing` with `restart`. |
 | Back up and restore one space | SERVER-43, SERVER-46, SERVER-48, SERVER-49 | A space is one file, a restore raises its generation, and the restore journal brings back what the file must not forget. |
 | Upload a file or an image into a space | EFFECT-57, EFFECT-58, CLIENT-92 | The host uploads the bytes with the session's token and is given a receipt, and an event carries the receipt to a verb that stores the reference in a row. |
+| Add a picture by its web address | EFFECT-76, CLIENT-92 | The server downloads the picture and stores it as an upload of the person who gave the address. No pattern can supply the address, and no other member's browser requests it. |
 | Accept a webhook or an ingest channel's append from a caller with a bearer secret | Not served | Every event comes from an authenticated session (SERVER-13), and the endpoint that would turn a secret into a call by a service's principal holding the `sender` role (SHARE-14) is not specified. |
 | Connect an account by OAuth and keep its token | Not served | EFFECT-3 leaves credentials with the server host, and no module says how a person connects an account or where the host keeps the token. |
 | Call a model or a web tool outside any pattern | Not served | A request leaves only from a committed outbox row (EFFECT-8). |

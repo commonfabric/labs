@@ -226,7 +226,7 @@ pub async fn run(
     for (name, author, confirmation) in [
         ("createNote", false, false),
         ("publish", true, false),
-        ("confirm", true, true),
+        ("confirm", false, true),
     ] {
         let input_floor = if author { &[][..] } else { &floor[..] };
         let policy = ReferenceWrite {
@@ -344,10 +344,12 @@ pub async fn run(
     );
     assert!(!note(out.store()).fields.contains_key(&5));
     act(&dialog, &mut out, 12, Action::ApproveProposal(proposal.id)).unwrap();
-    assert_eq!(note(out.store()).field_labels[&5], AUTHOR);
+    assert_eq!(rows(&dialog, &out).last().unwrap().status, Status::Settled);
+    assert!(!note(out.store()).fields.contains_key(&5));
+    assert_eq!(note(out.store()).field_labels[&3], MODEL);
     assert_eq!(
-        note(out.store()).fields[&5],
-        Value::Bytes(b"Capture Log".to_vec())
+        note(out.store()).fields[&3],
+        Value::Bytes(b"Approved draft".to_vec())
     );
     act(&dialog, &mut out, 13, fire()).unwrap();
     let (mut out, streamed) = deliver(&dialog, out, connector, true, false).await;
@@ -388,7 +390,7 @@ pub async fn run(
         "proposal": confirmation,
         "model_write": "accepted",
         "author_only": "refused",
-        "confirmed": "authored",
+        "confirmed": "model",
         "private_prompt": "refused"
     })
 }

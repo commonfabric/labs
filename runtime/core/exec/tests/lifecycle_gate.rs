@@ -391,6 +391,7 @@ fn event(hash: PlanHash, ingress: u64) -> QueuedEvent {
         evidence: None,
         admitted_at_ms: 10,
         random_seed: [0; 32],
+        provenance: None,
     }
 }
 fn writes(rows: impl IntoIterator<Item = Row>) -> EventOverlay {
@@ -735,9 +736,8 @@ fn three_versions_project_defaults_and_retire_fields_without_touching_old_rows()
     assert_eq!(physical(space.home()), first);
     let old = space.row(R, id(1)).unwrap().unwrap();
     assert_eq!(old.fields[&FLAG.0], Stored::Bool(true));
-    let label = space.label(old.field_labels[&FLAG.0]).unwrap();
-    assert_eq!(label.confidentiality(), &[vec![Atom::User("Ada".into())]]);
-    assert!(label.integrity().is_empty());
+    // The default has neither evidence nor the rule of its field.
+    assert_eq!(old.field_labels[&FLAG.0], 0);
     let mut second = row(2, 22);
     second.fields.insert(FLAG.0, Stored::Bool(false));
     commit(&mut space, 3, second);
@@ -1639,7 +1639,7 @@ fn repeated_demand_after_restart_writes_and_queues_only_once() {
             },
             Asking {
                 person: WRITER,
-                payer: WRITER,
+                payer: commonfabric_core_exec::roles::Payer::Person(WRITER),
             },
             0,
             b"unchanged".to_vec(),

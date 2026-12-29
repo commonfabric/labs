@@ -137,6 +137,11 @@ struct Machine<'p, 'e, 'k> {
     changes: Vec<Staged>,
     rows: BTreeMap<super::RowKey, Option<super::Row>>,
     represented_rows: BTreeMap<super::RowKey, String>,
+
+    /// Fields of new rows that name who may write them and hold the default
+    /// that the plan declares, because the handler gave no value.
+    defaults: std::collections::BTreeSet<(super::RowKey, FieldId)>,
+
     ordinals: BTreeMap<SiteId, u64>,
     occurrence_ordinal: u64,
     handler: Option<HandlerId>,
@@ -184,6 +189,7 @@ pub(super) fn execute(
         changes: Vec::new(),
         rows: BTreeMap::new(),
         represented_rows: BTreeMap::new(),
+        defaults: Default::default(),
         ordinals: BTreeMap::new(),
         occurrence_ordinal: 0,
         allocated: 0,
@@ -325,6 +331,62 @@ impl<'p> Machine<'p, '_, '_> {
         ids.iter().map(|id| self.arg(frame, *id)).collect()
     }
 
+    /// The operand `id` as a new part of a container.
+    fn part(&mut self, frame: &Frame<'_>, id: ValueId) -> Step<Datum> {
+        let value = self.arg(frame, id)?;
+        self.held(value)
+    }
+
+    /// Keep the evidence for the depth check without keeping a second owner of
+    /// the array. A second owner would make the next append copy every entry.
+    /// Reading the array itself goes through the alias.
+    fn held(&mut self, mut value: Datum) -> Step<Datum> {
+        if let Some(cell) = value.alias.as_ref().and_then(std::rc::Weak::upgrade)
+            && matches!(*value.value, Value::Array(_))
+        {
+            // Budget for one array with one element, even when it can share.
+            // How often the deepest element changes must not decide the cost.
+            self.allocate(192)?;
+            let local = cell.borrow();
+            value.value = local
+                .depth
+                .get_or_init(|| {
+                    thread_local!(static EMPTY: Rc<Value> = Rc::new(Value::Array(Vec::new())));
+                    match &local.deepest {
+                        Some(child) => Rc::new(Value::Array(vec![child.clone()])),
+                        None => EMPTY.with(Rc::clone),
+                    }
+                })
+                .clone();
+        }
+        Ok(value)
+    }
+
+    fn parts(&mut self, frame: &Frame<'_>, ids: &[ValueId]) -> Step<Vec<Datum>> {
+        ids.iter().map(|id| self.part(frame, *id)).collect()
+    }
+
+    /// Reads values that the operation only puts into a new container. The label
+    /// of each stays on it. It does not say how many there are, or where they
+    /// are (LABEL-117).
+    fn members<T>(&mut self, read: impl FnOnce(&mut Self) -> Step<T>) -> Step<T> {
+        let shape = self.operands.clone();
+        let members = read(self)?;
+        self.operands = shape;
+        Ok(members)
+    }
+
+    /// Reads values that the operation adds to a container. The container keeps
+    /// only the evidence that they have too.
+    fn added<T>(&mut self, read: impl FnOnce(&mut Self) -> Step<T>) -> Step<T> {
+        let shape = self.operands.clone();
+        let members = read(self)?;
+        if let (Some(shape), Some(all)) = (shape, &mut self.operands) {
+            *all = self.labels.shared_integrity(&shape, all)?;
+        }
+        Ok(members)
+    }
+
     fn frozen_arg(&mut self, frame: &Frame<'_>, id: ValueId) -> Step<Datum> {
         let value = self.arg(frame, id)?;
         self.freeze(value, 0)
@@ -385,11 +447,24 @@ impl<'p> Machine<'p, '_, '_> {
         Ok(())
     }
 
+    /// Refuses to put `child` into another value. What is nested in it decided
+    /// its depth. Inspect the parts held when the height was recorded. The live
+    /// array may since have lost the element that decided that height.
+    fn too_deep(&mut self, child: &Datum) -> Step<()> {
+        if let Some(seen) = self.fuel_label.clone() {
+            self.operand(&seen)?;
+        }
+        self.inspect(child, true)?;
+        Err(RunFault::ResourceLimit.into())
+    }
+
     fn allocate_value(&mut self, value: &Value) -> Step<()> {
-        let too_long = matches!(value, Value::Text(text) if !text.fits_value_limit());
-        if too_long || value.exceeds_depth() {
+        if matches!(value, Value::Text(text) if !text.fits_value_limit()) {
             self.branch_on()?;
             return Err(RunFault::ResourceLimit.into());
+        }
+        if let Some(child) = value.children().find(|child| !child.fits_child()) {
+            return self.too_deep(child);
         }
         self.allocate(value.allocation_bytes())
     }

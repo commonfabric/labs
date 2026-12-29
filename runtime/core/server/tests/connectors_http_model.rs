@@ -134,6 +134,7 @@ impl Effect {
             evidence: None,
             admitted_at_ms: NOW,
             random_seed: [8; 32],
+            provenance: None,
         };
         let check = OutboxCheck { sinks: &sinks() };
         let mut seq = Sequencer::open(d.store_mut(), BatchLimits::default()).unwrap();

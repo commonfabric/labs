@@ -1,0 +1,38 @@
+/** Checks a list of counters. All instances of a test are in one space. */
+
+import { button, control, test } from "@commonfabric/pattern-language/test";
+
+import CounterList from "./list.tsx";
+import Counter from "./main.tsx";
+
+export const currentValues = test("the list follows each counter", (t) => {
+  const ann = t.owner("Ann");
+  const first = Counter({ value: 3 });
+  const second = Counter({ value: 5 });
+  const list = CounterList({});
+  return [
+    ann.sees(control("p", "", list).textContent, "No counters yet."),
+    ann.sends(list.add, { label: "Loaves", counter: first }),
+    ann.sends(list.add, { label: " Rolls ", counter: second }),
+    ann.sends(list.add, { label: " ", counter: second }).refused("handler"),
+    ann.sends(second.increment, {}),
+    ann.sees(control("span", "", list).all.textContent, [
+      "Loaves: 3",
+      "Rolls: 6",
+    ]),
+  ];
+});
+
+export const stars = test("a star marks one entry", (t) => {
+  const ann = t.owner("Ann");
+  const counter = Counter({ value: 3 });
+  const list = CounterList({});
+  return [
+    ann.sends(list.add, { label: "Loaves", counter }),
+    ann.sends(list.add, { label: "Rolls", counter }),
+    ann.presses(button("Star Rolls", list)),
+    ann.lacks(button("Unstar Loaves", list)),
+    ann.presses(button("Unstar Rolls", list)),
+    ann.lacks(button("Unstar Rolls", list)),
+  ];
+});

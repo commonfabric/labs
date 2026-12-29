@@ -6,6 +6,7 @@ use crate::{
     HostResult,
     auth::Auth,
     compile::{CompileConfig, CompileMode},
+    connectors::DailyLimits,
     directory::{CreationPolicy, Directory},
     http,
     lifecycle::{Features, SessionConfig, Sessions},
@@ -29,6 +30,9 @@ pub struct Options {
     pub compile_mode: Option<CompileMode>,
     pub dev_origins: Vec<String>,
     pub dev_reload: bool,
+    /// Replaces the network of this machine in a test of downloads (EFFECT-76).
+    /// No configuration can name one.
+    pub network: Option<std::sync::Arc<dyn commonfabric_core_fetch::Network>>,
 }
 
 /// The stack of every thread of the server that may evaluate a pattern: the
@@ -68,7 +72,11 @@ struct Config {
     #[serde(default)]
     services: BTreeMap<String, services::Service>,
 
-    /// Ignored. `services` takes its place.
+    /// How many paid requests each space sends in a day.
+    #[serde(default)]
+    daily_limits: DailyLimits,
+
+    /// Identifies stored answers. Only `services` configures connectors.
     sinks: Option<serde_json::Value>,
     #[serde(default)]
     release_by_gesture: bool,
@@ -282,14 +290,23 @@ pub async fn serve(
             serde_json::from_slice(&fs::read(file)?)?
         }
     };
+    policy.network = options.network;
     policy.composition = crate::directory::CompositionPolicy {
         release_by_gesture: config.release_by_gesture,
         skip_for_integrity: config.skip_for_integrity,
     };
-    if config.sinks.is_some() {
-        eprintln!("The field \"sinks\" of the configuration has no effect. Use \"services\".");
+    if config.sinks.is_some() && config.services.is_empty() {
+        eprintln!(
+            "The field \"sinks\" of the configuration only identifies stored answers. Use \"services\"."
+        );
     }
-    let services = Arc::new(services::registry(config.services, base, &public)?);
+    let mut services = services::registry(config.services, base, &public)?;
+    services.limit_daily(config.daily_limits);
+    services.set_answers(crate::connectors::answers::Answers::open(
+        &data,
+        config.sinks,
+    )?);
+    let services = Arc::new(services);
     let shutdown = shutdown_signal()?;
     let reload = reload_features(path, auth.sessions())?;
     let signer = auth.deployment.key.clone();

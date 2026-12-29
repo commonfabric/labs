@@ -176,6 +176,7 @@ impl Space {
             evidence: None,
             admitted_at_ms: now,
             random_seed: [0; 32],
+            provenance: None,
         }
     }
 

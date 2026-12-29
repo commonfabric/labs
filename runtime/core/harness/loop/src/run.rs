@@ -43,8 +43,10 @@ use crate::{
     usage,
 };
 
-/// What the model is told at the request after which two remain (AGENT-10).
-const LIMIT_NOTE: &str = "After this request, two model requests remain in this run.";
+/// How the notice begins that the model is sent at the request after which
+/// two remain (AGENT-10).
+const LIMIT_NOTICE: &str = "Host turn budget: two model turns remain after this call, and the run \
+                            fails if they end without your final response. Stop gathering and finish.";
 
 /// How the notice begins that the model is sent after a blank response
 /// (AGENT-17).
@@ -222,7 +224,7 @@ impl RunState {
                 MessageSource::Loop => {
                     for note in &message.parts {
                         match note.content.as_text() {
-                            Some(LIMIT_NOTE) => self.warned = true,
+                            Some(text) if text.starts_with(LIMIT_NOTICE) => self.warned = true,
                             Some(text) if text.starts_with(BLANK_NOTICE) => {
                                 self.blank_noticed_at = Some(self.step);
                             }
@@ -1108,6 +1110,27 @@ impl Run {
             .then_some(LoopTool::Finish)
     }
 
+    /// What the model is told at the request after which two remain. Only a
+    /// run that is offered `submit_result`, and whose result is still to
+    /// come, is told to call it. Its acceptance ends a run that is not also
+    /// offered `finish` and owes no receipt.
+    fn limit_text(&self) -> String {
+        let offered = &self.live.profile().loop_tools;
+        let submit = if !offered.contains(&LoopTool::SubmitResult) || self.state.result.is_some() {
+            ""
+        } else if offered.contains(&LoopTool::Finish)
+            || (self.owed().iter()).any(|owed| matches!(owed, Owed::Receipt { .. }))
+        {
+            " Call submit_result on the next turn."
+        } else {
+            " Call submit_result on the next turn; an accepted result ends the run."
+        };
+        format!(
+            "{LIMIT_NOTICE}{submit} This notice applies only to this user turn; subsequent user \
+             requests have a fresh budget."
+        )
+    }
+
     /// Goes on after a step whose response held no text and no tool call.
     /// The model is told so once in a run, and a second such response fails
     /// the run, as one does that used the last of its model requests
@@ -1266,7 +1289,7 @@ impl Run {
             return Err(Stop::Fail(failure::limit(LimitName::Cost)));
         }
         if !self.state.warned && limits.model_requests - self.state.step == 3 {
-            self.note(LIMIT_NOTE.into())?;
+            self.note(self.limit_text())?;
         }
         self.fit().await?;
         let (attempt, number, started, response) = self.attempts().await?;
@@ -1575,7 +1598,7 @@ impl Run {
             let attempt = AttemptId(format!("{}-s{step}-a{number}", self.flight.run));
             self.model_destination(&attempt)?;
             let started = self.now();
-            let failed = match self.send(&attempt, number, Purpose::Step).await? {
+            let mut failed = match self.send(&attempt, number, Purpose::Step).await? {
                 Ok(mut response)
                     if response.calls.is_empty() && blank(response.text.as_deref()) =>
                 {
@@ -1610,6 +1633,19 @@ impl Run {
             let wait = failed
                 .retry_after_ms
                 .filter(|_| number < allowed && !self.flight.canceled.is_canceled());
+            let left = self.remaining_ms();
+            let wait = wait.filter(|wait| {
+                let fits = *wait < left;
+                if !fits {
+                    failed.message.push_str(&format!(
+                        " The wait before the next attempt is {} seconds, and the run has {} \
+                         seconds left.",
+                        wait.div_ceil(1000),
+                        left / 1000
+                    ));
+                }
+                fits
+            });
             let result = AttemptResult::Failed {
                 class: failed.class.clone(),
                 retried: wait.is_some(),

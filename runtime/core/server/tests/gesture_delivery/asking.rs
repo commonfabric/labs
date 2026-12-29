@@ -68,8 +68,9 @@ async fn a_page_asks_for_the_person_who_opened_it_after_its_creator_left() {
     for (mut page, first) in pages {
         let mut missing = vec!["<one note>", "<two note>", "<three note>"];
         missing.retain(|text| !has_text(&first.rows, text));
+        let limit = std::time::Duration::from_secs(60);
         while !missing.is_empty() {
-            let update = tokio::time::timeout(LONGEST_WAIT, socket::receive(&mut page)).await;
+            let update = tokio::time::timeout(limit, socket::receive(&mut page)).await;
             let Ok(ServerMessage::Frame(frame)) = update else {
                 panic!("The page does not show {missing:?}")
             };
@@ -103,4 +104,60 @@ async fn a_page_asks_for_the_person_who_opened_it_after_its_creator_left() {
     let expected = [of(member, member), of(visitor, 7), of(another, 7)];
     assert_eq!(asked, expected.into());
     assert!(seconds.values().all(|&count| count <= 2), "{seconds:?}");
+}
+
+/// An editor keeps the page on the session queue. Its private answer still
+/// reaches the reader in that queue and when the reader opens the page again.
+#[tokio::test]
+async fn a_page_with_an_editor_asks_for_a_private_answer() {
+    let source = r#"
+import {type Confidential, type CurrentPrincipal, type Default, generateText, pattern, type PatternState, type PerUser, type Text, UI} from "@commonfabric/pattern-language";
+type Private<T> = Confidential<T, readonly [{ type: "https://commonfabric.org/cfc/atom/User"; subject: CurrentPrincipal }]>;
+interface State {
+  body: Default<Text,"abc">;
+  note: PerUser<Private<Default<string,"note">>>;
+}
+export default pattern((s: PatternState<State>) => {
+  const answer = generateText({prompt: s.note});
+  return {[UI]: <main><cf-code-editor $value={s.body}/><p>{answer.result ?? answer.error ?? "waiting"}</p></main>};
+});
+"#;
+    let compiled = compile(source);
+    let dir = tempfile::tempdir().unwrap();
+    let server = serve_demand(dir.path(), source, &compiled, "model").await;
+    let service = tokio::spawn(answer_prompts(
+        server.service,
+        Default::default(),
+        Default::default(),
+    ));
+    let ui = compiled.updated_lock.views.active[&format!("{}.[UI]", compiled.root)];
+    let open = || {
+        socket::connect_view(
+            server.ready.address,
+            7,
+            PlanHash(compiled.plan_hash),
+            1,
+            false,
+            ui,
+        )
+    };
+    let (mut page, first) = open().await;
+    if !has_text(&first.rows, "<note>") {
+        let answer = async {
+            while let ServerMessage::Frame(frame) = socket::receive(&mut page).await {
+                if frame.deltas.iter().any(|d| has_text(&d.delta, "<note>")) {
+                    return;
+                }
+            }
+            panic!("The page closed before the answer arrived");
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(30), answer)
+            .await
+            .unwrap();
+    }
+    let (_, again) = open().await;
+    assert!(has_text(&again.rows, "<note>"));
+    server.ready.stop.send(()).unwrap();
+    server.task.await.unwrap().unwrap();
+    service.abort();
 }

@@ -58,6 +58,10 @@ following space has none in the publisher's.
 - **FOLLOW-2.** The publisher is the principal of the session that sent
   the first `publish` for the lineage, and stays that principal until a
   hand-over (FOLLOW-6). The audience is `everyone` or `members`. With
+  `everyone`, a following space can read the publication even when its
+  owner has no role in the source. This exception to
+  [SPACE-11](21-spaces-and-membership.md#members-and-roles) covers only
+  the publication. With
   `members`, the principals that hold a role of `reader` or higher in the
   source read the publication, and no other principal does.
 - **FOLLOW-3.** A _release_ is one published version, and it is stated by a
@@ -321,10 +325,12 @@ following space has none in the publisher's.
   event changes nothing, in any instance: where one row of one instance
   cannot be migrated, every instance of the lineage stays on the plan it
   ran. The follow's state becomes `refused`, with the class and what a
-  `check` reports (LIFE-67), readable by owners. The same release is not
-  submitted again until an owner sends `apply` or a later release is
-  staged. Nothing about the refusal is sent to the source or the
-  publisher.
+  `check` reports (LIFE-67), readable by owners. The space records which
+  version of the comparison refused it. The same release is not submitted
+  again until an owner sends `apply`, a later release is staged, or the server
+  has a later version of the comparison. The core raises that version in a
+  change that can accept a release which was refused before. Nothing about the
+  refusal is sent to the source or the publisher.
 - **FOLLOW-25.** The verb `apply` takes a lineage and a release number. It
   is admitted from an owner, with or without a follow. It installs the
   staged release as that owner's own upgrade: the owner is the acting
@@ -458,9 +464,8 @@ rows is computed, recorded, and shown, and none of it is held back.
 
 Whatever names a pattern names it by one of three things: a permanent
 identifier of the lineage, the space's own record, or the hash of a plan.
-The first two carry through every upgrade. The third carries through a
-recompilation of the same bundle (LABEL-126), and otherwise only by a
-statement.
+The first two carry through every upgrade. An endorsement by hash stays
+with that plan (FOLLOW-38).
 
 - **FOLLOW-36.** What is kept by identifier or in the space's record
   carries through an upgrade under a follow as it does through an owner's
@@ -477,29 +482,14 @@ statement.
   | A member's role, an invitation, a redemption, a delegation, a consumed claim, and an egress record | Principals and the space | Untouched. None names a plan | [LABEL-52](08-labels-and-policy.md#grants-and-revocation), at each use |
   | A rule that keeps its identifier | The rule's identifier | Yes, with whoever installed it, or the follow (FOLLOW-34) | VIEW-67, at each firing |
 
-- **FOLLOW-37.** A statement that names a plan by its hash, such as an
-  endorsement ([CLIENT-70](09-client-and-rendering.md#trusted-actions))
-  and a trust statement
-  ([PLAN-59](03-compiler-and-plan.md#plan-identity)), carries through a
-  recompilation as [LABEL-126](08-labels-and-policy.md#observations) says,
-  and to any other successor only as
-  [LABEL-97](08-labels-and-policy.md#observations) says. A release
-  statement is a succession statement from the plan of the release before
-  to its own, signed by the publisher. It links for a statement whose
-  issuer named the publisher for successions. It also links for a
-  statement that an owner of the following space issued in that space,
-  from the time a follow of the lineage names the publisher, for the
-  releases installed while that follow holds. It never links for a
-  statement of any other principal: a follow speaks for the space's owners
-  and for nobody else.
-- **FOLLOW-38.** Three things do not carry. Evidence of a gesture made
-  against the plan replaced is refused after the cutover
+- **FOLLOW-38.** Evidence of a gesture made against the replaced plan
+  is refused after the cutover
   ([CLIENT-66](09-client-and-rendering.md#trusted-actions)), because the
-  person reviewed the earlier surface. A statement by hash whose issuer
-  named nobody for successions holds for its plan and those that a
-  recompilation of the same bundle put in its place (LABEL-126), until its
-  issuer signs another. And no statement carries across two lineages
-  except by a replacement map (FOLLOW-58).
+  person reviewed the earlier surface. An endorsement covers the plan it
+  names by hash. A release and a replacement map confer no endorsement.
+  [LABEL-126](08-labels-and-policy.md#observations) specifies how an
+  endorsement extends to recompilations of the same bundle. The runtime
+  does not yet implement that extension.
 
 ### Across spaces and servers
 
@@ -558,7 +548,9 @@ statement.
   ones and the follow's installed number, in the monotone plane, is the
   later one ([SERVER-48](11-server-host.md)). The server then installs
   again, in order, each release up to the installed number, whatever the
-  mode: the record of the owner's `apply` was kept as well.
+  mode: the record of the owner's `apply` was kept as well. Where a record
+  names a plan that the server had compiled from the release before (LIFE-90),
+  the server installs that plan first. It keeps such plans for this.
 - **FOLLOW-47.** An owner who finds a release harmful has these, in order
   of reach. A hold delays every release. The mode `review` installs none
   without an owner. `unfollow` stops every later one. To run earlier
@@ -589,8 +581,8 @@ pattern to the other.
   deprecation installs nothing. With or without one it makes no instance,
   moves no row, and suspends no follow: the deprecated lineage goes on
   running and goes on taking releases.
-- **FOLLOW-50.** Without a replacement map, nothing of FOLLOW-36 or
-  FOLLOW-37 carries to the pattern a deprecation points to. An owner
+- **FOLLOW-50.** Without a replacement map, nothing of FOLLOW-36
+  carries to the pattern a deprecation points to. An owner
   installs it and binds its inputs as for any new pattern.
 - **FOLLOW-56.** A deprecation may hold a _replacement map_. The owner
   ruled that this statement is wanted. The map names the replacement's
@@ -622,7 +614,12 @@ pattern to the other.
   | Granted for the deprecated lineage | Holds for the replacement | Check |
   | --- | --- | --- |
   | A delegation's scope that names a verb | It admits the paired verb, and no verb without a pair | [IDENT-14](22-identity-and-delegation.md#acting-for-a-principal), at each use |
-  | A statement that names a plan by its hash | The deprecation is a succession statement from the plan of the deprecated lineage's newest release to the plan of the replacement's release it names, with the limits of FOLLOW-37 | [LABEL-97](08-labels-and-policy.md#observations), behind `successor_trust` |
+
+  The space may run a plan that its server compiled from that newest release
+  (LIFE-99). The map then takes effect in the same way, and the link still
+  starts at the release's plan. A space that has not installed the newest
+  release installs it first, also if its server's plan is the same as that
+  release's.
 
   A binding of an input, a consumer of an export, a name, and a stored
   pattern reference belong to an instance or name a plan of the
@@ -668,7 +665,7 @@ claim that a follower is safe from a publisher it chose to follow.
 | Threat | What limits it | What remains |
 | --- | --- | --- |
 | A publisher turns hostile, or its key is taken | A release cannot loosen a label or break a consumer (LIFE-12). It binds no input, changes no member, and writes with no principal's integrity (FOLLOW-28, FOLLOW-34). Each release's difference in reach is recorded and shown (FOLLOW-33). A hold, `review`, `unfollow`, and FOLLOW-47. A hand-over suspends every follow (FOLLOW-12) | By the owner's ruling a release is installed whole, so a publisher is trusted for the lineage's code as an owner is. New handlers, views, verbs that admit senders, rules, and more fields into a sink all run at a follower's first occasion after the hold |
-| A release reads or sends more | A new input has no binding until an owner makes one (FOLLOW-34). A sink's ceiling and recipient are checked at every request ([EFFECT-2](10-effects-and-agents.md)). The difference is recorded and shown (FOLLOW-33) | A release may send more fields to a sink, and use another service of the deployment, within the sink's ceiling |
+| A release reads or sends more | A new input has no binding until an owner makes one (FOLLOW-34). Each request is checked against what the person may send to the sink ([EFFECT-2](10-effects-and-agents.md)). The difference is recorded and shown (FOLLOW-33) | A release may send more of the fields the person can read to a sink, and use another service of the deployment |
 | A principal replays, races, or withholds the occasion | No principal sends the event. One ingress identifier for each follow, release, and revision staged against (FOLLOW-21). Any occasion serves, an owner's included | A release is installed no sooner than a space's next occasion |
 | A server forges an upgrade record | A record admits nothing: the release statement is the publisher's and the follow is the owner's (FOLLOW-29). The inspector checks both (FOLLOW-30) | A server is trusted for the spaces it holds, here as for every event in their logs. Forgery by the holding server is found afterward and not prevented |
 | The source's server forges, reorders, or hides a release | Statements are signed by the publisher and chained by digest (FOLLOW-3, FOLLOW-8). `conflict` (FOLLOW-20) | It can withhold the newest releases, which a follower cannot tell from none being published |
@@ -677,7 +674,7 @@ claim that a follower is safe from a publisher it chose to follow.
 | Following tells the publisher who follows | FOLLOW-7, FOLLOW-43 | The source's operator sees which servers, and for `members` which principals, read a publication |
 | An owner records a follow and is then removed | Any owner withdraws or replaces a follow, the surface that removes an owner shows the follows that owner recorded, and the removed principal gets nothing from it (FOLLOW-12, FOLLOW-28) | By the owner's ruling the follow goes on. A publisher that a removed owner chose installs releases until another owner withdraws the follow |
 | A member brings in a pattern whose publisher is hostile, under a standing follow | Only an owner records a standing follow (FOLLOW-55). `unfollow` of the lineage. What DATA-72 lets a member bring in | Later releases of that pattern are installed with no owner having seen its publisher |
-| A publisher maps the grants of a trusted pattern onto another pattern | Only the followed publisher's map takes effect with no owner, and that publisher could put the same code in a release (FOLLOW-57). What passes is the table of FOLLOW-58 | An owner's statement and a delegated verb of one pattern hold for a pattern the owner has not seen |
+| A publisher maps the grants of a trusted pattern onto another pattern | Only the followed publisher's map takes effect with no owner, and that publisher could put the same code in a release (FOLLOW-57). What passes is the table of FOLLOW-58 | A delegated verb of one pattern can hold for a pattern the owner has not seen |
 | An operator wakes spaces to force a release | A wake is an occasion and installs only what the space's own follow admits (FOLLOW-54) | An operator decides when the cost of a wake is paid, as it decides when a server restarts |
 | An agent hands a space to a publisher | The agent's delegation has to hold the `owner` role and the verb `follow` in its scope (IDENT-14). The follow records the delegate (FOLLOW-9), shows in the `follows` view, and is withdrawn by any owner | By the owner's ruling an agent with that scope makes a space follow any publisher, whose releases are then installed whole. An agent with the `owner` role in scope can also `save` and `apply`, as LIFE-59 lets it. Tying the follow to what the person asked for is not specified |
 | A revoked device publishes | `publish` needs a session, which a revoked chain does not open (IDENT-20) | A release published before the revocation stands until the publisher retracts it |
@@ -689,7 +686,7 @@ claim that a follower is safe from a publisher it chose to follow.
 | Whoever opens an instance first commits its update, as themself, with no check that they may | FOLLOW-21, FOLLOW-27, FOLLOW-30 | T-FOLLOW-6, T-FOLLOW-7 | F-031, F-032 |
 | A principal who may read and not write opens an instance, and it stays on old code for them alone | FOLLOW-21: the server submits the event | T-FOLLOW-6 | F-033 |
 | An instance nobody opens is never updated, while one beside it is | LIFE-15, FOLLOW-15, FOLLOW-23, FOLLOW-54 | T-FOLLOW-5 | F-021, F-022, F-023 |
-| An update gives its successor the predecessor's write authority over every instance in the space, whoever made the update | FOLLOW-28, FOLLOW-37, LIFE-59 | T-FOLLOW-7, T-FOLLOW-10 | F-041, F-042 |
+| An update gives its successor the predecessor's write authority over every instance in the space, whoever made the update | FOLLOW-28, LIFE-59 | T-FOLLOW-7, T-FOLLOW-10 | F-041, F-042 |
 | A field an update adds is owned by whoever updates or writes first | FOLLOW-28, LIFE-6 | T-FOLLOW-7 | F-034 |
 | An automatic update is checked against nothing, and a changed contract reaches every reader | FOLLOW-24, LIFE-12 | T-FOLLOW-8 | F-011 |
 | An update that the stored data cannot pass is offered again at every open, and the instance never opens | FOLLOW-18, FOLLOW-24 | T-FOLLOW-8 | F-051, F-052 |
@@ -699,7 +696,7 @@ claim that a follower is safe from a publisher it chose to follow.
 | A refused update looks the same as an instance that follows | FOLLOW-24, FOLLOW-51 | T-FOLLOW-8 | F-053 |
 | State is lost because an update moved a key, and the schema check passed | LIFE-1 to LIFE-5, LIFE-11 | T-LIFE-1, T-LIFE-4 | F-081, F-082, F-083 |
 | A failed swap leaves the old code running under a record that names the new | FOLLOW-26, LIFE-13 | T-FOLLOW-13 | F-091 |
-| Trust keyed by a code hash is re-pointed by nothing when the code changes, or is carried by a rule the owner never saw | FOLLOW-37, FOLLOW-38, FOLLOW-10 | T-FOLLOW-10 | F-043 |
+| A release confers an endorsement of a plan that the issuer never saw | FOLLOW-38 | T-FOLLOW-10 | F-043 |
 | A pattern from another space is followed only where its schemas are byte-equal, so it can never change | FOLLOW-24, FOLLOW-31 to FOLLOW-34 | T-FOLLOW-8, T-FOLLOW-9 | F-012 |
 | A later version changes what a pattern sends or admits, and nothing computes, records, or shows the change, and no time is left for an owner to act | FOLLOW-22, FOLLOW-31, FOLLOW-33, FOLLOW-34 | T-FOLLOW-8, T-FOLLOW-9 | F-044 |
 | A pattern is replaced by another, and every grant made for it has to be made again by hand | FOLLOW-56 to FOLLOW-58 | T-FOLLOW-15 | F-102 |
@@ -804,7 +801,8 @@ claim that a follower is safe from a publisher it chose to follow.
   on a branch changes the branch alone. A release that one instance's row
   cannot pass is refused: every instance runs the earlier plan, the state
   is `refused` with the class, the source's log is unchanged, and the
-  release is not submitted again on the next ten occasions. After the
+  release is not submitted again on the next ten occasions. A server with
+  a later version of the comparison submits it once more. After the
   row is corrected, an owner's `apply` of the same release runs the
   upgrade and commits, and does not return the recorded refusal. In a
   second run, a later release that the row passes is installed
@@ -829,13 +827,9 @@ claim that a follower is safe from a publisher it chose to follow.
   consumer's contract was refused, a delegation whose scope names a verb
   by lineage and name still admits it and does not admit a new verb, and
   a stored pattern reference with the earlier hash makes an instance of
-  the new plan. With `successor_trust` on, an endorsement that an owner
-  issued in the space holds for the release installed under the follow,
-  one that names the publisher for successions holds, and one by a third
-  principal that names nobody does not. With it off, none holds until a
-  statement names the new hash. Evidence signed against the earlier plan
-  is refused after the cutover. After `unfollow`, a later release's
-  statement links nothing (FOLLOW-36 to FOLLOW-38).
+  the new plan. An endorsement for the earlier plan does not cover the
+  new hash. Evidence signed against the earlier plan is refused after
+  the cutover (FOLLOW-36, FOLLOW-38).
 - **T-FOLLOW-11. Two servers.** Two processes with a socket between them
   and a stated delay. A release published on the first is staged on the
   second within the delay plus a stated bound while a following space is
@@ -871,18 +865,18 @@ claim that a follower is safe from a publisher it chose to follow.
 - **T-FOLLOW-15. Deprecation and replacement.** After a deprecation with
   a pointer and no map, the `follows` view shows the note and the pointer
   to owners and to no `writer`, the lineage still runs and takes a later
-  release, the space holds no plan of the lineage pointed to, and a
-  statement that names a plan of each lineage links nothing. After a
+  release, and the space holds no plan of the lineage pointed to. After a
   deprecation with a replacement map that the followed publisher signed,
   one event installs the replacement's lineage and records a follow of it
   with the first follow's issuer. A delegation whose scope names a verb admits the
-  paired verb and no verb without a pair. With `successor_trust` on, an
-  owner's endorsement of the deprecated plan holds for the replacement's
-  plan and a third principal's does not, and with it off neither holds.
+  paired verb and no verb without a pair. An endorsement of the
+  deprecated plan does not cover the replacement.
   No instance is made or moved, no row changes, no input is bound, and
   the deprecated lineage takes a later release. A map that names another
   publisher's publication, and any map under the mode `review`, changes
-  nothing until an owner's `apply`. `deprecate` refuses a map with an
+  nothing until an owner's `apply`. A space whose server compiled the newest
+  release again takes the map too, and again after a restore from a backup.
+  `deprecate` refuses a map with an
   identifier that neither plan declares (FOLLOW-49, FOLLOW-50, FOLLOW-56
   to FOLLOW-58).
 - **T-FOLLOW-16. Surfaces.** Each verb and view of FOLLOW-51 and
@@ -898,8 +892,8 @@ claim that a follower is safe from a publisher it chose to follow.
   upgrade this module admits, its refusals, the succession, and the
   revision the event's condition names.
 - [Labels and policy](08-labels-and-policy.md) holds the monotone plane,
-  the acting principal of an event no session sent (LABEL-99), and
-  succession statements (LABEL-97).
+  the acting principal of an event no session sent (LABEL-99), and the
+  rule for recompiling a bundle (LABEL-126).
 - [Data model](05-data-model.md) defines a pattern reference and its home.
 - [Effects and agents](10-effects-and-agents.md) and
   [Queries, views, and rules](07-queries-views-and-rules.md) define the
@@ -920,11 +914,7 @@ claim that a follower is safe from a publisher it chose to follow.
 Every row is also in
 [the tables of module 08](08-labels-and-policy.md#rulings-needed). A row
 the owner ruled is built as ruled and is still filed with the CFC
-specification. Every other row is built as proposed and marked. The only
-relaxation among them is LABEL-97, which stays behind `successor_trust`
-until it is ruled, and the link a replacement map makes between two
-lineages is part of it. The owner ruled that the setting is removed when
-LABEL-97 is ruled, so that no deployment decides it a second time.
+specification. Every other row is built as proposed and marked.
 
 ### Ruled by the owner
 
@@ -936,15 +926,13 @@ LABEL-97 is ruled, so that no deployment decides it a second time.
 | Who records a follow | FOLLOW-10: any session of an owner, an agent's and the command line's included, with no evidence of a gesture | A reviewed action that only a person's gesture admits |
 | Lineages that arrive by a pattern reference | FOLLOW-55: an owner may record once that each follows the publisher its home names | Each needs an owner's own `follow` |
 | The installer of a rule that a release adds | FOLLOW-34: the follow, and after `unfollow` the owner who withdrew it | The follow's issuer, so the rule stops when that principal leaves while the follow goes on |
-| A statement that passes grants to a replacement pattern | FOLLOW-56 to FOLLOW-58: a replacement map. The followed publisher's own map takes effect as a release does, and it passes verbs in a delegation's scope and statements by hash. No instance and no row moves | Nothing carries across two lineages. Every map waits for an owner. Bindings of inputs and consumers pass too |
-| The setting `successor_trust` | It is removed when LABEL-97 is ruled | It stays, so that an operator can turn the rule off for a deployment |
+| A statement that passes grants to a replacement pattern | FOLLOW-56 to FOLLOW-58: a replacement map. The followed publisher's own map takes effect as a release does, and it passes verbs in a delegation's scope. No instance and no row moves | Nothing carries across two lineages. Every map waits for an owner. Bindings of inputs and consumers pass too |
 
 ### Open
 
 | Item | Proposed here | Alternatives |
 | --- | --- | --- |
 | What a follow conveys | FOLLOW-28: the admission of one kind of event, and no integrity | The issuer's integrity for what the upgrade writes |
-| A release statement as a succession statement, and a follow as naming who states successions | FOLLOW-37, LABEL-97 | Every statement by hash is issued again for every release |
 | Who reads a publication and its material | FOLLOW-7: the audience the publisher declared | Whoever may receive the plan in the source (LABEL-96) |
 | What a follower's read tells the source | FOLLOW-43, under the ruling that a subscription across spaces is a flow to the source | A read that names the following space, so a publisher can count followers |
 

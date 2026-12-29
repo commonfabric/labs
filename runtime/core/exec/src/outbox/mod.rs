@@ -28,14 +28,14 @@ use commonfabric_core_store::{
 
 use crate::{
     cfc::reader_fact,
-    roles::{Role, SpaceRoles, role},
+    roles::{Role, SpaceMembers, SpaceRoles, role},
 };
 
 pub use commonfabric_core_store::outbox::{
     Failure, OutboxResponse, RequestId, ResponseEvent, SinkId, State,
 };
 
-/// An installed destination. A different endpoint needs a different ID.
+/// An installed service. Its name, kind and response headers determine its ID.
 #[derive(Clone, Debug)]
 pub struct SinkSpec {
     pub sink_id: SinkId,
@@ -64,6 +64,15 @@ impl SinkSpec {
     pub fn serves(&self, roles: &SpaceRoles) -> bool {
         self.recipient == Recipient::Service || roles.everyone_reads()
     }
+}
+
+/// What is known of a person whose access decides what a request can carry.
+/// A page asks with the same facts, so it shows no request as pending that is
+/// refused later.
+pub fn sender_facts(space: Option<[u8; 32]>, roles: &SpaceRoles, person: PrincipalId) -> Vec<Atom> {
+    let name = MlDsa65Did::from_digest(person.0).to_string();
+    let reader = space.and_then(|space| reader_fact(space, &name, role(person, roles)));
+    [Atom::User(name)].into_iter().chain(reader).collect()
 }
 
 /// Whether somebody may send a request, and what it may carry.
@@ -111,11 +120,7 @@ impl<'a> Senders<'a> {
         value: &TimedLabel,
         now_ms: i64,
     ) -> bool {
-        let name = MlDsa65Did::from_digest(person.0).to_string();
-        let mut facts = vec![Atom::User(name.clone())];
-        if let Some(space) = self.space {
-            facts.extend(reader_fact(space, &name, role(person, &self.roles)));
-        }
+        let facts = sender_facts(self.space, &self.roles, person);
         let now = u64::try_from(now_ms / 1000).unwrap_or(0);
         let person = make_principal(now, &facts);
         let asking = Clearance::new(&person, &[], self.labels.position());
@@ -123,7 +128,7 @@ impl<'a> Senders<'a> {
     }
 }
 
-/// A verified effect site's inputs. Both classes belong to the event's space.
+/// A verified effect site's inputs. The request label belongs to the event's space.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct OutboxRequest {
     pub sink_id: SinkId,
@@ -143,12 +148,10 @@ pub struct OutboxRequest {
     pub response_target: EventTarget,
 }
 
-impl OutboxRequest {
-    /// Whether a page or a rule reads the answer from the row that asks. Exactly
-    /// those who may read the request read it, and nothing else is written.
-    fn of_page(&self, repeatable: bool) -> bool {
-        repeatable && self.response_target.owning_row.is_some()
-    }
+/// A page or a rule reads the answer from the row that asks. Exactly those
+/// who may read the request read the answer, and nothing else is written.
+pub fn page_request(repeatable: bool, owning_row: Option<&[u8; 32]>) -> bool {
+    repeatable && owning_row.is_some()
 }
 
 /// Uses the same DATA-17 cause as the allocation at this effect site.
@@ -241,7 +244,8 @@ impl OutboxCheck<'_> {
                     invalid.set(true);
                     break;
                 };
-                let of_page = request.of_page(sink.repeatable);
+                let of_page =
+                    page_request(sink.repeatable, request.response_target.owning_row.as_ref());
                 if !senders.admits(request.person, of_page)
                     || !senders.may_send(sink, request.person, &value, event.admitted_at_ms)
                 {
@@ -286,7 +290,11 @@ impl OutboxCheck<'_> {
             if let Some(other) = options.check.as_deref_mut() {
                 other.check(event, view, overlay)?;
             }
-            bindings.borrow_mut().extend(staged.take());
+            let actor = PrincipalId(event.principal);
+            let requests = staged.take();
+            if !requests.is_empty() {
+                bindings.borrow_mut().push((event.ingress, actor, requests));
+            }
             Ok(())
         };
         let plane = options.write_plane.take();
@@ -303,8 +311,15 @@ impl OutboxCheck<'_> {
                     } else if !records.is_empty() {
                         return Err(Error::Format("Missing plane writer"));
                     }
-                    for (key, time, repeatable, binding) in committed.take() {
-                        bind(writer, batch, key, time, repeatable, &binding)?;
+                    for (ingress, actor, requests) in committed.take() {
+                        // The sequencer can refuse a checked event when the
+                        // batch exceeds its page bound.
+                        if writer.applied_batch(ingress, actor)?.is_none() {
+                            continue;
+                        }
+                        for (key, time, repeatable, binding) in requests {
+                            bind(writer, batch, key, time, repeatable, &binding)?;
+                        }
                     }
                     Ok(())
                 })),
@@ -338,7 +353,7 @@ impl OutboxCheck<'_> {
             return Err(Failure::Digest);
         }
         let mut senders = Senders::new(self.sinks, store).map_err(|_| Failure::Denied)?;
-        let of_page = request.repeatable && request.binding.owning_row.is_some();
+        let of_page = page_request(request.repeatable, request.binding.owning_row.as_ref());
         let admitted = senders.admits(request.principal, of_page);
         if !of_page && !admitted {
             return Err(Failure::Canceled);
@@ -350,6 +365,9 @@ impl OutboxCheck<'_> {
             _ => Failure::Destination,
         };
         let sink = senders.sink(&request.sink_id).ok_or(gone)?;
+        if of_page && !sink.repeatable {
+            return Err(gone);
+        }
         // The service may have done what an earlier attempt asked for.
         if request.state == State::Pending && request.attempt > 0 && !sink.idempotent {
             return Err(Failure::Destination);
@@ -357,13 +375,12 @@ impl OutboxCheck<'_> {
         let value = senders.labels.label(request.request_label).cloned();
         let value = value.ok_or(Failure::Denied)?;
         // The person can lose access while the request waits, and a limit in time
-        // can end. The page of a request that was never sent can ask again for
-        // somebody else, because its row goes with the canceled request.
+        // can end. A page can then ask again for somebody else, because the row of
+        // its request goes with the canceled request.
         if !admitted || !senders.may_send(sink, request.principal, &value, now_ms) {
-            return Err(if of_page && request.attempt == 0 {
-                Failure::Canceled
-            } else {
-                Failure::Denied
+            return Err(match of_page {
+                true => Failure::Canceled,
+                false => Failure::Denied,
             });
         }
         Ok(sink)

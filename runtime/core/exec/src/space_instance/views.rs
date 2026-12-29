@@ -9,9 +9,8 @@ use crate::roles::SpaceRoles;
 /// Resolves the stronger of the two entries under one relation lock.
 /// RULING-PENDING(SPACE-11). RULING-PENDING(SPACE-12).
 /// RULING-PENDING(SPACE-14). RULING-PENDING(SPACE-15).
-pub fn role(members: &Members, principal: PrincipalId, sender_role_enabled: bool) -> Option<Role> {
+pub fn role(members: &Members, principal: PrincipalId) -> Option<Role> {
     crate::roles::role(principal, &SpaceRoles::new(members))
-        .filter(|&r| r != Role::Sender || sender_role_enabled)
 }
 
 /// Message classes grouped by the minimum role in SPACE-10.
@@ -31,17 +30,9 @@ pub enum SpaceMessageKind {
 }
 
 /// Checks message admission. Reads and writes still require label checks.
-/// RULING-PENDING(SPACE-10).
-pub fn admits_message(
-    role: Option<Role>,
-    kind: SpaceMessageKind,
-    sender_role_enabled: bool,
-) -> bool {
+pub fn admits_message(role: Option<Role>, kind: SpaceMessageKind) -> bool {
     use SpaceMessageKind::*;
     let Some(role) = role else { return false };
-    if role == Role::Sender && !sender_role_enabled {
-        return false;
-    }
     match kind {
         Open | DescribeVerbs | SendEvent | ReadOwnOutcome | ReadNamedRow | Me => true,
         Subscribe | Read => role.can_read(),
@@ -112,17 +103,12 @@ impl SpaceInstance {
 
     /// Returns the fixed lineage and creation metadata to readers.
     pub fn space(&self, actor: PrincipalId) -> Result<Space, ReasonClass> {
-        if !self.require_role(actor)?.can_read() {
-            return Err(ReasonClass::Policy);
-        }
+        self.require(actor, Role::Reader)?;
         Ok(self.metadata)
     }
 
     pub(super) fn owner(&self, actor: PrincipalId) -> Result<(), ReasonClass> {
-        if !self.require_role(actor)?.is_owner() {
-            return Err(ReasonClass::Policy);
-        }
-        Ok(())
+        self.require(actor, Role::Owner).map(|_| ())
     }
 
     /// Returns all live entries ordered by their most recent change.

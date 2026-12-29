@@ -15,7 +15,11 @@ import { EngineSession } from "./engine.ts";
 import { baselineMode } from "../protocol/binary.ts";
 import { decodeOutcomeQuery } from "../protocol/codec.ts";
 import { encodePresence } from "../protocol/presence.ts";
-import { bindSigningSocket, WebSocketRowTransport } from "../host/transport.ts";
+import {
+  bindSigningSocket,
+  holdsWrites,
+  WebSocketRowTransport,
+} from "../host/transport.ts";
 import { parseDid, SigningKey } from "../identity/mod.ts";
 import {
   type Bytes,
@@ -26,6 +30,7 @@ import {
   encodeDescription,
   encodeMessage,
   encodeResolution,
+  eventProvenance,
   FrameWriter,
 } from "../protocol/mod.ts";
 import { decodeSigned, spaceDigest, verify } from "../trusted/interaction.ts";
@@ -114,12 +119,18 @@ async function runServer(
 }
 
 /** Opens the principal's own space on a device socket. */
-function signedDirectory(socket: WebSocket, key: SigningKey, shared = false) {
+function signedDirectory(
+  socket: WebSocket,
+  key: SigningKey,
+  shared = false,
+  offers?: readonly string[],
+) {
   const binding = { sessionSlot: 0, sessionAnchor: new Uint8Array(32) };
   bindSigningSocket(
     socket,
     {
       kind: "welcome",
+      offers,
       principal: key.did,
       expires: 60000n,
       renewalNonce: new Uint8Array(16),
@@ -142,7 +153,7 @@ function signedDirectory(socket: WebSocket, key: SigningKey, shared = false) {
 }
 
 /** Lets a test choose the delivery order across two spaces on one session. */
-function directoryPair(shared = false) {
+function directoryPair(shared = false, offers?: readonly string[]) {
   const sent: Bytes[] = [];
   const socket = Object.assign(new EventTarget(), {
     url: "wss://home.test/ws",
@@ -161,6 +172,7 @@ function directoryPair(shared = false) {
     socket,
     key,
     shared,
+    offers,
   );
   socket.addEventListener("close", (event) => socket.onclose?.(event));
   socket.addEventListener("message", (event) => socket.onmessage?.(event));
@@ -300,7 +312,11 @@ describe("EngineSession", () => {
             .toBeUndefined();
         }
         expect(engine!.takeFirst({ ...ui, view: 2 }, () => {})).toBeUndefined();
-        const first = engine!.takeFirst(ui, () => {})!;
+        // The opening view carries its changes, which a page draws at once.
+        const first = engine!.takeFirst(
+          { ...ui, includeChanges: true },
+          () => {},
+        )!;
         expect((await first.screen).requestId).toBe(first.view.nextRequest());
         expect(sent).toHaveLength(0);
         expect(engine!.nextRequest()).toBe(4);
@@ -380,6 +396,110 @@ describe("EngineSession", () => {
       }
       await home.close();
     }
+  });
+
+  it("leaves the proposal panel's subscription with the directory", async () => {
+    const { home, engine } = directoryPair(true);
+    const response = {
+      kind: "first" as const,
+      seq: 1n,
+      requestId: 1,
+      subId: 0x7fff_fff0,
+      positions: { space: 1n, generation: 1n },
+      rows: empty,
+      supportRows: empty,
+      plans: empty,
+      identifiers: empty,
+      labels: empty,
+    };
+    expect(engine!.receive(response, encodeMessage(response))).toBe(response);
+    await home.close();
+  });
+
+  it("shares the space for 256 subscriptions across mounted pages", async () => {
+    const { home, engine } = directoryPair(true);
+    const a = engine!.mount();
+    const b = engine!.mount();
+    const parts = Array.from({ length: 254 }, () => a.nextPart());
+    expect(new Set(parts).size).toBe(254);
+    expect(b.nextPart()).toBeUndefined();
+    a.forget(parts[0]!);
+    expect(b.nextPart()).toBeGreaterThan(parts.at(-1)!);
+    await home.close();
+  });
+
+  it("delivers a part and its page together, apart from other mounts", async () => {
+    const { home, engine, socket, deliver, sent } = directoryPair(true);
+    const page = engine!.mount();
+    const other = engine!.mount();
+    const part = page.nextPart()!;
+    const transport = new WebSocketRowTransport();
+    transport.connect(socket, page);
+    const received: number[][] = [];
+    transport.listen({
+      connected() {},
+      receive(bytes) {
+        const message = decodeServerMessage(bytes);
+        if (message.kind === "frame") {
+          received.push(message.deltas.map((d) => d.subId));
+        }
+        if (message.kind === "first") received.push([message.subId]);
+      },
+      fail(error) {
+        throw error;
+      },
+    });
+    const requestId = page.nextRequest();
+    transport.send(
+      encodeMessage({
+        ...sub,
+        kind: "subscribe",
+        subId: part,
+        view: 0,
+        page: "private",
+        requestId,
+        heldPlanHashes: [],
+      }),
+    );
+    expect(decodeClientMessage(sent[0])).toMatchObject({
+      page: "private",
+      view: 0,
+      subId: part,
+    });
+    const positions = { space: 1n, generation: 1n };
+    const dictionaries = { plans: empty, identifiers: empty, labels: empty };
+    deliver(
+      encodeMessage({
+        ...dictionaries,
+        kind: "first",
+        seq: 1n,
+        requestId,
+        subId: part,
+        positions,
+        rows: empty,
+        supportRows: empty,
+      }),
+    );
+    deliver(
+      encodeMessage({
+        ...dictionaries,
+        kind: "frame",
+        seq: 2n,
+        outcomes: [],
+        deltas: [page.subId, part, other.subId].map((subId) => ({
+          subId,
+          positions,
+          delta: empty,
+        })),
+      }),
+    );
+    expect(received).toEqual([[part], [page.subId, part]]);
+    transport.close();
+    expect(sent.slice(1).map((bytes) => decodeClientMessage(bytes))).toEqual([
+      { kind: "unsubscribe", subId: page.subId },
+      { kind: "unsubscribe", subId: part },
+    ]);
+    await home.close();
   });
 
   it("keeps the wire sequence and replacement mode across directory reads", async () => {
@@ -589,6 +709,45 @@ describe("EngineSession", () => {
     await next.home.close();
   });
 
+  it("holds an event until it knows the key of the event's space", async () => {
+    const { home, engine, sent, deliver, socket, targetKey } = directoryPair(
+      true,
+    );
+    const transport = new WebSocketRowTransport();
+    transport.connect(socket, engine!.mount());
+    transport.listen({
+      connected() {},
+      receive() {},
+      fail(error) {
+        throw error;
+      },
+    });
+    const space = parseDid(targetKey.did)!.toHex();
+    const event = home.event(1, empty, undefined, {
+      instance: sub.instance,
+      planHash: plan,
+    });
+    expect(transport.send(encodeMessage({ ...event, space }))).toBe(true);
+    expect(transport.send(encodeMessage({
+      ...event,
+      space,
+      clientEventId: "ab".repeat(32),
+    }))).toBe(true);
+    // Only the question for the key has left the page.
+    expect([sent.length, holdsWrites(socket)]).toEqual([1, true]);
+    deliver(encodeResolution({
+      kind: "resolved",
+      requestId: decodeResolution(sent[0]).requestId,
+      seq: 1n,
+      spaceKey: targetKey.publicKey,
+      result: { kind: "notFound" },
+    }));
+    await new Promise((resolve) => setTimeout(resolve));
+    expect([sent.length, holdsWrites(socket)]).toEqual([3, false]);
+    transport.close();
+    await home.close();
+  });
+
   it("names the limit that an opening view reached", async () => {
     const { home, engine, sent, deliver } = directoryPair(true);
     const opening = engine!.mount();
@@ -606,6 +765,52 @@ describe("EngineSession", () => {
     }));
     await expect(ready).rejects.toThrow("reached the limit “rows” (65536)");
     await home.close();
+  });
+
+  it("hands shared texts to each view that shows one of them", async () => {
+    const { target, engine, deliver } = directoryPair(true);
+    const views = [0, 1, 2].map(() => {
+      const view = engine!.mount();
+      const received: Bytes[] = [];
+      view.listen((bytes) => received.push(bytes));
+      return { view, received };
+    });
+    const editor = (view: number, mount: number) => ({
+      subId: views[view].view.subId,
+      view: 1,
+      hole: 0,
+      at: {
+        space: sub.space,
+        instance: sub.instance,
+        path: [],
+        planHash: plan,
+        template: 0,
+        mount,
+      },
+    });
+    const texts = (seq: bigint) =>
+      encodeMessage({
+        kind: "editors",
+        seq,
+        updates: [
+          {
+            update: { kind: "snapshot", version: 0n, text: "Milk" },
+            editors: [editor(0, 1), editor(1, 1)],
+          },
+          {
+            update: { kind: "presence", admitted: true, peers: [] },
+            editors: [editor(0, 1), editor(0, 2)],
+          },
+        ],
+      });
+    deliver(texts(1n));
+    expect(views.map(({ received }) => received))
+      .toEqual([[texts(1n)], [texts(1n)], []]);
+    // A text for a view that is gone reaches the others.
+    views[0].view.close();
+    deliver(texts(2n));
+    expect(views.map(({ received }) => received.length)).toEqual([1, 2, 0]);
+    await target.close();
   });
 
   it("isolates presence from opening and failed views", async () => {
@@ -839,6 +1044,39 @@ describe("RowDriver", () => {
         ]);
         await target.close();
       });
+
+      for (const offered of [false, true]) {
+        const action = offered ? "signs" : "omits";
+        it(`${action} the statement when the server ${offered ? "offers" : "lacks"} event provenance`, async () => {
+          const { home, sent, deliver } = directoryPair(
+            false,
+            offered ? [eventProvenance] : [],
+          );
+          const clientEventId = "ac".repeat(32);
+          const empty = new Uint8Array();
+          const event = home.event(1, empty, clientEventId, {
+            instance: "11".repeat(32),
+            planHash: "22".repeat(32),
+          });
+          const statement = new Uint8Array(25);
+          const receipt = home.invoke({ ...event, statement });
+          const signed = decodeSigned(sent[0]);
+          expect(signed.kind === "event" && signed.statement).toEqual(
+            offered ? statement : undefined,
+          );
+          deliver(encodeMessage({
+            kind: "frame",
+            seq: 1n,
+            plans: empty,
+            identifiers: empty,
+            labels: empty,
+            deltas: [],
+            outcomes: [{ kind: "undisclosed", generation: 1n, clientEventId }],
+          }));
+          await receipt;
+          await home.close();
+        });
+      }
 
       it("reserves a receipt ID across spaces only until settlement", async () => {
         const { home, target, targetKey, sent, deliver } = directoryPair();

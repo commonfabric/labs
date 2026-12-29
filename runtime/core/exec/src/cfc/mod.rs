@@ -133,8 +133,13 @@ impl Session {
     }
 
     pub(crate) fn owns(&self, required: &Text) -> bool {
+        self.acts_for(self.owner.as_ref(), required)
+    }
+
+    /// Whether this person is `required`, and `owner` is as well.
+    pub(crate) fn acts_for(&self, owner: Option<&Text>, required: &Text) -> bool {
         !required.index_key().is_empty()
-            && self.owner.as_ref() == Some(required)
+            && owner == Some(required)
             && matches!(&*self.principal.value, Value::Principal(actor) if actor == required)
     }
 
@@ -257,6 +262,32 @@ pub fn readable(
         }
     }
     Ok(true)
+}
+
+/// Checks a value like [`readable`] and uses only the labels that decide the answer.
+/// If a part is refused, these are its label and the labels of what holds it. The
+/// parts beside it decide nothing.
+#[cfg(any(feature = "server", not(target_arch = "wasm32")))]
+pub(crate) fn admits(
+    datum: &Datum,
+    clearance: &Clearance,
+    labels: &mut LabelDictionary,
+) -> Result<bool, KernelFault> {
+    if labels.untraced(|labels| readable(datum, clearance, labels))? {
+        return Ok(true);
+    }
+    let mut refused = vec![datum];
+    while let Some(part) = refused.pop() {
+        if labels.can_access_id(clearance, &part.label)? {
+            for child in part.children() {
+                if !labels.untraced(|labels| readable(child, clearance, labels))? {
+                    refused.push(child);
+                    break;
+                }
+            }
+        }
+    }
+    Ok(false)
 }
 
 /// Checks the event outcome and work label together before exposing any verdict.
@@ -415,12 +446,16 @@ pub(crate) fn project_label(
     declared: &TimedLabel,
     labels: &mut LabelDictionary,
 ) -> Result<TimedLabel, Refusal> {
-    if let Some(floor) = ty.requires_integrity
-        && !labels
-            .satisfies_integrity_id(world.integrity.get(&floor).ok_or(Refusal::Refused)?, stored)
+    if let Some(floor) = ty.requires_integrity {
+        let required = world.integrity.get(&floor).ok_or(Refusal::Refused)?;
+        // A guard can read the reason even when this check stops the projection.
+        labels.note(stored);
+        if !labels
+            .satisfies_integrity_id(required, stored)
             .map_err(|_| Refusal::Refused)?
-    {
-        return Err(Cause::Integrity.refused());
+        {
+            return Err(Cause::Integrity.refused());
+        }
     }
     declare(labels, stored, declared)
 }
@@ -542,8 +577,15 @@ pub fn lower_atom(atom: ir::PolicyAtom) -> Result<Option<Atom>, Refusal> {
     Ok(Some(atom))
 }
 
+/// Stands for the reader of a role that nobody has. It is no DID, so no session
+/// has it as its person. A clause always keeps an alternative this way, because
+/// CFC §8.8 has no meaning for one without, and a place that dropped it would
+/// make the value public.
+const NOBODY: &str = "nobody";
+
 /// Instantiates role atoms from the authenticated inputs of a single instance.
-/// An empty or missing roster cannot turn a private clause into a public one.
+/// Nobody meets a clause whose roles have no people. A role that is not among
+/// `roles` refuses the policy.
 pub fn resolve_readers(
     policy: &ir::Confidentiality,
     principal: &str,
@@ -588,7 +630,7 @@ fn readers(
                 }
                 (atom_kind::USER, [AtomParameter::Input { input }]) => {
                     let readers = roles.get(input).ok_or(Refusal::Refused)?;
-                    if readers.is_empty() || readers.iter().any(String::is_empty) {
+                    if readers.iter().any(String::is_empty) {
                         return Err(Refusal::Refused);
                     }
                     alternatives.extend(readers.iter().cloned().map(Atom::User));
@@ -605,7 +647,10 @@ fn readers(
             }
         }
         if alternatives.is_empty() {
-            return Err(Refusal::Refused);
+            if clause.alternatives.is_empty() {
+                return Err(Refusal::Refused);
+            }
+            alternatives.push(Atom::User(NOBODY.into()));
         }
         result.push(alternatives);
     }
@@ -794,7 +839,7 @@ pub fn resolve(
 #[cfg(not(target_arch = "wasm32"))]
 mod review;
 #[cfg(not(target_arch = "wasm32"))]
-pub use review::{ReviewTarget, TemplateTarget, disclosure_text, hex as review_hex};
+pub use review::{ReviewTarget, TemplateTarget, disclosure_text, hex as review_hex, review_number};
 
 mod diagnostics;
 pub use diagnostics::{Cause, SinkKind, diagnose};
@@ -849,5 +894,98 @@ mod tests {
         reader.parameters.remove(0);
         assert_eq!(lower_atom(reader.clone()), Err(Refusal::Refused));
         assert_eq!(resolve(reader), Err(Refusal::Refused));
+    }
+
+    /// A role that nobody has closes its clause, and leaves the other
+    /// alternatives and clauses as they are.
+    #[test]
+    fn a_role_without_people_opens_a_value_to_nobody() {
+        let role = |input| ir::PolicyAtom {
+            kind: atom_kind::USER,
+            parameters: vec![AtomParameter::Input {
+                input: ir::InputId(input),
+            }],
+            guards: Default::default(),
+            evidence: Default::default(),
+        };
+        let people = |names: &[&str]| names.iter().map(|&n| n.to_owned()).collect();
+        let roles = [
+            (1, people(&[])),
+            (2, people(&["alice"])),
+            (3, people(&[""])),
+        ]
+        .map(|(input, names)| (ir::InputId(input), names))
+        .into();
+        let resolve = |clauses: &[&[u32]]| {
+            let clauses = clauses.iter().map(|inputs| ir::PolicyClause {
+                alternatives: inputs.iter().map(|&input| role(input)).collect(),
+            });
+            let policy = ir::Confidentiality {
+                clauses: clauses.collect(),
+            };
+            resolve_readers(&policy, "alice", &roles)
+        };
+        let nobody = vec![Atom::User(NOBODY.into())];
+        let alice = vec![Atom::User("alice".into())];
+        assert_eq!(resolve(&[&[1]]), Ok(vec![nobody.clone()]));
+        assert_eq!(resolve(&[&[1, 2]]), Ok(vec![alice.clone()]));
+        let mut both = resolve(&[&[1], &[2]]).unwrap();
+        both.sort();
+        assert_eq!(both, [alice, nobody.clone()]);
+        // No list, a person without a name, and no alternative at all.
+        for clause in [&[4][..], &[3], &[]] {
+            assert_eq!(resolve(&[clause]), Err(Refusal::Refused), "{clause:?}");
+        }
+        // A session, a grant and a delegation name a person by a DID.
+        assert!(commonfabric_core_identity::parse_mldsa65_did(NOBODY).is_err());
+        // The kernel admits no session, not even one that reads for alice.
+        let label = commonfabric_core_kernel::Label {
+            confidentiality: vec![nobody],
+            ..Default::default()
+        };
+        let mut labels = LabelDictionary::new();
+        let label = labels.intern(label).unwrap();
+        let facts = [
+            Atom::User("alice".into()),
+            Atom::Service("alice".into()),
+            Atom::DisplayableToUser("alice".into()),
+        ];
+        let viewer = Clearance::new(
+            &commonfabric_core_kernel::make_principal(0, &facts),
+            &[],
+            Default::default(),
+        );
+        assert!(!labels.can_access_id(&viewer, &label).unwrap());
+    }
+
+    /// Bob may not read one part of a value. This depends on the labels of what holds
+    /// that part, and not on those of the parts beside it, in whatever order they are.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_refused_part_counts_with_what_holds_it() {
+        let mut labels = LabelDictionary::new();
+        let mut readers = |names: &[&str]| {
+            let clause = names.iter().map(|&name| Atom::User(name.into())).collect();
+            labels.intern(commonfabric_core_kernel::Label {
+                confidentiality: vec![clause],
+                ..Default::default()
+            })
+        };
+        let bob = readers(&["Bob"]).unwrap();
+        let alice = readers(&["Alice"]).unwrap();
+        let both = readers(&["Alice", "Bob"]).unwrap();
+        let facts = [Atom::User("Bob".into())];
+        let clearance = Clearance::new(&make_principal(0, &facts), &[], MemoPosition::default());
+        let text = |label: &TimedLabel| Datum::new(Value::Text("text".into()), label.clone());
+        for fields in [[&bob, &alice], [&alice, &bob]] {
+            let record = Value::Record(crate::table((0..).zip(fields.map(text)).collect()));
+            // A second refusal under Bob's label does not decide the answer.
+            let sibling = Datum::new(Value::Array(vec![text(&alice)]), bob.clone());
+            let list = Value::Array(vec![Datum::new(record, both.clone()), sibling]);
+            let value = Datum::new(list, labels.public());
+            let (admitted, trace) = labels.traced(|labels| admits(&value, &clearance, labels));
+            assert_eq!(admitted, Ok(false));
+            assert_eq!(labels.met(&trace, &clearance).unwrap(), both);
+        }
     }
 }

@@ -235,7 +235,15 @@ impl Host {
     /// Serves at `authority` in place of the listen address, and reads other
     /// servers through `remote`.
     pub async fn start_with(authority: Option<&str>, remote: Option<Arc<dyn RemoteView>>) -> Self {
-        let dir = tempfile::tempdir().unwrap();
+        Self::start_in(tempfile::tempdir().unwrap(), authority, remote).await
+    }
+
+    /// Serves the spaces that `dir` holds.
+    pub async fn start_in(
+        dir: tempfile::TempDir,
+        authority: Option<&str>,
+        remote: Option<Arc<dyn RemoteView>>,
+    ) -> Self {
         let public = dir.path().join("public");
         std::fs::create_dir_all(&public).unwrap();
         let gate = Arc::new(Gate::default());
@@ -297,9 +305,11 @@ impl Host {
         }
     }
 
-    pub async fn stop(self) {
+    /// Stops the server, and returns the directory that holds its spaces.
+    pub async fn stop(self) -> tempfile::TempDir {
         self.stop.send(()).unwrap();
         timeout(LIMIT, self.task).await.unwrap().unwrap().unwrap();
+        self.dir
     }
 
     pub async fn client(&self, n: u8) -> Client {
@@ -336,13 +346,33 @@ impl Host {
         n: u8,
         source: &str,
     ) -> Installed {
+        let made = self.instance_with(client, base, n, source, json!({}));
+        made.await.0
+    }
+
+    /// Creates an instance whose inputs `bindings` have the values given by
+    /// name. Returns the lock of the instance's plan too.
+    pub async fn instance_with(
+        &self,
+        client: &mut Client,
+        base: &Address,
+        n: u8,
+        source: &str,
+        bindings: Json,
+    ) -> (Installed, Json) {
         let saved = self.save(client, base, n, source).await;
-        let args = json!({"lineage": saved["lineage"], "bindings": {}, "root": false});
+        let lock: Json = serde_json::from_str(saved["lock"].as_str().unwrap()).unwrap();
+        let mut inputs = serde_json::Map::new();
+        for (name, value) in bindings.as_object().unwrap() {
+            inputs.insert(input(&lock, name).to_string(), value.clone());
+        }
+        let args = json!({"lineage": saved["lineage"], "bindings": inputs, "root": false});
         let reply = call(client, &format!("{base}/instantiate"), args, n + 1).await;
-        Installed {
+        let installed = Installed {
             instance: parse_lenient(reply["instance"].as_str().unwrap(), None).unwrap(),
             base: base.clone(),
-        }
+        };
+        (installed, lock)
     }
 
     pub async fn save(&self, client: &mut Client, base: &Address, n: u8, source: &str) -> Json {
@@ -423,6 +453,16 @@ pub async fn administer(client: &mut Client, verb: &str, args: Json, n: u8) {
         .unwrap()
         .json;
     assert_eq!(reply["status"], "committed", "{reply}");
+}
+
+/// The number of the input `name` of the pattern that `lock` belongs to.
+pub fn input(lock: &Json, name: &str) -> u64 {
+    let exports = lock["exports"]["active"].as_object().unwrap();
+    let mut inputs = exports
+        .iter()
+        .filter(|(path, _)| path.starts_with("input:entry#"));
+    let found = inputs.find(|(path, _)| path.rsplit('.').next() == Some(name));
+    found.unwrap().1.as_u64().unwrap()
 }
 
 /// Gives `person` a role in the space of `installed`.

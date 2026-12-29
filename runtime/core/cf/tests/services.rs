@@ -625,7 +625,7 @@ fn the_log_names_what_a_person_does_not_see() {
     let (_, instance) = host.install(1, &host.file(WEB));
     let post = ["call", &format!("{instance}/post"), r#"{"text":"Hello"}"#];
     assert_ne!(host.cf(1, &post)["status"], "committed");
-    host.logs("to the service \"board\": the server has no service with this name");
+    host.logs("Refused a request because the server has no such service");
     host.page(1, &format!("{instance}/weather"))
         .shows("refused: Destination");
     host.logs("to the service \"http\": a page can only read, with GET");
@@ -637,6 +637,7 @@ fn the_log_names_what_a_person_does_not_see() {
         .shows("failed: Destination");
     host.logs("to the service \"model\": its \"models\" do not list the one");
     let logged = host.logged.borrow().concat();
+    assert!(!logged.contains("board"), "{logged}");
     assert!(!logged.contains("huge"), "{logged}");
     provider.received_nothing_else();
 }
@@ -657,7 +658,7 @@ fn an_agent_call_fails_at_once() {
             r#"{"text":"A long text"}"#,
         ],
     );
-    summary.shows("unavailable");
+    summary.shows("unsupported");
     host.page(1, &format!("{instance}/text"))
         .shows("A long text");
     host.logs("to the service \"harness\": no server can run an agent for a pattern yet");

@@ -215,6 +215,8 @@ describe("shell boundaries", { ignore: unitOnly }, () => {
             await page.locator("span", { hasText: "Pick mint" }).hover();
             await page.mouse.down();
             await peer.locator("cf-submit-input input").fill("Add compost");
+            await peer.locator("main strong", { hasText: "Mint room" })
+              .waitFor();
             await peer.locator("cf-submit-input input").press("Enter");
             await page.locator("main p", { hasText: "Add compost" }).waitFor();
             await page.mouse.up();
@@ -314,6 +316,55 @@ describe("shell boundaries", { ignore: unitOnly }, () => {
                 "Sow peas",
                 "Water herbs",
               ]);
+
+            await main.dispatchEvent("cards");
+            const press = async (name: string) => {
+              const before = Number(await main.getAttribute("data-events"));
+              await page.getByRole("button", { name, exact: true }).click();
+              await page.locator(
+                `main[data-events="${before + 1}"][data-outcome]`,
+              ).waitFor();
+              return await main.getAttribute("data-outcome");
+            };
+            const card = async (name: string) => {
+              expect(await press(name)).toBe("committed");
+              const event = signed.at(-1)!;
+              if (event.kind !== "event" || event.authority.kind !== "review") {
+                throw new Error("Missing press");
+              }
+              const { path } = event.authority;
+              const address = new DataView(
+                path.buffer,
+                path.byteOffset,
+                path.byteLength,
+              );
+              expect(address.getUint32(0, true)).toBe(2);
+              expect(address.getUint32(8, true)).toBe(1);
+              // The outer list row distinguishes cards whose inner
+              // templates can have the same singleton row.
+              return path.slice(16, 48).toHex();
+            };
+            expect(await press("Populate")).toBe("committed");
+            const otherRow = await card("One");
+            expect(await card("Three")).not.toBe(otherRow);
+            await main.dispatchEvent("supplier");
+            expect(await press("Add")).toBe("committed");
+            await card("Value");
+            // A refusal can end the subscription. Start each case from a
+            // fresh delivery of the same stored cards.
+            for (const mismatch of ["row", "subscription", "instance"]) {
+              await mount(page);
+              await page.locator("main strong").waitFor();
+              await main.dispatchEvent("cards");
+              await main.evaluate((node, data) => {
+                Object.assign(node.dataset, data);
+                delete node.dataset.reason;
+              }, { mismatch, otherRow });
+              expect(await press("Three")).toBe("rejected");
+              expect(await main.getAttribute("data-reason")).toBe(
+                "stale-render",
+              );
+            }
           }),
       );
     } finally {

@@ -211,6 +211,24 @@ fn c1_interactions() {
                         .verify(&verifier, key, [0; 32], [3; 32], target.as_ref())
                         .is_err()
                 );
+                // A statement that nobody signed does not pass as signed.
+                let mut stated = msg.clone();
+                if let Body::Invoke(Invocation {
+                    action: Action::Event(e),
+                    ..
+                }) = &mut stated.body
+                {
+                    e.statement.push(1);
+                    assert!(
+                        stated
+                            .verify(&verifier, key, [0; 32], [3; 32], target.as_ref())
+                            .is_err()
+                    );
+                    if stated.encode().is_ok() {
+                        let bytes = stated.encode().unwrap();
+                        assert_eq!(Signed::decode(&bytes).unwrap(), stated);
+                    }
+                }
                 if let Body::Invoke(Invocation {
                     action: Action::Event(e),
                     ..
@@ -227,12 +245,14 @@ fn c1_interactions() {
                     let delivery = Delivery {
                         expected: r,
                         rendered_at_ms: 100,
-                        validity_ms: 10,
+                        valid_until_ms: 110,
                         acts_for: false,
                     };
                     let check = |review, now, b: &Binding<'_>| {
                         delivery.check(review, now, std::slice::from_ref(b), sha256)
                     };
+                    assert_eq!(check(r, 99, &b), Err(Refusal::Invalid));
+                    assert_eq!(check(r, 100, &b), Ok(()));
                     assert_eq!(check(r, 110, &b), Ok(()));
                     assert_eq!(check(r, 111, &b), Err(Refusal::StaleRender));
                     let mut changed = r.clone();
@@ -287,6 +307,7 @@ fn call_18_restore_evidence_and_settled_stale_render() {
         disposition: Disposition::Refused {
             reason: Reason::new(ReasonClass::StaleRender),
         },
+        not_kept: vec![],
         observation: None,
     });
     for state in [

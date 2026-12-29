@@ -24,6 +24,7 @@ use std::collections::BTreeSet;
 #[path = "../../../compiler/tests/fixtures/composites.rs"]
 mod composites;
 mod dates;
+mod row_positions;
 mod shared_rows;
 
 #[test]
@@ -974,6 +975,7 @@ impl render::Snapshot for Snapshot<'_> {
         &self,
         key: &render::ChildKey,
         _: &PlanTable<InputId, Datum>,
+        _: &mut commonfabric_core_kernel::LabelDictionary,
     ) -> Result<render::ChildSnapshot<'_>, Refusal> {
         let (target, instance) = match key {
             render::ChildKey::Member { instance, .. } => {
@@ -1007,6 +1009,7 @@ impl render::Snapshot for Snapshot<'_> {
             .find(|(p, _)| p.verified().hash() == *hash)
             .ok_or(Refusal::Missing)?;
         Ok(render::ChildSnapshot {
+            confirmed: None,
             installed,
             view: *view,
             world: match key {
@@ -1024,6 +1027,7 @@ impl render::Snapshot for Snapshot<'_> {
         &self,
         _: &commonfabric_core_exec::subs::Subscription,
         _: Option<&commonfabric_core_exec::eval::OutputRow>,
+        _: InputId,
         binding: &Binding,
     ) -> Result<Datum, Refusal> {
         let Binding::Collection { relation } = binding else {
@@ -1051,6 +1055,15 @@ impl Survey {
     fn try_paint(
         &mut self,
         tree: &mut render::Composition,
+    ) -> Result<Vec<render::Command>, Refusal> {
+        self.paint_with_budget(tree, &mut EvalCounters::default(), 1_000_000)
+    }
+
+    fn paint_with_budget(
+        &mut self,
+        tree: &mut render::Composition,
+        counters: &mut EvalCounters,
+        fuel: u64,
     ) -> Result<Vec<render::Command>, Refusal> {
         let imports = self.library.iter().map(|(p, _)| p).collect::<Vec<_>>();
         let plan = verify_plan_with_imports(&self.plan, &imports).unwrap();
@@ -1083,15 +1096,8 @@ impl Survey {
             world: &self.world,
         };
         eval.query_bindings = Some(&snapshot);
-        tree.refresh(
-            &eval,
-            &request,
-            &snapshot,
-            &mut self.labels,
-            &mut EvalCounters::default(),
-            1_000_000,
-        )
-        .map(|batch| batch.commands)
+        tree.refresh(&eval, &request, &snapshot, &mut self.labels, counters, fuel)
+            .map(|batch| batch.commands)
     }
 }
 
@@ -1177,14 +1183,13 @@ fn fabrichat_routes_thread_input_and_keeps_both_drafts_private() {
             _ => None,
         })
         .unwrap();
-    let gesture = commonfabric_core_exec::client::Gesture {
-        instance: render::InstanceRef::Explicit(instance),
-        binding: 0,
-        event_type: "cf-input".into(),
-        handles: Default::default(),
-        payload: Default::default(),
-    };
-    let (_, binding, _) = tree.event(&editor, &gesture).unwrap();
+    let (_, mounted, template, _) = tree
+        .mounted(&render::InstanceRef::Explicit(instance))
+        .unwrap();
+    assert_eq!(mounted, hash);
+    let template = &editor.executable().templates[&template];
+    let (name, binding) = render::event_binding(&template.root, &mut 0).unwrap();
+    assert_eq!(*name, "cf-input".into());
     let EventBindingTarget::Handler { handler } = binding.target else {
         panic!()
     };
@@ -1316,10 +1321,18 @@ fn mixed_list_requires_certified_titles_and_filters_edited_rows_in_order() {
             ("seen", app.value(Value::Bool(false))),
         ],
     );
-    assert!(matches!(
-        app.try_paint(&mut Default::default()),
-        Err(Refusal::Refused)
-    ));
+    // The row of a note without that proof is not drawn. The other one is.
+    let only_task = |app: &mut Survey| {
+        let page = app.paint(&mut Default::default());
+        assert_eq!(owners(&page), [task.id]);
+        rendered(&page, number(7.));
+        let failed = page.iter().filter(|c| {
+            matches!(c, render::Command::Minimum { text: Some(shown), .. }
+                if *shown.value == text("This item is not available."))
+        });
+        assert_eq!(failed.count(), 1);
+    };
+    only_task(&mut app);
     let title = app.field(note.relation, "title");
     let unrelated = app
         .labels
@@ -1337,10 +1350,7 @@ fn mixed_list_requires_certified_titles_and_filters_edited_rows_in_order() {
         .unwrap()
         .fields
         .insert(title, Datum::new(text("Memo"), unrelated));
-    assert!(matches!(
-        app.try_paint(&mut Default::default()),
-        Err(Refusal::Refused)
-    ));
+    only_task(&mut app);
     app.world
         .rows
         .get_mut(&note)
@@ -3456,6 +3466,7 @@ export const Note=pattern((s:PatternState<State>)=>({[UI]:<cf-code-editor $value
             evidence: None,
             admitted_at_ms: 0,
             random_seed: [0; 32],
+            provenance: None,
         })
         .collect();
     let report = seq
@@ -3823,6 +3834,50 @@ fn structured_claims_bind_the_issuer_and_reject_an_unlisted_writer() {
         app.invoke("other", app.record(vec![]), app.labels.public())
             .is_err()
     );
+}
+
+/// A certificate says that the named writer wrote the value. Nobody wrote the
+/// declared default of a new row.
+#[test]
+fn a_default_in_a_new_row_gives_no_evidence() {
+    let mut app = Survey::source(
+        r#"import {pattern,handler,type PatternState,type Default,
+            type AddIntegrity,type WriteAuthorizedBy} from "@commonfabric/pattern-language";
+        type Item = {title:string;seal:WriteAuthorizedBy<AddIntegrity<Default<string,"open">,"desk">,typeof settle>};
+        type State = {items:Default<Item[],[]>};
+        const settle=handler<void,State>((_,s)=>{for(const item of s.items)item.seal="closed";});
+        const add=handler<void,State>((_,s)=>{s.items.push({title:"plain"})});
+        const forge=handler<void,State>((_,s)=>{s.items.push({title:"forged",seal:"open"})});
+        export const App=pattern((s:PatternState<State>)=>({
+            items:s.items,settle:settle(s),add:add(s),forge:forge(s)}));"#,
+    );
+    let relation = app.relation("items");
+    let field = app.field(relation, "seal");
+    let seal = |app: &Survey| {
+        let mut rows = app
+            .world
+            .rows
+            .iter()
+            .filter(|(k, _)| k.relation == relation);
+        let (_, row) = rows.next().unwrap();
+        assert!(rows.next().is_none());
+        let value = &row.fields[&field];
+        let label = app.labels.resolve(&value.label).unwrap();
+        ((*value.value).clone(), label.integrity().to_vec())
+    };
+    assert!(
+        app.invoke("forge", app.record(vec![]), app.labels.public())
+            .is_err()
+    );
+    app.send("add", vec![]);
+    assert_eq!(seal(&app), (Value::Text("open".into()), vec![]));
+    app.send("settle", vec![]);
+    let (value, claims) = seal(&app);
+    assert_eq!(value, Value::Text("closed".into()));
+    assert!(claims.contains(&IntegrityAtom::PolicyCertified {
+        policy_id: "desk".into(),
+        enforcer: None,
+    }));
 }
 
 #[test]
@@ -4397,6 +4452,66 @@ fn t_xspace_15_per_reference_guards_strict_count_and_storing_a_link() {
 }
 
 #[test]
+fn scalar_parts_share_the_fuel_of_the_page() {
+    let mut host = Survey::source(
+        r#"import {pattern,UI,type PatternRef,type PatternState} from "@commonfabric/pattern-language";
+        type Input={editor:PatternRef<{},{title:string}>};
+        export const Composer=pattern((s:PatternState<Input>)=>{
+            const current=s.editor({});
+            return {[UI]:<div>{current.title}{current.title}</div>};
+        });"#,
+    );
+    let child = Survey::source(
+        r#"import {pattern,UI,type PatternState} from "@commonfabric/pattern-language";
+        export const Editor=pattern((_:PatternState<{}>)=>({title:"Editor",[UI]:<p>edit</p>}));"#,
+    );
+    let hash = executable_hash(&child.plan).unwrap();
+    let installed =
+        InstalledPlan::install_with_imports(&encode_executable(&child.plan).unwrap(), hash, &[])
+            .unwrap();
+    let view = ViewId(child.lock.views.active[&format!("{}.[UI]", child.root)]);
+    host.library.push((installed, view));
+    let use_id = SubPlanUseId(100);
+    host.plan.sub_plans.insert(
+        use_id,
+        SubPlanUse {
+            mode: SubPlanMode::Once,
+            site: SiteId([1; 32]),
+            target: SubPlanTarget::Plan { hash },
+            bindings: Default::default(),
+        },
+    );
+    host.set_input(
+        "editor",
+        Value::Reference(commonfabric_core_exec::Reference::Pattern {
+            use_id,
+            bindings: Default::default(),
+        }),
+    );
+    let mut counters = EvalCounters::default();
+    let commands = host
+        .paint_with_budget(&mut Default::default(), &mut counters, 65536)
+        .unwrap();
+    assert_eq!(
+        commands
+            .iter()
+            .filter(|command| matches!(command,
+                render::Command::Minimum { text: Some(shown), .. } if *shown.value == text("Editor")
+            ))
+            .count(),
+        2
+    );
+    assert!(matches!(
+        host.paint_with_budget(
+            &mut Default::default(),
+            &mut Default::default(),
+            counters.fuel_used - 1
+        ),
+        Err(Refusal::Limit)
+    ));
+}
+
+#[test]
 fn t_lang_24_browser_switches_the_slot_and_restores_only_its_own_session_flag() {
     use commonfabric_core_exec::{
         Reference,
@@ -4538,14 +4653,19 @@ fn t_lang_24_browser_switches_the_slot_and_restores_only_its_own_session_flag() 
             .collect::<Vec<_>>();
         if n == 3 {
             assert!(mounts.is_empty());
-            assert_eq!(
-                batch
-                    .children
-                    .iter()
-                    .filter(|c| matches!(c, Command::SlotError { .. }))
-                    .count(),
-                3
-            );
+            // Both views show the text. The title is a value, and one that is
+            // not available shows nothing.
+            let failed = text("This item is not available.");
+            let texts = batch.children.iter().filter_map(|c| match c {
+                Command::Minimum { text, .. } => text.as_ref(),
+                _ => None,
+            });
+            assert_eq!(texts.filter(|text| *text.value == failed).count(), 2);
+            let titles = batch.children.iter().filter(|c| {
+                matches!(c, Command::Minimum { text: Some(title), .. }
+                    if (1..5).any(|n| *title.value == text(&format!("Editor{n}"))))
+            });
+            assert_eq!(titles.count(), 0);
             continue;
         }
         assert_eq!(mounts.len(), 2);

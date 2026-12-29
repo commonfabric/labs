@@ -184,12 +184,12 @@ impl Host for Requests {
         asked: Asked,
         _: &World,
         _: &LabelDictionary,
-    ) -> std::result::Result<(), &'static str> {
+    ) -> std::result::Result<(), std::borrow::Cow<'static, str>> {
         if self.closed.contains(&asked.rule) {
-            return Err("Budget");
+            return Err("Budget".into());
         }
         if let Some(&error) = self.refused.get(&asked.key) {
-            return Err(error);
+            return Err(error.into());
         }
         let mut requests = self.asked.borrow_mut();
         if let Some(request) = requests.get_mut(&asked.key) {
@@ -376,7 +376,7 @@ impl Runner<'_> {
         };
         let asking = Asking {
             person: principal(actor),
-            payer: principal(cause.unwrap_or(actor)),
+            payer: commonfabric_core_exec::roles::Payer::Person(principal(cause.unwrap_or(actor))),
         };
         let plan = self.instances[index].plan.verified();
         let now = self.time as u64;
@@ -575,6 +575,7 @@ impl Runner<'_> {
                     evidence: None,
                     admitted_at_ms: self.time,
                     random_seed: id,
+                    provenance: None,
                 };
                 if req.binding.owning_row.is_some()
                     && rules::records_firing(&plan, RelationId(effect.0))
@@ -915,7 +916,7 @@ impl Runner<'_> {
                     &check,
                     queued,
                     action,
-                    &mut |_, _, _, _, _| Ok(None),
+                    &mut |_, _, _, _, _, _| Ok(None),
                 )
                 .map_err(debug)?
                 .filter(|r| r.accepted == 1)
@@ -935,7 +936,7 @@ impl Runner<'_> {
                     &check,
                     queued,
                     dialog::Command::Generate(&model, prompt),
-                    &mut |_, _, _, _, _| Ok(None),
+                    &mut |_, _, _, _, _, _| Ok(None),
                 )
                 .map_err(debug)?;
             }
@@ -994,7 +995,7 @@ impl Runner<'_> {
                     &check,
                     queued,
                     dialog::Command::Action(dialog::Action::Dispatch(m.id)),
-                    &mut |store, event, tool, input, label| {
+                    &mut |store, event, tool, input, label, _approval| {
                         let bindings = Default::default();
                         let authority = Default::default();
                         let eval = Evaluator::new(
@@ -1219,7 +1220,7 @@ impl Runner<'_> {
                 },
                 queued,
                 dialog::Command::Generate(&model, prompt),
-                &mut |_, _, _, _, _| Ok(None),
+                &mut |_, _, _, _, _, _| Ok(None),
             )
             .map_err(debug)?;
         }

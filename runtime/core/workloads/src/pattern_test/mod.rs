@@ -27,6 +27,7 @@ mod controls;
 mod effects;
 mod execution;
 mod gesture;
+mod parts;
 mod presence;
 mod rules;
 mod setup;
@@ -369,7 +370,13 @@ impl Runner<'_> {
                         role: role.clone(),
                         name: name.clone(),
                     };
-                    self.activate(*actor, &control, &Activation::Press, review.as_ref())?
+                    let at = match (selector.get("x"), selector.get("y")) {
+                        (Some(Expr::Number(x)), Some(Expr::Number(y))) => {
+                            Some([x, y].map(|n| f64::from_bits(n.bits())))
+                        }
+                        _ => None,
+                    };
+                    self.activate(*actor, &control, &Activation::Press(at), review.as_ref())?
                         .ok_or("missing press outcome")?
                 } else {
                     let instance = &self.instances[target.instance];
@@ -387,7 +394,12 @@ impl Runner<'_> {
                         target.instance,
                         handler,
                         arg,
-                        review.as_ref().map(gesture::Surface::Named),
+                        match &review {
+                            Some(review) => {
+                                execution::Cause::Reviewed(gesture::Surface::Named(review))
+                            }
+                            None => execution::Cause::Verb,
+                        },
                     )?
                 };
                 match (outcome, &result) {

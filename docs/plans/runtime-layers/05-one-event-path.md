@@ -47,9 +47,9 @@ rules and the commit.
 | Evidence, effects, new instances | no | yes; one new instance for each event | yes |
 | Paired edits, branches, a system verb | no | yes | no |
 | A call to another instance as the only change | yes | yes, not for branches or receivers with effects | "unsupported" |
-| Several calls, a call and a write | yes | `policy` | "unsupported" |
-| A call from a called handler | yes | `policy`, except for one call from a verb that is called from another space | "unsupported" |
-| A called handler that uses a `PerSession` value | "Unbound provider session" | `policy` | "unsupported" |
+| Several calls, a call and a write | yes | `unsupported` | "unsupported" |
+| A call from a called handler | yes | `unsupported`, except for one call from a verb that is called from another space | "unsupported" |
+| A called handler that uses a `PerSession` value | "Unbound provider session" | `unsupported` | "unsupported" |
 | An instance on another server, a call into another space | no | yes | no |
 | An event of a rule (`once`, `agent`), as creator or as the person | no | yes, needs a writer | yes, needs a writer |
 | A row made by an unsettled event (`dependencies`) | yes | `invalid` | not needed |
@@ -110,11 +110,11 @@ enum RowOwner { Instance, Author }
 ## Changes
 
 Tests are in `runtime/core/server/tests/`. Sizes are estimates. Pages keep the
-present choice until 7, so each change leaves `main` working. 1 needs the change
-of plan 1 that adds the reasons, 2 to 4b are in order, 5 needs 2, 6 needs 4a and
-5, 7 needs all of 2 to 6, 7 to 9 are in order, and 10 and 11 come later: 10 at
-the end, because no person notices it, and 11 after a trial. Open pull requests
-that come first: labs#10959 before 2, labs#10985 before 4a, labs#11056 before 8.
+present choice until 7, so each change leaves `main` working. 1 needs nothing, 2
+to 4b are in order, 5 needs 2, 6 needs 4a and 5, 7 needs all of 2 to 6, 7 to 9
+are in order, and 10 and 11 come later: 10 at the end, because no person notices
+it, and 11 after a trial. Open pull requests that come first: labs#10959 before
+2, labs#10985 before 4a, labs#11056 before 8.
 
 **1. A role belongs to a write.** (+650/-250) `describe::verb_role` returns
 `Option<Role>`, the declared role. `authorize_mount` and `verb_access` ask for
@@ -165,8 +165,8 @@ created waits, and is sent after its creator becomes a writer; a session with
 the limit `sender` calls a verb that admits senders, and no other. *A person
 notices:* unfolding and filtering work in a list that they may only read.
 
-These pattern tests change. The other steps with `refused("policy")` write
-shared values, declare a role or ask for evidence, and stay.
+These pattern tests change. The other steps with `refused("role")` write shared
+values or declare a role, and stay.
 
 | Test in `patterns/` | Reader's step | After | Right for people |
 | --- | --- | --- | --- |
@@ -284,6 +284,19 @@ clock, which the server takes in place of `now()`. Delete `execution.rs`,
 `rules.rs`, `children.rs`, `memory.rs`, and what decides in `gesture.rs` and
 `presence.rs`. *An author notices:* a test can press a control that calls
 another instance.
+
+**12. A reader can upload to their own draft.** (+200/-60) After change 1 a
+person who may only read stores text in a `PerUser` field, and still no file:
+`upload` in `directory/files.rs` asks for the role `writer`. The bytes alone
+show nothing to anybody. The commit that stores the reference decides, with
+`needed_role`. The upload needs the role of a reader, and counts for the person.
+*To decide:* the limit for each person, because the 1 MiB of change 1 is less
+than one photo, and what removes a file that no row names. A disk that fails
+says "Upload is not permitted" today. It ends as a fault of the server, with the
+cause in the server's log. *Tests,* `files.rs`: a reader adds a photo to a draft
+and not to a shared list; a person without a role uploads nothing; the limit; a
+full disk. T-EFFECT-20 asks for today's refusal and changes. *A person notices:*
+a photo in a private draft. Depends on 1.
 
 ## Stored data and running clients
 

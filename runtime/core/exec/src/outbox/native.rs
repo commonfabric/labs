@@ -166,7 +166,7 @@ impl Request {
     }
 
     /// Encodes a request that a page makes, which can only read.
-    pub fn of_page(payload: &Datum) -> Option<Self> {
+    pub fn of_page(payload: &Datum, site: Option<(&ExecutablePlan, RuleId)>) -> Option<Self> {
         let Value::Record(fields) = present(payload) else {
             return None;
         };
@@ -178,7 +178,7 @@ impl Request {
         if Self::idle(payload) || matches!(fields.len(), 3 | 4) && !sends_nothing() {
             return None;
         }
-        Self::encode_fields(fields, payload.label.clone())
+        Self::encode_fields(fields, payload.label.clone(), site)
     }
 
     /// Encodes a web request that a handler or a rule makes to change something.
@@ -194,20 +194,28 @@ impl Request {
         if fields.len() != 3 || !changes(&fields.get(&1)?.value) {
             return None;
         }
-        Self::encode_fields(fields, payload.label.clone())
+        Self::encode_fields(fields, payload.label.clone(), None)
     }
 
-    pub fn encode(payload: &Datum, labels: &mut LabelDictionary) -> Option<Self> {
+    pub fn encode(
+        payload: &Datum,
+        labels: &mut LabelDictionary,
+        site: Option<(&ExecutablePlan, RuleId)>,
+    ) -> Option<Self> {
         let Value::Record(fields) = present(payload) else {
             return None;
         };
         if Self::idle(payload) {
             return None;
         }
-        Self::encode_fields(fields, disclosure(payload, labels)?)
+        Self::encode_fields(fields, disclosure(payload, labels)?, site)
     }
 
-    fn encode_fields(fields: &PlanTable<u32, Datum>, label: TimedLabel) -> Option<Self> {
+    fn encode_fields(
+        fields: &PlanTable<u32, Datum>,
+        label: TimedLabel,
+        site: Option<(&ExecutablePlan, RuleId)>,
+    ) -> Option<Self> {
         let text = |i| match present(fields.get(&i)?) {
             Value::Text(s) => String::from_utf16(&s.to_utf16()).ok(),
             _ => None,
@@ -216,8 +224,24 @@ impl Request {
         let count = fields.len();
         let key = match count {
             6 | 8 => {
-                let key = fields.get(&(count as u32 - 1))?;
-                let key = Key::new(&key.value).ok()?;
+                // A fixed text keeps its name when the order of its cases changes.
+                let (plan, rule) = site?;
+                let query = plan.queries.get(&plan.rules.get(&rule)?.query)?;
+                let TypeDef::Row { fields: row } =
+                    plan.types.get(query.output.row_type.0 as usize)?
+                else {
+                    return None;
+                };
+                let mut ty = row.get(&FieldId(0))?.ty;
+                if let TypeDef::Optional { value } = plan.types.get(ty.0 as usize)? {
+                    ty = *value;
+                }
+                let TypeDef::Record { fields: parts } = plan.types.get(ty.0 as usize)? else {
+                    return None;
+                };
+                let at = count as u32 - 1;
+                let key = Key::of_author(&plan.types, parts.get(&at)?.ty, &fields.get(&at)?.value)
+                    .ok()?;
                 key.with(|key| key_bytes(&key))
             }
             _ => Vec::new(),
@@ -634,7 +658,7 @@ fn everyone_can_read_a_request_with_a_typed_text_unless_it_has_readers() {
             (2, field("", &public)),
         ];
         let payload = Datum::new(Value::Record(fields.into()), public.clone());
-        assert!(Request::of_page(&payload).is_some());
+        assert!(Request::of_page(&payload, None).is_some());
         let label = disclosure(&payload, &mut labels).unwrap();
         let access = labels.may_send(&asking, &label, Recipient::Everyone);
         assert_eq!(access == Ok(Access::Allowed), sent, "{label:?}");

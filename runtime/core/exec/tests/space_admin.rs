@@ -21,6 +21,7 @@ use commonfabric_core_store::{
     sequencer::{
         BatchLimits, BatchOptions, EventOverlay, OutboxEntry, OverlayView, QueuedEvent, Sequencer,
     },
+    space::writer_audit::WriterChanges,
 };
 use commonfabric_core_verify::{
     BOOTSTRAP_EXECUTION_PROFILE,
@@ -352,6 +353,8 @@ fn lock_with_fields(
             (3, LockScope::Fields(R), ready),
             (6, LockScope::Fields(R), Some("extra")),
             (7, LockScope::Handler, Some("edit")),
+            (8, LockScope::Handler, Some("other")),
+            (9, LockScope::Policy, Some("writers")),
         ],
         BTreeMap::new(),
     )
@@ -462,7 +465,7 @@ fn save_with_imports(
 }
 
 fn install(space: &mut SpaceInstance, id: u8, p: &ExecutablePlan, text: &str) -> Saved {
-    let SaveResult::Saved(result) = save(
+    let SaveResult::Saved(result, _) = save(
         space,
         session(OWNER),
         request(&[id; 16], SaveCondition::None),
@@ -475,11 +478,15 @@ fn install(space: &mut SpaceInstance, id: u8, p: &ExecutablePlan, text: &str) ->
     result
 }
 
-fn policy<T: std::fmt::Debug>(result: Result<T, AdminError>) {
+fn refused<T: std::fmt::Debug>(expected: ReasonClass, result: Result<T, AdminError>) {
     assert!(
-        matches!(result, Err(AdminError::Refused(ReasonClass::Policy))),
+        matches!(result, Err(AdminError::Refused(class)) if class == expected),
         "{result:?}"
     );
+}
+
+fn needs<T: std::fmt::Debug>(role: Role, result: Result<T, AdminError>) {
+    refused(ReasonClass::Role(role), result);
 }
 
 /// A plan whose one view draws an element with one constant attribute.
@@ -680,7 +687,7 @@ fn conditional_saves_detect_handler_and_comment_edits_in_either_order() {
                     if id == 2 { "// A" } else { "// B" },
                 )
             };
-            let SaveResult::Saved(winner) = apply(&mut s, first).unwrap() else {
+            let SaveResult::Saved(winner, _) = apply(&mut s, first).unwrap() else {
                 panic!()
             };
             assert_eq!(winner.revision, 2);
@@ -841,7 +848,7 @@ fn saving_an_earlier_source_is_the_next_revision_and_keeps_every_row() {
         panic!()
     };
     assert_eq!(checked.refusal, None);
-    let SaveResult::Saved(returned) = again(&retired, &[5; 16], false).unwrap() else {
+    let SaveResult::Saved(returned, _) = again(&retired, &[5; 16], false).unwrap() else {
         panic!()
     };
     assert_eq!((returned.plan_hash, returned.revision), (first, 3));
@@ -927,9 +934,31 @@ fn undo_before_a_column_addition_preserves_the_new_value_and_its_public_label() 
     assert_eq!(row.field_labels[&6], 0);
 }
 
+/// `with_note`, and a row needs no note.
+fn with_optional_note() -> ExecutablePlan {
+    let mut p = with_note("unused");
+    let field = &mut p.relations.get_mut(&R).unwrap().fields;
+    let field = field.get_mut(&FieldId(3)).unwrap();
+    field.default = None;
+    field.ty.optional = true;
+    let ty = field.ty.clone();
+    let TypeDef::Row { fields } = &mut p.types[ROW.0 as usize] else {
+        unreachable!()
+    };
+    fields.insert(FieldId(3), ty);
+    p
+}
+
 #[test]
 fn a_restored_row_gets_the_introduced_default_without_writer_evidence() {
-    for (restore, keep) in [("undo", true), ("undo", false), ("recovery", true)] {
+    for (restore, keep, latest) in [
+        ("undo", true, with_note("second")),
+        ("undo", false, with_note("second")),
+        ("recovery", true, with_note("second")),
+        ("undo", true, with_optional_note()),
+        ("undo", false, with_optional_note()),
+        ("recovery", true, with_optional_note()),
+    ] {
         let f = Fixture::new(restore);
         let mut s = populated_with(&f, |n| {
             let mut change = edit(n);
@@ -944,9 +973,14 @@ fn a_restored_row_gets_the_introduced_default_without_writer_evidence() {
             change
         });
         install(&mut s, 2, &with_note("first"), "note");
-        install(&mut s, 3, &with_note("second"), "revision");
+        install(&mut s, 3, &latest, "revision");
         drop(s);
         let mut s = f.open();
+        // A branch from before the note reads its rows from the log.
+        let at = s.store().read(|snapshot| {
+            commonfabric_core_store::log::rebuild_at_batch(snapshot, 0, 5, &[REL])
+        });
+        assert!(!at.unwrap()[&REL][&[10; 32]].fields.contains_key(&3));
         if restore == "undo" {
             s.undo(session(WRITER), WRITER, &[20; 16], 120, None)
                 .unwrap();
@@ -1139,6 +1173,7 @@ fn checks_return_schema_work_and_refusals_without_changing_durable_state() {
         assert_eq!(result.diagnostics, ["compiled"]);
         assert_eq!(
             result
+                .comparison
                 .changes
                 .iter()
                 .any(|c| matches!(c.change, Change::AddedField { .. })),
@@ -1163,15 +1198,18 @@ fn checks_return_schema_work_and_refusals_without_changing_durable_state() {
             ..
         }))
     ));
-    policy(s.save(session(WRITER), req, || panic!()));
-    policy(s.save(
-        session(WRITER),
-        SaveRequest {
-            check: false,
-            ..req
-        },
-        || panic!(),
-    ));
+    needs(Role::Owner, s.save(session(WRITER), req, || panic!()));
+    needs(
+        Role::Owner,
+        s.save(
+            session(WRITER),
+            SaveRequest {
+                check: false,
+                ..req
+            },
+            || panic!(),
+        ),
+    );
     assert_eq!(
         before,
         (
@@ -1258,7 +1296,11 @@ fn save_over(
             compiler_version: "v1",
             lock: &names,
             previous_lock: previous,
-            recompiled: recompiled.as_ref().map(|(bundle, plan)| (*bundle, plan)),
+            recompiled: recompiled.as_ref().map(|(bundle, plan)| Recompiled {
+                bundle: *bundle,
+                plan,
+                imports: &[],
+            }),
             consumers: &[],
             diagnostics: vec![],
         })
@@ -1271,7 +1313,7 @@ fn a_save_accepts_a_label_that_only_the_compiler_loosened() {
     let mut s = f.create();
     let (strict, loose) = (read_by(&["a"]), read_by(&["a", "b"]));
     let first = request(&[1; 16], SaveCondition::Absent);
-    let SaveResult::Saved(saved) = save_over(&mut s, first, &strict, None).unwrap() else {
+    let SaveResult::Saved(saved, _) = save_over(&mut s, first, &strict, None).unwrap() else {
         panic!()
     };
     let bundle = saved.bundle_id.unwrap();
@@ -1303,10 +1345,11 @@ fn a_save_accepts_a_label_that_only_the_compiler_loosened() {
         panic!()
     };
     assert_eq!(result.refusal, None);
-    assert_eq!(result.changes.len(), 1);
-    assert_eq!(result.changes[0].change, Change::LoosenedConfidentiality);
-    assert_eq!(result.by_runtime, result.changes);
-    let SaveResult::Saved(second) = save_over(&mut s, next, &loose, basis).unwrap() else {
+    let changes = result.comparison.changes;
+    assert_eq!(changes.len(), 1);
+    assert_eq!(changes[0].change, Change::LoosenedConfidentiality);
+    assert_eq!(result.comparison.by_runtime, changes);
+    let SaveResult::Saved(second, _) = save_over(&mut s, next, &loose, basis).unwrap() else {
         panic!()
     };
 
@@ -1323,6 +1366,106 @@ fn a_save_accepts_a_label_that_only_the_compiler_loosened() {
     versions(&s);
     drop(s);
     versions(&f.open());
+}
+
+/// T-LIFE-32. An owner states that no runtime update loosens a pattern. That holds
+/// until an owner withdraws it, also while the pattern has no instance.
+#[test]
+fn a_save_keeps_what_an_owner_states_that_no_runtime_update_may_loosen() {
+    let f = Fixture::new("never-relax");
+    let mut s = f.create();
+    let owner = session(OWNER);
+    let writer = session(WRITER);
+    grant(&mut s, WRITER, Role::Writer);
+    let (strict, loose) = (read_by(&["a"]), read_by(&["a", "b"]));
+    let first = request(&[1; 16], SaveCondition::Absent);
+    let SaveResult::Saved(saved, _) = save_over(&mut s, first, &strict, None).unwrap() else {
+        panic!()
+    };
+    let bundle = saved.bundle_id.unwrap();
+    let refusal = |s: &mut SpaceInstance, next: &ExecutablePlan, again: &ExecutablePlan| {
+        let check = SaveRequest {
+            check: true,
+            ..request(&[2; 16], SaveCondition::Revision(1))
+        };
+        let result = save_over(s, check, next, Some((bundle, again))).unwrap();
+        let SaveResult::Checked(result) = result else {
+            panic!()
+        };
+        result.refusal
+    };
+    let held = |s: &mut SpaceInstance| match refusal(s, &loose, &loose) {
+        None => false,
+        Some(SaveRefusal::HeldBack {
+            difference,
+            by_owner: true,
+            by_source: false,
+        }) => {
+            assert_eq!(difference.kind.name(), "confidentiality relaxed");
+            true
+        }
+        Some(other) => panic!("{other:?}"),
+    };
+    let listed = |s: &SpaceInstance| {
+        let all = s.lineages(OWNER).unwrap().into_iter();
+        all.map(|v| v.never_relax).collect::<Vec<_>>()
+    };
+    let created = s.instantiate(writer, LINEAGE, &BTreeMap::new(), false, 100);
+    let instance = created.unwrap().instance_id;
+    assert!(!held(&mut s));
+    assert_eq!(listed(&s), [false]);
+
+    needs(
+        Role::Owner,
+        s.set_runtime_updates(writer, LINEAGE, true, 100),
+    );
+    assert!(!held(&mut s));
+    s.set_runtime_updates(owner, LINEAGE, true, 100).unwrap();
+    assert!(held(&mut s));
+    assert_eq!(listed(&s), [true]);
+    needs(
+        Role::Owner,
+        s.set_runtime_updates(writer, LINEAGE, false, 100),
+    );
+
+    // The source can take back what the compiler loosened. What the source loosens
+    // itself is refused as such.
+    assert_eq!(refusal(&mut s, &strict, &loose), None);
+    assert!(matches!(
+        refusal(&mut s, &loose, &strict),
+        Some(SaveRefusal::Upgrade(
+            UpgradeRejection::LoosenedConfidentiality(_)
+        ))
+    ));
+
+    // Whoever made an instance can remove it, and ends no statement of an owner.
+    s.remove(writer, instance, 100).unwrap();
+    assert!(held(&mut s));
+    drop(s);
+
+    let mut s = f.open();
+    assert!(held(&mut s), "after the server opens the space again");
+    s.set_runtime_updates(owner, LINEAGE, false, 100).unwrap();
+    assert!(!held(&mut s));
+    assert_eq!(listed(&s), [false]);
+
+    // The statement ends with the lineage, and it is about this lineage alone.
+    s.set_runtime_updates(owner, LINEAGE, true, 100).unwrap();
+    let mut unrelated = strict.clone();
+    unrelated.header.lineage = LineageId([7; 32]);
+    let unknown = s.set_runtime_updates(owner, unrelated.header.lineage, true, 100);
+    assert!(matches!(
+        unknown,
+        Err(AdminError::Refused(ReasonClass::NotFound))
+    ));
+    assert!(s.never_relaxes(&strict).unwrap());
+    assert!(!s.never_relaxes(&unrelated).unwrap());
+    unrelated.interface.never_relax = true;
+    assert!(s.never_relaxes(&unrelated).unwrap());
+    s.forget(owner, LINEAGE, 100).unwrap();
+    assert!(!s.never_relaxes(&strict).unwrap());
+    drop(s);
+    assert!(!f.open().never_relaxes(&strict).unwrap());
 }
 
 #[test]
@@ -1360,7 +1503,10 @@ fn a_plan_is_a_basis_only_once_it_is_known_to_come_from_its_source() {
         .unwrap();
     let (plan, _) = s.compiled_version(LINEAGE, u64::MAX).unwrap().unwrap();
     assert_eq!(plan, running.plan_hash);
-    assert!(matches!(save(&mut s, &[3; 16]), Ok(SaveResult::Saved(_))));
+    assert!(matches!(
+        save(&mut s, &[3; 16]),
+        Ok(SaveResult::Saved(_, _))
+    ));
 }
 
 #[test]
@@ -1387,7 +1533,9 @@ fn unused_source_and_recompilation_belong_to_the_lineage_in_one_space() {
     ));
     let next = install(&mut s, 99, &handler(1), "saved");
     assert_eq!((next.revision, next.bundle_id), (2, original.bundle_id));
-    assert!(s.lineages(OWNER).unwrap()[0].succession[0].same_bundle);
+    let link = s.lineages(OWNER).unwrap()[0].succession[0];
+    assert!(link.same_bundle && !link.by_host);
+    assert_eq!(link.encode()[64], 1);
     assert_eq!(s.source(OWNER, LINEAGE).unwrap().1.compiler_version, "v2");
     let mut fork = plan();
     fork.header.lineage = LineageId([12; 32]);
@@ -1494,7 +1642,7 @@ fn check_and_save_refuse_dropped_or_retyped_row_links() {
     }
     assert!(matches!(
         save(&mut s, owner, req, &p, "keep"),
-        Ok(SaveResult::Saved(_))
+        Ok(SaveResult::Saved(_, _))
     ));
 }
 
@@ -1521,10 +1669,16 @@ fn creators_and_owners_control_instances_and_only_the_genesis_lineage_gets_one_r
     let bindings = [(INPUT, binding(10))].into();
     let writer = session(WRITER);
     let owner = session(OWNER);
-    policy(s.instantiate(session(READER), LINEAGE, &bindings, false, 100));
-    policy(s.instantiate(writer, LINEAGE, &bindings, true, 100));
-    policy(s.instances(WRITER));
-    policy(s.lineages(READER));
+    needs(
+        Role::Writer,
+        s.instantiate(session(READER), LINEAGE, &bindings, false, 100),
+    );
+    needs(
+        Role::Owner,
+        s.instantiate(writer, LINEAGE, &bindings, true, 100),
+    );
+    needs(Role::Owner, s.instances(WRITER));
+    needs(Role::Owner, s.lineages(READER));
     let instance = s
         .instantiate(writer, LINEAGE, &bindings, false, 100)
         .unwrap();
@@ -1536,8 +1690,11 @@ fn creators_and_owners_control_instances_and_only_the_genesis_lineage_gets_one_r
         s.forget(owner, LINEAGE, 101),
         Err(AdminError::Refused(ReasonClass::Guard))
     ));
-    policy(s.bind(session(OTHER), id, INPUT, &binding(11), 101));
-    policy(s.remove(session(OTHER), id, 101));
+    needs(
+        Role::Owner,
+        s.bind(session(OTHER), id, INPUT, &binding(11), 101),
+    );
+    needs(Role::Owner, s.remove(session(OTHER), id, 101));
     s.bind(writer, id, INPUT, &binding(12), 102).unwrap();
     assert_eq!(s.bound_by(OWNER, id, INPUT).unwrap(), WRITER);
     s.bind(owner, id, INPUT, &binding(13), 103).unwrap();
@@ -1614,6 +1771,7 @@ fn event(ingress: u64, actor: PrincipalId) -> QueuedEvent {
         evidence: None,
         admitted_at_ms: 110,
         random_seed: [0; 32],
+        provenance: None,
     }
 }
 
@@ -1683,6 +1841,7 @@ fn submit(store: &mut Store, edit: impl Fn(i64) -> EventOverlay) {
                     overlay.commit_decision = EventOutcome::Invocation {
                         applied: true,
                         receipt: Box::new(Outcome {
+                            not_kept: vec![],
                             observation: None,
                             event: Some(vec![n as u8; 16]),
                             request: None,
@@ -1732,7 +1891,10 @@ fn recovery_requires_a_direct_owner_and_a_fresh_gesture_for_that_batch() {
         review(&mut s, OWNER, SpaceVerbId::Recover, recovery_digest(5)),
         OWNER,
     );
-    policy(s.recover(&Crypto, session(WRITER), 5, Some(&proof), 110));
+    needs(
+        Role::Owner,
+        s.recover(&Crypto, session(WRITER), 5, Some(&proof), 110),
+    );
     assert!(matches!(
         s.recover(&Crypto, agent, 5, Some(&proof), 110),
         Err(AdminError::Refused(ReasonClass::Evidence))
@@ -1773,7 +1935,7 @@ fn an_owner_cannot_replay_a_save_after_the_sender_loses_the_owner_role() {
     assert_eq!(report.outcomes.len(), 1);
     assert_eq!(
         report.outcomes[0].1,
-        EventOutcome::Refused(RefusalReason::class(ReasonClass::Policy))
+        EventOutcome::Refused(RefusalReason::class(ReasonClass::Role(Role::Owner)))
     );
     assert_eq!(s.source(OTHER, LINEAGE).unwrap().0.revision, 1);
 }
@@ -1792,9 +1954,9 @@ fn rehearsals_use_retained_rows_private_effects_and_replay_only_inputs() {
             time_ms: 110
         }
     );
-    policy(s.history(READER));
-    policy(s.branches(READER));
-    policy(s.branch(writer, 3));
+    needs(Role::Owner, s.history(READER));
+    needs(Role::Owner, s.branches(READER));
+    needs(Role::Owner, s.branch(writer, 3));
     let id = s.branch(owner, 5).unwrap();
     let clearance = Clearance::new(&make_principal(10, &[]), &[], Default::default());
     let read = |s: &SpaceInstance| {
@@ -1814,21 +1976,25 @@ fn rehearsals_use_retained_rows_private_effects_and_replay_only_inputs() {
         principal: WRITER.0,
         expires_at_ms: 200,
     });
-    policy(s.branch_event(writer, id, event(30, OWNER), edit(40)));
+    refused(
+        ReasonClass::Invalid,
+        s.branch_event(writer, id, event(30, OWNER), edit(40)),
+    );
     s.branch_event(writer, id, event(30, WRITER), overlay)
         .unwrap();
     let req = SaveRequest {
         branch: Some(id),
         ..request(&[2; 16], SaveCondition::Revision(1))
     };
-    let SaveResult::Rehearsed(saved, changes, _) =
+    let SaveResult::Rehearsed(saved, comparison) =
         save(&mut s, owner, req, &extended(true), "upgrade").unwrap()
     else {
         panic!()
     };
     assert_eq!(saved.revision, 2);
     assert!(
-        changes
+        comparison
+            .changes
             .iter()
             .any(|c| matches!(c.change, Change::AddedField { .. }))
     );
@@ -1847,8 +2013,8 @@ fn rehearsals_use_retained_rows_private_effects_and_replay_only_inputs() {
     );
     assert_eq!(s.history(OWNER).unwrap()[..history.len()], history);
     assert_eq!(s.source(OWNER, LINEAGE).unwrap().0.revision, 1);
-    policy(s.discard_branch(writer, id));
-    policy(s.merge_branch(writer, id, 111, |_| panic!()));
+    needs(Role::Owner, s.discard_branch(writer, id));
+    needs(Role::Owner, s.merge_branch(writer, id, 111, |_| panic!()));
     let candidate = extended(true);
     let lock = lock(LINEAGE);
     let previous_lock = Some((s.lineages(OWNER).unwrap()[0].bundle_id, &lock));
@@ -1965,7 +2131,7 @@ fn one_queue_turn_has_one_winner_and_retries_are_scoped_to_the_actor() {
         assert!(matches!(
             outcomes.as_slice(),
             [
-                Ok(SaveResult::Saved(Saved { revision: 2, .. })),
+                Ok(SaveResult::Saved(Saved { revision: 2, .. }, _)),
                 Err(AdminError::Save(SaveRefusal::Condition {
                     present_revision: Some(2)
                 }))
@@ -1991,7 +2157,10 @@ fn undo_targets_the_senders_event_and_history_starts_at_the_retained_floor() {
     let f = Fixture::new("undo");
     let mut s = populated(&f);
     grant(&mut s, OTHER, Role::Writer);
-    policy(s.undo(session(OTHER), WRITER, &[20; 16], 120, None));
+    needs(
+        Role::Owner,
+        s.undo(session(OTHER), WRITER, &[20; 16], 120, None),
+    );
     let report = s
         .undo(session(WRITER), WRITER, &[20; 16], 120, None)
         .unwrap();
@@ -2040,6 +2209,30 @@ fn reopening_adopts_the_active_plan_of_each_configured_lineage() {
         }
         store = space.into_store().unwrap();
     }
+}
+
+#[test]
+fn reopening_adopts_the_plan_that_decodes_among_those_never_installed() {
+    let f = Fixture::new("never-installed");
+    let mut store = f.create().into_store().unwrap();
+    let mut plan = handler(3);
+    plan.header.lineage = LineageId([6; 32]);
+    let hash = store.write(|w| w.retain_executable(&plan)).unwrap();
+    store.park().unwrap();
+    // These bytes match their hash, which comes first, and do not decode.
+    let bytes = (0u32..)
+        .map(|n| [encode_executable(&plan).unwrap(), n.to_le_bytes().to_vec()].concat())
+        .find(|bytes| content_hash(bytes) < hash.0)
+        .unwrap();
+    rusqlite::Connection::open(f.0.join("space"))
+        .unwrap()
+        .execute(
+            "INSERT INTO plans (hash, executable) VALUES (?, ?)",
+            (content_hash(&bytes), &bytes),
+        )
+        .unwrap();
+    let running = f.open().running(plan.header.lineage).unwrap();
+    assert_eq!(running.plan_hash, hash);
 }
 
 #[test]
@@ -2115,19 +2308,64 @@ fn shortened_save_history_preserves_the_approved_revision_and_retry() {
 }
 
 #[test]
+fn opening_finds_retained_saves_without_decoding_their_batches() {
+    let f = Fixture::new("save-events");
+    let mut space = f.create();
+    let first = install(&mut space, 1, &handler(1), "first");
+    let last = install(&mut space, 2, &handler(2), "second");
+    drop(space);
+    let db = rusqlite::Connection::open(f.0.join("space")).unwrap();
+    let damaged = db.execute(
+        "UPDATE batch_log SET record=x'00' WHERE batch=?",
+        [first.position],
+    );
+    assert_eq!(damaged.unwrap(), 1);
+    drop(db);
+    let reopened = f.open();
+    assert_eq!(reopened.running(LINEAGE), Some(last));
+    assert_eq!(
+        reopened.saved_receipt(OWNER, &[1; 16]).unwrap(),
+        Some(first)
+    );
+}
+
+#[test]
+fn opening_leaves_out_a_retained_save_whose_event_differs() {
+    for change in [
+        "DELETE FROM events WHERE batch=?",
+        "UPDATE events SET principal=zeroblob(32) WHERE batch=?",
+        "UPDATE events SET batch=batch+1 WHERE batch=?",
+        "UPDATE events SET outcome=NULL WHERE batch=?",
+    ] {
+        let f = Fixture::new("save-without-event");
+        let mut space = f.create();
+        let first = install(&mut space, 1, &handler(1), "first");
+        let last = install(&mut space, 2, &handler(2), "second");
+        drop(space);
+        let db = rusqlite::Connection::open(f.0.join("space")).unwrap();
+        assert_eq!(db.execute(change, [last.position]).unwrap(), 1);
+        drop(db);
+        assert_eq!(f.open().running(LINEAGE), Some(first), "{change}");
+    }
+}
+
+#[test]
 fn expired_update_authority_cannot_install_or_consume_the_retry_key() {
     let f = Fixture::new("save-expiry");
     let mut space = f.create();
     let first = install(&mut space, 1, &handler(1), "first");
     let req = request(&[2; 16], SaveCondition::Revision(first.revision));
-    policy(save_if_current(
-        &mut space,
-        session(OWNER),
-        req,
-        &handler(2),
-        "second",
-        || false,
-    ));
+    refused(
+        ReasonClass::ENDED,
+        save_if_current(
+            &mut space,
+            session(OWNER),
+            req,
+            &handler(2),
+            "second",
+            || false,
+        ),
+    );
     assert_eq!(space.running(LINEAGE), Some(first));
     assert!(
         space
@@ -2320,6 +2558,241 @@ fn replay_reopens_the_saved_source_designated_root_and_branch_image() {
     );
     assert!(recovered.instances(OWNER).unwrap()[0].is_root);
     assert_eq!(recovered.branch_image(OWNER, branch).unwrap().0, b"frozen");
+}
+
+/// Installs `p` as the server does after it has compiled the bundle of `text`.
+fn recompiled(
+    space: &mut SpaceInstance,
+    running: Saved,
+    p: &ExecutablePlan,
+    text: &str,
+) -> Result<Saved, Declined> {
+    let files = SourceFiles {
+        entry: "main.ts".into(),
+        modules: [("main.ts".into(), text.as_bytes().to_vec())].into(),
+        lock: b"fixed".to_vec(),
+    };
+    let plans = [SourcePlan {
+        plan: p,
+        entry: &files.entry,
+        export: "default",
+        debug: None,
+    }];
+    let names = lock_with_fields(p.header.lineage, Some("amount"), Some("ready"));
+    let installed = space.install_recompiled(
+        running,
+        &[77; 32],
+        2,
+        CompiledSave {
+            plans: &plans,
+            files: &files,
+            compiler_version: "v2",
+            lock: &names,
+            previous_lock: Some((running.bundle_id, &names)),
+            recompiled: None,
+            consumers: &[],
+            diagnostics: vec![],
+        },
+    );
+    installed.unwrap()
+}
+
+#[test]
+fn the_server_installs_what_it_compiled_from_the_running_bundle() {
+    let f = Fixture::new("recompiled");
+    let mut space = f.create();
+    let first = install(&mut space, 1, &handler(1), "main");
+
+    let other = recompiled(&mut space, first, &handler(2), "other").unwrap_err();
+    assert!(other.reason.contains("Invalid"), "{other:?}");
+    assert_eq!(space.running(LINEAGE), Some(first));
+    assert!(!space.replaced_by_host(&first));
+
+    let second = recompiled(&mut space, first, &handler(2), "main").unwrap();
+    assert_eq!(second.actor, history::HOST);
+    assert_eq!(second.revision, 2);
+    assert_eq!(second.bundle_id, first.bundle_id);
+    assert_ne!(second.plan_hash, first.plan_hash);
+
+    // Another version was installed while the server compiled.
+    let late = recompiled(&mut space, first, &handler(3), "main").unwrap_err();
+    assert!(
+        late.reason.contains("present_revision: Some(2)"),
+        "{late:?}"
+    );
+    drop(space);
+    let space = f.open();
+    assert_eq!(space.running(LINEAGE), Some(second));
+    assert_eq!(
+        space.installations(OWNER).unwrap(),
+        [(first.plan_hash, second)]
+    );
+
+    // An owner who read the first version has the source that runs, and goes
+    // back to its plan. Another save from there would lose that change.
+    let mut space = space;
+    let mut save_from_first = |id: u8, p: &ExecutablePlan| {
+        let condition = SaveCondition::Revision(first.revision);
+        let key = [id; 16];
+        let request = request(&key, condition);
+        let result = save(&mut space, session(OWNER), request, p, "main");
+        result.map_err(|error| format!("{error:?}"))
+    };
+    let Ok(SaveResult::Saved(third, ..)) = save_from_first(3, &handler(1)) else {
+        panic!()
+    };
+    let late = save_from_first(4, &handler(3)).unwrap_err();
+    assert!(late.contains("present_revision: Some(3)"), "{late:?}");
+    assert_eq!(third.plan_hash, first.plan_hash);
+    assert!(space.replaced_by_host(&third));
+    assert!(!space.replaced_by_host(&second));
+}
+
+/// T-LIFE-32. A server cannot withdraw a statement made in the source.
+#[test]
+fn a_server_keeps_the_statement_in_the_source() {
+    let f = Fixture::new("recompiled-source-statement");
+    let mut space = f.create();
+    let mut stated = handler(1);
+    stated.interface.never_relax = true;
+    let running = install(&mut space, 1, &stated, "main");
+    let refused = recompiled(&mut space, running, &handler(2), "main").unwrap_err();
+    assert!(!refused.for_now);
+    assert!(refused.reason.contains("HeldBack"), "{refused:?}");
+    assert_eq!(space.running(LINEAGE), Some(running));
+
+    let mut edited = handler(2);
+    edited.interface.never_relax = true;
+    recompiled(&mut space, running, &edited, "main").unwrap();
+}
+
+#[test]
+fn a_plan_that_the_server_compiled_can_have_other_writers() {
+    let other = HandlerId(8);
+    let written_by = |writers: &[HandlerId]| {
+        let id = PolicyId(9);
+        let mut p = handler(1);
+        let edit = p.handlers[&HandlerId(7)].clone();
+        p.handlers.insert(other, edit);
+        let alternatives = writers
+            .iter()
+            .map(|writer| PolicyAtom {
+                kind: atom_kind::HANDLER,
+                parameters: vec![AtomParameter::Int {
+                    value: writer.0.into(),
+                }],
+                guards: Default::default(),
+                evidence: Default::default(),
+            })
+            .collect();
+        p.policies.insert(
+            id,
+            PolicyDef {
+                confidentiality: Confidentiality {
+                    clauses: Default::default(),
+                },
+                integrity: IntegrityExpr::None,
+                authorship: None,
+                represented_principal: None,
+                authorized_writers: Some(Confidentiality {
+                    clauses: [PolicyClause { alternatives }].into(),
+                }),
+            },
+        );
+        let field = p.relations.get_mut(&R).unwrap().fields.get_mut(&F).unwrap();
+        field.write_ceiling = Some(id);
+        p
+    };
+    let f = Fixture::new("recompiled-writers");
+    let mut space = f.create();
+    let first = install(&mut space, 1, &written_by(&[HandlerId(7)]), "main");
+    let wider = written_by(&[HandlerId(7), other]);
+    // An owner can hold back this change and then let the same build try again.
+    let owner = session(OWNER);
+    space.set_runtime_updates(owner, LINEAGE, true, 1).unwrap();
+    let held = recompiled(&mut space, first, &wider, "main").unwrap_err();
+    assert!(held.for_now);
+    assert!(held.reason.contains("HeldBack"), "{held:?}");
+    assert_eq!(space.running(LINEAGE), Some(first));
+    space.set_runtime_updates(owner, LINEAGE, false, 2).unwrap();
+    let second = recompiled(&mut space, first, &wider, "main").unwrap();
+    // Owners can read what changed.
+    let record = space.save_approval(OWNER, second).unwrap().unwrap();
+    assert_eq!(record.prior, Some(first.plan_hash.0));
+    let WriterChanges::V1(changes) = record.changes;
+    assert_eq!(changes.len(), 1);
+
+    let link = space.lineages(OWNER).unwrap()[0].succession[0];
+    let plans = [first.plan_hash.0, second.plan_hash.0].concat();
+    assert_eq!(link.encode(), [plans.as_slice(), &[2]].concat()[..]);
+    assert_eq!(space.compiled_from(second.lineage), Some(first.plan_hash));
+
+    // The comparison with the plan that ran refuses a looser floor.
+    let mut open = wider.clone();
+    open.policies
+        .get_mut(&PolicyId(9))
+        .unwrap()
+        .authorized_writers = None;
+    let refused = recompiled(&mut space, second, &open, "main").unwrap_err();
+    assert!(refused.reason.contains("LoosenedIntegrity"), "{refused:?}");
+    assert_eq!(space.running(LINEAGE), Some(second));
+}
+
+#[test]
+fn a_space_keeps_the_last_try_for_the_plan_that_runs() {
+    let f = Fixture::new("recompile-entry");
+    let mut space = f.create();
+    let first = install(&mut space, 1, &handler(1), "main");
+    assert_eq!(space.recompile(LINEAGE).unwrap(), None);
+    for refused in [None, Some("main.ts does not compile".into())] {
+        let entry = Recompile {
+            plan: first.plan_hash,
+            bundle: first.bundle_id.unwrap(),
+            build: "a build".into(),
+            starts: 3,
+            time_ms: 5,
+            refused,
+        };
+        space.record_recompile(LINEAGE, &entry).unwrap();
+        drop(space);
+        space = f.open();
+        assert_eq!(space.recompile(LINEAGE).unwrap(), Some(entry));
+    }
+
+    // A source edit can keep the executable. The new source has no refusal.
+    let edited = install(&mut space, 5, &handler(1), "edited");
+    assert_eq!(edited.plan_hash, first.plan_hash);
+    assert_ne!(edited.bundle_id, first.bundle_id);
+    drop(space);
+    space = f.open();
+    assert_eq!(space.recompile(LINEAGE).unwrap(), None);
+
+    // The entry says nothing of the next plan, also after a removal.
+    install(&mut space, 2, &handler(2), "main");
+    assert_eq!(space.recompile(LINEAGE).unwrap(), None);
+    space.forget(session(OWNER), LINEAGE, 3).unwrap();
+    install(&mut space, 4, &handler(1), "main");
+    assert_eq!(space.recompile(LINEAGE).unwrap(), None);
+}
+
+#[test]
+fn an_open_editor_does_not_install_a_removed_pattern_again() {
+    let f = Fixture::new("removed-while-edited");
+    let mut space = f.create();
+    let first = install(&mut space, 1, &handler(1), "main");
+    space.forget(session(OWNER), LINEAGE, 105).unwrap();
+    let stale = request(&[2; 16], SaveCondition::Revision(first.revision));
+    let refused = save(&mut space, session(OWNER), stale, &handler(2), "main");
+    assert!(
+        matches!(
+            refused,
+            Err(AdminError::Save(SaveRefusal::Condition {
+                present_revision: None
+            }))
+        ),
+        "{refused:?}"
+    );
+    assert_eq!(space.running(LINEAGE), None);
 }
 
 fn add_reference(p: &mut ExecutablePlan, id: InputId, kind: RefKind) {
@@ -3195,10 +3668,25 @@ impl Texts {
     }
 
     fn save(self, s: &mut SpaceInstance, id: u8, indexed: bool) -> Result<SaveResult, AdminError> {
+        self.compiled(s.running(LINEAGE), id, indexed, |compiled| {
+            let key = [id; 16];
+            let request = request(&key, SaveCondition::None);
+            s.save(session(OWNER), request, || Ok(compiled))
+        })
+    }
+
+    /// Runs `work` with the plan that a compiler gave for the source `source`.
+    fn compiled<T>(
+        self,
+        previous: Option<Saved>,
+        source: u8,
+        indexed: bool,
+        work: impl FnOnce(CompiledSave<'_>) -> T,
+    ) -> T {
         let p = self.plan(indexed);
         let files = SourceFiles {
             entry: "main.ts".into(),
-            modules: [("main.ts".into(), vec![b'a' + id])].into(),
+            modules: [("main.ts".into(), vec![b'a' + source])].into(),
             lock: b"fixed".to_vec(),
         };
         let plans = [SourcePlan {
@@ -3218,23 +3706,16 @@ impl Texts {
                 .map(|(n, name)| (n, LockScope::Fields(R), Some(name.as_str()))),
         );
         let lock = LockSnapshot::new(LINEAGE, names, BTreeMap::new()).unwrap();
-        let previous = s.running(LINEAGE).map(|saved| (saved.bundle_id, &lock));
-        s.save(
-            session(OWNER),
-            request(&[id; 16], SaveCondition::None),
-            || {
-                Ok(CompiledSave {
-                    plans: &plans,
-                    files: &files,
-                    compiler_version: "v1",
-                    lock: &lock,
-                    previous_lock: previous,
-                    recompiled: None,
-                    consumers: &[],
-                    diagnostics: vec![],
-                })
-            },
-        )
+        work(CompiledSave {
+            plans: &plans,
+            files: &files,
+            compiler_version: "v1",
+            lock: &lock,
+            previous_lock: previous.map(|saved| (saved.bundle_id, &lock)),
+            recompiled: None,
+            consumers: &[],
+            diagnostics: vec![],
+        })
     }
 
     /// Runs one instance of the plan without the index over `rows` rows.
@@ -3242,7 +3723,7 @@ impl Texts {
         let mut s = f.create();
         assert!(matches!(
             self.save(&mut s, 1, false),
-            Ok(SaveResult::Saved(_))
+            Ok(SaveResult::Saved(_, _))
         ));
         s.instantiate(session(OWNER), LINEAGE, &BTreeMap::new(), false, 100)
             .unwrap();
@@ -3298,7 +3779,7 @@ fn a_save_adds_an_index_to_more_rows_than_one_transaction_can_rewrite() {
     let mut replay = copy.create().into_store().unwrap();
     let mut s = NARROW.populated(&f, LARGE_ROWS, LARGE_BATCH);
     let hash = executable_hash(&NARROW.plan(true)).unwrap();
-    let SaveResult::Saved(saved) = NARROW.save(&mut s, 2, true).unwrap() else {
+    let SaveResult::Saved(saved, _) = NARROW.save(&mut s, 2, true).unwrap() else {
         panic!()
     };
     assert_eq!((saved.revision, saved.plan_hash), (2, hash));
@@ -3342,6 +3823,20 @@ fn a_save_adds_an_index_to_more_rows_than_one_transaction_can_rewrite() {
 }
 
 #[test]
+fn a_recompiled_plan_that_exceeds_the_commit_limit_is_declined_for_now() {
+    let f = Fixture::new("oversized-recompile");
+    let mut s = WIDE.populated(&f, 64, 8);
+    let first = s.running(LINEAGE).unwrap();
+    let result = WIDE.compiled(Some(first), 1, true, |compiled| {
+        s.install_recompiled(first, &[77; 32], 120, compiled)
+    });
+    let declined = result.unwrap().unwrap_err();
+    assert!(declined.for_now, "{declined:?}");
+    assert_eq!(s.running(LINEAGE), Some(first));
+    assert_eq!(active_plans(&s), [first.plan_hash]);
+}
+
+#[test]
 fn a_save_that_exceeds_the_commit_limit_is_refused_and_keeps_the_running_plan() {
     let f = Fixture::new("oversized-save");
     let mut s = WIDE.populated(&f, 64, 8);
@@ -3351,12 +3846,14 @@ fn a_save_that_exceeds_the_commit_limit_is_refused_and_keeps_the_running_plan() 
         matches!(result, Err(AdminError::Save(SaveRefusal::TooLarge))),
         "{result:?}"
     );
+    assert!(result.unwrap_err().to_string().contains("commit-pages"));
+    assert_eq!(SaveRefusal::TooLarge.class(), ReasonClass::Budget);
     assert_eq!(s.running(LINEAGE), Some(first));
     assert_eq!(active_plans(&s), [first.plan_hash]);
     drop(s);
     let mut s = f.open();
     assert_eq!(s.running(LINEAGE).unwrap().plan_hash, first.plan_hash);
-    let SaveResult::Saved(next) = WIDE.save(&mut s, 3, false).unwrap() else {
+    let SaveResult::Saved(next, _) = WIDE.save(&mut s, 3, false).unwrap() else {
         panic!()
     };
     assert_eq!(next.revision, 2);

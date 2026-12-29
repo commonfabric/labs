@@ -13,6 +13,7 @@ declare const defaultValue: unique symbol;
 declare const statement: unique symbol;
 declare const field: unique symbol;
 declare const verb: unique symbol;
+declare const reads: unique symbol;
 declare const instance: unique symbol;
 
 /** A file in this space. Only its media type and byte length are readable. */
@@ -275,8 +276,14 @@ export interface HandlerContext {
   readonly owner?: object;
 }
 
+/** What a bound handler reads, for a type that has no call signature. */
+type BoundReading<Event> = { readonly [reads]: (event: Event) => void };
+
 /** A handler bound to its state and exposed for a later event. */
-export type Verb<Event> = ((event: Event) => void) & { readonly [verb]: true };
+export type Verb<Event> =
+  & ((event: Event) => void)
+  & { readonly [verb]: true }
+  & BoundReading<Event>;
 
 /**
  * Reads the viewer's role in this space or the space containing `ref`.
@@ -287,9 +294,17 @@ export declare function myRole(
   ref?: object,
 ): "sender" | "reader" | "writer" | "owner";
 
-/** Reads the current entries in the space containing the reference or this instance. */
+/**
+ * Reads the current entries in the space containing the reference or this instance.
+ * A change of a role moves no entry. The order means nothing to a person, so sort
+ * the entries before you show them.
+ */
 export declare function members(ref?: object): readonly {
   readonly subject: Principal | undefined;
+
+  /** The group identifier. Only `everyone` has neither a subject nor a group. */
+  readonly group?: string;
+
   readonly role: ReturnType<typeof myRole>;
 }[];
 
@@ -442,6 +457,17 @@ type PatternOutput<Output> = Output extends unknown ?
       })
   : never;
 
+/** Statements about a pattern as a whole. */
+export interface PatternOptions {
+  /**
+   * States that an update of the runtime never loosens a label, a writer list, a
+   * required gesture or an integrity floor of this pattern, or of a pattern that
+   * it embeds. A save is refused if it keeps something that only a newer compiler
+   * loosened. It is accepted if the source states the stricter form itself.
+   */
+  readonly runtimeUpdates: "never-relax";
+}
+
 /**
  * Declares a pattern whose body can be evaluated for a viewer.
  * Inference checks the body's full return type. Explicit output declarations
@@ -462,6 +488,7 @@ export declare function pattern<
     & (symbol extends keyof ReturnType<Body>
       ? ReturnType<Body> extends ComputedViews ? unknown : never
       : unknown),
+  options?: PatternOptions,
 ): Pattern<Input, Output>;
 export declare function pattern<
   Input extends object,
@@ -473,6 +500,7 @@ export declare function pattern<
       context: PatternContext,
     ) => NoInfer<PatternOutput<Output>>)
     & (typeof TITLE extends keyof Explicit<Output> ? never : unknown),
+  options?: PatternOptions,
 ): Pattern<Input, Output>;
 
 const unavailableValue: unique symbol = Symbol();

@@ -228,7 +228,13 @@ pub enum OutboxResponse {
 #[serde(into = "StoredBinding")]
 pub struct Binding {
     pub idempotent: bool,
+
+    /// The readers and the evidence of the answer, without a rule of the request
+    /// that releases it. Only the queue of an agent uses these readers, and a
+    /// server loads no value with such a rule for a handler or a page. The answer
+    /// itself gets the label of the request.
     pub response_label: Label,
+
     pub instance: [u8; 32],
     pub handler: u32,
     pub owning_row: Option<[u8; 32]>,
@@ -261,15 +267,17 @@ impl From<Binding> for StoredBinding {
     }
 }
 
-/// An answer has the readers of its request, also those that a release rule of
-/// its label lets in, and the evidence of its service.
+/// An answer keeps the request's release rules, the service's evidence and
+/// every restriction on readers that the binding and the request impose.
 fn answer_label(labels: &LabelStore, request: &Request) -> Option<FactoredLabel> {
     let asked = labels.label(request.request_label)?;
     let asked = labels.dictionary().resolve(asked).ok()?;
-    let plain = Label {
-        confidentiality: asked.confidentiality().to_vec(),
-        integrity: request.binding.response_label.integrity.clone(),
-    };
+    let mut plain = request.binding.response_label.clone();
+    if plain.confidentiality != asked.confidentiality() {
+        plain
+            .confidentiality
+            .extend_from_slice(asked.confidentiality());
+    }
     FactoredLabel::new(plain, asked.exchange_units().to_vec()).ok()
 }
 
@@ -954,6 +962,7 @@ fn a_batch_carries_the_largest_response_and_no_larger_one() -> Result<()> {
             evidence: None,
             admitted_at_ms: 1000,
             random_seed: [5; 32],
+            provenance: None,
         };
         let result = Sequencer::open(&mut store, BatchLimits::default())?.submit(
             vec![event],

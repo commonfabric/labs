@@ -3,6 +3,7 @@
 // Reserved internal destinations for the Home handoff, never exported verbs.
 pub(crate) const NOTICE: u32 = u32::MAX - 1;
 pub(crate) const CANCEL_NOTICE: u32 = u32::MAX - 2;
+pub(crate) mod answers;
 mod harness;
 pub use harness::{AgentPayload, Harness, agent_bytes};
 pub(crate) use harness::{RequestWrite, ends_request, requests};
@@ -20,13 +21,16 @@ use std::{
 use commonfabric_core_exec::outbox::{
     Failure, OutboxCheck, OutboxResponse, RequestId, SinkId, SinkSpec, State, can_resume, recover,
 };
+use commonfabric_core_exec::roles::Payer;
 use commonfabric_core_ir::identity::SiteId;
 use commonfabric_core_kernel::IntegrityAtom;
 use commonfabric_core_store::{
     binding::Store,
-    events::{AdmissionConfig, EventAdmission, PrincipalId},
+    daily,
+    events::{AdmissionConfig, EventAdmission},
     outbox::{Egress, Outbox, Request, largest_response},
 };
+use serde::Deserialize;
 use tokio::sync::mpsc::{Receiver, error::TryRecvError};
 use tokio_util::sync::CancellationToken;
 
@@ -142,28 +146,88 @@ pub struct Service<'a> {
 /// come from the space's own store.
 #[derive(Default)]
 pub struct Registry {
+    pub(crate) answers: answers::Answers,
+    migrated: BTreeSet<([u8; 32], SinkId)>,
     harnesses: BTreeMap<SinkId, Harness>,
     specs: BTreeMap<SinkId, SinkSpec>,
     connectors: BTreeMap<SinkId, Mutex<Box<dyn Connector + Send>>>,
     names: BTreeMap<String, (SinkId, Duration)>,
     unsent: UnsentRequests,
     rates: Rates,
+    paid: BTreeSet<SinkId>,
+    daily: DailyLimits,
 }
 
 /// How many requests each person sent in the current interval, on the whole
 /// server. Each entry has the time at which its interval ends. A restart forgets
-/// them.
+/// them, except for those of a space in a day, which the space keeps.
 #[derive(Clone, Default)]
 pub(crate) struct Rates(Arc<Mutex<Counts>>);
 
-type Counts = BTreeMap<(Counted, PrincipalId), (u64, u32)>;
+type Counts = BTreeMap<(Counted, Payer), (u64, u32)>;
 
-/// What has a limit of its own for each person.
+/// What has a limit of its own for a person or space.
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub(crate) enum Counted {
     Service(SinkId),
     /// A call in the pattern of an instance.
     Call([u8; 32], SiteId),
+    /// The paid requests of a space in a day, which count for the space and not
+    /// for a person (EFFECT-87).
+    Day {
+        /// Whether they belong to chains that nobody started.
+        unattended: bool,
+    },
+}
+
+/// For whom a request counts.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Charge {
+    pub person: Payer,
+    pub space: [u8; 32],
+    /// Whether the request belongs to a chain that nobody started.
+    pub unattended: bool,
+}
+
+impl Charge {
+    /// Whose count `what` is.
+    pub(crate) fn of(&self, what: Counted) -> Payer {
+        match what {
+            Counted::Day { .. } => Payer::Visitors(self.space),
+            Counted::Service(_) | Counted::Call(..) => self.person,
+        }
+    }
+}
+
+/// How many paid requests a space sends in a day. One server has one pair of
+/// numbers for all its spaces.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq)]
+#[serde(default, deny_unknown_fields)]
+pub struct DailyLimits {
+    /// For the requests that count for people, all of them together.
+    pub people: u32,
+
+    /// For the requests of chains that nobody started. The number is smaller, so
+    /// that this work never uses up what people need.
+    pub unattended: u32,
+}
+
+impl Default for DailyLimits {
+    fn default() -> Self {
+        Self {
+            people: 5000,
+            unattended: 1000,
+        }
+    }
+}
+
+impl DailyLimits {
+    pub(crate) fn of(&self, unattended: bool) -> u32 {
+        match unattended {
+            true => self.unattended,
+            false => self.people,
+        }
+    }
 }
 
 impl Rates {
@@ -178,19 +242,54 @@ impl Rates {
         (now / Self::SERVICE_INTERVAL_MS + 1) * Self::SERVICE_INTERVAL_MS
     }
 
-    pub(crate) fn sent(&self, what: Counted, payer: PrincipalId, now: u64) -> u32 {
+    /// Takes over what a space counted before the server started.
+    pub(crate) fn restore(&self, space: [u8; 32], store: &Store, now: u64) -> HostResult<()> {
+        let calls = daily::daily_calls(store, now)?;
+        let interval = (now, Self::day_end(now));
+        for (unattended, count) in [(false, calls.attended), (true, calls.unattended)] {
+            let (what, payer) = (Counted::Day { unattended }, Payer::Visitors(space));
+            // A space that opens again has counted in memory too.
+            let known = self.sent(what, payer, now);
+            if count > known {
+                self.add(what, payer, interval, count - known);
+            }
+        }
+        Ok(())
+    }
+
+    /// When a space that has used its requests of a day can send again.
+    pub(crate) fn day_end(now: u64) -> u64 {
+        (now / daily::DAY_MS + 1) * daily::DAY_MS
+    }
+
+    /// Counts requests of the interval from `now` to `end`, and stores what counts
+    /// for the day. The requests are committed already, so a failure to store is
+    /// only logged.
+    pub(crate) fn add_stored(
+        &self,
+        store: &mut Store,
+        (what, payer): (Counted, Payer),
+        (now, end): (u64, u64),
+        requests: u32,
+    ) {
+        if requests == 0 {
+            return;
+        }
+        self.add(what, payer, (now, end), requests);
+        if let Counted::Day { unattended } = what
+            && let Err(error) = daily::count_daily_calls(store, now, unattended, requests)
+        {
+            crate::auth::log_error("The daily count of a space was not stored", error);
+        }
+    }
+
+    pub(crate) fn sent(&self, what: Counted, payer: Payer, now: u64) -> u32 {
         let entries = self.entries();
         let entry = entries.get(&(what, payer));
         entry.map_or(0, |&(end, count)| if end > now { count } else { 0 })
     }
 
-    pub(crate) fn add(
-        &self,
-        what: Counted,
-        payer: PrincipalId,
-        (now, end): (u64, u64),
-        requests: u32,
-    ) {
+    pub(crate) fn add(&self, what: Counted, payer: Payer, (now, end): (u64, u64), requests: u32) {
         let mut entries = self.entries();
         if entries.len() >= Self::LIMIT {
             entries.retain(|_, (end, _)| *end > now);
@@ -213,8 +312,12 @@ impl Rates {
 #[derive(Clone, Default)]
 pub(crate) struct UnsentRequests(Arc<Mutex<BTreeMap<[u8; 32], Unsent>>>);
 
+/// The number of a label without a committed class belongs to one evaluation.
+/// A later evaluation can give the same response ID to a different label.
+pub(crate) type UnsentKey = ([u8; 32], commonfabric_core_kernel::Label);
+
 /// The unsent requests of one instance, with the time of the first try.
-type Unsent = BTreeMap<[u8; 32], Instant>;
+type Unsent = BTreeMap<UnsentKey, Instant>;
 
 impl UnsentRequests {
     /// Past this number for one instance, a request that is not sent reads as
@@ -222,21 +325,20 @@ impl UnsentRequests {
     const LIMIT: usize = 256;
     const KEPT: Duration = Duration::from_secs(60 * 60);
 
-    pub(crate) fn contains(&self, instance: &[u8; 32], response: &[u8; 32]) -> bool {
+    pub(crate) fn contains(&self, instance: &[u8; 32], response: &UnsentKey) -> bool {
         let instances = self.instances();
-        instances
-            .get(instance)
-            .is_some_and(|unsent| unsent.contains_key(response))
+        let at = instances.get(instance).and_then(|u| u.get(response));
+        at.is_some_and(|at| at.elapsed() < Self::KEPT)
     }
 
-    pub(crate) fn remove(&self, instance: &[u8; 32], response: &[u8; 32]) {
+    pub(crate) fn remove(&self, instance: &[u8; 32], response: &UnsentKey) {
         if let Some(unsent) = self.instances().get_mut(instance) {
             unsent.remove(response);
         }
     }
 
     /// Returns whether the request was not known as unsent.
-    pub(crate) fn insert(&self, instance: [u8; 32], response: [u8; 32]) -> bool {
+    pub(crate) fn insert(&self, instance: [u8; 32], response: UnsentKey) -> bool {
         fn forget(unsent: &mut Unsent) {
             unsent.retain(|_, at| at.elapsed() < UnsentRequests::KEPT);
         }
@@ -248,8 +350,12 @@ impl UnsentRequests {
             });
         }
         let unsent = instances.entry(instance).or_default();
-        if unsent.contains_key(&response) {
-            return false;
+        if let Some(at) = unsent.get_mut(&response) {
+            let forgotten = at.elapsed() >= Self::KEPT;
+            if forgotten {
+                *at = Instant::now();
+            }
+            return forgotten;
         }
         if unsent.len() >= Self::LIMIT {
             forget(unsent);
@@ -260,6 +366,40 @@ impl UnsentRequests {
     fn instances(&self) -> std::sync::MutexGuard<'_, BTreeMap<[u8; 32], Unsent>> {
         self.0.lock().unwrap_or_else(|poison| poison.into_inner())
     }
+}
+
+#[test]
+fn unsent_requests_are_bounded_separately_for_each_instance() {
+    let unsent = UnsentRequests::default();
+    let instance = [1; 32];
+    for n in 0..UnsentRequests::LIMIT {
+        let mut response = [0; 32];
+        response[..8].copy_from_slice(&(n as u64).to_le_bytes());
+        assert!(unsent.insert(instance, (response, Default::default())));
+    }
+    let next = ([1; 32], Default::default());
+    assert!(!unsent.insert(instance, next.clone()));
+    assert!(!unsent.contains(&instance, &next));
+    assert!(unsent.insert([2; 32], next.clone()));
+    unsent.remove(&instance, &([0; 32], Default::default()));
+    assert!(unsent.insert(instance, next.clone()));
+    assert!(unsent.contains(&instance, &next));
+}
+
+#[test]
+fn an_unsent_request_is_known_only_under_its_own_label() {
+    let unsent = UnsentRequests::default();
+    let instance = [1; 32];
+    let response = [2; 32];
+    let public = (response, commonfabric_core_kernel::Label::default());
+    let mut private = public.clone();
+    private.1.confidentiality = vec![vec![commonfabric_core_kernel::Atom::User("alice".into())]];
+    assert!(unsent.insert(instance, private.clone()));
+    assert!(!unsent.contains(&instance, &public));
+    assert!(unsent.insert(instance, public.clone()));
+    unsent.remove(&instance, &public);
+    assert!(unsent.contains(&instance, &private));
+    assert!(!unsent.contains(&instance, &public));
 }
 
 /// Names in the log why a service gets no request.
@@ -296,6 +436,13 @@ pub(crate) fn note(line: String) {
 }
 
 impl Registry {
+    /// Records which stored answers a page can use and which sinks have
+    /// a named service for every binding.
+    pub(crate) fn set_answers(&mut self, answers: answers::Answers) {
+        self.migrated = answers.migrated(|id| self.specs.get(&id).is_some_and(|s| s.repeatable));
+        self.answers = answers;
+    }
+
     /// Adds a service under the `name` that effects state.
     pub fn register(
         &mut self,
@@ -354,6 +501,23 @@ impl Registry {
         &self.rates
     }
 
+    /// Sets how many paid requests each space sends in a day.
+    pub fn limit_daily(&mut self, limits: DailyLimits) {
+        self.daily = limits;
+    }
+
+    /// Counts the requests to a service against the daily numbers.
+    pub fn set_paid(&mut self, service: SinkId) {
+        self.paid.insert(service);
+    }
+
+    /// The daily number for the requests to a service that costs money. A run of
+    /// an agent always does.
+    pub(crate) fn daily(&self, service: &SinkId, unattended: bool) -> Option<u32> {
+        let paid = self.paid.contains(service) || self.is_harness(service);
+        paid.then(|| self.daily.of(unattended))
+    }
+
     /// Exposes the core's policy inputs without exposing credentials.
     pub fn specs(&self) -> &BTreeMap<SinkId, SinkSpec> {
         &self.specs
@@ -373,6 +537,43 @@ pub(crate) fn test_service(id: u8, repeatable: bool) -> SinkSpec {
         max_response_bytes: 4096,
         recipient: commonfabric_core_exec::outbox::Recipient::Service,
     }
+}
+
+#[test]
+fn paid_requests_share_a_daily_limit_only_within_one_space_and_class() {
+    let mut registry = Registry::default();
+    let service = [7; 32];
+    registry.set_paid(service);
+    assert_eq!(registry.daily(&service, false), Some(5_000));
+    assert_eq!(registry.daily(&service, true), Some(1_000));
+    assert_eq!(registry.daily(&[8; 32], false), None);
+    let member = |id| Payer::Person(commonfabric_core_store::events::PrincipalId([id; 32]));
+    let payer = Charge {
+        person: member(1),
+        space: [2; 32],
+        unattended: false,
+    };
+    let other = Charge {
+        person: member(3),
+        ..payer
+    };
+    let elsewhere = Charge {
+        space: [4; 32],
+        ..payer
+    };
+    let people = Counted::Day { unattended: false };
+    let automatic = Counted::Day { unattended: true };
+    let rates = registry.rates();
+    let now = 42;
+    rates.add(people, payer.of(people), (now, Rates::day_end(now)), 5_000);
+    let count = |charge: Charge, what| rates.sent(what, charge.of(what), now);
+    assert_eq!(count(other, people), 5_000);
+    assert_eq!(count(elsewhere, people), 0);
+    assert_eq!(count(other, automatic), 0);
+    assert_ne!(
+        payer.of(Counted::Service(service)),
+        other.of(Counted::Service(service))
+    );
 }
 
 /// Protocol boundaries for host instrumentation and crash testing.
@@ -689,6 +890,7 @@ impl OutboxDispatcher {
     /// (EFFECT-83).
     pub fn drive(
         &mut self,
+        space: [u8; 32],
         registry: &Registry,
         now: i64,
         wake: &Waker,
@@ -737,7 +939,12 @@ impl OutboxDispatcher {
             advanced |= match recover(&mut self.outbox, id, &self.sinks)? {
                 Some(request) => match registry.harnesses.get(&sink) {
                     Some(target) => self.harness(target, request, now)?,
-                    None => self.without_service(&request, now)?,
+                    None => {
+                        let migrated = request.repeatable
+                            && request.binding.owning_row.is_some()
+                            && registry.migrated.contains(&(space, sink));
+                        self.without_service(&request, now, migrated)?
+                    }
                 },
                 None => true,
             };
@@ -748,9 +955,11 @@ impl OutboxDispatcher {
 
     /// Leaves a request whose service is gone until it expires, because the
     /// operator can bring the service back. Returns whether the request ended.
-    fn without_service(&mut self, request: &Request, now: i64) -> HostResult<bool> {
+    fn without_service(&mut self, request: &Request, now: i64, migrated: bool) -> HostResult<bool> {
         if now < request.expires_at_ms && !request.canceled {
-            note("Stored requests wait for a service that this server no longer has".into());
+            if !migrated {
+                note("Stored requests wait for a service that this server no longer has".into());
+            }
             return Ok(false);
         }
         // The page of a request that was never sent asks again. Nothing here

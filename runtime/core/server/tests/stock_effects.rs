@@ -745,8 +745,7 @@ async fn signed_directory_recovers_one_logical_delivery_and_releases_the_receive
         assert_eq!(sink.attempts.len(), 2);
         assert_eq!(sink.attempts[0], sink.attempts[1]);
         assert_eq!(sink.keys.len(), 1);
-        Sink::reply(retry).await;
-        let (owner, first) = subscription(
+        let (mut owner, first) = subscription(
             signed_socket(addr, 1).await,
             space.to_vec(),
             entity.to_vec(),
@@ -754,9 +753,13 @@ async fn signed_directory_recovers_one_logical_delivery_and_releases_the_receive
             fixture::VIEW.0,
         )
         .await;
+        Sink::reply(retry).await;
+        // The delta arrives after the server has stored the reply.
+        let delta = settled(&mut owner).await;
         drop((owner, child));
         let row = verify(&data, &sink, 0, false);
-        assert!(first.rows.windows(32).any(|v| v == row));
+        assert!(!first.rows.windows(32).any(|v| v == row));
+        assert!(delta.windows(32).any(|v| v == row));
         untouched();
     })
     .await
@@ -953,12 +956,13 @@ async fn directory_demand(restart: bool) {
             let retry = sink.accept_body(&question).await;
             assert_eq!(sink.attempts.len(), 2);
             assert_eq!(sink.keys.len(), 1);
-            Sink::answer(retry).await;
             let mut viewer = signed_socket(addr, 2).await;
             assert_eq!(
                 subscribe_in(&mut viewer, space, one, &instance).await,
-                2
+                1
             );
+            Sink::answer(retry).await;
+            assert_position(&mut viewer, 2).await;
             (child, addr, viewer)
         } else {
             Sink::answer(held).await;
@@ -1014,15 +1018,24 @@ async fn directory_demand(restart: bool) {
 
 #[tokio::test]
 async fn signed_branch_records_an_unsent_effect_and_dispatches_only_on_merge() {
-    timeout(LIMIT, branch_effect(true)).await.unwrap();
+    timeout(LIMIT, branch_effect(None)).await.unwrap();
 }
 
 #[tokio::test]
 async fn signed_branch_merge_rechecks_the_recipient_before_committing_rows() {
-    timeout(LIMIT, branch_effect(false)).await.unwrap();
+    timeout(LIMIT, branch_effect(Some(ReasonClass::Policy)))
+        .await
+        .unwrap();
 }
 
-async fn branch_effect(served: bool) {
+#[tokio::test]
+async fn signed_branch_merge_counts_paid_requests_at_the_time_of_the_merge() {
+    timeout(LIMIT, branch_effect(Some(ReasonClass::Budget)))
+        .await
+        .unwrap();
+}
+
+async fn branch_effect(refusal: Option<ReasonClass>) {
     use commonfabric_core_abi::space::arguments;
     use commonfabric_core_exec::space_instance::SpaceVerbId;
     use commonfabric_core_server::protocol::{Disposition, EventMessage, FrameMessage, Shown};
@@ -1055,6 +1068,7 @@ async fn branch_effect(served: bool) {
             session_values: vec![],
             dependencies: vec![],
             evidence: None,
+            statement: vec![],
         })
         .encode()
         .unwrap()
@@ -1106,7 +1120,14 @@ async fn branch_effect(served: bool) {
             .is_none()
     );
     dispatcher.into_store().park().unwrap();
-    if !served {
+    if refusal == Some(ReasonClass::Budget) {
+        let path = root.join("server.json");
+        let mut config: serde_json::Value =
+            serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        config["services"]["delivery"]["paid"] = json!(true);
+        config["daily_limits"] = json!({"people": 0});
+        fs::write(path, config.to_string()).unwrap();
+    } else if refusal == Some(ReasonClass::Policy) {
         // Not everybody may read this space.
         let mut services = delivery(sink.listener.local_addr().unwrap(), false);
         services["delivery"]["recipient"] = json!("everyone");
@@ -1129,9 +1150,9 @@ async fn branch_effect(served: bool) {
     let [Some(Stored::Record(fields))] = outcomes.as_slice() else {
         panic!("{outcomes:?}")
     };
-    if !served {
+    if let Some(reason) = refusal {
         assert_eq!(fields[&2], Stored::text(&"refused".into()));
-        assert_eq!(fields[&3], Stored::Enum(ReasonClass::Policy as u32));
+        assert_eq!(fields[&3], Stored::Enum(reason.code().into()));
         drop((owner, child));
         verify_refused(&data);
         assert!(sink.listener.accept().now_or_never().is_none());
@@ -1214,8 +1235,7 @@ async fn a_response_larger_than_a_write_holds_back_no_other() {
             settled(&mut owner).await;
             settled(&mut other).await;
         }
-        // The space still answers. Only the owner may write, and change 1.1 of
-        // docs/plans/runtime-layers says so to the reader.
+        // The space still answers. Only the owner may write.
         let bytes = event(&other, 11);
         let bytes = exchange(&mut other, bytes).await;
         let ServerMessage::Frame(frame) = ServerMessage::decode(&bytes).unwrap() else {
@@ -1223,7 +1243,7 @@ async fn a_response_larger_than_a_write_holds_back_no_other() {
         };
         assert!(matches!(
             &frame.outcomes[0].kind,
-            Outcome::Refused { reason } if reason.class() == ReasonClass::NotFound
+            Outcome::Refused { reason } if reason.class() == ReasonClass::Role(Role::Writer)
         ));
         drop((owner, other, child));
 
@@ -1393,6 +1413,7 @@ async fn act_after_typing(source: &str) -> (Vec<Outcome>, u64) {
                 session_scope_values: vec![],
                 sealed_burst: Some(wire::SealedBurst::Replay(edit)),
                 after_burst_id: None,
+                statement: vec![],
             })),
         }),
     };

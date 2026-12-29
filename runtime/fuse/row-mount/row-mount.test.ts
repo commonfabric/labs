@@ -157,6 +157,8 @@ function setup(
   options: {
     journalDirectory?: string;
     pages?: boolean;
+    /** Refuses the page that is read as this one, counted from zero. */
+    refusedPage?: number;
     links?: boolean;
     source?: boolean;
   } = {},
@@ -323,6 +325,18 @@ function setup(
       else if (m.kind === "subscribe") {
         subscriptions.set(m.view, m);
         if (options.pages) pages.push(m.window.cursor);
+        if (options.refusedPage === pages.length - 1) {
+          const { subId, requestId } = m;
+          const reason = "refused";
+          send(encodeMessage({
+            kind: "refusal",
+            seq: ++seq,
+            subId,
+            requestId,
+            reason,
+          }));
+          return;
+        }
         const more = options.pages && pages.length === 1;
         const page = () => {
           const writer = new FrameWriter("payload");
@@ -357,7 +371,9 @@ function setup(
               m.view === 1 ? ["orders"] : m.view === 2 ? ["one", "two"] : ["2"],
             ),
         }));
-      } else throw new Error("Unexpected request");
+      } else if (m.kind !== "unsubscribe") {
+        throw new Error("Unexpected request");
+      }
     },
   };
   const mount = new RowMountVfs(peer, {
@@ -416,8 +432,8 @@ function setup(
       ),
     );
   }
-  function revoke() {
-    const { subId, requestId } = subscriptions.get(2)!;
+  function revoke(view = 2) {
+    const { subId, requestId } = subscriptions.get(view)!;
     send(
       encodeMessage({
         kind: "refusal",
@@ -462,6 +478,27 @@ describe("RowMountVfs", () => {
       ...[16383, 32767, 49151, 65535].map((i) => result[i].slice(7)),
     ]);
     expect(new Set(result).size).toBe(65537);
+  });
+
+  it("reads a list again if the row before a page was removed", async () => {
+    const options: { pages: boolean; refusedPage?: number } = {
+      pages: true,
+      refusedPage: 1,
+    };
+    const { mount, pages } = setup("owner", undefined, options);
+    await expect(mount.readdir(view)).rejects.toThrow("EAGAIN");
+    options.refusedPage = undefined;
+    // The fixture sends the pages of its list by their number.
+    pages.length = 0;
+    expect((await mount.readdir(view)).length).toBe(65537);
+  });
+
+  it("refuses the space if the first page of a list is refused", async () => {
+    const { mount } = setup("owner", undefined, {
+      pages: true,
+      refusedPage: 0,
+    });
+    await expect(mount.readdir(view)).rejects.toThrow("EACCES");
   });
 
   it("resolves a reference link and queries the referenced row outside its view", async () => {

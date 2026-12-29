@@ -166,7 +166,7 @@ fn refused(outcome: Outcome, class: ReasonClass) {
 }
 
 #[test]
-fn t_space_3_checks_each_message_class_and_sender_setting() {
+fn t_space_3_checks_each_message_class_against_the_role() {
     use SpaceMessageKind::*;
     for (kind, minimum) in [
         (Open, Sender),
@@ -181,14 +181,9 @@ fn t_space_3_checks_each_message_class_and_sender_setting() {
         (CreateInstance, Writer),
         (Administer, Owner),
     ] {
-        for enabled in [false, true] {
-            assert!(!admits_message(None, kind, enabled));
-            for r in [Sender, Reader, Writer, Owner] {
-                assert_eq!(
-                    admits_message(Some(r), kind, enabled),
-                    r >= minimum && (enabled || r != Sender)
-                );
-            }
+        assert!(!admits_message(None, kind));
+        for r in [Sender, Reader, Writer, Owner] {
+            assert_eq!(admits_message(Some(r), kind), r >= minimum);
         }
     }
 }
@@ -214,13 +209,12 @@ fn t_space_3_leave_keeps_everyone_and_views_observe_authority() {
     committed(reviewed(&mut s, A, 1, Grant(Principal(B), Sender)));
     assert_eq!(s.me(B).unwrap().role, Sender);
     let birth = s.me(B).unwrap().entry_id.unwrap();
-    assert_eq!(s.space(B), Err(Policy));
-    assert_eq!(s.members(B), Err(Policy));
-    assert_eq!(s.changes(B), Err(Policy));
+    assert_eq!(s.space(B), Err(NotFound));
+    assert_eq!(s.members(B), Err(NotFound));
+    assert_eq!(s.changes(B), Err(NotFound));
     drop(s);
     let mut s = dir.open();
-    assert_eq!(s.me(B), Err(NotFound));
-    refused(reviewed(&mut s, A, 2, Grant(Principal(C), Sender)), Guard);
+    assert_eq!(s.me(B).unwrap().role, Sender);
     committed(reviewed(&mut s, A, 3, Grant(Principal(B), Reader)));
     assert_eq!(s.space(B), Ok(meta));
     committed(reviewed(&mut s, A, 4, Grant(Everyone, Writer)));
@@ -235,7 +229,8 @@ fn t_space_3_leave_keeps_everyone_and_views_observe_authority() {
     assert_eq!(s.me(C).unwrap().role, Writer);
     assert_eq!(s.me(C).unwrap().entry_id, None);
     refused(reviewed(&mut s, A, 5, Grant(Everyone, Owner)), Guard);
-    refused(call(&mut s, B, 6, Revoke(Everyone), None), Policy);
+    let owner = ReasonClass::Role(Owner);
+    refused(call(&mut s, B, 6, Revoke(Everyone), None), owner);
     let left = call(&mut s, B, 7, Leave, None);
     committed(left.clone());
     assert_eq!(call(&mut s, B, 7, Leave, None), left);
@@ -275,7 +270,7 @@ fn t_space_4_only_the_relation_admits_a_principal() {
     let dir = Fixture::new();
     let store = dir.store();
     let live = store.members().clone();
-    assert_eq!(role(&live, A, true), None);
+    assert_eq!(role(&live, A), None);
     drop(store);
     let mut s = dir.create(ID, false);
     for actor in [B, C, PrincipalId(ID)] {
@@ -471,7 +466,8 @@ fn t_space_9_only_a_sole_owner_can_confirm_deletion_and_every_message_then_misse
         s.reviews().issue_nonce(ID, delete.id(), A, false, 100, 20),
         Err(ReviewError::Refused(reason)) if reason.class() == NotFound
     ));
-    refused(call(&mut s, A, 5, delete, Some(&pending)), Policy);
+    let owner = ReasonClass::Role(Owner);
+    refused(call(&mut s, A, 5, delete, Some(&pending)), owner);
     committed(reviewed(&mut s, B, 6, Delete(ID)));
     let check = |s: &mut SpaceInstance| {
         assert!(s.deleted());
