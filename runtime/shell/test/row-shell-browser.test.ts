@@ -10,13 +10,16 @@ import { didFromDigest } from "@commonfabric/lib-shell/row";
 import {
   decodeControl,
   decodeServerMessage,
+  decodeSettled,
   encodeControl,
   encodeMessage,
+  encodeSettled,
   type EndSession,
   FrameReader,
   FrameWriter,
   spaceArguments,
   spaceVerbs,
+  viewRefusalMessage,
 } from "@commonfabric/client/protocol";
 import { describe, it } from "@commonfabric/test-support/test";
 
@@ -995,6 +998,113 @@ describe("a page without its first content", { ignore: unavailable }, () => {
       await page.evaluate(() => dispatchEvent(new Event("pagehide")));
       await page.clock.runFor(120_000);
       expect([opened.length, discoveries]).toEqual([1, 1]);
+    });
+  });
+
+  it("keeps an action whose outcome is of an unknown kind, and goes on (T-CONN-19)", async () => {
+    await exerciseInstance(list, async (page) => {
+      const input = page.locator("cf-input input");
+      await input.waitFor();
+      let press: string | undefined;
+      let asked = 0;
+      const connection = await cutConnections(page, [], (bytes) => {
+        if (typeof bytes === "string" || !press) return bytes;
+        if (bytes[5] === 25) {
+          asked++;
+          const reply = decodeSettled(new Uint8Array(bytes));
+          return Buffer.from(
+            encodeSettled({ ...reply, state: { kind: "unknown" } }),
+          );
+        }
+        if (bytes[5] !== 5) return bytes;
+        const frame = decodeServerMessage(new Uint8Array(bytes));
+        if (frame.kind !== "frame") return bytes;
+        const outcomes = frame.outcomes.map((outcome) =>
+          outcome.clientEventId === press
+            ? { kind: "unknown", clientEventId: press } as const
+            : outcome
+        );
+        return Buffer.from(encodeMessage({ ...frame, outcomes }));
+      });
+      const { actions, opened, sockets } = connection;
+      await page.reload();
+      const add = async (title: string) => {
+        await input.fill(title);
+        await page.locator(`span:text-is("${title}")`).waitFor();
+        await page.getByRole("button", { name: "Add item" }).click();
+      };
+      const item = (title: string) => page.locator(`p:text-is("${title}")`);
+      const settled = () =>
+        page.evaluate(() =>
+          (globalThis as typeof globalThis & {
+            commonfabric: { viewSettled(): Promise<void> };
+          }).commonfabric.viewSettled()
+        );
+      const message = page.getByText(
+        "The action may or may not have been saved.",
+      );
+
+      await input.pressSequentially("Milk");
+      await page.locator('span:text-is("Milk")').waitFor();
+      await settled();
+      // The next action that the page sends to the pattern is the press.
+      const instance = new URL(page.url()).pathname.split("cfrow1:")[1];
+      const before = actions.length;
+      const isPress = Promise.withResolvers<void>();
+      const push = actions.push.bind(actions);
+      actions.push = (action) => {
+        if (action.instance === instance && !press) {
+          press = action.id;
+          isPress.resolve();
+        }
+        return push(action);
+      };
+      await page.getByRole("button", { name: "Add item" }).click();
+      await isPress.promise;
+      await message.waitFor();
+      await item("Milk").waitFor();
+      await settled();
+      // The page took back what it had predicted, so the draft is there again.
+      expect(await input.inputValue()).toBe("Milk");
+      await add("Bread");
+      await item("Bread").waitFor();
+      expect(await page.getByText("Session ended").count()).toBe(0);
+      expect(opened).toHaveLength(1);
+      expect(asked).toBe(0);
+
+      // The next session asks once, and gets an answer that is unknown too.
+      await sockets[0].close();
+      await add("Eggs");
+      await item("Eggs").waitFor();
+      await settled();
+      expect(opened).toHaveLength(2);
+      expect(asked).toBe(1);
+      expect(await page.locator("section > p").allTextContents())
+        .toEqual(["Milk", "Bread", "Eggs"]);
+      expect(actions.slice(before).filter(({ id }) => id === press))
+        .toHaveLength(1);
+    });
+  });
+
+  it("says that a view with an unknown refusal cannot be shown (T-CONN-19)", async () => {
+    await exerciseInstance(draft, async (page) => {
+      await page.locator("cf-input input").waitFor();
+      await cutConnections(page, [], (bytes) => {
+        if (typeof bytes === "string" || bytes[5] !== 4) return bytes;
+        const first = decodeServerMessage(new Uint8Array(bytes));
+        if (first.kind !== "first") return bytes;
+        const { seq, subId, requestId } = first;
+        return Buffer.from(encodeMessage({
+          kind: "refusal",
+          seq,
+          subId,
+          requestId,
+          reason: "refused",
+          code: "unknown",
+        }));
+      });
+      await page.reload();
+      await page.getByText(viewRefusalMessage(undefined, "unknown")).waitFor();
     });
   });
 
