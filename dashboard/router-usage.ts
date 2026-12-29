@@ -381,7 +381,10 @@ export interface Totals {
   bytesFromClients: number;
   requests: number;
 
-  /** A client of two routers counts at each. */
+  /**
+   * The most clients that used any one resource. One that only signed in, or
+   * only kept a space open, counts. A client of two routers counts at each.
+   */
   clients: number;
 
   /** What one client received: the highest of the routers' numbers. */
@@ -417,8 +420,8 @@ function together(hour: number, reports: readonly RouterHour[]): Totals {
     requests: sum(all("everything", "requests", "max")),
     clients: sum(reports.map(({ usage }) =>
       highest(
-        ["bytes-to-client", "bytes-from-client", "requests"].map((resource) =>
-          usage.get(usageKey("principal", resource))?.scopes ?? 0
+        [...usage].map(([key, { scopes }]) =>
+          key.startsWith(usageKey("principal", "")) ? scopes : 0
         ),
       )
     )),
