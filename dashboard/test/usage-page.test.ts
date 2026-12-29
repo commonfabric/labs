@@ -349,7 +349,7 @@ describe("usagePage()", () => {
       settingsLine(A, "applied", HOUR),
       report(A, HOUR, "principal", "requests", { past_ceiling: 1 }),
     ]);
-    expect(rowsWith(body, "1 client passed")[0])
+    expect(rowsWith(body, "1 client passed").at(-1))
       .toContain('<span class="dot red"></span>needs a look');
     expect(rowsWith(body, "The router started")[0])
       .toContain('<span class="dot amber"></span>notable');
