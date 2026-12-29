@@ -180,7 +180,7 @@ results for 90 days.
   pattern grows.
 - The job then times the Topics page in Chrome, on a generated board of 4,800
   topics at a 28 ms round trip and 15 Mbit/s, and
-  `tasks/add-topics-benchmarks.ts` adds twelve of its timings to the same
+  `tasks/add-topics-benchmarks.ts` adds 13 of its timings to the same
   report. They are charted at `/bench` and served by `/bench/runs.json` and
   `/bench/steps.json` under `match=topics%20page`. These times are mostly
   simulated network wait, so read them without the machine calibration. The

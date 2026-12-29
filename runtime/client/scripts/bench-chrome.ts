@@ -890,7 +890,8 @@ const QUIET_MS = 33_000;
  * comes after nobody has used the board for `QUIET_MS`. Before that wait, the
  * person saves two comments, and then a program without a page saves some. The
  * first save after a server starts also prepares the board for writing, so only
- * the person's second one is timed.
+ * the person's second one is timed. The person then opens the largest topic in
+ * the list.
  */
 export async function shellSample(
   browser: Browser,
@@ -949,33 +950,56 @@ export async function shellSample(
       [demo.key + ".shellOpen"]: await open(),
     };
     stage = "a topic";
-    const topic = page.locator("aside li button").first();
-    const label = (await topic.textContent())?.trim().match(/^#\d+ /)?.[0];
-    if (!label) throw new Error("Missing topic number");
-    await page.evaluate(arm, { selector: "article h2", expected: label });
-    await topic.click();
+    const list = page.locator("aside li button");
+    const numbers = (await list.allTextContents()).map((label) =>
+      Number(label.trim().match(/^#(\d+) /)?.[1])
+    );
+    const [largest] = switches(demo.topics, numbers);
+    const link = (number: number) =>
+      list.filter({ hasText: new RegExp("^#" + number + " ") });
+    const other = numbers.find((number) => number !== largest.numericId)!;
+    await page.evaluate(arm, {
+      selector: "article h2",
+      expected: "#" + other + " ",
+    });
+    await link(other).click();
     await page.evaluate(() => document.rowBench.paint);
-    for (const text of ["First web comment", "Next web comment"]) {
-      stage = text;
-      await page.locator('cf-input[aria-label="Comment"] input').fill(text);
-      await page.evaluate(arm, {
-        selector: "article ol li:last-child p",
-        expected: text,
-        event: "click",
-      });
+    const act = async (
+      target: Parameters<typeof arm>[0],
+      step: () => Promise<void>,
+    ) => {
+      await page.evaluate(arm, { ...target, event: "click" });
       const before = { sent, incoming };
-      await page.getByRole("button", { name: "Post Comment", exact: true })
-        .click();
+      await step();
       const ms = await page.evaluate(async () =>
         await document.rowBench.paint - document.rowBench.start
       );
       const sentBytes = sent - before.sent;
-      samples[demo.key + ".shellSave"] = {
+      return {
         ms,
         sentBytes,
         payloadBytes: sentBytes + incoming - before.incoming,
       };
+    };
+    for (const text of ["First web comment", "Next web comment"]) {
+      stage = text;
+      await page.locator('cf-input[aria-label="Comment"] input').fill(text);
+      samples[demo.key + ".shellSave"] = await act(
+        { selector: "article ol li:last-child p", expected: text },
+        () =>
+          page.getByRole("button", { name: "Post Comment", exact: true })
+            .click(),
+      );
     }
+    stage = "the largest topic";
+    samples[demo.key + ".shellSwitch"] = await act(
+      {
+        selector: "article h2",
+        expected: "#" + largest.numericId + " ",
+        article: discussion(largest),
+      },
+      () => link(largest.numericId).click(),
+    );
     await page.goto("about:blank");
     stage = "saves without a page";
     Object.assign(samples, await saveSample(demo, url));

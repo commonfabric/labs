@@ -18,7 +18,8 @@ const SAVES = 5;
  * Saves one comment on each of the board's first topics, each over a new
  * connection, as the Topics command line does. The time runs from the start of
  * the connection to the server's receipt, without network delay. The first save
- * after a server starts also prepares the board for writing, so it is left out.
+ * after a server starts also prepares the board for writing, so another save
+ * must come before these.
  */
 export async function saveSample(demo: Demo, url: string): Promise<Samples> {
   const { signers, space, handlers, root } = demo;
@@ -66,9 +67,8 @@ export async function saveSample(demo: Demo, url: string): Promise<Samples> {
       socket.close();
     }
   };
-  await save(0);
   const saves = [];
-  for (let i = 1; i <= SAVES; i++) saves.push(await save(i));
+  for (let i = 0; i < SAVES; i++) saves.push(await save(i));
   return {
     [demo.key + ".saveAlone"]: {
       ...saves[0],
