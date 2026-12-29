@@ -79,7 +79,6 @@ import {
   registrationStatus,
   reservedInstance,
   resolveOpening,
-  watchInlineSpaces,
   whenRunnable,
   whileLoading,
 } from "../src/row/panels.ts";
@@ -769,47 +768,6 @@ describe("previewExport()", () => {
     const exports = [...api.exports, data];
     expect(previewExport({ ...api, exports })).toBe(data);
     expect(previewExport({ ...api, exports: [...exports, list] })).toBe(list);
-  });
-});
-
-describe("watchInlineSpaces()", () => {
-  it("forgets only the missing inline space and drops its notice on close", async () => {
-    using _browser = browser();
-    const page = new SigningKey().did;
-    const target = new SigningKey().did;
-    const address = `cf://shell.invalid/${target}/~space`;
-    const host = Object.assign(new Control(), { getAttribute: () => address });
-    const app = { querySelectorAll: () => [host] };
-    const forgotten = Promise.withResolvers<string>();
-    const requests: string[] = [];
-    const connect = (did: string) => {
-      requests.push(did);
-      return Promise.resolve({
-        driver: {
-          resolve(url: string) {
-            requests.push(url);
-            return Promise.resolve({ kind: "notFound" });
-          },
-        },
-        forgetPlans: forgotten.resolve,
-      } as unknown as DeviceConnection);
-    };
-    const views = watchInlineSpaces(
-      app as unknown as HTMLElement,
-      page,
-      connect,
-      () => Promise.reject(new Error("A missing page cannot mount")),
-    );
-    try {
-      expect(await forgotten.promise).toBe(spaceDigest(target));
-      expect(requests).toEqual([target, address]);
-      expect(host.children[0].children[0].textContent).toBe(
-        "Inline space unavailable.",
-      );
-    } finally {
-      await views.stop();
-    }
-    expect(host.children).toEqual([]);
   });
 });
 
@@ -1948,31 +1906,19 @@ describe("Row shell browser", () => {
     });
   });
 
-  it("routes gestures to their issuing view before matching an identical target", async () => {
+  it("sends a journaled action through the mounted page", async () => {
     const lease = directory(await linked());
-    const sent: string[] = [];
-    const view = (name: string) => ({
-      send() {
-        sent.push(name);
+    const event = lease.driver.event(7, Uint8Array.of(3), undefined, lease);
+    const bytes = encodeMessage(event);
+    const sent: Uint8Array[] = [];
+    const page = {
+      send(frame: Uint8Array) {
+        sent.push(frame);
         return true;
       },
-      owns: (id: string) => id === name,
-      matches: (space: string, instance: string) =>
-        space === lease.space && instance === lease.instance,
-    });
-    const first = "01".repeat(32);
-    const second = "02".repeat(32);
-    const sibling = "03".repeat(32);
-    for (const id of [first, second, sibling]) {
-      const event = lease.driver.event(7, Uint8Array.of(3), id, lease);
-      expect(
-        sendRowAction(encodeMessage(event), view(first), lease.driver, [
-          view(sibling),
-          view(second),
-        ]),
-      ).toBe(true);
-    }
-    expect(sent).toEqual([first, second, sibling]);
+    };
+    expect(sendRowAction(bytes, page, lease.driver)).toBe(true);
+    expect(sent).toEqual([bytes]);
   });
 
   it("submits and settles a signed projected action without a mounted pattern", async () => {

@@ -28,7 +28,6 @@ engine in the browser's worker.
 | 1. A sub-pattern applied in the template | `<Row item={x} />`, `TemplateNode::Application` | The server of the page, `collect` in `server/src/exec_core/mounts.rs`, with the outer instance's rows | The page's subscription, as a list of `Mount` | The page's core and renderer, in a slot | Depth 16, counted with the instances around it in all spaces and on all servers. The place of a part that fails or is too deep says "This page does not exist, or you cannot open it." A limit the parts reach together in the browser refuses the page |
 | 2. A pattern passed as a value | An application whose target is `SubPlanTarget::Reference` | as 1 | as 1 | as 1 | A lookup or input that only the part declares: the part stays empty. Any other failure affects only its place, as in way 1 |
 | 3. A reference to an instance | `{member}`, `TemplateNode::MemberView` (LANG-84), a wish for an instance, a spread of an instance (`delegate_mount`) | The server of the instance | A subscription for each place on the page's session | The page's core and renderer, in a `cf-part` | A place on another server says "not supported yet". Cycles and excessive depth end in links |
-| 4. `className="cf-inline-space"` with an address in `aria-label` | Home's default profile | The server of the part | A subscription of its own | A second worker, core and renderer: `watchInlineSpaces` in `shell/src/row/panels.ts`, `mountPattern` in `lib-shell/src/row/mount.ts` | Shows nothing for the same space. `localSpace` refuses another server. "Inline space unavailable." and "Retry" |
 
 Paths under `server/`, `exec/`, `kernel/`, `abi/` and `verify/` are in
 `runtime/core/`, the others in `runtime/`. Panels of the shell are not parts.
@@ -43,7 +42,7 @@ Facts that decide the design:
 - **A press names the subscription that drew the control.** In ways 1 and 2
   the evidence includes the path of applications. The server checks each
   template, row and slot in the instance of the subscription. Way 3 needs
-  a subscription for the referenced instance. Way 4 has a host of its own.
+  a subscription for the referenced instance. Home shows its default profile this way.
 - **The outer pattern cannot read what a person types in a part.** `#dispatch`
   in `client/src/render/renderer.ts` ignores `input`, `change`, `submit` and
   `cf-*` events of elements inside.
@@ -111,17 +110,13 @@ is not open is in the tab order. After it opens, the focus stays on the place,
 and the next Tab goes into the part. An open part stays open. The browser does
 not find or print the text of a part that is not open.
 
-**What no longer exists:** `cf-inline-space`, a worker for each part, and the
-evaluation of other instances inside a page's delivery.
-
 ## Changes
 
 | Change | Needs | Size | Tests | A person notices |
 | --- | --- | --- | --- | --- |
 | 1 | Nothing. Check first whether an event for a handler that a sub-pattern owns passes the comparison of plans (`application/event.rs`, line 2318). | +750, −90 | `client/test/renderer.test.ts`; `client/integration/trusted.browser.test.ts`: a press commits in the second subscription, in a sub-pattern in the third row, and in a pattern passed as a value. Its evidence is refused for another row, subscription or instance. | A trusted button in a sub-pattern works |
 | 3 | 1, change 1 of plan 1 | +950, −120 | A new `parts.browser.test.ts` in `client/integration/`: the same instance, space, server and another server as a parameter; one part refused while others work; a cycle; Tab opens a part below the screen; a part arrives while the person types; of 200 cards only those near the screen open. | Parts from other spaces appear, and one that they may not open says why |
-| 4 | 3 | +70, −330 | The converted one | The profile appears sooner, and one kept in Home itself appears at all |
-| 5 | 4, and measurements for 1 and 20 parts in one space: the time to a full first screen and the bytes for one change are not worse than before. Not at the same time as change 9 of plan 5. | +150, −1,500 | Rewrite `nested_member_mounts_reuse_verified_providers_on_main_and_branch` in `t_tgt_15.rs`, both `directory_delivered_member_view_…` in `routing.rs` and `exec/tests/execution/slots.rs` for two subscriptions. `cf read` prints the address of a part. | A page with many parts reacts faster |
+| 5 | Measurements for 1 and 20 parts in one space: the time to a full first screen and the bytes for one change are not worse than before. Not at the same time as change 9 of plan 5. | +150, −1,500 | Rewrite `nested_member_mounts_reuse_verified_providers_on_main_and_branch` in `t_tgt_15.rs`, both `directory_delivered_member_view_…` in `routing.rs` and `exec/tests/execution/slots.rs` for two subscriptions. `cf read` prints the address of a part. | A page with many parts reacts faster |
 | 6 | 3, change 6 of plan 9 | +700, −30 | Those of change 3 with another server, which stops and returns; the browser connects to the page's server only; a press in a part counts there, and its evidence is refused for another instance; without a valid statement nothing is passed on; in a part, a picture opens, an upload is stored by the other server and its event is accepted there, a video starts in the middle, and a guest loads its files; a person without access gets the same answer as for a missing file. | A page from a friend's server appears in theirs |
 | 7 | Nothing. A trusted control inside such a part needs 1 | +900 | The four cases above | A list row can remember that it is unfolded |
 
@@ -155,10 +150,6 @@ evaluation of other instances inside a page's delivery.
    `server/src/queue.rs`), and `MAX_PLANS` (32, `exec/src/client/mod.rs`,
    `abi/src/lib.rs`), still within `MAX_INSTALLED_BYTES`. `remove_subscription`
    releases plans that nothing uses.
-4. **Home uses a reference.** In `patterns/system/home/main.tsx`,
-   `{chosen.target}` replaces the element with the class. Delete
-   `watchInlineSpaces`, `MountInline` and `inlinePatterns` in `entry.ts`.
-   Convert the test in `shell/test/row-assets.test.ts`.
 5. **Remove the evaluation of parts in a page.** The arm for `MemberView` in
    `collect` and in `mounts_instances` (`exec_core/window.rs`); `Member`,
    `Source::member` and its two implementations (`Windows` in `mounts.rs`,
@@ -244,9 +235,9 @@ as `server/src/session/first_view.rs` does for the opening page.
 
 ## Stored data and running clients
 
-Stored rows and plans stay. In the repository only Home uses the class; another
-pattern with it shows an empty element until its author writes the reference.
-Open pages of an older build work until change 5, and then reload.
+Stored rows and plans stay. Home shows its default profile through
+`{chosen.target}`. A class name on an empty element opens nothing. Open
+pages of an older build work until change 5, and then reload.
 
 ## Cost
 
@@ -283,7 +274,7 @@ are far away.
 
 | What could go wrong | What prevents it, or shows it |
 | --- | --- |
-| The outer pattern covers "Share with everyone" with a drawing of "Next" | CLIENT-65: no evidence from a covered or transparent control. All parts are in one document, so one test finds it. Way 4 has this gap today |
+| The outer pattern covers "Share with everyone" with a drawing of "Next" | CLIENT-65: no evidence from a covered or transparent control. All parts are in one document, so one test finds it. |
 | The server that delivers the page reads the parts that it passes on, and delivers the script, which can press at the part's server | The owner decided that a server that a person opens may speak for them (plan 9), and plan 9 names this under its risks. `admits_server` only blocks a whole server |
 | Many parts on other servers load the page's server | It passes messages on without evaluating them, and the limit of 256 parts holds. Measure the processor time and the delay with 1 and 20 such parts |
 | A component around a part puts its text into an event of the outer pattern | Change 5 of plan 3 gives such an event the limits of every element inside the component. That has to include parts, whose labels are in their own subscription |
