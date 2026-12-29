@@ -591,8 +591,8 @@ impl Catalog {
     pub fn request_spaces(&self, person: PrincipalId) -> HostResult<Vec<SpaceId>> {
         let db = self.db();
         let mut rows = db.prepare(
-            "SELECT space_id FROM request_spaces JOIN active USING(space_id)
-            WHERE person=? AND creating=0 ORDER BY space_id",
+            "SELECT space_id FROM request_spaces LEFT JOIN active USING(space_id)
+            WHERE person=? AND (creating IS NULL OR creating=0) ORDER BY space_id",
         )?;
         Ok(rows
             .query_map([person.0], |r| r.get(0))?
@@ -1566,6 +1566,20 @@ impl Catalog {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn requests_stay_listed_when_the_space_parks_and_leave_on_release() {
+        let dir = tempfile::tempdir().unwrap();
+        let catalog = Catalog::open(dir.path(), false).unwrap();
+        let (person, space) = (PrincipalId([1; 32]), [2; 32]);
+        assert!(catalog.reserve(space, person.0, 1).unwrap());
+        catalog.mark_open(space, person.0).unwrap();
+        catalog.replace_requests(space, &[person]).unwrap();
+        catalog.parked(space).unwrap();
+        assert_eq!(catalog.request_spaces(person).unwrap(), [space]);
+        catalog.release(space).unwrap();
+        assert!(catalog.request_spaces(person).unwrap().is_empty());
+    }
 
     #[test]
     fn a_page_and_a_follow_leave_what_a_rule_reads_in_place() {

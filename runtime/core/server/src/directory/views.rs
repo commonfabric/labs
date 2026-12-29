@@ -379,7 +379,7 @@ pub(super) fn describe(request_id: u32, role: Role, peer: &super::Peer, live: &L
         // Everybody has their own requests here, and only those.
         let (id, name, cols) = requests::VIEW;
         let mut view = export(id, name, ExportKind::View);
-        if let Type::Record(params) = fields(&[("all?", "bool")]) {
+        if let Type::Record(params) = fields(&[("all?", "bool"), ("includeRemoved?", "bool")]) {
             view.parameters = params;
         }
         view.rows = Some(fields(cols));
@@ -1399,9 +1399,16 @@ impl Demand {
                     [] | [0, 0, 0, 0] => super::requests::shown(live, peer),
                     args => {
                         use commonfabric_core_protocol::argument::{Argument, encode_parameters};
-                        if args == encode_parameters(&[Argument::Bool(true)])? {
-                            super::requests::all(live, peer)
-                        } else if args == encode_parameters(&[Argument::Bool(false)])? {
+                        let flag = Argument::Bool;
+                        if args == encode_parameters(&[flag(true), flag(true)])? {
+                            super::requests::all(live, peer, true)
+                        } else if args == encode_parameters(&[flag(true)])?
+                            || args == encode_parameters(&[flag(true), flag(false)])?
+                        {
+                            super::requests::all(live, peer, false)
+                        } else if args == encode_parameters(&[flag(false)])?
+                            || args == encode_parameters(&[flag(false), flag(false)])?
+                        {
                             super::requests::shown(live, peer)
                         } else {
                             return None;

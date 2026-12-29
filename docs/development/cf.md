@@ -894,8 +894,8 @@ your harness. A failed run records its reason.
 
 - `cf agent ls` lists your requests in the spaces of this server that your
   session covers. Each has an `id`, a `queue` (the address of the space
-  instance) and a `status` of `pending`, `claimed`, `completed`, `canceled` or
-  `expired`. A label can hide the status.
+  instance) and a `status` of `pending`, `claimed`, `completed` or `canceled`.
+  An expired request counts as canceled. A label can hide the status.
 - `cf agent show ID` adds the prompt, claimant, lease, progress and result.
 - `cf agent cancel ID` stops a waiting or running request. A worker stops
   when it reads the change. Of a cancellation and an answer, the first to

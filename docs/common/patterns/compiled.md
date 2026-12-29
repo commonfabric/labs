@@ -2207,8 +2207,10 @@ It reads what the creator may read, and its result has the readers of what it
 read. It is not a gesture of the creator, so it cannot call a verb that needs
 one.
 
-No server can run an agent for a pattern yet. On a server, an `agent` call gets
-the `error` `unsupported` at once. In `cf test`, a mock answers it.
+On a server, the space puts an `agent` request in its outbox. The person's
+harness claims it there and sends progress and an answer. If no harness
+answers within a day, the pattern gets an `error` that explains why the
+request ended. In `cf test`, a mock answers it.
 
 An `agent` call works for the person whose change made it due, with that
 person's access, and storing its result needs somebody who may write. If the

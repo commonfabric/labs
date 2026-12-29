@@ -419,13 +419,17 @@ verbs its delegation names.
 A worker takes a waiting request with `claim-request`. The lease lasts 30
 seconds by default and at most five minutes. Only its signing key can call
 `renew-request`, `report-request` or `settle-request` until it expires. Another
-worker may then claim the request. The answer and progress carry the limits of
-the run.
+worker may then claim the request if the one-day deadline for the answer has not
+passed. The answer and progress carry the limits of the run.
 
 The first of `cancel-request` and `settle-request` to commit stands. After the
 pattern has received the outcome, `remove-request` clears the prompt, progress
 and answer but keeps the request key. See `tests/support/harness_delivery.rs`
 for the server and worker setup.
+
+Before changing a deployment that uses a separate pattern queue, check that
+queue for outstanding requests. Finish or cancel them there. The service does
+not import pattern rows into the outbox.
 
 ## Standalone delivery
 

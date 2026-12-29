@@ -517,7 +517,11 @@ leaves from a handler's commit.
 - **EFFECT-64.** With the parameter `all`, the space instance's view
   `requests` lists the caller's requests across the spaces this session may
   read on this server. It carries the space, request identifier and state
-  alone. The catalog indexes spaces by requester. The server checks membership,
+  alone. With `includeRemoved` as well, the list keeps the identifiers of
+  removed requests with the state `removed`. This lets a worker clear the
+  matching Home history even after reconnecting. Neither losing access nor
+  leaving a window says that a request was removed.
+  The catalog indexes spaces by requester. The server checks membership,
   the session's scope and the labels in each space (EFFECT-85). The worker
   reads the full request and sends the verbs there. It can record the run
   in the requester's Home through the ordinary verb `announceAgent`. The

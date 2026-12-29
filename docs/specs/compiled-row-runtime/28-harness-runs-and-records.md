@@ -232,7 +232,7 @@ and this section is built on its proposal.
 
 - **RUN-15.** With `serve --requests`, the harness holds a chain of
   delegations for each person it serves, opens an engine session for each, and
-  follows that person's `requests` with `all` on the server
+  follows that person's `requests` with `all` and `includeRemoved` on the server
   ([EFFECT-85](10-effects-and-agents.md)). It reads the request from the
   space that the list names
   ([READ-14](19-interface-and-reads.md)). It takes no request of a person it

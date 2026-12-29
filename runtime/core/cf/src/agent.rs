@@ -30,6 +30,7 @@ fn instance(text: &str) -> Result<Address> {
 fn value(value: TypedValue, name: &str) -> Result<Value> {
     Ok(match value {
         TypedValue::Text(text) => text.into(),
+        TypedValue::Utf16(text) => String::from_utf16_lossy(&text).into(),
         TypedValue::Bool(v) => v.into(),
         TypedValue::Int(v) => v.into(),
         TypedValue::Bytes(v) if name == "claimant" => {
@@ -102,6 +103,7 @@ async fn queued(client: &Client, queue: Option<&Address>, wanted: Option<Id>) ->
             let status = match state.as_str() {
                 Some("waiting") => "pending".into(),
                 Some("settled") => "completed".into(),
+                Some("expired") => "canceled".into(),
                 _ => state,
             };
             if let Some(parts) = row.get("promptParts").and_then(Value::as_str)

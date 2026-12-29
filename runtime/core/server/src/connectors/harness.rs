@@ -187,7 +187,12 @@ impl OutboxDispatcher {
                 return Ok(true);
             }
             Some(lease) => match lease.phase {
-                Phase::Waiting | Phase::Claimed => return Ok(false),
+                Phase::Waiting => return Ok(false),
+                Phase::Claimed => {
+                    // The clock alone can change the visible state to waiting.
+                    self.requests_changed |= lease.until_ms <= now;
+                    return Ok(false);
+                }
                 Phase::Canceled | Phase::Removed => OutboxResponse::Error(Failure::Canceled),
                 Phase::Settled => match lease.result {
                     Some(bytes)
@@ -221,10 +226,14 @@ impl OutboxDispatcher {
     pub(crate) fn waiting_for_workers(
         &self,
         registry: &Registry,
+        now: i64,
         deadline: &mut Option<i64>,
     ) -> HostResult<bool> {
         *deadline = None;
         for id in self.outbox.ready()? {
+            if self.active.contains_key(&id) {
+                continue;
+            }
             let Some(r) = self.outbox.request(id)? else {
                 return Ok(false);
             };
@@ -236,11 +245,16 @@ impl OutboxDispatcher {
                 // A turn can run out of time before it reaches a committed
                 // answer or opens the lease of a recovered reservation.
                 let lease = self.outbox.store().read(|s| s.lease(r.principal, id))?;
-                if !matches!(
-                    lease.map(|l| l.phase),
-                    Some(Phase::Waiting | Phase::Claimed)
-                ) {
+                let Some(lease) = lease else {
                     return Ok(false);
+                };
+                match lease.phase {
+                    Phase::Claimed if lease.until_ms > now => {
+                        *deadline =
+                            Some(deadline.map_or(lease.until_ms, |d| d.min(lease.until_ms)));
+                    }
+                    Phase::Claimed | Phase::Waiting => {}
+                    _ => return Ok(false),
                 }
             }
             *deadline = Some(deadline.map_or(r.expires_at_ms, |d| d.min(r.expires_at_ms)));

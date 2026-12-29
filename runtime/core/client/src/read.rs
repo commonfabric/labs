@@ -39,6 +39,16 @@ pub struct Read {
 }
 
 impl Read {
+    /// A worker needs positive evidence of a removal before clearing Home.
+    pub fn request_history() -> Self {
+        use commonfabric_core_protocol::argument::{Argument, encode_parameters};
+        Self {
+            parameters: encode_parameters(&[Argument::Bool(true), Argument::Bool(true)])
+                .expect("two booleans"),
+            ..Self::default()
+        }
+    }
+
     /// Lists only the caller's request identifiers, spaces and states on this server.
     pub fn all_requests() -> Self {
         use commonfabric_core_protocol::argument::{Argument, encode_parameters};

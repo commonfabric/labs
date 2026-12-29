@@ -44,14 +44,20 @@ it is embedded. Plan 12, change 1 repairs this.
 | --- | --- | --- | --- |
 | `runtime/shell/src/row/proposals.ts` | proposals | lineage, `system` mark, field and verb names | delete (3) |
 | `server/src/directory/system.rs`: `Proposals`, `CURRENT`, `decides`, `Supplied`; its uses in `gesture.rs` (`surface`, `confirmation`), `create.rs` (`open_with`) and `system/publication.rs` | proposals, all releases | hash, verb, argument and view names | delete (3) |
-| `server/src/directory/application/event.rs`: `system_admits`, `proposes`; `event/calls.rs`: `receive_call` | proposals, agent queue | hash, the `delegate` argument | the label names the agent (1); delete (3, 4) |
-| `event.rs` (three places), `directory/engine.rs`: `supplied.contains`, `harness_target` | both | hash | delete (4). They also choose between the two ways to run an event (plan 5) |
-| `Described::system`, tag 9 (`protocol/src/describe.rs`, `runtime/client/src/protocol/describe.ts`, `routing.rs`); `supplied_instance` (`client/src/releases.rs`) | both | hash | delete (4) |
+| `server/src/directory/application/event.rs`: `system_admits`, `proposes`; `event/calls.rs`: `receive_call` | proposals | hash, the `delegate` argument | the label names the agent (1); delete (3, 4) |
+| `event.rs` (three places), `directory/engine.rs`: `supplied.contains` | proposals | hash | delete (4). They also choose between the two ways to run an event (plan 5) |
+| `Described::system`, tag 9 (`protocol/src/describe.rs`, `runtime/client/src/protocol/describe.ts`, `routing.rs`); `supplied_instance` (`client/src/releases.rs`) | proposals | hash | delete (4) |
 | `installHome`, `ensurePersonalRoot` (`runtime/lib-shell/src/row/connection.ts`); `cf/src/install.rs` | Home, profile, proposals | lineage, `Home.owner`, `Home.profileRoot` | default roots as data (6) |
 | `roomProposal` in `runtime/shell/src/row/space-act.ts`; `rootTitle` in `membership.ts` | a system root | 64 hexadecimal digits; an output called `name` | the same; only `[TITLE]` (6) |
 | `runtime/shell/src/row/directory.ts`, `entry.ts`; `addProfile` in `connection.ts`; `cf/src/retire.rs` | Home | about 15 names of verbs and outputs | plan 10, change 4 |
 | `watchInlineSpaces` in `runtime/shell/src/row/panels.ts`; `reviewed_actions` and `endorsed_plans` in the server's settings | Home; configured patterns | a class name; hash | plan 12, change 4; plan 11, change 6 |
 | The space instance; the root of a new space | a reserved lineage; a lineage that somebody chose | lineage | nothing: the first is infrastructure without an author, the second is data |
+
+The harness can also recognize a signed direct queue for compatibility
+(`is_request_pattern` in `harness/cf-harness/src/worker.rs`). In server mode
+it follows the space instance's requests and writes history with Home's
+ordinary `announceAgent` verb. Before switching modes, check for outstanding
+pattern requests. No transfer to the outbox takes place.
 
 ## Target
 

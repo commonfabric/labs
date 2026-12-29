@@ -986,6 +986,14 @@ export const Work=pattern((s:PatternState<State>)=>{
             .gateway
             .wait_for_close(1, LIMIT)));
         status(Some("canceled")).await;
+        let runs =
+            commonfabric_core_client::at(&base, Entity::Root, vec!["agentRuns".into()]).unwrap();
+        let mut changes = owner.follow_list(&runs).await.unwrap();
+        timeout(LIMIT, async {
+            while changes.next().await.unwrap().is_empty() {}
+        })
+        .await
+        .unwrap();
         let removed = call(
             &mut owner,
             request_view(addr, "remove-request"),
@@ -995,6 +1003,19 @@ export const Work=pattern((s:PatternState<State>)=>{
         .await;
         assert_eq!(removed["status"], "committed", "{removed}");
         status(None).await;
+        timeout(LIMIT, async {
+            while !changes.next().await.unwrap().is_empty() {}
+        })
+        .await
+        .unwrap();
+        let history = owner
+            .read_named(&notices, Read::request_history())
+            .await
+            .unwrap();
+        let gone = request_row(&history).unwrap();
+        assert_eq!(gone["requestId"], id);
+        assert_eq!(gone["state"], "removed");
+        assert!(!history.to_string().contains("Summarize"));
         let settled = owner.read(&run, Read::default()).await.unwrap();
         assert!(fields(&settled)["0"].is_string(), "{settled}");
         assert_eq!(fields(&settled)["1"], false, "{settled}");

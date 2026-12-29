@@ -81,6 +81,16 @@ pub(super) fn settle(
     };
     let key = &message.client_event_id;
     if let Some(receipt) = live.core.store().space_receipt(actor, target, key)? {
+        // Publication can fail after commit. Rebuild the wake from the
+        // receipt, since another use of the key may carry different arguments.
+        if matches!(command, Command::Claim(_) | Command::Report(_))
+            && matches!(receipt.disposition, Disposition::Committed { .. })
+            && let Some(asked) = told(&receipt.disposition)
+            && let Some(entry) = live.core.person_request(actor, asked)?
+            && entry.request.binding.owning_row.is_some()
+        {
+            *progress = Some(entry.request.binding.instance);
+        }
         return Ok(Outcome::Receipt(Box::new(receipt)));
     }
     let entry = live.core.person_request(actor, id)?;
@@ -420,7 +430,7 @@ fn fields(
 /// A server listing carries no prompt or result. A locator never grants
 /// access. Read the source space's current membership, lease and labels at
 /// the same position, without acquiring another space's writer.
-pub(super) fn all(live: &Live, peer: &Peer) -> HostResult<Vec<Shown>> {
+pub(super) fn all(live: &Live, peer: &Peer, include_removed: bool) -> HostResult<Vec<Shown>> {
     use commonfabric_core_exec::roles::SpaceRoles;
     use commonfabric_core_store::{binding::ParkedRead, outbox::Outbox};
     let directory = live
@@ -448,7 +458,7 @@ pub(super) fn all(live: &Live, peer: &Peer) -> HostResult<Vec<Shown>> {
         }
         let classes = LabelStore::load(&snapshot)?;
         let reader = Reader::new(peer, &classes);
-        for (id, lease) in snapshot.leases(person)? {
+        for (id, lease) in snapshot.request_leases(person, include_removed)? {
             let Some(request) = Outbox::at(&snapshot, id)? else {
                 continue;
             };
@@ -464,7 +474,11 @@ pub(super) fn all(live: &Live, peer: &Peer) -> HostResult<Vec<Shown>> {
                     .len()
             ];
             fields[0].0 = Some(Value::Bytes(id.to_vec()));
-            if let Some(label) = reader.course(&entry) {
+            if entry.lease.phase == Phase::Removed {
+                // EFFECT-85 lets everyone who could see the request see
+                // its removal, even if the last report was more private.
+                fields[1].0 = Some(Value::text(&"removed".into()));
+            } else if let Some(label) = reader.course(&entry) {
                 fields[1] = (
                     Some(Value::text(&entry.state(time).into())),
                     peer.verified.redact(label),

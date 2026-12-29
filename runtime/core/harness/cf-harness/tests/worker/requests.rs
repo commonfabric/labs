@@ -137,6 +137,33 @@ async fn stop(serving: Deployment) {
     serving.task.await.unwrap().unwrap();
 }
 
+/// Wait for the receiving pattern to apply the answer before removal.
+async fn applied(owner: &Client, view: &Address, answer: &str) {
+    let mut run = owner.follow_handle(view, Read::default()).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(30), async {
+        use commonfabric_core_client::{TypedEdit, TypedValue as V};
+        loop {
+            let changes = run.next().await.unwrap().changes;
+            for edit in changes.into_values().flatten() {
+                let TypedEdit::Update(row) = edit else {
+                    continue;
+                };
+                for field in row.fields {
+                    if let Some(V::Record(run)) = field.value
+                        && run.get(&1) == Some(&V::Bool(false))
+                        && let Some(V::Record(result)) = run.get(&3)
+                        && result.get(&0) == Some(&V::Text(answer.into()))
+                    {
+                        return;
+                    }
+                }
+            }
+        }
+    })
+    .await
+    .unwrap();
+}
+
 #[tokio::test]
 async fn t_effect_25_one_harness_of_the_person_carries_out_a_request() {
     let mut asked = Asked::new(SHOP).await;
@@ -217,31 +244,8 @@ async fn t_effect_25_one_harness_of_the_person_carries_out_a_request() {
     assert_eq!(settled["result"], result, "{settled}");
     let canceled = asked.send(&mut owner, "cancel-request", json!({})).await;
     assert_eq!(canceled, "guard");
-    // Wait for the receiving pattern to apply the answer before removal.
-    let mut run = owner.follow_handle(&view, Read::default()).await.unwrap();
-    tokio::time::timeout(Duration::from_secs(30), async {
-        use commonfabric_core_client::{TypedEdit, TypedValue as V};
-        loop {
-            let changes = run.next().await.unwrap().changes;
-            for edit in changes.into_values().flatten() {
-                let TypedEdit::Update(row) = edit else {
-                    continue;
-                };
-                for field in row.fields {
-                    if let Some(V::Record(run)) = field.value
-                        && run.get(&1) == Some(&V::Bool(false))
-                        && let Some(V::Record(result)) = run.get(&3)
-                        && result.get(&0) == Some(&V::Text("done".into()))
-                    {
-                        return;
-                    }
-                }
-            }
-        }
-    })
-    .await
-    .unwrap();
-    drop((run, owner, other, theirs, private));
+    applied(&owner, &view, "done").await;
+    drop((owner, other, theirs, private));
     let removed = asked.send(&mut first, "remove-request", json!({})).await;
     assert_eq!(removed, "committed");
     let removed = asked.repeat(&mut second, "remove-request", json!({}));
@@ -346,7 +350,8 @@ async fn t_effect_26_a_session_sees_and_does_only_what_its_delegation_covers() {
     let claimed = asked.repeat(&mut owner, "claim-request", json!({})).await;
     assert_eq!(claimed, "committed");
     hides_the_run(asked.seen(&public).await.unwrap());
-    let result = json!({"result": "\"for me\""});
+    let answer = r#"{"answer":"for me"}"#;
+    let result = json!({"result":answer});
     let settled = asked.send(&mut run, "settle-request", result).await;
     assert_eq!(settled, "committed");
     let renewed = asked.send(&mut public, "renew-request", json!({})).await;
@@ -358,7 +363,20 @@ async fn t_effect_26_a_session_sees_and_does_only_what_its_delegation_covers() {
     assert_eq!(renewed, "guard");
     hides_the_run(asked.seen(&public).await.unwrap());
     let seen = asked.seen(&owner).await.unwrap();
-    assert_eq!(seen["result"], "\"for me\"", "{seen}");
+    assert_eq!(seen["result"], answer, "{seen}");
+    let view = at(&asked.requests, Entity::Root, vec!["run".into()]).unwrap();
+    applied(&owner, &view, "for me").await;
+    let removed = asked.send(&mut owner, "remove-request", json!({})).await;
+    assert_eq!(removed, "committed");
+    assert_eq!(asked.seen(&public).await, None);
+    let history = public
+        .read_named(&asked.requests, Read::request_history())
+        .await
+        .unwrap();
+    let removed = request_row(&history).unwrap();
+    assert_eq!(removed["state"], "removed");
+    assert_eq!(removed["requestId"], asked.id);
+    assert!(!history.to_string().contains("for me"));
     drop((owner, run, public, other));
     stop(asked.serving).await;
 }

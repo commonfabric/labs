@@ -410,16 +410,26 @@ impl Columns {
         }
         // A collection reference can also name a private instance.
         // The label on the handles must cover that observation.
-        let inputs = self.0.get(&7)?;
-        if !inputs
-            .labels
-            .iter()
-            .all(|label| can_write(label, &response.0))
-        {
-            return None;
-        }
-        let inputs: serde_json::Value = serde_json::from_str(self.text(7)?).ok()?;
-        let tools: Vec<String> = serde_json::from_str(self.text(8)?).ok()?;
+        let plain = self.text(10).is_none() && self.text(9).is_none();
+        let inputs = match self.0.get(&7) {
+            Some(field) if field.value.is_some() => {
+                if !field
+                    .labels
+                    .iter()
+                    .all(|label| can_write(label, &response.0))
+                {
+                    return None;
+                }
+                serde_json::from_str(self.text(7)?).ok()?
+            }
+            _ if plain => json!({}),
+            _ => return None,
+        };
+        let tools: Vec<String> = match self.value(8) {
+            Some(_) => serde_json::from_str(self.text(8)?).ok()?,
+            None if plain => vec![],
+            None => return None,
+        };
         let task = match self.text(10) {
             Some(schema) => Some(Task {
                 parts,
@@ -1558,10 +1568,13 @@ impl Worker {
             .await?
             .plan_hash
             .0;
-        let event = Digest::of(format!("history:{}:{args}", self.engine.issuer).as_bytes());
-        client
-            .call_pinned(&address, args, event.to_bytes(), plan, &[])
-            .await?;
+        // A lease can expire and be claimed again. Each visit to a live
+        // state is a new event. Reconnecting can replay the terminal states.
+        let event = match status {
+            "pending" | "claimed" => client::random()?,
+            _ => Digest::of(format!("history:{}:{args}", self.engine.issuer).as_bytes()).to_bytes(),
+        };
+        client.call_pinned(&address, args, event, plan, &[]).await?;
         Ok(())
     }
 
@@ -1588,7 +1601,7 @@ impl Worker {
                             Read {
                                 count: Some(count),
                                 after,
-                                ..Read::all_requests()
+                                ..Read::request_history()
                             },
                         )
                         .await?
@@ -1604,6 +1617,9 @@ impl Worker {
         let mut fields = HashMap::<Id, Columns>::new();
         let mut watching = HashMap::new();
         let mut active = FuturesUnordered::new();
+        // Ending a stored run can wait for a lock held by an active
+        // follower. Keep polling both until the follower releases it.
+        let mut removals = FuturesUnordered::new();
         // Serialize history writes without blocking lease renewals on Home.
         let mut history = std::collections::VecDeque::new();
         let mut writing = FuturesUnordered::new();
@@ -1615,6 +1631,10 @@ impl Worker {
             }
             let (stream, delivery, next) = tokio::select! {
                 Some(_) = writing.next(), if !writing.is_empty() => continue,
+                Some(result) = removals.next(), if !removals.is_empty() => {
+                    result?;
+                    continue;
+                }
                 Some(_) = active.next(), if !active.is_empty() => continue,
                 Some(page) = pages.next() => page?,
                 else => return Err("The list of requests ended".into()),
@@ -1623,6 +1643,8 @@ impl Worker {
             for edit in delivery.changes.into_values().flatten() {
                 match edit {
                     TypedEdit::Remove(id) => {
+                        // Leaving a window or losing access is not a removal.
+                        // Only an explicit state advances the Home history.
                         fields.remove(&id);
                         watching.remove(&id);
                     }
@@ -1648,12 +1670,28 @@ impl Worker {
                             // An active follower observes the end in its own
                             // space. After restart, resume only a stored run
                             // that missed the cancellation or lost its lease.
-                            if watching.remove(&key).is_some() {
+                            if watching.remove(&key).is_some() && status != "removed" {
                                 continue;
                             }
                             let target = self.source_space(space.to_owned())?;
                             let run = self.request_key(&target, &hex::encode(id));
                             if !self.service.request_in_flight(&run).map_err(problem)? {
+                                continue;
+                            }
+                            // A removal can follow cancellation while the
+                            // worker is offline. No source row remains to
+                            // follow, and the holder is no longer known.
+                            if status == "removed" {
+                                if let Some(session) =
+                                    self.service.session_of_key(&run).map_err(problem)?
+                                {
+                                    removals.push(async move {
+                                        self.service
+                                            .supersede_stored(&session)
+                                            .await
+                                            .map_err(problem)
+                                    });
+                                }
                                 continue;
                             }
                         }
@@ -1711,7 +1749,12 @@ impl Worker {
                 None => open(after).await?,
             };
             let (delivery, more) = stream.next_window().await?;
-            let next = window.after(&delivery, more);
+            let mut next = window.after(&delivery, more);
+            // A direct queue can send a full window without a continuation
+            // bit. Its next page can be empty.
+            if only.is_none() && window.order.len() == count as usize {
+                next = window.order.last().copied();
+            }
             Ok::<_, client::ClientError>(((stream, window), delivery, next, opened))
         };
         let mut pages = FuturesUnordered::new();
@@ -2289,6 +2332,30 @@ mod stock_tests {
             reason: None,
             references: Default::default(),
         }
+    }
+
+    #[test]
+    fn a_plain_request_needs_no_task_columns_but_a_schema_needs_its_inputs() {
+        let mut columns = Columns::default();
+        let mut set = |id, value| {
+            let mut field = fixture();
+            field.field_id = id;
+            field.value = Some(value);
+            field.labels = vec![Default::default()];
+            columns.0.insert(id, field);
+        };
+        let parts = json!([["ask", Label(Default::default())]]);
+        set(1, Value::Bytes(vec![7; 32]));
+        set(2, Value::Text("waiting".into()));
+        set(6, Value::Text(parts.to_string()));
+        set(13, Value::Int(0));
+        let request = columns.request("unused").unwrap();
+        assert_eq!(request.prompt, "ask");
+        assert!(request.task.is_none());
+        let mut schema = fixture();
+        schema.value = Some(Value::Text("{}".into()));
+        columns.0.insert(10, schema);
+        assert!(columns.request("unused").is_none());
     }
 
     #[test]

@@ -137,8 +137,8 @@ pub struct Service<'a> {
     pub lifetime: Duration,
 }
 
-/// The services that the operator configured. Every pattern in every space
-/// reaches them by the name that its effect states. Requests and attempts always
+/// The built-in harness and the services that the operator configured.
+/// A pattern reaches each by the name in its effect. Requests and attempts
 /// come from the space's own store.
 pub struct Registry {
     pub(crate) answers: answers::Answers,

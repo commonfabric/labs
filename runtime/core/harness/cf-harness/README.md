@@ -157,7 +157,7 @@ fields.
 
 | Field         | Meaning                                                                                                                                                                                                                                                                                                                |
 | ------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `fabric`      | The Fabric provider settings. Set `target` to the root of the person’s home, `deployment` to the deployment DID, `identity` to the worker's seed file, `delegation` to the ordered link files and `journal` to a private directory.                                                                                    |
+| `fabric`      | The Fabric provider settings. Set `target` to the root of the person's home with `home: true`, or to the queue instance with `home: false`. Set `deployment` to the deployment DID, `identity` to the worker's seed file, `delegation` to the ordered link files and `journal` to a private directory.                 |
 | `home`        | Set to `true` to follow the person's requests on this server. The worker reads each prompt in the space that asked. The default is `false` for a direct queue.                                                                                                                                                         |
 | `profiles`    | The named profiles that a request may ask for, at least one. A request that names none gets the first. The ceiling of each declares the read bound of its runs. Any Fabric provider in a profile or its children uses the same deployment, key and delegation. `profile` with one name does the same as a list of one. |
 | `lease_ms`    | The lease to claim and renew, in milliseconds. The default is 30000. The engine clock advances in whole seconds. Choose a duration longer than one second and within the limit of 300000 milliseconds.                                                                                                                 |
@@ -189,16 +189,24 @@ sink. The mode must be `enforce-explicit`, the profile must state
 `prompt_confidentiality` the confidentiality of the write is unknown and the
 call is refused. The built-in providers declare no sink.
 
-With `home` set, the worker follows the space instance's `requests` view with
-`all` set for the chain's issuer. It sends `claim-request`, `renew-request`,
-`report-request` and `settle-request` in the space that asked. A failed or
-canceled run records the reason under the same label as its answer. The worker
-records the identifier, space and state in Home through its `announceAgent` verb
-when available. The engine checks the read bound against the response label on
-each write. The worker reserves session keys starting with `cf-request:`. On
-restart it reads the row before resuming an interrupted turn or replaying a
-result. A lost claim ends the run as `superseded`. A new claimant sees a warning
-about earlier effects and starts from the prompt.
+With `home: false` the worker connects to the configured pattern instance. It
+follows its `requests` and calls its `claim`, `renew`, `reportProgress`
+(`recordProgress` for a structured task) and `recordResult` verbs. The
+deployment can sign a queue's plan as `harness_requests_plan`. Before switching
+to the server list, finish or cancel outstanding requests in that queue. The
+outbox does not import them.
+
+With `home: true`, the worker follows the space instance's `requests` view with
+`all` and `includeRemoved` set for the chain's issuer. It sends `claim-request`,
+`renew-request`, `report-request` and `settle-request` in the space that asked.
+A failed or canceled run records the reason under the same label as its answer.
+The worker records the identifier, space and state in Home through its
+`announceAgent` verb when available. It clears a run there only on an explicit
+removal. The engine checks the read bound against the response label on each
+write. The worker reserves session keys starting with `cf-request:`. On restart
+it reads the row before resuming an interrupted turn or replaying a result. A
+lost claim ends the run as `superseded`. A new claimant sees a warning about
+earlier effects and starts from the prompt.
 
 Each queue admits up to eight requests at a time. The worker checks local
 settings and paths before starting any queue. If a delegation expires or a
@@ -208,9 +216,9 @@ stay available. A disconnect leaves a live lease in force until its committed
 deadline. The worker keeps a separate journal for each target and issuer, so
 renaming a profile preserves pending writes.
 
-The worker calls `claim-request`, renews the lease with `renew-request`, and
-sends the value of `submit_result` to `settle-request`, or the final message for
-a completed turn without a submitted value. It sends progress through
+In server mode the worker calls `claim-request`, renews with `renew-request`,
+and sends the value of `submit_result` to `settle-request`, or the final message
+for a completed turn without a submitted value. It sends progress through
 `report-request`. For a request with progress enabled, the worker sends the
 latest `report_progress` message in each interval. A refused progress write
 leaves the run in flight. The worker intersects the profile's read bound with
@@ -221,10 +229,10 @@ with a public ceiling then ends each request before the first model request. A
 request that the harness ends for such a reason has that reason as its result.
 It is plain text and no JSON, so the page of a structured request reads it as
 the `error`, and a request of the direct protocol gets it as its answer. A
-structured request supplies the schema that `submit_result` must satisfy. The
-schema is the pattern's text, so the model reads it in a part of the prompt.
-That part has the response label of the request, or none where the response
-label is public and everyone can read the space.
+structured request carries the schema that `submit_result` must satisfy in
+`resultSchema`. The model reads it in a part of the prompt. That part has the
+response label of the request, or none where the response label is public and
+everyone can read the space.
 
 The requester can stop a request with the space's `cancel-request` verb or
 [`cf agent cancel`](../../../../docs/development/cf.md#agent-requests). The

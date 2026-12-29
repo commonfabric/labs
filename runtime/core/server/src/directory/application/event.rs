@@ -5381,21 +5381,26 @@ impl Live {
             OutboxDispatcher::reopen(store, registry.specs().clone())?
         };
         let unsent;
-        (*deadline, unsent) = dispatcher.drive(
-            space,
-            &registry,
-            now() as i64,
-            waker,
-            settings.response_share(),
-        )?;
+        let time = now() as i64;
+        (*deadline, unsent) =
+            dispatcher.drive(space, &registry, time, waker, settings.response_share())?;
         self.application.sweep_journal(&dispatcher, settings);
         let requests_changed = std::mem::take(&mut dispatcher.requests_changed);
         let only_sends = self.application.response_turns.only_sends(unsent);
         // A failed final attempt can leave a retry ready with no active
         // channel. Start it on the next tick through the same handoff.
-        self.application.pending = !self.application.refresh_demand.is_empty()
-            || only_sends
-            || deadline.is_none() && !dispatcher.waiting_for_workers(&registry, worker_deadline)?;
+        self.application.pending = !self.application.refresh_demand.is_empty() || only_sends;
+        if !self.application.pending {
+            let waiting = dispatcher.waiting_for_workers(&registry, time, worker_deadline)?;
+            if let Some(channel) = deadline {
+                // A model may still be streaming when a worker loses its lease.
+                if let Some(worker) = *worker_deadline {
+                    *channel = (*channel).min(worker);
+                }
+            } else {
+                self.application.pending = !waiting;
+            }
+        }
         let store = if deadline.is_some() {
             // The dispatcher's channels and cancellation tokens stay
             // alive while its writer is checked out by the directory.

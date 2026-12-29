@@ -527,10 +527,9 @@ async fn delivery(readers: &[u8], stricter: &[u8]) {
     let renewed = timeout(LIMIT, rx.recv()).await.unwrap().unwrap();
     let until = fields(&renewed)["16"].as_u64().unwrap();
     assert!(until > first_at);
-    let expiry = std::time::UNIX_EPOCH + std::time::Duration::from_millis(until);
-    if let Ok(remaining) = expiry.duration_since(std::time::SystemTime::now()) {
-        tokio::time::sleep(remaining).await;
-    }
+    // Nobody sends another event. The lease deadline alone wakes the view.
+    let waiting = timeout(LIMIT, rx.recv()).await.unwrap().unwrap();
+    assert_eq!(fields(&waiting)["2"], "waiting", "{waiting}");
     assert_ne!(
         call(winner, renew.clone(), claim(), 28).await["status"],
         "committed"
