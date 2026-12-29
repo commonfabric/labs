@@ -1042,7 +1042,7 @@ and allows the build to proceed.
 | Write to a copy | An assignment to a binding destructured from a row | Error |
 | Built identity | A reference would be made from data, or `issuer` or an identifier is assigned | Error |
 | Effect in a derived value | A derived value, directly or through a helper, writes, sends, or enqueues an effect that is not repeatable | Error |
-| Clock or randomness | `Date.now`, `Math.random`, or a timer anywhere; the event's time read in a derived value | Error |
+| Clock or randomness | `Date.now` outside a handler, `Math.random` or a timer anywhere; the event's time read in a derived value | Error |
 | Changing capture | A closure captures a variable assigned after the closure is created | Error |
 | Untraceable identity | A sub-pattern with state is applied to elements that cannot be traced to stored rows | Error |
 | Forbidden skip | A read asks to skip withheld rows over a relation that does not allow it | Error |

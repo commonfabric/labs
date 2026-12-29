@@ -616,7 +616,13 @@ impl<'a> Lower<'a, '_> {
                     .map(|(&id, &input)| (id, Capture::Input { input }))
                     .collect();
                 bindings.insert(input, Capture::Verb { handler, state });
+                let local = self.entry
+                    && commonfabric_core_verify::predictable(&self.plan, handler, |_| true);
+                *self.local_verbs.entry(input).or_insert(true) &= local;
                 continue;
+            }
+            if matches!(field.ty, Ty::Verb(_)) {
+                self.local_verbs.insert(input, false);
             }
             if matches!(field.ty, Ty::Optional(_) | Ty::Nullable(_))
                 && let ArgumentValue::Expression(e) = arg

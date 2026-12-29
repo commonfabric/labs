@@ -183,15 +183,15 @@ impl ExportImage {
             && !self.audience.confidentiality.iter().any(Vec::is_empty)
     }
 
-    /// Projects the exports into the reader's world, under the checks that
-    /// a local provider's exports pass.
+    /// Projects the exports of an instance of `space` into the reader's world, under
+    /// the checks that a local provider's exports pass.
     pub(super) fn project(
         &self,
         peer: &Peer,
         reader: &VerifiedPlan,
         world: &mut World,
         session: &Session,
-        (handle, interface, known): (Id, InterfaceId, &mut TimedLabel),
+        (space, handle, interface, known): (SpaceId, Id, InterfaceId, &mut TimedLabel),
         labels: &mut LabelDictionary,
     ) -> Option<()> {
         if !peer.active() || peer.verified.live(crate::lifecycle::now()).is_err() {
@@ -230,13 +230,10 @@ impl ExportImage {
                 }
                 let value = self.export(&plan, name, ty, shape, labels);
                 let export = value.map(|mut value| {
-                    // The other host chose the names of its rows, and an image
-                    // holds none of them.
-                    let mut rows = Default::default();
-                    member::rename(&mut value, &mut rows, handle);
+                    member::rename(&mut value, &space);
                     Exported {
                         value,
-                        rows,
+                        rows: Default::default(),
                         plain: false,
                     }
                 });

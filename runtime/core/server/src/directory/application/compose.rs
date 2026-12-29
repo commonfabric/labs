@@ -4,7 +4,8 @@
 use super::*;
 use crate::{
     exec_core::composition::{
-        Declaration, Exported, Frame, MemberSelection, SpaceAccess, Unreadable, transfer_export,
+        Declaration, Exported, Frame, MemberSelection, RowOrigin, SpaceAccess, Unreadable,
+        transfer_export,
     },
     http::PlanAssets,
 };
@@ -730,7 +731,7 @@ impl Program {
             || provider.query_plan(None),
             identity,
             labels,
-            source,
+            source.map(|labels| (labels, RowOrigin::Here)),
             world,
             session,
         )?;
@@ -1204,7 +1205,7 @@ impl Live {
                         || source.program.query_plan(Some(&source.identity)),
                         &source.identity,
                         labels,
-                        Some(&mut dictionary),
+                        Some((&mut dictionary, RowOrigin::Elsewhere(handle))),
                         &mut host.world,
                         &host.session,
                     ) {
@@ -1392,7 +1393,7 @@ impl Live {
             reader,
             &mut host.world,
             &host.session,
-            (handle, interface, known),
+            (address.space, handle, interface, known),
             labels,
         )?;
         Some(Ok(ProviderExpiry(None)))
@@ -1406,6 +1407,7 @@ impl Live {
         peer: &Peer,
         reader: &commonfabric_core_exec::VerifiedPlan,
         instance: Space,
+        origin: RowOrigin,
         wrapper: (
             &Frame,
             &mut LabelDictionary,
@@ -1522,7 +1524,7 @@ impl Live {
                 || program.query_plan(Some(&self.application.identity)),
                 &self.application.identity,
                 labels,
-                Some(source),
+                Some((source, origin)),
                 world,
                 session,
             ) {
@@ -1609,6 +1611,7 @@ impl Live {
                 peer,
                 reader,
                 *address.instance.as_bytes(),
+                RowOrigin::Elsewhere(handle),
                 (&frame, &mut nested.labels, &mut nested.dependencies),
                 site,
                 world,
@@ -1626,7 +1629,7 @@ impl Live {
             || provider.query_plan(Some(&self.application.identity)),
             &self.application.identity,
             labels,
-            Some(&mut nested.labels),
+            Some((&mut nested.labels, RowOrigin::Elsewhere(handle))),
             world,
             session,
         ) {
@@ -1804,6 +1807,7 @@ impl Live {
                 peer,
                 reader,
                 *id.as_bytes(),
+                RowOrigin::Here,
                 (&frame, &mut nested.labels, &mut nested.dependencies),
                 site(),
                 &mut host.world,
@@ -1825,6 +1829,7 @@ impl Live {
                     peer,
                     reader,
                     *id.as_bytes(),
+                    RowOrigin::Elsewhere(handle),
                     (&frame, &mut nested.labels, &mut nested.dependencies),
                     site(),
                     &mut host.world,
@@ -1872,8 +1877,14 @@ impl Live {
                         &mut counters,
                     )?;
                     let export =
-                        frame.with_rows(&pd, export, &identity, Err(handle), &mut nested.labels)?;
-                    let export = match transfer_export(export, &nested.labels, labels, &audience)? {
+                        frame.with_rows(&pd, export, &identity, None, &mut nested.labels)?;
+                    let export = match transfer_export(
+                        export,
+                        RowOrigin::Elsewhere(handle),
+                        &nested.labels,
+                        labels,
+                        &audience,
+                    )? {
                         Ok(export) => export,
                         // The cache holds values. It has no reason labels.
                         Err(reason) => {
@@ -1957,7 +1968,14 @@ impl Live {
                 || provider.query_plan(Some(&identity)),
                 &identity,
                 labels,
-                Some(&mut nested.labels),
+                Some((
+                    &mut nested.labels,
+                    if external.is_some() {
+                        RowOrigin::Elsewhere(handle)
+                    } else {
+                        RowOrigin::Here
+                    },
+                )),
                 &mut host.world,
                 &host.session,
             )
@@ -3821,7 +3839,7 @@ impl Live {
                     &pd,
                     export_value,
                     &self.application.identity,
-                    Ok(&host.world),
+                    Some(&host.world),
                     &mut current.labels,
                 )?;
                 let mut value = match export_value {

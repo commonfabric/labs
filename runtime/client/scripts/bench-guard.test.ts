@@ -11,11 +11,11 @@ import {
   describeLimits,
   describeProcessors,
   finding,
-  hasSlowdown,
   lastRelated,
   readOptions,
   type Run,
   runVersions,
+  slownessOf,
   table,
 } from "./bench-guard.ts";
 
@@ -168,29 +168,32 @@ describe("bench-guard", () => {
     });
   });
 
-  describe("hasSlowdown()", () => {
-    it("tells which version the combined time is nearer to", () => {
+  describe("slownessOf()", () => {
+    it("places a version's combined time between the two versions", () => {
       const [glaze] = compare([timed(1000)], [timed(1400)]);
-      const slow = (...runs: Run[]) => hasSlowdown(benchmark, glaze, runs, []);
-      expect(slow(timed(1300), timed(1190))).toBe(false);
-      expect(slow(timed(1300), timed(1210))).toBe(true);
+      const slowness = (...runs: Run[]) =>
+        slownessOf(benchmark, glaze, runs, []);
+      expect(slowness(timed(1300), timed(1100))).toEqual([0.25]);
+      expect(slowness(timed(1300), timed(1400))).toEqual([0.75]);
     });
 
     it("judges only by the measures that are over their limit", () => {
       const bytes = (value: number) => timed(1000, 100, value);
       const [glaze] = compare([bytes(1000)], [bytes(1100)]);
-      expect(hasSlowdown(benchmark, glaze, [timed(5000, 100, 1040)], []))
-        .toBe(false);
-      expect(hasSlowdown(benchmark, glaze, [bytes(1060)], [])).toBe(true);
+      expect(slownessOf(benchmark, glaze, [timed(5000, 100, 1040)], []))
+        .toEqual([0.4]);
     });
 
     it("judges a version by the slow version that ran beside it", () => {
       const [glaze] = compareRuns(together, [timed(1000)], [timed(1400)]);
       // The machine is twice as slow as when the two versions were compared.
-      const slow = (ms: number) =>
-        hasSlowdown(together, glaze, [timed(ms)], [timed(2800)]);
-      expect(slow(2380)).toBe(false);
-      expect(slow(2420)).toBe(true);
+      const [slowness] = slownessOf(
+        together,
+        glaze,
+        [timed(2200)],
+        [timed(2800)],
+      );
+      expect(slowness).toBeCloseTo(0.25);
     });
   });
 

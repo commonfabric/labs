@@ -18,23 +18,29 @@ pub struct UnmatchedCall {
 /// Finds the calls that end as `plan-changed` after an update that
 /// [`broken_binding`] accepts (XSPACE-37).
 pub fn unmatched_calls(
-    store: &Store,
+    space: &SpaceInstance,
     old: &PlanSchema<'_>,
     new: &VerifiedPlan<'_>,
 ) -> binding::Result<BTreeSet<UnmatchedCall>> {
     let mut calls = BTreeSet::new();
     let version = |instance: Instance| (instance.plan, None);
-    check_bindings(store, View::Home, old, new, version, &mut calls)?;
+    let removed = |id| space.removed_instance(id);
+    let view = View::Home(&removed);
+    check_bindings(space.store(), view, old, new, version, &mut calls)?;
     Ok(calls)
 }
 
+/// Checks the bindings of the main line. `removed` tells which instances the space
+/// has removed.
 pub(crate) fn broken_binding(
     store: &Store,
+    removed: &dyn Fn(Id) -> bool,
     old: &PlanSchema<'_>,
     new: &VerifiedPlan<'_>,
 ) -> binding::Result<Option<UpgradeRejection>> {
     let version = |instance: Instance| (instance.plan, None);
-    check_bindings(store, View::Home, old, new, version, &mut BTreeSet::new())
+    let view = View::Home(removed);
+    check_bindings(store, view, old, new, version, &mut BTreeSet::new())
 }
 
 pub(super) fn require_generation_bindings(
@@ -127,7 +133,8 @@ pub(crate) fn broken_branch_binding<'a>(
 }
 
 enum View<'a> {
-    Home,
+    /// The main line, and which instances it has removed.
+    Home(&'a dyn Fn(Id) -> bool),
     Cutover {
         snapshot: Option<&'a binding::Snapshot<'a>>,
         moving: &'a BTreeSet<Id>,
@@ -141,6 +148,24 @@ enum View<'a> {
 }
 
 impl View<'_> {
+    /// Whether this view no longer has a top-level instance. The store keeps the
+    /// rows and the bindings of such an instance, because a branch from before the
+    /// removal still shows it.
+    fn removed(&self, id: Id) -> bool {
+        match self {
+            Self::Home(removed) => removed(id),
+            Self::Branch {
+                space,
+                base,
+                removed,
+            } => {
+                removed.contains(id.as_bytes())
+                    || space.removed_instance(id) && !space.instance_at(id, *base)
+            }
+            Self::Cutover { .. } => false,
+        }
+    }
+
     fn find<T>(
         &self,
         home: &binding::Snapshot<'_>,
@@ -182,38 +207,52 @@ fn check_bindings<'a>(
     let fits = store.read(|home| {
         let accepts = |edge: RetainedBinding| {
             consumer = edge.child.lineage;
-            let external = edge.consumer_moves && !edge.provider_moves
-                && matches!(edge.binding.source,Source::Instance(_))
-                && view.find(home, |s| s.external_instance(edge.provider))?.is_some();
-            if let View::Branch {
-                space,
-                base,
-                removed,
-            } = view
-            {
-                for id in [edge.child.id, edge.provider] {
-                    if external && id == edge.provider { continue; }
-                    if removed.contains(id.as_bytes()) {
-                        return Ok(true);
-                    }
-                    if !space.instance_at(id, base) {
-                        match home.row_owned_at(id, base)? {
-                            Some(true) => {}
-                            Some(false) => return Ok(true),
-                            None => return Ok(false),
-                        }
+            let external = edge.consumer_moves
+                && !edge.provider_moves
+                && matches!(edge.binding.source, Source::Instance(_))
+                && view
+                    .find(home, |s| s.external_instance(edge.provider))?
+                    .is_some();
+            for id in [edge.child.id, edge.provider] {
+                if external && id == edge.provider {
+                    continue;
+                }
+                if view.removed(id) {
+                    // A surviving consumer still opens with the binding, but
+                    // no value can pass through it without the provider.
+                    return Ok(id == edge.child.id
+                        || !edge.consumer_moves
+                        || keeps_slot(old, new, &edge));
+                }
+                if let View::Branch { space, base, .. } = view
+                    && !space.instance_at(id, base)
+                {
+                    match home.row_owned_at(id, base)? {
+                        Some(true) => {}
+                        Some(false) => return Ok(true),
+                        None => return Ok(false),
                     }
                 }
             }
             if edge.consumer_moves && !input_fits(old, new, &edge) {
                 return Ok(false);
             }
+            // This branch still has the consumer at its base. The main line
+            // may have advanced its stored plan to one without this input.
+            let historical = matches!(view, View::Branch { space, .. }
+                if space.removed_instance(edge.child.id));
             // The remote plan is checked at use. Do not look up its address
             // digest as a local endpoint or permit a stronger minimum.
             if external {
-                return Ok(edge.child.plan == old.hash() && handle_identity_fits(old,&edge)
-                    && edge.binding.fields.is_empty() && !edge.binding.allow_skip
-                    && new.accepts_export(new.inputs[&edge.input].ty,old,old.inputs[&edge.input].ty)
+                return Ok((historical || edge.child.plan == old.hash())
+                    && handle_identity_fits(old, &edge)
+                    && edge.binding.fields.is_empty()
+                    && !edge.binding.allow_skip
+                    && new.accepts_export(
+                        new.inputs[&edge.input].ty,
+                        old,
+                        old.inputs[&edge.input].ty,
+                    )
                     && retained_queries(old, new, edge.input));
             }
             let handle = matches!(edge.binding.source, Source::Instance(_) | Source::Verb(_));
@@ -249,7 +288,7 @@ fn check_bindings<'a>(
             };
             // Signature and collection numbers belong to the authenticated
             // consumer. Its selected executable can intern those types anew.
-            if handle {
+            if handle && !historical {
                 let hash = edge.child.plan;
                 let stored;
                 let schema = if hash == old.hash() {
@@ -300,20 +339,34 @@ fn check_bindings<'a>(
                             break;
                         }
                         let Some(next) = view.find(home, |s| {
-                            let Some(child) = s.instance(owner)? else { return Ok(None) };
+                            let Some(child) = s.instance(owner)? else {
+                                return Ok(None);
+                            };
                             let bindings = s.authenticated_bindings(child)?;
-                            let Some(Source::Instance(link)) = bindings.get(&input).map(|b| &b.source)
-                            else { return Ok(None) };
+                            let Some(Source::Instance(link)) =
+                                bindings.get(&input).map(|b| &b.source)
+                            else {
+                                return Ok(None);
+                            };
                             Ok((link.label == 0).then_some(Id::from_bytes(link.instance)))
-                        })? else {break};
-                        if seen.contains(&next) || matches!(view, View::Branch { removed, .. } if removed.contains(next.as_bytes())) {
+                        })?
+                        else {
+                            break;
+                        };
+                        if seen.contains(&next) || view.removed(next) {
                             break;
                         }
-                        let Some((installed, linked)) = view.find(home, |s| s.binding_endpoint(next))? else {
+                        let Some((installed, linked)) =
+                            view.find(home, |s| s.binding_endpoint(next))?
+                        else {
                             break;
                         };
                         ends = false;
-                        let (hash, private) = if linked { (installed.plan, None) } else { version(installed) };
+                        let (hash, private) = if linked {
+                            (installed.plan, None)
+                        } else {
+                            version(installed)
+                        };
                         if !load_plan(store, home, &view, hash, private, &mut delegates)? {
                             return Ok(false);
                         }
@@ -322,7 +375,10 @@ fn check_bindings<'a>(
                         owner = next;
                     }
                 }
-                let inherited = chain.iter().map(|h| delegates[h].schema()).collect::<Vec<_>>();
+                let inherited = chain
+                    .iter()
+                    .map(|h| delegates[h].schema())
+                    .collect::<Vec<_>>();
                 return Ok(handle_fits(
                     reader, provider, bound, &edge, &inherited, ends, calls,
                 ));
@@ -341,21 +397,17 @@ fn check_bindings<'a>(
             } => snapshot
                 .unwrap_or(home)
                 .generation_bindings_fit(moving, accepts),
-            View::Branch {
-                space,
-                base,
-                removed,
-            } => home.branch_bindings_fit(
+            View::Branch { space, base, .. } => home.branch_bindings_fit(
                 old.header.lineage,
                 base,
                 |id, input| {
-                    (space.instance_at(id, base) && !removed.contains(id.as_bytes()))
+                    (space.instance_at(id, base) && !view.removed(id))
                         .then(|| space.prior_binding_batch(id, input, base))
                         .flatten()
                 },
                 accepts,
             ),
-            View::Home => home.retained_bindings_fit(old.header.lineage, accepts),
+            View::Home(_) => home.retained_bindings_fit(old.header.lineage, accepts),
         }
     })?;
     Ok((!fits).then_some(UpgradeRejection::ConsumerContractBroken(consumer)))
@@ -607,13 +659,13 @@ fn input_fits(old: &PlanSchema<'_>, new: &VerifiedPlan<'_>, edge: &RetainedBindi
         }
         // `handle_fits` compares the new type with what is bound, which can give
         // more than the old type asked for.
-        Source::Instance(_) | Source::Verb(_) => handle_kind(old, a.ty) == handle_kind(new, b.ty),
+        Source::Instance(_) | Source::Verb(_) => handle_shape(old, a.ty) == handle_shape(new, b.ty),
         Source::Value(_) => true,
     }
 }
 
 /// The kind of handle that an input takes, and whether it can be absent.
-fn handle_kind(
+fn handle_shape(
     plan: &PlanSchema<'_>,
     ty: TypeId,
 ) -> Option<(std::mem::Discriminant<RefKind>, bool)> {
@@ -627,15 +679,42 @@ fn handle_kind(
     Some((std::mem::discriminant(kind), optional))
 }
 
-fn handle_identity_fits(stored: &PlanSchema<'_>, edge: &RetainedBinding) -> bool {
-    let Some(slot) = stored.inputs.get(&edge.input) else {
+/// A binding to a removed provider needs a slot of its kind. Its provider
+/// can supply neither values nor calls against a particular interface.
+fn keeps_slot(old: &PlanSchema<'_>, new: &VerifiedPlan<'_>, edge: &RetainedBinding) -> bool {
+    let Some(input) = new.inputs.get(&edge.input) else {
         return false;
     };
-    let ty = match stored.types[slot.ty.0 as usize] {
+    if matches!(edge.binding.source, Source::Instance(_) | Source::Verb(_)) {
+        return matches!(
+            (handle_kind(old, edge.input), handle_kind(new, edge.input)),
+            (
+                Some(RefKind::Instance { .. }),
+                Some(RefKind::Instance { .. })
+            ) | (Some(RefKind::Verb { .. }), Some(RefKind::Verb { .. }))
+                | (
+                    Some(RefKind::Collection { .. }),
+                    Some(RefKind::Collection { .. })
+                )
+        );
+    }
+    crate::space_instance::compatible(new, input, &edge.binding)
+}
+
+fn handle_kind(plan: &ExecutablePlan, input: InputId) -> Option<&RefKind> {
+    let slot = plan.inputs.get(&input)?;
+    let ty = match plan.types[slot.ty.0 as usize] {
         TypeDef::Optional { value } => value,
         _ => slot.ty,
     };
-    let TypeDef::Reference { kind } = &stored.types[ty.0 as usize] else {
+    match &plan.types[ty.0 as usize] {
+        TypeDef::Reference { kind } => Some(kind),
+        _ => None,
+    }
+}
+
+fn handle_identity_fits(stored: &PlanSchema<'_>, edge: &RetainedBinding) -> bool {
+    let Some(kind) = handle_kind(stored, edge.input) else {
         return false;
     };
     match (&edge.binding.source, kind) {
@@ -657,14 +736,7 @@ fn handle_fits(
     ends: bool,
     calls: &mut BTreeSet<UnmatchedCall>,
 ) -> bool {
-    let Some(slot) = reader.inputs.get(&edge.input) else {
-        return false;
-    };
-    let ty = match reader.types[slot.ty.0 as usize] {
-        TypeDef::Optional { value } => value,
-        _ => slot.ty,
-    };
-    let TypeDef::Reference { kind } = &reader.types[ty.0 as usize] else {
+    let Some(kind) = handle_kind(reader, edge.input) else {
         return false;
     };
     let id = match (&edge.binding.source, kind) {

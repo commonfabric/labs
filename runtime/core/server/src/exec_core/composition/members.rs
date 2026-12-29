@@ -56,6 +56,7 @@ pub(crate) struct Exported {
 /// Moves an export, or the label of its reason, into the reader's dictionary.
 pub(crate) fn transfer_export(
     export: MemberOutcome<Projection>,
+    origin: RowOrigin,
     source: &LabelDictionary,
     labels: &mut LabelDictionary,
     audience: &TimedLabel,
@@ -66,11 +67,16 @@ pub(crate) fn transfer_export(
         checked(transfer_observing(&reason, source, labels, audience)).map(|datum| datum.label)
     };
     Ok(match export {
-        Ok(export) => Ok(Exported {
-            value: checked(transfer_observing(&export.datum, source, labels, audience))?,
-            rows: transfer_rows(export.rows, source, labels, audience)?,
-            plain: unrestricted(&export.datum, source),
-        }),
+        Ok(mut export) => {
+            if let RowOrigin::Elsewhere(handle) = origin {
+                member::rename_rows(&mut export.datum, &mut export.rows, handle);
+            }
+            Ok(Exported {
+                value: checked(transfer_observing(&export.datum, source, labels, audience))?,
+                rows: transfer_rows(export.rows, source, labels, audience)?,
+                plain: unrestricted(&export.datum, source),
+            })
+        }
         Err(Unreadable::Refused(reason)) => Err(Unreadable::Refused(transfer(reason)?)),
         Err(Unreadable::Syncing(reason)) => Err(Unreadable::Syncing(transfer(reason)?)),
         Err(Unreadable::Missing(reason)) => Err(Unreadable::Missing(transfer(reason)?)),
@@ -134,6 +140,14 @@ impl SpaceAccess {
     pub fn role(self) -> Option<Role> {
         self.role
     }
+}
+
+/// The dictionary can differ even when the reader and provider share a space.
+/// A row the reader lent the provider keeps its name in that space.
+#[derive(Clone, Copy)]
+pub enum RowOrigin {
+    Here,
+    Elsewhere(Id),
 }
 
 /// What a reader projects of one instance. Several values can name the same
@@ -384,7 +398,7 @@ impl Frame {
         source_plan: impl FnOnce() -> std::rc::Rc<dyn commonfabric_core_exec::eval::member::SourcePlan>,
         identity: &SpaceIdentity,
         labels: &mut LabelDictionary,
-        mut source_labels: Option<&mut LabelDictionary>,
+        mut source_labels: Option<(&mut LabelDictionary, RowOrigin)>,
         world: &mut World,
         session: &Session,
     ) -> HostResult<()> {
@@ -414,7 +428,6 @@ impl Frame {
         let direct = site.path == Label::default();
         let audience = passed_on(labels, &site.audience, site.path.clone())?;
         let mut counters = EvalCounters::default();
-        let handle = site.handle;
         Self::project_exports(
             reader,
             site,
@@ -425,15 +438,19 @@ impl Frame {
             world,
             session,
             |name, _, shape, world, labels| {
-                if let Some(source) = source_labels.as_mut() {
+                if let Some((source, origin)) = source_labels.as_mut() {
                     let export =
                         self.export_member(provider, identity, source, name, shape, &mut counters)?;
-                    let export = self.with_rows(provider, export, identity, Err(handle), source)?;
-                    transfer_export(export, source, labels, &audience)
+                    let reader = match origin {
+                        RowOrigin::Here => Some(world),
+                        RowOrigin::Elsewhere(_) => None,
+                    };
+                    let export = self.with_rows(provider, export, identity, reader, source)?;
+                    transfer_export(export, *origin, source, labels, &audience)
                 } else {
                     let export =
                         self.export_member(provider, identity, labels, name, shape, &mut counters)?;
-                    let export = self.with_rows(provider, export, identity, Ok(world), labels)?;
+                    let export = self.with_rows(provider, export, identity, Some(world), labels)?;
                     Ok(export.map(|p| Exported {
                         value: p.datum,
                         rows: p.rows,
@@ -459,7 +476,7 @@ impl Frame {
                 plan,
                 self.world.clone(),
                 self.session.clone(),
-                source_labels.map(std::mem::take),
+                source_labels.map(|(source, _)| std::mem::take(source)),
                 audience,
                 direct,
             ));
@@ -763,15 +780,14 @@ impl Frame {
         }
     }
 
-    /// Adds the rows that an export names. `reader` is the world of a reader in
-    /// this space, which can hold some of them, or else the handle by which a
-    /// reader in another space knows this instance.
+    /// Adds the rows that an export names. A reader in this space can already
+    /// hold some of them. A reader in another space needs them all.
     pub(crate) fn with_rows(
         &self,
         decl: &Declaration,
         export: MemberOutcome<Projection>,
         identity: &SpaceIdentity,
-        reader: Result<&World, Id>,
+        reader: Option<&World>,
         labels: &mut LabelDictionary,
     ) -> HostResult<MemberOutcome<Projection>> {
         let mut export = match export {
@@ -788,7 +804,7 @@ impl Frame {
             &bindings,
             &authority,
         );
-        let held = |key: &RowKey| reader.is_ok_and(|world| world.rows.contains_key(key));
+        let held = |key: &RowKey| reader.is_some_and(|world| world.rows.contains_key(key));
         match member::carry(
             &evaluator,
             &export.datum,
@@ -807,9 +823,6 @@ impl Frame {
                 return self.projection(export.view, reason, labels);
             }
             other => checked(other.map_err(|failed| failed.refusal))?,
-        }
-        if let Err(handle) = reader {
-            member::rename(&mut export.datum, &mut export.rows, handle);
         }
         Ok(Ok(export))
     }
@@ -1673,5 +1686,50 @@ fn a_reader_learns_whether_a_value_failed_under_the_label_of_the_value() {
         let status = unavailable(value, &handle, &mut labels).unwrap();
         assert_eq!(*status.value, Value::Bool(expected));
         assert_eq!(&status.label, label);
+    }
+}
+
+/// Two dictionaries can belong to one space. Changing dictionaries alone
+/// preserves the identity of a line a reader lent to a card.
+#[test]
+fn a_line_keeps_its_name_only_in_its_own_space() {
+    let source = LabelDictionary::new();
+    let mut labels = LabelDictionary::new();
+    let audience = labels.public();
+    let instance = Id::from_bytes([2; 32]);
+    let key = RowKey {
+        relation: RelationId(1),
+        id: Id::from_bytes([3; 32]),
+    };
+    for origin in [RowOrigin::Here, RowOrigin::Elsewhere(instance)] {
+        let export = Projection {
+            view: ViewId(1),
+            datum: Datum::new(
+                Value::Reference(Reference::Row(key.clone())),
+                source.public(),
+            ),
+            rows: [(
+                key.clone(),
+                LiveRow {
+                    existence: source.public(),
+                    fields: Default::default(),
+                },
+            )]
+            .into(),
+            remaining: EXPORT_FUEL,
+            provider: PlanHash([1; 32]),
+            instance,
+            occurrence: instance,
+        };
+        let Ok(sent) =
+            transfer_export(Ok(export), origin, &source, &mut labels, &audience).unwrap()
+        else {
+            panic!("the line is public")
+        };
+        let Value::Reference(Reference::Row(given)) = &*sent.value.value else {
+            panic!("the export names a line")
+        };
+        assert_eq!(given == &key, matches!(origin, RowOrigin::Here));
+        assert!(sent.rows.contains_key(given));
     }
 }

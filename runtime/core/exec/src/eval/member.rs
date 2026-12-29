@@ -3,7 +3,7 @@
 
 use super::*;
 use crate::{Reference, Row, across::transfer_observing, runtime::join_nested_labels};
-use commonfabric_core_ir::identity::{Cause, Id, mint};
+use commonfabric_core_ir::identity::{Cause, Derivation, Id, mint};
 use commonfabric_core_verify::{MemberResult, StoredRow, Translation};
 use std::{cell::RefCell, rc::Rc};
 
@@ -507,15 +507,6 @@ fn named_rows(value: &Datum, keys: &mut Vec<RowKey>) {
     });
 }
 
-/// Collects the stored rows that a value refers to, by itself or by a field.
-fn identities(value: &Datum, keys: &mut Vec<RowKey>) {
-    references(value, |reference| {
-        if let Reference::Row(key) | Reference::Field { row: key, .. } = reference {
-            keys.push(key.clone());
-        }
-    });
-}
-
 fn references(value: &Datum, mut visit: impl FnMut(&Reference)) {
     for item in parts(value) {
         if let Value::Reference(reference) = &*item.value {
@@ -539,74 +530,27 @@ fn parts(value: &Datum) -> impl Iterator<Item = &Datum> {
 /// example if one space is a copy of the other. That holds too for a row that is
 /// not among `rows`, which the reader then does not find.
 /// `handle` is the reader's name for the instance that gave the value.
-pub fn rename(value: &mut Datum, rows: &mut Rows, handle: Id) {
-    let mut keys = Vec::new();
-    identities(value, &mut keys);
-    for (key, row) in rows.iter() {
-        keys.push(key.clone());
-        for field in row.fields.values() {
-            identities(field, &mut keys);
-        }
-    }
-    if keys.is_empty() {
-        return;
-    }
+pub fn rename_rows(value: &mut Datum, rows: &mut Rows, handle: Id) {
     let identity = SpaceIdentity::new(handle.as_bytes());
     let name = |collection| {
-        let (ingress, ordinal) = (0, 0);
         let cause = Cause::Occurrence {
             collection,
-            ingress,
-            ordinal,
+            ingress: 0,
+            ordinal: 0,
         };
         mint(&identity, &cause)
     };
-    let names: BTreeMap<_, _> = keys
-        .into_iter()
-        .map(|key| {
-            let id = name(key.id);
-            let relation = key.relation;
-            (key, RowKey { relation, id })
-        })
-        .collect();
-    refer(value, &names);
+    rename_in(value, &name);
     *rows = std::mem::take(rows)
         .into_iter()
-        .map(|(key, mut row)| {
+        .map(|(mut key, mut row)| {
+            key.id = name(key.id);
             for field in row.fields.values_mut() {
-                refer(field, &names);
+                rename_in(field, &name);
             }
-            (names[&key].clone(), row)
+            (key, row)
         })
         .collect();
-}
-
-/// Replaces the rows that a value refers to.
-fn refer(value: &mut Datum, names: &BTreeMap<RowKey, RowKey>) {
-    let mut keys = Vec::new();
-    identities(value, &mut keys);
-    if keys.is_empty() {
-        return;
-    }
-    match Rc::make_mut(&mut value.value) {
-        Value::Reference(Reference::Row(key) | Reference::Field { row: key, .. }) => {
-            if let Some(name) = names.get(key) {
-                *key = name.clone();
-            }
-        }
-        Value::Record(fields) => fields.values_mut().for_each(|v| refer(v, names)),
-        Value::Object(fields) => fields.iter_mut().for_each(|(_, v)| refer(v, names)),
-        Value::Array(items) | Value::Set(items) => items.iter_mut().for_each(|v| refer(v, names)),
-        Value::Map(items) => items.iter_mut().for_each(|(k, v)| {
-            refer(k, names);
-            refer(v, names);
-        }),
-        Value::Union { payload, .. } | Value::Some(payload) => refer(payload, names),
-        Value::Reference(Reference::Pattern { bindings, .. }) => {
-            bindings.values_mut().for_each(|v| refer(v, names));
-        }
-        _ => {}
-    }
 }
 
 /// Lets a reader read the rows that a value names. The reader cannot change them
@@ -884,6 +828,46 @@ impl Selection<'_> {
     }
 }
 
+/// Whether a value refers to a stored row, or to a field of one.
+fn names_row(value: &Datum) -> bool {
+    let mut stack = vec![value];
+    while let Some(item) = stack.pop() {
+        if let Value::Reference(Reference::Row(_) | Reference::Field { .. }) = &*item.value {
+            return true;
+        }
+        stack.extend(item.value.children());
+    }
+    false
+}
+
+/// Gives new names to the rows that a value of another server refers to. That server
+/// chooses the identities, and one of them could be that of a row of the reader. An
+/// identity does not say its space yet (DATA-16), so each counts as a row of `space`,
+/// the space of the instance that gave the value. Its instances give a row the same
+/// name. The name is no secret, because `space` is known.
+pub fn rename(value: &mut Datum, space: &[u8; 32]) {
+    let identity = SpaceIdentity::new(space);
+    rename_in(value, &|id| {
+        let cause = Cause::Derived {
+            site: SiteId(*b"commonfabric/another-space/row/1"),
+            from: Derivation::Input(id),
+        };
+        mint(&identity, &cause)
+    });
+}
+
+/// Renames references without copying the contents of values that name no row.
+fn rename_in(value: &mut Datum, name: &impl Fn(Id) -> Id) {
+    if !names_row(value) {
+        return;
+    }
+    crate::instances::rename_references(value, &|reference| {
+        if let Reference::Row(key) | Reference::Field { row: key, .. } = reference {
+            key.id = name(key.id);
+        }
+    });
+}
+
 /// A cross-space transfer rebuilds nested values, even where the provider
 /// shared a child. Count each occurrence before copying the result.
 fn transfer_size(value: &Datum) -> Result<usize, Refusal> {
@@ -1127,6 +1111,68 @@ mod tests {
         let unknown = FailedRead::after(Refusal::Refused, Err(Refusal::Refused));
         let unknown = unknown.beside(&mut labels, &audience);
         assert_eq!(unknown.label, Err(Refusal::Refused));
+    }
+
+    /// The new identity depends on the row and on its space.
+    #[test]
+    fn a_row_that_another_server_names_gets_an_identity_of_its_own() {
+        let public = LabelDictionary::new().public();
+        let datum = |value| Datum::new(value, public.clone());
+        let key = |n: u8| crate::RowKey {
+            relation: RelationId(1),
+            id: Id::from_bytes([n; 32]),
+        };
+        let row = |n| datum(Value::Reference(Reference::Row(key(n))));
+        let field = datum(Value::Reference(Reference::Field {
+            row: key(1),
+            field: FieldId(0),
+            writable: true,
+        }));
+        let record = datum(Value::Record([(0, row(1))].into_iter().collect()));
+        let value = datum(Value::Array(vec![
+            row(1),
+            row(2),
+            field,
+            datum(Value::Some(row(1))),
+            record,
+            datum(Value::Object(vec![("line".into(), row(1))])),
+            datum(Value::Set(vec![row(1)])),
+            datum(Value::Map(vec![(row(1), row(2))])),
+            datum(Value::Union {
+                tag: 0,
+                payload: row(1),
+            }),
+            datum(Value::Reference(Reference::Pattern {
+                use_id: SubPlanUseId(0),
+                bindings: [(InputId(0), row(1))].into_iter().collect(),
+            })),
+        ]));
+        let named = |route: &[u8]| {
+            let mut value = value.clone();
+            for &space in route {
+                rename(&mut value, &[space; 32]);
+            }
+            let (mut keys, mut stack) = (vec![], vec![&value]);
+            while let Some(item) = stack.pop() {
+                if let Value::Reference(Reference::Row(key) | Reference::Field { row: key, .. }) =
+                    &*item.value
+                {
+                    assert_eq!(key.relation, RelationId(1));
+                    keys.push(key.id);
+                }
+                stack.extend(item.value.children());
+            }
+            keys.sort();
+            keys.dedup();
+            assert_eq!(keys.len(), 2, "{keys:?}");
+            keys
+        };
+        assert_eq!(named(&[8]), named(&[8]));
+        // A row passed to another server and back stays a foreign row.
+        let mut all = [named(&[]), named(&[8]), named(&[9]), named(&[8, 9])].concat();
+        all.sort();
+        all.dedup();
+        assert_eq!(all.len(), 8, "{all:?}");
     }
 
     #[test]
@@ -2247,7 +2293,7 @@ export const Reader=pattern((s: PatternState<{store:Store}>)=>({first:s.store.al
         let [first, second] = handles.map(|handle| {
             let mut value = Datum::new(Value::Array(vec![link(key(1))]), public.clone());
             let mut rows = rows.clone();
-            rename(&mut value, &mut rows, handle);
+            rename_rows(&mut value, &mut rows, handle);
             let mut named = Vec::new();
             named_rows(&value, &mut named);
             let [name] = named.as_slice() else {
@@ -2266,7 +2312,7 @@ export const Reader=pattern((s: PatternState<{store:Store}>)=>({first:s.store.al
             let place = Datum::new(Value::Reference(place), public.clone());
             for foreign in [link(key(3)), place] {
                 let mut value = foreign.clone();
-                rename(&mut value, &mut Rows::new(), handle);
+                rename_rows(&mut value, &mut Rows::new(), handle);
                 assert_ne!(value, foreign);
             }
             named

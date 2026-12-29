@@ -7,6 +7,7 @@ import {
   findingSchema,
   markOf,
   type PullRequests,
+  reminderMarkOf,
   summaryOf,
 } from "./benchmark-comment.ts";
 
@@ -70,9 +71,13 @@ class FakePulls implements PullRequests {
   }
 }
 
-async function commented(pulls: FakePulls, finding: Finding) {
+async function commented(
+  pulls: FakePulls,
+  finding: Finding,
+  night = "2026-01-30",
+) {
   const reports: string[] = [];
-  await comment(pulls, finding, (message) => reports.push(message));
+  await comment(pulls, finding, night, (message) => reports.push(message));
   return reports;
 }
 
@@ -127,6 +132,68 @@ describe("benchmark-comment", () => {
       expect(pulls.held.length).toBe(2);
     });
 
+    describe("when a slowdown lasts", () => {
+      const finding = findingWith(slowdown("Glaze", ["b"]));
+
+      async function after(...nights: string[]) {
+        const pulls = new FakePulls();
+        for (const night of nights) await commented(pulls, finding, night);
+        return pulls;
+      }
+
+      it("posts one reminder on the third night in a row", async () => {
+        expect((await after("2026-01-30", "2026-01-31")).held.length).toBe(1);
+        const { held } = await after("2026-01-30", "2026-01-31", "2026-02-01");
+        expect(held.length).toBe(2);
+        expect(held[1].pull).toBe(1);
+        expect(held[1].body).toContain("after 3 nights in a row");
+        expect(held[1].body).toContain("/pull/1#issuecomment-0");
+      });
+
+      it("edits the reminder on later nights", async () => {
+        const { held } = await after(
+          ...["2026-01-30", "2026-01-31", "2026-02-01", "2026-02-02"],
+        );
+        expect(held.length).toBe(2);
+        expect(held[1].body).toContain("after 4 nights in a row");
+      });
+
+      it("counts from one again after a night without the slowdown", async () => {
+        const pulls = await after(
+          ...["2026-01-28", "2026-01-29", "2026-01-31", "2026-02-01"],
+        );
+        expect(pulls.held.length).toBe(1);
+        await commented(pulls, finding, "2026-02-02");
+        expect(pulls.held.length).toBe(2);
+      });
+
+      it("counts several runs of one date as one night", async () => {
+        const { held } = await after(
+          ...["2026-01-30", "2026-01-30", "2026-01-31", "2026-01-31"],
+        );
+        expect(held.length).toBe(1);
+      });
+
+      it("adds no night for an old run that is started again", async () => {
+        const pulls = await after("2026-01-30", "2026-01-31", "2026-01-30");
+        expect(pulls.held.length).toBe(1);
+        await commented(pulls, finding, "2026-02-01");
+        expect(pulls.held.length).toBe(2);
+      });
+
+      it("posts no second reminder when the slowdown returns", async () => {
+        const { held } = await after(
+          ...["2026-01-01", "2026-01-02", "2026-01-03"],
+          ...["2026-02-01", "2026-02-02", "2026-02-03"],
+        );
+        expect(
+          held.filter(({ body }) => body.startsWith(reminderMarkOf(finding)))
+            .length,
+        ).toBe(1);
+        expect(held.length).toBe(2);
+      });
+    });
+
     it("leaves a person's comment that quotes the mark alone", async () => {
       const pulls = new FakePulls();
       const finding = findingWith(slowdown("Glaze", ["b"]));
@@ -145,11 +212,12 @@ describe("benchmark-comment", () => {
           slowdown("Glaze", ["b", "c"], "The time ran out."),
           slowdown("Fry"),
           slowdown("Knead", ["d"]),
+          slowdown("Proof", ["b"], "It was fast later."),
         ),
       );
       expect(pulls.held).toEqual([]);
       expect(reports).toEqual([
-        'No single commit is known to have slowed "Glaze", "Fry".',
+        'No single commit is known to have slowed "Glaze", "Fry", "Proof".',
         `No pull request merged as ${sha("d")}, which slowed "Knead".`,
       ]);
     });
@@ -164,6 +232,14 @@ describe("benchmark-comment", () => {
       expect(text).toContain("The time ran out.");
       expect(text).toContain("Change b, by Ada");
       expect(text).toContain("Change c, by Ada");
+    });
+
+    it("says when the only possible commit was not confirmed", () => {
+      const text = summaryOf(
+        findingWith(slowdown("Glaze", ["b"], "It was fast later.")),
+      );
+      expect(text).toContain("can be this commit. It was fast later.");
+      expect(text).not.toContain("The first slow version");
     });
 
     it("lists the commits once for the actions that share them", () => {

@@ -271,11 +271,7 @@ impl PlanSchema<'_> {
             return None;
         }
         // A method returns values. Its caller has no rows of the provider.
-        let result = self.member_result(
-            &contract.name,
-            contract.row_type,
-            Match::new(self, provider),
-        )?;
+        let result = self.member_result(&contract.name, contract.row_type, provider)?;
         let query = &provider.queries[&provider.views[&result.view].query];
         let mut parameters = query
             .parameters
@@ -346,10 +342,10 @@ impl PlanSchema<'_> {
             return None;
         }
         let mut shape = self
-            .member_result(&field.name, field.ty.ty, Match::with_rows(self, provider))
+            .matched_result(&field.name, field.ty.ty, Match::with_rows(self, provider))
             .or_else(|| {
                 (field.ty.ty != ty)
-                    .then(|| self.member_result(&field.name, ty, Match::with_rows(self, provider)))
+                    .then(|| self.matched_result(&field.name, ty, Match::with_rows(self, provider)))
                     .flatten()
             })
             .or_else(|| {
@@ -424,7 +420,18 @@ impl PlanSchema<'_> {
         matches!(self.types[ty.0 as usize], TypeDef::Array { .. }).then_some(ty)
     }
 
-    fn member_result(
+    /// Methods and wishes return values. A caller of either has no rows of
+    /// the provider in which to look up a reference.
+    pub fn member_result(
+        &self,
+        name: &ExportName,
+        ty: TypeId,
+        provider: &PlanSchema<'_>,
+    ) -> Option<MemberResult> {
+        self.matched_result(name, ty, Match::new(self, provider))
+    }
+
+    fn matched_result(
         &self,
         name: &ExportName,
         ty: TypeId,
