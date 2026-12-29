@@ -110,8 +110,14 @@ export interface SettingsRead {
   /** The limits on connections that hold, by the names in the file. */
   connections: Record<string, unknown>;
 
-  /** When each block ends, from a router that says so. */
-  blocksUntil?: number[];
+  /** The blocks that held, from a router that says so. */
+  blocks?: Blocks;
+}
+
+/** How many blocks hold, and when the first of them end. */
+export interface Blocks {
+  held: number;
+  ends: number[];
 }
 
 /** What last came of a router's settings file. */
@@ -252,16 +258,26 @@ function textIn(event: Record<string, unknown>, field: string): string {
   return value;
 }
 
-/** The times in `list`, or undefined from a router that gives none. */
-function blockEnds(list: unknown): number[] | undefined {
-  if (list === undefined) return undefined;
-  if (!Array.isArray(list)) throw new Error("blocks without their ends");
-  return list.map((until) => {
-    const time = Date.parse(String(until));
-    if (!Number.isFinite(time)) throw new Error("a block without its end");
-    return time;
-  });
+/** The blocks in a line on settings, or undefined from a router that says none. */
+function blocksIn(event: Record<string, unknown>): Blocks | undefined {
+  const { blocks_held: held, blocks_until: until } = event;
+  if (held === undefined && until === undefined) return undefined;
+  const count = (value: unknown): value is number =>
+    Number.isSafeInteger(value) && Number(value) >= 0;
+  if (!count(held) || !Array.isArray(until) || !until.every(count)) {
+    throw new Error("blocks without their number or their ends");
+  }
+  return { held, ends: until.map((end) => end * 1000) };
 }
+
+/**
+ * The blocks that still hold at `at`. A router lists the ends of the first
+ * blocks alone, so once all of these are past, `held` can be too high.
+ */
+export const blocksAt = ({ held, ends }: Blocks, at: number): Blocks => {
+  const left = ends.filter((end) => end > at);
+  return { held: held - (ends.length - left.length), ends: left };
+};
 
 /**
  * Adds a further part of an hour to the parts before it. The ceiling is that
@@ -329,7 +345,7 @@ export function readUsage(rows: readonly string[][]): RouterUsage {
         { hours: new Map(), ceilingsPassed: [], settingsRead: [] };
       if (event.event === "memory-router-client-settings") {
         const result = textIn(event, "verdict");
-        const blocksUntil = blockEnds(event.blocks_until);
+        const blocks = blocksIn(event);
         // The first line of a router that starts says one of these. So may the
         // first line in days of a router that is idle.
         if (
@@ -346,7 +362,7 @@ export function readUsage(rows: readonly string[][]): RouterUsage {
             file,
             written,
             connections: { ...event.connections ?? {} },
-            blocksUntil,
+            blocks,
           });
         }
         routers.set(host, router);
@@ -659,26 +675,23 @@ export function findingsIn(report: RouterHour): HourFinding[] {
   return found;
 }
 
-/** When the blocks of one deployment end that hold at a time. */
-export interface BlocksNow {
-  deployment: string;
-
-  /** Oldest end first, or undefined when its routers do not say. */
-  until?: number[];
-}
-
 /**
- * The blocks that hold at `now`, from the last line on the settings file that a
- * router of each deployment wrote. `usage` holds lines for as long as they are
- * kept, because a router writes one only when its settings change.
+ * The blocks of each deployment that hold at `now`, from the last line on the
+ * settings file that one of its routers wrote, or none when that says nothing
+ * of blocks. `usage` holds lines for as long as they are kept, because a router
+ * writes one only when its settings change.
  */
-export const blocksNow = (usage: RouterUsage, now: number): BlocksNow[] =>
+export const blocksNow = (
+  usage: RouterUsage,
+  now: number,
+): { deployment: string; blocks?: Blocks }[] =>
   usage.deployments.map(({ name, routers }) => {
     const [last] = routers.flatMap(({ settingsRead }) => settingsRead.slice(-1))
       .sort((a, b) => b.written - a.written);
-    const until = last?.blocksUntil?.filter((end) => end > now)
-      .sort((a, b) => a - b);
-    return { deployment: name, until };
+    return {
+      deployment: name,
+      blocks: last?.blocks && blocksAt(last.blocks, now),
+    };
   });
 
 /** How much of one hourly limit was used. */

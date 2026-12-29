@@ -215,14 +215,17 @@ function nowSection(read: UsageRead, now: number): string {
 
 /** How many blocks hold, and when each ends. */
 function blocks({ history }: AllUsage, now: number): string {
-  const rows = blocksNow(history, now).map(({ deployment, until }) => {
-    const held = until === undefined
+  const rows = blocksNow(history, now).map(({ deployment, blocks }) => {
+    const ends = blocks?.ends.map((end) => `${utc(end)} UTC`).join(", ");
+    const held = blocks === undefined
       ? "the reports do not say how many there are"
-      : until.length === 0
+      : blocks.held === 0
       ? "none"
-      : `${until.length}, until ${
-        until.map((end) => `${utc(end)} UTC`).join(", ")
-      }`;
+      : !ends
+      ? `at most ${blocks.held}`
+      : blocks.held > blocks.ends.length
+      ? `${blocks.held}, of which the first end ${ends}`
+      : `${blocks.held}, until ${ends}`;
     return `<tr>${cells(deployment, held)}</tr>`;
   });
   if (rows.length === 0) return "";

@@ -14,6 +14,7 @@ import {
   serviceName,
 } from "./ai-usage.ts";
 import {
+  blocksAt,
   findingsIn,
   type HourFinding,
   resourceName,
@@ -100,9 +101,9 @@ function changes(before: SettingsRead, now: SettingsRead): string {
   if (enforce !== (before.connections.enforce === true)) {
     said.push(`limits on connections now ${enforce ? "refuse" : "only report"}`);
   }
-  const [blocks, held] = [now.blocksUntil?.length, before.blocksUntil?.length];
-  if (blocks !== undefined && held !== undefined && blocks !== held) {
-    said.push(`its list of blocks went from ${held} to ${blocks}`);
+  const held = before.blocks && blocksAt(before.blocks, now.written).held;
+  if (now.blocks && held !== undefined && now.blocks.held !== held) {
+    said.push(`the blocks in force went from ${held} to ${now.blocks.held}`);
   }
   return said.length === 0 ? "" : ` ${capital(said.join("; "))}.`;
 }

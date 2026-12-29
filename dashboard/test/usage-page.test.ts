@@ -194,8 +194,10 @@ describe("usageEvents()", () => {
     expect(text({}, { connections: { ...connections, enforce: true } })).toBe(
       "The router took new settings. Limits on connections now refuse.",
     );
-    expect(text({ blocks_until: [] }, { blocks_until: ["2026-12-24T18:00:00Z"] }))
-      .toContain("Its list of blocks went from 0 to 1.");
+    expect(text(
+      { blocks_held: 2, blocks_until: [HOUR / 1000 - 60, HOUR / 1000 + 60] },
+      { blocks_held: 3, blocks_until: [] },
+    )).toContain("The blocks in force went from 1 to 3.");
     expect(text({}, {})).toBe("The router took new settings.");
   });
 
@@ -304,24 +306,44 @@ describe("usagePage()", () => {
   it("shows how many blocks hold and when each ends", () => {
     const row = (...lines: string[][]) =>
       rowsWith(page(lines).body, "<td>memory-router-x</td>").at(-1);
-    const until = ["2026-12-22T09:00:00+01:00", "2026-12-24T18:00:00Z"];
-    const ended = "2026-12-22T06:25:00Z";
-    const line = (at: number, more: Record<string, unknown>) =>
-      settingsLine(A, "applied", at, more);
-    expect(row(line(HOUR, { blocks_until: [ended, ...until.toReversed()] })))
-      .toContain("<td>2, until 2026-12-22 08:00 UTC, 2026-12-24 18:00 UTC</td>");
-    expect(row(line(HOUR, { blocks_until: [ended] }))).toContain("<td>none</td>");
-    expect(row(line(HOUR, {}))).toContain("do not say how many");
+    const until = ["2026-12-22T08:00:00Z", "2026-12-24T18:00:00Z"]
+      .map((end) => Date.parse(end) / 1000);
+    const ended = Date.parse("2026-12-22T06:25:00Z") / 1000;
+    const ends = "2026-12-22 08:00 UTC, 2026-12-24 18:00 UTC";
+    const line = (at: number, held?: number, blocks_until?: number[]) =>
+      settingsLine(A, "applied", at, { blocks_held: held, blocks_until });
+    expect(row(line(HOUR, 3, [ended, ...until])))
+      .toContain(`<td>2, until ${ends}</td>`);
+    expect(row(line(HOUR, 9, [ended, ...until])))
+      .toContain(`<td>8, of which the first end ${ends}</td>`);
+    expect(row(line(HOUR, 9, [ended]))).toContain("<td>at most 8</td>");
+    expect(row(line(HOUR, 1, [ended]))).toContain("<td>none</td>");
+    expect(row(line(HOUR))).toContain("do not say how many");
     // The last line counts, however long ago it was written.
     expect(row(
-      line(HOUR - 80 * DAY_MS, { sha256: "a", blocks_until: [] }),
-      line(HOUR - 70 * DAY_MS, { sha256: "b", blocks_until: until }),
+      settingsLine(A, "applied", HOUR - 80 * DAY_MS, {
+        sha256: "a",
+        blocks_held: 0,
+        blocks_until: [],
+      }),
+      settingsLine(A, "applied", HOUR - 70 * DAY_MS, {
+        sha256: "b",
+        blocks_held: 2,
+        blocks_until: until,
+      }),
     )).toContain("<td>2, until");
   });
 
-  it("leaves out a line whose blocks have a faulty end", () => {
-    for (const blocks_until of [["soon"], "2026-12-24T18:00:00Z"]) {
-      expect(readUsage([settingsLine(A, "applied", HOUR, { blocks_until })]))
+  it("leaves out a line whose blocks are faulty", () => {
+    for (
+      const blocks of [
+        { blocks_held: 1, blocks_until: ["2026-12-24T18:00:00Z"] },
+        { blocks_held: 1 },
+        { blocks_until: [] },
+        { blocks_held: -1, blocks_until: [] },
+      ]
+    ) {
+      expect(readUsage([settingsLine(A, "applied", HOUR, blocks)]))
         .toMatchObject({ deployments: [], damaged: [HOUR] });
     }
   });
