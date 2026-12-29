@@ -131,11 +131,11 @@ export default pattern((s: PatternState<State>) => {
 
 - The parameter has the fields that a handler bound directly to this event can
   read, and needs no type. An `input`, a `textarea` and a `select` send
-  `e.value` with `onInput` and `onChange`, and a checkbox sends `e.checked`. The
-  text components send `e.value` when their text changes or is submitted.
-  `cf-message-input` sends `e.message` with `oncf-send`, and `cf-file` sends
-  `e.files` with `oncf-files`. The compiler lists the fields if you name another
-  one.
+  `e.value` with `onInput` and `onChange`, and a checkbox and a radio button send
+  `e.checked`. The text components send `e.value` when their text changes or is
+  submitted. `cf-message-input` sends `e.message` with `oncf-send`, and
+  `cf-file` sends `e.files` with `oncf-files`. The compiler lists the fields if
+  you name another one.
 - `cf-message-input` empties its field when it sends. If the message is refused,
   the field gets the text back. If the person has typed something else by then,
   the unsent text appears below the field with buttons that add or discard it.
@@ -152,8 +152,52 @@ export default pattern((s: PatternState<State>) => {
   pass one of them, as in `(e) => end(s)({ to: e.detail.to })`. Bind a handler
   without an arrow, as in `oncf-selection-change={select(s)}`, if it takes
   `detail` with all four fields.
-- An event that sends nothing, such as a click, takes an arrow without a
-  parameter.
+- An event that sends nothing, such as the submission of a form, takes an arrow
+  without a parameter.
+
+**Learn where the person pressed.** `onClick`, `onPointerDown`, `onPointerUp`
+and `onPointerMove` on a native element send `e.fractionX` and `e.fractionY`:
+the place inside the element that has the handler, from 0 at the left and top
+edges to 1 at the right and bottom ones. They are right too when the person
+presses a child of the element, and when the element is turned or scaled.
+
+```tsx
+// Shown as a compiled pattern.
+import {
+  type Default,
+  handler,
+  pattern,
+  type PatternState,
+  UI,
+} from "@commonfabric/pattern-language";
+
+interface State {
+  pins: Default<{ x: number; y: number }[], []>;
+}
+
+const add = handler<{ x?: number; y?: number }, State>((e, s) => {
+  s.pins.push({ x: e.x ?? 0.5, y: e.y ?? 0.5 });
+});
+
+export default pattern((s: PatternState<State>) => {
+  const pin = add(s);
+  return {
+    [UI]: (
+      <button
+        aria-label="Map. Press where the pin belongs."
+        onClick={(e) => pin({ x: e.fractionX, y: e.fractionY })}
+      />
+    ),
+  };
+});
+```
+
+- A press with the keyboard or by a screen reader has no place, and sends
+  neither field. Take them in optional fields of the handler.
+- Offer a second way to choose the place, such as two number fields or arrow
+  buttons, to people who do not use a pointer.
+- In a test, `ada.presses(button("Map"), { at: [0.25, 0.8] })` presses at a
+  place. Without `at`, the press has none.
 
 A handler refuses an action with a `throw` inside an `if`, as in
 `if (loaves > s.left) throw new Error("Not enough loaves are left.")`. Nothing
@@ -188,6 +232,61 @@ A handler can take a list from its state by name, as in
 `({ flavor }, { rows }) => { rows.push({ flavor }); }`, or with
 `const { rows } = s`. After `const rows = s.rows`, the constant holds the rows
 that the list had then, and `push` on it is refused.
+
+## Leave out arguments
+
+A function can have optional last parameters and default values, and a call can
+leave them out. A field that a handler takes from its event can have a default
+too, and so can a field that a view's callback takes from a row.
+
+```tsx
+// Shown as a compiled pattern.
+import {
+  type Default,
+  handler,
+  pattern,
+  type PatternState,
+  UI,
+} from "@commonfabric/pattern-language";
+
+interface Item {
+  title: string;
+  size?: number;
+}
+type State = { items: Default<Item[], []> };
+
+function label(title: string, size?: number, unit = "kg"): string {
+  return size === undefined ? title : `${title}, ${size} ${unit}`;
+}
+
+const add = handler<{ title: string; times?: number }, State>(
+  ({ title, times = 1 }, state) => {
+    for (let i = 0; i < times; i++) state.items.push({ title });
+  },
+);
+
+export default pattern((state: PatternState<State>) => ({
+  example: label("Flour"),
+  add: add(state),
+  [UI]: (
+    <ul>
+      {state.items.map((item) => <li>{label(item.title, item.size)}</li>)}
+    </ul>
+  ),
+}));
+```
+
+A default stands for `undefined` and not for `null`. It can use the parameters
+before it, as in `(width: number, height = width)`. A parameter without `?` and
+without a default always needs an argument. A field of the state has its default
+in the state type, as in `Default<number, 0>`. A default for a whole event or
+for a whole value in a `toSorted` comparator is refused.
+
+A record can leave out optional fields. For example,
+`state.items.push({ title: "Flour" })` adds an item without a size. If a record has a field that the expected type
+does not name, the compiler may say that it "also has the field". Add that field
+to the type with a `?`, as in `size?: number`, or write a record with only the
+fields of the type, as in `{ title: item.title }`.
 
 ## Write a loop
 
@@ -529,18 +628,24 @@ shows "This list is not available." Use `isUnavailable` to show something else
 in either place. A handler that reads one of them is refused, and the
 message names the field or query. When the reader declares the exported value as
 optional, it reads `undefined` instead.
-Tuples and the members of a tagged union are matched whole, so adding a field
-to one member stops its readers in the same way. A wish also matches whole
-records. Keep the order and the tags of a union's members when you change it: a
-reader tells the members apart by their order. No check finds a new tag, or a
-swap of members whose fields have the same types. When a field of an exported
-record cannot be computed, a reader on the same server still gets the other
-fields. A reader on another server gets no part of the record.
+Tuples and the members of a tagged union are matched whole, so adding a field to
+one member stops its readers in the same way. A wish for a single record also
+matches it whole, and a wish for a list matches its records by name. The records
+of a wished list cannot have a field that requires integrity. Keep the order and
+the tags of a union's members when you change it: a reader tells the members
+apart by their order. No check finds a new tag, or a swap of members whose
+fields have the same types. When a field of an exported record cannot be
+computed, a reader on the same server still gets the other fields. A reader on
+another server gets no part of the record.
 
-To publish records from a stored collection, select their
-fields, for example with `state.items.map(item => ({ title: item.title }))`.
-A raw stored row reference and a record containing its title have different
-types. Recompile the provider to publish names and keyed result shapes.
+To publish records from a stored collection, select their fields, for example
+with `items: state.items.map(item => ({ title: item.title }))`. Do not publish
+the collection itself with `items: state.items`: its rows are references and no
+records, so neither a wish nor an `InstanceRef` for `{ title: string }[]`
+matches it. The reader then shows nothing in its place, or what it gives for
+`isUnavailable`. For an `InstanceRef`, `cf test` reports this as `Unfit`. A wish
+has no provider in `cf test`, so a test cannot find this. Recompile the provider
+to publish names and keyed result shapes.
 
 A list, an argument or a result of a query in such an interface has one record
 type. For notes with a text or an image, declare
@@ -1304,7 +1409,7 @@ send `null` yet.
 |---|---|
 | `PerSpace<T>` | A count shared by the space. This is the default scope. |
 | `PerUser<T>` | Personal settings or notes that follow a person across tabs and sessions. |
-| `PerSession<T>` | A draft or selection local to one tab. It lasts until the page closes or reloads, also when the connection is lost. After a lost connection, a confidential value or a selected row can start with its default again, and so can what the server computes from a value in an embedded pattern. |
+| `PerSession<T>` | A draft or selection local to one tab. It lasts until the page closes or reloads, also when the connection is lost or the pattern is updated. If the new version removes the field or its scope, or its type does not take the value, the value is gone. After a lost connection or an update, a confidential value or a selected row can start with its default again, and so can what the server computes from a value in an embedded pattern. |
 | `Presence<T>` | A transient publication such as a cursor. Read live entries with `present(field)` and clear your own by assigning `undefined`. |
 
 `PerUser` and `PerSession` do not make a value private. A value keeps the
@@ -2139,6 +2244,12 @@ Write the callback so that this does not stop the other rows:
   work that the others leave. An order that needs more sends nothing, and the server's log names the call. Pass
   a long stored text unchanged instead of building a new one around it.
 
+One change can make the calls of many orders due. The server sends up to 64 of
+them right after a person's change and the others in groups, so that people can
+use the space in between. After a change in another space, it sends all of them
+in groups. An order whose event is `undefined` again when its turn comes sends
+nothing, so let the condition last as long as the calls need.
+
 ## Read a long text in several events
 
 One event has a fixed amount of work, its fuel, and stores nothing if it needs
@@ -2514,6 +2625,19 @@ can be used as soon as the server has answered.
 
 ## Show a pending action
 
+A press can change an item and its counts together before the server
+answers. The page needs the rows that the handler reads and those that
+the affected views need. With those rows, a handler can check
+`items.includes(item)`, change a field, add a row or remove one. The page
+uses the same filter and order as it does for confirmed rows. A refusal
+undoes the prediction. Trusted displays and evidence of who authored a
+new value wait for confirmation.
+
+A handler can use `ctx.time` (whole seconds) or `Date.now()` (those seconds
+times 1,000). The page uses the time of the press on its clock. The server
+uses its own clock, so the confirmed time may move a row in a sorted list.
+A handler that uses `ctx.random()` waits for the server.
+
 The browser shows the result of some events before the server answers. For each
 event binding where it cannot, `cf check` and `cf save` return a `CLIENT-50`
 notice, and the page shows the result only when the answer arrives. The notice
@@ -2620,13 +2744,10 @@ confirmed result separate.
 ## Move a row by dragging it
 
 A `cf-drag-source` identifies the row with `$cell` and names the kind of drag
-with `type`. A `cf-drop-zone` accepts that kind with `accept`. Bind the
-destination to the zone's `oncf-drop` handler. The handler receives the source
-row in `detail.sourceCell`. Check permission to move that row to the destination
-inside the handler, even when the source is disabled in the view.
-
-The [board example](../../../base/pattern-language/survey/mixed-board/main.tsx)
-uses `board-card` for both `type` and `accept`.
+with `type`. A `cf-drop-zone` accepts that kind with `accept` and calls its
+`oncf-drop` handler. The event does not say which row was dropped, so the
+compiler refuses a handler that asks for it. Until it does, move a row with a
+button in that row, which passes the row to its handler.
 
 ## Describe a view to a screen reader
 

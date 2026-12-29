@@ -1193,7 +1193,6 @@ impl BrowserBindings {
                 &fields,
                 &request.message.session_values,
                 labels.dictionary(),
-                false,
             );
             let Some(edits) = edits.filter(|edits| !edits.is_empty()) else {
                 return decline(ReasonClass::Invalid);
@@ -1840,9 +1839,7 @@ impl BrowserBindings {
         let batch = read.sequencer.durable().batch;
         let resumed = crate::directory::application::resumed_controls(
             plan,
-            hash,
             &policy,
-            &request.held_plan_hashes,
             &request.session_values,
             read.labels.dictionary(),
         );
@@ -1982,11 +1979,14 @@ impl BrowserBindings {
             read.labels,
             &demand.relations,
         )?;
-        rows.extend(
-            demand
-                .holds
-                .deliver(&query, &verified, &mut projected, false, None)?,
-        );
+        rows.extend(demand.holds.deliver(
+            &query,
+            &verified,
+            &mut projected,
+            false,
+            None,
+            read.worlds,
+        )?);
         rows.extend(demand.prediction_rows(
             Release {
                 plan: &verified,
@@ -2407,6 +2407,7 @@ impl BrowserBindings {
                         &mut current,
                         reset.is_some() || unavailable,
                         Some((&peer.recipient, sub)),
+                        worlds,
                     )?;
                     mounts::Places::deliver(mounts, &mut policy);
                     let previous = demand.applied.values().copied().collect::<BTreeSet<_>>();

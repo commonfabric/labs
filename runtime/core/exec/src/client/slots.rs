@@ -44,7 +44,9 @@ pub(super) struct Context {
     hash: PlanHash,
     instance: Vec<u8>,
     world: World,
+    visible: Option<World>,
     arrays: PlanTable<InputId, QueryOutput>,
+    verbs: PlanTable<InputId, HandlerId>,
 }
 
 impl QueryBindings for Context {
@@ -104,6 +106,15 @@ impl Occurrence<'_> {
         let (_, binding) = render::event_binding(&def.root, &mut (gesture.binding as usize))
             .filter(|(name, _)| **name == gesture.event_type)?;
         let mut binding = binding.clone();
+        let parent = match (&self.owner, &binding.target) {
+            (
+                Owner::Child(context),
+                EventBindingTarget::VerbRef {
+                    reference: Binding::Input { input },
+                },
+            ) => context.verbs.get(input).copied(),
+            _ => None,
+        };
         let (world, projected) = match self.owner {
             Owner::Page => return None,
             Owner::Child(context) => (context.world.clone(), None),
@@ -127,6 +138,7 @@ impl Occurrence<'_> {
             row: self.row.cloned(),
             binding,
             projected,
+            parent,
         })
     }
 }
@@ -138,6 +150,7 @@ pub(super) struct EventSource {
     pub row: Option<OutputRow>,
     pub binding: EventBinding,
     pub projected: Option<PlanHash>,
+    pub parent: Option<HandlerId>,
 }
 
 // An independently installed child sends its session inputs to the same
@@ -422,6 +435,7 @@ impl Trees {
                     | Change::Rekey { list, .. } => id(explicit(&mut list.instance))?,
                     Change::Refused { .. }
                     | Change::Baseline
+                    | Change::TextLost
                     | Change::Outdated
                     | Change::Threw { .. } => {}
                 },
@@ -453,6 +467,8 @@ pub(super) struct Library<'a> {
     request: &'a Subscription,
     identity: &'a SpaceIdentity,
     state: &'a [SessionOverlay],
+    pending: &'a [Pending],
+    subscription: &'a BrowserSubscription,
     bases: PlanTable<PlanHash, Result<World, Refusal>>,
     support: crate::runtime::RowTable<Row>,
     members: crate::runtime::RowTable<Row>,
@@ -516,7 +532,7 @@ impl<'a> Library<'a> {
         policy: &'a BrowserPolicy,
         request: &'a Subscription,
         evaluator: &Evaluator<'a>,
-        snapshot: &super::Snapshot,
+        snapshot: &'a super::Snapshot,
         references: &crate::runtime::RowTable<Row>,
     ) -> Result<Self, Refusal> {
         let image = &snapshot.views;
@@ -652,6 +668,8 @@ impl<'a> Library<'a> {
             request,
             identity: evaluator.identity,
             state: &core.session_local,
+            pending: &core.pending,
+            subscription: &snapshot.request,
             bases,
             minimum: crate::table(minimum),
             pages: crate::map_vec(0..256, |_| OnceCell::new()),
@@ -712,10 +730,32 @@ impl render::Snapshot for Library<'_> {
             .cloned()
             .ok_or(Refusal::Missing)
     }
+    fn reference(
+        &self,
+        parent: &Subscription,
+        row: Option<&OutputRow>,
+        input: InputId,
+        binding: &Binding,
+    ) -> Result<Datum, Refusal> {
+        let Binding::Verb { handler, .. } = binding else {
+            return Err(Refusal::Missing);
+        };
+        if parent.plan != self.request.plan {
+            return Err(Refusal::Missing);
+        }
+        let row = row.ok_or(Refusal::Missing)?;
+        let handle = projected::endpoint(row.id, *handler, input);
+        Ok(Datum::new(
+            Value::Reference(Reference::Handle(handle)),
+            row.record.label.clone(),
+        ))
+    }
+
     fn child(
         &self,
         key: &ChildKey,
         inputs: &PlanTable<InputId, Datum>,
+        labels: &mut commonfabric_core_kernel::LabelDictionary,
     ) -> Result<ChildSnapshot<'_>, Refusal> {
         let (hash, instance) = match key {
             ChildKey::Member {
@@ -887,9 +927,32 @@ impl render::Snapshot for Library<'_> {
             self.state,
             &self.request.space,
             &instance,
-            hash,
+            &verified,
             self.policy.partition,
         );
+        let mut verbs = PlanTable::new();
+        if let ChildKey::Application {
+            site,
+            instance: parent,
+            ..
+        } = key
+            && parent == &self.request.instance
+        {
+            let root = self.plans[&self.request.plan].verified();
+            for &input in inputs.keys() {
+                let declared = plan.inputs.get(&input).ok_or(Refusal::InvalidInput)?;
+                if matches!(
+                    plan.types[declared.ty.0 as usize],
+                    TypeDef::Reference {
+                        kind: RefKind::Verb { .. }
+                    }
+                ) && let Some(routes) = projected::parent_verbs(&root, hash, input)
+                    && let Some(handler) = routes.get(site)
+                {
+                    verbs.insert(input, *handler);
+                }
+            }
+        }
         let mut arrays = PlanTable::new();
         for (&input, datum) in inputs {
             if let Value::Array(items) = &*datum.value {
@@ -929,20 +992,49 @@ impl render::Snapshot for Library<'_> {
             .ok_or(Refusal::Limit)?
             .get_or_init(|| crate::map_vec(0..256, |_| OnceCell::new()));
         self.count.set(n + 1);
+        // A remote edit can change what an embedded handler read. Replay
+        // from the current mount before drawing it, and keep the base for
+        // a following gesture that needs to track its dependencies.
+        let mut visible = None;
+        let mut failed = PlanSet::new();
+        let replay = Replay {
+            request: self.subscription,
+            local: self.state,
+            plan: &verified,
+            identity: self.identity,
+            session: &self.request.session,
+        };
+        for event in self.pending.iter().filter(|event| {
+            event.predict
+                && event.space == self.request.space
+                && event.plan == hash
+                && event.instance == instance
+        }) {
+            event.replay(
+                &replay,
+                visible.get_or_insert_with(|| world.clone()),
+                labels,
+                None,
+                &mut failed,
+            );
+        }
         let ctx = page[n % 256].get_or_init(|| {
             Rc::new(Context {
+                visible,
                 view,
                 key: key.clone(),
                 hash,
                 instance: instance.clone(),
                 world,
                 arrays,
+                verbs,
             })
         });
         Ok(ChildSnapshot {
             installed,
             instance,
-            world: &ctx.world,
+            world: ctx.visible.as_ref().unwrap_or(&ctx.world),
+            confirmed: ctx.visible.as_ref().map(|_| &ctx.world),
             provider: Some(ctx.as_ref()),
             view,
         })

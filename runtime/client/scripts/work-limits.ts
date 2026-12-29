@@ -529,23 +529,29 @@ async function measure(
   });
   const log = join(dir, "work.jsonl");
   const visit = new Visit(installed, root);
-  await installed.serve("work", false, async (url) => {
-    try {
-      const [first, second] = scenario.viewers;
-      const pages = [
-        await visit.open(url, first, "open after a restart"),
-        await visit.open(url, second, "open"),
-      ];
-      await scenario.act(visit, pages, {
-        installed,
-        app: compiled,
-        root,
-        ids,
-      });
-    } finally {
-      visit.close();
-    }
-  }, { CF_WORK_LOG: log });
+  await installed.serve(
+    "work",
+    false,
+    async (url) => {
+      try {
+        const [first, second] = scenario.viewers;
+        const pages = [
+          await visit.open(url, first, "open after a restart"),
+          await visit.open(url, second, "open"),
+        ];
+        await scenario.act(visit, pages, {
+          installed,
+          app: compiled,
+          root,
+          ids,
+        });
+      } finally {
+        visit.close();
+      }
+    },
+    undefined,
+    { CF_WORK_LOG: log },
+  );
   return visit.result(await Deno.readTextFile(log));
 }
 

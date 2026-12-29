@@ -338,10 +338,13 @@ export async function install(
   await Deno.writeFile(seed, random(), { mode: 0o600 });
   const identity = new SigningKey(await Deno.readFile(seed)).did;
   const secrets = Array.from({ length: count }, random);
+  const keyFile = join(base, "viewer.key");
+  await Deno.writeFile(keyFile, secrets[0], { mode: 0o600 });
   const keys = secrets.map((bytes) => new SigningKey(bytes));
   const viewers = keys.map((k) => k.did);
   const signers = { identity, keys };
-  const creators: Record<string, number> = { [viewers[0]]: 1 };
+  // The web shell makes a personal space for the viewer who signs in.
+  const creators: Record<string, number> = { [viewers[0]]: 2 };
   if (home) {
     const extra = profile ? 2 : 1;
     for (const did of viewers) creators[did] = (creators[did] ?? 0) + extra;
@@ -359,12 +362,13 @@ export async function install(
     phase: string,
     visit: (url: string) => Promise<void>,
     measureSize = false,
+    assets = build.assets,
     env: Record<string, string> = {},
   ) {
     const config = join(base, "server.json");
     await Deno.writeTextFile(
       config,
-      JSON.stringify({ listen, static_dir: build.assets, data_dir: dir }),
+      JSON.stringify({ listen, static_dir: assets, data_dir: dir }),
     );
     const child = new Deno.Command(server, {
       cwd: root,
@@ -805,6 +809,8 @@ export async function install(
     handlers: app.lock.handlers.active,
     credentials: (viewer: number) =>
       JSON.stringify({ seed: secrets[viewer].toHex(), identity, space }),
+    /** The file with which the first viewer signs in to the web shell. */
+    keyFile,
     servers,
     /** Saves a verified successor over the installed room without reseeding its rows. */
     async upgrade(next: Awaited<ReturnType<typeof compile>>, revision: bigint) {
@@ -829,10 +835,15 @@ export async function install(
       await host(source, "seed", visit);
       return await directorySizes(source);
     },
+    /**
+     * Runs a visit on a copy. `assets` replaces the demo client's files, and
+     * `env` adds variables to the server's environment.
+     */
     async serve(
       layer: string,
       last: boolean,
       visit: (url: string) => Promise<void>,
+      assets?: string,
       env?: Record<string, string>,
     ) {
       try {
@@ -841,7 +852,7 @@ export async function install(
           source,
           data,
         ]);
-        return await host(data, layer, visit, last, env);
+        return await host(data, layer, visit, last, assets, env);
       } finally {
         await Deno.remove(data, { recursive: true });
       }
