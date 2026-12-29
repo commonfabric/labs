@@ -2005,6 +2005,68 @@ mod tests {
     }
 
     #[test]
+    fn an_event_encoded_again_names_new_rows_by_their_identifiers() {
+        use commonfabric_core_exec::{Reference, RowKey, client::Creation};
+        let label = commonfabric_core_kernel::LabelDictionary::new().public();
+        let encoded = |id: u8, causes: &Causes| {
+            let id = id_from_bytes(&[id; 32]);
+            let relation = RelationId(9);
+            let row = Value::Reference(Reference::Row(RowKey { relation, id }));
+            let row = Datum::new(row, label.clone());
+            let mut write = Writer::payload();
+            output_record(&mut write, &[(0, row.clone())].into(), causes).unwrap();
+            let own = RowKey {
+                relation: RelationId(3),
+                id: id_from_bytes(&[8; 32]),
+            };
+            let values = TabValues {
+                fields: [((own, FieldId(1)), row)].into(),
+                lists: TabLists::new(),
+            };
+            (write.finish(), tab_values(&values, causes).unwrap())
+        };
+        let creation = Creation {
+            site: SiteId([7; 32]),
+            ordinal: 0,
+            place: Some(Place::new([1; 32])),
+        };
+        let event = vec![4];
+        let named = AllocationCause { event, creation };
+        let (arguments, values) = encoded(5, &[(id_from_bytes(&[5; 32]), named)].into());
+        let (stored, stored_values) = encoded(6, &Causes::new());
+        assert_ne!(arguments, stored);
+
+        let created = |place| {
+            let mut rows = NewRows::default();
+            let row = outcome::Minted {
+                site: [7; 32],
+                ordinal: 0,
+                place: Some(Place::new([place; 32])),
+                id: [6; 32],
+            };
+            rows.insert(&[4], vec![row]);
+            rows
+        };
+        let rows = created(1);
+        let again = Core::with_new_rows(&arguments, &values, &rows);
+        assert_eq!(again, Some((stored.clone(), stored_values.clone())));
+        assert!(!rows.missed());
+        // A row that has its identifier already keeps it.
+        let again = Core::with_new_rows(&stored, &stored_values, &created(2));
+        assert_eq!(again, Some((stored.clone(), stored_values.clone())));
+        // Each name needs its row, in the arguments and in the session values.
+        for (arguments, values) in [(&arguments, &stored_values), (&stored, &values)] {
+            let rows = created(2);
+            assert_eq!(Core::with_new_rows(arguments, values, &rows), None);
+            assert!(rows.missed());
+        }
+        let short = &stored[..stored.len() - 1];
+        let rows = created(1);
+        assert_eq!(Core::with_new_rows(short, &stored_values, &rows), None);
+        assert!(!rows.missed());
+    }
+
+    #[test]
     fn outbound_provisional_owner_and_nested_reference_use_the_same_cause() {
         use commonfabric_core_exec::{Reference, RowKey, client::Creation};
         let provisional = [0x55; 32];
