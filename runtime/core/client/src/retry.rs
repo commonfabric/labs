@@ -200,6 +200,13 @@ impl Outage {
             .delay_to_connect(retry_after_ms, attempt, self.start.elapsed(), roll)
     }
 
+    /// How long this operation may still go on waiting.
+    pub(crate) fn left(&self) -> Duration {
+        self.policy.map_or(Duration::ZERO, |policy| {
+            policy.max_wait.saturating_sub(self.start.elapsed())
+        })
+    }
+
     /// Reports the wait to the client's observer, then waits.
     pub(crate) async fn pause(&mut self, retry_after_ms: u32, wait: Duration) {
         self.attempt = self.attempt.saturating_add(1);

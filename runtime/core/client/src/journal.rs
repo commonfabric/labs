@@ -21,6 +21,7 @@ use commonfabric_core_protocol::{
     wire::Reader,
 };
 use tempfile::NamedTempFile;
+use tokio::time::{error::Elapsed, timeout};
 
 use crate::retry::{BusyKind, Outage, busy_after, retry_after};
 use crate::session::Key;
@@ -1366,13 +1367,16 @@ impl Client {
                 tokio::time::sleep(wait).await;
                 attempt += 1;
             }
-            let error = match Box::pin(self.reopened()).await {
-                Ok(next) => return Ok(Some(next)),
-                Err(error) => error,
+            // An attempt that stalls must not outlast the limit either.
+            let left = asked.map_or(Duration::MAX, |_| outage.left());
+            let error = match timeout(left, Box::pin(self.reopened())).await {
+                Ok(Ok(next)) => return Ok(Some(next)),
+                Ok(Err(error)) => error,
+                Err(elapsed) => elapsed.into(),
             };
             asked = match asked_to_return(&*error) {
                 // A server that announced its absence may not listen yet.
-                None if asked.is_some() && lost(&*error) => Some(0),
+                None if asked.is_some() && (lost(&*error) || error.is::<Elapsed>()) => Some(0),
                 None => return Err(error),
                 asked => asked,
             };

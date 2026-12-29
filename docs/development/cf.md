@@ -948,8 +948,10 @@ target, verb, arguments, timestamp and exact request under `--journal-dir DIR`,
 contain source, results, invitation secrets and signed evidence in plaintext.
 A receipt is stored separately. On a transport error the client can reconnect
 and retry once within the server's retry window. It does so too when the server
-announces a restart or the session expires. It then waits as long as the server
-asks, but returns the error if the write would take more than 30 seconds.
+announces a restart and states a time to wait, when the session expires, and
+when the server refuses the new connection as `unavailable`. It then waits at
+least as long as the server asks, but gives up and returns the error 30 seconds
+after the write began.
 
 - `journal [--pending]` lists local events and any receipts. Network commands
   warn about entries without receipts.

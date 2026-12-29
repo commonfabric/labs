@@ -1585,8 +1585,13 @@ async fn conn_27_a_call_waits_for_a_server_that_is_still_away() -> Result<()> {
 }
 
 /// Ends the session of a call with `end`. Checks that the client `prepare`
-/// has set up returns that end, keeps the call, and does not connect again.
-async fn call_that_stays_ended(end: Control, prepare: impl Fn(&mut Client)) -> Result<()> {
+/// has set up returns that end and keeps the call. The server answers no new
+/// connection. Returns how often the client tried to make one.
+async fn call_that_stays_ended(end: Control, prepare: impl Fn(&mut Client)) -> Result<usize> {
+    let Control::Closing { reason, .. } = &end else {
+        panic!("Expected closing")
+    };
+    let reason = json!(reason);
     let server = SigningKey::from_seed(&[2; 32]);
     let person = Arc::new(credentials(1));
     let listener = TcpListener::bind("127.0.0.1:0").await?;
@@ -1617,10 +1622,17 @@ async fn call_that_stays_ended(end: Control, prepare: impl Fn(&mut Client)) -> R
     let (error, _peer) = timeout(TIMEOUT, both).await??;
     let reply = &error.downcast_ref::<Failure>().unwrap().0;
     assert_eq!(reply["status"], "closing", "{reply}");
+    assert_eq!(reply["reason"], reason, "{reply}");
     assert_eq!(journal.list(true)?.len(), 1);
-    let error = listener.into_std()?.accept().unwrap_err();
-    assert_eq!(error.kind(), std::io::ErrorKind::WouldBlock);
-    Ok(())
+    let listener = listener.into_std()?;
+    let mut attempts = 0;
+    loop {
+        match listener.accept() {
+            Ok(_) => attempts += 1,
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => return Ok(attempts),
+            Err(error) => return Err(error.into()),
+        }
+    }
 }
 
 #[tokio::test]
@@ -1630,7 +1642,7 @@ async fn conn_27_other_ends_and_a_release_stay_errors() -> Result<()> {
         closing(Closing::Features, Some(0)),
         closing(Closing::Restart, None),
     ] {
-        call_that_stays_ended(end.unwrap(), |_| ()).await?;
+        assert_eq!(call_that_stays_ended(end.unwrap(), |_| ()).await?, 0);
     }
     Ok(())
 }
@@ -1640,9 +1652,35 @@ async fn conn_27_a_program_limits_the_wait_for_a_restart() -> Result<()> {
     let restart = |ms| closing(Closing::Restart, Some(ms)).unwrap();
     let max_wait = crate::BusyRetry::default().max_wait;
     let beyond = u32::try_from(max_wait.as_millis())? + 1;
-    call_that_stays_ended(restart(beyond), |_| ()).await?;
-    call_that_stays_ended(restart(0), |client| client.set_busy_retry(None)).await?;
-    call_that_stays_ended(restart(0), Client::manual_recovery).await
+    let no_retry = |client: &mut Client| client.set_busy_retry(None);
+    assert_eq!(call_that_stays_ended(restart(beyond), |_| ()).await?, 0);
+    assert_eq!(call_that_stays_ended(restart(0), no_retry).await?, 0);
+    let manual = Client::manual_recovery;
+    assert_eq!(call_that_stays_ended(restart(0), manual).await?, 0);
+    Ok(())
+}
+
+#[tokio::test]
+async fn conn_27_a_stalled_attempt_ends_within_the_limit() -> Result<()> {
+    let stalled = |connect_timeout| {
+        let restart = closing(Closing::Restart, Some(0)).unwrap();
+        call_that_stays_ended(restart, move |client| {
+            client.set_busy_retry(Some(crate::BusyRetry {
+                max_wait: Duration::from_secs(3),
+                jitter_pct: 0,
+                ..Default::default()
+            }));
+            client.config = Arc::new(ClientConfig {
+                connect_timeout,
+                ..Default::default()
+            });
+        })
+    };
+    // The limit cuts off an attempt that could go on for longer.
+    assert_eq!(stalled(TIMEOUT).await?, 1);
+    // An attempt that times out before the limit is followed by another.
+    assert!(stalled(Duration::from_millis(200)).await? > 1);
+    Ok(())
 }
 
 /// Journals a call whose connection ends before the server answers it.
