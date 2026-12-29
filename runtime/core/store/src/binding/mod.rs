@@ -2117,6 +2117,22 @@ impl Drop for Store {
     }
 }
 
+/// Whether the writer has a table of published text indexes.
+fn has_text_sites(db: &Database) -> Result<bool> {
+    // SQLite looks up the name directly for `table_info`. Keep it first
+    // with `CROSS JOIN` so a space without text indexes skips the schema
+    // scan. A view can have columns too, so check the object type.
+    Ok(!db
+        .query(
+            "SELECT 1 FROM temp.pragma_table_info('text_sites', 'main') AS c
+             CROSS JOIN main.sqlite_schema AS s
+             WHERE c.cid=0 AND s.name='text_sites' AND s.type='table' LIMIT 1",
+            [],
+            |_| Ok(()),
+        )?
+        .is_empty())
+}
+
 fn has_search_formats(db: &Database) -> Result<bool> {
     Ok(!db
         .query(
@@ -2141,14 +2157,7 @@ enum Unpublish {
 }
 
 fn unpublish_text_site(db: &Database, id: u32, reason: Unpublish) -> Result<()> {
-    if !db
-        .query(
-            "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='text_sites'",
-            [],
-            |_| Ok(()),
-        )?
-        .is_empty()
-    {
+    if has_text_sites(db)? {
         db.execute("DELETE FROM text_sites WHERE idx=?", [id])?;
     }
     if has_search_formats(db)? {
@@ -3045,14 +3054,7 @@ impl Writer<'_> {
     /// the installation assigns the same ordinal.
     pub fn retire_text_sites(&self, count: u32) -> Result<()> {
         self.write_op(|db| {
-            if !db
-                .query(
-                    "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='text_sites'",
-                    [],
-                    |_| Ok(()),
-                )?
-                .is_empty()
-            {
+            if has_text_sites(db)? {
                 db.execute(
                     "DELETE FROM text_sites WHERE idx>=? AND idx<2147483648",
                     [count],
@@ -3071,14 +3073,7 @@ impl Writer<'_> {
         mut stale: impl FnMut(&[u8]) -> Result<bool>,
     ) -> Result<()> {
         let sites: Vec<(Vec<u8>, u32)> = self.write_op(|db| {
-            if db
-                .query(
-                    "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='text_sites'",
-                    [],
-                    |_| Ok(()),
-                )?
-                .is_empty()
-            {
+            if !has_text_sites(db)? {
                 return Ok(vec![]);
             }
             db.query(
