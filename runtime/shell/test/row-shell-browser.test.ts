@@ -1117,7 +1117,7 @@ describe("a page without its first content", { ignore: unavailable }, () => {
         const input = page.locator("cf-input input");
         await input.waitFor();
         let refusing = when === "opens";
-        // Whether the answers of the server are lost.
+        // Whether the answers on the first connection are lost.
         let losing = false;
         let asked = 0;
         // The answer about the earlier action, which comes before the view. It
@@ -1129,7 +1129,7 @@ describe("a page without its first content", { ignore: unavailable }, () => {
         let withheld = false;
         let refused = false;
         const connection = await cutConnections(page, [], (bytes) => {
-          if (losing) return;
+          if (losing && opened.length === 1) return;
           if (bytes[5] === 25) asked++;
           if (typeof bytes === "string" || !refusing || refused) return bytes;
           if (withheld) {
@@ -1181,10 +1181,11 @@ describe("a page without its first content", { ignore: unavailable }, () => {
             }).commonfabric.viewSettled()
           );
           // The server gets this action, and its answer is lost.
+          const instance = new URL(page.url()).pathname.split("cfrow1:")[1];
           const sent = Promise.withResolvers<void>();
           const push = actions.push.bind(actions);
           actions.push = (action) => {
-            sent.resolve();
+            if (action.instance === instance) sent.resolve();
             return push(action);
           };
           losing = true;
@@ -1192,7 +1193,6 @@ describe("a page without its first content", { ignore: unavailable }, () => {
           await sent.promise;
           refusing = true;
           await sockets[0].close();
-          losing = false;
           // The page keeps this action until it has a view again.
           await refusal.promise;
           await add("Bread");
