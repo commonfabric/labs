@@ -19,7 +19,7 @@ use commonfabric_core_kernel::trusted::{Evidence as TemplateEvidence, SessionCry
 use commonfabric_core_store::{
     binding::Store,
     schema::outcome::{
-        Disposition, Outcome,
+        Disposition, Outcome, Reason,
         ReasonClass::{self, *},
     },
 };
@@ -209,9 +209,9 @@ fn t_space_3_leave_keeps_everyone_and_views_observe_authority() {
     committed(reviewed(&mut s, A, 1, Grant(Principal(B), Sender)));
     assert_eq!(s.me(B).unwrap().role, Sender);
     let birth = s.me(B).unwrap().entry_id.unwrap();
-    assert_eq!(s.space(B), Err(NotFound));
-    assert_eq!(s.members(B), Err(NotFound));
-    assert_eq!(s.changes(B), Err(NotFound));
+    assert_eq!(s.space(B), Err(Reason::not_found()));
+    assert_eq!(s.members(B), Err(Reason::not_found()));
+    assert_eq!(s.changes(B), Err(Reason::not_found()));
     drop(s);
     let mut s = dir.open();
     assert_eq!(s.me(B).unwrap().role, Sender);
@@ -274,10 +274,10 @@ fn t_space_4_only_the_relation_admits_a_principal() {
     drop(store);
     let mut s = dir.create(ID, false);
     for actor in [B, C, PrincipalId(ID)] {
-        assert_eq!(s.me(actor), Err(NotFound));
-        assert_eq!(s.space(actor), Err(NotFound));
-        assert_eq!(s.members(actor), Err(NotFound));
-        assert_eq!(s.changes(actor), Err(NotFound));
+        assert_eq!(s.me(actor), Err(Reason::not_found()));
+        assert_eq!(s.space(actor), Err(Reason::not_found()));
+        assert_eq!(s.members(actor), Err(Reason::not_found()));
+        assert_eq!(s.changes(actor), Err(Reason::not_found()));
         assert_eq!(call(&mut s, actor, 1, Leave, None), not_found(&[1; 16]));
     }
 }
@@ -333,7 +333,7 @@ fn t_space_6_rechecks_direct_and_everyone_access_on_the_same_session() {
         assert!(s.space(B).is_ok());
         let queued = session(B);
         committed(reviewed(&mut s, A, 3, Revoke(subject)));
-        assert_eq!(s.space(B), Err(NotFound));
+        assert_eq!(s.space(B), Err(Reason::not_found()));
         assert_eq!(
             s.invoke(&Crypto, queued, &[1; 16], Leave, None, 110)
                 .unwrap(),
@@ -472,10 +472,10 @@ fn t_space_9_only_a_sole_owner_can_confirm_deletion_and_every_message_then_misse
     let check = |s: &mut SpaceInstance| {
         assert!(s.deleted());
         for actor in [A, B, C] {
-            assert_eq!(s.me(actor), Err(NotFound));
-            assert_eq!(s.space(actor), Err(NotFound));
-            assert_eq!(s.members(actor), Err(NotFound));
-            assert_eq!(s.changes(actor), Err(NotFound));
+            assert_eq!(s.me(actor), Err(Reason::not_found()));
+            assert_eq!(s.space(actor), Err(Reason::not_found()));
+            assert_eq!(s.members(actor), Err(Reason::not_found()));
+            assert_eq!(s.changes(actor), Err(Reason::not_found()));
             for verb in [Grant(Everyone, Reader), Revoke(Everyone), Leave, Delete(ID)] {
                 assert_eq!(call(s, actor, 6, verb, None), not_found(&[6; 16]));
                 assert!(

@@ -720,7 +720,7 @@ describe("guest", () => {
         if (args === 2) {
           return Promise.resolve({
             kind: "refused",
-            class: "policy",
+            class: "label",
             reason: "Denied",
             label: 4,
           });
@@ -734,7 +734,7 @@ describe("guest", () => {
     expect(await Promise.all([1, 2, 3].map((n) => guest.verbs.save(n))))
       .toEqual([
         { kind: "committed" },
-        { kind: "refused", class: "policy", reason: "Denied" },
+        { kind: "refused", class: "label", reason: "Denied" },
         { kind: "fault" },
       ]);
     expect(sent).toEqual([1, 2, 3]);

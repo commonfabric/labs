@@ -440,9 +440,9 @@ over authenticated peer connections as follows:
 - **XSPACE-69.** The called space learns who acted, with which session key,
   when, which verb, and the argument. Its retry key is a digest that includes
   a random value, so it does not name the calling space or its position. The
-  caller learns whether the call committed, or the class of the refusal. The
-  called space's refusal text stays there. The label of the result goes to the
-  calling space only if the called space shows the person the result. The
+  caller learns the disposition that the person may see. A result or refusal
+  detail, including the text of a handler error, goes to the calling space
+  with its label only if the called space shows it to the person. The
   called space keeps its retry record for the retry window (STORE-17). It
   looks for that record before it looks for the verb, so a call that committed
   is reported as committed after its instance was upgraded or removed. A call

@@ -1291,13 +1291,13 @@ fn a_review_signs_only_the_selected_enabled_button_for_the_acting_principal() {
     export const presses=test("only a matching review commits",t=>{
       const a=t.owner("Alice");const b=t.writer("Bob");const p=App({});
       return [
-        a.presses(button("Plain")).refused("policy"),
+        a.presses(button("Plain")).refused("evidence"),
         a.reviews(button("Plain"),"Save","Review",["Review"]).refused("evidence"),
         a.reviews(button("Disabled"),"Save","Review",["Review"]).refused("evidence"),
         a.reviews(button("Other"),"Other","Review",["Review"]).refused("evidence"),
         a.reviews(button("Reviewed"),"Save","Other",["Review"]).refused("evidence"),
         a.reviews(button("Reviewed"),"Save","Review",["Other"]).refused("evidence"),
-        b.reviews(button("Reviewed"),"Save","Review",["Review"]).refused("policy"),
+        b.reviews(button("Reviewed"),"Save","Review",["Review"]).refused("evidence"),
         a.sees(p.title,""),
         a.reviews(button("Reviewed"),"Save","Review",["Review"]),
         a.sees(p.title,"saved"),a.sees(p.also,"copied")
@@ -1306,18 +1306,18 @@ fn a_review_signs_only_the_selected_enabled_button_for_the_acting_principal() {
     let dir = scenario(app, test);
     run(dir.path(), &["main.test.ts"], 0);
     for (replacement, message) in [
-        ("a.presses(button(\"Plain\"))", "refused policy"),
+        ("a.presses(button(\"Plain\"))", "refused evidence"),
         (
-            "a.presses(button(\"Missing\")).refused(\"policy\")",
+            "a.presses(button(\"Missing\")).refused(\"evidence\")",
             "control not found",
         ),
         (
-            "a.presses(button(\"Plain\")).refused(\"evidence\")",
-            "refused policy",
+            "a.presses(button(\"Plain\")).refused(\"label\")",
+            "refused evidence",
         ),
     ] {
         let bad = test.replace(
-            r#"a.presses(button("Plain")).refused("policy")"#,
+            r#"a.presses(button("Plain")).refused("evidence")"#,
             replacement,
         );
         fs::write(dir.path().join("main.test.ts"), bad).unwrap();
@@ -1393,7 +1393,7 @@ fn an_authorship_requirement_refuses_an_unsigned_write_and_rolls_back_the_batch(
     export const claims=test("an integrity requirement cannot sign",t=>{
         const alice=t.owner("alice");const chat=Chat({});
         return [
-          alice.sends(chat.write,undefined).refused("policy"),
+          alice.sends(chat.write,undefined).refused("evidence"),
           alice.sees(chat.marker,"before"),
           alice.sees(control("cf-cfc-render-boundary","").maxConfidentiality,[]),
           alice.sees(control("cf-cfc-render-boundary","").textContent,"before")
@@ -1482,7 +1482,7 @@ fn module_reader_can_display_but_cannot_publish_a_private_message() {
         import App from "./main.tsx";
         export const read=test("reader",(t)=>{
             const alice=t.owner("Alice"); const bob=t.reader("Bob"); const page=App({});
-            return [bob.sees(page.message,"secret"),alice.sends(page.publish,undefined).refused("policy"),bob.sees(page.output,"")];
+            return [bob.sees(page.message,"secret"),alice.sends(page.publish,undefined).refused("label"),bob.sees(page.output,"")];
         });"#,
     );
     assert!(run(dir.path(), &["main.test.ts"], 0).contains("PASS reader"));
@@ -1522,7 +1522,7 @@ fn a_principal_binding_cannot_replace_a_transformation_clause() {
     let tests = report["tests"].as_array().unwrap();
     assert_eq!(tests.len(), 2);
     for test in tests {
-        assert_eq!(test["failure"]["detail"], "query refused: Refused");
+        assert_eq!(test["failure"]["detail"], "query refused: label");
     }
 }
 
@@ -1553,7 +1553,7 @@ fn a_public_input_does_not_bypass_an_exported_module_policy() {
         serde_json::from_str(&run(dir.path(), &["--json", "main.test.ts"], 1)).unwrap();
     assert_eq!(
         report["tests"][0]["failure"]["detail"],
-        "query refused: Refused"
+        "query refused: label"
     );
 }
 
@@ -2089,7 +2089,7 @@ export const status = test("staff editor", t => {
         let report: Value =
             serde_json::from_str(&run(dir.path(), &["--json", "main.test.ts"], 1)).unwrap();
         let failure = &report["tests"][0]["failure"];
-        assert_eq!(failure["detail"], "projection refused: Refused", "{report}");
+        assert_eq!(failure["detail"], "projection refused: label", "{report}");
     }
 }
 
@@ -2139,7 +2139,7 @@ export const team = test("only the roster reads the announcement", t => {
         r#"cam.sees(inbox.announcement, "news")"#,
     ]) {
         assert_eq!(test["failure"]["step"], denied, "{report}");
-        assert_eq!(test["failure"]["detail"], "query refused: Refused");
+        assert_eq!(test["failure"]["detail"], "query refused: label");
     }
 }
 
@@ -2215,7 +2215,7 @@ export const access = test("transfer the note", t => {
         failure["step"], r#"ben.sees(inbox.note, "hello")"#,
         "{report}"
     );
-    assert_eq!(failure["detail"], "query refused: Refused");
+    assert_eq!(failure["detail"], "query refused: label");
 }
 
 #[test]
@@ -2931,7 +2931,7 @@ export const writes = test("optional write policy", t => {
     ada.sends(app.inline, { title: "A" }),
     ada.sends(app.helper, { title: "B" }),
     ada.sends(app.copy, { title: "C" }),
-    ada.sends(app.copy, { title: "D", note: "signed" }).refused("policy"),
+    ada.sends(app.copy, { title: "D", note: "signed" }).refused("label"),
     ada.sends(app.approve, { title: "D", note: "signed" }),
     ada.sees(app.items, [{ title: "A" }, { title: "B" }, { title: "C" }, { title: "D", note: "signed" }]),
   ];
@@ -3461,17 +3461,17 @@ import Page from "./main.tsx";
 export const press = test("a press", (t) => {
   const ada = t.owner("Ada");
   const page = Page({});
-  return [ada.sends(page.levelled, undefined).refused("policy"), ada.sees(page.cards, [])];
+  return [ada.sends(page.levelled, undefined).refused("evidence"), ada.sees(page.cards, [])];
 });
 export const writer = test("a writer", (t) => {
   const ada = t.owner("Ada");
   const page = Page({});
-  return [ada.sends(page.noted, undefined).refused("policy"), ada.sees(page.cards, [])];
+  return [ada.sends(page.noted, undefined).refused("label"), ada.sees(page.cards, [])];
 });
 export const after = test("a write after the creation", (t) => {
   const ada = t.owner("Ada");
   const page = Page({});
-  return [ada.sends(page.later, undefined).refused("policy"), ada.sees(page.cards, [])];
+  return [ada.sends(page.later, undefined).refused("evidence"), ada.sees(page.cards, [])];
 });
 export const declared = test("the declared default", (t) => {
   const ada = t.owner("Ada");
@@ -3511,7 +3511,7 @@ export const author = test("no author", (t) => {
   const bea = t.writer("Bea");
   const page = Page({});
   return [
-    bea.sends(page.note, undefined).refused("policy"),
+    bea.sends(page.note, undefined).refused("evidence"),
     ada.sees(page.notes, []),
   ];
 });"#,
@@ -3557,13 +3557,13 @@ export const owner = test("the owner", (t) => {
   const bea = t.writer("Bea");
   const page = Page({});
   return [
-    bea.sends(page.forge, { approval: "approved" }).refused("policy"),
-    bea.sends(page.forge, { approval: "nobody yet" }).refused("policy"),
-    bea.sends(page.both, undefined).refused("policy"),
+    bea.sends(page.forge, { approval: "approved" }).refused("evidence"),
+    bea.sends(page.forge, { approval: "nobody yet" }).refused("evidence"),
+    bea.sends(page.both, undefined).refused("evidence"),
     ada.sees(page.items, []),
     bea.sends(page.add, undefined),
     ada.sees(page.items, [{ title: "plain", approval: "nobody yet" }]),
-    bea.sends(page.approve, undefined).refused("policy"),
+    bea.sends(page.approve, undefined).refused("evidence"),
     ada.sees(page.items, [{ approval: "nobody yet" }]),
     ada.sends(page.approve, undefined),
     bea.sees(page.items, [{ title: "plain", approval: "approved" }]),

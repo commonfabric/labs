@@ -185,7 +185,7 @@ export const styles = test("shows names to staff",t=>{{
         r#"lin.sees(control("li", "").textContent, "")"#,
     );
     let failure = looks.tests[0].failure.as_ref().unwrap();
-    assert_eq!(failure.detail, "projection refused: Refused", "{looks}");
+    assert_eq!(failure.detail, "projection refused: label", "{looks}");
 
     let reads = r#"lin.sees(page.shown, "yes")"#;
     let accepted = report("color: red", reads);
@@ -987,7 +987,7 @@ fn private_values_refuse_the_first_rows() {
         let report = bakery_test(
             |main| main,
             arguments,
-            r#"ada.sends(main.open,{text:"Good"}).refused("policy"),ada.sees(main.lines,[])"#,
+            r#"ada.sends(main.open,{text:"Good"}).refused("label"),ada.sees(main.lines,[])"#,
         );
         assert!(report.contains("PASS"), "{arguments}: {report}");
     }
@@ -1329,7 +1329,7 @@ export const posts = test("posts", t => {
   const app = App({});
   return [
     ada.fills(field("Draft"), "plum"),
-    ada.presses(button("Copy")).refused("policy"),
+    ada.presses(button("Copy")).refused("label"),
     ada.presses(button("Post")),
     ben.sees(app.note, "plum"),
   ];
@@ -1768,7 +1768,7 @@ export const roles = test("roles", t => {
         assert_eq!(report.kind, ResultKind::TestFailed, "{report}");
         let failure = report.tests[0].failure.as_ref().unwrap();
         assert!(failure.step.starts_with("lin.sees"), "{report}");
-        assert_eq!(failure.detail, "projection refused: Refused", "{report}");
+        assert_eq!(failure.detail, "projection refused: label", "{report}");
     }
 }
 
@@ -2236,7 +2236,7 @@ fn a_failed_check_refuses_the_view() {
     );
     let failure = report.tests[0].failure.as_ref().unwrap();
     assert!(failure.step.contains(r#""2""#), "{report}");
-    assert_eq!(failure.detail, "projection refused: Refused", "{report}");
+    assert_eq!(failure.detail, "projection refused: handler", "{report}");
 }
 
 #[test]
@@ -2692,7 +2692,7 @@ export const own = test("own", t => {
         let failure = report.tests[0].failure.as_ref().unwrap();
         assert!(failure.step.starts_with("ada.sees"), "{source}: {report}");
         assert_eq!(
-            failure.detail, "projection refused: Refused",
+            failure.detail, "projection refused: label",
             "{source}: {report}"
         );
     }

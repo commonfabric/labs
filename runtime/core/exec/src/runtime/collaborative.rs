@@ -124,25 +124,38 @@ impl World {
         clearance: &Clearance,
         input: InputId,
     ) -> bool {
-        let Some((key, field)) = self.inputs.get(&input) else {
-            return false;
-        };
-        let Some(row) = self.rows.get(key) else {
-            return false;
-        };
-        let Some(value) = row.fields.get(field) else {
-            return false;
-        };
-        let Some(declared) = self.field_labels.get(&(key.relation, *field)) else {
-            return false;
-        };
-        let Ok(membership) = crate::cfc::row_membership(self, key, labels) else {
-            return false;
-        };
-        matches!(&*value.value, Value::Text(_))
-            && [&membership, &row.existence, declared, &value.label]
-                .into_iter()
-                .all(|label| may_read_text(labels, clearance, label))
+        self.check_presence(labels, clearance, input).is_ok()
+    }
+
+    /// A missing row stays hidden. A visible row can still have a restricted
+    /// text field, which has a decision of its own.
+    pub fn check_presence(
+        &self,
+        labels: &mut LabelDictionary,
+        clearance: &Clearance,
+        input: InputId,
+    ) -> Result<(), crate::Refusal> {
+        use crate::Refusal;
+        let (key, field) = self.inputs.get(&input).ok_or(Refusal::Missing)?;
+        let row = self.rows.get(key).ok_or(Refusal::Missing)?;
+        let membership = crate::cfc::row_membership(self, key, labels)?;
+        for label in [&membership, &row.existence] {
+            if labels.check_read(clearance, label)? != commonfabric_core_kernel::Access::Allowed {
+                return Err(Refusal::Missing);
+            }
+        }
+        let value = row.fields.get(field).ok_or(Refusal::Missing)?;
+        let declared = self
+            .field_labels
+            .get(&(key.relation, *field))
+            .ok_or(Refusal::fault("text field label"))?;
+        for label in [declared, &value.label] {
+            Refusal::checked(labels.check_read(clearance, label)?)?;
+        }
+        if !matches!(&*value.value, Value::Text(_)) {
+            return Err(Refusal::InvalidInput);
+        }
+        Ok(())
     }
 
     /// Projects a member text export under the provider's read policy.
@@ -171,11 +184,10 @@ impl World {
         let membership = cfc::row_membership(self, &key, labels)?;
         value.label = cfc::join(labels, &value.label, &membership)?;
         value.label = cfc::join(labels, &value.label, &row.existence)?;
-        if !matches!(*value.value, Value::Text(_))
-            || cfc::readable(&value, clearance, labels) != Ok(true)
-        {
-            return Err(Refusal::Refused);
+        if !matches!(*value.value, Value::Text(_)) {
+            return Err(Refusal::InvalidInput);
         }
+        cfc::require_read(&value, clearance, labels)?;
         Ok(value)
     }
 
@@ -196,7 +208,7 @@ impl World {
             .clone();
         let text = self.text.get(source).ok_or(crate::Refusal::Missing)?;
         if !(text.floor..=text.version()).contains(&version) {
-            return Err(crate::Refusal::Refused);
+            return Err(crate::Refusal::Unavailable);
         }
         self.bind(holder, source, version, &value);
         Ok(())

@@ -126,7 +126,7 @@ fn activation_refusals_and_deadline() {
     }
     let early = TEST
         .replace("hours: 25", "hours: 23")
-        .replace("refused(\"policy\")", "returns(undefined)");
+        .replace("refused(\"label\")", "returns(undefined)");
     let report = run(MAIN, &early, 9, None);
     assert_eq!(report.kind.exit_code(), 0, "{report}");
 }
@@ -295,8 +295,8 @@ fn reviewed_chain_checks_each_copy_before_publication() {
       const b=t.writer("b");
       const s=App({});
       return [
-        b.reviews(s.save,{title:"not mine"},"Save","SaveSurface",["SaveSurface"]).refused("policy"),
-        a.sends(s.save,{title:"unsigned"}).refused("policy"),
+        b.reviews(s.save,{title:"not mine"},"Save","SaveSurface",["SaveSurface"]).refused("evidence"),
+        a.sends(s.save,{title:"unsigned"}).refused("evidence"),
         a.reviews(s.save,{title:"wrong action"},"Other","SaveSurface",["SaveSurface"]).refused("evidence"),
         a.reviews(s.save,{title:"wrong surface"},"Save","Other",["SaveSurface"]).refused("evidence"),
         a.sees(s.attempts,0),
@@ -305,10 +305,10 @@ fn reviewed_chain_checks_each_copy_before_publication() {
         a.sees(s.attempts,1),
         a.sees(s.receipt,"draft"),
         // `saved` already has the certificate that a press gives `repeated`.
-        a.sends(s.repeat,{}).refused("policy"),
+        a.sends(s.repeat,{}).refused("evidence"),
         a.reviews(s.repeat,{},"Save","SaveSurface",["SaveSurface"]),
         a.sees(s.repeated,"draft"),
-        a.reviews(s.publish,{},"Publish","PublishSurface",["PublishSurface"]).refused("not-found"),
+        a.reviews(s.publish,{},"Publish","PublishSurface",["PublishSurface"]).refused("evidence"),
         a.reviews(s.review,{},"Review","ReviewSurface",["ReviewSurface"]).refused("evidence"),
         a.reviews(s.review,{},"Review","ReviewSurface",["Rendered","ReviewSurface"]).refused("evidence"),
         a.reviews(s.review,{},"Review","ReviewSurface",["ReviewSurface","Rendered"]),
@@ -342,14 +342,14 @@ fn owner_and_certified_writer_are_independent() {
         const c=t.owner("c");
         const s=App({});
         return [
-            b.sends(s.grant,{}).refused("policy"),
-            c.sends(s.grant,{}).refused("policy"),
-            a.sends(s.other,{}).refused("policy"),
+            b.sends(s.grant,{}).refused("evidence"),
+            c.sends(s.grant,{}).refused("evidence"),
+            a.sends(s.other,{}).refused("label"),
             a.sees(s.role,""),
-            a.sends(s.use,{}).refused("policy"),
+            a.sends(s.use,{}).refused("evidence"),
             a.sends(s.grant,{}),
-            a.sends(s.fixed,{}).refused("policy"),
-            b.sends(s.mix,{suffix:"!"}).refused("policy"),
+            a.sends(s.fixed,{}).refused("evidence"),
+            b.sends(s.mix,{suffix:"!"}).refused("evidence"),
             b.sends(s.use,{}),
             a.sees(s.used,"admin")
         ];
@@ -388,8 +388,8 @@ fn active_admin_role_certifies_only_the_authorized_assignment() {
             used:{subject:{name:""},displayName:""}
         });
         return [
-            a.sends(s.fake,{}).refused("policy"),
-            a.sends(s.use,{}).refused("policy"),
+            a.sends(s.fake,{}).refused("label"),
+            a.sends(s.use,{}).refused("evidence"),
             a.sends(s.grant,{}),
             a.sends(s.use,{}),
             a.sees(s.display,"Admin")

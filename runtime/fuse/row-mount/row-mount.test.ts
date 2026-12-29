@@ -900,7 +900,7 @@ describe("RowMountVfs", () => {
         "not-found",
         "handler",
         "guard",
-        "policy",
+        "label",
         "budget",
         "expired",
         "evidence",

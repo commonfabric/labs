@@ -219,7 +219,7 @@ fn sum(ty: &TypeDef, values: &[Datum], average: bool) -> Result<Value, Refusal> 
             _ => Err(Refusal::InvalidInput),
         });
         let first = numbers.next().ok_or(Refusal::InvalidInput)??;
-        let sum = numbers.try_fold(first, |sum, value| Ok(sum + value?))?;
+        let sum = numbers.try_fold(first, |sum, value| Ok::<_, Refusal>(sum + value?))?;
         let result = if average {
             sum / values.len() as f64
         } else {

@@ -236,8 +236,8 @@ enum Shown<T> { Value(T), Withheld }
   | `expired` | The created time is outside the retry window (STORE-17), or further ahead of the server's clock than CALL-6 allows | The window | `rejected` |
   | `expired-burst` | A standalone `seal` or an `event` carrying `LiveBurst` names a burst whose seal deadline passed or whose live slot is no longer open on this session, leaving `burst_id` and `client_event_id` unconsumed for recovery (CLIENT-116) | The `burst_id` | `rejected` |
   | `dependency` | An event this one depends on was refused, or is not known (CLIENT-47) | The identifier of that event | Refused |
-  | `handler` | The handler refused with `throw` (LANG-40) | The handler's text | Refused |
-  | `policy` | A commit check refused a write or a flow | The record of LABEL-88 | Refused |
+  | `handler` | The handler refused with `throw` (LANG-40) or a computation failed | The handler's text, if any | Refused |
+  | `label` | The kernel refused a read, a flow or a declared writer | The record of LABEL-88 | Refused |
   | `guard` | A guard on a row version failed (STORE-22), or a home already records the delegation (IDENT-19) | The row, where a guard on it failed | Refused, and `rejected` for a delegation |
   | `evidence` | A trusted action's evidence is absent or does not verify (CLIENT-66), or the event names a predicted row that the server's run did not create in the predicted place (CLIENT-46) | Which covered field, for a trusted action | Refused |
   | `stale-render` | A reviewed action names a delivery that the server replaced by a later one more than `render_validity_ms` ago, or one that the session did not receive, so the shell must refresh and ask for a fresh gesture (CLIENT-68). An act on a space is created more than `render_validity_ms` ago (SPACE-25) | None | Refused |
@@ -254,7 +254,7 @@ enum Shown<T> { Value(T), Withheld }
   or `unsupported` with an entry it does not know as that class. The log keeps
   `policy` without a detail in place of these three classes, because the
   release before does not open a space whose log has a class that it does
-  not know. An event that is sent again gets its answer from the log.
+  not know. A client reads that record as `label` with no detail. An event that is sent again gets its answer from the log.
 
   | Entry of `unsupported` | What the runtime cannot do yet |
   | --- | --- |

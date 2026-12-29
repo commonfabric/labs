@@ -1309,7 +1309,7 @@ impl Live {
         target: commonfabric_core_store::instances::ExternalInstance,
         labels: &mut LabelDictionary,
     ) -> Result<(), crate::protocol::ReasonClass> {
-        use crate::protocol::ReasonClass::{Policy, Unavailable};
+        use crate::protocol::ReasonClass::Unavailable;
         let Some(image) = self.argument_image(directory, peer, reader, interface, target)? else {
             return Ok(());
         };
@@ -1325,7 +1325,10 @@ impl Live {
                 },
             )
             .ok_or(Unavailable)?;
-        let audience = labels.intern(image.audience.clone()).map_err(|_| Policy)?;
+        let audience = labels.intern(image.audience.clone()).map_err(|error| {
+            eprintln!("Cannot load the readers of a remote argument: {error:?}");
+            Unavailable
+        })?;
         let viewer = did(&peer.session.principal.0);
         host.world.instance_roles.insert(
             handle,
@@ -4432,43 +4435,43 @@ pub(super) fn capture(
     frame: &Frame,
     origins: &pattern::Origins,
     class: impl Fn(&commonfabric_core_kernel::TimedLabel) -> Option<u32>,
-) -> HostResult<Child> {
+) -> Result<Child, pattern::CaptureError> {
+    use pattern::CaptureError;
     let Change::CreateInstance { target, instance } = &entry.change else {
-        return Err("Missing application".into());
+        return Err(CaptureError::fault("Missing application"));
     };
     let Value::Reference(Reference::Pattern { use_id, bindings }) = &*target.value else {
-        return Err("Missing configuration".into());
+        return Err(CaptureError::fault("Missing configuration"));
     };
-    let origin = origins.get(*use_id).ok_or("Unknown configuration")?;
-    let host = Program::load(live, installed).ok_or("Missing host")?;
+    let origin = origins.get(*use_id).ok_or(CaptureError::Invalid)?;
+    let host = Program::read(live, installed).map_err(CaptureError::fault)?;
     let mut patterns = pattern::Patterns::default();
-    let child = patterns.find(live, origin);
-    let child = child.ok_or("Unavailable configuration")?;
+    let child = patterns.resolve(live, origin)?;
     let child = child.declaration();
     let mut endpoints = BTreeMap::new();
     for (&input, v) in bindings {
         let Value::Reference(Reference::Handle(id)) = *v.value else {
-            return Err("Missing handle".into());
+            return Err(CaptureError::Invalid);
         };
         if entry.bound_verbs.contains_key(&id) {
             continue;
         }
         // `find` has checked the instances that the reference itself binds.
-        if !origin.bindings.contains_key(&input) && !patterns.fits(live, &child, input, v) {
-            return Err("Unusable instance".into());
+        if !origin.bindings.contains_key(&input) {
+            patterns.fits(live, &child, input, v)?;
         }
         let provider = live.instance_plan(peer, *id.as_bytes(), None);
-        endpoints.insert(id, provider.ok_or("Missing provider")?.hash);
+        endpoints.insert(id, provider.ok_or(CaptureError::Gone)?.hash);
     }
     let class = |l: &commonfabric_core_kernel::TimedLabel| -> HostResult<u32> {
         class(l).ok_or_else(|| "Missing capture label".into())
     };
     if target.label != entry.label || instance.label != entry.label {
-        return Err("Inconsistent instance label".into());
+        return Err(CaptureError::fault("Inconsistent instance label"));
     }
     let captured = frame.capture(&host.declaration(), &child, entry, &endpoints, class)?;
     Ok(Child {
-        label: class(&entry.label)?,
+        label: class(&entry.label).map_err(CaptureError::fault)?,
         plan: child.plan.executable().clone(),
         instance: captured.instance,
         bindings: captured.inputs,

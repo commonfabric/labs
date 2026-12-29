@@ -167,7 +167,7 @@ fn display_plan(tag: &str, name: &str, sink: SinkClass) -> (ExecutablePlan, Rela
 #[test]
 fn private_selection_requires_both_clearances_for_every_local_writer() {
     use SinkClass::*;
-    use commonfabric_core_exec::cfc::{Cause, diagnose};
+    use commonfabric_core_exec::cfc::diagnose;
     let property = |name: &str| ComponentProperty {
         property: name.into(),
     };
@@ -318,10 +318,8 @@ fn private_selection_requires_both_clearances_for_every_local_writer() {
                         );
                     }
                 } else {
-                    assert_eq!(
-                        (result, cause),
-                        (Err(Refusal::Refused), Some(Cause::Clearance))
-                    );
+                    assert!(matches!(result, Err(Refusal::Denied(_))));
+                    assert_eq!(cause, None);
                     assert!(matches!(delivery.deltas.as_slice(), [Delta::Refused]));
                     assert_eq!(
                         delivery.render.changes,
@@ -448,7 +446,7 @@ fn release_keeps_fetch_and_unreviewed_targets_strict_and_reports_only_coordinate
                 &mut labels,
             )
         });
-        assert_eq!(result, Err(Refusal::Refused));
+        assert_eq!(result, Err(Refusal::Unavailable));
         assert_eq!(
             cause,
             Some(Cause::SinkCheck {

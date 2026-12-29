@@ -7,7 +7,7 @@ use commonfabric_core_exec::runtime::{Change as Edit, Run};
 use commonfabric_core_ir::identity::Id;
 use commonfabric_core_kernel::TimedLabel;
 use commonfabric_core_oplib::Fuel;
-use commonfabric_core_store::schema::outcome::{Detail, Disposition, Reason, ReasonClass};
+use commonfabric_core_store::schema::outcome::{Disposition, Reason, ReasonClass};
 use commonfabric_core_verify::InstalledPlan;
 
 const JSON_PAGE: &str = r#"
@@ -1085,12 +1085,13 @@ fn a_json_refusal_is_disclosed_only_to_a_reader_of_the_text() {
                 Disposition::Undisclosed
             } else if (owner, name) == ("bob", "reload") {
                 // Alice cannot read the field that her event names.
-                Disposition::Refused {
-                    reason: Reason::new(ReasonClass::NotFound),
-                }
+                assert!(
+                    matches!(outcome, Some(Disposition::Refused { reason }) if reason.class() == ReasonClass::Label)
+                );
+                continue;
             } else {
                 Disposition::Refused {
-                    reason: Reason::detailed(Detail::Handler(message.encode_utf16().collect())),
+                    reason: Reason::message(message.encode_utf16().collect()),
                 }
             };
             assert_eq!(outcome, Some(expected), "{owner} {viewer} {name}");

@@ -378,7 +378,7 @@ impl Context<'_> {
                                 | "expired"
                                 | "dependency"
                                 | "handler"
-                                | "policy"
+                                | "label"
                                 | "guard"
                                 | "evidence"
                                 | "budget"

@@ -79,7 +79,7 @@ pub struct FrameSnapshot<'a> {
     pub position: commonfabric_core_kernel::MemoPosition,
     pub audit: Option<&'a crate::eval::Audit<'a>>,
     /// Resolves current grant evidence by authenticated subscription.
-    pub access: &'a dyn Fn(u32) -> Result<cfc::Access, Refusal>,
+    pub access: &'a dyn Fn(u32) -> Result<cfc::Stored, Refusal>,
     pub space: &'a [u8],
     pub instance: &'a [u8],
     pub identity: &'a commonfabric_core_ir::identity::SpaceIdentity,
@@ -146,9 +146,7 @@ impl SubscriptionManager {
             bindings: query_bindings,
             policies,
         } = snapshot;
-        labels
-            .advance_positions(position)
-            .map_err(|_| Refusal::Refused)?;
+        labels.advance_positions(position)?;
         let mut frame = Frame::new(labels, counters, fuel);
         let mut renderer = self.renderer.clone();
         let mut pending = BTreeMap::new();
@@ -384,7 +382,7 @@ struct Computation {
     query: QueryId,
     params: Vec<Datum>,
     viewer: Session,
-    output: Result<Rc<QueryOutput>, Refusal>,
+    output: Rc<QueryOutput>,
 }
 
 struct Frame<'a> {
@@ -455,15 +453,15 @@ impl<'a> Frame<'a> {
                         self.labels,
                     )
                 {
-                    return computed.output.clone();
+                    return Ok(computed.output.clone());
                 }
             }
         }
         let output = evaluator
             .as_view()
             .query(query, params, self.labels, self.fuel, self.counters)
-            .map(Rc::new);
-        if share && output.is_ok() {
+            .map(Rc::new)?;
+        if share {
             self.shared.push(Computation {
                 query,
                 params: params.to_vec(),
@@ -471,7 +469,7 @@ impl<'a> Frame<'a> {
                 output: output.clone(),
             });
         }
-        output
+        Ok(output)
     }
 
     /// Reads the rows of one list of a page.
@@ -524,31 +522,17 @@ impl<'a> Frame<'a> {
             return Err(Refusal::Missing);
         }
         let label = evaluator.view_label(&view.label, view.query, args, self.labels)?;
-        if self.allowed(evaluator.session.clearance(), display, &label)? {
-            Ok(())
-        } else {
-            Err(Refusal::Refused)
-        }
+        self.require_read(evaluator.session.clearance(), display, &label)
     }
 
-    fn allowed(
+    fn require_read(
         &mut self,
         viewer: &Clearance,
         display: &Clearance,
         label: &commonfabric_core_kernel::TimedLabel,
-    ) -> Result<bool, Refusal> {
-        let allowed = self
-            .labels
-            .can_access_id(viewer, label)
-            .map_err(|_| Refusal::Refused)?
-            && self
-                .labels
-                .can_access_id(display, label)
-                .map_err(|_| Refusal::Refused)?;
-        if !allowed {
-            cfc::Cause::Clearance.refused();
-        }
-        Ok(allowed)
+    ) -> Result<(), Refusal> {
+        Refusal::checked(self.labels.check_read(viewer, label)?)?;
+        Refusal::checked(self.labels.check_read(display, label)?)
     }
 
     fn project(
@@ -560,15 +544,13 @@ impl<'a> Frame<'a> {
         evaluator: &Evaluator,
         view: &ViewDef,
     ) -> Result<Vec<OutputRow>, Refusal> {
-        if !self.allowed(viewer, display, &output.existence)? {
-            return Err(Refusal::Refused);
-        }
+        self.require_read(viewer, display, &output.existence)?;
         let start = if let Some(after) = window.after {
             output
                 .rows
                 .iter()
                 .position(|row| row.id == after)
-                .ok_or(Refusal::Refused)?
+                .ok_or(Refusal::Unavailable)?
                 + 1
         } else {
             0
@@ -584,9 +566,7 @@ impl<'a> Frame<'a> {
             .skip(start)
             .take(window.count.map_or(usize::MAX, |n| n as usize))
         {
-            if !self.allowed(viewer, display, &row.record.label)? {
-                return Err(Refusal::Refused);
-            }
+            self.require_read(viewer, display, &row.record.label)?;
             if *row.record.value == Value::Undefined {
                 rows.push(row.clone());
                 continue;
@@ -594,8 +574,8 @@ impl<'a> Frame<'a> {
             // Keep the original record when every field survives the sink checks.
             let mut filtered = None;
             for (&id, value) in row.fields()? {
-                if cfc::readable(value, viewer, self.labels).map_err(|_| Refusal::Refused)?
-                    && cfc::readable(value, display, self.labels).map_err(|_| Refusal::Refused)?
+                if cfc::readable(value, viewer, self.labels)?
+                    && cfc::readable(value, display, self.labels)?
                 {
                     let mut allowed = true;
                     let mut blank = true;
@@ -621,7 +601,7 @@ impl<'a> Frame<'a> {
                     if allowed {
                         continue;
                     } else if self.releasing && !blank {
-                        return Err(Refusal::Refused);
+                        return Err(Refusal::Unavailable);
                     }
                 }
                 let fields = row.fields()?;
@@ -811,7 +791,7 @@ fn evaluate(
                 }
                 Ok(Some(shown))
             } else if frame.releasing && !target.text_control(plan, hole) {
-                Err(Refusal::Refused)
+                Err(Refusal::Unavailable)
             } else {
                 Ok(None)
             }

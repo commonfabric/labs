@@ -919,7 +919,7 @@ const refused = (n: number): EventOutcome => ({
   kind: "refused",
   clientEventId: eventId(n),
   generation: 1n,
-  reason: { class: "policy" },
+  reason: { class: "label" },
 });
 
 describe("a press on a reviewed control", () => {

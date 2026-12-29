@@ -20,28 +20,27 @@ pub mod receiver;
 
 /// Resolves DATA-34 once. A strict export can satisfy an optional reader.
 pub fn bind(reader: &Shape, source: &Shape) -> Result<FieldMap, Refusal> {
-    let invalid = Refusal::InvalidInput;
     if reader.parameters != source.parameters || (source.allow_skip && !reader.allow_skip) {
-        return Err(invalid);
+        return Err(Refusal::InvalidInput);
     }
     let mut used = BTreeSet::new();
     reader
         .fields
         .iter()
         .map(|(&local, want)| {
-            let name = &want.name.as_ref().ok_or(invalid)?.current;
+            let name = &want.name.as_ref().ok_or(Refusal::InvalidInput)?.current;
             let mut candidates = source.fields.iter().filter(|(_, f)| {
                 f.name
                     .as_ref()
                     .is_some_and(|n| &n.current == name || n.former.contains(name))
             });
-            let (&remote, have) = candidates.next().ok_or(invalid)?;
+            let (&remote, have) = candidates.next().ok_or(Refusal::InvalidInput)?;
             if candidates.next().is_some()
                 || !used.insert(remote)
                 || want.kind != have.kind
                 || (!want.optional && have.optional)
             {
-                return Err(invalid);
+                return Err(Refusal::InvalidInput);
             }
             Ok((local, remote))
         })
@@ -54,8 +53,8 @@ pub fn translate(
     from: &LabelDictionary,
     to: &mut LabelDictionary,
 ) -> Result<TimedLabel, Refusal> {
-    to.intern(from.resolve(label).map_err(|_| Refusal::Refused)?.clone())
-        .map_err(|_| Refusal::Refused)
+    to.intern(from.resolve(label)?.clone())
+        .map_err(Refusal::from)
 }
 
 /// Whether no part of a value has a label that limits who can read it.
@@ -119,7 +118,7 @@ pub fn transfer_observing(
         }
         let mut label = translate(&value.label, from, to)?;
         if audience != &to.public() {
-            label = to.observe(&label, audience).map_err(|_| Refusal::Refused)?;
+            label = to.observe(&label, audience)?;
         }
         let result = Datum::new(data, label);
         // An opaque occurrence can follow the record. A cursor with provider

@@ -123,7 +123,6 @@ Changes 1.5, 4.6 and 13.1 edit `state.rs`. Land them in that order.
 | 9.12 | Rules that read another instance of their space | [labs#11112](https://github.com/commonfabric/labs/pull/11112) |  |  |
 | 1.7 | An undo looks up the version that each row uses | [labs#11040](https://github.com/commonfabric/labs/pull/11040) |  | Built. Rows whose label names the people of an input still refuse an undo, and an event on a branch cannot create an instance |
 | 1.1b | The log states `role`, `session` and `unsupported` | a release that reads them, on every deployment |  | An event that is sent again gets `policy` in their place |
-| 1.3 | Only the kernel says `label` |  |  | Watch the count of faults in the log |
 | 6.2c | A search by meaning works on a server |  |  | Removes the field `sinks`, after `commonfabric/infra` has added `services` for every host |
 | 6.7 | The agent queue is the outbox |  |  | Look for stored requests in deployed `HarnessRequests` first |
 | 2.2 | Data of a space carries the clause | 2.1, [labs#11075](https://github.com/commonfabric/labs/pull/11075) |  | An agent that read two private spaces cannot add to a shared list until 8.9, or until 2.5 if the list hides rows, as after [labs#11075](https://github.com/commonfabric/labs/pull/11075). Open pages reload |
@@ -145,8 +144,7 @@ Changes 1.5, 4.6 and 13.1 edit `state.rs`. Land them in that order.
 | 1.10 | A component says that a value is withheld | 1.5 |  | Until it lands, an input whose value is withheld looks empty, and typing replaces the value |
 | 7.7 | A name beside a text comes from the label | 7.1 |  |  |
 
-One after the other, because they edit the same file: `event.rs`: 5.1, 1.3 and
-8.2. `protocol/src/interaction.rs`: 12.1, 8.2, 10.2. `state.rs`: 4.7, then 1.3.
+One after the other, because they edit the same file: `protocol/src/interaction.rs`: 12.1, 8.2, 10.2.
 
 ### Step 3
 

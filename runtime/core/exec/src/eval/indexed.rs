@@ -197,7 +197,7 @@ impl WindowRead<'_> {
             let (class, stream) = &mut streams[i];
             let (key, cursor, row) = stream.next().expect("heap holds stream heads");
             if row.visibility.get(&self.index) != Some(class) {
-                return Err(Refusal::Refused);
+                return Err(Refusal::Unavailable);
             }
             if row.expiry.is_none_or(|t| t >= self.now) {
                 if skipped < self.offset {
@@ -260,7 +260,7 @@ impl WindowRead<'_> {
         };
         let Selection { rows, cursor, end } = self.merge(source, classes)?;
         if rows.iter().any(|row| row.partition != partition) {
-            return Err(Refusal::Refused);
+            return Err(Refusal::Unavailable);
         }
         let mut interests = vec![];
         let mut ranges = vec![];
@@ -579,16 +579,11 @@ impl Evaluator<'_> {
                 .map_err(|_| Refusal::InvalidInput)?,
         };
         for class in &nonempty {
-            let label = access.classes.get(class).ok_or(Refusal::Refused)?;
-            if !labels
-                .can_access_id(self.session.clearance(), label)
-                .map_err(|_| Refusal::Refused)?
-            {
-                return Err(Refusal::Refused);
+            let label = access.classes.get(class).ok_or(Refusal::Unavailable)?;
+            if !labels.can_access_id(self.session.clearance(), label)? {
+                return Err(Refusal::Unavailable);
             }
-            observation = labels
-                .join_ids(&observation, label)
-                .map_err(|_| Refusal::Refused)?;
+            observation = labels.join_ids(&observation, label)?;
         }
         let mut read = WindowRead::new(
             Index::Declared(index.0),

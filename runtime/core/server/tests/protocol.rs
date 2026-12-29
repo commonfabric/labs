@@ -40,7 +40,7 @@ fn vectors() -> Vec<RowMessage> {
             minted: vec![],
         }),
         Some(Disposition::Refused {
-            reason: call::Reason::detailed(call::Detail::Handler(text.clone())),
+            reason: call::ReceivedReason::detailed(call::Detail::Handler(text.clone())),
         }),
         Some(Disposition::Fault),
         None,
@@ -470,7 +470,7 @@ fn delivery_matches_decoding_for_opened_receipts_and_predictions() {
             allocations: vec![1, 2, 3],
         },
         Outcome::Refused {
-            reason: call::Reason::new(call::ReasonClass::Invalid),
+            reason: call::ReceivedReason::plain(call::ReasonClass::Invalid),
         },
         Outcome::PlanChanged,
         Outcome::Fault,

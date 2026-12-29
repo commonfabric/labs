@@ -185,9 +185,9 @@ fn refusal(outcome: &EventOutcome) -> Option<ReasonClass> {
         o if o.applied() => None,
         EventOutcome::Refused(reason) => match reason.clone().disposition() {
             Disposition::Refused { reason } => Some(reason.class()),
-            _ => Some(ReasonClass::Policy),
+            _ => Some(ReasonClass::Unavailable),
         },
-        _ => Some(ReasonClass::Policy),
+        _ => Some(ReasonClass::Unavailable),
     }
 }
 
@@ -1064,11 +1064,11 @@ impl Live {
             // The refusal of an event without a call does not say why.
             let id = Id::from_bytes(target.instance);
             let reason = if !held {
-                ReasonClass::Policy
+                ReasonClass::Unavailable
             } else if !self.core.role(actor).is_some_and(Role::can_write) {
                 ReasonClass::Role(Role::Writer)
             } else if !self.reads_instance(id, actor)? {
-                ReasonClass::Policy
+                ReasonClass::NotFound
             } else if replaced(&target) {
                 ReasonClass::Unavailable
             } else {
@@ -1101,8 +1101,7 @@ impl Live {
             };
             let mut effects = Effects::default();
             effects.writer = writer.proof;
-            let mut overlay =
-                EventOverlay::new(EventOutcome::Refused(RefusalReason::class(reason)));
+            let mut overlay = EventOverlay::new(EventOutcome::Refused(RefusalReason::from(reason)));
             let mut hash = [0; 32];
             let mut seed = [0; 32];
             let mut store = self.core.into_store()?;
@@ -1997,13 +1996,13 @@ impl Live {
                             .write(&mut store, |tx| tx.intern_class_shape(&shape))?;
                         let failure = match &prepared {
                             Ok((_, _, effects)) => {
-                                effects.issue_failure.unwrap_or(ReasonClass::Policy)
+                                effects.issue_failure.unwrap_or(ReasonClass::Unavailable)
                             }
                             Err(reason) => *reason,
                         };
                         let mut prepared = prepared.unwrap_or_else(|reason| {
                             (
-                                EventOverlay::new(EventOutcome::Refused(RefusalReason::class(
+                                EventOverlay::new(EventOutcome::Refused(RefusalReason::from(
                                     reason,
                                 ))),
                                 vec![],
@@ -2144,7 +2143,7 @@ impl Live {
                             break;
                         }
                         let reason = report.outcomes.iter().find_map(|(_, o)| refusal(o));
-                        refused = Some((reason.unwrap_or(ReasonClass::Policy), observed));
+                        refused = Some((reason.unwrap_or(ReasonClass::Unavailable), observed));
                     }
                     round.tried(place, start, sent);
                 }
@@ -2446,7 +2445,7 @@ impl Live {
             if value.0.commit_decision.applied() {
                 Ok(value)
             } else {
-                Err(value.2.issue_failure.unwrap_or(ReasonClass::Policy))
+                Err(value.2.issue_failure.unwrap_or(ReasonClass::Unavailable))
             }
         });
         let prepared = match prepared {
@@ -2613,10 +2612,10 @@ impl Response {
         live: &Live,
         installed: &InstancePlan,
         lost: bool,
-    ) -> Result<Prepared, ReasonClass> {
+    ) -> Result<Prepared, Unprepared> {
         let plan = &installed.plan;
-        let (relation, mut row, output) =
-            marker_row(live, plan, &self.request).ok_or(ReasonClass::Policy)?;
+        let (relation, mut row, output) = marker_row(live, plan, &self.request)
+            .ok_or_else(|| Unprepared::fault("agent marker row"))?;
         let task = crate::connectors::AgentPayload::decode(&self.request.payload_bytes)
             .ok_or(ReasonClass::Invalid)?;
         let source = task
@@ -2627,7 +2626,7 @@ impl Response {
                     .read(|s| s.get(crate::connectors::requests(), &self.request.request_id))
             })
             .transpose()
-            .map_err(|_| ReasonClass::Invalid)?
+            .map_err(Unprepared::fault)?
             .flatten();
         let bytes = match &self.result.response {
             // An unbounded result takes its label from the request's row.
@@ -2644,22 +2643,29 @@ impl Response {
             let queue = crate::connectors::requests();
             let field = REQUESTS.compiled.updated_lock.fields[&queue.relation.0].active["result"];
             if let Some(request) = source {
-                let labels =
-                    LabelStore::open(live.core.store()).map_err(|_| ReasonClass::Policy)?;
+                let labels = LabelStore::open(live.core.store()).map_err(Unprepared::fault)?;
                 let actual = *request
                     .field_labels
                     .get(&field)
-                    .ok_or(ReasonClass::Policy)?;
-                let base = labels.class_shape(class).ok_or(ReasonClass::Policy)?;
-                let output = labels.class_shape(actual).ok_or(ReasonClass::Policy)?;
+                    .ok_or_else(|| Unprepared::fault("request field label"))?;
+                let base = labels
+                    .class_shape(class)
+                    .ok_or_else(|| Unprepared::fault("response label"))?;
+                let output = labels
+                    .class_shape(actual)
+                    .ok_or_else(|| Unprepared::fault("result label"))?;
                 let prior = labels
-                    .class_shape(*row.field_labels.get(&11).ok_or(ReasonClass::Policy)?)
-                    .ok_or(ReasonClass::Policy)?;
+                    .class_shape(
+                        *row.field_labels
+                            .get(&11)
+                            .ok_or_else(|| Unprepared::fault("prior field label"))?,
+                    )
+                    .ok_or_else(|| Unprepared::fault("prior label"))?;
                 let shape = base.join(output).join(prior);
                 class = if let Some(id) = labels.find_class(&shape) {
                     id
                 } else {
-                    let id = labels.next_class(0).map_err(|_| ReasonClass::Policy)?;
+                    let id = labels.next_class(0).map_err(Unprepared::fault)?;
                     effects.staged_labels.push(shape);
                     id
                 };

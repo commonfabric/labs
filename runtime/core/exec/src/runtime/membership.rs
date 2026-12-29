@@ -285,26 +285,25 @@ impl World {
         reader: &str,
         labels: &mut commonfabric_core_kernel::LabelDictionary,
     ) -> Result<(), crate::Refusal> {
-        use crate::Refusal::Refused;
+        use crate::Refusal::Unavailable;
         self.instance_members.remove(&instance);
         self.instance_roles.remove(&instance);
         let store = source.store();
         if store
             .space_genesis()
-            .map_err(|_| Refused)?
+            .map_err(|_| Unavailable)?
             .is_some_and(|g| g.space_id != source.id())
             || store
                 .read(|s| s.instance(instance))
-                .map_err(|_| Refused)?
+                .map_err(|_| Unavailable)?
                 .is_none()
         {
-            return Err(Refused);
+            return Err(Unavailable);
         }
         let role = MemberSnapshot::source_role(store, reader)?;
         if role == Role::Sender {
-            self.project_sender(instance, reader, labels)
-                .map_err(|_| Refused)?;
-            return Err(Refused);
+            self.project_sender(instance, reader, labels)?;
+            return Err(Unavailable);
         }
         let snapshot = MemberSnapshot::for_role(store, role, labels)?;
         self.instance_roles.insert(
@@ -333,19 +332,19 @@ impl MemberSnapshot {
         store: &commonfabric_core_store::binding::Store,
         reader: &str,
     ) -> Result<Role, crate::Refusal> {
-        use crate::Refusal::Refused;
+        use crate::Refusal::Unavailable;
         use commonfabric_core_store::{events::PrincipalId, space::AdminChange};
         let actor = PrincipalId(
-            commonfabric_core_identity::parse_mldsa65_did(reader).map_err(|_| Refused)?,
+            commonfabric_core_identity::parse_mldsa65_did(reader).map_err(|_| Unavailable)?,
         );
-        let role = crate::space_instance::role(store.members(), actor).ok_or(Refused)?;
+        let role = crate::space_instance::role(store.members(), actor).ok_or(Unavailable)?;
         if store
             .admin_changes(0)
-            .map_err(|_| Refused)?
+            .map_err(|_| Unavailable)?
             .iter()
             .any(|(_, _, c)| matches!(c, AdminChange::Delete))
         {
-            return Err(Refused);
+            return Err(Unavailable);
         }
         Ok(role)
     }
@@ -355,14 +354,14 @@ impl MemberSnapshot {
         role: Role,
         labels: &mut LabelDictionary,
     ) -> Result<Self, crate::Refusal> {
-        use crate::Refusal::Refused;
+        use crate::Refusal::Unavailable;
         use commonfabric_core_kernel::{Atom, Label};
         use commonfabric_core_store::members::Subject;
         if !role.can_read() {
-            return Err(Refused);
+            return Err(Unavailable);
         }
         let mut current = std::collections::BTreeSet::new();
-        for change in store.member_changes().map_err(|_| Refused)? {
+        for change in store.member_changes().map_err(|_| Unavailable)? {
             if change.after.is_some() {
                 current.insert(change.subject);
             } else {
@@ -371,7 +370,7 @@ impl MemberSnapshot {
         }
         let entries = current
             .into_iter()
-            .map(|subject| store.members().entry(subject).ok_or(Refused))
+            .map(|subject| store.members().entry(subject).ok_or(Unavailable))
             .collect::<Result<Vec<_>, _>>()?;
         let mut readers = vec![];
         let mut everyone = false;
@@ -389,12 +388,10 @@ impl MemberSnapshot {
         let label = if everyone {
             labels.public()
         } else {
-            labels
-                .intern(Label {
-                    confidentiality: vec![readers],
-                    integrity: vec![],
-                })
-                .map_err(|_| Refused)?
+            labels.intern(Label {
+                confidentiality: vec![readers],
+                integrity: vec![],
+            })?
         };
         let entries = entries
             .into_iter()

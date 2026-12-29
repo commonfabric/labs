@@ -404,6 +404,24 @@ mod recorded_class_tests {
     };
 
     #[test]
+    fn a_label_class_alone_cannot_create_a_refusal() {
+        assert_eq!(Reason::from_class(ReasonClass::Label), None);
+        assert_eq!(
+            RefusalReason::from(ReasonClass::Label),
+            RefusalReason::Fault
+        );
+        let private = commonfabric_core_kernel::Label {
+            confidentiality: vec![vec![]],
+            ..Default::default()
+        };
+        let denied = Reason::check_bound(Some(&private), &Default::default())
+            .unwrap()
+            .unwrap();
+        assert_eq!(denied.class(), ReasonClass::Label);
+        assert_eq!(Reason::check_bound(Some(&private), &private), Ok(None));
+    }
+
+    #[test]
     fn a_daily_limit_keeps_its_value_in_the_log() {
         let detail = Detail::Limit {
             limit: Limit::DailyCalls,
@@ -418,18 +436,19 @@ mod recorded_class_tests {
 
     #[test]
     fn a_verdict_states_a_class_that_earlier_servers_read_and_reads_every_class() {
-        let policy = EventOutcome::Refused(RefusalReason::class(ReasonClass::Policy));
+        let policy =
+            EventOutcome::Refused(RefusalReason::Denied(Reason::restored(ReasonClass::Label)));
         for class in [
             ReasonClass::Role(Role::Owner),
             ReasonClass::ENDED,
             ReasonClass::Unsupported(Unsupported::File),
         ] {
-            let told = EventOutcome::Refused(RefusalReason::class(class));
+            let told = EventOutcome::Refused(RefusalReason::from(class));
             assert_eq!(told.encode().unwrap(), policy.encode().unwrap());
             let stated = encode(OUTCOME_PREFIX, &told).unwrap();
             assert_eq!(EventOutcome::decode(&stated).unwrap(), told);
         }
-        let guard = EventOutcome::Refused(RefusalReason::class(ReasonClass::Guard));
+        let guard = EventOutcome::Refused(RefusalReason::from(ReasonClass::Guard));
         let kept = guard.encode().unwrap();
         assert_eq!(EventOutcome::decode(&kept).unwrap(), guard);
     }

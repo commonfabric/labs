@@ -231,10 +231,10 @@ impl Shared {
                 .branch_receipt(actor, id, target, key)
                 .map_err(|_| "Unknown branch")?
             {
-                return Ok(Outcome::Receipt(receipt));
+                return Ok(Outcome::receipt(*receipt));
             }
         } else if let Some(receipt) = live.core.store().space_receipt(actor, target, key)? {
-            return Ok(Outcome::Receipt(Box::new(receipt)));
+            return Ok(Outcome::receipt(receipt));
         }
         let event = api::Event {
             session: peer.session,
@@ -334,6 +334,6 @@ impl Shared {
         live.core.set_call(None);
         let receipt = result?;
         live.read_position()?;
-        Ok(Outcome::Receipt(Box::new(receipt)))
+        Ok(Outcome::receipt(receipt))
     }
 }

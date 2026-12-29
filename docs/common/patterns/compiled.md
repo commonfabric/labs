@@ -482,8 +482,8 @@ have only one list of that `interface`. If the new instance adds a row and
 leaves out a field that names its writer, needs a press or belongs to one
 person, the row gets the default that the owner of the collection declares.
 
-The server refuses these changes from the new instance. The first two get
-`policy`, and the others `unsupported`:
+The server refuses these changes from the new instance. The first gets
+`label`, the second `evidence`, and the others `unsupported`.
 
 - The collection names its writers, as in
   `WriteAuthorizedBy<Review[], typeof addReview>`. The server's log names the
@@ -496,7 +496,7 @@ The server refuses these changes from the new instance. The first two get
 - The change sets a `PerSession` field of a row.
 
 A handler cannot create an instance with a collection that is `PerUser`, or that
-is `Confidential` as a whole. The server refuses it with `policy`, because it
+is `Confidential` as a whole. The server refuses it because it
 cannot store yet that only some people may know of the new instance. Use
 `Confidential` for the fields of a row instead. If such a field names a role, as
 `UserRole<"team">` does, give the new instance the same people for that role, or
@@ -573,7 +573,7 @@ export default pattern((s: PatternState<State>) => ({
 A new instance starts with public data only:
 
 - When an argument or a row contains a private value, or when a private value
-  decides whether the instance is created, the event is refused with `policy`.
+  decides whether the instance is created, the event is refused.
 - A collection takes no first rows when it has a policy, or when each person has
   their own rows in it, or when it is a list of statements. The same holds when
   one of its columns has a policy, a scope, a reference, a file or collaborative
@@ -595,9 +595,9 @@ reference does not need the instance that supplied it. After an update of the
 source that has the pattern, it gives the version that the space runs. If the
 updated source no longer has the pattern, if a bound instance is removed, or if
 a bound instance no longer gives what the pattern needs, a view paints nothing
-for the reference, and the server refuses an event that creates an instance from
-it with `policy`. The same refusal applies if the pattern now requires an input
-that nothing binds. The rest of the view and the other rows stay as they are.
+for the reference. An event that creates an instance from it gets `not-found`
+for a missing pattern or instance. It gets `invalid` if the contract does not fit
+or a required input has no binding. The rest of the view and the other rows stay as they are.
 
 `cf test` shows the values of an instance that a handler created. It does not run
 the events of that instance, so a test cannot call its verbs, and its `once` and
@@ -2660,15 +2660,15 @@ export default pattern((s: PatternState<State>) => {
 The person who presses needs their own access to the board. A reader of
 your view's space can call the board from an ordinary handler. Keep the call
 separate from local stored writes. The board's space checks access as for a
-call made there. If it refuses, the person sees the kind of refusal. The text of an error
-thrown by the board stays in its space, so check what you can in your own view.
+call made there. The person sees the reason for a refusal, including any text of an error
+thrown by the board that they may read.
 
 Data keeps its label when a call takes it to the board. If the handler uses
 data saved beside your view, in the argument or in a condition, that data goes
 to the board with the label of your view's space. A field of the board admits
 it if everybody can read your view's space, or if the field declares
 confidentiality for people who can read it. Any other field refuses it, and the
-person sees `policy`. What the person typed, constants, and the board's own
+person sees `label`. What the person typed, constants, and the board's own
 exports do not add this label. An export of another board does, because which
 boards your view names is data of its space.
 

@@ -4,7 +4,7 @@
 use super::*;
 use crate::runtime::{Run, RunFault};
 use commonfabric_core_kernel::{Label, join_labels};
-use commonfabric_core_store::schema::outcome::{Detail, Disposition, Reason, Shown};
+use commonfabric_core_store::schema::outcome::{Detail, Disposition, Shown};
 
 fn result_label(value: &Datum, labels: &LabelDictionary) -> Option<Label> {
     let mut label = super::views::portable(labels, &value.label).ok()?;
@@ -85,7 +85,7 @@ impl Evaluator<'_> {
                     super::views::portable(labels, &error.label).ok()
                 });
                 if label.is_none() {
-                    *reason = Reason::new(reason.class());
+                    *reason = reason.without_detail();
                 }
                 label
             }

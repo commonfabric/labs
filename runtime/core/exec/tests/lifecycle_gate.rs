@@ -17,9 +17,9 @@ use commonfabric_core_store::{
     history::{self, Branch, Input, Location, SkipReason, merge_branch, recover, undo},
     instances::{Instance, Labeled, StateKey},
     labels::{ConsumedClaim, Grant, LabelStore},
-    log::{self, EventOutcome, LoggedArgument, RefusalReason},
+    log::{self, EventOutcome, LoggedArgument},
     members::{Role, Subject},
-    schema::{Index, RelationKey, Value as Stored, outcome::ReasonClass},
+    schema::{Index, RelationKey, Value as Stored},
     sequencer::{EventOverlay, OutboxEntry, OverlayView, QueuedEvent, Sequencer},
 };
 use commonfabric_core_verify::{
@@ -1211,7 +1211,7 @@ fn branch_reads_its_snapshot_but_obeys_live_revocation_and_merge_replays_in_orde
     assert!(!allowed(&store));
     let branch = Branch::open(&store, WRITER, 1).unwrap();
     assert_eq!(branch.effects()[0].payload, effect().payload);
-    let denial = EventOutcome::Refused(RefusalReason::class(ReasonClass::Policy));
+    let denial = EventOutcome::Refused(private_write());
     let report = merge_branch(&mut store, &branch, input(hash, 3), |s, e| {
         let labels = LabelStore::open(s).unwrap();
         assert_eq!(labels.policies()[&POLICY], policy(Some("Ada"), false));
@@ -1466,7 +1466,10 @@ fn two_children_share_one_field_across_edits_and_an_upgrade() {
     let refreshed = link(&store, children[1]);
     assert_eq!(refreshed, second);
     let mut space = UpgradeSpace::open(&mut store, SPACE, LINEAGE).unwrap();
-    assert!(matches!(resolve(&first, &signed), Err(Refusal::Refused)));
+    assert!(matches!(
+        resolve(&first, &signed),
+        Err(Refusal::Denied(denied)) if denied.check() == commonfabric_core_kernel::Check::Integrity
+    ));
     assert_eq!(head(space.home()), 4);
     access(&mut space, &first, Some((5, 33)));
     assert_eq!(access(&mut space, &refreshed, None), Stored::Int(33));
@@ -1658,4 +1661,18 @@ fn repeated_demand_after_restart_writes_and_queues_only_once() {
         }
         assert_eq!(outbox.ready().unwrap(), [pending.unwrap()]);
     }
+}
+
+fn private_write() -> commonfabric_core_store::log::RefusalReason {
+    let private = commonfabric_core_kernel::Label {
+        confidentiality: vec![vec![]],
+        ..Default::default()
+    };
+    let reason = commonfabric_core_store::schema::outcome::Reason::check_bound(
+        Some(&private),
+        &Default::default(),
+    )
+    .unwrap()
+    .unwrap();
+    commonfabric_core_store::log::RefusalReason::Denied(reason)
 }

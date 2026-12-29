@@ -544,7 +544,9 @@ async fn each_press_that_waits_for_a_refused_one_is_refused() {
     refused(&app, &answer, ReasonClass::Handler, "add");
     for pressed in waiting {
         let answer = app.settle(pressed).await;
-        let expected = Reason::new(ReasonClass::Dependency);
+        let expected = commonfabric_core_store::schema::outcome::ReceivedReason::plain(
+            ReasonClass::Dependency,
+        );
         assert_eq!(answer.outcome, Some(Outcome::Refused { reason: expected }));
     }
     assert!(texts(app.view(1), "p").is_empty());
@@ -819,7 +821,9 @@ async fn a_name_does_not_tell_which_branch_ran() {
                 panic!("{answer:?}")
             };
             assert_eq!(answer.disposition, Disposition::Undisclosed);
-            let reason = Reason::new(ReasonClass::Dependency);
+            let reason = commonfabric_core_store::schema::outcome::ReceivedReason::plain(
+                ReasonClass::Dependency,
+            );
             let answer = send(&mut other, pressed).await;
             assert_eq!(answer, Outcome::Refused { reason });
         }

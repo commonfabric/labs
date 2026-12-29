@@ -1151,16 +1151,17 @@ impl Snapshot {
                     .map(|selected| (selected, reader))
             })
             .transpose()
-            .map_err(|_| Refusal::Refused)?;
+            .map_err(|_| Refusal::Unavailable)?;
         let mut classes = BTreeMap::from([(0, labels.public())]);
         for (&id, label) in &self.classes {
-            let mut shape = FactoredLabel::try_from(label.clone()).map_err(|_| Refusal::Refused)?;
+            let mut shape =
+                FactoredLabel::try_from(label.clone()).map_err(|_| Refusal::Unavailable)?;
             if !admits(&shape) {
                 shape = crate::directory::application::nobody()
                     .try_into()
-                    .map_err(|_| Refusal::Refused)?;
+                    .map_err(|_| Refusal::Unavailable)?;
             }
-            classes.insert(id, labels.intern(shape).map_err(|_| Refusal::Refused)?);
+            classes.insert(id, labels.intern(shape).map_err(Refusal::from)?);
         }
         let mut policy = self.policy.clone();
         policy.time = time;
@@ -1174,12 +1175,12 @@ impl Snapshot {
                 ..
             } => {
                 let mut rows = world::rows(root, &plan, reader.clone(), relations.iter().copied())
-                    .map_err(|_| Refusal::Refused)?;
+                    .map_err(|_| Refusal::Unavailable)?;
                 rows.extend(defaults.iter().cloned());
                 if let Some((directory, _)) = &inputs {
                     directory
                         .bind(&plan, &policy, &mut rows)
-                        .map_err(|_| Refusal::Refused)?;
+                        .map_err(|_| Refusal::Unavailable)?;
                 }
                 rows
             }
@@ -1188,7 +1189,7 @@ impl Snapshot {
         if let Some((directory, reader)) = &inputs {
             directory
                 .apply_references(&plan, *reader, &mut world, labels)
-                .map_err(|_| Refusal::Refused)?;
+                .map_err(|_| Refusal::Unavailable)?;
         }
         Ok(world)
     }

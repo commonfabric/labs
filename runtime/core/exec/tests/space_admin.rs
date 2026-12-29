@@ -2005,7 +2005,7 @@ fn an_owner_cannot_replay_a_save_after_the_sender_loses_the_owner_role() {
     assert_eq!(report.outcomes.len(), 1);
     assert_eq!(
         report.outcomes[0].1,
-        EventOutcome::Refused(RefusalReason::class(ReasonClass::Role(Role::Owner)))
+        EventOutcome::Refused(RefusalReason::from(ReasonClass::Role(Role::Owner)))
     );
     assert_eq!(s.source(OTHER, LINEAGE).unwrap().0.revision, 1);
 }
@@ -2097,7 +2097,7 @@ fn rehearsals_use_retained_rows_private_effects_and_replay_only_inputs() {
             Replay::Event(store, event) => {
                 assert_eq!(main_value(store), Value::Int(20));
                 assert_eq!(event.target, b"edit");
-                Ok(EventOutcome::Refused(RefusalReason::class(
+                Ok(EventOutcome::Refused(RefusalReason::from(
                     ReasonClass::Guard,
                 )))
             }

@@ -1175,7 +1175,7 @@ fn a_saved_plan_with_an_unused_input_types_locally_only_when_the_input_has_a_pub
         }]>>"#,
     ] {
         assert!(
-            matches!(submit_with_kept_counter(ty), Err(Refusal::Refused)),
+            matches!(submit_with_kept_counter(ty), Err(Refusal::Unavailable)),
             "{ty}"
         );
     }

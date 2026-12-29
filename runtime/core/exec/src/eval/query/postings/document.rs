@@ -273,7 +273,7 @@ impl<'a> RowRun<'a> {
         let session = cfc::Session::authenticated(
             "".into(),
             public,
-            cfc::Access::default().clearances(0, Default::default()).0,
+            cfc::Stored::default().clearances(0, Default::default()).0,
             vec![],
             vec![],
             0,
@@ -312,7 +312,7 @@ impl<'a> RowRun<'a> {
         self.budget = self.budget.saturating_sub(run.fuel_used);
         self.reads
             .extend(run.observations.fields.keys().map(|(_, field)| *field));
-        run.result.map_err(|_| Refusal::Refused)
+        run.result.map_err(|_| Refusal::Unavailable)
     }
 
     fn constant(&self, id: ConstantId) -> Result<Value, Refusal> {

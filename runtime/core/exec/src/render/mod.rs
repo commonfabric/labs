@@ -91,7 +91,7 @@ pub enum Change {
     },
     Refused {
         event: Option<Vec<u8>>,
-        reason: commonfabric_core_store::schema::outcome::Reason,
+        reason: commonfabric_core_store::schema::outcome::ReceivedReason,
     },
     /// The server ended the subscription. Its reply gives the reason.
     Ended {

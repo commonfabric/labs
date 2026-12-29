@@ -34,7 +34,7 @@ impl Shares {
         Ok(Self {
             shared: shared.clone(),
             rows: vec![0],
-            readers: [(readers.map_err(|_| Refusal::Refused)?, 0)].into(),
+            readers: [(readers?, 0)].into(),
             labels: BTreeMap::new(),
         })
     }
@@ -52,7 +52,7 @@ impl Shares {
                 let label = cfc::observe(labels, &self.shared, existence)?;
                 let next = self.readers.len();
                 let readers = labels.readers(label.class_id());
-                let group = self.readers.entry(readers.map_err(|_| Refusal::Refused)?);
+                let group = self.readers.entry(readers?);
                 let group = *group.or_insert(next);
                 self.labels.insert(existence.class_id(), group);
                 self.rows.resize(self.readers.len(), 0);
@@ -112,7 +112,9 @@ impl Evaluator<'_> {
         let list = list.filter(|(key, _)| self.in_scope(key));
         let mut shares = Shares::new(&shared, read.labels)?;
         let mut list = list
-            .map(|(key, row)| Ok((shares.add(&row.existence, read.labels)?, key, row)))
+            .map(|(key, row)| {
+                Ok::<_, Refusal>((shares.add(&row.existence, read.labels)?, key, row))
+            })
             .collect::<Result<Vec<_>, _>>()?;
         list.sort_by_key(|(group, ..)| *group != 0);
         let all = budget.saturating_mul(rows);
@@ -152,7 +154,7 @@ impl<'a> Read<'a, '_> {
             if let Operator::Project { arguments, .. } = operator {
                 guarded = self.append_arguments(&mut values, arguments, &params)?;
             }
-            Ok(Step {
+            Ok::<_, Refusal>(Step {
                 operator,
                 arguments: values,
                 guarded,

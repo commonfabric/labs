@@ -1202,7 +1202,7 @@ impl<'a> Sequencer<'a> {
             {
                 overlay
                     .commit_decision
-                    .refuse(RefusalReason::class(ReasonClass::Budget));
+                    .refuse(RefusalReason::from(ReasonClass::Budget));
             }
             let verdict = decide(&event, &view, &overlay, &mut options.check)?;
             if let Some(reason) = verdict {
@@ -1219,7 +1219,7 @@ impl<'a> Sequencer<'a> {
                     eprintln!("Refused event with a row that its table cannot hold: {unfit}");
                 }
                 let class = ReasonClass::Unsupported(Unsupported::Tables);
-                overlay.commit_decision.refuse(RefusalReason::class(class));
+                overlay.commit_decision.refuse(RefusalReason::from(class));
             }
             // The last event is always discarded on overflow. A singleton
             // bulk event therefore never copies its rows for recovery.
@@ -1381,7 +1381,7 @@ fn decide(
     }
     for &(relation, id, expected) in &overlay.version_guards {
         if !view.matches_guard(relation, &id, expected)? {
-            return Ok(Some(RefusalReason::class(ReasonClass::Guard)));
+            return Ok(Some(RefusalReason::from(ReasonClass::Guard)));
         }
     }
     if view.base.snapshot().holds_foreign_file(
@@ -1391,7 +1391,7 @@ fn decide(
             .map(|(relation, row)| (*relation, row)),
         overlay.owned.iter().map(|write| &write.value.value),
     )? {
-        return Ok(Some(RefusalReason::class(ReasonClass::Unsupported(
+        return Ok(Some(RefusalReason::from(ReasonClass::Unsupported(
             Unsupported::File,
         ))));
     }

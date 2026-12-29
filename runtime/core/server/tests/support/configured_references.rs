@@ -339,7 +339,7 @@ async fn a_chat_stays_readable_when_a_bound_team_is_removed() {
     room.remove(blues).await;
     assert_eq!(room.page(&["one", "Blues"]).await, [1, 0]);
     assert_eq!(room.export("names", &["one"]).await, [1]);
-    assert_eq!(room.try_open("one").await, Some(ReasonClass::Policy));
+    assert_eq!(room.try_open("one").await, Some(ReasonClass::NotFound));
     room.offer(first, "two", false).await;
     tab.follow("the chat", vec!["two", "Reds"]).await;
     let texts = ["one", "two", "Reds", "Blues"];
@@ -583,7 +583,7 @@ async fn an_offer_of_a_pattern_that_the_source_no_longer_has_gives_nothing() {
     let without = changed(&own.source, &[(OWN_OFFERS, NO_OFFERS)]);
     own.save(&without).await;
     assert_eq!(own.room.page(&["one", "Reds"]).await, [1, 0]);
-    assert_eq!(own.room.try_open("one").await, Some(ReasonClass::Policy));
+    assert_eq!(own.room.try_open("one").await, Some(ReasonClass::NotFound));
 }
 
 /// A chat on an earlier plan changes a row that has a field from the installed one,

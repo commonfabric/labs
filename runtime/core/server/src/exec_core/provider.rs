@@ -663,7 +663,7 @@ impl<'a> Provider<'a> {
                     .insert(instance, hash)
                     .is_some_and(|old| old != hash)
             {
-                return Err(Refusal::Refused);
+                return Err(Refusal::Unavailable);
             }
         }
         Ok(bindings)
@@ -673,11 +673,12 @@ impl<'a> Provider<'a> {
         let sub = self.plan.sub_plans.get(&id).ok_or(Refusal::InvalidInput)?;
         let hash = match sub.target {
             SubPlanTarget::Plan { hash } => hash,
-            SubPlanTarget::Reference { interface } => {
-                self.assets.provider(interface).ok_or(Refusal::Refused)?
-            }
+            SubPlanTarget::Reference { interface } => self
+                .assets
+                .provider(interface)
+                .ok_or(Refusal::Unavailable)?,
         };
-        self.assets.entries.get(&hash).ok_or(Refusal::Refused)?;
+        self.assets.entries.get(&hash).ok_or(Refusal::Unavailable)?;
         Ok(hash)
     }
 
@@ -706,7 +707,7 @@ impl<'a> Provider<'a> {
                     .provides
                     .contains_key(&interface)
                 {
-                    return Err(Refusal::Refused);
+                    return Err(Refusal::Unavailable);
                 }
                 (sub_plan, hash, &reference.label)
             }
@@ -718,7 +719,7 @@ impl<'a> Provider<'a> {
                     .members
                     .get(&(interface, row.id, *instance))
                     .cloned()
-                    .ok_or(Refusal::Refused);
+                    .ok_or(Refusal::Unavailable);
             }
             _ => return Err(Refusal::InvalidInput),
         };
@@ -760,10 +761,10 @@ impl QueryBindings for Provider<'_> {
         if !params.is_empty() {
             return Err(Refusal::InvalidInput);
         }
-        self.inputs.get(&input).cloned().ok_or(Refusal::Refused)
+        self.inputs.get(&input).cloned().ok_or(Refusal::Unavailable)
     }
     fn collection_point(&self, _: &FieldUse, _: &Datum) -> Result<QueryOutput, Refusal> {
-        Err(Refusal::Refused)
+        Err(Refusal::Unavailable)
     }
     fn project(&self, operator: &Operator, rows: &[OutputRow]) -> Result<QueryOutput, Refusal> {
         let rows = rows

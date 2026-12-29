@@ -8,7 +8,8 @@ use commonfabric_core_exec::{
     eval::{EvalCounters, EventOrigin, QueryOutput},
     runtime::{Destination, Run, WritePolicy, collaborative::TextState},
 };
-use commonfabric_core_kernel::{LabelDictionary, MemoPosition};
+use commonfabric_core_kernel::{Clearance, Label, LabelDictionary, MemoPosition};
+use commonfabric_core_store::schema::outcome::Disposition;
 use commonfabric_core_verify::upgrade::Arguments;
 
 mod members;
@@ -692,11 +693,64 @@ impl Frame {
         event: Datum,
         ingress: u64,
     ) -> HostResult<Run> {
+        self.with_handler(
+            decl,
+            identity,
+            labels,
+            handler,
+            event,
+            |eval, args, labels| {
+                checked(eval.run_handler(handler, args, ingress, labels, 16_777_216))
+            },
+        )
+        .map_err(|error| format!("Cannot run handler: {error:?}"))?
+    }
+
+    /// The forwarding handler and its receiver answer the same person. Keep
+    /// the receiver's observation with any detail that person may see.
+    pub(crate) fn invoke(
+        &self,
+        decl: &Declaration,
+        identity: &SpaceIdentity,
+        labels: &mut LabelDictionary,
+        handler: HandlerId,
+        event: Datum,
+        ingress: u64,
+        viewer: &Clearance,
+    ) -> Result<(Run, Disposition), (Disposition, Option<Label>)> {
+        let (execution, observation) = self
+            .with_handler(
+                decl,
+                identity,
+                labels,
+                handler,
+                event,
+                |eval, args, labels| {
+                    eval.invoke_labeled(handler, args, ingress, labels, 16_777_216, viewer)
+                },
+            )
+            .map_err(|error| (error, None))?;
+        execution.map_err(|error| (error, observation))
+    }
+
+    fn with_handler<R>(
+        &self,
+        decl: &Declaration,
+        identity: &SpaceIdentity,
+        labels: &mut LabelDictionary,
+        handler: HandlerId,
+        event: Datum,
+        execute: impl FnOnce(&Evaluator<'_>, Vec<Datum>, &mut LabelDictionary) -> R,
+    ) -> Result<R, Disposition> {
         if self.read_only || self.hash != decl.plan.hash() {
-            return Err("Plan changed".into());
+            return Err(Disposition::PlanChanged);
         }
-        let plan = decl.plan.executable();
-        let def = plan.handlers.get(&handler).ok_or("Missing handler")?;
+        let def = decl
+            .plan
+            .executable()
+            .handlers
+            .get(&handler)
+            .ok_or(Disposition::PlanChanged)?;
         let bindings = Default::default();
         let authority = Default::default();
         let mut eval = Evaluator::new(
@@ -713,10 +767,11 @@ impl Frame {
             args.push(if let Some(v) = self.arguments.get(&input) {
                 v.clone()
             } else {
-                checked(eval.input(input, labels)).map_err(|e| format!("Input {input:?}: {e}"))?
+                eval.input(input, labels)
+                    .map_err(|error| error.disposition())?
             });
         }
-        checked(eval.run_handler(handler, args, ingress, labels, 16_777_216))
+        Ok(execute(&eval, args, labels))
     }
 
     pub fn read_view(
@@ -1159,7 +1214,7 @@ impl State {
     }
 }
 mod capture;
-pub use capture::Captured;
+pub use capture::{CaptureError, Captured};
 mod review;
 pub use review::{Challenge, Confirmation};
 mod setter;
@@ -1173,27 +1228,33 @@ pub(crate) fn mapped_edit(
     labels: &mut LabelDictionary,
     input: InputId,
     (base, changes): (u64, Vec<commonfabric_core_ir::collaborative::Change>),
-) -> Result<(Run, u64), crate::protocol::ReasonClass> {
-    use crate::protocol::ReasonClass;
+) -> Result<(Run, u64), Disposition> {
+    use commonfabric_core_store::schema::outcome::Reason;
+    let refused = |reason| Disposition::Refused { reason };
     use commonfabric_core_exec::runtime::collaborative::TextWrite;
     use commonfabric_core_ir::collaborative::Edit;
     let world = evaluator.world;
-    let address = world.inputs.get(&input).ok_or(ReasonClass::NotFound)?;
+    let address = world
+        .inputs
+        .get(&input)
+        .ok_or(refused(Reason::not_found()))?;
     let Value::Text(previous) = &*world.rows[&address.0].fields[&address.1].value else {
-        return Err(ReasonClass::Invalid);
+        return Err(refused(Reason::invalid()));
     };
-    let history = world.text.get(address).ok_or(ReasonClass::Invalid)?;
+    let history = world.text.get(address).ok_or(refused(Reason::invalid()))?;
     let prior = history.since(base).map_err(|error| match error {
-        commonfabric_core_ir::collaborative::Error::Stale => ReasonClass::Expired,
-        _ => ReasonClass::Invalid,
+        commonfabric_core_ir::collaborative::Error::Stale => refused(Reason::expired()),
+        _ => refused(Reason::invalid()),
     })?;
     let units = previous.to_utf16();
     let len = prior.first().map_or(units.len() as u32, Edit::input_len);
     let edit = Edit::new(len, changes)
         .and_then(|e| prior.iter().try_fold(e, |e, p| e.map(p, false)))
-        .map_err(|_| ReasonClass::Invalid)?;
-    let next = Text::from_utf16(&edit.apply(&units).map_err(|_| ReasonClass::Invalid)?);
-    let mut run = evaluator.text_run(input, next, labels)?;
+        .map_err(|_| refused(Reason::invalid()))?;
+    let next = Text::from_utf16(&edit.apply(&units).map_err(|_| refused(Reason::invalid()))?);
+    let mut run = evaluator
+        .text_run(input, next, labels)
+        .map_err(commonfabric_core_exec::Refusal::disposition)?;
     run.changes[0].text = Some(TextWrite::Edit(edit));
     Ok((run, history.version() + 1))
 }

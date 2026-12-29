@@ -243,20 +243,17 @@ fn reviewed_writers_stamp_each_change_and_owner_erasure_without_impersonation() 
             // their writer, and replacing old evidence needs a resolved floor.
             let post_only = authored_plan(&[POST]);
             for (writers, expected) in [
-                (None, Cause::Policy),
+                (None, Some(Cause::Policy)),
                 (
                     Some(Confidentiality {
                         clauses: Default::default(),
                     }),
-                    Cause::Policy,
+                    Some(Cause::Policy),
                 ),
-                (
-                    post_only.policies[&POLICY].authorized_writers.clone(),
-                    Cause::Policy,
-                ),
+                (post_only.policies[&POLICY].authorized_writers.clone(), None),
                 (
                     plan.policies[&POLICY].authorized_writers.clone(),
-                    Cause::Integrity,
+                    Some(Cause::Integrity),
                 ),
             ] {
                 let mut variant = plan.clone();
@@ -266,7 +263,7 @@ fn reviewed_writers_stamp_each_change_and_owner_erasure_without_impersonation() 
                     .unwrap()
                     .authorized_writers = writers;
                 let mut image = world.clone();
-                if expected == Cause::Integrity {
+                if expected == Some(Cause::Integrity) {
                     if handler == EDIT {
                         continue;
                     }
@@ -282,8 +279,8 @@ fn reviewed_writers_stamp_each_change_and_owner_erasure_without_impersonation() 
                     evaluator.origin = EventOrigin::Session;
                     evaluator.handler(handler, args.clone(), 1, &mut labels, 65536)
                 });
-                assert_eq!(result, Err(Refusal::Refused));
-                assert_eq!(cause, Some(expected));
+                assert_eq!(result, Err(Refusal::Unavailable));
+                assert_eq!(cause, expected);
             }
         }
         let (result, why) = diagnose(|| {
@@ -294,8 +291,8 @@ fn reviewed_writers_stamp_each_change_and_owner_erasure_without_impersonation() 
             evaluator.handler(handler, args, 1, &mut labels, 65536)
         });
         if !allowed {
-            assert_eq!(result, Err(Refusal::Refused));
-            assert_eq!(why, Some(Cause::Policy));
+            assert!(matches!(result, Err(Refusal::Denied(_))));
+            assert_eq!(why, None);
             continue;
         }
         let edits = result.unwrap();
@@ -543,9 +540,9 @@ fn a_field_that_accepts_a_delegate_also_accepts_its_principal() {
     // Without the recorded claim, the delegate's write cannot show who made it.
     assert_eq!(
         write(&either, (EventOrigin::Delegate, None), &[]),
-        Err(Refusal::Refused)
+        Err(Refusal::Unavailable)
     );
-    assert_eq!(write(&direct, delegate, &[]), Err(Refusal::Refused));
+    assert_eq!(write(&direct, delegate, &[]), Err(Refusal::Unavailable));
     // A rule passes on either claim and adds none.
     let rule = (EventOrigin::Engine, None);
     let written = [written_for("requester")];
@@ -553,8 +550,8 @@ fn a_field_that_accepts_a_delegate_also_accepts_its_principal() {
         write(&either, rule, &written).unwrap(),
         [written.to_vec(), written.to_vec()]
     );
-    assert_eq!(write(&direct, rule, &written), Err(Refusal::Refused));
-    assert_eq!(write(&either, rule, &[]), Err(Refusal::Refused));
+    assert_eq!(write(&direct, rule, &written), Err(Refusal::Unavailable));
+    assert_eq!(write(&either, rule, &[]), Err(Refusal::Unavailable));
 }
 
 #[test]
@@ -639,7 +636,11 @@ fn a_pattern_reads_whom_a_text_was_written_for_and_can_require_it() {
                 |_, text, _| text,
             );
             if require && !found {
-                assert_eq!(result.err(), Some(Refusal::Refused), "{kind} {evidence:?}");
+                assert_eq!(
+                    result.err(),
+                    Some(Refusal::Unavailable),
+                    "{kind} {evidence:?}"
+                );
                 continue;
             }
             let (_, world, labels) = result.unwrap();
@@ -762,7 +763,7 @@ fn an_event_no_session_sent_cannot_meet_a_required_authorship_it_lacks() {
     for authors in [vec![], vec![author("other")]] {
         assert_eq!(
             create_and_edit(&plan, EventOrigin::Engine, &authors),
-            Err(Refusal::Refused)
+            Err(Refusal::Unavailable)
         );
     }
     create_and_edit(&plan, EventOrigin::Engine, &[author("requester")]).unwrap();

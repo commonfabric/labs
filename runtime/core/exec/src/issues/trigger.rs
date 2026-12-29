@@ -53,7 +53,8 @@ pub enum Failure {
     Offer,
     /// An input has no value for another reason (VIEW-79).
     Input(UnavailableReason),
-    Refused(Refusal),
+    Refused(&'static str),
+    Fault(crate::Internal),
 }
 
 impl std::fmt::Display for Failure {
@@ -71,18 +72,30 @@ impl std::fmt::Display for Failure {
                 UnavailableReason::Obsolete => "it read an input whose source was retired",
                 _ => "it read an input that was refused",
             }),
-            Self::Refused(refusal) => f.write_str(match refusal {
-                // `Clearance` covers a value that the principal may not read.
-                Refusal::Refused => "it could not compute a value that it needs",
-                Refusal::InvalidInput => "its input does not have the declared type",
-                Refusal::Limit => "it reached a limit",
-                Refusal::Missing => "it read something that does not exist",
-            }),
+            Self::Refused(message) => f.write_str(message),
+            Self::Fault(_) => f.write_str("the server could not run the query"),
         }
     }
 }
 
 impl Failure {
+    fn refused(refusal: Refusal) -> Self {
+        Self::Refused(match refusal {
+            // `Clearance` covers a value that the principal may not read.
+            Refusal::Unavailable | Refusal::Handler => "it could not compute a value that it needs",
+            Refusal::Fault(cause) => {
+                eprintln!("Cannot run the trigger query: {cause:?}");
+                return Self::Fault(cause);
+            }
+            Refusal::Evidence => "an input lacks the required evidence",
+            Refusal::Unsupported => "the query needs an unsupported operation",
+            Refusal::Denied(_) => "a label does not allow the query",
+            Refusal::InvalidInput => "its input does not have the declared type",
+            Refusal::Limit => "it reached a limit",
+            Refusal::Missing => "it read something that does not exist",
+        })
+    }
+
     fn new(refusal: Refusal, counts: &EvalCounters) -> Self {
         if let Some((limit, value)) = counts.limit {
             Self::Bound(limit, value)
@@ -98,7 +111,7 @@ impl Failure {
                 Reason::Obsolete { .. } => Self::Input(UnavailableReason::Obsolete),
             }
         } else {
-            Self::Refused(refusal)
+            Self::refused(refusal)
         }
     }
 }
@@ -143,10 +156,10 @@ pub fn trigger(
     let take = |sent: &mut Sent, read: &TimedLabel, labels: &mut LabelDictionary| {
         let events = candidates.events.take().into_iter();
         let events = events.map(|(marker, (owner, mut value))| {
-            types::event(plan, argument, &mut value, labels).map_err(Failure::Refused)?;
+            types::event(plan, argument, &mut value, labels).map_err(Failure::refused)?;
             value.label = crate::outbox::native::disclosure(&value, labels)
                 .and_then(|label| labels.join_ids(read, &label).ok())
-                .ok_or(Failure::Refused(Refusal::Refused))?;
+                .ok_or(Failure::refused(Refusal::Unavailable))?;
             Ok(Event {
                 marker,
                 owner,

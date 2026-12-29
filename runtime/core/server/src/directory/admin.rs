@@ -22,6 +22,18 @@ use commonfabric_core_store::{
 };
 use std::collections::BTreeMap;
 
+pub(super) fn check_bound(
+    floor: Option<&commonfabric_core_kernel::Label>,
+    destination: &commonfabric_core_kernel::Label,
+) -> Result<()> {
+    if let Some(reason) = crate::protocol::Reason::check_bound(floor, destination)
+        .map_err(commonfabric_core_store::labels::Error::from)?
+    {
+        return Err(AdminError::Denied(reason));
+    }
+    Ok(())
+}
+
 type Result<T> = std::result::Result<T, AdminError>;
 fn invalid() -> AdminError {
     ReasonClass::Invalid.into()
@@ -94,8 +106,7 @@ impl Live {
         {
             let get = |id| record.get(&id).ok_or_else(invalid);
             let label = number(get(2)?)?;
-            let classes = commonfabric_core_store::labels::LabelStore::open(self.core.store())
-                .map_err(|_| invalid())?;
+            let classes = commonfabric_core_store::labels::LabelStore::open(self.core.store())?;
             // An unknown class and one that the caller may not read have the
             // same answer.
             if !classes.class_shape(label).is_some_and(|shape| {
@@ -103,7 +114,7 @@ impl Live {
                     && shape.exchange_units().is_empty()
                     && crate::describe::clearance(peer.session.principal, &classes).allows(shape)
             }) {
-                return Err(ReasonClass::Policy.into());
+                return Err(ReasonClass::NotFound.into());
             }
             match get(1)? {
                 Value::Ref(row) if record.len() == 6 => {
@@ -215,12 +226,7 @@ impl Live {
             let (_, target) = self
                 .visible_instance(peer, Id::from_bytes(fixed(first)?), None)
                 .ok_or(ReasonClass::NotFound)?;
-            if floor
-                .as_ref()
-                .is_some_and(|l| !commonfabric_core_kernel::can_write(l, &target))
-            {
-                return Err(ReasonClass::Policy.into());
-            }
+            check_bound(floor.as_ref(), &target)?;
         }
         if let Some(id) = branch {
             let view = self.branch(peer, id).ok_or(ReasonClass::NotFound)?;
@@ -313,8 +319,8 @@ impl Live {
                 if *root && !peer.access(self).is_some_and(|r| r.is_owner()) {
                     return Err(peer.missing_role(self, Role::Owner).into());
                 }
-                if *root && floor.is_some() {
-                    return Err(ReasonClass::Policy.into());
+                if *root {
+                    check_bound(floor.as_ref(), &Default::default())?;
                 }
                 let lineage = LineageId(fixed(first)?);
                 let (hash, plan) = self.core.creation_plan(actor, lineage)?;

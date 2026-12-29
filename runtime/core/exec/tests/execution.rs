@@ -20,9 +20,9 @@ use commonfabric_core_reference::plan_exec::{
     self as oracle, Environment, LibraryOp, interpret, interpret_query,
 };
 
-fn ended_session() -> commonfabric_core_store::schema::outcome::Reason {
-    use commonfabric_core_store::schema::outcome::{Reason, ReasonClass};
-    Reason::new(ReasonClass::ENDED)
+fn ended_session() -> commonfabric_core_store::schema::outcome::ReceivedReason {
+    use commonfabric_core_store::schema::outcome::Reason;
+    Reason::session(commonfabric_core_store::schema::outcome::SessionReason::Ended).into()
 }
 
 fn refusal_outcome() -> Outcome {
@@ -461,7 +461,7 @@ fn withheld_group_contributions_produce_the_same_refusal() {
             65_536,
             &mut EvalCounters::default(),
         );
-        assert!(matches!(result, Err(Refusal::Refused)));
+        assert!(matches!(result, Err(Refusal::Denied(_))));
     }
 }
 
@@ -583,7 +583,7 @@ fn a_group_has_the_labels_of_the_values_in_its_key() {
             Evaluator::new(&verified, &world, &reader, &identity, &bindings, &authority);
         let result = evaluator.query(query, &[], &mut labels, 65_536, &mut Default::default());
         if counts.is_empty() {
-            assert!(matches!(result, Err(Refusal::Refused)), "{authors:?}");
+            assert!(matches!(result, Err(Refusal::Denied(_))), "{authors:?}");
             continue;
         }
         let output = result.unwrap();
@@ -747,9 +747,11 @@ fn branching_on_withheld_data_cannot_expose_outcome_writes_or_fuel() {
                 Value::Record([(KEY.0, Datum::new(Value::Int(secret), hidden.clone()))].into()),
                 labels.public(),
             );
-            assert_eq!(
-                evaluator.handler(HANDLER, vec![event], 1, &mut labels, 256),
-                Err(Refusal::Refused),
+            assert!(
+                matches!(
+                    evaluator.handler(HANDLER, vec![event], 1, &mut labels, 256),
+                    Err(Refusal::Denied(_))
+                ),
                 "variant {variant}"
             );
             assert!(world.rows.is_empty());
@@ -1447,7 +1449,7 @@ fn preview_refuses_an_unreviewed_click_without_consuming_an_ordinal() {
     let instance = hole(&core.tick(0.).unwrap(), 1);
     assert!(matches!(
         core.gesture_with(click(instance), 0., GestureMode::Preview, Ok),
-        Err(Refusal::Refused)
+        Err(Refusal::Unavailable)
     ));
     let event = core.submit(click(instance), 0.).unwrap().event.unwrap();
     assert!(event.id.ends_with(&1u64.to_le_bytes()));
@@ -1758,7 +1760,7 @@ fn reviewed_previews_leave_the_published_cut_and_next_event_unchanged() {
     }
     assert!(matches!(
         core.gesture_with(click(instance), 1000., GestureMode::Preview, Ok),
-        Err(Refusal::Refused)
+        Err(Refusal::Unavailable)
     ));
     let committed = core.submit(click(instance), 2.).unwrap().event.unwrap();
     assert!(committed.id.ends_with(&1u64.to_le_bytes()));
@@ -1848,7 +1850,7 @@ fn check_writer(
     if allowed {
         assert!(!result.unwrap().is_empty());
     } else {
-        assert_eq!(result, Err(Refusal::Refused));
+        assert!(matches!(result, Err(Refusal::Denied(_))));
     }
     assert_eq!(world.rows.len(), 1);
 }
@@ -2415,7 +2417,7 @@ fn public_rows_in_distinct_user_partitions_and_release_time_clearance() {
                         grants: time,
                     },
                     access: &|_| {
-                        Ok(commonfabric_core_exec::cfc::Access {
+                        Ok(commonfabric_core_exec::cfc::Stored {
                             facts: facts.clone(),
                             display: facts.clone(),
                             ..Default::default()
@@ -2695,7 +2697,7 @@ fn point_absence_and_caller_argument_clearance_match_fresh_reads() {
         }
         let access = |id| {
             let facts = if id == 2 { vec![] } else { vec![grant.clone()] };
-            Ok(commonfabric_core_exec::cfc::Access {
+            Ok(commonfabric_core_exec::cfc::Stored {
                 facts: facts.clone(),
                 display: facts,
                 ..Default::default()
@@ -2737,7 +2739,7 @@ fn point_absence_and_caller_argument_clearance_match_fresh_reads() {
             )
             .query(query, &args, &mut labels, 65536, &mut Default::default());
             if id == 2 {
-                assert!(matches!(read, Err(Refusal::Refused)));
+                assert!(matches!(read, Err(Refusal::Denied(_))));
                 assert!(!updates.contains_key(&id));
             } else {
                 let read = read.unwrap();
@@ -2904,7 +2906,7 @@ fn ordinary_lookup_retains_the_source_on_a_miss_and_skip_audits_withheld_rows() 
         let expected = if admitted {
             Ok(1)
         } else {
-            Err(commonfabric_core_exec::Refusal::Refused)
+            Err(commonfabric_core_exec::Refusal::Unavailable)
         };
         assert_eq!(result, expected, "{withheld:?}, {query:?}");
     }
@@ -3042,7 +3044,7 @@ fn guarded_input_exposes_only_the_reason_at_the_verified_path() {
         if guarded {
             assert_eq!(result.unwrap().rows[0].record, pending);
         } else {
-            assert!(matches!(result, Err(Refusal::Refused)));
+            assert!(matches!(result, Err(Refusal::Unavailable)));
         }
     }
 }
@@ -3757,7 +3759,7 @@ fn tick_composed_removes_only_the_expired_child() {
     assert!(at.roots.changes.is_empty() && at.children.is_empty());
     assert!(matches!(
         core.submit(click(expired), 3000.),
-        Err(Refusal::Refused)
+        Err(Refusal::Unavailable)
     ));
     let after = core.tick_composed(3000.).unwrap();
     assert!(after.roots.changes.is_empty());
@@ -3975,7 +3977,7 @@ fn incremental_reconnect_accepts_a_new_sibling_on_the_resumed_session() {
     first.request_id = 1;
     let mut other = first.clone();
     other.session.principal = "other".into();
-    assert_eq!(core.first(other), Err(Refusal::Refused));
+    assert_eq!(core.first(other), Err(Refusal::Unavailable));
     core.first(first).unwrap();
     assert!(core.unsubscribe_session(&[1]).is_err());
     core.unsubscribe_session(&[2]).unwrap();
@@ -4154,7 +4156,7 @@ fn a_new_subscription_cannot_change_sessions_after_the_last_unmount() {
     first.subscription.id = 3;
     first.sequence = 3;
     first.session.id = vec![2];
-    assert_eq!(core.first(first.clone()), Err(Refusal::Refused));
+    assert_eq!(core.first(first.clone()), Err(Refusal::Unavailable));
     core.reconnect();
     core.first(first).unwrap();
 }
@@ -7198,7 +7200,7 @@ mod wishes;
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn t_call_8_missing_removed_and_unreadable_references_have_one_reason() {
-    use commonfabric_core_store::schema::outcome::{Disposition, Reason, ReasonClass};
+    use commonfabric_core_store::schema::outcome::{Disposition, Reason};
     let plan = fixture();
     let verified = verify_plan(&plan).unwrap();
     let mut labels = LabelDictionary::new();
@@ -7234,7 +7236,7 @@ fn t_call_8_missing_removed_and_unreadable_references_have_one_reason() {
             assert_eq!(
                 refusal,
                 Disposition::Refused {
-                    reason: Reason::new(ReasonClass::NotFound)
+                    reason: Reason::not_found()
                 }
             );
         }
@@ -7264,7 +7266,7 @@ fn t_call_8_missing_removed_and_unreadable_references_have_one_reason() {
 fn t_call_17_hides_only_the_confidential_return_and_classifies_exhaustion() {
     use commonfabric_core_store::schema::{
         Value as Stored,
-        outcome::{Detail, Disposition, Limit, Reason, Shown},
+        outcome::{Disposition, Limit, Reason, Shown},
     };
     let mut plan = fixture();
     let mut function = plan.functions[0].clone();
@@ -7321,10 +7323,7 @@ fn t_call_17_hides_only_the_confidential_return_and_classifies_exhaustion() {
     assert_eq!(
         exhausted,
         Disposition::Refused {
-            reason: Reason::detailed(Detail::Limit {
-                limit: Limit::Fuel,
-                value: 0,
-            })
+            reason: Reason::limited(Limit::Fuel, 0)
         }
     );
 }
@@ -7961,7 +7960,7 @@ fn scoped_handles_and_identity_reads_keep_their_labels() {
             .input(InputId(i), labels)
     };
     w.partitions.insert(row.clone(), vec![2]);
-    assert_eq!(input(&w, &mut labels, 0), Err(Refusal::Refused));
+    assert_eq!(input(&w, &mut labels, 0), Err(Refusal::Unavailable));
     w.partitions.insert(row.clone(), vec![1]);
     let mut confidential = |name: &str| {
         labels
@@ -8087,7 +8086,7 @@ fn scoped_handles_and_identity_reads_keep_their_labels() {
     let source = key(&identity, 2);
     w.positions.insert((row, KEY), (source.clone(), KEY));
     w.partitions.insert(source.clone(), vec![1]);
-    assert_eq!(read(&w, &mut labels), Err(Refusal::Refused));
+    assert_eq!(read(&w, &mut labels), Err(Refusal::Unavailable));
     let hidden = labels
         .intern(Label {
             confidentiality: vec![vec![Atom::User("other".into())]],
@@ -8101,7 +8100,7 @@ fn scoped_handles_and_identity_reads_keep_their_labels() {
             fields: [(KEY, Datum::new(Value::Int(2), hidden))].into(),
         },
     );
-    assert_eq!(read(&w, &mut labels), Err(Refusal::Refused));
+    assert_eq!(read(&w, &mut labels), Err(Refusal::Missing));
 }
 
 #[test]
@@ -8230,7 +8229,7 @@ fn overwrite_checks_only_the_declared_integrity_floor() {
         }],
         MemoPosition::default(),
     ));
-    assert_eq!(replace(&data, &mut labels), Err(Refusal::Refused));
+    assert_eq!(replace(&data, &mut labels), Err(Refusal::Unavailable));
 }
 
 #[test]

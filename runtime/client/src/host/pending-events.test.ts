@@ -641,7 +641,7 @@ describe("pending-events", () => {
     await after.settle({
       clientEventId: "01",
       kind: "rejected",
-      reason: { class: "policy" },
+      reason: { class: "label" },
     });
     after.reconnect();
     expect(await sent(after)).toEqual([encodeMessage(events()[2])]);

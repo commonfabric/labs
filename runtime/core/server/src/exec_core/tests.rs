@@ -1772,7 +1772,7 @@ export const Board=pattern((s:PatternState<State>)=>({[UI]:<div><span>{s.title}<
         .collect::<Vec<_>>();
     assert!(
         matches!(&settled[0], Disposition::Refused { reason }
-            if reason.class() == ReasonClass::Policy),
+            if reason.class() == ReasonClass::Unsupported(Unsupported::Instance)),
         "{settled:?}"
     );
     for disposition in &settled[1..] {

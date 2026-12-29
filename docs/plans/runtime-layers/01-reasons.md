@@ -18,31 +18,13 @@ the [guide](../../development/runtime-layers.md) and "What a refusal may say".
 Paths are in `runtime/core/` unless they start with `runtime/`; `event.rs`,
 `demand.rs` and `event/` are in `server/src/directory/application/`.
 
-### Who says `policy`
-
-`Reason::new` in `store/src/schema/outcome.rs` accepts every `ReasonClass`.
-`ReasonClass::Policy` is on about 110 lines of production code.
-
-| What it means | Lines | Where |
-| --- | --- | --- |
-| A label could not be stored, joined or found, or an internal value is missing | 62 | `event.rs` 38, `event/issues.rs` 7, `demand.rs` 6, `event/calls.rs` 4, five other files 7 |
-| **A label or evidence decided** | **21** | `event.rs` 5, `demand.rs` 4, `exec/src/runtime/invocation.rs` 3, `directory/admin.rs` 2, seven other files 7 |
-| Another reason was there and was discarded | 16 | `event/issues.rs` 5, `event.rs` 4, `exec_core.rs` 3, four other files 4 |
-
-Many more arrive through `From<Refusal> for ReasonClass`, which turns `Refused`
-into `Policy`. The engine uses `Refusal::Refused` on 406 lines, and 141 of them
-replace a `KernelFault`, which is a full table or an unknown label and not a
-decision.
-
 ### How a reason reaches the person
 
-| Step | What is lost |
-| --- | --- |
-| A verb that runs in another pattern of the same event (`event.rs`, after `verb_access`) | `.map_err(\|_\| Policy)` discards the inner result, so "Enter a title" is lost |
-| A call into another space (`Answer` in `event/calls.rs`, XSPACE-69) | The text is discarded by design, the class stays |
-| The browser core (`exec/src/client/mod.rs`, `Change::Refused { event, reason }`) | Tag 8 carries the reason of an action. Tag 17 ends a subscription. A refused view uses `ViewRefused` (tag 16) with the subscription number, so its place can show the refusal |
-| `refusalMessage` in `runtime/lib-shell/src/row/mount.ts` | Nothing. It shows a handler's text, and one sentence for each other class |
-| Command line (`cf/src/main.rs`), files (`runtime/fuse/row-mount/vfs.ts`), agent harness (`harness/fabric/src/events.rs`) | Nothing. Each has a list of the classes: exit statuses, error numbers; the model gets class and detail. There is no MCP code |
+A verb in another pattern of the same event returns its disposition to the
+same person. A call into another space carries the reason and the label of
+its detail (XSPACE-69). The browser core carries the reason of an action
+in tag 8 and the number of a refused subscription in tag 16. The shell,
+the command line, files and the agent harness each present the reason.
 
 ### What one refused value ends
 
@@ -70,26 +52,10 @@ read the reference.
 
 ## Target
 
-Only the kernel creates a `Denied` (`kernel/src/denied.rs`), and only a `Denied`
-gives a reason `label`. `check_read`, `check_write` and `check_evidence` of
-`LabelDictionary` answer `Allowed` or `Refused(Denied)`, or a `KernelFault` if
-the kernel cannot decide. Nothing calls them yet. Plan 2 adds the answer
-`Unknown` with the space to ask.
-
-`Refusal` gets `Denied(Denied)` and `Fault(Internal)` in place of `Refused`, and
-is no longer `Copy`. `Internal` is a `KernelFault` or the name of a missing
-part. `From<KernelFault>` replaces the 141 conversions; the other 265 lines need
-reading. A fault becomes `Disposition::Fault`, with its cause in the server's
-log.
-
-`Reason` stays in `store`, which already depends on `kernel`. Each class has one
-constructor. `Reason::label(Denied, Option<LabelDetail>)` consumes the `Denied`.
-Functions that return `Result<_, ReasonClass>` return `Reason`.
-`Reason::restored`, `pub(crate)`, reads one from the log to answer a repeated
-request, never for a new receipt. A client decodes a message into
-`ReceivedReason`, which cannot be put into a receipt.
-
-`policy` becomes `label`.
+Only the kernel creates a `Denied`, and only a `Denied` gives a new refusal
+the reason `label`. A client receives a `ReceivedReason`. The log can restore
+a reason when the caller repeats a request. Plan 2 adds the answer `Unknown`
+with the space to ask.
 
 **What a refusal names.** For a write: the field, the readers that it declares,
 and the limits of the value that do not fit. The two labels are sent only if the
@@ -131,31 +97,6 @@ and `history.rs` (the log has the class of the answer),
 `server/tests/space_admin_wire.rs` (an event that is sent again after a restart
 gets the same reason), `server/tests/delegations.rs`. *A person notices:* the
 same reason when a device repeats an event. +90 −110. Depends on the release.
-
-**3. Only the kernel can say `label`.** Split `Refusal::Refused`, change the
-return types, and convert the last two groups. A stored `PatternRef` that can no
-longer be used becomes `not-found` if its pattern or a bound instance is gone,
-and `invalid` if an input or a contract does not fit (`capture` in
-`compose.rs`). If the server could not read its store for it, that is a fault. A
-verb that runs in another pattern of the same event returns its `Disposition` as
-it is, because it was made for the same person. The test of the declared writers
-(`writer_allowed` in `exec/src/runtime/machine/state.rs`) becomes a fourth check
-of the kernel, so that it gives a `Denied` too. Two results of a handler
-(`exec/src/runtime/invocation.rs`) change as well. A computation that fails in
-it, such as a division by zero or `BigInt("12a")`, ends as `Fault` today, and
-the page shows nothing. It gets the reason `handler`, and the page says that the
-pattern failed. `is_computation` already tells it from a fault of the server. A
-read that is refused (`RunFault::ReadRefused`) says "not found" today, whatever
-the cause. It says `label`, `evidence` or `unsupported`. Only a row that the
-person may not know about stays `not-found`. `Answer`, for a call into another
-space, carries the `Reason` with its label. *Removed:* `From<Refusal> for ReasonClass`,
-`Reason::new`, `RefusalReason::class`, and `cfc::Cause` where `Denied` says the
-same. `cfc::Access` is another type than the kernel's: it is renamed to
-`Stored`, or becomes part of `Read` of plan 4. *Tests:*
-`exec/tests/execution/handler_admission.rs`; `server/tests/engine_verb_routing.rs`
-(the text of an inner `throw` reaches the person, or `Undisclosed` if that text
-is private to somebody else). *A person notices:* "Enter a title". First `exec`,
-then the server. Both depend on 1. +1,150 −1,100.
 
 **4. A write that is refused says why.** `Machine::admit`
 (`exec/src/runtime/machine/state.rs`) has the field and both labels, and fills
@@ -286,9 +227,8 @@ Plan 2 needs 5 before it stores a private field in a shared row.
 ## Stored data and running clients
 
 - The log, the receipts and `error` of a rule's call store the class by name.
-  Read `policy` in the log as `label` without detail. From before 1b it can also
-  stand for `role`, `session` or `unsupported`. 46 assertions in 5 files
-  of `patterns/` expect `.refused("policy")`. They change in 3.
+  A `policy` in the log reads as `label`. Until 1b the log also keeps this
+  name for `role`, `session` and `unsupported`.
 - An open page reads an unknown class as `unavailable`. 6 changes the encoding
   of a view, so the server requires a new name in `Features`
   (`protocol/src/lifecycle.rs`), and open pages have to be loaded again.
@@ -305,7 +245,7 @@ with 1,000 rows, one of them private, the first view, an update and one event.
   not depend on hidden data: `roles_with_references` in `inputs.rs` accepts only
   a roster that everyone may read, and a value that a hidden value chose has
   that limit on every branch. The last test of 5 covers this.
-- After 3, watch the server's count of faults, which were counted as refusals.
+- Watch the count of faults in the log for a missing label or plan.
 
 ## Specification
 

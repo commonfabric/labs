@@ -6,13 +6,13 @@ use std::rc::Rc;
 
 /// Evidence resolved for one viewer at the release position.
 #[derive(Clone, Default, PartialEq, Eq)]
-pub struct Access {
+pub struct Stored {
     pub facts: Vec<Atom>,
     pub display: Vec<Atom>,
     pub required: Vec<IntegrityPattern>,
 }
 
-impl Access {
+impl Stored {
     pub fn clearances(&self, time: u64, position: MemoPosition) -> (Clearance, Clearance) {
         let resolve = |facts: &[Atom]| {
             #[cfg(not(target_arch = "wasm32"))]
@@ -212,7 +212,7 @@ impl Session {
     /// Derives both decisions from the same authenticated grant snapshot.
     pub(crate) fn release(
         &self,
-        access: &Access,
+        access: &Stored,
         time: u64,
         position: MemoPosition,
     ) -> Result<(Self, Clearance), Refusal> {
@@ -296,13 +296,25 @@ pub(crate) fn event_admitted(
     clearance: &Clearance,
     labels: &mut LabelDictionary,
 ) -> Result<(), Refusal> {
-    let result = run.result.as_ref().map_err(|_| Refusal::Refused)?;
-    if !labels
-        .can_access_id(clearance, &run.fuel_label)
-        .map_err(|_| Refusal::Refused)?
-        || !readable(result, clearance, labels).map_err(|_| Refusal::Refused)?
-    {
-        return Err(Cause::Clearance.refused());
+    Refusal::checked(labels.check_read(clearance, &run.fuel_label)?)?;
+    match &run.result {
+        Ok(result) => require_read(result, clearance, labels),
+        Err(error) => {
+            Refusal::checked(labels.check_read(clearance, &error.label)?)?;
+            Err(query_fault(error.fault.clone()))
+        }
+    }
+}
+
+/// Preserves the first decision on the value or one of its children.
+pub(crate) fn require_read(
+    value: &Datum,
+    clearance: &Clearance,
+    labels: &mut LabelDictionary,
+) -> Result<(), Refusal> {
+    Refusal::checked(labels.check_read(clearance, &value.label)?)?;
+    for child in value.children() {
+        require_read(child, clearance, labels)?;
     }
     Ok(())
 }
@@ -311,7 +323,10 @@ pub(crate) fn event_admitted(
 pub(crate) fn query_fault(fault: RunFault) -> Refusal {
     match fault {
         RunFault::FuelExhausted | RunFault::ResourceLimit | RunFault::CallDepth => Refusal::Limit,
-        _ => Refusal::Refused,
+        RunFault::MissingRow => Refusal::Missing,
+        RunFault::FailedAssertion(_) => Refusal::Handler,
+        fault if fault.is_computation() => Refusal::Handler,
+        _ => Refusal::Unavailable,
     }
 }
 
@@ -322,7 +337,7 @@ pub(crate) fn join(
     left: &TimedLabel,
     right: &TimedLabel,
 ) -> Result<TimedLabel, Refusal> {
-    labels.join_ids(left, right).map_err(|_| Refusal::Refused)
+    labels.join_ids(left, right).map_err(Refusal::from)
 }
 
 /// Whether no label within a value restricts a reader. Integrity does not matter.
@@ -339,9 +354,7 @@ pub(crate) fn observe(
     if observation == &labels.public() {
         return Ok(value.clone());
     }
-    labels
-        .observe(value, observation)
-        .map_err(|_| Refusal::Refused)
+    labels.observe(value, observation).map_err(Refusal::from)
 }
 
 /// Adds the label that the plan declares for the place of a value.
@@ -353,9 +366,7 @@ pub(crate) fn declare(
     if declared == &labels.public() {
         return Ok(value.clone());
     }
-    labels
-        .declare(value, declared)
-        .map_err(|_| Refusal::Refused)
+    labels.declare(value, declared).map_err(Refusal::from)
 }
 
 /// The label of a read of a whole collection. The read is refused if the host
@@ -366,7 +377,7 @@ pub(crate) fn membership(
     labels: &mut LabelDictionary,
 ) -> Result<TimedLabel, Refusal> {
     if world.withholds_any(relation) {
-        return Err(Refusal::Refused);
+        return Err(Refusal::Unavailable);
     }
     membership_bound(world, relation, labels)
 }
@@ -379,7 +390,7 @@ pub(crate) fn row_membership(
     labels: &mut LabelDictionary,
 ) -> Result<TimedLabel, Refusal> {
     if world.omitted.contains_key(key) {
-        return Err(Refusal::Refused);
+        return Err(Refusal::Unavailable);
     }
     membership_bound(world, key.relation, labels)
 }
@@ -390,7 +401,10 @@ fn membership_bound(
     relation: ir::RelationId,
     labels: &mut LabelDictionary,
 ) -> Result<TimedLabel, Refusal> {
-    let declared = world.existence.get(&relation).ok_or(Refusal::Refused)?;
+    let declared = world
+        .existence
+        .get(&relation)
+        .ok_or_else(|| Refusal::fault("collection label"))?;
     // RULING-PENDING(LABEL-80)
     let bound = world.existence_ceilings.get(&relation).or_else(|| {
         world
@@ -412,7 +426,10 @@ pub(crate) fn project_field(
     stored: Option<&Datum>,
     labels: &mut LabelDictionary,
 ) -> Result<Datum, Refusal> {
-    let declared = world.field_labels.get(&field).ok_or(Refusal::Refused)?;
+    let declared = world
+        .field_labels
+        .get(&field)
+        .ok_or_else(|| Refusal::fault("field declaration"))?;
     let mut value = stored
         .cloned()
         .unwrap_or_else(|| Datum::new(Value::Undefined, declared.clone()));
@@ -447,15 +464,13 @@ pub(crate) fn project_label(
     labels: &mut LabelDictionary,
 ) -> Result<TimedLabel, Refusal> {
     if let Some(floor) = ty.requires_integrity {
-        let required = world.integrity.get(&floor).ok_or(Refusal::Refused)?;
+        let required = world
+            .integrity
+            .get(&floor)
+            .ok_or_else(|| Refusal::fault("integrity floor"))?;
         // A guard can read the reason even when this check stops the projection.
         labels.note(stored);
-        if !labels
-            .satisfies_integrity_id(required, stored)
-            .map_err(|_| Refusal::Refused)?
-        {
-            return Err(Cause::Integrity.refused());
-        }
+        Refusal::checked(labels.check_evidence(required, stored)?)?;
     }
     declare(labels, stored, declared)
 }
@@ -559,7 +574,7 @@ pub fn lower_atom(atom: ir::PolicyAtom) -> Result<Option<Atom>, Refusal> {
             kind @ (atom_kind::USER | atom_kind::SERVICE | atom_kind::DISPLAYABLE_TO_USER),
             [AtomParameter::Principal { value }],
         ) => {
-            let name = std::str::from_utf8(value.index_key()).map_err(|_| Refusal::Refused)?;
+            let name = std::str::from_utf8(value.index_key()).map_err(|_| Refusal::Unavailable)?;
             match kind {
                 atom_kind::USER => Atom::User(name.into()),
                 atom_kind::SERVICE => Atom::Service(name.into()),
@@ -567,10 +582,10 @@ pub fn lower_atom(atom: ir::PolicyAtom) -> Result<Option<Atom>, Refusal> {
             }
         }
         (atom_kind::EXPIRES, [AtomParameter::Time { ticks }]) => {
-            Atom::Expires((*ticks).try_into().map_err(|_| Refusal::Refused)?)
+            Atom::Expires((*ticks).try_into().map_err(|_| Refusal::Unavailable)?)
         }
         (atom_kind::TTL, [AtomParameter::Int { value }]) => {
-            Atom::Ttl((*value).try_into().map_err(|_| Refusal::Refused)?)
+            Atom::Ttl((*value).try_into().map_err(|_| Refusal::Unavailable)?)
         }
         _ => return Ok(None),
     };
@@ -621,17 +636,17 @@ fn readers(
         let mut alternatives = Vec::new();
         for atom in &clause.alternatives {
             if !atom.guards.is_empty() || !atom.evidence.is_empty() {
-                return Err(Refusal::Refused);
+                return Err(Refusal::Unavailable);
             }
             match (atom.kind, atom.parameters.as_slice()) {
                 (atom_kind::MODULE_POLICY, _) => {
-                    let (plan, space) = source.ok_or(Refusal::Refused)?;
+                    let (plan, space) = source.ok_or(Refusal::Unavailable)?;
                     alternatives.push(exchange::reference(plan, atom, Some(space))?);
                 }
                 (atom_kind::USER, [AtomParameter::Input { input }]) => {
-                    let readers = roles.get(input).ok_or(Refusal::Refused)?;
+                    let readers = roles.get(input).ok_or(Refusal::Unavailable)?;
                     if readers.iter().any(String::is_empty) {
-                        return Err(Refusal::Refused);
+                        return Err(Refusal::Unavailable);
                     }
                     alternatives.extend(readers.iter().cloned().map(Atom::User));
                 }
@@ -643,12 +658,12 @@ fn readers(
                         },
                     ],
                 ) if !principal.is_empty() => alternatives.push(Atom::User(principal.to_owned())),
-                _ => alternatives.push(lower_atom(atom.clone())?.ok_or(Refusal::Refused)?),
+                _ => alternatives.push(lower_atom(atom.clone())?.ok_or(Refusal::Unavailable)?),
             }
         }
         if alternatives.is_empty() {
             if clause.alternatives.is_empty() {
-                return Err(Refusal::Refused);
+                return Err(Refusal::Unavailable);
             }
             alternatives.push(Atom::User(NOBODY.into()));
         }
@@ -667,16 +682,7 @@ pub(crate) fn check_roles(
     labels: &mut LabelDictionary,
 ) -> Result<(), Refusal> {
     let policies = &plan.relations[&relation].policies;
-    let mut require = |label: &TimedLabel| {
-        if labels
-            .can_access_id(clearance, label)
-            .map_err(|_| Refusal::Refused)?
-        {
-            Ok(())
-        } else {
-            Err(Cause::Policy.refused())
-        }
-    };
+    let mut require = |label: &TimedLabel| Refusal::checked(labels.check_read(clearance, label)?);
     if let Some(label) = authority {
         require(label)?;
     }
@@ -691,7 +697,7 @@ pub(crate) fn check_roles(
         require(
             resolved
                 .and_then(|map| map.get(&id))
-                .ok_or(Refusal::Refused)?,
+                .ok_or(Refusal::fault("role policy"))?,
         )?;
     }
     Ok(())
@@ -735,15 +741,19 @@ pub fn resolve(
             }
             clauses.push(alternatives);
         }
-        let mut label = labels
-            .intern(commonfabric_core_kernel::Label {
-                confidentiality: clauses,
-                integrity: vec![],
-            })
-            .map_err(|_| Refusal::Refused)?;
+        let mut label = labels.intern(commonfabric_core_kernel::Label {
+            confidentiality: clauses,
+            integrity: vec![],
+        })?;
         if let Some(class) = policy.bindings.get(&id) {
             if *class != 0 {
-                label = join(labels, &label, classes.get(class).ok_or(Refusal::Refused)?)?;
+                label = join(
+                    labels,
+                    &label,
+                    classes
+                        .get(class)
+                        .ok_or_else(|| Refusal::fault("policy binding"))?,
+                )?;
             }
         } else if def.authorship.is_some()
             || def.represented_principal.is_some()
@@ -771,7 +781,11 @@ pub fn resolve(
     let public = labels.public();
     let get = |id: Option<ir::PolicyId>| match id {
         None => Ok(public.clone()),
-        Some(id) => world.policies.get(&id).cloned().ok_or(Refusal::Refused),
+        Some(id) => world
+            .policies
+            .get(&id)
+            .cloned()
+            .ok_or_else(|| Refusal::fault("declared policy")),
     };
     let write = |id: Option<ir::PolicyId>| -> Result<_, Refusal> {
         Ok(WritePolicy {
@@ -812,7 +826,7 @@ pub fn resolve(
                     world
                         .integrity
                         .get(&requirement)
-                        .ok_or(Refusal::Refused)?
+                        .ok_or(Refusal::Unavailable)?
                         .clone(),
                 );
             }
@@ -889,11 +903,11 @@ mod tests {
         reader
             .parameters
             .push(AtomParameter::Digest { bytes: [7; 32] });
-        assert_eq!(lower_atom(reader.clone()), Err(Refusal::Refused));
+        assert_eq!(lower_atom(reader.clone()), Err(Refusal::Unavailable));
         reader.kind = u32::MAX;
         reader.parameters.remove(0);
-        assert_eq!(lower_atom(reader.clone()), Err(Refusal::Refused));
-        assert_eq!(resolve(reader), Err(Refusal::Refused));
+        assert_eq!(lower_atom(reader.clone()), Err(Refusal::Unavailable));
+        assert_eq!(resolve(reader), Err(Refusal::Unavailable));
     }
 
     /// A role that nobody has closes its clause, and leaves the other
@@ -934,7 +948,7 @@ mod tests {
         assert_eq!(both, [alice, nobody.clone()]);
         // No list, a person without a name, and no alternative at all.
         for clause in [&[4][..], &[3], &[]] {
-            assert_eq!(resolve(&[clause]), Err(Refusal::Refused), "{clause:?}");
+            assert_eq!(resolve(&[clause]), Err(Refusal::Unavailable), "{clause:?}");
         }
         // A session, a grant and a delegation name a person by a DID.
         assert!(commonfabric_core_identity::parse_mldsa65_did(NOBODY).is_err());

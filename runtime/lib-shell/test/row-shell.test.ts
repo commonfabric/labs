@@ -461,10 +461,10 @@ describe("Compiled-row shell", () => {
       "The pattern says: Choose a room",
     );
     expect(refusalMessage({ class: "handler" })).toBe(
-      "The pattern refused this action.",
+      "The pattern could not finish this action.",
     );
-    expect(refusalMessage({ class: "policy" })).toBe(
-      "This action is not allowed by the space’s policy.",
+    expect(refusalMessage({ class: "label" })).toBe(
+      "The label on this data does not allow this action.",
     );
   });
 

@@ -874,9 +874,7 @@ impl World {
         };
         let mut label = crate::cfc::row_membership(self, key, labels)?;
         for part in [&row.existence, declared, &value.label] {
-            label = labels
-                .join_ids(&label, part)
-                .map_err(|_| crate::Refusal::Refused)?;
+            label = labels.join_ids(&label, part)?;
         }
         Ok(Some(label))
     }

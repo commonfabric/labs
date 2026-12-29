@@ -591,5 +591,5 @@ fn an_input_for_a_response_has_its_default_and_changes_no_other_read() {
     );
     // The value of another input is still required, and its label still counts.
     assert_eq!(read(false, &public).err(), Some(Refusal::InvalidInput));
-    assert_eq!(read(true, &bobs).err(), Some(Refusal::Refused));
+    assert!(matches!(read(true, &bobs), Err(Refusal::Denied(_))));
 }

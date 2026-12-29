@@ -583,9 +583,9 @@ fn sends(
 }
 
 impl Transaction<'_, '_> {
-    /// Runs the member calls of `run`, and those that they cause. Returns the
-    /// disposition if a called verb needs an owner or sends a file of another
-    /// space. The evaluator checks each write without a gesture (T-LABEL-38).
+    /// Runs the member calls of `run`, and those that they cause. An inner
+    /// failure retains its detail and observation. A hidden success still
+    /// applies its changes. The evaluator checks each write without a gesture (T-LABEL-38).
     pub fn deliver(
         &self,
         worlds: &mut Worlds,
@@ -594,7 +594,8 @@ impl Transaction<'_, '_> {
         run: Run,
         budget: u64,
         result: &mut EventOverlay,
-    ) -> HostResult<Option<Disposition>> {
+    ) -> HostResult<Delivery> {
+        let mut hidden = false;
         let host = self.host;
         let actor = self.request.session;
         let root = (self.request.target.instance, root);
@@ -608,15 +609,28 @@ impl Transaction<'_, '_> {
             let Change::SendMember(target, interface, _, _) = &entry.change else {
                 continue;
             };
-            let Value::Reference(Reference::Handle(instance)) = *target.value else {
-                return Err("Invalid member handle".into());
+            let stopped = |error: commonfabric_core_exec::Refusal| {
+                let disposition = error.disposition();
+                Delivery::Stopped(
+                    if hidden {
+                        Disposition::Undisclosed
+                    } else {
+                        disposition
+                    },
+                    None,
+                )
             };
-            let plan = host
+            let Value::Reference(Reference::Handle(instance)) = *target.value else {
+                return Ok(stopped(commonfabric_core_exec::Refusal::InvalidInput));
+            };
+            let Some(plan) = host
                 .routes
                 .get(&(hash.0, *interface, instance))
                 .copied()
                 .flatten()
-                .ok_or("Unknown member")?;
+            else {
+                return Ok(stopped(commonfabric_core_exec::Refusal::Missing));
+            };
             let provider = host
                 .assets
                 .installed_plan(plan)
@@ -653,14 +667,24 @@ impl Transaction<'_, '_> {
                 });
             }
             let source = &mut participants.get_mut(&hash).unwrap().projection.dictionary;
-            let (handler, argument) = checked(
-                Member { instance, plan }.resolve_send(&reader, &provider, &entry, source),
-            )?;
+            let (handler, argument) = match (Member { instance, plan })
+                .resolve_send(&reader, &provider, &entry, source)
+            {
+                Ok(arguments) => arguments,
+                Err(error) => return Ok(stopped(error)),
+            };
             let person = role(actor.principal, &host.roots.roles);
             if definition.interface.owner_handlers.contains(&handler) && person != Some(Role::Owner)
             {
                 let class = ReasonClass::missing_role(person, Role::Owner);
-                return Ok(Some(refused(class)));
+                return Ok(Delivery::Stopped(
+                    if hidden {
+                        Disposition::Undisclosed
+                    } else {
+                        refused(class)
+                    },
+                    None,
+                ));
             }
             let mut target = participants.remove(&destination).unwrap();
             let projection = &mut target.projection;
@@ -668,11 +692,14 @@ impl Transaction<'_, '_> {
             let argument = if destination == hash {
                 argument
             } else {
-                checked(transfer(
+                match transfer(
                     &argument,
                     &participants[&hash].projection.dictionary,
                     dictionary,
-                ))?
+                ) {
+                    Ok(argument) => argument,
+                    Err(error) => return Ok(stopped(error)),
+                }
             };
             let (mut session, display) =
                 checked(policy.session(&host.browser(actor), 0, dictionary))?;
@@ -698,15 +725,35 @@ impl Transaction<'_, '_> {
             let handler_def = &definition.handlers[&handler];
             let mut args = vec![argument];
             for &id in handler_def.state.values() {
-                args.push(checked(evaluator.input(id, dictionary))?);
+                match evaluator.input(id, dictionary) {
+                    Ok(input) => args.push(input),
+                    Err(error) => return Ok(stopped(error)),
+                }
             }
-            let next = checked(evaluator.run_handler(
+            let (execution, observation) = evaluator.invoke_labeled(
                 handler,
                 args,
                 self.request.ingress(),
                 dictionary,
                 fuel,
-            ))?;
+                &display,
+            );
+            let next = match execution {
+                Ok((next, disposition)) => {
+                    hidden |= matches!(disposition, Disposition::Undisclosed);
+                    next
+                }
+                Err(disposition) => {
+                    return Ok(Delivery::Stopped(
+                        if hidden {
+                            Disposition::Undisclosed
+                        } else {
+                            disposition
+                        },
+                        if hidden { None } else { observation },
+                    ));
+                }
+            };
             fuel = fuel
                 .checked_sub(next.fuel_used.max(1))
                 .ok_or("Member fuel exhausted")?;
@@ -727,7 +774,14 @@ impl Transaction<'_, '_> {
             if let Some(disposition) =
                 next.refuse_foreign_files(space, definition, &display, dictionary)
             {
-                return Ok(Some(disposition));
+                return Ok(Delivery::Stopped(
+                    if hidden {
+                        Disposition::Undisclosed
+                    } else {
+                        disposition
+                    },
+                    None,
+                ));
             }
             target.edits.apply(world, policy.partition, &next, None)?;
             participants.insert(destination, target);
@@ -739,8 +793,13 @@ impl Transaction<'_, '_> {
                 .edits
                 .persist(self, plan.executable(), &participant.projection, result)?;
         }
-        Ok(None)
+        Ok(Delivery::Applied { hidden })
     }
+}
+
+pub(super) enum Delivery {
+    Applied { hidden: bool },
+    Stopped(Disposition, Option<commonfabric_core_kernel::Label>),
 }
 
 #[cfg(test)]

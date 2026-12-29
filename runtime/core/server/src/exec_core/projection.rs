@@ -999,7 +999,7 @@ impl Read<'_> {
                     self, &evaluator, demand, snapshot, dictionary,
                 ) {
                     Ok(provider) => provider,
-                    Err(_) => return Ok(Err(Refusal::Refused)),
+                    Err(_) => return Ok(Err(Refusal::Unavailable)),
                 };
                 let scoped = provider.scope(evaluator.world);
                 evaluator.world = scoped.as_ref().unwrap_or(evaluator.world);
@@ -1137,7 +1137,7 @@ impl Read<'_> {
                             access,
                             demand.projected_only,
                             demand.project_children,
-                            Refusal::Refused,
+                            Refusal::Unavailable,
                         );
                         // A list can fail for want of rows that are not loaded.
                         if attempt.as_ref().map_or(true, |(output, _)| output.is_err())
@@ -1208,7 +1208,9 @@ impl Read<'_> {
                                 ranges: vec![],
                                 bytes: 0,
                             })
-                            .clone()?
+                            .as_ref()
+                            .map_err(Refusal::withheld)?
+                            .clone()
                     } else {
                         evaluate()?
                     };
@@ -1224,7 +1226,7 @@ impl Read<'_> {
                     // Such a page may also compute the list itself, so it is
                     // not enough to look for the reason in what it gets.
                     if restored.is_err() && !self.list_reasons() {
-                        return Err(Refusal::Refused);
+                        return Err(Refusal::Unavailable);
                     }
                     Ok(restored.map(|output| output.rows))
                 });
@@ -1241,13 +1243,13 @@ impl Read<'_> {
                 }
                 if walk.is_ok() {
                     let Ok(bindings) = provider.dependencies(&result) else {
-                        return Ok(Err(Refusal::Refused));
+                        return Ok(Err(Refusal::Unavailable));
                     };
                     applied = bindings;
                 }
                 Ok(walk)
             })?;
-            if matches!(walk, Err(Refusal::Refused))
+            if matches!(walk, Err(Refusal::Unavailable | Refusal::Denied(_)))
                 && demand.projected_only
                 && counters.clearance_denied
             {
@@ -1256,7 +1258,7 @@ impl Read<'_> {
             // A view that cannot be computed without its wish ends and leaves
             // the others of this session open. A view of an embedded instance
             // returns when the wish does.
-            if matches!(walk, Err(Refusal::Refused))
+            if matches!(walk, Err(Refusal::Unavailable | Refusal::Denied(_)))
                 && counters.refused_wish.is_some_and(|id| {
                     demand.projected_only && demand.wishes.contains(&id)
                         || supplied.get(&id).is_some_and(|value| {
@@ -1278,7 +1280,7 @@ impl Read<'_> {
             }
             if matches!(
                 walk,
-                Err(Refusal::Refused | Refusal::InvalidInput | Refusal::Missing)
+                Err(Refusal::Unavailable | Refusal::InvalidInput | Refusal::Missing)
             ) && ((self.host.has_instances(self.policy.instance) || demand.reads_members)
                 && world.lacks_member()
                 || provider::hides_instance_input(plan, world, session.clearance(), dictionary)?)
@@ -1302,8 +1304,8 @@ impl Read<'_> {
                 return Err(Box::new(UnavailableProjection));
             }
             if let Err(error) = walk {
-                let failure = Failure::new(step, error).at("projection", view_id);
                 let bound = counters.limit.filter(|_| error == Refusal::Limit);
+                let failure = Failure::new(step, error).at("projection", view_id);
                 // Which limit was reached depends on every row given to the
                 // evaluation, and on what its query read from elsewhere, such
                 // as an index or a wish. The label of the query covers that.

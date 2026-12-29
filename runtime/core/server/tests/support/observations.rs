@@ -48,7 +48,7 @@ async fn agent(server: &Server, bounded: bool) -> Socket {
     s
 }
 
-fn receipt(frame: &FrameMessage) -> &call::Outcome {
+fn receipt(frame: &FrameMessage) -> &call::ReceivedOutcome {
     let Outcome::Receipt(o) = &frame.replies[0].kind else {
         panic!("{frame:?}")
     };
@@ -99,7 +99,7 @@ async fn t_ident_16() {
     let mut bounded = agent(&server, true).await;
     let refused = invoke(&mut bounded, title(&app, 10, "publish")).await;
     assert!(
-        matches!(&receipt(&refused).disposition,Disposition::Refused{reason} if reason.class()==ReasonClass::Policy),
+        matches!(&receipt(&refused).disposition,Disposition::Refused{reason} if reason.class()==ReasonClass::Label),
         "{refused:?}"
     );
     assert_eq!(
@@ -716,7 +716,7 @@ async fn t_ident_16_and_life_25_bounded_agent_instance_lifecycle() {
     for request in [bind(24, public.app.1), remove(25, public.app.1)] {
         let denied = invoke(&mut bounded, request).await;
         assert!(
-            matches!(&receipt(&denied).disposition, Disposition::Refused {reason} if reason.class() == ReasonClass::Policy),
+            matches!(&receipt(&denied).disposition, Disposition::Refused {reason} if reason.class() == ReasonClass::Label),
             "{denied:?}"
         );
     }
@@ -813,7 +813,7 @@ async fn t_ident_16_and_life_25_bounded_agent_instance_lifecycle() {
     let denied = invoke(&mut bounded, shared).await;
     assert!(matches!(
         &receipt(&denied).disposition,
-        Disposition::Refused { reason } if reason.class() == ReasonClass::Policy
+        Disposition::Refused { reason } if reason.class() == ReasonClass::Label
     ));
     assert_eq!(ids(&rows(&mut other, target, 12, None).await).len(), 1);
     assert_eq!(

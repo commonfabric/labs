@@ -13,7 +13,6 @@ pub enum Cause {
         template: TemplateId,
         hole: HoleId,
     },
-    Clearance,
     Policy,
     Integrity,
     ChildInput,
@@ -69,6 +68,6 @@ impl Cause {
         if FIRST.get() == Some(None) {
             FIRST.set(Some(Some(self)));
         }
-        Refusal::Refused
+        Refusal::Unavailable
     }
 }

@@ -25,6 +25,7 @@ enum Expected {
     ReturnAfterRead,
     WriteRefused,
     Throw,
+    Computation,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -186,6 +187,37 @@ const run = handler<void, State>((_, s) => { BODY });"#;
         let run = evaluator
             .trace_handler(handler, args.clone(), 1, &mut labels, 65_536)
             .unwrap();
+        use commonfabric_core_store::schema::outcome::{Disposition, ReasonClass};
+        let invoke = |name: &str, labels: &mut LabelDictionary| {
+            let display = session(labels, name, 0);
+            evaluator.invoke(
+                handler,
+                args.clone(),
+                1,
+                labels,
+                65_536,
+                display.clearance(),
+            )
+        };
+        match expected {
+            Throw | Computation => {
+                assert!(
+                    matches!(invoke("alice", &mut labels), Err(Disposition::Refused { reason })
+                    if reason.class() == ReasonClass::Handler)
+                );
+                if private {
+                    assert!(matches!(
+                        invoke("bob", &mut labels),
+                        Err(Disposition::Undisclosed)
+                    ));
+                }
+            }
+            WriteRefused => assert!(
+                matches!(invoke("alice", &mut labels), Err(Disposition::Refused { reason })
+                if reason.class() == ReasonClass::Label)
+            ),
+            _ => {}
+        }
         let admitted = evaluator.run_handler(handler, args, 1, &mut labels, 65_536);
         assert_eq!(
             run.branch_label,
@@ -202,8 +234,12 @@ const run = handler<void, State>((_, s) => { BODY });"#;
                 let count = if let PublicWrites(n) = expected { n } else { 0 };
                 assert_eq!(run.changes.len(), count, "{input:?}");
             }
+            Computation => {
+                assert_eq!(admitted, Err(Refusal::Handler));
+                assert!(run.changes.is_empty());
+            }
             Throw => {
-                assert_eq!(admitted, Err(Refusal::Refused), "{input:?}");
+                assert_eq!(admitted, Err(Refusal::Handler), "{input:?}");
                 assert_eq!(
                     run.result.unwrap_err().fault,
                     RunFault::FailedAssertion("stop".into())
@@ -211,7 +247,7 @@ const run = handler<void, State>((_, s) => { BODY });"#;
                 assert!(run.changes.is_empty());
             }
             WriteRefused => {
-                assert_eq!(admitted, Err(Refusal::Refused), "{input:?}");
+                assert_eq!(admitted, Err(Refusal::Unavailable), "{input:?}");
                 let first = &self.flows[0];
                 let site = InstructionSite {
                     function: FunctionId(first.function),
@@ -612,6 +648,13 @@ export const App = pattern((s: PatternState<State>) => ({
         installed,
     }
     .check_mixed(PublicWrites(1), WriteRefused, ReturnAfterRead);
+}
+
+#[test]
+fn a_computation_failure_belongs_to_the_handler_and_keeps_its_readers() {
+    let handler = Handler::guarded("if (s.secret > 0) { s.visible = Number(BigInt('12a')); }");
+    handler.check(OPEN_ONE, false, Computation);
+    handler.check(OPEN_ONE, true, Computation);
 }
 
 #[test]

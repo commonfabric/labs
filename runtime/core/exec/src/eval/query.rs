@@ -482,13 +482,11 @@ impl Read<'_, '_> {
         let clearance = self.evaluator.session.clearance();
         self.depend(label)?;
         // RULING-PENDING(LABEL-92)
-        if !self
-            .labels
-            .can_access_id(clearance, label)
-            .map_err(|_| Refusal::Refused)?
+        if let commonfabric_core_kernel::Access::Refused(denied) =
+            self.labels.check_read(clearance, label)?
         {
             self.counts.clearance_denied = true;
-            return Err(cfc::Cause::Clearance.refused());
+            return Err(Refusal::Denied(denied));
         }
         Ok(())
     }
@@ -496,15 +494,15 @@ impl Read<'_, '_> {
     /// Reads a value that decides something as a whole, as a key does. Its label is
     /// that of everything in it (LABEL-117).
     fn value(&mut self, value: &Datum) -> Result<(), Refusal> {
-        if !cfc::readable(value, self.evaluator.session.clearance(), self.labels)
-            .map_err(|_| Refusal::Refused)?
+        if let Err(error) =
+            cfc::require_read(value, self.evaluator.session.clearance(), self.labels)
         {
-            self.counts.clearance_denied = true;
-            return Err(cfc::Cause::Clearance.refused());
+            self.counts.clearance_denied = matches!(error, Refusal::Denied(_));
+            return Err(error);
         }
         self.complete(value)?;
         let label = value.joined_label(self.labels);
-        self.observe(&label.map_err(|_| Refusal::Refused)?)
+        self.observe(&label?)
     }
 
     fn query(&mut self, id: QueryId, arguments: &[Datum]) -> Result<GraphOutput, Refusal> {
@@ -583,7 +581,7 @@ impl Read<'_, '_> {
             super::types::check_bound(plan, parameter.ty, &value, None, isolated)?;
             if let Some(reason) = self.evaluator.world.reasons.get(&parameter.id) {
                 if !matches!(*reason.value, Value::Reason(_)) {
-                    return Err(Refusal::Refused);
+                    return Err(Refusal::Unavailable);
                 }
                 self.unavailable.push(Unavailable {
                     parameter: parameter.id,
@@ -647,7 +645,7 @@ impl Read<'_, '_> {
                 };
                 self.counts.waiting = self.unavailable.iter().filter(unguarded).all(waits);
             }
-            return Err(Refusal::Refused);
+            return Err(Refusal::Unavailable);
         }
         Ok((params, mask))
     }
@@ -1229,7 +1227,7 @@ impl Read<'_, '_> {
             let usage = &demand[i];
             if self.evaluator.partial && usage.uses != 0 && self.lacks(node, &lacking) {
                 if i == end {
-                    return Err(Refusal::Refused);
+                    return Err(Refusal::Unavailable);
                 }
                 lacking.insert(i);
                 results.push(vec![self.missing_rows()]);
@@ -1560,7 +1558,7 @@ impl Read<'_, '_> {
                         target.as_ref().map(|d| d.value.as_ref()),
                         self.labels,
                     )
-                    .map_err(|_| Refusal::Refused)?;
+                    .map_err(|_| Refusal::Unavailable)?;
                 self.observe(&list.label)?;
                 let members = list.for_plan(self.evaluator.plan(), node.row_type);
                 self.charge(members.len())?;
@@ -1625,12 +1623,9 @@ impl Read<'_, '_> {
                                 .member_values
                                 .get(&slot)
                                 .or_else(failed)
-                                .ok_or(Refusal::Refused)?;
+                                .ok_or(Refusal::Unavailable)?;
                             let mut value = array.clone();
-                            value.label = self
-                                .labels
-                                .observe(&array.label, mark)
-                                .map_err(|_| Refusal::Refused)?;
+                            value.label = self.labels.observe(&array.label, mark)?;
                             named = value;
                             (*handle, &named, true)
                         }
@@ -1640,7 +1635,7 @@ impl Read<'_, '_> {
                     self.known(array)?;
                     let declaration = &self.evaluator.plan.inputs[input];
                     if !self.meets_integrity(declaration.requires_integrity, array)? {
-                        return Err(Refusal::Refused);
+                        return Err(Refusal::Unavailable);
                     }
                     // The optional discriminator controls whether there can be rows.
                     let array = if matches!(
@@ -2138,7 +2133,7 @@ impl Read<'_, '_> {
                         Some(self.evaluator.world),
                         false,
                     )?;
-                    Ok((row_key(&row.record)?.clone(), row.record.label.clone()))
+                    Ok::<_, Refusal>((row_key(&row.record)?.clone(), row.record.label.clone()))
                 })?;
                 inputs.scans.push((args.len(), Rc::new(keys)));
                 Vec::new()
@@ -2266,7 +2261,7 @@ impl Read<'_, '_> {
         let label = world
             .field_labels
             .get(&(field.relation, field.field))
-            .ok_or(Refusal::Refused)?;
+            .ok_or(Refusal::Unavailable)?;
         self.observe(label)?;
         let mut rows = Vec::new();
         let viewer = self
@@ -2343,14 +2338,14 @@ impl Read<'_, '_> {
     ) -> Result<Rows, Refusal> {
         if skip {
             if !self.evaluator.plan().relations[&relation].allow_skip {
-                return Err(Refusal::Refused);
+                return Err(Refusal::Unavailable);
             }
             self.observe(
                 self.evaluator
                     .world
                     .existence
                     .get(&relation)
-                    .ok_or(Refusal::Refused)?,
+                    .ok_or(Refusal::Unavailable)?,
             )?;
         } else {
             self.existence(relation)?;
@@ -2378,12 +2373,11 @@ impl Read<'_, '_> {
                             &item.record,
                             self.evaluator.session.clearance(),
                             self.labels,
-                        )
-                        .map_err(|_| Refusal::Refused)? =>
+                        )? =>
                     {
                         self.push_row(&mut output, item)?;
                     }
-                    Err(Refusal::Refused) if self.counts.unavailable.is_some() => {
+                    Err(Refusal::Unavailable) if self.counts.unavailable.is_some() => {
                         if self
                             .counts
                             .unavailable
@@ -2392,14 +2386,14 @@ impl Read<'_, '_> {
                         {
                             self.counts.unavailable = None;
                             self.observation = before;
-                            self.evaluator.audit.ok_or(Refusal::Refused)?(key)?;
+                            self.evaluator.audit.ok_or(Refusal::Unavailable)?(key)?;
                         } else {
-                            return Err(Refusal::Refused);
+                            return Err(Refusal::Unavailable);
                         }
                     }
-                    Ok(_) | Err(Refusal::Refused) => {
+                    Ok(_) | Err(Refusal::Unavailable | Refusal::Denied(_)) => {
                         self.observation = before;
-                        self.evaluator.audit.ok_or(Refusal::Refused)?(key)?;
+                        self.evaluator.audit.ok_or(Refusal::Unavailable)?(key)?;
                     }
                     Err(error) => return Err(error),
                 }
@@ -2468,10 +2462,10 @@ impl Read<'_, '_> {
             if self.evaluator.isolated && cfc::lost(self.evaluator.plan(), place, stored) {
                 let slot = (key.relation, *field);
                 let label = self.evaluator.world.field_labels.get(&slot);
-                let mut label = label.ok_or(Refusal::Refused)?.clone();
+                let mut label = label.ok_or(Refusal::Unavailable)?.clone();
                 if let Some(absence) = stored {
                     let joined = self.labels.join_ids(&label, &absence.label);
-                    label = joined.map_err(|_| Refusal::Refused)?;
+                    label = joined?;
                 }
                 fields.insert(
                     field.0,
@@ -2496,7 +2490,7 @@ impl Read<'_, '_> {
                             commonfabric_core_oplib::collections::MAX_DEPTH as u64,
                         ),
                         TraversalError::Fuel => self.out_of_fuel(),
-                        TraversalError::Policy => Refusal::Refused,
+                        TraversalError::Policy => Refusal::Unavailable,
                     }
                 })?;
             self.charge((self.fuel.remaining() - remaining).saturating_sub(1) as usize)?;
@@ -2508,7 +2502,7 @@ impl Read<'_, '_> {
             fields.insert(field.0, value);
         }
         if self.counts.unavailable.is_some() {
-            return Err(Refusal::Refused);
+            return Err(Refusal::Unavailable);
         }
         if let Some(trace) = &mut self.counts.observations {
             for (field, value) in &fields {
@@ -2596,7 +2590,7 @@ impl Read<'_, '_> {
         if self.evaluator.world.reasons.contains_key(&id)
             || !failed && !self.meets_integrity(self.parameter_integrity(declaration)?, value)?
         {
-            return Err(Refusal::Refused);
+            return Err(Refusal::Unavailable);
         }
         Ok(value.clone())
     }
@@ -2638,11 +2632,11 @@ impl Read<'_, '_> {
             .world
             .integrity
             .get(&requirement)
-            .ok_or(Refusal::Refused)?;
+            .ok_or(Refusal::Unavailable)?;
         self.observe(&value.label)?;
         self.labels
             .satisfies_integrity_id(floor, &value.label)
-            .map_err(|_| Refusal::Refused)
+            .map_err(Refusal::from)
     }
 
     fn guarded_integrity(
@@ -2797,9 +2791,9 @@ impl Read<'_, '_> {
             let label = value.joined_label(self.labels);
             self.counts.unavailable = Some(crate::availability::Unavailable {
                 reason: UnavailableReason::Error.into(),
-                label: label.map_err(|_| Refusal::Refused)?,
+                label: label?,
             });
-            return Err(Refusal::Refused);
+            return Err(Refusal::Unavailable);
         }
         Ok(())
     }
@@ -2829,7 +2823,7 @@ impl Read<'_, '_> {
             }
         } else {
             let plan = self.evaluator.plan();
-            let query = &plan.queries[self.queries.last().ok_or(Refusal::Refused)?];
+            let query = &plan.queries[self.queries.last().ok_or(Refusal::Unavailable)?];
             let parameters = &plan.functions[id.0 as usize].body.parameters;
             scoped = self.evaluator.world.clone();
             scoped.reasons.clear();
@@ -2837,28 +2831,28 @@ impl Read<'_, '_> {
                 if !query.guards.iter().any(|g| {
                     g.consumer == id && g.parameter == input.parameter && g.path == input.path
                 }) {
-                    return Err(Refusal::Refused);
+                    return Err(Refusal::Unavailable);
                 }
                 let mut slots = parameters
                     .iter()
                     .enumerate()
                     .filter(|(_, ty)| **ty == input.ty);
-                let (index, _) = slots.next().ok_or(Refusal::Refused)?;
+                let (index, _) = slots.next().ok_or(Refusal::Unavailable)?;
                 if slots.next().is_some()
                     || scoped
                         .reasons
                         .insert(ParameterId(index as u32), input.reason.clone())
                         .is_some()
                 {
-                    return Err(Refusal::Refused);
+                    return Err(Refusal::Unavailable);
                 }
             }
             for reason in scoped.reasons.values() {
-                if !cfc::readable(reason, self.evaluator.session.clearance(), self.labels)
-                    .map_err(|_| Refusal::Refused)?
+                if let Err(error) =
+                    cfc::require_read(reason, self.evaluator.session.clearance(), self.labels)
                 {
-                    self.counts.clearance_denied = true;
-                    return Err(cfc::Cause::Clearance.refused());
+                    self.counts.clearance_denied = matches!(error, Refusal::Denied(_));
+                    return Err(error);
                 }
                 self.observe(&reason.label)?;
             }
@@ -3059,10 +3053,14 @@ impl Read<'_, '_> {
                     .world
                     .cursors
                     .get(token)
-                    .ok_or(Refusal::Refused)?;
+                    .ok_or(Refusal::Unavailable)?;
                 let position =
                     self.window_order(spec, cursor.id, cursor.input_order.clone(), &|field| {
-                        cursor.fields.get(&field).cloned().ok_or(Refusal::Refused)
+                        cursor
+                            .fields
+                            .get(&field)
+                            .cloned()
+                            .ok_or(Refusal::Unavailable)
                     })?;
                 let mut start = 0;
                 let mut end = sorted.len();
@@ -3681,7 +3679,7 @@ impl Evaluator<'_> {
         read.label_failure()?;
         let (_, count) = bounds?;
         if output.rows.len() > count {
-            return Err(Refusal::Refused);
+            return Err(Refusal::Unavailable);
         }
         Ok(Some(output))
     }

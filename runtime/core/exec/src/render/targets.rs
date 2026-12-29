@@ -179,7 +179,7 @@ impl Target {
         let allowed = if names_instance(def, id) {
             // The reference selects a view for this person. Nothing writes it
             // to the document, so whoever may read it may see the view.
-            cfc::readable(&value, display, labels).map_err(|_| Refusal::Refused)?
+            cfc::readable(&value, display, labels)?
         } else {
             cfc::sink_at(
                 sink,

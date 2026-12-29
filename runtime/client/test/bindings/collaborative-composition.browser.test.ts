@@ -202,7 +202,7 @@ describe("collaborative-composition", { ignore: unitOnly }, () => {
         fixture.editor.settle({
           kind: "refused",
           clientEventId: "event1",
-          reason: { class: "policy" },
+          reason: { class: "label" },
           generation: 0n,
         });
       });
@@ -220,7 +220,7 @@ describe("collaborative-composition", { ignore: unitOnly }, () => {
         fixture.editor.settle({
           kind: "refused",
           clientEventId: "event1",
-          reason: { class: "policy" },
+          reason: { class: "label" },
           generation: 0n,
         });
         fixture.input().dispatchEvent(new CompositionEvent("compositionend"));
@@ -326,7 +326,7 @@ describe("collaborative-composition", { ignore: unitOnly }, () => {
         fixture.editor.settle({
           kind: "refused",
           clientEventId: "event1",
-          reason: { class: "policy" },
+          reason: { class: "label" },
           generation: 0n,
         });
         fixture.connection.open = false;

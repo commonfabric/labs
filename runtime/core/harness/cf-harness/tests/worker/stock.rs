@@ -731,7 +731,7 @@ export const Work=pattern((s:PatternState<State>)=>{
     // other writer gets the answer for a request that does not exist (DATA-61).
     for (signer, issuer, open, class) in [
         (3, 4, true, ReasonClass::NotFound),
-        (2, 1, false, ReasonClass::Policy),
+        (2, 1, false, ReasonClass::Label),
     ] {
         let mut denied = if open {
             writes_openly(dir, addr, signer, issuer).await

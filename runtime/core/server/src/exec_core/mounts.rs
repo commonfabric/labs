@@ -946,7 +946,7 @@ fn mount(
         // same holds for any error of such a part.
         _ if looks_up => return Some(()),
         failed => {
-            let error = failed.err().unwrap_or(Refusal::Refused);
+            let error = failed.err().unwrap_or(Refusal::Unavailable);
             *failure = Failure::new("read_view", error);
             return None;
         }

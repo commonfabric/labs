@@ -976,7 +976,7 @@ and a case that shows it:
       ben.sends(tasting.vote, { flavor: "fig" }).refused("handler"),
       ada.sees(tasting.tally, [{ name: "plum", votes: 1 }]),
       wait({ hours: 25 }),
-      ben.sends(tasting.close, {}).refused("policy"),
+      ben.sends(tasting.close, {}).refused("label"),
     ];
   });
   ```

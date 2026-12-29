@@ -644,7 +644,7 @@ pub fn update_rows(
         if class == 0 {
             Ok(public.clone())
         } else {
-            classes.get(&class).cloned().ok_or(Refusal::Refused)
+            classes.get(&class).cloned().ok_or(Refusal::Unavailable)
         }
     };
     for confirmed in rows {
@@ -980,13 +980,13 @@ pub(super) fn decode(
             },
             S::Ref(id),
         ) => {
-            let relation = *references.get(&id).ok_or(Refusal::Refused)?;
+            let relation = *references.get(&id).ok_or(Refusal::Unavailable)?;
             if plan
                 .relations
                 .get(&relation)
                 .is_none_or(|def| def.row_type != *row_type)
             {
-                return Err(Refusal::Refused);
+                return Err(Refusal::Unavailable);
             }
             Value::Reference(Reference::Row(RowKey {
                 relation,
@@ -1003,15 +1003,15 @@ pub(super) fn decode(
             let (RefKind::Writable { field, row_type } | RefKind::FieldRef { field, row_type }) =
                 kind
             else {
-                return Err(Refusal::Refused);
+                return Err(Refusal::Unavailable);
             };
-            let relation = *references.get(&id).ok_or(Refusal::Refused)?;
+            let relation = *references.get(&id).ok_or(Refusal::Unavailable)?;
             if plan
                 .relations
                 .get(&relation)
                 .is_none_or(|def| def.row_type != *row_type)
             {
-                return Err(Refusal::Refused);
+                return Err(Refusal::Unavailable);
             }
             Value::Reference(Reference::Field {
                 row: RowKey {
@@ -1028,7 +1028,7 @@ pub(super) fn decode(
         })?),
         (TypeDef::Record { fields }, S::Record(values)) => {
             let mut record = try_map(values, |(id, value)| {
-                Ok((
+                Ok::<_, Refusal>((
                     id,
                     child(fields.get(&id).ok_or(Refusal::InvalidInput)?.ty, value)?,
                 ))
@@ -1170,7 +1170,7 @@ fn removing_a_target_revalidates_unchanged_references() {
         next.refresh(&confirmed, &[remove])
             .unwrap()
             .decode(&policy, &plan, &mut labels, &classes);
-    assert!(matches!(result, Err(Refusal::Refused)));
+    assert!(matches!(result, Err(Refusal::Unavailable)));
     assert_eq!(next.rows.len(), 2);
 }
 

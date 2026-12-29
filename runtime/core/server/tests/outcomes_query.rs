@@ -219,7 +219,7 @@ fn rejected(outcome: Outcome, class: ReasonClass) {
     assert_eq!(reason.class(), class);
 }
 
-fn committed(outcome: Outcome) -> call::Outcome {
+fn committed(outcome: Outcome) -> call::ReceivedOutcome {
     let Outcome::Receipt(receipt) = outcome else {
         panic!("{outcome:?}")
     };
@@ -323,15 +323,12 @@ async fn wal_rollback_with_a_withheld_result_delivers_only_the_budget_class() {
     assert_eq!(
         receipt.disposition,
         Disposition::Refused {
-            reason: call::Reason::new(ReasonClass::Budget)
+            reason: call::ReceivedReason::plain(ReasonClass::Budget)
         }
     );
     assert_eq!(receipt.observation, None);
-    assert_eq!(&receipt, stored.as_ref());
-    assert_eq!(
-        RefusalReason::CommitPages.disposition(),
-        receipt.disposition
-    );
+    assert_eq!(RefusalReason::CommitPages.disposition(), stored.disposition);
+    assert_eq!(receipt, call::ReceivedOutcome::from(*stored.clone()));
     server.stop().await;
 }
 

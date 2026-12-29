@@ -6,7 +6,7 @@ use commonfabric_core_protocol::{
     statement::{MAX_LIMITS, Statement},
 };
 
-use crate::protocol::{ReasonClass, call};
+use crate::protocol::call;
 
 /// Reads the statement of an event, if it has one. The error is the reason to
 /// refuse a message that the server cannot read.
@@ -15,11 +15,8 @@ pub(crate) fn read(statement: &[u8]) -> Result<Option<Statement>, call::Reason> 
         return Ok(None);
     }
     let read = Statement::decode(statement).map_err(|error| match error {
-        Error::Limit => call::Reason::detailed(call::Detail::Limit {
-            limit: call::Limit::EventBytes,
-            value: MAX_LIMITS as u64,
-        }),
-        _ => call::Reason::new(ReasonClass::Invalid),
+        Error::Limit => call::Reason::limited(call::Limit::EventBytes, MAX_LIMITS as u64),
+        _ => call::Reason::invalid(),
     })?;
     Ok(Some(read))
 }

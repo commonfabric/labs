@@ -420,7 +420,7 @@ fn replay(
         );
     }
     if exhausted {
-        assert_eq!(admitted, Err(Refusal::Refused));
+        assert_eq!(admitted, Err(Refusal::Limit));
         assert_eq!(
             run.result.as_ref().unwrap_err().fault,
             RunFault::FuelExhausted
@@ -468,10 +468,10 @@ fn replay(
             labels.public(),
         );
         let limited = Evaluator::new(&verified, &world, &alice, &identity, &bindings, &authority);
-        assert_eq!(
+        assert!(matches!(
             limited.run_handler(HANDLER, vec![late.clone()], 1, &mut labels, 128),
-            Err(Refusal::Refused)
-        );
+            Err(Refusal::Denied(_))
+        ));
         let private = evaluator
             .run_handler(HANDLER, vec![late], 1, &mut labels, 128)
             .unwrap();

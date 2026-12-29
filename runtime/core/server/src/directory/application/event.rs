@@ -63,6 +63,50 @@ use super::{
     compose::{Effects, Trail},
     layout,
 };
+/// A refusal before an overlay exists, or a completed answer whose
+/// disposition must survive preparation intact.
+#[derive(Clone, Debug)]
+pub(super) enum Unprepared {
+    Refused(ReasonClass),
+    Answer(Disposition),
+}
+
+impl From<call::Reason> for Unprepared {
+    fn from(reason: call::Reason) -> Self {
+        Self::Answer(Disposition::Refused { reason })
+    }
+}
+
+impl From<ReasonClass> for Unprepared {
+    fn from(class: ReasonClass) -> Self {
+        Self::Refused(class)
+    }
+}
+
+impl From<commonfabric_core_exec::Refusal> for Unprepared {
+    fn from(reason: commonfabric_core_exec::Refusal) -> Self {
+        Self::Answer(reason.disposition())
+    }
+}
+
+impl Unprepared {
+    pub(super) fn fault(error: impl std::fmt::Debug) -> Self {
+        eprintln!("Could not prepare an event: {error:?}");
+        Self::Answer(Disposition::Fault)
+    }
+}
+
+impl From<super::pattern::CaptureError> for Unprepared {
+    fn from(error: super::pattern::CaptureError) -> Self {
+        use super::pattern::CaptureError;
+        match error {
+            CaptureError::Gone => Self::Refused(ReasonClass::NotFound),
+            CaptureError::Invalid => Self::Refused(ReasonClass::Invalid),
+            CaptureError::Fault(error) => Self::fault(error),
+        }
+    }
+}
+
 type Prepared = (EventOverlay, Vec<OutboxRequest>, Effects);
 
 /// The most instances of one press that only its tab names and whose fields the
@@ -785,7 +829,7 @@ impl Live {
                         if id != entry.ingress() {
                             return Err("Mismatched invocation".into());
                         }
-                        replies.push(Outcome::Receipt(receipt));
+                        replies.push(Outcome::receipt(*receipt));
                     }
                 }
             }
@@ -914,14 +958,11 @@ impl Live {
         }
         let limit = commonfabric_core_protocol::MAX_SESSION_VALUES;
         if message.session_values.len() > limit {
-            let reason = call::Reason::detailed(call::Detail::Limit {
-                limit: call::Limit::EventBytes,
-                value: limit as u64,
-            });
-            return Ok((self, Some(Outcome::Rejected { reason }), None));
+            let reason = call::Reason::limited(call::Limit::EventBytes, limit as u64);
+            return Ok((self, Some(Outcome::rejected(reason)), None));
         }
         if let Err(reason) = statement::read(&message.statement) {
-            return Ok((self, Some(Outcome::Rejected { reason }), None));
+            return Ok((self, Some(Outcome::rejected(reason)), None));
         }
         let controls = ui.and_then(|_| {
             let id = branch.unwrap_or(0);
@@ -977,7 +1018,7 @@ impl Live {
         if let Some(id) = branch
             && let Some(receipt) = lookup(&self, id)?
         {
-            let mut outcome = Outcome::Receipt(receipt);
+            let mut outcome = Outcome::receipt(*receipt);
             self.application
                 .filter_receipt(self.core.store(), peer, message, &mut outcome)?;
             return Ok((self, Some(outcome), None));
@@ -1202,7 +1243,7 @@ impl Live {
                 else {
                     return Err("Missing invocation receipt".into());
                 };
-                Outcome::Receipt(receipt)
+                Outcome::receipt(*receipt)
             }
             Admission::Refused(_) => return Ok((self, Some(rejected(ReasonClass::Expired)), None)),
             Admission::InFlight { .. } => return Err("Unexpected concurrent admission".into()),
@@ -1293,9 +1334,9 @@ impl Live {
                         &message.arguments,
                     )? {
                         Ok(request) => execution.request = Some(request),
-                        Err(class) => {
+                        Err(reason) => {
                             release(&mut self.application)?;
-                            let outcome = self.before_admission(peer, class);
+                            let outcome = self.before_admission_reason(peer, reason);
                             return Ok((self, Some(outcome), None));
                         }
                     }
@@ -1310,7 +1351,7 @@ impl Live {
                 if let Some(ui) = ui {
                     let Some(label) = ui.supplied(self.core.store(), actor) else {
                         release(&mut self.application)?;
-                        return Ok((self, Some(rejected(ReasonClass::Policy)), None));
+                        return Ok((self, Some(Outcome::Fault), None));
                     };
                     // RULING-PENDING(LABEL-92) The same authenticated session
                     // supplies the arguments and session inputs (CLIENT-53).
@@ -1335,11 +1376,9 @@ impl Live {
                 };
                 if submission_len(queued_len, signed.as_ref()) > limits.max_bytes {
                     release(&mut self.application)?;
-                    let reason = call::Reason::detailed(call::Detail::Limit {
-                        limit: call::Limit::EventBytes,
-                        value: limits.max_bytes as u64,
-                    });
-                    return Ok((self, Some(Outcome::Rejected { reason }), None));
+                    let reason =
+                        call::Reason::limited(call::Limit::EventBytes, limits.max_bytes as u64);
+                    return Ok((self, Some(Outcome::rejected(reason)), None));
                 }
                 let mut queued = entry.queue(
                     installed.hash.0,
@@ -1544,9 +1583,10 @@ impl Live {
                         {
                             // The refusal can depend on what the handler read,
                             // so it is delivered like any outcome (CALL-15).
-                            decision.refuse(match class {
-                                ReasonClass::Budget => RefusalReason::CommitPages,
-                                class => RefusalReason::class(class),
+                            decision.refuse(if class.class() == ReasonClass::Budget {
+                                RefusalReason::CommitPages
+                            } else {
+                                RefusalReason::Denied(class)
                             });
                             if !undisclosed(&decision) {
                                 crate::auth::log_error("Refused event on a branch", error);
@@ -1558,10 +1598,10 @@ impl Live {
                         let decision = match recorded {
                             Ok(decision) => decision,
                             Err(error) => {
-                                let class = unrecorded(&error)
+                                let reason = unrecorded(&error)
                                     .ok_or_else(|| format!("Branch commit failed: {error}"))?;
                                 release(&mut self.application)?;
-                                return Ok((self, Some(rejected(class)), None));
+                                return Ok((self, Some(Outcome::rejected(reason)), None));
                             }
                         };
                         // An undisclosed receipt can represent a refusal. Only a
@@ -1571,7 +1611,7 @@ impl Live {
                             return Err("Missing branch receipt".into());
                         };
                         changed = writes_rows && applied;
-                        (self.core.into_store()?, Outcome::Receipt(receipt), applied)
+                        (self.core.into_store()?, Outcome::receipt(*receipt), applied)
                     }
                     (Ok(mut overlay), None) => {
                         if self.core.role(actor) == Some(Role::Sender) {
@@ -1770,7 +1810,7 @@ impl Live {
                             origin,
                         )?;
                         frames = deliveries;
-                        (store, Outcome::Receipt(receipt), applied)
+                        (store, Outcome::receipt(*receipt), applied)
                     }
                 };
                 if let Some(burst) = &burst_entry {
@@ -1899,7 +1939,7 @@ impl Live {
         else {
             return Ok(None);
         };
-        let mut kind = Outcome::Receipt(Box::new(receipt));
+        let mut kind = Outcome::receipt(receipt);
         self.filter_receipt(peer, &edit, &mut kind)?;
         Ok(Some(crate::protocol::EventOutcome {
             client_event_id: edit.client_event_id,
@@ -2074,6 +2114,13 @@ impl Live {
         peer: &Peer,
         class: ReasonClass,
     ) -> Outcome {
+        match call::Reason::from_class(class) {
+            Some(reason) => self.before_admission_reason(peer, reason),
+            None => Outcome::Fault,
+        }
+    }
+
+    fn before_admission_reason(&self, peer: &Peer, reason: call::Reason) -> Outcome {
         let worker = &self.application;
         let directory = worker.directory.upgrade();
         let sources = worker.busy_sources.borrow();
@@ -2082,7 +2129,7 @@ impl Live {
                 !sources.is_empty() && sources.iter().all(|&space| directory.returns(space))
             })
         };
-        if class == ReasonClass::Unavailable && !worker.awaits_image() && return_soon() {
+        if reason.class() == ReasonClass::Unavailable && !worker.awaits_image() && return_soon() {
             // The event needs all of its sources, so the longest delay counts.
             let soon = peer.limits.retry_after_ms;
             let closed = |&space| directory.as_ref()?.fenced_for_ms(space);
@@ -2091,7 +2138,7 @@ impl Live {
                 retry_after_ms: delays.max().unwrap_or(soon),
             }
         } else {
-            rejected(class)
+            Outcome::rejected(reason)
         }
     }
 
@@ -2717,7 +2764,35 @@ impl Execution<'_> {
             }
             selected
         })
-        .map_err(|_| ReasonClass::Unavailable)?
+        .unwrap_or_else(|error| {
+            eprintln!("Cannot read the event snapshot: {error}");
+            Ok(self.declined(input, Disposition::Fault))
+        })
+    }
+
+    fn declined(&self, input: Input<'_>, d: Disposition) -> Prepared {
+        let mut effects = Effects::default();
+        if matches!(input, Input::Issue(..) | Input::Notice(..))
+            && let Disposition::Refused { reason } = &d
+        {
+            effects.issue_failure = Some(reason.class());
+        }
+        let outcome = match input {
+            Input::Verb(_, m, ..) => invocation(self.generation, m, d, false),
+            Input::Call(call) => calls::receipt(self.generation, call.key, d, false),
+            Input::Response(_)
+            | Input::Member(..)
+            | Input::Demand(..)
+            | Input::Issue(..)
+            | Input::Notice(..) => EventOutcome::Refused(match d {
+                Disposition::Refused { reason } => RefusalReason::Denied(reason),
+                Disposition::Undisclosed => RefusalReason::Undisclosed,
+                Disposition::PlanChanged | Disposition::Committed { .. } | Disposition::Fault => {
+                    RefusalReason::Fault
+                }
+            }),
+        };
+        (EventOverlay::new(outcome), vec![], effects)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2732,6 +2807,27 @@ impl Execution<'_> {
         full: bool,
         prefix: Option<&Prefix>,
     ) -> Result<Prepared, ReasonClass> {
+        match self.prepare_event(
+            input, installed, instance, handler, event, registry, full, prefix,
+        ) {
+            Ok(prepared) => Ok(prepared),
+            Err(Unprepared::Refused(class)) => Err(class),
+            Err(Unprepared::Answer(disposition)) => Ok(self.declined(input, disposition)),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn prepare_event(
+        &self,
+        input: Input<'_>,
+        installed: &InstancePlan,
+        instance: [u8; 32],
+        handler: HandlerId,
+        event: &QueuedEvent,
+        registry: &Registry,
+        full: bool,
+        prefix: Option<&Prefix>,
+    ) -> Result<Prepared, Unprepared> {
         let plan = &installed.plan;
         let assets;
         let checked;
@@ -2753,20 +2849,7 @@ impl Execution<'_> {
             checked.verified()
         };
         let actor = PrincipalId(event.principal);
-        let declined = |d| {
-            let outcome = match input {
-                Input::Verb(_, m, ..) => invocation(self.generation, m, d, false),
-                Input::Call(call) => calls::receipt(self.generation, call.key, d, false),
-                Input::Response(_)
-                | Input::Member(..)
-                | Input::Demand(..)
-                | Input::Issue(..)
-                | Input::Notice(..) => {
-                    EventOutcome::Refused(RefusalReason::class(ReasonClass::Policy))
-                }
-            };
-            Ok((EventOverlay::new(outcome), vec![], Effects::default()))
-        };
+        let declined = |d| Ok::<_, Unprepared>(self.declined(input, d));
         let (peer, definition, required) = match input {
             Input::Verb(peer, m, required, _) => {
                 let definition = verified
@@ -2800,7 +2883,7 @@ impl Execution<'_> {
         // A template writer needs an admitted mount. An exported verb with
         // the same number cannot supply the control's evidence.
         if reviewed && installed.ui.is_none() && plan.template_actions(handler).next().is_some() {
-            return Err(ReasonClass::Evidence);
+            return Err(ReasonClass::Evidence.into());
         }
         let mounted_review = reviewed && installed.ui.is_some();
         let share = mounted_review
@@ -2875,7 +2958,7 @@ impl Execution<'_> {
         let mut applied_action = None;
         let mut projection = if let Some(applied) = applied {
             let Input::Verb(peer, message, ..) = input else {
-                return Err(ReasonClass::Evidence);
+                return Err(ReasonClass::Evidence.into());
             };
             let part = applied
                 .take()
@@ -2916,12 +2999,12 @@ impl Execution<'_> {
                     .map(|field| field.relation)
             });
             if !full && edited_index(edited, &projection.seeks, filters) {
-                return self.prepare(
+                return self.prepare_event(
                     input, installed, instance, handler, event, registry, true, prefix,
                 );
             }
             if !projection.borrowed.is_empty() || !projection.external_fields.is_empty() {
-                return Err(ReasonClass::Invalid);
+                return Err(ReasonClass::Invalid.into());
             }
             let mut written: Vec<_> = rows
                 .iter()
@@ -2933,7 +3016,7 @@ impl Execution<'_> {
             self.reader
                 .borrow_mut()
                 .read(|s| layout::fit_earlier_plan(plan, s, &mut written))
-                .map_err(|_| ReasonClass::Unavailable)?;
+                .map_err(Unprepared::fault)?;
             // The setter is public. Carry forward any certificates on the
             // unchanged fields before recomputing the displayed disclosures.
             let mut mapped = BTreeMap::new();
@@ -2943,13 +3026,8 @@ impl Execution<'_> {
                 {
                     let label = super::cursor::resolved_class(&projection.classes, id)
                         .and_then(super::bindings::portable)
-                        .ok_or(ReasonClass::Policy)?;
-                    slot.insert(
-                        projection
-                            .labels
-                            .intern(label)
-                            .map_err(|_| ReasonClass::Policy)?,
-                    );
+                        .ok_or_else(|| Unprepared::fault("projection label"))?;
+                    slot.insert(projection.labels.intern(label).map_err(Unprepared::fault)?);
                 }
             }
             client::update_rows(
@@ -3001,7 +3079,7 @@ impl Execution<'_> {
         if let Some(request) = &self.request {
             request
                 .bind(&mut world, &mut labels)
-                .ok_or(ReasonClass::Policy)?;
+                .ok_or_else(|| Unprepared::fault("request binding"))?;
         }
         // No read finds the rows that earlier events of this batch wrote.
         let written = prefix
@@ -3065,7 +3143,7 @@ impl Execution<'_> {
                 && target.is_none()
                 && !plan.template_actions(handler).any(|c| c == state.contract)
             {
-                return Err(ReasonClass::Evidence);
+                return Err(ReasonClass::Evidence.into());
             }
             let surface = settings.and_then(|settings| match template.as_ref() {
                 Some((action, state)) => {
@@ -3099,9 +3177,9 @@ impl Execution<'_> {
                     .reader
                     .borrow_mut()
                     .read(|s| commonfabric_core_store::calls::reviewed(s, &id))
-                    .map_err(|_| ReasonClass::Unavailable)?;
+                    .map_err(Unprepared::fault)?;
                 if held || classes.is_consumed(&consumed) {
-                    return Err(ReasonClass::Evidence);
+                    return Err(ReasonClass::Evidence.into());
                 }
                 claim = Some(id);
             }
@@ -3114,7 +3192,7 @@ impl Execution<'_> {
                 .get(index)
                 .and_then(|a| classes.class_shape(a.label))
                 .and_then(super::bindings::portable)
-                .ok_or(ReasonClass::Policy)
+                .ok_or_else(|| Unprepared::fault("logged argument label"))
         };
         let mut external = BTreeMap::new();
         let mut values = client::TabValues::default();
@@ -3124,9 +3202,7 @@ impl Execution<'_> {
         let tab_label = if installed.ui.is_some()
             && let Input::Verb(peer, m, ..) = input
         {
-            let supplied = labels
-                .intern(logged_label(1)?)
-                .map_err(|_| ReasonClass::Policy)?;
+            let supplied = labels.intern(logged_label(1)?).map_err(Unprepared::fault)?;
             values = commonfabric_core_abi::Core::tab_values(
                 &m.session_values,
                 &supplied,
@@ -3158,7 +3234,7 @@ impl Execution<'_> {
                         && let Some((_, existence)) = live.visible_instance(peer, id, branch)
                         && existence != Default::default()
                     {
-                        let label = labels.intern(existence).map_err(|_| ReasonClass::Policy)?;
+                        let label = labels.intern(existence).map_err(Unprepared::fault)?;
                         protected.insert(id, label);
                     }
                 }
@@ -3181,7 +3257,7 @@ impl Execution<'_> {
             let class = logged_label(0)?;
             let mut argument = commonfabric_core_abi::Core::pending_arguments(
                 &m.arguments,
-                &labels.intern(class).map_err(|_| ReasonClass::Policy)?,
+                &labels.intern(class).map_err(Unprepared::fault)?,
             )
             .ok_or(ReasonClass::Invalid)?;
             let mut edges = std::collections::BTreeSet::new();
@@ -3236,7 +3312,7 @@ impl Execution<'_> {
                             wished.insert((id, interface));
                         },
                     )
-                    .map_err(|_| ReasonClass::Policy)?;
+                    .map_err(Unprepared::fault)?;
                 }
                 for &(id, _) in &wished {
                     if let Some(target) = self.application.homes.external(
@@ -3374,10 +3450,11 @@ impl Execution<'_> {
                     return Err(match projected {
                         Some(_) => ReasonClass::Invalid,
                         None => live.unprojected(target),
-                    });
+                    }
+                    .into());
                 }
                 if self.application.awaits_image() {
-                    return Err(ReasonClass::Unavailable);
+                    return Err(ReasonClass::Unavailable.into());
                 }
                 world = host.world;
             }
@@ -3392,7 +3469,7 @@ impl Execution<'_> {
                     .chain(listed)
                 {
                     super::inputs::observe_instances(value, &protected, &mut labels)
-                        .ok_or(ReasonClass::Policy)?;
+                        .ok_or_else(|| Unprepared::fault("instance observation"))?;
                 }
             }
             supplied = Some(argument);
@@ -3455,11 +3532,12 @@ impl Execution<'_> {
                 let label = dictionary
                     .intern(
                         super::bindings::portable(
-                            super::cursor::resolved_class(&classes, id).ok_or(Refusal::Refused)?,
+                            super::cursor::resolved_class(&classes, id)
+                                .ok_or(Refusal::fault("label class"))?,
                         )
-                        .ok_or(Refusal::Refused)?,
+                        .ok_or(Refusal::fault("label class"))?,
                     )
-                    .map_err(|_| Refusal::Refused)?;
+                    .map_err(|_| Refusal::Unavailable)?;
                 result.labels.push(label.clone());
                 mapped.insert(id, label);
             }
@@ -3491,7 +3569,7 @@ impl Execution<'_> {
                     .map_err(|_| Refusal::InvalidInput)?;
                 for row in rows {
                     if row.visibility.get(&index) != Some(&class) {
-                        return Err(Refusal::Refused);
+                        return Err(Refusal::Unavailable);
                     }
                     selected.push(client::ConfirmedRow {
                         relation,
@@ -3511,10 +3589,11 @@ impl Execution<'_> {
                 {
                     if let std::collections::btree_map::Entry::Vacant(slot) = mapped.entry(id) {
                         let label = super::bindings::portable(
-                            super::cursor::resolved_class(&classes, id).ok_or(Refusal::Refused)?,
+                            super::cursor::resolved_class(&classes, id)
+                                .ok_or(Refusal::fault("label class"))?,
                         )
-                        .ok_or(Refusal::Refused)?;
-                        slot.insert(dictionary.intern(label).map_err(|_| Refusal::Refused)?);
+                        .ok_or(Refusal::fault("label class"))?;
+                        slot.insert(dictionary.intern(label).map_err(Refusal::from)?);
                     }
                 }
             }
@@ -3593,7 +3672,7 @@ impl Execution<'_> {
                 })
                 || !client::tab_lists::may_name(&evaluator, &values.lists, &mut labels)
             {
-                return Err(ReasonClass::NotFound);
+                return Err(ReasonClass::NotFound.into());
             }
             evaluator.session_inputs = Some(&values.fields);
             evaluator.allocations = Some(&allocations);
@@ -3605,7 +3684,7 @@ impl Execution<'_> {
             // A notice names a request in another space, for its requester only.
             Input::Notice(fields) => {
                 let [owner, ..] = crate::exec_core::principal_labels(actor);
-                let owner = labels.intern(owner).map_err(|_| ReasonClass::Policy)?;
+                let owner = labels.intern(owner).map_err(Unprepared::fault)?;
                 let fields = fields.iter();
                 let values = fields.map(|(&slot, value)| {
                     let value = Datum::new(value.clone(), owner.clone());
@@ -3624,27 +3703,27 @@ impl Execution<'_> {
             Input::Issue(peer, id, _, arg, source, _) => {
                 let rule = &plan.rules[&id];
                 fuel = rule.budget.fuel;
-                let live = self.live.ok_or(ReasonClass::Policy)?;
+                let live = self.live.ok_or_else(|| Unprepared::fault("live space"))?;
                 if !live.core.admits_verb(actor, Some(required)) {
-                    return Err(ReasonClass::Role(required));
+                    return Err(ReasonClass::Role(required).into());
                 }
                 if plan.interface.trusted_actions.contains_key(&handler)
                     || plan.interface.reviewed_writers.contains(&handler)
                 {
-                    return Err(ReasonClass::Evidence);
+                    return Err(ReasonClass::Evidence.into());
                 }
                 if let Some(peer) = peer {
                     if !peer.active() || peer.verified.live(now()).is_err() {
-                        return Err(ReasonClass::ENDED);
+                        return Err(ReasonClass::ENDED.into());
                     }
                     if peer.access(live).is_none_or(|role| role < required) {
-                        return Err(peer.missing_role(live, required));
+                        return Err(peer.missing_role(live, required).into());
                     }
                 }
                 self.used.begin();
                 let arg = commonfabric_core_exec::across::transfer(arg, source, &mut labels)?;
                 trigger = commonfabric_core_exec::outbox::native::disclosure(&arg, &mut labels)
-                    .ok_or(ReasonClass::Policy)?;
+                    .ok_or_else(|| Unprepared::fault("argument disclosure"))?;
                 evaluator.trigger = Some(&trigger);
                 evaluator.used = Some(&self.used);
                 arg
@@ -3655,7 +3734,15 @@ impl Execution<'_> {
                 let mut counters = Default::default();
                 let output = evaluator
                     .query(rule.query, &[], &mut labels, fuel, &mut counters)
-                    .map_err(|error| self.application.unread(&world, error.into()))?;
+                    .map_err(|error| {
+                        if world.withheld.read().is_some() {
+                            Unprepared::from(
+                                self.application.unread(&world, ReasonClass::Unavailable),
+                            )
+                        } else {
+                            Unprepared::from(error)
+                        }
+                    })?;
                 fuel = fuel.saturating_sub(counters.fuel_used);
                 output
                     .rows
@@ -3691,7 +3778,7 @@ impl Execution<'_> {
                 .ok_or(ReasonClass::Invalid)?;
                 if let Some((_, template)) = template {
                     let Value::Record(fields) = std::rc::Rc::make_mut(&mut argument.value) else {
-                        return Err(ReasonClass::Invalid);
+                        return Err(ReasonClass::Invalid.into());
                     };
                     fields.extend(template.captures);
                     let ty = definition.argument_row_type;
@@ -3713,7 +3800,7 @@ impl Execution<'_> {
                 // the handler ran shows it, even if it reads no argument.
                 let caused = labels
                     .resolve(&argument.label)
-                    .map_err(|_| ReasonClass::Policy)?
+                    .map_err(Unprepared::fault)?
                     .confidentiality()
                     .to_vec();
                 if !caused.is_empty() {
@@ -3722,7 +3809,7 @@ impl Execution<'_> {
                             confidentiality: caused,
                             ..Default::default()
                         })
-                        .map_err(|_| ReasonClass::Policy)?;
+                        .map_err(Unprepared::fault)?;
                     evaluator.trigger = Some(&trigger);
                 }
                 argument
@@ -3731,13 +3818,13 @@ impl Execution<'_> {
                 let shape = classes
                     .class_shape(response.label)
                     .filter(|l| l.exchange_units().is_empty())
-                    .ok_or(ReasonClass::Policy)?;
+                    .ok_or_else(|| Unprepared::fault("response label"))?;
                 let label = labels
                     .intern(commonfabric_core_kernel::Label {
                         confidentiality: shape.confidentiality().to_vec(),
                         integrity: shape.integrity().to_vec(),
                     })
-                    .map_err(|_| ReasonClass::Policy)?;
+                    .map_err(Unprepared::fault)?;
                 let (status, bytes) = match &response.response {
                     OutboxResponse::Ok(bytes) => (0, bytes.clone()),
                     OutboxResponse::Error(_) => (1, vec![]),
@@ -3773,7 +3860,13 @@ impl Execution<'_> {
             {
                 return declined(refusal);
             }
-            let value = value.map_err(|error| self.application.unread(&world, error.into()))?;
+            let value = value.map_err(|error| {
+                if world.withheld.read().is_some() {
+                    Unprepared::from(self.application.unread(&world, ReasonClass::Unavailable))
+                } else {
+                    Unprepared::from(error)
+                }
+            })?;
             let place = world.inputs.get(&input);
             let supplied = place.is_some_and(|place| values.fields.contains_key(place));
             given.add(plan, input, &value, place, supplied);
@@ -3798,12 +3891,7 @@ impl Execution<'_> {
             Ok(run) => run,
             Err(d) => {
                 self.report_unmet(&world, &lenders);
-                let failure = match &d {
-                    Disposition::Refused { reason } => Some(reason.class()),
-                    _ => None,
-                };
                 let mut prepared = declined(d)?;
-                prepared.2.issue_failure = failure;
                 prepared.0.commit_decision.record_observation(observation);
                 return Ok(prepared);
             }
@@ -3828,7 +3916,7 @@ impl Execution<'_> {
         // Dense renumbering needs the omitted prefix. Retry before preparing
         // any effects, with fresh allocation counters and the same ingress.
         if !full && !world.append_fits(&run.changes) {
-            return self.prepare(
+            return self.prepare_event(
                 input, installed, instance, handler, event, registry, true, prefix,
             );
         }
@@ -3838,7 +3926,7 @@ impl Execution<'_> {
                 .iter()
                 .any(|entry| !matches!(&entry.change, Change::Set(key, ..) | Change::Remove(key) if key == &request.row))
         {
-            return Err(ReasonClass::Policy);
+            return Err(ReasonClass::Unsupported(Unsupported::AgentQueue).into());
         }
         let refuse_foreign_files = |run: &Run,
                                     plan: &ExecutablePlan,
@@ -3850,11 +3938,11 @@ impl Execution<'_> {
             return declined(disposition);
         }
         if client::tab_lists::leaves_row(plan, &run) {
-            return Err(ReasonClass::Invalid);
+            return Err(ReasonClass::Invalid.into());
         }
         if let Some(ui) = &installed.ui {
             if !client::tab_lists::knew_reads(plan, &run, &values) {
-                return Err(ReasonClass::Invalid);
+                return Err(ReasonClass::Invalid.into());
             }
             // The page keeps the rows of its lists itself. Only the fields that a
             // tab has once take part in what the server shows.
@@ -3913,7 +4001,7 @@ impl Execution<'_> {
             && let Some((value, label)) =
                 commonfabric_core_exec::firing::returned(plan, rule, &run, &mut labels)?
         {
-            let label = labels.resolve(&label).map_err(|_| ReasonClass::Policy)?;
+            let label = labels.resolve(&label).map_err(Unprepared::fault)?;
             effects.issue_result = Some((value, label.clone()));
         }
 
@@ -3946,26 +4034,29 @@ impl Execution<'_> {
             // Labels do not go with a send inside one space yet, so the
             // receiver gets only public data.
             let public = labels.public();
-            if !labels.can_write_ids(&entry.label, &public).unwrap_or(false) {
+            if let commonfabric_core_kernel::Access::Refused(denied) = labels
+                .check_write(&entry.label, &public)
+                .map_err(Unprepared::fault)?
+            {
                 let mut refused = declined(Disposition::Refused {
-                    reason: call::Reason::new(ReasonClass::Policy),
+                    reason: call::Reason::label(denied, None),
                 })?;
                 refused.0.commit_decision.record_observation(observation);
                 return Ok(refused);
             }
             let (Some(live), Some(peer)) = (self.live, peer) else {
-                return Err(ReasonClass::Unsupported(Unsupported::Call));
+                return Err(ReasonClass::Unsupported(Unsupported::Call).into());
             };
             if installed.branch.is_some() {
-                return Err(ReasonClass::Unsupported(Unsupported::Branch));
+                return Err(ReasonClass::Unsupported(Unsupported::Branch).into());
             }
             let Value::Reference(commonfabric_core_exec::Reference::Handle(id)) = *target.value
             else {
-                return Err(ReasonClass::Invalid);
+                return Err(ReasonClass::Invalid.into());
             };
             if let Some(space) = world.withheld.withheld_by(&id) {
                 self.application.busy_sources.borrow_mut().insert(space);
-                return Err(ReasonClass::Unavailable);
+                return Err(ReasonClass::Unavailable.into());
             }
             let contract_verb = installed
                 .plan
@@ -3981,13 +4072,17 @@ impl Execution<'_> {
                     *id.as_bytes(),
                     &contract_verb.name,
                 )
-                .map_err(|_| ReasonClass::Unavailable)?;
+                .map_err(Unprepared::fault)?;
             // The input decides where the receiver stores something, so everybody who
             // may read that place would learn which instance the input names (CFC
             // §14.3.5). The reason is the same wherever the input leads.
-            if passed.label != Default::default() {
+            let receiver_label = labels.intern(passed.label).map_err(Unprepared::fault)?;
+            if let commonfabric_core_kernel::Access::Refused(denied) = labels
+                .check_write(&receiver_label, &public)
+                .map_err(Unprepared::fault)?
+            {
                 let mut refused = declined(Disposition::Refused {
-                    reason: call::Reason::new(ReasonClass::Policy),
+                    reason: call::Reason::label(denied, None),
                 })?;
                 refused.0.commit_decision.record_observation(observation);
                 return Ok(refused);
@@ -3996,7 +4091,7 @@ impl Execution<'_> {
             let forwarded = forwarded.insert(owner);
             let mut routed = entry.clone();
             let Change::SendMember(member, ..) = &mut routed.change else {
-                return Err(ReasonClass::Invalid);
+                return Err(ReasonClass::Invalid.into());
             };
             *member = commonfabric_core_exec::Datum::new(
                 Value::Reference(commonfabric_core_exec::Reference::Handle(Id::from_bytes(
@@ -4005,10 +4100,10 @@ impl Execution<'_> {
                 target.label.clone(),
             );
             if registry.harness_target(id).is_some() {
-                return Err(ReasonClass::Unsupported(Unsupported::AgentQueue));
+                return Err(ReasonClass::Unsupported(Unsupported::AgentQueue).into());
             }
             if self.application.supplied.contains(forwarded.hash) {
-                return Err(ReasonClass::Unsupported(Unsupported::Proposal));
+                return Err(ReasonClass::Unsupported(Unsupported::Proposal).into());
             }
             let origin =
                 super::compose::Program::load(live, installed).ok_or(ReasonClass::Invalid)?;
@@ -4025,8 +4120,10 @@ impl Execution<'_> {
                     &Trail::new(id),
                     written,
                 )
-                .ok_or(ReasonClass::Policy)?;
-            let mut frame = recipient.frame(forwarded.hash).ok_or(ReasonClass::Policy)?;
+                .ok_or_else(|| Unprepared::fault("destination"))?;
+            let mut frame = recipient
+                .frame(forwarded.hash)
+                .ok_or_else(|| Unprepared::fault("receiver frame"))?;
             if let Input::Call(call) = input {
                 frame.session.bind_session_key(call.session_key.into());
             } else if peer.detached {
@@ -4045,7 +4142,7 @@ impl Execution<'_> {
             borrowed = recipient.borrowed;
             let receiver = destination
                 .receiver(&origin.declaration(), *interface, *verb)
-                .ok_or(ReasonClass::Policy)?;
+                .ok_or(ReasonClass::Invalid)?;
             let verb = forwarded.plan.handlers[&receiver.export.handler]
                 .exported_verb
                 .ok_or(ReasonClass::NotFound)?;
@@ -4053,7 +4150,7 @@ impl Execution<'_> {
             if peer.access(live).is_none_or(|r| r < role)
                 || !live.core.admits_verb(actor, Some(role))
             {
-                return Err(peer.missing_role(live, role));
+                return Err(peer.missing_role(live, role).into());
             }
             if !receiver.fits {
                 return declined(Disposition::PlanChanged);
@@ -4078,15 +4175,17 @@ impl Execution<'_> {
                     &mut labels,
                     number,
                 )
-                .map_err(|_| ReasonClass::Policy)?;
+                .map_err(|_| ReasonClass::Invalid)?;
             if forwarded
                 .plan
                 .interface
                 .trusted_actions
                 .contains_key(&handler)
-                || !forwarded.plan.effects.is_empty()
             {
-                return Err(ReasonClass::Unsupported(Unsupported::Call));
+                return Err(ReasonClass::Evidence.into());
+            }
+            if !forwarded.plan.effects.is_empty() {
+                return Err(ReasonClass::Unsupported(Unsupported::Call).into());
             }
             // The receiver has no gesture. Its field policies apply to the
             // writes it makes, including when the same verb can do nothing.
@@ -4098,27 +4197,47 @@ impl Execution<'_> {
                 &mut frame.world,
                 &mut labels,
             );
-            run = frame
-                .run(
-                    &destination,
-                    &self.application.identity,
-                    &mut labels,
-                    handler,
-                    argument,
-                    event.ingress,
-                )
-                .map_err(|_| {
-                    self.report_unmet(&frame.world, &lenders);
-                    ReasonClass::Policy
-                })?;
-            // The receiver's own policies protect what it stores.
             let (_, display) = recipient.policy.session(&session, 0, &labels)?;
+            run = match frame.invoke(
+                &destination,
+                &self.application.identity,
+                &mut labels,
+                handler,
+                argument,
+                event.ingress,
+                &display,
+            ) {
+                Ok((run, inner)) => {
+                    if matches!(inner, Disposition::Undisclosed) {
+                        disposition = Disposition::Undisclosed;
+                        observation = None;
+                    }
+                    run
+                }
+                Err((failure, detail)) => {
+                    if matches!(disposition, Disposition::Undisclosed) {
+                        return declined(Disposition::Undisclosed);
+                    }
+                    self.report_unmet(&frame.world, &lenders);
+                    let joined = match calls::join(observation, detail) {
+                        Ok(label) => label,
+                        Err(error) => {
+                            eprintln!("Cannot label a forwarded refusal: {error}");
+                            return declined(Disposition::Fault);
+                        }
+                    };
+                    let mut refused = declined(failure)?;
+                    refused.0.commit_decision.record_observation(joined);
+                    return Ok(refused);
+                }
+            };
+            // The receiver's own policies protect what it stores.
             let plan = &forwarded.plan;
             if let Some(disposition) = refuse_foreign_files(&run, plan, &display, &mut labels) {
                 return declined(disposition);
             }
             if client::tab_lists::leaves_row(plan, &run) {
-                return Err(ReasonClass::Invalid);
+                return Err(ReasonClass::Invalid.into());
             }
             world = frame.world;
             // The receiver owns the rows that its verb creates, whichever kind
@@ -4129,7 +4248,7 @@ impl Execution<'_> {
                     forwarded.plan.header.lineage,
                     id,
                 )
-                .map_err(|_| ReasonClass::Unavailable)?,
+                .map_err(Unprepared::fault)?,
                 None => false,
             };
             (
@@ -4160,7 +4279,7 @@ impl Execution<'_> {
                     .reader
                     .borrow_mut()
                     .read(|s| s.image_positions())
-                    .map_err(|_| ReasonClass::Unavailable)?;
+                    .map_err(Unprepared::fault)?;
                 slot.insert(commonfabric_core_store::log::RemoteBasisEntry {
                     space_id,
                     generation: live.generation,
@@ -4176,10 +4295,10 @@ impl Execution<'_> {
                 if let Some(fence) = host
                     .federation
                     .fence(core.space_id(), actor.0, space)
-                    .map_err(|_| ReasonClass::Unavailable)?
+                    .map_err(Unprepared::fault)?
                 {
                     if !fence.check().is_some_and(|confirmed| confirmed == *cut) {
-                        return Err(ReasonClass::Unavailable);
+                        return Err(ReasonClass::Unavailable.into());
                     }
                     effects.membership.push(fence);
                 }
@@ -4197,7 +4316,7 @@ impl Execution<'_> {
         .map(|role| peer.map_or(role, |p| role.min(p.verified.cap())));
         let refuse = |reason: call::Reason| {
             if !matches!(input, Input::Verb(..) | Input::Call(_)) {
-                return Err(reason.class());
+                return Err(reason.class().into());
             }
             let mut prepared = declined(Disposition::Refused { reason })?;
             prepared
@@ -4214,13 +4333,16 @@ impl Execution<'_> {
             .fold(required, Role::max);
         if !matches!(input, Input::Demand(..)) && access.is_none_or(|role| role < required) {
             if matches!(input, Input::Issue(..)) {
-                return Err(ReasonClass::Role(required));
+                return Err(ReasonClass::Role(required).into());
             }
             let class = match (self.live, peer) {
                 (Some(live), Some(peer)) => peer.missing_role(live, required),
                 _ => ReasonClass::missing_role(access, required),
             };
-            return refuse(call::Reason::new(class));
+            return refuse(
+                call::Reason::from_class(class)
+                    .ok_or_else(|| Unprepared::fault("Missing role reason"))?,
+            );
         }
         // The core merge callback admits only current writers. Senders
         // can enter through the ordinary space writer alone. A page's request
@@ -4238,7 +4360,7 @@ impl Execution<'_> {
                 let label =
                     commonfabric_core_exec::outbox::native::disclosure(payload, &mut labels)
                         .and_then(|label| labels.join_ids(&label, &entry.label).ok())
-                        .ok_or(ReasonClass::Policy)?;
+                        .ok_or_else(|| Unprepared::fault("request disclosure"))?;
                 disclosed.insert(index, label);
             }
         }
@@ -4254,17 +4376,17 @@ impl Execution<'_> {
             }
             // Branches record rows without installing staged classes.
             if installed.branch.is_some() {
-                return Err(ReasonClass::Unsupported(Unsupported::Branch));
+                return Err(ReasonClass::Unsupported(Unsupported::Branch).into());
             }
             let mut staged = staged_labels.borrow_mut();
             let index = staged.iter().position(|v| v == shape).unwrap_or_else(|| {
                 staged.push(shape.clone());
                 staged.len() - 1
             });
-            classes.next_class(index).map_err(|_| ReasonClass::Policy)
+            classes.next_class(index).map_err(Unprepared::fault)
         };
         let class = |label: &commonfabric_core_kernel::TimedLabel| {
-            stage(labels.resolve(label).map_err(|_| ReasonClass::Policy)?)
+            stage(labels.resolve(label).map_err(Unprepared::fault)?)
         };
         let mut ordinals = BTreeMap::<EffectId, u64>::new();
         let mut asked = BTreeMap::<Counted, u32>::new();
@@ -4280,10 +4402,10 @@ impl Execution<'_> {
                     changed.insert(key.clone());
                 }
                 Change::CreateInstance { .. } if installed.branch.is_none() => {
-                    let live = self.live.ok_or(ReasonClass::Policy)?;
+                    let live = self.live.ok_or_else(|| Unprepared::fault("live space"))?;
                     if effects.child.is_some() || !matches!(input, Input::Verb(..) | Input::Call(_))
                     {
-                        return Err(ReasonClass::Unsupported(Unsupported::Instance));
+                        return Err(ReasonClass::Unsupported(Unsupported::Instance).into());
                     }
                     // The instance can keep a label that the space has not
                     // stored yet, as a row can.
@@ -4292,6 +4414,7 @@ impl Execution<'_> {
                         super::compose::child(
                             live, installed, instance, entry, &world, &labels, class,
                         )
+                        .map_err(Unprepared::fault)?
                     } else {
                         let mut staged = world.clone();
                         apply_rows(&mut staged, &run.changes, &policy.partition.to_le_bytes());
@@ -4305,15 +4428,14 @@ impl Execution<'_> {
                         );
                         super::compose::capture(
                             live,
-                            peer.ok_or(ReasonClass::Policy)?,
+                            peer.ok_or_else(|| Unprepared::fault("event principal"))?,
                             installed,
                             entry,
                             &frame,
                             &origins,
                             class,
-                        )
+                        )?
                     };
-                    let child = child.map_err(|_| ReasonClass::Policy)?;
                     first_rows = child.has_rows();
                     effects.child = Some(child);
                 }
@@ -4372,7 +4494,7 @@ impl Execution<'_> {
                             if fits {
                                 self.over_rate.set(Some(at));
                             }
-                            return Err(ReasonClass::Budget);
+                            return Err(ReasonClass::Budget.into());
                         }
                     }
                     let ordinal = ordinals.entry(*id).or_default();
@@ -4401,7 +4523,7 @@ impl Execution<'_> {
                                 .ok_or(ReasonClass::Invalid)?
                             } else {
                                 let Value::Text(text) = &*payload.value else {
-                                    return Err(ReasonClass::Invalid);
+                                    return Err(ReasonClass::Invalid.into());
                                 };
                                 // Only a direct projection of authenticated input
                                 // retains its witness. A computed string can have
@@ -4433,23 +4555,25 @@ impl Execution<'_> {
                                 }
                                 Value::Record(_) => {
                                     let Input::Demand(_, activation) = input else {
-                                        return Err(ReasonClass::Unsupported(Unsupported::Service));
+                                        return Err(
+                                            ReasonClass::Unsupported(Unsupported::Service).into()
+                                        );
                                     };
                                     if id.0 != activation.id.0
                                         || entry.label != payload.label
                                             && entry.label != labels.public()
                                         || event.target != activation.site.target().encode()
                                     {
-                                        return Err(ReasonClass::Invalid);
+                                        return Err(ReasonClass::Invalid.into());
                                     }
                                     activation.payload(payload, &labels)?
                                 }
                                 _ if matches!(input, Input::Demand(..)) => {
-                                    return Err(ReasonClass::Invalid);
+                                    return Err(ReasonClass::Invalid.into());
                                 }
                                 Value::Bytes(v) => v.0.clone(),
                                 Value::Text(v) => v.index_key().to_vec(),
-                                _ => return Err(ReasonClass::Invalid),
+                                _ => return Err(ReasonClass::Invalid.into()),
                             }
                         },
                         // RULING-PENDING(IDENT-26) A declared read bound
@@ -4461,26 +4585,32 @@ impl Execution<'_> {
                                 ..
                             } = plan.rules[&rule].principal
                         {
-                            let bound = world.policies.get(&policy).ok_or(ReasonClass::Policy)?;
-                            let portable = |l: &commonfabric_core_kernel::TimedLabel| {
-                                labels
-                                    .resolve(l)
-                                    .ok()
-                                    .and_then(super::bindings::portable)
-                                    .ok_or(ReasonClass::Policy)
+                            let bound = world
+                                .policies
+                                .get(&policy)
+                                .ok_or_else(|| Unprepared::fault("writer ceiling"))?;
+                            // Compare the two labels in their own dictionary. Neither
+                            // the value nor its ceiling can carry a remote policy here.
+                            let mut comparison = commonfabric_core_kernel::LabelDictionary::new();
+                            let mut portable = |l: &commonfabric_core_kernel::TimedLabel| {
+                                let shape = labels.resolve(l).map_err(Unprepared::fault)?;
+                                let value = super::bindings::portable(shape)
+                                    .ok_or_else(|| Unprepared::fault("writer label"))?;
+                                comparison.intern(value).map_err(Unprepared::fault)
                             };
-                            if !commonfabric_core_kernel::can_write(
-                                &portable(&disclosed[&index])?,
-                                &portable(bound)?,
-                            ) {
-                                return Err(ReasonClass::Policy);
-                            }
+                            let actual = portable(&disclosed[&index])?;
+                            let ceiling = portable(bound)?;
+                            commonfabric_core_exec::Refusal::checked(
+                                comparison
+                                    .check_write(&actual, &ceiling)
+                                    .map_err(Unprepared::fault)?,
+                            )?;
                             class(bound)?
                         } else {
                             // The label of a request says who may read it, and
                             // the pattern stores nothing with it.
                             let shape = labels.resolve(&disclosed[&index]);
-                            let shape = shape.map_err(|_| ReasonClass::Policy)?;
+                            let shape = shape.map_err(Unprepared::fault)?;
                             stage(shape)?
                         },
                         // Connectors compare this with the clock.
@@ -4501,13 +4631,13 @@ impl Execution<'_> {
                     *ordinal += 1;
                 }
                 Change::CreateInstance { .. } => {
-                    return Err(ReasonClass::Unsupported(Unsupported::Branch));
+                    return Err(ReasonClass::Unsupported(Unsupported::Branch).into());
                 }
                 Change::Collection(_) => {
-                    return Err(ReasonClass::Unsupported(Unsupported::Linked));
+                    return Err(ReasonClass::Unsupported(Unsupported::Linked).into());
                 }
                 Change::Send(..) | Change::SendMember(..) | Change::SendVerb(..) => {
-                    return Err(ReasonClass::Unsupported(Unsupported::Call));
+                    return Err(ReasonClass::Unsupported(Unsupported::Call).into());
                 }
             }
         }
@@ -4516,14 +4646,14 @@ impl Execution<'_> {
             use commonfabric_core_exec::runtime::collaborative::TextWrite;
             let Some(write) = &entry.text else { continue };
             let (Change::Set(key, ..) | Change::Create(key, _)) = &entry.change else {
-                return Err(ReasonClass::Invalid);
+                return Err(ReasonClass::Invalid.into());
             };
             if plan.relations[&key.relation].scope == Scope::PerSession {
                 continue;
             }
             if let (Change::Set(key, field, _), TextWrite::Edit(_)) = (&entry.change, write) {
                 if installed.branch.is_some() {
-                    return Err(ReasonClass::Unsupported(Unsupported::Branch));
+                    return Err(ReasonClass::Unsupported(Unsupported::Branch).into());
                 }
                 let initial = world
                     .rows
@@ -4562,9 +4692,7 @@ impl Execution<'_> {
             }
             let check = super::cursor::check_loads();
             if check {
-                let shape = labels
-                    .resolve(&entry.label)
-                    .map_err(|_| ReasonClass::Policy)?;
+                let shape = labels.resolve(&entry.label).map_err(Unprepared::fault)?;
                 effects.edit_labels.push(shape.clone());
             }
             durable::prepare(
@@ -4584,7 +4712,7 @@ impl Execution<'_> {
                     Ok(())
                 },
             )
-            .map_err(|_| ReasonClass::Policy)?;
+            .map_err(Unprepared::fault)?;
         }
         for (&relation, &start) in &world.append_positions {
             if seeks.keys().any(|(r, _)| *r == relation) {
@@ -4690,7 +4818,7 @@ impl Execution<'_> {
                             Ok(s.get(field.relation, &field.row)?
                                 .is_some_and(|row| row.fields.contains_key(&field.field)))
                         })
-                        .map_err(|_| ReasonClass::Unavailable)?
+                        .map_err(Unprepared::fault)?
                 };
             if !stored {
                 changed.insert(source.0);
@@ -4713,7 +4841,7 @@ impl Execution<'_> {
                         "the instance that owns the list is not available, or its rules do \
                          not resolve for the person who writes",
                     );
-                    return Err(*reason);
+                    return Err(reason.clone());
                 }
                 None if borrowed.contains_key(&k.relation) => {
                     refused(
@@ -4722,7 +4850,7 @@ impl Execution<'_> {
                         "a rule, a member event or a branch cannot write to a list of another \
                          instance yet",
                     );
-                    return Err(ReasonClass::Unsupported(Unsupported::Linked));
+                    return Err(ReasonClass::Unsupported(Unsupported::Linked).into());
                 }
                 None => None,
             };
@@ -4767,7 +4895,7 @@ impl Execution<'_> {
                     policy.partition
                 }
                 Scope::PerSession => {
-                    return Err(ReasonClass::Unsupported(Unsupported::TabValue));
+                    return Err(ReasonClass::Unsupported(Unsupported::TabValue).into());
                 }
             };
             let id = *k.id.as_bytes();
@@ -4790,21 +4918,22 @@ impl Execution<'_> {
                 self.reader
                     .borrow_mut()
                     .read(|s| s.get(relation, &id))
-                    .map_err(|_| ReasonClass::Unavailable)?
+                    .map_err(Unprepared::fault)?
             };
             if previous.as_ref().is_some_and(|r| {
                 (r.owner != owner && !(configured && def.scope == Scope::PerSpace))
                     || r.partition != partition
             }) {
-                return Err(ReasonClass::NotFound);
+                return Err(ReasonClass::NotFound.into());
             }
             if !columns_only
                 && let Some(minimum) = needed_role(def.scope, declared)
                 && access.is_none_or(|role| role < minimum)
             {
-                return refuse(call::Reason::new(ReasonClass::missing_role(
-                    access, minimum,
-                )));
+                return refuse(
+                    call::Reason::from_class(ReasonClass::missing_role(access, minimum))
+                        .ok_or_else(|| Unprepared::fault("Missing role reason"))?,
+                );
             }
             let former = previous
                 .as_ref()
@@ -4901,7 +5030,7 @@ impl Execution<'_> {
                             "it is linked to a field of another instance, and such a write \
                              does not reach that instance yet",
                         );
-                        return Err(ReasonClass::Unsupported(Unsupported::Linked));
+                        return Err(ReasonClass::Unsupported(Unsupported::Linked).into());
                     }
                     continue;
                 }
@@ -4911,10 +5040,10 @@ impl Execution<'_> {
                 {
                     // The shared occurrence stores only the declared default.
                     let def = &def.fields[&field];
-                    let constant = def.default.ok_or(ReasonClass::Policy)?;
+                    let constant = def.default.ok_or(ReasonClass::Invalid)?;
                     let Constant::Value { value, .. } = &holder.constants[constant.0 as usize]
                     else {
-                        return Err(ReasonClass::Invalid);
+                        return Err(ReasonClass::Invalid.into());
                     };
                     let default =
                         commonfabric_core_exec::eval::constant_datum(value, &labels.public());
@@ -4955,7 +5084,9 @@ impl Execution<'_> {
                             {
                                 effects.session_columns.insert(
                                     (
-                                        self.core.ok_or(ReasonClass::Policy)?.space_id(),
+                                        self.core
+                                            .ok_or_else(|| Unprepared::fault("live space"))?
+                                            .space_id(),
                                         instance,
                                         installed.hash,
                                         id,
@@ -4969,7 +5100,7 @@ impl Execution<'_> {
                             // confidentiality of every value in the `push`.
                             _ if unchanged => {}
                             _ if installed.branch.is_some() => {
-                                return Err(ReasonClass::Unsupported(Unsupported::Branch));
+                                return Err(ReasonClass::Unsupported(Unsupported::Branch).into());
                             }
                             _ => {
                                 if lender.is_some() {
@@ -4980,7 +5111,7 @@ impl Execution<'_> {
                                          owns cannot be written yet",
                                     );
                                 }
-                                return Err(ReasonClass::Unsupported(Unsupported::TabValue));
+                                return Err(ReasonClass::Unsupported(Unsupported::TabValue).into());
                             }
                         }
                     }
@@ -5007,7 +5138,7 @@ impl Execution<'_> {
                         stored.fields.insert(field.0, reference);
                         continue;
                     }
-                    let reference = origins.get(*use_id).ok_or(ReasonClass::Policy)?;
+                    let reference = origins.get(*use_id).ok_or(ReasonClass::Invalid)?;
                     if let Some(digest) = reference.digest
                         && reference.bindings == *bindings
                     {
@@ -5016,11 +5147,11 @@ impl Execution<'_> {
                         continue;
                     }
                     if origin.0 == instance || reference.lineage != origin.1.plan.header.lineage {
-                        return Err(ReasonClass::Policy);
+                        return Err(ReasonClass::Invalid.into());
                     }
                     let config = super::pattern::Configuration::new(
-                        self.live.ok_or(ReasonClass::Policy)?,
-                        peer.ok_or(ReasonClass::Policy)?,
+                        self.live.ok_or_else(|| Unprepared::fault("live space"))?,
+                        peer.ok_or_else(|| Unprepared::fault("event principal"))?,
                         origin.1,
                         (origin.0, reference.site),
                         v,
@@ -5103,7 +5234,7 @@ impl Execution<'_> {
                 },
                 &self.application.unmatched,
             )?;
-            let first = classes.next_class(0).map_err(|_| ReasonClass::Policy)?;
+            let first = classes.next_class(0).map_err(Unprepared::fault)?;
             for &index in &layout.indexes {
                 let shape = {
                     let staged = staged_labels.borrow();
@@ -5113,7 +5244,7 @@ impl Execution<'_> {
                                 .class_shape(id)
                                 .or_else(|| staged.get(id.checked_sub(first)? as usize))
                         })
-                        .ok_or(ReasonClass::Policy)?
+                        .ok_or_else(|| Unprepared::fault("event label"))?
                 };
                 stored.visibility.insert(index, stage(&shape)?);
             }
@@ -5162,12 +5293,12 @@ impl Execution<'_> {
                             effects.personal_columns(destination),
                         )
                     })
-                    .map_err(|_| ReasonClass::Unavailable)?
+                    .map_err(Unprepared::fault)?
                 {
-                    return refuse(call::Reason::detailed(call::Detail::Limit {
-                        limit: call::Limit::ValueBytes,
-                        value: binding::PERSONAL_BYTES,
-                    }));
+                    return refuse(call::Reason::limited(
+                        call::Limit::ValueBytes,
+                        binding::PERSONAL_BYTES,
+                    ));
                 }
             }
         }
@@ -5658,7 +5789,7 @@ impl Live {
                         ),
                     );
                     (
-                        EventOverlay::new(EventOutcome::Refused(RefusalReason::class(reason))),
+                        EventOverlay::new(EventOutcome::Refused(RefusalReason::from(reason))),
                         vec![],
                         Effects::default(),
                     )
@@ -5913,7 +6044,13 @@ impl Live {
                 self.application.sequencing.event_time(self.core.store())?;
             let mut prepared = match &installed {
                 Some(installed) if reply.target.owning_row.is_some() => {
-                    reply.finish_agent(&self, installed, lost)
+                    match reply.finish_agent(&self, installed, lost) {
+                        Ok(prepared) => Ok(prepared),
+                        Err(Unprepared::Refused(class)) => Err(class),
+                        Err(Unprepared::Answer(disposition)) => Ok(self
+                            .execution()
+                            .declined(Input::Response(&reply.result), disposition)),
+                    }
                 }
                 Some(installed) => {
                     let mut execution = self.execution();
@@ -5928,11 +6065,11 @@ impl Live {
                         registry,
                     )
                 }
-                None => Err(ReasonClass::Policy),
+                None => Err(ReasonClass::NotFound),
             }
             .unwrap_or_else(|class| {
                 (
-                    EventOverlay::new(EventOutcome::Refused(RefusalReason::class(class))),
+                    EventOverlay::new(EventOutcome::Refused(RefusalReason::from(class))),
                     vec![],
                     Effects::default(),
                 )
@@ -6014,11 +6151,8 @@ fn review_failure(peer: &Peer, message: &EventMessage) -> ReasonClass {
 /// handler asked for more paid requests than that (EFFECT-87).
 fn budget_reason(class: ReasonClass, over_day: Option<u32>) -> call::Reason {
     match over_day.filter(|_| class == ReasonClass::Budget) {
-        Some(limit) => call::Reason::detailed(call::Detail::Limit {
-            limit: call::Limit::DailyCalls,
-            value: limit.into(),
-        }),
-        None => call::Reason::new(class),
+        Some(limit) => call::Reason::limited(call::Limit::DailyCalls, limit.into()),
+        None => call::Reason::from_class(class).unwrap_or_else(call::Reason::unavailable),
     }
 }
 
@@ -6218,7 +6352,7 @@ fn a_delivery_that_is_replaced_before_the_commit_bounds_the_press() -> HostResul
             }),
         )?;
         let stale = Disposition::Refused {
-            reason: call::Reason::new(ReasonClass::StaleRender),
+            reason: call::Reason::stale_render(),
         };
         let expected = if commits {
             EventOutcome::Accepted(vec![])
@@ -6395,13 +6529,13 @@ fn commit_batch(
     if store.holds_foreign_file(effects.owned_values())? {
         overlay
             .commit_decision
-            .refuse(RefusalReason::class(ReasonClass::Unsupported(
+            .refuse(RefusalReason::from(ReasonClass::Unsupported(
                 Unsupported::File,
             )));
     } else if !fits {
         overlay
             .commit_decision
-            .refuse(RefusalReason::class(ReasonClass::Unsupported(
+            .refuse(RefusalReason::from(ReasonClass::Unsupported(
                 Unsupported::Tables,
             )));
     } else if let Some(child) = &effects.child {
@@ -6411,7 +6545,7 @@ fn commit_batch(
         record_classes(store, &effects.staged_labels)?;
         match child.prepare(store, actor)? {
             Ok(rows) => overlay.upserts.extend(rows),
-            Err(class) => overlay.commit_decision.refuse(RefusalReason::class(class)),
+            Err(class) => overlay.commit_decision.refuse(RefusalReason::from(class)),
         }
     }
     let claims = match overlay.plane_records.as_slice() {
@@ -6557,7 +6691,7 @@ fn commit_batch(
                 });
                 if pair_expired {
                     edit.commit_decision
-                        .refuse(RefusalReason::class(ReasonClass::ENDED));
+                        .refuse(RefusalReason::from(ReasonClass::ENDED));
                     return Ok((EventOverlay::new(edit.commit_decision), vec![]));
                 }
                 return Ok((edit, vec![]));
@@ -6576,7 +6710,7 @@ fn commit_batch(
             {
                 let Some(message) = message else {
                     return Ok((
-                        EventOverlay::new(EventOutcome::Refused(RefusalReason::class(reason))),
+                        EventOverlay::new(EventOutcome::Refused(RefusalReason::from(reason))),
                         vec![],
                     ));
                 };
@@ -6584,9 +6718,7 @@ fn commit_batch(
                     EventOverlay::new(invocation(
                         generation,
                         message,
-                        Disposition::Refused {
-                            reason: call::Reason::new(reason),
-                        },
+                        RefusalReason::from(reason).disposition(),
                         false,
                     )),
                     vec![],
@@ -6634,13 +6766,14 @@ fn commit_batch(
 
 /// Why a branch did not take an event. Nothing of the event remains, and the
 /// space goes on. Returns nothing for a fault of the store.
-fn unrecorded(error: &AdminError) -> Option<ReasonClass> {
+fn unrecorded(error: &AdminError) -> Option<call::Reason> {
     let exceeded = |error: &binding::Error| {
-        matches!(error, binding::Error::WalBudgetExceeded).then_some(ReasonClass::Budget)
+        matches!(error, binding::Error::WalBudgetExceeded).then(call::Reason::budget)
     };
     let history = match error {
-        AdminError::Refused(class) => return Some(*class),
-        AdminError::Save(refusal) => return Some(refusal.class()),
+        AdminError::Refused(class) => return call::Reason::from_class(*class),
+        AdminError::Denied(reason) => return Some(reason.clone()),
+        AdminError::Save(refusal) => return call::Reason::from_class(refusal.class()),
         AdminError::Store(error) => return exceeded(error),
         AdminError::History(error) => error,
     };
@@ -6648,18 +6781,20 @@ fn unrecorded(error: &AdminError) -> Option<ReasonClass> {
         // A branch holds no row of a relation that declares authorship or
         // writers. The check precedes any write.
         HistoryError::PolicyUnavailable(_) | HistoryError::UnsupportedOverlay => {
-            Some(ReasonClass::Unsupported(Unsupported::Branch))
+            Some(call::Reason::unsupported(Unsupported::Branch))
         }
-        HistoryError::PolicyLoosening(_)
-        | HistoryError::WriteDenied(_)
-        | HistoryError::Unauthorized(_)
-        | HistoryError::Floors(_) => Some(ReasonClass::Policy),
+        HistoryError::Label(_, reason) => Some(reason.clone()),
+        HistoryError::PolicyLoosening(_) | HistoryError::WriteDenied(_) => {
+            Some(call::Reason::unsupported(Unsupported::Branch))
+        }
+        HistoryError::Unauthorized(_) => Some(call::Reason::role(Role::Writer)),
+        HistoryError::Floors(_) => Some(call::Reason::evidence()),
         // The table lacks the field (STORE-23), or the server does not know
         // the declarations of a row (LIFE-100).
         HistoryError::Undeclared(_)
         | HistoryError::Undecoded(_)
-        | HistoryError::AmbiguousPlan(_) => Some(ReasonClass::Unavailable),
-        HistoryError::StaleBranch => Some(ReasonClass::NotFound),
+        | HistoryError::AmbiguousPlan(_) => Some(call::Reason::unavailable()),
+        HistoryError::StaleBranch => Some(call::Reason::not_found()),
         HistoryError::Store(error) => exceeded(error),
         HistoryError::InvalidBranch
         | HistoryError::Labels(_)
@@ -6675,7 +6810,7 @@ fn a_broken_branch_log_is_a_fault_and_an_unsupported_write_is_a_refusal() {
     assert_eq!(refusal(HistoryError::InvalidBranch), None);
     assert_eq!(
         refusal(HistoryError::UnsupportedOverlay),
-        Some(ReasonClass::Unsupported(Unsupported::Branch))
+        Some(call::Reason::unsupported(Unsupported::Branch))
     );
 }
 
@@ -7039,7 +7174,7 @@ fn oversized_render_slice_is_an_event_budget_refusal() {
     let limit = BatchLimits::default().max_bytes;
     for paired in [None, Some(128)] {
         assert!(
-            matches!(admit_review(&mut event,b"signed",&vec![0;limit],paired,64),Some(Outcome::Rejected{reason}) if reason==call::Reason::detailed(call::Detail::Limit{limit:call::Limit::EventBytes,value:limit as u64}))
+            matches!(admit_review(&mut event,b"signed",&vec![0;limit],paired,64),Some(Outcome::Rejected{reason}) if reason==call::ReceivedReason::from(call::Reason::limited(call::Limit::EventBytes, limit as u64)))
         );
     }
 }
@@ -7052,12 +7187,7 @@ fn submission_budget(burst: Option<usize>, send: usize, signature: usize) -> Opt
         .saturating_add(send)
         .saturating_add(signature.saturating_mul(if burst.is_some() { 2 } else { 1 }))
         > limit)
-        .then(|| Outcome::Rejected {
-            reason: call::Reason::detailed(call::Detail::Limit {
-                limit: call::Limit::EventBytes,
-                value: limit as u64,
-            }),
-        })
+        .then(|| Outcome::rejected(call::Reason::limited(call::Limit::EventBytes, limit as u64)))
 }
 
 #[test]
@@ -7156,7 +7286,7 @@ fn expired_pair_refuses_both_then_another_writer_indexes_a_setter_despite_send_r
         let send = EventOverlay::new(if n == 1 {
             EventOutcome::Accepted(vec![])
         } else {
-            EventOutcome::Refused(RefusalReason::class(ReasonClass::Evidence))
+            EventOutcome::Refused(RefusalReason::from(ReasonClass::Evidence))
         });
         assert!(peer.registered());
         assert!(peer.active());

@@ -586,14 +586,14 @@ pub(super) fn normalize_fields(
                         Value::Some(inner) => {
                             let label = labels
                                 .join_ids(&v.label, &inner.label)
-                                .map_err(|_| Refusal::Refused)?;
+                                .map_err(Refusal::from)?;
                             *v = inner.clone();
                             v.label = label;
                         }
                         Value::Undefined => {
                             datum.label = labels
                                 .join_ids(&datum.label, &v.label)
-                                .map_err(|_| Refusal::Refused)?;
+                                .map_err(Refusal::from)?;
                             values.remove(&id);
                             continue;
                         }

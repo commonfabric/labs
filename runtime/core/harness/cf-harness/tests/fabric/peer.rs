@@ -468,9 +468,9 @@ impl Peer {
                         } else if case == Case::Instances && e.target.handler == 9 {
                             Outcome::Receipt(Box::new(committed(id, Data::Bytes(SECOND.to_vec()))))
                         } else if let Case::Handler(detail) = case {
-                            let reason = outcome::Reason::detailed(outcome::Detail::Handler(
-                                detail.encode_utf16().collect(),
-                            ));
+                            let reason = outcome::ReceivedReason::detailed(
+                                outcome::Detail::Handler(detail.encode_utf16().collect()),
+                            );
                             Outcome::Receipt(Box::new(outcome::Outcome {
                                 disposition: Disposition::Refused { reason },
                                 not_kept: vec![],
@@ -492,7 +492,9 @@ impl Peer {
                         } else if case == Case::Parent {
                             Outcome::Receipt(Box::new(outcome::Outcome {
                                 disposition: Disposition::Refused {
-                                    reason: outcome::Reason::new(outcome::ReasonClass::Evidence),
+                                    reason: outcome::ReceivedReason::plain(
+                                        outcome::ReasonClass::Evidence,
+                                    ),
                                 },
                                 ..receipt(id)
                             }))
@@ -661,11 +663,11 @@ fn lineage(id: Id) -> LineageId {
     })
 }
 
-fn receipt(id: Id) -> outcome::Outcome {
+fn receipt(id: Id) -> outcome::ReceivedOutcome {
     committed(id, Data::Unit)
 }
 
-fn committed(id: Id, result: Data) -> outcome::Outcome {
+fn committed(id: Id, result: Data) -> outcome::ReceivedOutcome {
     outcome::Outcome {
         event: Some(id.to_vec()),
         request: None,
@@ -972,7 +974,7 @@ fn t_tool_13_16_missing_write_bound_stops_at_discovery() {
 }
 
 fn responses(id: Id) -> Vec<Outcome> {
-    use outcome::{Reason, ReasonClass};
+    use outcome::{ReasonClass, ReceivedReason};
     let reply = |disposition| {
         Outcome::Receipt(Box::new(outcome::Outcome {
             disposition,
@@ -987,7 +989,7 @@ fn responses(id: Id) -> Vec<Outcome> {
         }),
         reply(Disposition::Undisclosed),
         reply(Disposition::Refused {
-            reason: Reason::new(ReasonClass::Evidence),
+            reason: ReceivedReason::plain(ReasonClass::Evidence),
         }),
         reply(Disposition::Fault),
         reply(Disposition::PlanChanged),
@@ -999,7 +1001,7 @@ fn responses(id: Id) -> Vec<Outcome> {
         ReasonClass::Dependency,
     ] {
         cases.push(Outcome::Rejected {
-            reason: Reason::new(class),
+            reason: ReceivedReason::plain(class),
         });
     }
     cases

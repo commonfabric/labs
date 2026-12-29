@@ -12,7 +12,7 @@ use commonfabric_core_exec::{
     },
 };
 use commonfabric_core_ir::{bundle::content_hash, identity::Id, plan::Text};
-use commonfabric_core_kernel::{Clearance, FactoredLabel, Label, can_write, join_confidentiality};
+use commonfabric_core_kernel::{Clearance, FactoredLabel, Label, join_confidentiality};
 use commonfabric_core_store::{
     LabelClassId,
     events::{EventTarget, PrincipalId},
@@ -28,7 +28,7 @@ use crate::{
     HostResult,
     connectors::AgentPayload,
     lifecycle::now,
-    protocol::{EventMessage, Outcome, ReasonClass},
+    protocol::{EventMessage, Outcome, Reason, ReasonClass},
     queue::rejected,
 };
 
@@ -67,7 +67,7 @@ pub(super) fn settle(live: &mut Live, peer: &Peer, message: &EventMessage) -> Ho
     // A session whose bound hides the space may write there (IDENT-17). What
     // the request says then refuses it as a missing request does.
     let hidden = peer.direct_read(live).is_none();
-    let refused = |class| rejected(if hidden { ReasonClass::NotFound } else { class });
+    let refused = |reason| Outcome::rejected(if hidden { Reason::not_found() } else { reason });
     let actor = peer.session.principal;
     let target = EventTarget {
         instance: live.instance,
@@ -76,7 +76,7 @@ pub(super) fn settle(live: &mut Live, peer: &Peer, message: &EventMessage) -> Ho
     };
     let key = &message.client_event_id;
     if let Some(receipt) = live.core.store().space_receipt(actor, target, key)? {
-        return Ok(Outcome::Receipt(Box::new(receipt)));
+        return Ok(Outcome::receipt(receipt));
     }
     let entry = live.core.person_request(actor, id)?;
     let classes = LabelStore::open(live.core.store())?;
@@ -95,27 +95,29 @@ pub(super) fn settle(live: &mut Live, peer: &Peer, message: &EventMessage) -> Ho
         let check = OutboxCheck {
             sinks: effects.specs(),
         };
-        let Ok(sink) = check.verify(live.core.store(), request, time) else {
-            return Ok(refused(ReasonClass::Policy));
+        let sink = match check.verify_event(live.core.store(), request, time)? {
+            Ok(sink) => sink,
+            Err(reason) => return Ok(refused(reason)),
         };
         if matches!(&command, Command::Settle(result) if result.len() > sink.max_response_bytes) {
-            return Ok(refused(ReasonClass::Budget));
+            return Ok(refused(Reason::budget()));
         }
     }
     let floor = peer.verified.write_bound();
-    let label = if matches!(command, Command::Remove) {
+    let mut label = if matches!(command, Command::Remove) {
         // Everybody who may read the request sees that it is gone, and knows
         // then that the pattern had its answer. So the step needs a session
         // that may read the state.
-        let knows = reader.course(&entry).is_some();
-        let hides = floor.is_some_and(|floor| !can_write(&floor, &asked));
-        (knows && !hides).then_some(asked)
+        if reader.course(&entry).is_none() {
+            return Ok(refused(Reason::not_found()));
+        }
+        asked
     } else {
         written(request, floor.as_ref(), command.writes())
     };
-    let Some(mut label) = label else {
-        return Ok(refused(ReasonClass::Policy));
-    };
+    if let Some(reason) = Reason::check_bound(floor.as_ref(), &label)? {
+        return Ok(refused(reason));
+    }
     let class = if command.writes() {
         // Whether this text is stored depends on what the runs did before.
         let before = reader.wrote(&entry).ok_or("Unknown label of a lease")?;
@@ -147,16 +149,16 @@ pub(super) fn settle(live: &mut Live, peer: &Peer, message: &EventMessage) -> Ho
     live.core.set_call(None);
     let receipt = receipt?;
     live.read_position()?;
-    Ok(Outcome::Receipt(Box::new(receipt)))
+    Ok(Outcome::receipt(receipt))
 }
 
 /// The label of what this outcome of a verb tells, or nothing if the session
 /// may not know it. What it tells about the state of a request has the label
 /// of the column `state`.
-pub(super) fn observed(
+pub(super) fn observed<R: commonfabric_core_store::schema::outcome::Redact>(
     live: &Live,
     peer: &Peer,
-    outcome: &Disposition,
+    outcome: &Disposition<R>,
 ) -> HostResult<Option<Label>> {
     let Some(id) = told(outcome) else {
         return Ok(Some(Label::default()));
@@ -173,14 +175,13 @@ pub(super) fn observed(
     Ok(reader.course(&entry).filter(|_| asked.is_some()))
 }
 
-/// The label of what a session writes to the request, or nothing if the limits
-/// of the session exceed those of the answer that the pattern declared. `text`
+/// The label of what a session writes to the request. `text`
 /// says whether that is a milestone or a result, which can have a label of its
 /// own.
-fn written(request: &Request, floor: Option<&Label>, text: bool) -> Option<Label> {
+fn written(request: &Request, floor: Option<&Label>, text: bool) -> Label {
     let mut label = request.binding.response_label.clone();
     let Some(floor) = floor else {
-        return Some(label);
+        return label;
     };
     // RULING-PENDING(IDENT-26) A run with no declared ceiling may raise its
     // result and milestones to the actual conversation.
@@ -188,7 +189,7 @@ fn written(request: &Request, floor: Option<&Label>, text: bool) -> Option<Label
         label.confidentiality =
             join_confidentiality(&label.confidentiality, &floor.confidentiality);
     }
-    can_write(floor, &label).then_some(label)
+    label
 }
 
 /// What one session may read.

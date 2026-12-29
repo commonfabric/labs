@@ -754,16 +754,11 @@ impl Machine<'_, '_, '_> {
                                 Ok(answer) => answer,
                                 Err(failed) => {
                                     // A run cannot go on without a label.
-                                    let label = failed
-                                        .label
-                                        .map_err(|_| Failure(Box::new(FailureKind::Policy)))?;
+                                    let label = failed.label?;
                                     if let Some(label) = label {
                                         self.use_label(&label)?;
                                     }
-                                    return Err(match failed.refusal {
-                                        crate::Refusal::Limit => Failure::limit(),
-                                        _ => Failure::read_refused(),
-                                    });
+                                    return Err(failed.refusal.into());
                                 }
                             };
                             self.use_label(&value.label)?;
@@ -1303,7 +1298,7 @@ impl Machine<'_, '_, '_> {
             RequireIntegrity { value, meets } => {
                 let meets = self.branch_arg(frame, *meets)?;
                 if *meets.value != Value::Bool(true) {
-                    return Err(Failure::read_refused());
+                    return Err(Failure::evidence());
                 }
                 let value = self.arg(frame, *value)?;
                 return Ok(Some(Slot::immutable(self.with_branch(value)?)));
@@ -1654,11 +1649,11 @@ impl Machine<'_, '_, '_> {
                             self.operand(&field.label)?;
                         }
                         label = self.operation_label()?;
-                        if !self
+                        if let Access::Refused(denied) = self
                             .labels
-                            .can_access_id(self.environment.session.clearance(), &label)?
+                            .check_read(self.environment.session.clearance(), &label)?
                         {
-                            return Err(Failure::read_refused());
+                            return Err(Failure::denied(RunFault::ReadRefused, denied));
                         }
                         let reply = request
                             .reply(row, &label)

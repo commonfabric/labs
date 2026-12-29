@@ -305,7 +305,7 @@ impl Read<'_, '_> {
         };
         let compared = functions.map_or(&[][..], |f| &f.parts);
         let parts = try_map(compared, |(function, argument)| {
-            Ok((*function, self.argument(argument, params)?))
+            Ok::<_, Refusal>((*function, self.argument(argument, params)?))
         })?;
         let scan = |read: &mut Self| {
             let terms =
@@ -457,7 +457,7 @@ impl Read<'_, '_> {
                     0 => None,
                     class => {
                         let next = source.classes.label(class, self.labels);
-                        Some(next.ok_or(Refusal::Refused)?)
+                        Some(next.ok_or(Refusal::Unavailable)?)
                     }
                 };
                 let declared = field.map(|field| {
@@ -466,13 +466,12 @@ impl Read<'_, '_> {
                 });
                 for next in stored.iter().chain(&declared) {
                     let joined = self.labels.join_ids(&label, next);
-                    label = joined.map_err(|_| Refusal::Refused)?;
+                    label = joined?;
                 }
             }
             if self
                 .labels
-                .can_access_id(self.evaluator.session.clearance(), &label)
-                .map_err(|_| Refusal::Refused)?
+                .can_access_id(self.evaluator.session.clearance(), &label)?
             {
                 readable.insert(class, label);
             }
@@ -496,7 +495,7 @@ impl Read<'_, '_> {
             Err(fts::SearchError::NeedsRebuild) if page.is_some() => return Ok(None),
             Err(fts::SearchError::NeedsRebuild) => return scan(self),
             Err(fts::SearchError::Operation(op)) => return Err(search::fault(op)),
-            Err(_) => return Err(Refusal::Refused),
+            Err(_) => return Err(Refusal::Unavailable),
         };
         for key in &failed {
             let held = source.snapshot.text_presence(site.index, key);
@@ -513,7 +512,7 @@ impl Read<'_, '_> {
             let held = source.snapshot.text_presence(site.index, key);
             let held = held.map_err(|_| Refusal::Missing)?;
             for (class, _) in &held {
-                self.observe(readable.get(class).ok_or(Refusal::Refused)?)?;
+                self.observe(readable.get(class).ok_or(Refusal::Unavailable)?)?;
             }
             if let Some(parameter) = parameter.filter(|_| !held.is_empty()) {
                 self.observe(&parameter.label)?;
@@ -568,7 +567,7 @@ impl Read<'_, '_> {
                 }
                 Ok(texts)
             })
-            .map_err(|_| Refusal::Refused)?;
+            .map_err(|_| Refusal::Unavailable)?;
         Ok(Some(Prepared {
             query: id,
             site: site.clone(),
@@ -622,7 +621,7 @@ impl Read<'_, '_> {
                     .world
                     .rows
                     .get(&key)
-                    .ok_or(Refusal::Refused)?;
+                    .ok_or(Refusal::Unavailable)?;
                 self.scan_row(
                     &key,
                     row,

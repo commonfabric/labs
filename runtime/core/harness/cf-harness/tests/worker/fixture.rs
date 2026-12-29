@@ -835,7 +835,7 @@ impl Worker {
             }
         } else {
             Disposition::Refused {
-                reason: outcome::Reason::new(outcome::ReasonClass::Policy),
+                reason: outcome::ReceivedReason::plain(outcome::ReasonClass::Label),
             }
         };
         let kind = Outcome::Receipt(Box::new(outcome::Outcome {

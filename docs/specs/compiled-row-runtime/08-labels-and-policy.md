@@ -275,7 +275,8 @@ Checks run in four places:
 - **LABEL-73.** Every path that writes passes the same admission: a
   handler's write, a statement, a rule's write, a migration, an undo, and a
   merge.
-- **LABEL-74.** A check that lacks an input it needs refuses. This holds
+- **LABEL-74.** A check that lacks an input it needs stops the operation with
+  a fault. Only a decision of the kernel can give the reason `label`. This holds
   for a missing baseline in a comparison of declared labels, a missing set
   of members, a grant lookup that names no resource or no grantee, a
   missing time, and missing context for evidence.

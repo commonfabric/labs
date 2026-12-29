@@ -38,7 +38,7 @@ use commonfabric_core_server::{
     exec_core::Bootstrap,
     http::PlanAssets,
     protocol::{
-        ClientMessage, FirstMessage, FrameMessage, Outcome, Reason, ReasonClass, Refusal,
+        ClientMessage, FirstMessage, FrameMessage, Outcome, ReasonClass, ReceivedReason, Refusal,
         ServerMessage, SubscribeMessage, Unsupported, ViewWindow,
     },
 };
@@ -1742,7 +1742,7 @@ async fn create_after_an_edit(source: &str, edited: &str) -> Outcome {
     let repeated = settle(&mut page, &make).await;
     if let Outcome::Refused { reason } = &second {
         // The stored refusal has a class that earlier releases read.
-        let recorded = Reason::new(reason.class().recorded());
+        let recorded = ReceivedReason::plain(reason.class().recorded());
         assert_eq!(repeated, Outcome::Refused { reason: recorded });
     } else {
         assert_eq!(repeated, second);
@@ -2253,7 +2253,7 @@ type Board = {
         let make = click(&author, hash, &lock, "make", 1);
         let refused = settle(&mut author, &make).await;
         assert!(
-            matches!(&refused, Outcome::Refused { reason } if reason.class() == ReasonClass::Policy),
+            matches!(&refused, Outcome::Refused { reason } if reason.class() == ReasonClass::Label),
             "{arguments}: {refused:?}"
         );
         drop(author);
@@ -3085,6 +3085,75 @@ async fn a_button_calls_the_instance_that_a_stored_reference_names() {
 }
 
 #[tokio::test]
+async fn the_person_who_called_a_shelf_sees_what_the_shelf_threw() {
+    use commonfabric_core_store::schema::outcome::Detail;
+    let shelves = Shelves::new(&SHELVES.replace(
+        r#"s.notes.push({ text: "Noted", caller: issuer });"#,
+        r#"if (s.notes.length === 0) throw new Error("Enter a title");
+        s.notes.push({ text: "Noted", caller: issuer });"#,
+    ))
+    .await;
+    let (addr, stop, task) = installed::serve(shelves.dir.path()).await;
+    let mut page = shelves.page(addr, 1).await;
+    let tell = shelves.press(&page, "entry#tell", 1);
+    for _ in 0..2 {
+        let outcome = settle(&mut page, &tell).await;
+        assert!(
+            matches!(&outcome, Outcome::Refused { reason }
+            if reason.detail() == Some(&Detail::Handler("Enter a title".encode_utf16().collect()))),
+            "{outcome:?}"
+        );
+    }
+    drop(page);
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+    assert!(shelves.callers().is_empty());
+}
+
+#[tokio::test]
+async fn a_called_shelf_keeps_the_text_of_a_private_failure_from_another_person() {
+    use commonfabric_core_store::schema::outcome::Disposition;
+    let source = SHELVES
+        .replace(
+            "type PerUser,",
+            "type PerUser, type Confidential, type UserRole,",
+        )
+        .replace(
+            "type ShelfState = {",
+            r#"type ShelfState = {
+            reader: Principal;
+            secret: Confidential<string, readonly [UserRole<"reader">]>;"#,
+        )
+        .replace(
+            r#""shelves">>((_, s) => {
+  const shelf: InstanceRef<Shelf> = Cupboard({});"#,
+            r#""shelves">>((_, s, { issuer }) => {
+  const shelf: InstanceRef<Shelf> = Cupboard({reader:issuer,secret:"Private"});"#,
+        )
+        .replace(
+            r#"s.notes.push({ text: "Noted", caller: issuer });"#,
+            r#"if (s.secret === "Private") throw new Error("Enter a title");
+  s.notes.push({ text: "Noted", caller: issuer });"#,
+        );
+    let shelves = Shelves::new(&source).await;
+    let (addr, stop, task) = installed::serve(shelves.dir.path()).await;
+    let mut page = shelves.page(addr, 2).await;
+    let tell = shelves.press(&page, "entry#tell", 1);
+    for _ in 0..2 {
+        let outcome = settle(&mut page, &tell).await;
+        assert!(
+            matches!(&outcome, Outcome::Receipt(receipt)
+            if matches!(receipt.disposition, Disposition::Undisclosed)),
+            "{outcome:?}"
+        );
+    }
+    drop(page);
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+    assert!(shelves.callers().is_empty());
+}
+
+#[tokio::test]
 async fn a_button_calls_the_instance_that_each_person_keeps() {
     let shelves = Shelves::new(SHELVES).await;
     let (addr, stop, task) = installed::serve(shelves.dir.path()).await;
@@ -3368,7 +3437,7 @@ const forget ="#)
             )
             .await;
             assert!(
-                matches!(&public, Outcome::Refused { reason } if reason.class() == ReasonClass::Policy),
+                matches!(&public, Outcome::Refused { reason } if reason.class() == ReasonClass::Label),
                 "{public:?}"
             );
         }

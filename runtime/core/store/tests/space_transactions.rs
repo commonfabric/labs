@@ -976,8 +976,8 @@ fn names_refusals_and_nonce_scope_use_the_same_memory_transactions() {
     let mut seq = Sequencer::open(&mut store, BatchLimits::default()).unwrap();
     seq.submit_space(
         &event(&wrong),
-        EventOverlay::new(EventOutcome::Refused(RefusalReason::class(
-            ReasonClass::Policy,
+        EventOverlay::new(EventOutcome::Refused(RefusalReason::from(
+            ReasonClass::Label,
         ))),
         BatchOptions::default(),
         |_| panic!("Refusal ran"),

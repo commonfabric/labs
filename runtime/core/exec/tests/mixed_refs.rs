@@ -154,7 +154,7 @@ fn t_label_29_membership_and_a_refusal_are_indistinguishable_across_private_worl
         );
         assert_eq!(
             result.deliver(&viewer(&[]), &mut labels),
-            Err(Refusal::Refused)
+            Err(Refusal::Unavailable)
         );
     }
 }
@@ -1458,10 +1458,10 @@ mod durable {
             panic!()
         };
         assert_eq!(bound, &link);
-        assert_eq!(
+        assert!(matches!(
             field_reference(bound, id(5), &classes, Some(&floor()), &mut labels),
-            Err(Refusal::Refused)
-        );
+            Err(Refusal::Denied(denied)) if denied.check() == commonfabric_core_kernel::Check::Integrity
+        ));
     }
 
     #[test]
@@ -2289,7 +2289,12 @@ mod durable {
                     Ok(())
                 })
                 .map(|s| s.rows.into_iter().map(|r| r.id).collect::<Vec<_>>())
-                .map_err(|_| Refusal::Refused);
+                .map_err(|error| error.reason);
+            let actual = actual.map_err(|error| {
+                assert!(matches!(error, Refusal::Denied(denied)
+                    if denied.check() == commonfabric_core_kernel::Check::Integrity));
+                Reason::Refused
+            });
             assert_eq!(actual, expected);
             assert_eq!(audit.into_inner(), skipped);
         }

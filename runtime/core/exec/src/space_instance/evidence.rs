@@ -7,10 +7,7 @@ use commonfabric_core_ir::{
     identity::{Cause, SiteId, mint},
 };
 use commonfabric_core_kernel::trusted::SessionCrypto;
-use commonfabric_core_store::{
-    binding::Error,
-    schema::outcome::{Detail, Reason, ReasonClass},
-};
+use commonfabric_core_store::{binding::Error, schema::outcome::Reason};
 
 use super::{PrincipalId, Session, SpaceInstance};
 
@@ -78,8 +75,8 @@ impl SpaceInstance {
         evidence: Option<&ReviewEvidence>,
         now_ms: i64,
     ) -> Result<VerifiedReview, Reason> {
-        let invalid = || Reason::new(ReasonClass::Evidence);
-        let field = |id| Reason::detailed(Detail::Field(id));
+        let invalid = || Reason::evidence();
+        let field = |id| Reason::field(id);
         if session.acts_for {
             return Err(invalid());
         }
@@ -106,7 +103,7 @@ impl SpaceInstance {
         let issued = self
             .store
             .review_nonce(review.nonce, now_ms)
-            .map_err(|_| Reason::new(ReasonClass::Unavailable))?
+            .map_err(|_| Reason::unavailable())?
             .ok_or_else(|| field(4))?;
         if issued.space != review.space_id
             || issued.principal != session.principal
@@ -153,17 +150,17 @@ impl ReviewNonceStore<'_> {
         ttl_ms: i64,
     ) -> Result<ReviewNonce, ReviewError> {
         let space = &mut *self.0;
-        let refuse = |class| ReviewError::Refused(Reason::new(class));
+        let refuse = ReviewError::Refused;
         if space.space_id() != space_id || space.role(principal) != Some(super::Role::Owner) {
-            return Err(refuse(ReasonClass::NotFound));
+            return Err(refuse(Reason::not_found()));
         }
         if acts_for || !verb_id.reviewed() {
-            return Err(refuse(ReasonClass::Evidence));
+            return Err(refuse(Reason::evidence()));
         }
         let expires_at_ms = now_ms
             .checked_add(ttl_ms)
             .filter(|&end| end > now_ms)
-            .ok_or_else(|| refuse(ReasonClass::Invalid))?;
+            .ok_or_else(|| refuse(Reason::invalid()))?;
         let ingress = space.admission(principal)?.ingress();
         let id = mint(
             &space.store.space_identity()?,
@@ -202,7 +199,7 @@ impl ReviewNonceStore<'_> {
         now_ms: i64,
     ) -> Result<VerifiedReview, ReviewError> {
         if self.0.role(session.principal).is_none() {
-            return Err(ReviewError::Refused(Reason::new(ReasonClass::NotFound)));
+            return Err(ReviewError::Refused(Reason::not_found()));
         }
         let proof = self
             .0

@@ -13,6 +13,9 @@ pub enum Check {
     /// Somebody who can read the field may not read the value.
     FieldReaders,
 
+    /// No declared writer matches the handler making this change.
+    Writer,
+
     /// The value lacks the required evidence. After `check_read` this also means
     /// that the person could read the value without the requirement. After
     /// `check_evidence` it says nothing about readers.
@@ -122,6 +125,29 @@ impl LabelDictionary {
         Ok(refused(Check::FieldReaders, value, Some(field)))
     }
 
+    /// Checks one clause of declared writers. Each alternative pairs the writer
+    /// with whether its required review, if any, is present. A missing review
+    /// matters only when the handler matches that alternative.
+    pub fn check_writer(
+        &self,
+        handler: Option<&crate::ref_writes::Writer>,
+        alternatives: impl Iterator<Item = (crate::ref_writes::Writer, bool)>,
+        value: &TimedLabel,
+    ) -> Access {
+        let mut missing = Check::Writer;
+        if let Some(handler) = handler {
+            for (writer, reviewed) in alternatives {
+                if crate::decisions::authorize_write(handler, &[writer]) {
+                    if reviewed {
+                        return Access::Allowed;
+                    }
+                    missing = Check::Integrity;
+                }
+            }
+        }
+        refused(missing, value, None)
+    }
+
     /// Decides whether the value has the evidence that `floor` requires. It does
     /// not decide whether anybody may read the value.
     pub fn check_evidence(&self, floor: &Clearance, value: &TimedLabel) -> Checked {
@@ -161,6 +187,41 @@ mod tests {
             Access::Allowed => None,
             Access::Refused(denied) => Some(denied.check()),
         }
+    }
+
+    #[test]
+    fn a_writer_has_to_match_both_the_artifact_and_the_symbol() {
+        use crate::ref_writes::Writer;
+        let labels = LabelDictionary::new();
+        let handler = Writer {
+            artifact: [1; 32],
+            symbol: 2,
+        };
+        let check = |artifact, symbol, reviewed| {
+            labels.check_writer(
+                Some(&handler),
+                std::iter::once((
+                    Writer {
+                        artifact: [artifact; 32],
+                        symbol,
+                    },
+                    reviewed,
+                )),
+                &labels.public(),
+            )
+        };
+        assert_eq!(check(1, 2, true), Access::Allowed);
+        assert_eq!(check_of(Ok(check(1, 2, false))), Some(Check::Integrity));
+        assert_eq!(
+            labels.check_writer(
+                Some(&handler),
+                [(handler, false), (handler, true)].into_iter(),
+                &labels.public()
+            ),
+            Access::Allowed
+        );
+        assert_eq!(check_of(Ok(check(1, 3, false))), Some(Check::Writer));
+        assert_eq!(check_of(Ok(check(2, 2, true))), Some(Check::Writer));
     }
 
     #[test]

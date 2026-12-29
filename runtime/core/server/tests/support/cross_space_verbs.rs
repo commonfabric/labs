@@ -670,7 +670,7 @@ async fn a_call_labels_a_draft_that_the_view_was_created_with() {
     let draft = [("View.draft", Value::Number(7.0f64.to_bits()))];
     let mut spaces = Spaces::configured(settings(), BOARD, &drafting(), &draft).await;
     let called = spaces.verb("send", []).await;
-    assert_eq!(refused(&called), Some(ReasonClass::Policy), "{called:?}");
+    assert_eq!(refused(&called), Some(ReasonClass::Label), "{called:?}");
     spaces.count(0.0).await;
     spaces.restart(Spaces::open_view).await;
     let called = spaces.verb("send", []).await;
@@ -1705,12 +1705,27 @@ async fn a_view_calls_a_board_that_the_persons_home_names() {
 }
 
 #[tokio::test]
-async fn a_refusal_by_the_board_reaches_the_caller_without_its_text() {
+async fn a_refusal_by_the_board_reaches_the_caller_with_its_text() {
     let mut spaces = Spaces::new(VIEW).await;
     let by = Argument::Number(Number::new(13.0));
     let called = spaces.verb("addTyped", [by]).await;
     assert_eq!(refused(&called), Some(ReasonClass::Handler), "{called:?}");
-    assert!(!format!("{called:?}").contains("Thirteen"), "{called:?}");
+    let reason = match &called {
+        Outcome::Refused { reason } => reason,
+        Outcome::Receipt(receipt) => {
+            let Disposition::Refused { reason } = &receipt.disposition else {
+                panic!("{called:?}")
+            };
+            reason
+        }
+        _ => panic!("{called:?}"),
+    };
+    assert_eq!(
+        reason.detail(),
+        Some(&commonfabric_core_store::schema::outcome::Detail::Handler(
+            "Thirteen is not allowed.".encode_utf16().collect()
+        ))
+    );
     spaces.count(0.0).await;
     spaces.stop().await;
 }
@@ -1875,7 +1890,7 @@ async fn a_call_carries_data_stored_beside_the_view_with_its_label() {
         let called = spaces.verb(name, []).await;
         assert_eq!(
             refused(&called),
-            Some(ReasonClass::Policy),
+            Some(ReasonClass::Label),
             "{name}: {called:?}"
         );
     }
@@ -1926,7 +1941,7 @@ async fn an_event_stores_a_value_whose_label_is_new_to_its_space() {
     // and a copy keeps it. The space has stored that label, but not the one with
     // both certificates, of which `signed` adds its own. `secret` has none.
     for (name, expected) in [
-        ("signSecret", Some(ReasonClass::Policy)),
+        ("signSecret", Some(ReasonClass::Evidence)),
         ("checkApproved", None),
         ("signApproved", None),
     ] {
@@ -1947,7 +1962,7 @@ async fn a_call_returns_private_data_of_the_board_with_its_label() {
     spaces.role(None).await;
     for (name, expected) in [
         ("addSame", None),
-        ("addKept", Some(ReasonClass::Policy)),
+        ("addKept", Some(ReasonClass::Label)),
         ("keepKept", None),
     ] {
         let event = spaces.exported(name, []);
@@ -1968,7 +1983,7 @@ async fn a_call_keeps_a_label_of_the_view_that_equals_the_boards() {
     let mut spaces = Spaces::with(&keeping(), &storing()).await;
     spaces.role(None).await;
     spaces.restart(Spaces::open_view).await;
-    for (name, expected) in [("addSame", None), ("addSecret", Some(ReasonClass::Policy))] {
+    for (name, expected) in [("addSame", None), ("addSecret", Some(ReasonClass::Label))] {
         let event = spaces.exported(name, []);
         let called = reply(&mut spaces.owner, event).await;
         assert_eq!(refused(&called), expected, "{name}: {called:?}");
@@ -2003,7 +2018,7 @@ async fn a_button_sends_stored_data_with_its_label() {
         let mut page = spaces.page(2).await;
         let event = press(&mut spaces);
         let called = reply(&mut page, event).await;
-        assert_eq!(refused(&called), Some(ReasonClass::Policy), "{called:?}");
+        assert_eq!(refused(&called), Some(ReasonClass::Label), "{called:?}");
         spaces.count(0.0).await;
         spaces.restart(Spaces::open_view).await;
         let mut page = spaces.page(2).await;
@@ -2230,7 +2245,7 @@ async fn a_called_verb_can_call_another_instance() {
     }
     // The runtime does not pass on the readers of the view's data yet.
     let called = spaces.verb("addSaved", []).await;
-    assert_eq!(refused(&called), Some(ReasonClass::Policy), "{called:?}");
+    assert_eq!(refused(&called), Some(ReasonClass::Label), "{called:?}");
     spaces.role(Some(Role::Reader)).await;
     let called = spaces.verb("addOne", []).await;
     assert!(refused(&called).is_some(), "{called:?}");

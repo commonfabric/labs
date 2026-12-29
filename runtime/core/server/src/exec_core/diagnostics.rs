@@ -236,7 +236,7 @@ mod tests {
                 error,
             )
         };
-        let failure = Failure::new("pack", Refusal::Refused).at("projection", ViewId(1));
+        let failure = Failure::new("pack", Refusal::Unavailable).at("projection", ViewId(1));
         assert_eq!(
             describe(&failure),
             "Execution refused phase=projection step=pack plan=abababababab view=1 error=Refused"

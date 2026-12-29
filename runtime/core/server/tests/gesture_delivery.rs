@@ -47,7 +47,7 @@ use commonfabric_core_compiler::CompiledPlan;
 use commonfabric_core_exec::{Reference, Value};
 use commonfabric_core_ir::plan::{RuleTrigger, decode_executable};
 use commonfabric_core_kernel::LabelDictionary;
-use commonfabric_core_server::protocol::{Outcome, Reason, ReasonClass};
+use commonfabric_core_server::protocol::{Outcome, ReasonClass};
 use commonfabric_core_store::members::Role;
 use gesture::*;
 use serde_json::json;
@@ -1040,7 +1040,9 @@ async fn session_refuses_response_send_only_and_repair_handlers_like_unknown_tar
         assert_eq!(
             result.outcome,
             Some(Outcome::Refused {
-                reason: Reason::new(ReasonClass::NotFound)
+                reason: commonfabric_core_store::schema::outcome::ReceivedReason::plain(
+                    ReasonClass::NotFound
+                )
             })
         );
         assert_eq!(result.broadcasts, 0);
@@ -1968,7 +1970,9 @@ export const Bakery = pattern((s: PatternState<State>) => {
         assert_eq!(
             other.outcome,
             Some(Outcome::Refused {
-                reason: Reason::new(ReasonClass::Role(Role::Owner))
+                reason: commonfabric_core_store::schema::outcome::ReceivedReason::plain(
+                    ReasonClass::Role(Role::Owner)
+                )
             })
         );
     }
@@ -2462,7 +2466,9 @@ async fn t_share_13_forwarded_verbs_require_the_actors_ownership() {
     assert_eq!(
         result.outcome,
         Some(Outcome::Refused {
-            reason: Reason::new(ReasonClass::Role(Role::Owner))
+            reason: commonfabric_core_store::schema::outcome::ReceivedReason::plain(
+                ReasonClass::Role(Role::Owner)
+            )
         })
     );
     assert_eq!(app.view(1).one("nav").text, "NoteNotePollPoll");
@@ -3001,7 +3007,7 @@ async fn reviewed_commit(case: Reception) {
                 denied = Some(nonce);
                 let outcome = invoke(&mut ws, 3, Some(proof)).await;
                 assert!(
-                    matches!(&outcome,Outcome::Refused{reason} if reason.class()==ReasonClass::Policy),
+                    matches!(&outcome,Outcome::Refused{reason} if reason.class()==ReasonClass::Evidence),
                     "{outcome:?}"
                 );
                 continue;

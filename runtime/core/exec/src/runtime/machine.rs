@@ -41,7 +41,29 @@ enum FailureKind {
     Bound(Limit, u64),
     /// An operand that is a failed value.
     Unavailable,
-    Policy,
+    Policy(PolicyError),
+    Missing(&'static str),
+    Denied(RunFault, commonfabric_core_kernel::Denied),
+    Evidence(RunFault),
+    Handler,
+}
+
+impl From<crate::Refusal> for Failure {
+    fn from(error: crate::Refusal) -> Self {
+        use crate::{Internal, Refusal};
+        match error {
+            Refusal::Denied(denied) => Self::denied(RunFault::ReadRefused, denied),
+            Refusal::Evidence => Self::evidence(),
+            Refusal::Fault(Internal::Kernel(cause)) => cause.into(),
+            Refusal::Fault(Internal::Missing(part)) => Self(Box::new(FailureKind::Missing(part))),
+            Refusal::Missing => RunFault::MissingRow.into(),
+            Refusal::Limit => Self::limit(),
+            Refusal::InvalidInput => Self::invalid_value(),
+            Refusal::Unavailable => Self::unavailable(),
+            Refusal::Handler => Self(Box::new(FailureKind::Handler)),
+            Refusal::Unsupported => Self::read_refused(),
+        }
+    }
 }
 
 impl From<RunFault> for Failure {
@@ -58,16 +80,37 @@ impl From<super::numeric::NumericFault> for Failure {
 }
 
 impl From<PolicyError> for Failure {
-    fn from(_: PolicyError) -> Self {
-        Self(Box::new(FailureKind::Policy))
+    fn from(fault: PolicyError) -> Self {
+        Self(Box::new(FailureKind::Policy(fault)))
     }
 }
 
 impl Failure {
+    fn denied(fault: RunFault, denied: commonfabric_core_kernel::Denied) -> Self {
+        Self(Box::new(FailureKind::Denied(fault, denied)))
+    }
+
+    fn evidence() -> Self {
+        Self(Box::new(FailureKind::Evidence(RunFault::ReadRefused)))
+    }
+
+    fn refusal(self) -> crate::Refusal {
+        match *self.0 {
+            FailureKind::Policy(error) => error.into(),
+            FailureKind::Missing(part) => crate::Refusal::fault(part),
+            FailureKind::Denied(_, denied) => crate::Refusal::Denied(denied),
+            FailureKind::Bound(..) => crate::Refusal::Limit,
+            FailureKind::Unavailable => crate::Refusal::Unavailable,
+            FailureKind::Evidence(_) => crate::Refusal::Evidence,
+            FailureKind::Handler => crate::Refusal::Handler,
+            FailureKind::Run(_) => crate::Refusal::fault("observation"),
+        }
+    }
+
     /// The reason that a view gives where this failure ends an expression.
     fn reason(&self) -> Option<UnavailableReason> {
         match &*self.0 {
-            FailureKind::Unavailable => Some(UnavailableReason::Error),
+            FailureKind::Unavailable | FailureKind::Handler => Some(UnavailableReason::Error),
             FailureKind::Run(fault) if fault.is_computation() => Some(UnavailableReason::Error),
             _ => None,
         }
@@ -95,11 +138,6 @@ impl Failure {
     #[cfg_attr(target_arch = "wasm32", inline(never))]
     fn unavailable() -> Self {
         Self(Box::new(FailureKind::Unavailable))
-    }
-
-    #[cfg_attr(target_arch = "wasm32", inline(never))]
-    fn write_refused(site: &InstructionSite) -> Self {
-        RunFault::WriteRefused(site.clone()).into()
     }
 
     #[cfg_attr(target_arch = "wasm32", inline(never))]
@@ -599,15 +637,42 @@ pub(crate) fn execute(
         Ok(value) => Ok(value),
         // Nothing in the function could go on without the failed value.
         Err(failure) if vm.isolated && failure.reason().is_some() => {
-            let label = vm.operation_label().map_err(|_| crate::Refusal::Refused)?;
-            vm.observe(&label).map_err(|_| crate::Refusal::Refused)?;
-            let reason = failure.reason().ok_or(crate::Refusal::Refused)?;
+            let label = vm.operation_label().map_err(Failure::refusal)?;
+            vm.observe(&label).map_err(Failure::refusal)?;
+            let reason = failure
+                .reason()
+                .ok_or(crate::Refusal::fault("failed value"))?;
             Ok(Datum::new(Value::Reason(reason), label))
         }
         Err(Failure(cause)) => {
+            #[cfg(not(target_arch = "wasm32"))]
+            let mut reason = None;
             let (fault, bound) = match *cause {
-                FailureKind::Policy | FailureKind::Unavailable => {
-                    return Err(crate::Refusal::Refused);
+                FailureKind::Policy(error) => return Err(error.into()),
+                FailureKind::Missing(part) => return Err(crate::Refusal::fault(part)),
+                FailureKind::Unavailable => return Err(crate::Refusal::Unavailable),
+                FailureKind::Denied(fault, _denied) => {
+                    #[cfg(not(target_arch = "wasm32"))]
+                    {
+                        reason = Some(commonfabric_core_store::schema::outcome::Reason::label(
+                            _denied, None,
+                        ));
+                    }
+                    (fault, None)
+                }
+                FailureKind::Handler => {
+                    #[cfg(not(target_arch = "wasm32"))]
+                    {
+                        reason = Some(commonfabric_core_store::schema::outcome::Reason::handler());
+                    }
+                    (RunFault::ReadRefused, None)
+                }
+                FailureKind::Evidence(fault) => {
+                    #[cfg(not(target_arch = "wasm32"))]
+                    {
+                        reason = Some(commonfabric_core_store::schema::outcome::Reason::evidence());
+                    }
+                    (fault, None)
                 }
                 FailureKind::Run(RunFault::FuelExhausted) => {
                     (RunFault::FuelExhausted, Some((Limit::Fuel, budget)))
@@ -620,10 +685,15 @@ pub(crate) fn execute(
                 FailureKind::Bound(limit, value) => (RunFault::ResourceLimit, Some((limit, value))),
             };
             vm.overlay.staged.clear();
-            let label = vm.operation_label().map_err(|_| crate::Refusal::Refused)?;
-            vm.observe(&label).map_err(|_| crate::Refusal::Refused)?;
+            let label = vm.operation_label().map_err(Failure::refusal)?;
+            vm.observe(&label).map_err(Failure::refusal)?;
             reached = bound;
-            Err(FaultObservation { fault, label })
+            Err(FaultObservation {
+                fault,
+                label,
+                #[cfg(not(target_arch = "wasm32"))]
+                reason,
+            })
         }
     };
     let fuel_label = vm.fuel_label.unwrap_or_else(|| vm.labels.public());
@@ -1131,6 +1201,11 @@ impl<'p> Machine<'p, '_, '_> {
                 message.extend("\" of another instance is not available.".encode_utf16());
                 return Err(RunFault::FailedAssertion(Text::from_utf16(&message)).into());
             }
+        }
+        if status.is_none()
+            || status.is_some_and(|s| s.reason() == Some(UnavailableReason::Refused))
+        {
+            return Err(RunFault::MissingRow.into());
         }
         Err(Failure::read_refused())
     }
@@ -1668,7 +1743,7 @@ impl<'p> Machine<'p, '_, '_> {
                 Some((limit, value)) => Failure(Box::new(FailureKind::Bound(limit, value))),
                 None => Failure::limit(),
             },
-            _ => RunFault::ReadRefused.into(),
+            error => Failure::from(error),
         })?;
         self.use_read_label(&output.existence)?;
         if matches!(cardinality, Cardinality::Many) && output.rows.len() > MAX_ELEMENTS {

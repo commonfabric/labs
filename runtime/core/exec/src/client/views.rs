@@ -166,9 +166,9 @@ pub type Edit = commonfabric_core_store::schema::projection::Edit<Field>;
 
 /// The label as it is sent, if it has such a form.
 pub fn portable(labels: &LabelDictionary, label: &TimedLabel) -> Result<Label, Refusal> {
-    let shape = labels.resolve(label).map_err(|_| Refusal::Refused)?;
+    let shape = labels.resolve(label)?;
     if !shape.exchange_units().is_empty() {
-        return Err(Refusal::Refused);
+        return Err(Refusal::Unavailable);
     }
     Ok(Label {
         confidentiality: shape.confidentiality().to_vec(),
@@ -291,7 +291,7 @@ impl Field {
             let ([label], None) = (self.labels.as_slice(), &self.value) else {
                 return Err(Refusal::InvalidInput);
             };
-            let label = labels.intern(label.clone()).map_err(|_| Refusal::Refused)?;
+            let label = labels.intern(label.clone())?;
             return Ok(Datum::new(Value::Reason(reason), label));
         }
         let optional = matches!(plan.types[ty.ty.0 as usize], TypeDef::Optional { .. });
@@ -309,7 +309,7 @@ impl Field {
             let [label] = self.labels.as_slice() else {
                 return Err(Refusal::InvalidInput);
             };
-            let label = labels.intern(label.clone()).map_err(|_| Refusal::Refused)?;
+            let label = labels.intern(label.clone())?;
             let use_id = SubPlanUseId(u32::from_le_bytes(
                 bytes
                     .as_slice()
@@ -345,9 +345,7 @@ impl Field {
             classes: &mut std::slice::Iter<Label>,
             labels: &mut LabelDictionary,
         ) -> Result<(), Refusal> {
-            value.label = labels
-                .intern(classes.next().ok_or(Refusal::InvalidInput)?.clone())
-                .map_err(|_| Refusal::Refused)?;
+            value.label = labels.intern(classes.next().ok_or(Refusal::InvalidInput)?.clone())?;
             match Rc::make_mut(&mut value.value) {
                 Value::Some(child) | Value::Union { payload: child, .. } => {
                     visit(child, classes, labels)?
@@ -739,19 +737,12 @@ fn pack_output(
     let view = plan.views.get(&id).ok_or(Refusal::InvalidInput)?;
     let existence = if let LabelExpr::Declared { .. } = &view.label {
         let floor = evaluator.view_label(&view.label, view.query, &[], labels)?;
-        labels
-            .join_ids(&output.existence, &floor)
-            .map_err(|_| Refusal::Refused)?
+        labels.join_ids(&output.existence, &floor)?
     } else {
         output.existence.clone()
     };
     for clearance in [evaluator.session.clearance(), display] {
-        if !labels
-            .can_access_id(clearance, &existence)
-            .map_err(|_| Refusal::Refused)?
-        {
-            return Err(crate::cfc::Cause::Clearance.refused());
-        }
+        Refusal::checked(labels.check_read(clearance, &existence)?)?;
     }
     // The host sees only the property name in its scalar value pre-check.
     // Intersect all template destinations here, while the tags are available.
@@ -812,12 +803,7 @@ fn pack_output(
         .iter()
         .map(|row| {
             for clearance in [evaluator.session.clearance(), display] {
-                if !labels
-                    .can_access_id(clearance, &row.record.label)
-                    .map_err(|_| Refusal::Refused)?
-                {
-                    return Err(crate::cfc::Cause::Clearance.refused());
-                }
+                Refusal::checked(labels.check_read(clearance, &row.record.label)?)?;
             }
             let selected = roots
                 .as_deref()
@@ -831,19 +817,22 @@ fn pack_output(
                 let optional = || {
                     ty.optional || matches!(plan.types[ty.ty.0 as usize], TypeDef::Optional { .. })
                 };
-                if (*datum.value == Value::Undefined
-                    && (display_only.contains(&FieldId(id))
-                        || members.contains(&FieldId(id)) && !optional()))
-                    || !crate::cfc::readable(datum, evaluator.session.clearance(), labels)
-                        .map_err(|_| Refusal::Refused)?
-                    || !crate::cfc::readable(datum, display, labels)
-                        .map_err(|_| Refusal::Refused)?
-                {
-                    if !display_only.contains(&FieldId(id)) && !members.contains(&FieldId(id)) {
-                        return Err(crate::cfc::Cause::Clearance.refused());
-                    }
+                let display_field = display_only.contains(&FieldId(id));
+                let member = members.contains(&FieldId(id));
+                if *datum.value == Value::Undefined && (display_field || member && !optional()) {
                     fields.insert(id, withheld());
                     continue;
+                }
+                let readable =
+                    crate::cfc::require_read(datum, evaluator.session.clearance(), labels)
+                        .and_then(|_| crate::cfc::require_read(datum, display, labels));
+                match readable {
+                    Ok(()) => {}
+                    Err(Refusal::Denied(_)) if display_field || member => {
+                        fields.insert(id, withheld());
+                        continue;
+                    }
+                    Err(error) => return Err(error),
                 }
                 let blank;
                 // The arms of a conditional control share one column. The
@@ -974,7 +963,7 @@ fn application_support(
         let row = match support_row(evaluator, display, &key, labels, None) {
             Ok(row) => row,
             // An absent target and a denied target produce the same delivery.
-            Err(Refusal::Refused) => continue,
+            Err(Refusal::Unavailable) => continue,
             Err(error) => return Err(error),
         };
         for field in row.fields.values() {
@@ -1007,28 +996,20 @@ pub(super) fn support_row(
 ) -> Result<Row, Refusal> {
     let plan = evaluator.plan();
     if !evaluator.in_scope(key) {
-        return Err(Refusal::Refused);
+        return Err(Refusal::Unavailable);
     }
     let clearances = [evaluator.session.clearance(), display];
     let base = crate::cfc::row_membership(evaluator.world, key, labels)?;
     for c in clearances {
-        if !labels
-            .can_access_id(c, &base)
-            .map_err(|_| Refusal::Refused)?
-        {
-            return Err(Refusal::Refused);
+        if !labels.can_access_id(c, &base)? {
+            return Err(Refusal::Unavailable);
         }
     }
-    let target = evaluator.world.rows.get(key).ok_or(Refusal::Refused)?;
-    let existence = labels
-        .join_ids(&base, &target.existence)
-        .map_err(|_| Refusal::Refused)?;
+    let target = evaluator.world.rows.get(key).ok_or(Refusal::Unavailable)?;
+    let existence = labels.join_ids(&base, &target.existence)?;
     for c in clearances {
-        if !labels
-            .can_access_id(c, &existence)
-            .map_err(|_| Refusal::Refused)?
-        {
-            return Err(Refusal::Refused);
+        if !labels.can_access_id(c, &existence)? {
+            return Err(Refusal::Unavailable);
         }
     }
     let mut fields = PlanTable::new();
@@ -1054,12 +1035,11 @@ pub(super) fn support_row(
             Ok(value) if loaded => {
                 let mut admitted = true;
                 for c in clearances {
-                    admitted &=
-                        crate::cfc::readable(&value, c, labels).map_err(|_| Refusal::Refused)?;
+                    admitted &= crate::cfc::readable(&value, c, labels)?;
                 }
                 admitted.then_some(value)
             }
-            Ok(_) | Err(Refusal::Refused) => None,
+            Ok(_) | Err(Refusal::Unavailable | Refusal::Denied(_)) => None,
             Err(error) => return Err(error),
         };
         let value = match value {
@@ -1067,7 +1047,7 @@ pub(super) fn support_row(
                 Datum::new(Value::Reason(UnavailableReason::Error), value.label)
             }
             Some(value) => value,
-            None if selected.is_some() => return Err(Refusal::Refused),
+            None if selected.is_some() => return Err(Refusal::Unavailable),
             // Only what reads the field goes without it. Leaving the field out would
             // say that an optional value is absent.
             None => Datum::new(Value::Reason(UnavailableReason::Error), existence.clone()),
@@ -1154,9 +1134,7 @@ pub(super) fn restore_row(
     labels: &mut LabelDictionary,
 ) -> Result<crate::Row, Refusal> {
     let relation = plan.relations.get(&key.relation).ok_or(Refusal::Missing)?;
-    let existence = labels
-        .intern(row.label.clone())
-        .map_err(|_| Refusal::Refused)?;
+    let existence = labels.intern(row.label.clone())?;
     let mut fields = PlanTable::new();
     for (&id, field) in &row.fields {
         let id = FieldId(id);
@@ -1164,15 +1142,12 @@ pub(super) fn restore_row(
         fields.insert(id, field.restore(plan, ty, labels)?);
     }
     for clearance in [sub.session.clearance(), &sub.display] {
-        if !labels
-            .can_access_id(clearance, &existence)
-            .map_err(|_| Refusal::Refused)?
-        {
-            return Err(Refusal::Refused);
+        if !labels.can_access_id(clearance, &existence)? {
+            return Err(Refusal::Unavailable);
         }
         for value in fields.values() {
-            if !crate::cfc::readable(value, clearance, labels).map_err(|_| Refusal::Refused)? {
-                return Err(Refusal::Refused);
+            if !crate::cfc::readable(value, clearance, labels)? {
+                return Err(Refusal::Unavailable);
             }
         }
     }
@@ -1228,9 +1203,7 @@ pub(super) fn restore_delta(
             Some((prior, crate::table(changed)))
         });
         let mut positions = None;
-        let existence = labels
-            .intern(rows.existence.clone())
-            .map_err(|_| Refusal::Refused)?;
+        let existence = labels.intern(rows.existence.clone())?;
         if let Some(reason) = rows.reason {
             let failure = Unavailable {
                 label: existence,
@@ -1286,29 +1259,19 @@ pub(super) fn restore_delta(
                     } else {
                         Value::Opaque(Bytes(bytes.clone()))
                     };
-                    fields.insert(
-                        key,
-                        Datum::new(
-                            shown,
-                            labels.intern(label.clone()).map_err(|_| Refusal::Refused)?,
-                        ),
-                    );
+                    fields.insert(key, Datum::new(shown, labels.intern(label.clone())?));
                     continue;
                 }
                 let mut value = field.restore(plan, ty, labels)?;
                 if field.wrapped
                     && let Value::Some(inner) = &*value.value
                 {
-                    let label = labels
-                        .join_ids(&value.label, &inner.label)
-                        .map_err(|_| Refusal::Refused)?;
+                    let label = labels.join_ids(&value.label, &inner.label)?;
                     value = Datum::new((*inner.value).clone(), label);
                 }
                 fields.insert(key, value);
             }
-            let label = labels
-                .intern(row.label.clone())
-                .map_err(|_| Refusal::Refused)?;
+            let label = labels.intern(row.label.clone())?;
             let record = Datum::new(Value::Record(fields), label);
             if types
                 .iter()
@@ -1469,7 +1432,7 @@ pub fn walk(
     mut read: impl FnMut(ViewId, Option<&Window>) -> Result<Outcome<Vec<OutputRow>>, Refusal>,
 ) -> Result<(), Refusal> {
     // Without its own row a page has no place for a reason.
-    let root = read(request.view, None)?.map_err(|_| Refusal::Refused)?;
+    let root = read(request.view, None)?.map_err(|_| Refusal::Unavailable)?;
     render::scene(
         plan,
         request.plan,
@@ -2287,9 +2250,7 @@ fn replace(
         return replace(drafts, body, copy, value, labels);
     }
     if let Some(input) = copies.get(&slot) {
-        let label = labels
-            .join_ids(&input.label, &datum.label)
-            .map_err(|_| Refusal::Refused)?;
+        let label = labels.join_ids(&input.label, &datum.label)?;
         *datum = Datum::new((*input.value).clone(), label);
         return Ok(());
     }

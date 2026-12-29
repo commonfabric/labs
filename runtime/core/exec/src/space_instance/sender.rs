@@ -10,7 +10,7 @@ use std::{
 
 use commonfabric_core_ir::plan::{ExecutablePlan, FieldUse, HandlerId, Scope};
 use commonfabric_core_kernel::{Atom, Clearance, FactoredLabel};
-use commonfabric_core_store::schema::outcome::ReasonClass;
+use commonfabric_core_store::schema::outcome::Reason;
 
 use super::{PrincipalId, Role, SpaceInstance};
 
@@ -104,12 +104,12 @@ impl SpaceInstance {
         actor: PrincipalId,
         viewer: RowViewer<'_>,
         row: Option<&FactoredLabel>,
-    ) -> Result<(), ReasonClass> {
+    ) -> Result<(), Reason> {
         let role = self.require_role(actor)?;
         if row.is_some_and(|label| sender_may_read_row(role, viewer, label)) {
             Ok(())
         } else {
-            Err(ReasonClass::NotFound)
+            Err(Reason::not_found())
         }
     }
 
@@ -118,11 +118,11 @@ impl SpaceInstance {
         &self,
         actor: PrincipalId,
         declared: Option<Role>,
-    ) -> Result<(), ReasonClass> {
+    ) -> Result<(), Reason> {
         let role = self.require_role(actor)?;
         if !admit_sender_verb(role, declared) {
             let required = declared.unwrap_or(Role::Reader);
-            return Err(ReasonClass::missing_role(Some(role), required));
+            return Err(Reason::missing_role(Some(role), required));
         }
         Ok(())
     }

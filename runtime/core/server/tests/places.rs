@@ -71,7 +71,7 @@ fn far_call(step: Step) -> Step {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_verb_answers_alike_in_every_place() {
     let by = |by: u32| json!({ "by": by });
-    let beside = |step: Step, plan| step.except(OneSpace, Refused(ReasonClass::Policy), plan);
+    let beside = |step: Step, plan| step.except(OneSpace, Refused(ReasonClass::Label), plan);
     let steps = [
         read(Reader, "total", json!(0)),
         far_call(call(Writer, "add", by(2))),
@@ -165,7 +165,7 @@ async fn a_rule_runs_alike_in_every_place() {
     let by = |by: u32| json!({ "by": by });
     let gaps = |step: Step| {
         step.except(OneSpace, Shown(json!(null)), "9.12")
-            .except(TwoSpaces, Refused(ReasonClass::Policy), "2.5")
+            .except(TwoSpaces, Refused(ReasonClass::Label), "2.5")
             .except(TwoServers, Shown(json!(null)), "9.8 and 9.9")
     };
     let steps = [

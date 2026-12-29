@@ -113,7 +113,6 @@ that CFC already forbids needs neither a ruling nor a marker.
 
    | With | Requirement | New text |
    | --- | --- | --- |
-   | 1.3 | LABEL-74 | A check that lacks an input ends with a fault, not with the reason `label` |
    | 3.4 | LABEL-98 | A press on a declared control can release a wished value |
    | 5.12 | T-EFFECT-20 | A reader can upload a file, and the commit that stores the reference decides |
    | 6.5 | TOOL-8, TOOL-44 | A setting does not lower a label. The kernel decides from evidence |

@@ -418,7 +418,7 @@ pub fn returned(
     let (result, label) = if untyped && !includes_bool(plan, handler.result) {
         (Some(Stored::Bool(true)), labels.public())
     } else {
-        let label = native::disclosure(value, labels).ok_or(Refusal::Refused)?;
+        let label = native::disclosure(value, labels).ok_or(Refusal::Unavailable)?;
         let unit = matches!(plan.types[ty.0 as usize], TypeDef::Unit);
         let mut content = value;
         while let Value::Some(inner) | Value::Union { payload: inner, .. } = &*content.value {
@@ -432,9 +432,7 @@ pub fn returned(
         };
         (stored, label)
     };
-    let label = labels
-        .join_ids(&label, &run.branch_label)
-        .map_err(|_| Refusal::Refused)?;
+    let label = labels.join_ids(&label, &run.branch_label)?;
     Ok(Some((result, label)))
 }
 

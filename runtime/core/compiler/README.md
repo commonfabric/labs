@@ -347,7 +347,7 @@ Import `controlTest` from the test module to type a test with reviewed buttons.
 It declares a native `test` with two additional step forms.
 
 - `ada.presses(button("Save"))` signs a paired button's projected disclosures.
-  `ada.presses(button("Shortcut")).refused("policy")` checks that an ordinary
+  `ada.presses(button("Shortcut")).refused("label")` checks that an ordinary
   button bound to the protected handler cannot write.
 - `ada.reviews(button("Save"), "Save", "Review", ["Review"])` signs an
   activation with Ada's test identity. The selected button must be enabled, have

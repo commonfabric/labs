@@ -5410,7 +5410,7 @@ impl Shared {
                 peer,
                 Some(EventOutcome {
                     client_event_id: m.client_event_id.clone(),
-                    kind: crate::protocol::Outcome::Rejected { reason },
+                    kind: crate::protocol::Outcome::rejected(reason),
                 }),
                 false,
                 branch,
@@ -5906,12 +5906,15 @@ impl Shared {
             }
             Request::View(ClientMessage::Event(m), _) if m.instance == live.instance => {
                 if (21..=27).contains(&m.handler) {
-                    if peer.verified.write_bound().is_some() {
+                    if let Some(reason) = crate::protocol::Reason::check_bound(
+                        peer.verified.write_bound().as_ref(),
+                        &Default::default(),
+                    )? {
                         return live.publish(
                             peer,
                             Some(EventOutcome {
                                 client_event_id: m.client_event_id.clone(),
-                                kind: crate::queue::rejected(ReasonClass::Policy),
+                                kind: crate::protocol::Outcome::rejected(reason),
                             }),
                             false,
                             branch,
@@ -6005,35 +6008,37 @@ impl Shared {
                 }
                 // RULING-PENDING(IDENT-26) Only issuer-private destinations
                 // can absorb a floor. Mutations also check the stored target.
-                if peer.verified.write_bound().is_some_and(|floor| {
-                    if branch.is_none()
-                        && matches!(
-                            verb,
-                            SpaceVerbId::Branch
-                                | SpaceVerbId::Discard
-                                | SpaceVerbId::Instantiate
-                                | SpaceVerbId::Bind
-                                | SpaceVerbId::Remove
-                                | SpaceVerbId::Name
-                                | SpaceVerbId::Unname
-                        )
-                    {
-                        let private_store = commonfabric_core_kernel::Label {
-                            confidentiality: vec![vec![commonfabric_core_kernel::Atom::User(
-                                peer.verified.issuer().to_string(),
-                            )]],
-                            ..Default::default()
+                if let Some(floor) = peer.verified.write_bound()
+                    && let Some(reason) = {
+                        let target = if branch.is_none()
+                            && matches!(
+                                verb,
+                                SpaceVerbId::Branch
+                                    | SpaceVerbId::Discard
+                                    | SpaceVerbId::Instantiate
+                                    | SpaceVerbId::Bind
+                                    | SpaceVerbId::Remove
+                                    | SpaceVerbId::Name
+                                    | SpaceVerbId::Unname
+                            ) {
+                            let private_store = commonfabric_core_kernel::Label {
+                                confidentiality: vec![vec![commonfabric_core_kernel::Atom::User(
+                                    peer.verified.issuer().to_string(),
+                                )]],
+                                ..Default::default()
+                            };
+                            private_store
+                        } else {
+                            Default::default()
                         };
-                        !commonfabric_core_kernel::decisions::can_write(&floor, &private_store)
-                    } else {
-                        true
+                        crate::protocol::Reason::check_bound(Some(&floor), &target)?
                     }
-                }) {
+                {
                     return live.publish(
                         peer,
                         Some(EventOutcome {
                             client_event_id: m.client_event_id.clone(),
-                            kind: crate::queue::rejected(ReasonClass::Policy),
+                            kind: crate::protocol::Outcome::rejected(reason),
                         }),
                         false,
                         branch,
@@ -17091,7 +17096,7 @@ export default pattern((s: PatternState<State>) => {{
             let mut session = cfc::Session::authenticated(
                 "".into(),
                 LabelDictionary::new().public(),
-                cfc::Access::default().clearances(0, Default::default()).0,
+                cfc::Stored::default().clearances(0, Default::default()).0,
                 vec![],
                 vec![],
                 0,
@@ -18450,7 +18455,7 @@ export const Board=pattern((s:PatternState<State>)=>({count:s.lines.length,add:a
                 AuthorityCase::DelegateVerbs(all),
                 "pass",
                 by(),
-                Some(ReasonClass::Policy),
+                Some(ReasonClass::Label),
             ),
             (AuthorityCase::DelegateVerbs(own), "addTwo", None, scope),
             (AuthorityCase::Verb(sender, "addTwo"), "addTwo", None, scope),
@@ -20135,7 +20140,7 @@ export const Pages=pattern((s:PatternState<State>)=>{
             (n, peer): (u8, &Arc<Peer>),
             name: &str,
             argument: Option<commonfabric_core_protocol::argument::Argument>,
-        ) -> HostResult<Option<call::Reason>> {
+        ) -> HostResult<Option<call::ReceivedReason>> {
             let mut verbs = self.plan.interface.verbs.iter();
             let (verb, _) = verbs
                 .find(|(_, v)| v.name.current.index_key() == name.as_bytes())
@@ -24775,7 +24780,7 @@ export const Notes=pattern((s:PatternState<State>)=>{
             limit: call::Limit::DailyCalls,
             value: 2,
         };
-        assert_eq!(reason, Some(call::Reason::detailed(limit)));
+        assert_eq!(reason, Some(call::ReceivedReason::detailed(limit)));
         // The press is saved, and only what its rule would send waits.
         space.submit(shared, &mut turn, 4, &ada, "add")?;
         assert_eq!(calls(&turn)?, 1);

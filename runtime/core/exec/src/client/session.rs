@@ -563,7 +563,7 @@ impl SessionResult {
         let mut classes = PlanTable::new();
         for (relation, list) in self.changes.lists.iter().flatten() {
             let label = labels.intern(list.label.clone());
-            classes.insert(*relation, label.map_err(|_| Refusal::Refused)?);
+            classes.insert(*relation, label?);
         }
         let staged = |label: &TimedLabel, destination, change| Staged {
             bound_verbs: Default::default(),

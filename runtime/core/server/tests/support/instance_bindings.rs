@@ -2338,7 +2338,7 @@ export const Page = pattern((s:PatternState<State>)=>({
         let event = unit_event(owner, app, name, nonce).await;
         let frame = invoke(owner, event).await;
         let class = refused(&frame.replies[0].kind);
-        assert_eq!(class, Some(ReasonClass::Policy), "{name}");
+        assert_eq!(class, Some(ReasonClass::Label), "{name}");
     };
     refuse(&mut owner, "reveal", 4).await;
     invoke_unit(&mut owner, app, "keep", 5).await;
@@ -6888,7 +6888,7 @@ export const Page=pattern((s:PatternState<State>)=>{
     let last = "SELECT outcome FROM events WHERE substr(target,1,32)=?1
         ORDER BY ingress DESC LIMIT 1";
     for (instance, reason) in [
-        (writer, ReasonClass::Policy),
+        (writer, ReasonClass::Evidence),
         (contract, ReasonClass::Evidence),
     ] {
         let outcome: Vec<u8> = database
@@ -6896,7 +6896,7 @@ export const Page=pattern((s:PatternState<State>)=>{
             .unwrap();
         assert_eq!(
             EventOutcome::decode(&outcome).unwrap(),
-            EventOutcome::Refused(RefusalReason::class(reason))
+            EventOutcome::Refused(RefusalReason::from(reason))
         );
     }
 }
@@ -6994,7 +6994,7 @@ async fn a_button_does_not_write_a_field_that_needs_a_reviewed_press() {
     let mut page = signer.page(&server, 1).await;
     let pressed = signer.press(&mut page, board, 31).await;
     assert!(
-        matches!(&pressed, Outcome::Refused { reason } if reason.class() == ReasonClass::Policy),
+        matches!(&pressed, Outcome::Refused { reason } if reason.class() == ReasonClass::Evidence),
         "{pressed:?}"
     );
     let last = lock.views.active["entry#Page.last"];
@@ -8405,7 +8405,7 @@ export const Page = pattern((s:PatternState<State>)=>({
             let outcome = &invoke(&mut socket, event).await.outcomes[0].kind;
             let expected = match outcome {
                 Outcome::Committed { .. } => !private,
-                Outcome::Refused { reason } => private && reason.class() == ReasonClass::Policy,
+                Outcome::Refused { reason } => private && reason.class() == ReasonClass::Label,
                 _ => false,
             };
             if !expected {
@@ -9716,7 +9716,7 @@ async fn a_label_that_a_caller_may_not_use_has_one_answer() {
             shaped.create(n + 1, "title", labeled(class)),
         ] {
             let reply = invoke(&mut owner, call).await;
-            assert_eq!(refusal(&reply), ReasonClass::Policy, "{class}");
+            assert_eq!(refusal(&reply), ReasonClass::NotFound, "{class}");
         }
     }
     let reply = invoke(&mut owner, shaped.bind(24, "title", labeled(own))).await;
@@ -9784,7 +9784,7 @@ export const Page = pattern((s:PatternState<State>)=>({
     for (name, n) in [("copy", 7), ("keep", 8)] {
         let call = unit_event(&mut owner, app, name, n).await;
         let reply = invoke(&mut owner, call).await;
-        assert_eq!(refusal(&reply), ReasonClass::Policy, "{name}");
+        assert_eq!(refusal(&reply), ReasonClass::Label, "{name}");
     }
     invoke_unit(&mut owner, app, "rename", 9).await;
     shows(open(&server, 2, app, &here).await, "renamed");
@@ -11781,7 +11781,7 @@ async fn a_called_handler_reads_a_private_root_as_absent() {
     let reply = invoke(&mut owner, call).await;
     assert!(
         matches!(&reply.outcomes[0].kind, Outcome::Refused { reason }
-            if reason.class() == ReasonClass::Policy),
+            if reason.class() == ReasonClass::Label),
         "{reply:?}"
     );
     shows(open(&server, 1, app, &page).await, "nothing");
@@ -12430,7 +12430,7 @@ export const Page = pattern((s:PatternState<{shown:InstanceRef<Titled>}>)=>({sho
         let copy = unit_event(&mut owner, app, "copy", 20).await;
         let reply = invoke(&mut owner, copy).await;
         if !matches!(&reply.outcomes[0].kind, Outcome::Refused { reason }
-            if reason.class() == ReasonClass::Policy)
+            if reason.class() == ReasonClass::Label)
         {
             wrong.push((case, format!("the copy gets {:?}", reply.outcomes)));
         }
@@ -12608,7 +12608,7 @@ export const Page=pattern((s:PatternState<State>)=>({
                 let expected = match outcome {
                     Outcome::Committed { .. } => !protected,
                     Outcome::Refused { reason } => {
-                        protected && reason.class() == ReasonClass::Policy
+                        protected && reason.class() == ReasonClass::Label
                     }
                     _ => false,
                 };
@@ -12721,7 +12721,7 @@ export const Page = pattern((s:PatternState<State>)=>({
         // place, so the whole write is refused.
         for (n, verb) in (20..).zip(public) {
             let answer = send(&mut owner, app, verb, n, named(note.1)).await;
-            if answer != protected.then_some(ReasonClass::Policy) {
+            if answer != protected.then_some(ReasonClass::Label) {
                 wrong.push((verb, 1, answer));
             }
         }
@@ -13442,7 +13442,7 @@ export const Page = pattern((s:PatternState<State>)=>({
                 let outcome = &invoke(&mut owner, event).await.outcomes[0].kind;
                 let expected = match outcome {
                     Outcome::Committed { .. } => public,
-                    Outcome::Refused { reason } => !public && reason.class() == ReasonClass::Policy,
+                    Outcome::Refused { reason } => !public && reason.class() == ReasonClass::Label,
                     _ => false,
                 };
                 if !expected {

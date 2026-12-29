@@ -458,7 +458,7 @@ async fn save_source(
     (lock, plan_hash)
 }
 
-fn receipt(frame: &FrameMessage) -> &call::Outcome {
+fn receipt(frame: &FrameMessage) -> &call::ReceivedOutcome {
     let Outcome::Receipt(o) = &frame.replies[0].kind else {
         panic!("{frame:?}")
     };
@@ -1205,7 +1205,7 @@ async fn t_call_8_rejections_leave_no_record_and_hide_existence() {
         assert_eq!(
             frame.replies[0].kind,
             Outcome::Rejected {
-                reason: Reason::new(class)
+                reason: commonfabric_core_store::schema::outcome::ReceivedReason::plain(class)
             }
         );
         assert!(matches!(
@@ -1223,7 +1223,9 @@ async fn t_call_8_rejections_leave_no_record_and_hide_existence() {
         assert_eq!(
             frame.replies[0].kind,
             Outcome::Rejected {
-                reason: Reason::new(ReasonClass::NotFound)
+                reason: commonfabric_core_store::schema::outcome::ReceivedReason::plain(
+                    ReasonClass::NotFound
+                )
             }
         );
         replies.push(reply);

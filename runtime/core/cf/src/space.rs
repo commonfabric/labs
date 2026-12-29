@@ -163,7 +163,7 @@ pub(crate) async fn delegate(
         && matches!(reply["status"].as_str(), Some("refused" | "rejected"))
     {
         std::fs::remove_file(out)?;
-        if let Some(lifetime) = lifetime.filter(|_| reply["class"] == "policy") {
+        if let Some(lifetime) = lifetime.filter(|_| reply["class"] == "budget") {
             let setting = if *acts_for {
                 "acts_for_ms"
             } else {

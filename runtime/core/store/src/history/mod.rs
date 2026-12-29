@@ -76,6 +76,7 @@ pub enum Error {
     /// This build cannot decode a plan that declares the rows of the lineage.
     Undecoded(LineageId),
     WriteDenied(Location),
+    Label(Location, crate::schema::outcome::Reason),
     /// No version that the space installed declares the column.
     Undeclared(Location),
     Floors(Vec<FloorFailure>),
@@ -123,7 +124,7 @@ impl fmt::Display for Error {
                 )
             }
             Self::Undecoded(_) => f.write_str("A plan that declares the rows does not decode"),
-            Self::WriteDenied(at) => write!(f, "Write denied at {at}"),
+            Self::WriteDenied(at) | Self::Label(at, _) => write!(f, "Write denied at {at}"),
             Self::Undeclared(at) => write!(f, "No installed version declares {at}"),
             Self::Floors(failures)
             | Self::RecoveryRefused(RecoveryRefusalReport { failures, .. }) => {

@@ -301,7 +301,10 @@ fn t_data_4_5_21_rechecks_grants_and_retains_the_label_of_a_private_choice() {
     };
     let value = access.dereference(&choice).unwrap().unwrap();
     assert_eq!(value.label, secret);
-    assert_eq!(access.copy(&value, &public), Err(Refusal::Refused));
+    assert!(matches!(
+        access.copy(&value, &public),
+        Err(Refusal::Denied(_))
+    ));
     let draft = Datum::new(Value::Text(Text::from("draft")), public.clone());
     assert_eq!(access.copy(&draft, &public), Ok(draft.clone()));
     let preference = access.copy(&value, &secret).unwrap();
@@ -334,12 +337,15 @@ fn t_data_4_5_21_rechecks_grants_and_retains_the_label_of_a_private_choice() {
         plan: &plan,
         labels: &mut labels,
     };
-    assert_eq!(access.dereference(&link), Err(Refusal::Refused));
+    assert!(matches!(access.dereference(&link), Err(Refusal::Denied(_))));
     assert_eq!(
         access.binding(Some(&link)).unwrap_err().reason,
         Reason::Refused
     );
-    assert_eq!(access.dereference(&choice), Err(Refusal::Refused));
+    assert!(matches!(
+        access.dereference(&choice),
+        Err(Refusal::Denied(_))
+    ));
 }
 
 #[test]
@@ -593,7 +599,7 @@ fn t_data_4_21_handler_and_view_recheck_access_and_admit_only_fitting_copies() {
             &link,
             Datum::new(Value::Int(3), secret.clone())
         ),
-        Err(Refusal::Refused)
+        Err(Refusal::Unavailable)
     );
     world.rows.get_mut(&key(1)).unwrap().existence = secret;
     let changed = MemoPosition {
@@ -604,7 +610,7 @@ fn t_data_4_21_handler_and_view_recheck_access_and_admit_only_fitting_copies() {
     let revoked = session(&public, false, changed);
     assert_eq!(
         handler(&plan, &world, &revoked, &mut labels, &link, value),
-        Err(Refusal::Refused)
+        Err(Refusal::Unavailable)
     );
     let mut access = Access {
         world: &world,

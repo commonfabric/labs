@@ -220,7 +220,8 @@ impl Window {
         let disclose = narrowed
             && result
                 .1
-                .is_some_and(|(error, visible)| visible && error.bound.is_some());
+                .as_ref()
+                .is_some_and(|(error, visible)| *visible && error.bound.is_some());
         let compare = || check_loads() && comparable(&result.2);
         if narrowed && (compare() || disclose) {
             let full = compute(None);
@@ -231,7 +232,7 @@ impl Window {
                 // depends on the visibility of the full scan.
                 let checked = if let Some(reference) = reference
                     && compare()
-                    && full.1.is_some_and(|(error, _)| {
+                    && full.1.as_ref().is_some_and(|(error, _)| {
                         matches!(
                             error.bound,
                             Some((
@@ -254,8 +255,8 @@ impl Window {
                 }
                 let checked = checked.as_ref().unwrap_or(&full);
                 assert_eq!(
-                    result.1.map(|f| f.0),
-                    checked.1.map(|f| f.0),
+                    result.1.as_ref().map(|f| &f.0),
+                    checked.1.as_ref().map(|f| &f.0),
                     "CF_CHECK_LOADS: refusal {:?}",
                     self.slot
                 );
@@ -465,7 +466,7 @@ pub(crate) struct Rendered {
     pub providers: BTreeMap<[u8; 32], PlanHash>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq)]
 pub(crate) struct ReadFailure {
     pub cause: commonfabric_core_exec::Refusal,
     pub bound: Option<(crate::protocol::call::Limit, u64)>,
@@ -955,7 +956,10 @@ impl super::Worlds {
         }
         let image = match view_image(plan, &request, &eval, &display, &mut labels, project, None) {
             Ok(image) => image,
-            Err(error) => return Some(Err((error, error.visible(&world, &display, &mut labels)))),
+            Err(error) => {
+                let visible = error.visible(&world, &display, &mut labels);
+                return Some(Err((error, visible)));
+            }
         };
         if browser {
             let check = if project {

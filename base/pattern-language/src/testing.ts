@@ -120,7 +120,7 @@ interface Send<R> extends Step {
       | "expired"
       | "dependency"
       | "handler"
-      | "policy"
+      | "label"
       | "guard"
       | "evidence"
       | "budget"

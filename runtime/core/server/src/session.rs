@@ -711,7 +711,7 @@ mod tests {
 
     #[test]
     fn a_full_session_still_gets_the_packets_of_an_editor() {
-        use crate::protocol::{EventOutcome, Outcome, Reason, ReasonClass};
+        use crate::protocol::{EventOutcome, Outcome, ReasonClass};
         use commonfabric_core_abi::collaborative::{Editor, End, Update};
         let principal = PrincipalId([1; 32]);
         let (session, _rx) = Session::authenticated(
@@ -729,7 +729,7 @@ mod tests {
                 outcomes: vec![EventOutcome {
                     client_event_id: vec![1],
                     kind: Outcome::Rejected {
-                        reason: Reason::new(ReasonClass::Policy),
+                        reason: crate::protocol::ReceivedReason::plain(ReasonClass::Label),
                     },
                 }],
                 ..Default::default()
@@ -753,14 +753,14 @@ mod tests {
 
     #[test]
     fn protocol_resync_preserves_the_complete_reply() {
-        use crate::protocol::{EventOutcome, Outcome, Reason, ReasonClass};
+        use crate::protocol::{EventOutcome, Outcome, ReasonClass};
 
         let frame = FrameMessage {
             seq: 1,
             outcomes: vec![EventOutcome {
                 client_event_id: vec![1],
                 kind: Outcome::Rejected {
-                    reason: Reason::new(ReasonClass::Policy),
+                    reason: crate::protocol::ReceivedReason::plain(ReasonClass::Label),
                 },
             }],
             ..Default::default()

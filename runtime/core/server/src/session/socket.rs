@@ -472,7 +472,7 @@ fn refused_at_end(reply: EventOutcome) -> Option<(Vec<u8>, ReasonClass)> {
         return None;
     };
     let class = reason.class();
-    matches!(class, ReasonClass::ENDED | ReasonClass::Policy)
+    matches!(class, ReasonClass::ENDED | ReasonClass::Label)
         .then_some((reply.client_event_id, class))
 }
 

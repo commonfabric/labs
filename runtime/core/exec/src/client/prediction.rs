@@ -39,19 +39,17 @@ pub(super) fn arguments(
         if let Some(label) = &supplied {
             return Ok(label.clone());
         }
-        let label = labels
-            .intern(supplied_label(browser.principal.clone()))
-            .map_err(|_| Refusal::Refused)?;
+        let label = labels.intern(supplied_label(browser.principal.clone()))?;
         supplied = Some(label.clone());
         Ok(label)
     };
     let owner = row.and_then(|row| evaluator.world.rows.keys().find(|key| key.id == row.id));
     let plan = evaluator.plan().executable();
     let TypeDef::Row { fields: inputs } = &plan.types[binding.argument_row_type.0 as usize] else {
-        return Err(Refusal::Refused);
+        return Err(Refusal::Unavailable);
     };
     for (&field, argument) in &binding.arguments {
-        let input = inputs.get(&field).ok_or(Refusal::Refused)?;
+        let input = inputs.get(&field).ok_or(Refusal::Unavailable)?;
         let mut value = match argument {
             EventArgument::Column { field } => captured(
                 &Binding::Column { field: *field },
@@ -63,12 +61,12 @@ pub(super) fn arguments(
             EventArgument::Constant { value } => evaluator.constant(*value, labels)?,
             EventArgument::GuestRow { name, collection } => {
                 let Some(Reference::Row(key)) = gesture.handles.get(name) else {
-                    return Err(Refusal::Refused);
+                    return Err(Refusal::Unavailable);
                 };
-                let mounted = row.ok_or(Refusal::Refused)?;
+                let mounted = row.ok_or(Refusal::Unavailable)?;
                 let column = mounted.field(*collection)?;
                 let Value::Array(items) = &*column.value else {
-                    return Err(Refusal::Refused);
+                    return Err(Refusal::Unavailable);
                 };
                 // Every delivery to this frame passes the public property sink.
                 // Check the full collection, including fields after the chosen row.
@@ -83,7 +81,7 @@ pub(super) fn arguments(
                         if record.get(&0).is_some_and(|reference|
                             matches!(&*reference.value, Value::Reference(Reference::Row(row)) if row == key)))
                 }) {
-                    return Err(Refusal::Refused);
+                    return Err(Refusal::Unavailable);
                 }
                 Datum::new(
                     Value::Reference(Reference::Row(key.clone())),
@@ -91,8 +89,8 @@ pub(super) fn arguments(
                 )
             }
             EventArgument::Handle { name } => {
-                let reference = gesture.handles.get(name).ok_or(Refusal::Refused)?;
-                let mounted = row.ok_or(Refusal::Refused)?;
+                let reference = gesture.handles.get(name).ok_or(Refusal::Unavailable)?;
+                let mounted = row.ok_or(Refusal::Unavailable)?;
                 let value = Value::Reference(reference.clone());
                 if matches!(reference, Reference::Row(key) if Some(key) == owner) {
                     Datum::new(value, mounted.record.label.clone())
@@ -101,7 +99,7 @@ pub(super) fn arguments(
                         .fields()?
                         .values()
                         .find(|field| *field.value == value)
-                        .ok_or(Refusal::Refused)?
+                        .ok_or(Refusal::Unavailable)?
                         .clone()
                 }
             }
@@ -116,7 +114,7 @@ pub(super) fn arguments(
                     Some(value) => value,
                     // A press with the keyboard has no place, for example.
                     None if input.optional => continue,
-                    None => return Err(Refusal::Refused),
+                    None => return Err(Refusal::Unavailable),
                 };
                 let supplied = supplier(labels)?;
                 let label = &supplied;
@@ -141,11 +139,12 @@ pub(super) fn arguments(
                 // A single-field record carries the scalar from a component event.
                 if matches!(plan.types[input.ty.0 as usize], TypeDef::Principal) {
                     let Value::Text(did) = &*datum.value else {
-                        return Err(Refusal::Refused);
+                        return Err(Refusal::Unavailable);
                     };
-                    let text = String::from_utf16(&did.to_utf16()).map_err(|_| Refusal::Refused)?;
+                    let text =
+                        String::from_utf16(&did.to_utf16()).map_err(|_| Refusal::Unavailable)?;
                     commonfabric_core_identity::parse_mldsa65_did(&text)
-                        .map_err(|_| Refusal::Refused)?;
+                        .map_err(|_| Refusal::Unavailable)?;
                     wrap(Value::Principal(did.clone()))
                 } else if let TypeDef::Record { fields } = &plan.types[input.ty.0 as usize]
                     && fields.len() == 1
@@ -172,7 +171,7 @@ pub(super) fn arguments(
                 let run = evaluator.capture_function(*function, args, labels, BUDGET)?;
                 crate::cfc::event_admitted(&run, evaluator.session.clearance(), labels)?;
                 observed.extend_reads(run.observations);
-                run.result.map_err(|_| Refusal::Refused)?
+                run.result.map_err(|_| Refusal::Unavailable)?
             }
         };
         // The verifier admits an optional expression for a sparse field.
@@ -193,7 +192,7 @@ pub(super) fn arguments(
         }
         // An event with an unavailable argument is refused (VIEW-84).
         if value.reason().is_some() {
-            return Err(Refusal::Refused);
+            return Err(Refusal::Unavailable);
         }
         fields.insert(field.0, value);
     }
@@ -209,15 +208,15 @@ fn selection(
     label: &TimedLabel,
 ) -> Result<Datum, Refusal> {
     let TypeDef::Record { fields } = &plan.types[input.ty.0 as usize] else {
-        return Err(Refusal::Refused);
+        return Err(Refusal::Unavailable);
     };
     if fields.len() != SELECTION.len() {
-        return Err(Refusal::Refused);
+        return Err(Refusal::Unavailable);
     }
     let mut record = PlanTable::new();
     for (&field, name) in fields.keys().zip(SELECTION) {
         let Some(GesturePayload::Literal(value)) = gesture.payload.get(&name.into()) else {
-            return Err(Refusal::Refused);
+            return Err(Refusal::Unavailable);
         };
         record.insert(field, crate::eval::constant_datum(value, label));
     }
@@ -231,7 +230,7 @@ pub(super) fn captured(
     labels: &mut LabelDictionary,
     observed: &mut Observations,
 ) -> Result<Datum, Refusal> {
-    let mounted = || row.ok_or(Refusal::Refused);
+    let mounted = || row.ok_or(Refusal::Unavailable);
     let value = match binding {
         Binding::Column { field } => {
             let mounted = mounted()?;
@@ -244,7 +243,7 @@ pub(super) fn captured(
         Binding::FieldRef { row: column, field } => {
             let owner = mounted()?.field(*column)?;
             let Value::Reference(Reference::Row(key)) = &*owner.value else {
-                return Err(Refusal::Refused);
+                return Err(Refusal::Unavailable);
             };
             Datum::new(
                 Value::Reference(Reference::Field {
@@ -261,16 +260,15 @@ pub(super) fn captured(
             let run = evaluator.capture_function(*function, vec![row], labels, BUDGET)?;
             crate::cfc::event_admitted(&run, evaluator.session.clearance(), labels)?;
             observed.extend_reads(run.observations);
-            run.result.map_err(|_| Refusal::Refused)?
+            run.result.map_err(|_| Refusal::Unavailable)?
         }
         Binding::Input { input } => evaluator.input(*input, labels)?,
-        _ => return Err(Refusal::Refused),
+        _ => return Err(Refusal::Unavailable),
     };
     if value.reason().is_some()
-        || !crate::cfc::readable(&value, evaluator.session.clearance(), labels)
-            .map_err(|_| Refusal::Refused)?
+        || !crate::cfc::readable(&value, evaluator.session.clearance(), labels)?
     {
-        return Err(Refusal::Refused);
+        return Err(Refusal::Unavailable);
     }
     Ok(value)
 }
@@ -289,14 +287,12 @@ pub(super) fn refusal(
     labels: &mut LabelDictionary,
 ) -> Result<Change, Refusal> {
     let Err(fault) = &run.result else {
-        return Err(Refusal::Refused);
+        return Err(Refusal::Unavailable);
     };
     let work = run.bound.map(|_| &run.fuel_label);
     for label in [&run.branch_label, &fault.label].into_iter().chain(work) {
         for clearance in [session.clearance(), display] {
-            if labels.can_access_id(clearance, label) != Ok(true) {
-                return Err(crate::cfc::Cause::Clearance.refused());
-            }
+            Refusal::checked(labels.check_read(clearance, label)?)?;
         }
     }
     if let Some((bound, value)) = run.bound {
@@ -306,7 +302,7 @@ pub(super) fn refusal(
         });
     }
     let RunFault::FailedAssertion(text) = &fault.fault else {
-        return Err(Refusal::Refused);
+        return Err(Refusal::Unavailable);
     };
     Ok(Change::Threw { text: text.clone() })
 }
@@ -335,7 +331,7 @@ pub(super) fn resolve(
         )),
         EventBindingTarget::VerbRef { reference } => match &*read(reference)?.value {
             Value::Reference(Reference::Handle(id)) => Ok(Target::Verb(*id)),
-            _ => Err(Refusal::Refused),
+            _ => Err(Refusal::Unavailable),
         },
         EventBindingTarget::FieldRef { reference } => match &*read(reference)?.value {
             Value::Reference(Reference::Field {
@@ -343,7 +339,7 @@ pub(super) fn resolve(
                 field,
                 writable: true,
             }) => Ok(Target::Field(row.clone(), *field)),
-            _ => Err(Refusal::Refused),
+            _ => Err(Refusal::Unavailable),
         },
     }
 }
@@ -751,17 +747,13 @@ pub(super) fn visible_edits(
 fn unconfirmed(change: &mut RowChange, labels: &mut LabelDictionary) -> Result<(), Refusal> {
     let strip = |value: &mut Datum, labels: &mut LabelDictionary| {
         visit_value(value, &mut |part| {
-            part.label = labels
-                .without_authorship(&part.label)
-                .map_err(|_| Refusal::Refused)?;
+            part.label = labels.without_authorship(&part.label)?;
             Ok(())
         })
     };
     match change {
         RowChange::Create(_, row) => {
-            row.existence = labels
-                .without_authorship(&row.existence)
-                .map_err(|_| Refusal::Refused)?;
+            row.existence = labels.without_authorship(&row.existence)?;
             for value in row.fields.values_mut() {
                 strip(value, labels)?;
             }

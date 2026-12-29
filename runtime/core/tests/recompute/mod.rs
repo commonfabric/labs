@@ -384,7 +384,7 @@ fn all_five_reasons_propagate_in_written_order_and_only_guards_run() {
         );
         assert!(matches!(
             eval.handler(HANDLER, vec![field], 1, &mut labels, 10000),
-            Err(Refusal::Refused)
+            Err(Refusal::Unavailable)
         ));
         let mut views = Views::new(5, 2048);
         let positions = Positions::default();
@@ -933,7 +933,7 @@ fn a_reference_read_only_in_a_filter_refreshes_a_per_user_list() {
                     installed.acquire(&mut views, request, |_| panic!())?
                 };
                 assert_eq!(result.as_ref().unwrap().rows.len(), usize::from(step == 1));
-                result.clone()
+                Ok(result.as_ref().unwrap().clone())
             },
         );
     }
@@ -995,11 +995,15 @@ fn revoked_access_replaces_the_readable_result_in_each_demand_state() {
                     );
                 }
                 let result = views.acquire(key.clone(), sub, 0, 0, &positions, |_| read());
-                assert_eq!(
-                    result.as_ref().err(),
-                    (!granted).then_some(&Refusal::Refused)
-                );
-                result.clone()
+                assert_eq!(result.is_ok(), granted);
+                if let Ok(output) = result {
+                    return Ok(output.clone());
+                }
+                // A denial belongs to one read. Compare it to a new decision.
+                let fresh =
+                    eval.read_view(id, &[], None, labels, 10000, &mut EvalCounters::default());
+                assert_eq!(result.as_ref().err(), fresh.as_ref().err());
+                fresh
             });
             if state != Demand::Maintained {
                 views.disconnect(4, 0);

@@ -577,7 +577,7 @@ export default pattern((s:PatternState<State>)=>({
             for (label, expected) in [
                 (public.clone(), Ok((0, public))),
                 (admitted.clone(), Ok((0, admitted))),
-                (withheld, Err(Refusal::Refused)),
+                (withheld, Err(Refusal::Unavailable)),
             ] {
                 world.query_parameters.insert(
                     (id, query.parameters[0].id),

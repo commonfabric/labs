@@ -484,7 +484,7 @@ impl Queue {
             return Ok(Some(rejected(ReasonClass::Invalid)));
         };
         if let Err(reason) = statement::read(&event.statement) {
-            return Ok(Some(Outcome::Rejected { reason }));
+            return Ok(Some(Outcome::rejected(reason)));
         }
         let admission = state.admission.as_mut().expect("active admission");
         let (decision, admitted_at_ms) = admission.admit(session.acting, &event, target)?;
@@ -520,12 +520,12 @@ impl Queue {
                 Ok(Some(rejected(ReasonClass::Expired)))
             }
             Some(Admission::New(entry)) => {
-                let input = (admission.prepare)(session.acting, &event).map_err(Reason::new);
+                let input = (admission.prepare)(session.acting, &event);
                 let input = match input {
                     Ok(input) => input,
                     Err(reason) => {
                         admission.events.release(&entry);
-                        return Ok(Some(Outcome::Rejected { reason }));
+                        return Ok(Some(rejected(reason)));
                     }
                 };
                 let mut request =
@@ -744,9 +744,7 @@ impl Queue {
 }
 
 pub(crate) fn rejected(class: ReasonClass) -> Outcome {
-    Outcome::Rejected {
-        reason: Reason::new(class),
-    }
+    Reason::from_class(class).map_or(Outcome::Fault, Outcome::rejected)
 }
 
 #[cfg(test)]

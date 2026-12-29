@@ -79,14 +79,14 @@ impl SpaceInstance {
         if !(16..=crate::client::MAX_IDENTIFIER_BYTES).contains(&client_event_id.len()) {
             let mut out = not_found(client_event_id);
             out.disposition = Disposition::Refused {
-                reason: Reason::new(ReasonClass::Invalid),
+                reason: Reason::invalid(),
             };
             return Ok(out);
         }
         if session.acts_for {
             let mut out = not_found(client_event_id);
             out.disposition = Disposition::Refused {
-                reason: Reason::new(ReasonClass::Evidence),
+                reason: Reason::evidence(),
             };
             return Ok(out);
         }
@@ -127,8 +127,7 @@ impl SpaceInstance {
             let decision = if verb == SpaceVerb::Leave {
                 self.check(session, verb, None).map(|_| None)
             } else if !role.is_owner() {
-                let missing = ReasonClass::missing_role(Some(role), Role::Owner);
-                Err(Reason::new(missing))
+                Err(Reason::missing_role(Some(role), Role::Owner))
             } else if matches!(verb, SpaceVerb::Withdraw(_)) {
                 Ok(None)
             } else if matches!(verb, SpaceVerb::Delete(_)) && evidence.is_none() {
@@ -136,8 +135,8 @@ impl SpaceInstance {
                 // other subject can read (SPACE-26).
                 match self.shared(actor, now_ms) {
                     Ok(false) => self.check(session, verb, None).map(|_| None),
-                    Ok(true) => Err(Reason::new(ReasonClass::Evidence)),
-                    Err(class) => Err(Reason::new(class)),
+                    Ok(true) => Err(Reason::evidence()),
+                    Err(reason) => Err(reason),
                 }
             } else {
                 self.verify(crypto, session, id, digest, evidence, now_ms)
@@ -210,13 +209,13 @@ impl SpaceInstance {
     /// other than `actor` with an entry of any role, a publication, or an
     /// active invitation. In a home space a `sender` entry does not count,
     /// since a sender there only delivers to its person (SPACE-13).
-    fn shared(&self, actor: super::PrincipalId, now_ms: i64) -> Result<bool, ReasonClass> {
+    fn shared(&self, actor: super::PrincipalId, now_ms: i64) -> Result<bool, Reason> {
         let home = self.metadata.is_home;
         let entries = self
             .store
             .members()
             .snapshot()
-            .ok_or(ReasonClass::Unavailable)?;
+            .ok_or(Reason::unavailable())?;
         let members = entries.iter().any(|e| {
             e.member.subject != Subject::Principal(actor)
                 && !(home && e.member.role == Role::Sender)
@@ -224,7 +223,7 @@ impl SpaceInstance {
         let publications = self
             .store
             .list_publications()
-            .map_err(|_| ReasonClass::Unavailable)?;
+            .map_err(|_| Reason::unavailable())?;
         let invited = self
             .invitations(actor, now_ms)?
             .iter()
@@ -240,7 +239,7 @@ impl SpaceInstance {
         verb: SpaceVerb,
         proof: Option<VerifiedReview>,
     ) -> Result<(Option<VerifiedReview>, Option<MembershipChange>), Reason> {
-        let guard = || Reason::new(ReasonClass::Guard);
+        let guard = || Reason::guard();
         let actor = session.principal;
         let (subject, after, cause) = match verb {
             SpaceVerb::Invite(_) | SpaceVerb::Withdraw(_) | SpaceVerb::Redeem(..) => {
@@ -299,7 +298,7 @@ pub fn not_found(event: &[u8]) -> Outcome {
         request: None,
         generation: 0,
         disposition: Disposition::Refused {
-            reason: Reason::new(ReasonClass::NotFound),
+            reason: Reason::not_found(),
         },
     }
 }

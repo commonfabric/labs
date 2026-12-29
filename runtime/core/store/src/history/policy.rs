@@ -451,8 +451,13 @@ impl Policy {
                 let mut dictionary = LabelDictionary::new();
                 let source = dictionary.intern(data.clone())?;
                 let destination = dictionary.intern(rule.label.clone())?;
-                if !dictionary.can_write_ids(&source, &destination)? {
-                    return Err(Error::WriteDenied(location));
+                if let commonfabric_core_kernel::Access::Refused(denied) =
+                    dictionary.check_write(&source, &destination)?
+                {
+                    return Err(Error::Label(
+                        location,
+                        crate::schema::outcome::Reason::label(denied, None),
+                    ));
                 }
             }
             if [p.declared_floor, p.existence, floor].contains(&Some(id))

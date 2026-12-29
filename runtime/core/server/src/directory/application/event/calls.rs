@@ -271,8 +271,8 @@ impl Delivery {
     }
 }
 
-/// What the called space tells the caller: whether the verb committed and, if
-/// not, a class of reason that a direct call would show the same person.
+/// Whether the called verb committed and what the same person may learn
+/// about a refusal, with the label of any detail.
 pub(in crate::directory) struct Answer {
     refusal: Option<Disposition>,
 
@@ -292,7 +292,9 @@ impl Answer {
     }
 
     pub(in crate::directory) fn refused(class: ReasonClass) -> Self {
-        let reason = call::Reason::new(class);
+        let Some(reason) = call::Reason::from_class(class) else {
+            return Self::unchanged(Disposition::Fault);
+        };
         Self {
             unknown: class == ReasonClass::Expired,
             ..Self::unchanged(Disposition::Refused { reason })
@@ -457,7 +459,7 @@ impl Execution<'_> {
         known: &BTreeMap<Id, ExternalInstance>,
         paired: bool,
         labels: &mut LabelDictionary,
-    ) -> Result<Option<Outgoing>, ReasonClass> {
+    ) -> Result<Option<Outgoing>, super::Unprepared> {
         let [entry] = run.changes.as_slice() else {
             return Ok(None);
         };
@@ -476,10 +478,10 @@ impl Execution<'_> {
         // A branch, a rule and an edit in the same event do not have a way to
         // wait for another space yet.
         let (Some(live), Input::Verb(peer, _, _, Origin::Live(_))) = (self.live, input) else {
-            return Err(ReasonClass::Unsupported(Unsupported::Call));
+            return Err(ReasonClass::Unsupported(Unsupported::Call).into());
         };
         if paired || installed.branch.is_some() || self.request.is_some() {
-            return Err(ReasonClass::Unsupported(Unsupported::Call));
+            return Err(ReasonClass::Unsupported(Unsupported::Call).into());
         }
         live.application
             .directory
@@ -497,7 +499,7 @@ impl Execution<'_> {
             &plan.types[contract.argument_row_type.0 as usize],
             &*event.value,
         ) else {
-            return Err(ReasonClass::Invalid);
+            return Err(ReasonClass::Invalid.into());
         };
 
         let reads = Reads {
@@ -548,8 +550,10 @@ impl Execution<'_> {
             && peer.verified.write_bound().is_none()
         {
             let audience = live.audience(to.space).ok_or(ReasonClass::Unavailable)?;
-            let audience = labels.intern(audience).map_err(|_| ReasonClass::Policy)?;
-            let audience = labels.resolve(&audience).map_err(|_| ReasonClass::Policy)?;
+            let audience = labels.intern(audience).map_err(super::Unprepared::fault)?;
+            let audience = labels
+                .resolve(&audience)
+                .map_err(super::Unprepared::fault)?;
             returned.extend_from_slice(audience.confidentiality());
             returned.retain(|clause| {
                 !holds(world, &reads, |label| {
@@ -573,7 +577,7 @@ impl Execution<'_> {
             let ty = types.get(&FieldId(slot)).ok_or(ReasonClass::Invalid)?;
             // References and files do not cross yet.
             if !portable(value) {
-                return Err(ReasonClass::Unsupported(Unsupported::Argument));
+                return Err(ReasonClass::Unsupported(Unsupported::Argument).into());
             }
             let packed = Field::pack(plan, ty, value, labels)?;
             fields.insert(
@@ -588,9 +592,10 @@ impl Execution<'_> {
         let label = labels
             .join_ids(&entry.label, &target.label)
             .and_then(|label| labels.join_ids(&label, &event.label))
-            .map_err(|_| ReasonClass::Policy)?;
-        let label = labels.resolve(&label).map_err(|_| ReasonClass::Policy)?;
-        let label = bindings::portable(label).ok_or(ReasonClass::Policy)?;
+            .map_err(super::Unprepared::fault)?;
+        let label = labels.resolve(&label).map_err(super::Unprepared::fault)?;
+        let label =
+            bindings::portable(label).ok_or_else(|| super::Unprepared::fault("call label"))?;
         Ok(Some(Outgoing {
             to,
             interface: *interface,
@@ -1198,7 +1203,7 @@ impl Live {
             if self.application.plans.refusal(plan).is_none() {
                 return Disposition::PlanChanged;
             }
-            let reason = call::Reason::new(ReasonClass::Unavailable);
+            let reason = call::Reason::unavailable();
             Disposition::Refused { reason }
         });
         Ok(Some(Delivery {
@@ -1426,7 +1431,12 @@ impl Live {
             )?;
             match opened {
                 Ok(opened) => request = Some(opened),
-                Err(class) => return Ok((self, Delivered::refused(class))),
+                Err(reason) => {
+                    return Ok((
+                        self,
+                        Delivered::Answered(Answer::unchanged(Disposition::Refused { reason })),
+                    ));
+                }
             }
         }
         self = self.prepare_actor(actor, call.instance, &installed, settings)?;
@@ -1600,7 +1610,8 @@ impl Live {
             },
             Disposition::Refused { reason } => Answer {
                 observation,
-                ..Answer::refused(reason.class())
+                unknown: reason.class() == ReasonClass::Expired,
+                refusal: Some(Disposition::Refused { reason }),
             },
             // This space can have lost the plan of the call after the verb ran,
             // so a changed plan does not say that it did not run.
@@ -1669,7 +1680,9 @@ impl Live {
                 };
                 receipt.generation = self.generation;
                 if let Some(refusal) = answer.refusal {
-                    receipt.disposition = refusal;
+                    if !matches!(receipt.disposition, Disposition::Undisclosed) {
+                        receipt.disposition = refusal;
+                    }
                     *applied = false;
                 } else if let Disposition::Committed { positions, .. } = &mut receipt.disposition {
                     positions.space = self
@@ -1689,7 +1702,9 @@ impl Live {
                     }
                 }
                 let made = receipt.observation.take().map(|o| o.label);
-                outcome.record_observation(join(made, answer.observation)?);
+                if !matches!(receipt.disposition, Disposition::Undisclosed) {
+                    outcome.record_observation(join(made, answer.observation)?);
+                }
                 let queued = entry.queue(call.plan, call.arguments, call.evidence, time, call.seed);
                 let mut effects = Effects::default();
                 effects.basis = call.basis;
@@ -1740,7 +1755,7 @@ impl Live {
         self.application.calls.routes = routes.into_iter().collect();
         let mut replies = Vec::new();
         for (peer, message) in callers {
-            let mut outcome = Outcome::Receipt(receipt.clone());
+            let mut outcome = Outcome::receipt(*receipt.clone());
             self.application
                 .filter_receipt(self.core.store(), &peer, &message, &mut outcome)?;
             let reply = crate::protocol::EventOutcome {
@@ -1878,7 +1893,7 @@ fn consumed(store: &Store, id: [u8; 32]) -> HostResult<bool> {
 }
 
 /// Labels an outcome that depends on what both handlers read.
-fn join(first: Option<Label>, second: Option<Label>) -> HostResult<Option<Label>> {
+pub(super) fn join(first: Option<Label>, second: Option<Label>) -> HostResult<Option<Label>> {
     let (Some(first), Some(second)) = (&first, &second) else {
         return Ok(first.or(second));
     };

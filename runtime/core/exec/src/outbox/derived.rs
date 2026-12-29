@@ -694,7 +694,11 @@ impl DerivedRequests {
                 let allowed = sink.zip(label.as_ref());
                 allowed.is_some_and(|(sink, label)| {
                     let person = input.asking.person;
-                    senders.admits(person, true) && senders.may_send(sink, person, label, time)
+                    senders.admits(person, true)
+                        && matches!(
+                            senders.may_send(sink, person, label, time),
+                            Ok(commonfabric_core_kernel::Access::Allowed)
+                        )
                 })
             });
         }
