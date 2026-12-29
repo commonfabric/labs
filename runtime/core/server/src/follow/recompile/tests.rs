@@ -99,6 +99,8 @@ async fn shows(host: &mut Host, space: SpaceId, path: &str, text: &str) {
     let mut last = String::new();
     let read = async {
         loop {
+            // The first read can open the space and start recompilation.
+            let changed = host.shared.following.compiler_changed.notified();
             last = match host.client.read_named(&address, Read::default()).await {
                 Ok(read) => read.to_string(),
                 Err(error) => format!("{error:?}"),
@@ -106,7 +108,7 @@ async fn shows(host: &mut Host, space: SpaceId, path: &str, text: &str) {
             if last.contains(text) {
                 return;
             }
-            tokio::time::sleep(Duration::from_millis(50)).await;
+            changed.await;
         }
     };
     let result = tokio::time::timeout(Duration::from_secs(180), read).await;
@@ -611,7 +613,22 @@ async fn a_space_with_a_recompiled_release_takes_the_replacement_pattern() {
     Directory::restore_backup(&spaces, space, &backup, false).unwrap();
     let mut host = Host::start(root.path()).await;
     shows(&mut host, space, &path, "hello").await;
-    assert_eq!(versions(&host, space, next).await.0.plan_hash.0, wanted);
+    // The old instance can show its greeting before the replacement is restored.
+    let restored = async {
+        loop {
+            let changed = host.shared.following.compiler_changed.notified();
+            {
+                let turn = host.shared.turn(space).await.ok().unwrap();
+                let core = &turn.slot.live.as_ref().unwrap().core;
+                if let Some(running) = core.running(LineageId(next)) {
+                    return running.plan_hash.0;
+                }
+            }
+            changed.await;
+        }
+    };
+    let plan_after_restore = tokio::time::timeout(Duration::from_secs(60), restored).await;
+    assert_eq!(plan_after_restore.unwrap(), wanted);
     assert_eq!(mapped_from(&host, space, next).await, plan);
     host.stop().await;
     other_compiler::clear(first["lineage"].as_str().unwrap());
