@@ -167,6 +167,40 @@ describe("EngineSession", () => {
         });
       }
 
+      it("forgets the plans of a refused part in its own space", () => {
+        const spaces: (string | undefined)[] = [];
+        const session = new EngineSession(signedSocket(), {
+          fill: (table) => table,
+          refused: (space) => spaces.push(space),
+        });
+        const view = session.mount();
+        const subId = view.nextPart()!;
+        const space = "44".repeat(32);
+        const sub = {
+          kind: "subscribe",
+          requestId: 1,
+          space: "22".repeat(32),
+          view: 0,
+          subId: view.subId,
+          parameters: new Uint8Array(),
+          window: { cursor: new Uint8Array(), count: 1 },
+          heldPlanHashes: [],
+          includeChanges: true,
+        } as const;
+        view.adopt(sub);
+        view.adopt({ ...sub, requestId: 2, subId, space, page: "public" });
+
+        session.receive({ ...refused, subId, requestId: 2 }, new Uint8Array());
+        session.receive(
+          { ...frame, seq: 2n, refusals: [{ ...denial, subId }] },
+          new Uint8Array(),
+        );
+        view.forget(subId);
+        session.receive({ ...refused, seq: 3n, subId }, new Uint8Array());
+
+        expect(spaces).toEqual([space, space]);
+      });
+
       it("ignores a refusal for a view that already closed", () => {
         const spaces: (string | undefined)[] = [];
         const session = new EngineSession(signedSocket(), {

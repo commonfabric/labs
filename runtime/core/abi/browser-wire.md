@@ -7,10 +7,10 @@ envelope.
 
 The detail of a `limit_exceeded` error from `deliver`, `submit` or `tick` can
 name the bound that the page reached, as a limit name, a space and a decimal
-value. `plans 32` is the number of plans one page can hold. `fuel 1048576` and
-the other limits of an evaluation appear only when the viewer may see every row
-that the evaluation was given, with all of its contents. Otherwise the detail is
-empty.
+value. `plans 256` bounds the number of plans one page can hold and
+`plan-bytes 33554432` bounds their combined size. `fuel 1048576` and the other
+limits of an evaluation appear only when the viewer may see every row that the
+evaluation was given, with all of its contents. Otherwise the detail is empty.
 
 ## Primitives
 
@@ -460,21 +460,22 @@ through 4 are column (u32), compute (u32), handle (text), constant (u32), and
 payload (text). Prediction tags are 0 confirmed only, 1 with a list of u32 hole
 numbers, and 2 session local.
 
-| Command    | Tag | Payload                                                                |
-| ---------- | --- | ---------------------------------------------------------------------- |
-| Mount      | 0   | u32 instance, plan hash, u32 template, parent                          |
-| Unmount    | 1   | Instance reference                                                     |
-| SetHole    | 2   | Instance reference, u32 hole, value                                    |
-| SetRegion  | 3   | Instance reference, u32 region, optional u32 arm                       |
-| ListInsert | 4   | List reference, row identity, optional row identity before, u32 item   |
-| ListMove   | 5   | List reference, row identity, optional row identity before             |
-| ListRemove | 6   | List reference, row identity                                           |
-| Rekey      | 7   | List reference, old row identity, new row identity                     |
-| Refused    | 8   | Optional event identifier                                              |
-| Threw      | 11  | Text with the message of a handler that refused in the browser         |
-| Outdated   | 12  | Nothing. See below                                                     |
-| Baseline   | 13  | Nothing. The batch paints a new baseline of a view already on the page |
-| TextLost   | 15  | Nothing. See below                                                     |
+| Command     | Tag | Payload                                                                |
+| ----------- | --- | ---------------------------------------------------------------------- |
+| Mount       | 0   | u32 instance, plan hash, u32 template, parent                          |
+| Unmount     | 1   | Instance reference                                                     |
+| SetHole     | 2   | Instance reference, u32 hole, value                                    |
+| SetRegion   | 3   | Instance reference, u32 region, optional u32 arm                       |
+| ListInsert  | 4   | List reference, row identity, optional row identity before, u32 item   |
+| ListMove    | 5   | List reference, row identity, optional row identity before             |
+| ListRemove  | 6   | List reference, row identity                                           |
+| Rekey       | 7   | List reference, old row identity, new row identity                     |
+| Refused     | 8   | Optional event identifier                                              |
+| Threw       | 11  | Text with the message of a handler that refused in the browser         |
+| Outdated    | 12  | Nothing. See below                                                     |
+| Baseline    | 13  | Nothing. The batch paints a new baseline of a view already on the page |
+| TextLost    | 15  | Nothing. See below                                                     |
+| ViewRefused | 16  | u32 subscription whose view is withheld                                |
 
 An Outdated command answers a gesture that lacks evidence for what it would act
 on. Its element is gone, or stands for another row, template or view, or two new

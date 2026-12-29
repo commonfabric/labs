@@ -29,7 +29,6 @@ export type SubmitGuest = (
 /** Authenticated reads shared by mounts under the same plan. */
 export function guestSession(
   base: URL,
-  space: string,
   viewer: string,
   welcome: () => Welcome,
   report: (error: unknown) => void,
@@ -69,8 +68,9 @@ export function guestSession(
         presencePerSecond: limits.presence?.maxPresenceRatePerSec ?? 1,
       };
     },
-    plan(hash: string) {
-      let mount = plans.get(hash);
+    plan(space: string, hash: string) {
+      const key = space + "/" + hash;
+      let mount = plans.get(key);
       if (!mount) {
         mount = createGuestMount(
           base,
@@ -79,7 +79,7 @@ export function guestSession(
           hash,
           holder,
         );
-        plans.set(hash, mount);
+        plans.set(key, mount);
       }
       return mount;
     },
@@ -378,6 +378,7 @@ export function compiledGuestHost(
 /** Owns one frame, its hole values, and the lifetime of its pending calls. */
 export function bindGuest(
   session: GuestSession,
+  space: string,
   element: HTMLElement,
   node: GuestNode,
   hash: string,
@@ -421,7 +422,7 @@ export function bindGuest(
         files,
         locate,
       );
-      const mount = session.plan(hash);
+      const mount = session.plan(space, hash);
       void mount(element as Parameters<typeof mount>[0], node, host, signal)
         .then(
           (handle) => {

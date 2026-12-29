@@ -177,18 +177,7 @@ pub fn endpoint(owner: Id, handler: HandlerId, input: InputId) -> Id {
 
 /// Slots in template order, excluding nested templates, which own their slots.
 pub fn sites(root: &TemplateNode) -> Vec<&TemplateNode> {
-    let mut pending = vec![root];
-    let mut result = vec![];
-    while let Some(node) = pending.pop() {
-        match node {
-            TemplateNode::Fragment { children }
-            | TemplateNode::Element { children, .. }
-            | TemplateNode::Component { children, .. } => pending.extend(children.iter().rev()),
-            TemplateNode::Application { .. } | TemplateNode::MemberView { .. } => result.push(node),
-            _ => {}
-        }
-    }
-    result
+    root.sites()
 }
 
 /// The holes of `template` that name an instance to show.
