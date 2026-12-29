@@ -814,7 +814,7 @@ error: this write to a field anyone in the space may read reveals whether
   | --- | --- | --- |
   | Refused | Every term of the three derivations and the destination's label are declared, and the kernel refuses the flow | A diagnostic, as PLAN-80 says |
   | Allowed | The same, and the kernel allows the flow | The site compiles, and its pairs are known before the handler runs (LABEL-21) |
-  | Decided at run time | Paths disagree, the final batch can change the verdict, or a term is `Dynamic` or depends on a row's label, a grant, the acting principal, the label of an argument, a time such as an expiry, or the ceiling of a sink | The site compiles, the check runs at commit, and the site's influences are kept to explain a refusal (PLAN-82) |
+  | Decided at run time | Paths disagree, the final batch can change the verdict, or a term is `Dynamic` or depends on a row's label, a grant, the acting principal, the label of an argument, a time such as an expiry, or the recipient of a sink | The site compiles, the check runs at commit, and the site's influences are kept to explain a refusal (PLAN-82) |
 
   A write's reaching paths describe the assignment. Admission can also
   depend on subsequent observations and the prior labels of other fields

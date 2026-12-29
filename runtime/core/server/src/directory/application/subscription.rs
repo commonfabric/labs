@@ -500,7 +500,7 @@ impl Subscription {
                 self.hash,
             );
         } else if self.window.delivery.is_none() {
-            self.sponsor(live, &installed, crate::lifecycle::now() as i64)?;
+            self.serves(live, &installed, crate::lifecycle::now() as i64)?;
         }
         let plan = &installed.plan;
         if self.browser.is_some()
@@ -578,6 +578,7 @@ impl Subscription {
                     &windows,
                     Some(super::Capture::Window(publication.take())),
                     true,
+                    None,
                 )?;
                 if scan.is_some() {
                     projection.search = scan.take();

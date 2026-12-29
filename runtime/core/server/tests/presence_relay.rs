@@ -950,7 +950,7 @@ export const Board = pattern((s:PatternState<State>) => ({
         assert!(
             changes
                 .iter()
-                .any(|c| matches!(c, Change::Refused { event: None })),
+                .any(|c| matches!(c, Change::ViewRefused { .. })),
             "{changes:?}"
         );
         assert!(!changes.iter().any(|c| matches!(c, Change::SetHole { .. })));

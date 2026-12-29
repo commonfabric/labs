@@ -1270,6 +1270,7 @@ pub(crate) fn captured_world(
         positions: parent.positions.clone(),
         text: parent.text.clone(),
         wishes: parent.wishes.clone(),
+        services: Default::default(),
         inputs: Default::default(),
         left_out: Default::default(),
         embeddings: parent.embeddings.clone(),
