@@ -106,13 +106,20 @@ impl Setter {
     }
 
     /// Query the oldest edit first. Only an unambiguous miss permits a new signature.
+    /// An edit with an unknown answer comes after the others. They still name it,
+    /// and the server answers `busy` to an edit until the one it names is settled.
     pub async fn recover_on(
         &mut self,
         client: &mut Client,
         address: &Address,
     ) -> Result<Option<Json>> {
         use commonfabric_core_protocol::protocol::{EventMessage, FrameMessage, Outcome};
-        let Some(edit) = self.pending.first() else {
+        let Some(edit) = self
+            .pending
+            .iter()
+            .find(|edit| client.uncertain(sha256(&edit.burst_id)).is_none())
+            .or(self.pending.first())
+        else {
             return Ok(None);
         };
         if client.branch.is_some()
@@ -159,13 +166,8 @@ impl Setter {
         }
         let instance = crate::at(address, crate::Entity::Row(self.target.instance), vec![])?;
         client.lookup(&instance).await?;
-        let bytes = self
-            .replay(
-                &self.binding,
-                &client.credentials.signer,
-                client.request_id()?.into(),
-            )?
-            .ok_or("Missing pending edit")?;
+        let invocation = edit.invocation.clone().recover(client.request_id()?.into());
+        let bytes = self.sign(&client.credentials.signer, Body::Invoke(invocation))?;
         let reply = client.exchange(Key::Burst(id), bytes).await?;
         let (frame, _) = FrameMessage::decode_batch(&reply)?;
         let item = frame

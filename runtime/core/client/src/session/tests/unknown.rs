@@ -5,7 +5,7 @@ use commonfabric_core_protocol::{
     describe::{Describe, Described, ExportKind},
     outcome::{Disposition, Outcome as Receipt, Response},
     outcome_query::{OutcomeQuery, Settled, SettledState},
-    protocol::{Outcome, RefusalMessage},
+    protocol::{EventOutcome, FrameMessage, Outcome, RefusalMessage},
     resolve::{Kind, Resolve, Resolved, ResolvedMessage},
     source::{SaveResult, SourceMessage, SourceResult},
     space::{Create, CreateResult, Created},
@@ -367,6 +367,134 @@ async fn t_conn_19_a_known_outcome_settles_an_uncertain_event() -> Result<()> {
     let (state, ()) = timeout(TIMEOUT, async { tokio::try_join!(asked, respond) }).await??;
     assert_eq!(state["status"], "fault");
     assert!(journal.list(true)?.is_empty());
+    Ok(())
+}
+
+/// Resolves the target of an edit, and returns the edit that is sent then.
+async fn accept_edit(
+    peer: &mut Socket,
+    seq: u64,
+    space: Id,
+    id: interaction::Id,
+) -> Result<Box<interaction::Event>> {
+    use commonfabric_core_ir::plan::{LineageId, PlanHash};
+    let asked = Resolve::decode(&binary(peer).await?).unwrap();
+    let found = ResolvedMessage {
+        seq,
+        request_id: asked.request_id,
+        result: Resolved::Found {
+            kind: Kind::Instance {
+                lineage: LineageId([4; 32]),
+                plan: PlanHash([5; 32]),
+            },
+            space,
+            entity: [6; 32],
+            canonical: asked.address,
+        },
+    };
+    send(peer, 0, found.encode().unwrap()).await?;
+    let signed = interaction::Signed::decode(&binary(peer).await?).unwrap();
+    let interaction::Body::Invoke(sent) = signed.body else {
+        panic!("Expected an edit")
+    };
+    assert_eq!(sent.client_event_id, id);
+    let interaction::Action::Event(event) = sent.action else {
+        panic!("Expected an event")
+    };
+    Ok(event)
+}
+
+fn edit_reply(seq: u64, id: interaction::Id, kind: Outcome) -> Vec<u8> {
+    ServerMessage::Frame(FrameMessage {
+        seq,
+        outcomes: vec![EventOutcome {
+            client_event_id: id.to_vec(),
+            kind,
+        }],
+        ..Default::default()
+    })
+    .encode()
+    .unwrap()
+}
+
+/// A `Setter` neither sends an uncertain edit again nor holds back the next one.
+#[tokio::test]
+async fn t_conn_19_a_setter_goes_on_after_an_uncertain_edit() -> Result<()> {
+    for sent in [false, true] {
+        go_on_after_an_uncertain_edit(sent).await?;
+    }
+    Ok(())
+}
+
+/// With `sent`, the unknown answer is the reply to the edit, and otherwise the
+/// answer to the question about it.
+async fn go_on_after_an_uncertain_edit(sent: bool) -> Result<()> {
+    use commonfabric_core_identity::sha256;
+    let dir = tempfile::tempdir()?;
+    let (mut client, mut peer) = journal_session(Journal(dir.path().to_owned())).await?;
+    client.interaction.as_mut().unwrap().welcome = Some(interaction::Limits {
+        micro_mac_key: [1; 32],
+        seal_age_ms: 1000,
+        max_unsealed_frames: 8,
+        max_unsealed_bytes: 1024,
+        seal_deadline_ms: 1000,
+        render_validity_ms: 1000,
+    });
+    let address = client.home_address()?;
+    let target = interaction::Target {
+        instance: [6; 32],
+        handler: 18,
+        owning_row: None,
+    };
+    let mut setter = crate::burst::Setter::for_client(&client, &address, target, [5; 32])?;
+    let (first, second) = ([1; 16], [2; 16]);
+    let (key, now) = (credentials(1).signer, crate::now());
+    setter.edit(&key, now, first, 1, 1, vec![1])?;
+    setter.edit(&key, now, second, 2, 2, vec![2])?;
+    setter.disconnect();
+    assert_eq!(setter.pending().len(), 2);
+
+    let space = client.principal().digest();
+    let respond = async {
+        let seq = if sent {
+            answer_query(&mut peer, 1, sha256(&first), Some(MISS)).await?;
+            accept_edit(&mut peer, 2, space, first).await?;
+            let mut bytes = edit_reply(3, first, Outcome::Busy { retry_after_ms: 77 });
+            let busy = Response::Busy { retry_after_ms: 77 }.encode().unwrap();
+            let at = bytes.windows(busy.len()).position(|part| part == busy);
+            bytes[at.unwrap()] = LATER;
+            send(&mut peer, 0, bytes).await?;
+            4
+        } else {
+            answer_query(&mut peer, 1, sha256(&first), None).await?;
+            2
+        };
+        answer_query(&mut peer, seq, sha256(&second), Some(MISS)).await?;
+        let event = accept_edit(&mut peer, seq + 1, space, second).await?;
+        assert_eq!(event.after_burst_id, Some(first));
+        let fault = Outcome::Receipt(Box::new(Receipt {
+            not_kept: vec![],
+            observation: None,
+            event: Some(second.to_vec()),
+            request: None,
+            generation: 1,
+            disposition: Disposition::Fault,
+        }));
+        send(&mut peer, 0, edit_reply(seq + 2, second, fault)).await?;
+        answer_query(&mut peer, seq + 3, sha256(&first), Some(MISS)).await
+    };
+    let recover = async {
+        let mut statuses = vec![];
+        for _ in 0..3 {
+            let state = setter.recover_on(&mut client, &address).await?.unwrap();
+            statuses.push(state["status"].clone());
+        }
+        Ok(statuses)
+    };
+    let (statuses, ()) = timeout(TIMEOUT, async { tokio::try_join!(recover, respond) }).await??;
+    assert_eq!(statuses, ["uncertain", "fault", "uncertain"]);
+    let left: Vec<_> = setter.pending().iter().map(|edit| edit.burst_id).collect();
+    assert_eq!(left, [first]);
     Ok(())
 }
 

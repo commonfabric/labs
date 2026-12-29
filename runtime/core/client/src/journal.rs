@@ -664,7 +664,7 @@ impl Client {
     }
 
     /// The state of event `id` if this session got an unknown answer about it.
-    fn uncertain(&self, id: Id) -> Option<LabeledOutcome> {
+    pub(crate) fn uncertain(&self, id: Id) -> Option<LabeledOutcome> {
         let number = self.uncertain.lock().unwrap().get(&id)?.clone();
         Some(LabeledOutcome {
             json: json!({
