@@ -502,7 +502,7 @@ async function exerciseInstance(
 /** Where a test ends or stalls a connection, and the message that ends it. */
 type Cut =
   /** The transport closes before the server has answered the device. */
-  | { before: "welcome"; message?: EndSession }
+  | { before: "welcome"; message?: Extract<EndSession, { kind: "refused" }> }
   /**
    * The server ends the session that it has just opened. Without a message it
    * keeps the connection and sends nothing more.
@@ -1073,14 +1073,15 @@ describe("a page without its first content", { ignore: unavailable }, () => {
         });
         const opened = connections.length;
         await without.click();
-        const listed = await list.getByRole("listitem").count();
+        const listed = await list.getByRole("listitem").allTextContents();
         // The key acts on the button that has the focus.
         await page.keyboard.press("Enter");
         await list.waitFor({ state: "detached" });
         expect(connections).toHaveLength(opened);
 
         await without.click();
-        expect(await list.getByRole("listitem").count()).toBe(listed);
+        expect(await list.getByRole("listitem").allTextContents())
+          .toEqual(listed);
         const before = await saved();
         expect(before.slice(-2)).toEqual(["bread", "eggs"]);
         // The next page cannot connect yet, so it sends and settles nothing.
@@ -1096,7 +1097,11 @@ describe("a page without its first content", { ignore: unavailable }, () => {
         const kept = await saved();
         expect(kept).not.toContain("bread");
         expect(kept).not.toContain("eggs");
-        expect(listed).toBe(before.length - kept.length);
+        expect(listed).toEqual(
+          before.filter((name) => !kept.includes(name)).map((name) =>
+            "Add " + name
+          ),
+        );
         find.resolve();
         await page.locator('p:text-is("Milk")').waitFor();
         await page.reload();
@@ -1195,11 +1200,7 @@ describe("a page without its first content", { ignore: unavailable }, () => {
     await exerciseInstance(list, async (page) => {
       const { later, found } = await pressWithoutConnection(page, [
         refused,
-        // This one ends the loaded page's session before it is open.
-        {
-          before: "welcome",
-          message: { kind: "closing", reason: "protocol" },
-        },
+        refused,
       ]);
       found.resolve();
       const asked: string[] = [];
@@ -1208,17 +1209,8 @@ describe("a page without its first content", { ignore: unavailable }, () => {
         return dialog.accept();
       });
       // A second click while the first one stores the actions does nothing.
-      for (
-        const [reason, clickCount] of [["authority", 2], [
-          "protocol",
-          1,
-        ]] as const
-      ) {
-        await page.getByText(`Session ended (${reason}).`).waitFor();
-        // The session that ended did not carry the action.
-        expect(
-          await page.getByText("Reconnect without these changes").count(),
-        ).toBe(0);
+      for (const clickCount of [2, 1]) {
+        await page.getByText("Session ended (authority).").waitFor();
         // The person is on a history entry that does not name the tab.
         await page.evaluate(() => history.pushState(null, "", location.href));
         const loaded = page.waitForEvent("load");
@@ -1241,6 +1233,61 @@ describe("a page without its first content", { ignore: unavailable }, () => {
         action.instance === instance
       ).map((action) => action.id);
       expect(new Set(presses).size).toBe(presses.length);
+    });
+  });
+
+  for (
+    const cut of [
+      {
+        before: "welcome",
+        message: { kind: "refused", reason: "update-required", features: [] },
+      },
+      { after: "welcome", message: { kind: "closing", reason: "features" } },
+    ] satisfies Cut[]
+  ) {
+    const { kind, reason } = cut.message;
+
+    it(`loads the newest build once on repeated ${kind} ${reason}, and sends the action after \`Reconnect\` (CONN-21)`, async () => {
+      await exerciseInstance(list, async (page) => {
+        const { later, found } = await pressWithoutConnection(page, [cut, cut]);
+        const loaded = page.waitForEvent("load");
+        found.resolve();
+        await loaded;
+        await page.getByText("This page needs another version").waitFor();
+        expect(later.opened).toHaveLength(2);
+        await page.getByRole("button", { name: "Reconnect" }).click();
+        const item = page.locator('p:text-is("Milk")');
+        await item.waitFor();
+        expect(await item.count()).toBe(1);
+        expect(later.opened).toHaveLength(3);
+      });
+    });
+  }
+
+  it("loads the newest build once when each sign-in is told `update-required` (CONN-21)", async () => {
+    await exerciseInstance(draft, async (page, key) => {
+      const context = await page.context().browser()!.newContext();
+      const guest = await context.newPage();
+      const cut = {
+        before: "welcome",
+        message: { kind: "refused", reason: "update-required", features: [] },
+      } satisfies Cut;
+      const { opened } = await cutConnections(guest, [cut, cut, cut]);
+      await guest.goto(page.url());
+      const file = guest.getByLabel("Identity key file");
+      const loaded = guest.waitForEvent("load");
+      await file.setInputFiles(key);
+      await loaded;
+      await file.setInputFiles(key);
+      // Each press asks the server once more, and never loads by itself again.
+      for (const asked of [2, 3]) {
+        await guest.getByText("This page needs another version").waitFor();
+        expect(opened).toHaveLength(asked);
+        await guest.getByRole("button", { name: "Reconnect" }).click();
+        await file.setInputFiles(key);
+      }
+      await guest.locator("cf-input input").waitFor();
+      await context.close();
     });
   });
 
@@ -1964,8 +2011,12 @@ describe("directory instances", { ignore: unavailable }, () => {
         // While `held`, the page gets no answer to what it sends.
         let held = false;
         const sent = Promise.withResolvers<void>();
+        const listing = Promise.withResolvers<void>();
+        // Counts the sessions of the last load only.
+        let counted = false;
         let sessions = 0;
         await page.routeWebSocket(/\/ws$/, (route) => {
+          const counts = counted;
           const server = route.connectToServer();
           let third: number | undefined;
           route.onMessage((message) => {
@@ -1976,6 +2027,7 @@ describe("directory instances", { ignore: unavailable }, () => {
               routeFrame(bytes).session === third
             ) {
               const session = third;
+              listing.resolve();
               // The server cannot read this request.
               sent.promise.then(() =>
                 route.send(Buffer.from(encodeControl({
@@ -1994,7 +2046,9 @@ describe("directory instances", { ignore: unavailable }, () => {
               if (held) return;
             } else {
               const control = decodeControl(bytes);
-              if (control.kind === "welcome" && ++sessions === 3) {
+              if (
+                counts && control.kind === "welcome" && ++sessions === 3
+              ) {
                 third = control.session;
               }
             }
@@ -2014,9 +2068,12 @@ describe("directory instances", { ignore: unavailable }, () => {
 
         // The page opens a session of the person to find the persona, then the
         // persona's own, and then one of the person to list the personas.
-        sessions = 0;
-        await page.reload();
+        const url = page.url();
+        await page.goto("about:blank");
+        counted = true;
+        await page.goto(url);
         await page.getByText("No profile yet.").waitFor();
+        await listing.promise;
         held = true;
         await page.getByRole("textbox", { name: "Profile name" })
           .pressSequentially("Ada");

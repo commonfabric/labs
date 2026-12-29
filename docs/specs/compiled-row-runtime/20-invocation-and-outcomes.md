@@ -452,9 +452,8 @@ event settles when its batch is durable. The request leaves afterward
 
   The tag names the lost fields for a session that may fetch the source of
   the instance's plan at that moment (LABEL-96), which contains the names.
-  That is a page that shows the instance to a person who may read the space.
-  An agent, a session with a limited delegation, and a program without a
-  page, such as `cf call`, get the tag without a name. The content is then
+  A program such as `cf call` gets the same names as a page in that session.
+  A session that may not read the source gets the tag without a name. The content is then
   empty. Otherwise it is a flag for a lost value that has no name here, and
   one to 8 names, each of one to 128 UTF-8 bytes. A decoder refuses any
   other content. The tag never holds the value.
@@ -695,8 +694,8 @@ identifier and the step, and it keeps no journal.
   detail's clearance receives neither the detail nor its label atoms. An
   instance on an earlier version writes to a field that a save removed. Only
   the reply to that event says that a value is not kept (CALL-31). It names
-  the field for a page that shows the instance, and not for a program or a
-  session with a limited delegation. A `sender` whose row does not name them
+  the field for a reader of that revision, including a program without an
+  open page. A session with a read bound gets no name. A `sender` whose row does not name them
   gets no such notice. Refuse too many names and names that are too long.
 
 ## Interfaces to other modules

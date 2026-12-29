@@ -399,8 +399,8 @@ the lineage's revision (LIFE-63). An `event` may name a branch.
 - **CLIENT-86.** No `first`, `frame`, or `stream` message carries a
   bundle, a module, a source record, or a debug section. The server sends
   them only in a `bundle` message, in response to a `source` request that
-  names a plan by its hash, and only to a session that may receive that
-  plan (LABEL-96). The bytes of a first screen are the same whether the
+  names a plan by its hash, and only to a session that may read its
+  source (LABEL-96). The bytes of a first screen are the same whether the
   plans it carries have bundles or not.
 - **CLIENT-87.** The browser build holds no compiler (CORE-106). A client
   that edits a pattern sends its bundle in a `save`, and shows the
@@ -2239,12 +2239,11 @@ presence.
   guest node, by a request outside the socket with the session's token in a
   header ([CONN-13](17-connection-and-compatibility.md#opening-a-session)).
   The request names the plan by its hash and the file by its specifier. The
-  server returns the bytes to a session that may receive the plan (LABEL-96)
-  through a live engine or directory UI subscription. A row-only session,
-  a session whose last qualifying subscription ended, and a missing file all
-  receive an empty `404` with `Cache-Control: no-store`. The client checks each
-  file against the hash in the guest node and makes no frame from a file that
-  differs. A file's bytes never change under a plan's hash, so the client
+  server returns the bytes to a session that may read that revision's source
+  (LABEL-96), including a row session with no subscription. A refusal and a
+  missing file both give an empty `404` with `Cache-Control: no-store`. The
+  client checks each file against the hash in the guest node and makes no
+  frame from a file that differs. A file's bytes never change under a plan's hash, so the client
   keeps them for as long as it keeps the plan. No `first` and no `frame`
   carries a guest's file (CLIENT-86).
 - **CLIENT-106.** The authoring package ships a _guest module_, which a

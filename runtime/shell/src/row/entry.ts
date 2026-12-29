@@ -1,8 +1,11 @@
 /** Browser entry for canonical row addresses and fragment-only invitations. */
 
 import {
+  AnotherVersionNeeded,
+  asksForUpdate,
   Backoff,
   browserDeployment,
+  claimUpdate,
   connectDevice,
   type Deployment,
   describeSettled,
@@ -548,10 +551,9 @@ async function browserRuntime(
     if (!session) {
       // Initial enrollment can require an update before a principal or
       // journal has been selected. No pending actions have been opened yet.
-      if (
-        message.reason === "update-required" || message.reason === "features"
-      ) {
+      if (asksForUpdate(message)) {
         const build = await verifiedBuild(server, "startup");
+        claimUpdate(build);
         history.replaceState({
           cfTab: history.state?.cfTab ?? crypto.randomUUID(),
           cfUpdate: build.manifest.identifier,
@@ -563,7 +565,7 @@ async function browserRuntime(
     ending = true;
     release();
     try {
-      if (!await session.end(message)) {
+      if (!await session.end(message, claimUpdate)) {
         showEnd(
           "Session ended (" + message.reason + ").",
           message.reason === "protocol" && socket === primary?.socket
@@ -571,9 +573,13 @@ async function browserRuntime(
             : [],
         );
       }
-    } catch {
+    } catch (error) {
+      if (error instanceof AnotherVersionNeeded) reloadNewest();
       showEnd(
-        "Could not verify the replacement build. Your unconfirmed actions are still on this page.",
+        (error instanceof AnotherVersionNeeded
+          ? error.message
+          : "Could not verify the replacement build.") +
+          " Your unconfirmed actions are still on this page.",
       );
     }
   }
@@ -1111,6 +1117,14 @@ async function browserRuntime(
   return { runtime, connect, principal };
 }
 
+/**
+ * Makes the next reload of this history entry load the newest build, as an
+ * update does. The page that a server returns can be of an older one (CONN-25).
+ */
+function reloadNewest() {
+  history.replaceState({ ...history.state, cfUpdate: true }, "");
+}
+
 /** Preserves a pending-action dialog on a refused handshake. */
 function report(error: unknown) {
   showMessage(error instanceof Error ? error.message : "Shell unavailable");
@@ -1258,5 +1272,13 @@ export async function startRowShell(
     login.discardPending();
     assets?.startedWorker?.()?.close();
     report(error);
+    // The page ended before it had a session, and so without waiting actions.
+    if (error instanceof AnotherVersionNeeded) {
+      reloadNewest();
+      action(document.body, "Reconnect", () => {
+        location.reload();
+        return Promise.resolve();
+      });
+    }
   }
 }

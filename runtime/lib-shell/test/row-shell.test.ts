@@ -63,7 +63,9 @@ import {
   welcomeStatement,
 } from "../../client/src/identity/mod.ts";
 import {
+  AnotherVersionNeeded,
   browserDeployment,
+  claimUpdate,
   connectDevice,
   createRoom,
   deviceChannel,
@@ -2239,6 +2241,54 @@ describe("Compiled-row shell", () => {
     );
     expect(test.original.pending).toHaveLength(3);
     expect(test.snapshots).toEqual([]);
+  });
+
+  describe("a server that asks for a newer build again", () => {
+    beforeEach(() => sessionStorage.clear());
+    afterEach(() => sessionStorage.clear());
+
+    it("loads each build once, and keeps the actions for the person's own reload (CONN-21)", async () => {
+      const test = run(disk());
+      test.submit();
+      expect(await test.original.end(updates[0], claimUpdate)).toBe(true);
+      expect(test.snapshots).toHaveLength(1);
+
+      const next = test.open();
+      await next.boot();
+      for (const update of updates) {
+        await expect(next.end(update, claimUpdate)).rejects.toThrow(
+          AnotherVersionNeeded,
+        );
+      }
+      expect(test.snapshots).toHaveLength(1);
+      expect(next.pending).toHaveLength(3);
+      expect(next.leaving).toBe(false);
+      expect(await next.reload()).toBe(true);
+      expect(test.snapshots).toHaveLength(2);
+      expect(test.snapshots[1][0]).toHaveLength(3);
+    });
+
+    it("loads a build that the server lists later", async () => {
+      await run(disk()).original.end(updates[0], claimUpdate);
+      const { manifest } = run(disk()).server;
+      const later = { ...manifest, identifier: "later" };
+      const build = { manifest: later } as Parameters<typeof claimUpdate>[0];
+      expect(() => claimUpdate(build)).not.toThrow();
+      expect(() => claimUpdate(build)).toThrow(AnotherVersionNeeded);
+    });
+
+    it("stays on the page if the tab cannot record the build", async () => {
+      const test = run(disk());
+      test.submit();
+      using _set = stub(Storage.prototype, "setItem", () => {
+        throw new DOMException("Full", "QuotaExceededError");
+      });
+      await expect(test.original.end(updates[0], claimUpdate)).rejects.toThrow(
+        AnotherVersionNeeded,
+      );
+      expect(test.snapshots).toEqual([]);
+      expect(test.original.pending).toHaveLength(3);
+    });
   });
 
   describe("a browser core that cannot read a plan", () => {
