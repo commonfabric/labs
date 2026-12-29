@@ -462,17 +462,13 @@ impl Worker {
         &self,
         peer: &super::Peer,
         message: &crate::protocol::EventMessage,
-        instance: [u8; 32],
-        result: &client::SessionResult,
+        kept: &crate::exec_core::answers::Kept,
     ) {
-        use crate::exec_core::answers::{Asked, Kept};
+        use crate::exec_core::answers::Asked;
         if let Some(directory) = self.directory.upgrade()
             && let Some(asked) = Asked::by(&peer.verified, peer.session.principal, message)
         {
-            let result = result.clone();
-            directory
-                .answers
-                .keep(asked, Kept::new(message, instance, result));
+            directory.answers.keep(asked, kept.clone());
         }
     }
 

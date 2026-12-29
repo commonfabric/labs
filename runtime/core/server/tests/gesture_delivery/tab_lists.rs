@@ -314,6 +314,16 @@ async fn an_answer_without_the_lists_still_has_the_plain_values() {
 const SAVE: &str = "s.lines.push({ text: `${s.count}` }); \
                     s.count = s.count + 1; s.note = `${s.count} saved`;";
 
+#[tokio::test]
+async fn a_second_view_gets_its_own_answer() {
+    for page in pages(LIST, SAVE) {
+        let mut app = Harness::install(compile(&page), &[1]).await;
+        app.press_in_second_view(0, click("Act")).await;
+        assert_eq!(app.view(0).one("i").text, "1 saved");
+        app.shutdown().await;
+    }
+}
+
 /// The connection ends between the commit and its answer. The page asks for the
 /// outcome and gets the values too (CLIENT-144), also if this answer gets lost.
 #[tokio::test]

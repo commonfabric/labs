@@ -1014,6 +1014,37 @@ impl Harness {
         self.settle(submission).await
     }
 
+    /// Opens the same instance in a second worker on the same connection.
+    /// As in the browser, only the deltas of that view reach its worker.
+    #[allow(dead_code)]
+    pub async fn press_in_second_view(&mut self, index: usize, gesture: Gesture<'_>) {
+        let viewer = &mut self.viewers[index];
+        viewer.subscription += 1;
+        viewer.core = Core::default();
+        viewer.renderer = Renderer::new();
+        viewer.delivered = 0;
+        self.subscribe(index, vec![], None, None, false).await;
+        let event = self.submit(index, gesture).event.unwrap();
+        let id = event.client_event_id.clone();
+        let viewer = &mut self.viewers[index];
+        viewer.send(ClientMessage::Event(event)).await;
+        let mut message = timeout(LIMIT, receive(&mut viewer.socket)).await.unwrap();
+        let ServerMessage::Frame(frame) = &mut message else {
+            panic!("Expected the second view's answer")
+        };
+        assert_eq!(frame.outcomes[0].client_event_id, id);
+        // Each group of session edits names the event it answers.
+        let answers: Vec<_> = frame
+            .deltas
+            .iter()
+            .filter(|d| d.delta.windows(id.len()).any(|bytes| bytes == id))
+            .map(|d| d.sub_id)
+            .collect();
+        assert_eq!(answers, [viewer.subscription]);
+        frame.deltas.retain(|d| d.sub_id == viewer.subscription);
+        viewer.deliver(&message, 0);
+    }
+
     /// Reauthenticate the same principal with an empty client and DOM.
     pub async fn reload(&mut self, index: usize) {
         let viewer = &mut self.viewers[index];

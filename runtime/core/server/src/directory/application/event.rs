@@ -17,7 +17,7 @@ use crate::{
         routing::{NOBODY, Publication, RuleWriter},
         views::InstancePlan,
     },
-    exec_core::{ExecSpaceCore, Retry},
+    exec_core::{ExecSpaceCore, Retry, answers::Kept},
     lifecycle::{now, statement},
     plans::verified::{SpacePlans, declared},
     protocol::{Disposition, EventMessage, Outcome, ReasonClass, SettledState, Unsupported, call},
@@ -1414,8 +1414,9 @@ impl Live {
                         });
                     let made = (overlay.commit_decision.clone(), std::mem::take(effects));
                     let admitted = (queued, admitted_at_ms);
-                    let edits =
-                        ui.map(|ui| calls::Edits::new(ui, controls, installed.hash, message));
+                    let edits = ui.map(|ui| {
+                        calls::Edits::new(ui, controls, instance, installed.hash, message)
+                    });
                     let (live, outcome) = self.make_call(
                         peer,
                         message,
@@ -1675,11 +1676,11 @@ impl Live {
                                     plan: installed.hash,
                                     changes,
                                 };
+                                let kept = Kept::new(message, instance, result);
                                 if branch.is_none() {
-                                    (self.application)
-                                        .keep_answer(peer, message, instance, &result);
+                                    self.application.keep_answer(peer, message, &kept);
                                 }
-                                returned = Some(result);
+                                returned = Some(kept);
                             }
                             if let Some(engine) = &mut self.engine
                                 && (session_changed
@@ -1758,9 +1759,8 @@ impl Live {
         }
         // The events of rules publish before this outcome, and the browser uses
         // the values only in the frame with the outcome.
-        if let Some((controls, result)) = left {
-            let mut mount = controls.lock().expect("live controls");
-            mount.returned.push(result);
+        if let Some((controls, kept)) = left {
+            self.give_back(peer, &kept, Some(&controls));
         }
         self.application
             .filter_receipt(self.core.store(), peer, message, &mut outcome)?;

@@ -235,17 +235,17 @@ struct Peer {
 }
 
 impl Peer {
-    /// Returns `result` with the next frame of a subscription that shows
-    /// `instance`. On reconnect the page can name which view owns the event.
-    /// A nested instance can be known only by its plan.
+    /// Returns the answer through the view that sent the event. The views of
+    /// one session can run in separate workers. Without a stated control, a
+    /// nested instance can be known only by its plan.
     ///
-    /// Gives false if no subscription shows it.
-    fn give_back(
-        &mut self,
-        instance: [u8; 32],
-        result: client::SessionResult,
-        subscription: Option<u32>,
-    ) -> bool {
+    /// Gives false if no matching subscription shows the instance.
+    fn give_back(&mut self, kept: answers::Kept) -> bool {
+        let answers::Kept {
+            instance,
+            result,
+            subscription,
+        } = kept;
         let member = Id::from_bytes(instance);
         let shown = self.demand.iter().filter_map(|(&sub, d)| {
             if subscription.is_some_and(|id| id != sub) {
@@ -3714,19 +3714,15 @@ impl BrowserBindings {
                 && let Some(result) = session_results.remove(&ingress)
                 && always_shown(resources.sequencer.store(), &request.message)?
             {
-                let instance = request.target.instance;
+                let kept = answers::Kept::new(&request.message, request.target.instance, result);
                 if let Some(session) = self.roots.sessions.get(&request.session.id)
                     && let Some(asked) =
                         answers::Asked::by(session, request.session.principal, &request.message)
                 {
-                    let result = result.clone();
-                    self.answers.keep(
-                        asked,
-                        answers::Kept::new(&request.message, instance, result),
-                    );
+                    self.answers.keep(asked, kept.clone());
                 }
                 if let Some(peer) = self.peers.get_mut(&request.session.id) {
-                    peer.give_back(instance, result, None);
+                    peer.give_back(kept);
                 }
             }
             if !matches!(stored.disposition, Disposition::PlanChanged)
@@ -4249,13 +4245,13 @@ impl ExecSpaceCore {
         batch: u64,
         edits: Option<&crate::directory::application::Controls>,
         call: Option<u64>,
-        returned: Option<client::SessionResult>,
+        returned: Option<answers::Kept>,
         columns_changed: bool,
     ) {
         self.bindings.session_change = Some((id, columns_changed.then_some(instance)));
         if let Some(peer) = self.bindings.peers.get_mut(&id) {
-            if let Some(result) = returned {
-                peer.give_back(instance, result, None);
+            if let Some(kept) = returned {
+                peer.give_back(kept);
             }
             for demand in peer.demand.values_mut() {
                 if let Some(edits) = edits
@@ -4462,7 +4458,7 @@ impl ExecSpaceCore {
     /// session. Gives false if the session does not show the instance.
     pub(crate) fn return_again(&mut self, id: SessionId, kept: answers::Kept) -> bool {
         let peer = self.bindings.peers.get_mut(&id);
-        peer.is_some_and(|peer| peer.give_back(kept.instance, kept.result, kept.subscription))
+        peer.is_some_and(|peer| peer.give_back(kept))
     }
 
     pub(crate) fn directory_links(&mut self) -> &mut BTreeMap<SessionId, Arc<dyn DirectoryLinks>> {

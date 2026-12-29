@@ -79,7 +79,7 @@ pub(super) struct Edits {
     /// Whether the engine holds them. It has no state for a nested pattern.
     held: bool,
     /// What the run leaves in the tab (CLIENT-54).
-    returned: Option<client::SessionResult>,
+    returned: Option<Kept>,
     plan: PlanHash,
 }
 
@@ -88,13 +88,17 @@ impl Edits {
     pub(super) fn new(
         ui: &bindings::Ui,
         mounted: Option<bindings::State>,
+        instance: SpaceId,
         plan: PlanHash,
         event: &EventMessage,
     ) -> Self {
-        let returned = ui.returned.take().map(|changes| client::SessionResult {
-            event: event.client_event_id.clone(),
-            plan,
-            changes,
+        let returned = ui.returned.take().map(|changes| {
+            let result = client::SessionResult {
+                event: event.client_event_id.clone(),
+                plan,
+                changes,
+            };
+            Kept::new(event, instance, result)
         });
         Self {
             mounted: mounted.as_ref().map(Arc::downgrade),
@@ -1756,9 +1760,13 @@ impl Live {
                 edits,
             }) => {
                 if let Some(mounted) = edits.mounted.and_then(|mounted| mounted.upgrade()) {
-                    let mut mount = mounted.lock().expect("live controls");
-                    mount.write(edits.values, Some(sequence));
-                    mount.returned.extend(edits.returned);
+                    mounted
+                        .lock()
+                        .expect("live controls")
+                        .write(edits.values, Some(sequence));
+                    if let Some(kept) = edits.returned {
+                        self.give_back(&peer, &kept, Some(&mounted));
+                    }
                 }
                 let origin = peer.verified.delivery_origin(&message, true);
                 Publication::Session(call.caller, origin)
@@ -1831,9 +1839,8 @@ impl Live {
             if !self.application.receipts.always_shown(&store, message)? {
                 edits.returned = None;
             }
-            if let Some(result) = &edits.returned {
-                let instance = message.instance.as_slice().try_into()?;
-                (self.application).keep_answer(peer, message, instance, result);
+            if let Some(kept) = &edits.returned {
+                self.application.keep_answer(peer, message, kept);
             }
             if let Some(engine) = &mut self.engine {
                 engine.commit_controls(
