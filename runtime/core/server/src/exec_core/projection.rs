@@ -1357,32 +1357,45 @@ impl Read<'_> {
                     self.host.publication.role_revision,
                 );
                 let draws = demand.project_children;
-                let mut children = mounts::Windows {
-                    has_external_instances: None,
-                    owners: Some(owners),
-                    previous,
-                    read: self,
-                    demand,
-                    worlds,
-                    applied: &mut applied,
-                    places: mounts::Places::naming_parts(
-                        self.roots
-                            .sessions
-                            .get(&self.actor.id)
-                            .is_none_or(|verified| verified.failed_parts),
-                    ),
+                let opens = demand.opens_parts;
+                let collect = |part_targets: Option<&binding::Snapshot<'_>>| {
+                    let mut children = mounts::Windows {
+                        part_targets,
+                        has_external_instances: None,
+                        owners: Some(owners),
+                        previous,
+                        read: self,
+                        demand,
+                        worlds,
+                        applied: &mut applied,
+                        places: mounts::Places::naming_parts(
+                            self.roots
+                                .sessions
+                                .get(&self.actor.id)
+                                .is_none_or(|verified| verified.failed_parts),
+                        ),
+                    };
+                    let parts = mounts::collect(
+                        &mut children,
+                        &evaluator,
+                        request,
+                        &display,
+                        &result,
+                        dictionary,
+                        &mounts::Roster::new(&with_members),
+                    )?;
+                    Some((parts, draws.then_some(children.places)))
                 };
-                parts = mounts::collect(
-                    &mut children,
-                    &evaluator,
-                    request,
-                    &display,
-                    &result,
-                    dictionary,
-                    &mounts::Roster::new(&with_members),
-                )
+                // Look up every part on the same snapshot, including the
+                // decision that this space holds no external references.
+                let (addresses, places) = if opens {
+                    self.store.read(|snapshot| Ok(collect(Some(snapshot))))?
+                } else {
+                    collect(None)
+                }
                 .ok_or("Child projection unavailable")?;
-                draws.then_some(children.places)
+                parts = addresses;
+                places
             } else {
                 views::check(evaluator, request, display, &result, dictionary)
                     .map_err(|e| Failure::new("check_sinks", e).at("projection", request.view))?;

@@ -1331,7 +1331,9 @@ fn capture_rows(
 
 /// Projects children at their parent's image position. Only the released
 /// mounts and their handle dependencies survive this read.
-pub(super) struct Windows<'a, 'b> {
+pub(super) struct Windows<'a, 'b, 's> {
+    /// The address bindings of all the parts in this walk.
+    pub part_targets: Option<&'a binding::Snapshot<'s>>,
     /// Whether this snapshot has any stored references to other spaces.
     pub has_external_instances: Option<bool>,
     pub owners: Option<Vec<Owner>>,
@@ -1343,26 +1345,20 @@ pub(super) struct Windows<'a, 'b> {
     pub places: Places,
 }
 
-impl Windows<'_, '_> {
+impl Windows<'_, '_, '_> {
     /// Where the instance of a reference is stored. `None` if it cannot be read.
     fn target(&mut self, id: Id) -> Option<ExternalInstance> {
         let read = self.read;
-        // One walk sees one snapshot. In a space with no external references
-        // a miss for every card would open the same empty table each time.
+        // A space that holds only local references needs one miss on the
+        // shared snapshot, even when the page shows hundreds of cards.
         if self.has_external_instances != Some(false) {
-            let target = read
-                .store
-                .read(|s| {
-                    let target = s.external_instance(id)?;
-                    if self.has_external_instances.is_none() {
-                        self.has_external_instances =
-                            Some(target.is_some() || s.has_external_instances()?);
-                    }
-                    Ok(target)
-                })
-                .ok()?;
-            if target.is_some() {
-                return target;
+            let snapshot = self.part_targets?;
+            if let Some(target) = snapshot.external_instance(id).ok()? {
+                self.has_external_instances = Some(true);
+                return Some(target);
+            }
+            if self.has_external_instances.is_none() {
+                self.has_external_instances = Some(snapshot.has_external_instances().ok()?);
             }
         }
         let session = read.host.roots.sessions.get(&read.actor.id);
@@ -1375,7 +1371,7 @@ impl Windows<'_, '_> {
     }
 }
 
-impl Source for Windows<'_, '_> {
+impl Source for Windows<'_, '_, '_> {
     fn checked_owners(&mut self) -> Option<Vec<Owner>> {
         self.owners.take()
     }
