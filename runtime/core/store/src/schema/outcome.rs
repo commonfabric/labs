@@ -574,3 +574,37 @@ impl Outcome {
         self.observation = None;
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_refusal_without_detail_keeps_its_wire_code_and_display_name() {
+        use ReasonClass::*;
+        for (code, (class, name)) in [
+            (Invalid, "invalid"),
+            (NotFound, "not-found"),
+            (Expired, "expired"),
+            (Dependency, "dependency"),
+            (Handler, "handler"),
+            (Policy, "policy"),
+            (Guard, "guard"),
+            (Evidence, "evidence"),
+            (Budget, "budget"),
+            (Unavailable, "unavailable"),
+            (StaleRender, "stale-render"),
+            (Role(super::Role::Reader), "role"),
+            (Session(SessionReason::Ended), "session"),
+            (Unsupported(super::Unsupported::Call), "unsupported"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let reason = Reason::new(class);
+            assert_eq!(reason.class().code() as usize, code);
+            assert_eq!(reason.class().name(), name);
+            assert!(reason.detail().is_none());
+        }
+    }
+}

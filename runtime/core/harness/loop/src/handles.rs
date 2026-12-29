@@ -394,6 +394,23 @@ mod tests {
     }
 
     #[test]
+    fn a_held_value_forwarded_without_addresses_keeps_the_visible_text() {
+        let mut view = plain("see of:order");
+        view.text.push(Span::Referent(0));
+        let row = referent("of:order", Some("orders"));
+        let (text, fields) = without_addresses(&view, std::slice::from_ref(&row)).unwrap();
+        assert_eq!(text, "see [reference][reference]");
+        assert_eq!(fields, Some(json!({"note":"see [reference]"})));
+        view.field_referents.push(harness_records::FieldReferent {
+            pointer: "/missing".into(),
+            referent: 0,
+        });
+        assert!(without_addresses(&view, std::slice::from_ref(&row)).is_err());
+        view.field_referents[0].referent = 1;
+        assert!(without_addresses(&view, &[row]).is_err());
+    }
+
+    #[test]
     fn agent_32_an_identity_inside_a_longer_one_is_text() {
         let substituted = substitute(
             &plain("of:abc1234 and xof:abc123 and of:abc123"),

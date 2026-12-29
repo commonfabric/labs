@@ -793,3 +793,233 @@ impl Records {
         )
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    /// An exported read with a visible reference and a private field. The
+    /// original view travels separately, as it does after a large read.
+    fn read() -> (Records, Vec<Decision>) {
+        let mut snapshot: Snapshot =
+            serde_json::from_str(include_str!("../../records/examples/Snapshot.session.json"))
+                .unwrap();
+        snapshot.profile.ceiling = Label::default();
+        snapshot.profile.enforcement = EnforcementMode::EnforceExplicit;
+        let mut event: Event =
+            serde_json::from_str(include_str!("../../records/examples/Event.parts.json")).unwrap();
+        event.position = 0;
+        event.labels.as_mut().unwrap().event = Some(Label::default());
+        let EventBody::ToolCallOutcome(call) = &mut event.body else {
+            unreachable!()
+        };
+        let id = call.record.call.clone();
+        let mut result: ToolOutcome = serde_json::from_str(include_str!(
+            "../../records/examples/ToolOutcome.parts.json"
+        ))
+        .unwrap();
+        let private = result.labels[1].clone();
+        let public = Label::default();
+        let visible = Referent {
+            identity: "of:order".into(),
+            kind: "cell".into(),
+            shape: "an order".into(),
+            space: None,
+            label: Some(public.clone()),
+        };
+        result.referents = vec![visible.clone()];
+        result.view.as_mut().unwrap().text = vec![Span::Referent(0)];
+        let at = &result.parts[1].at;
+        let part = HeldValue {
+            label: private.clone(),
+            label_assumed: false,
+            content: Content::Inline(at.content(&result)),
+        };
+        let view = result.view.take().unwrap();
+        let shown = Handle::from("h_order");
+        let held = Handle::from("h_note");
+        let handles = HandleTable {
+            schema: Stamp::current(),
+            session: event.session.clone(),
+            entries: vec![
+                HandleEntry {
+                    handle: shown.clone(),
+                    referent: visible,
+                    source: HandleSource::Outcome(id.clone()),
+                    held: None,
+                },
+                HandleEntry {
+                    handle: held.clone(),
+                    referent: Referent {
+                        identity: HeldValue::part_identity(&id, 1),
+                        kind: HELD_KIND.into(),
+                        space: None,
+                        label: Some(private.clone()),
+                        shape: "a withheld part".into(),
+                    },
+                    source: HandleSource::Outcome(id.clone()),
+                    held: Some(part),
+                },
+            ],
+        };
+        let check = |subject, label: Label, verdict| Decision {
+            check: Check::Ceiling,
+            subject,
+            verdict,
+            class: (verdict == Verdict::Withheld).then(|| Class::new("ceiling").unwrap()),
+            reason: None,
+            warning: None,
+            raw: Some(DecisionBasis {
+                labels: vec![
+                    ComparedLabel {
+                        role: LabelRole::Value,
+                        label,
+                    },
+                    ComparedLabel {
+                        role: LabelRole::Ceiling,
+                        label: public.clone(),
+                    },
+                ],
+                ..Default::default()
+            }),
+        };
+        let decisions = vec![
+            check(Subject::Call(id.clone()), public.clone(), Verdict::Allowed),
+            check(
+                Subject::OutcomePart {
+                    call: id.clone(),
+                    index: 1,
+                },
+                private,
+                Verdict::Withheld,
+            ),
+            check(
+                Subject::OutcomePart { call: id, index: 0 },
+                public.clone(),
+                Verdict::Allowed,
+            ),
+        ];
+        call.record.decisions = decisions
+            .iter()
+            .cloned()
+            .map(|mut d| {
+                d.raw = None;
+                d
+            })
+            .collect();
+        call.record.provider = None;
+        call.record.outcome.view = Some(ShownView {
+            text: shown.as_str().into(),
+            fields: Some(json!({"note":{"withheld":held}})),
+            cut: None,
+            attachments: vec![],
+        });
+        call.raw = Some(ToolCallRaw {
+            input: Content::Inline(json!({})),
+            outcome: Some(result),
+            label: Some(public),
+            part_view: Some(Content::Inline(json!(view))),
+        });
+        (
+            Records {
+                snapshot,
+                events: vec![event],
+                handles,
+                grant: None,
+                outputs: Default::default(),
+                passages: Default::default(),
+            },
+            decisions,
+        )
+    }
+
+    fn replay_read(records: &Records, decisions: &[Decision]) -> Result<()> {
+        let event = &records.events[0];
+        let EventBody::ToolCallOutcome(call) = &event.body else {
+            unreachable!()
+        };
+        for d in decisions {
+            records.decision(d)?;
+        }
+        let input = Content::Inline(json!({}));
+        assert!(records.described_call(call, event, &input, 0, true)?);
+        records.outcome(
+            call,
+            event,
+            &decisions.iter().collect::<Vec<_>>(),
+            &Label::default(),
+            &input,
+            &BTreeSet::new(),
+        )?;
+        records.handles(None, &BTreeSet::new())
+    }
+
+    #[test]
+    fn the_part_check_and_the_value_behind_its_handle_must_agree() {
+        let (mut records, checks) = read();
+        replay_read(&records, &checks).unwrap();
+        let mut changed = checks.clone();
+        changed[1].verdict = Verdict::Allowed;
+        assert_eq!(
+            replay_read(&records, &changed),
+            Err("AUD-21: verdict disagrees with basis")
+        );
+        let mut changed = checks.clone();
+        changed[1].raw.as_mut().unwrap().labels[1].label =
+            changed[1].raw.as_ref().unwrap().labels[0].label.clone();
+        assert_eq!(
+            replay_read(&records, &changed),
+            Err("AGENT-26: substituted ceiling")
+        );
+        records.handles.entries[1].held.as_mut().unwrap().content =
+            Content::Inline(json!("another note"));
+        assert_eq!(
+            replay_read(&records, &checks),
+            Err("AGENT-27: substituted held part")
+        );
+        records.handles.entries.pop();
+        assert_eq!(
+            replay_read(&records, &checks),
+            Err("AGENT-27: missing part handle")
+        );
+    }
+
+    #[test]
+    fn a_synthetic_refusal_cannot_have_a_part_view_or_part_decisions() {
+        let (mut records, checks) = read();
+        let EventBody::ToolCallOutcome(out) = &mut records.events[0].body else {
+            unreachable!()
+        };
+        let raw = out.raw.as_mut().unwrap();
+        raw.outcome = None;
+        raw.label = None;
+        raw.part_view = None;
+        records.events[0].labels.as_mut().unwrap().event = None;
+        assert_eq!(
+            replay_read(&records, &checks),
+            Err("AGENT-27: part without a result")
+        );
+    }
+
+    #[test]
+    fn replay_matches_a_visible_reference_to_its_handle_and_projection() {
+        let (mut records, checks) = read();
+        let EventBody::ToolCallOutcome(out) = &mut records.events[0].body else {
+            unreachable!()
+        };
+        out.record.outcome.view.as_mut().unwrap().text = "of:order".into();
+        assert_eq!(
+            replay_read(&records, &checks),
+            Err("AGENT-32: private identifier in a model view")
+        );
+        records
+            .handles
+            .entries
+            .push(records.handles.entries[0].clone());
+        assert_eq!(
+            records.handles(None, &BTreeSet::new()),
+            Err("AUD-5: duplicate handle")
+        );
+    }
+}

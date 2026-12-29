@@ -888,3 +888,29 @@ async fn agent_37_a_referent_returned_again_with_a_higher_label_keeps_its_handle
         .collect();
     assert_eq!(refused.len(), 2);
 }
+
+#[tokio::test]
+async fn a_request_handle_is_bound_to_its_recorded_input_across_retries() {
+    use harness_records::{CallerRecord, RawJson};
+    let world = World::new(profile(), tools());
+    let mut request = world.request("request");
+    let note = referent(IDENTITY);
+    request.idempotency_key = Some("cf-request:notes".into());
+    request.caller = Some(
+        CallerRecord::try_from(RawJson::encode(&json!({"note":note.request_digest()})).unwrap())
+            .unwrap(),
+    );
+    let session = world.harness.open(request).await.unwrap().session;
+    let mint = |name, input| world.harness.request_handle(&session, name, input);
+    assert!(mint("other", note.clone()).is_err());
+    assert!(mint("note", referent("of:another")).is_err());
+    let first = mint("note", note.clone()).unwrap();
+    assert_eq!(first, mint("note", note.clone()).unwrap());
+    let regular = world.open("regular").await;
+    assert!(
+        world
+            .harness
+            .request_handle(&regular, "note", note)
+            .is_err()
+    );
+}

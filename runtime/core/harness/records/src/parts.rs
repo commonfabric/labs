@@ -216,3 +216,184 @@ fn relative<'a>(at: &'a str, parent: &str) -> Option<&'a str> {
     at.strip_prefix(parent)
         .filter(|s| s.is_empty() || s.starts_with('/'))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{CallId, Class, Cut, FieldReferent, Handle, HeldValue, Referent, ShownView};
+
+    fn notes() -> ToolOutcome {
+        let mut out: ToolOutcome =
+            serde_json::from_str(include_str!("../examples/ToolOutcome.parts.json")).unwrap();
+        let view = out.view.as_mut().unwrap();
+        view.fields = Some(json!({"row":{"note":"held","id":null},"visible":null}));
+        view.text.push(Span::Referent(0));
+        view.field_referents = vec![
+            FieldReferent {
+                pointer: "/row/id".into(),
+                referent: 1,
+            },
+            FieldReferent {
+                pointer: "/visible".into(),
+                referent: 0,
+            },
+        ];
+        for identity in ["visible", "private"] {
+            out.referents.push(Referent {
+                identity: identity.into(),
+                kind: "cell".into(),
+                space: None,
+                label: Some(Label::default()),
+                shape: "note".into(),
+            });
+        }
+        out.parts[0].at = PartPlace::Field("/row/id".into());
+        out.parts[1].at = PartPlace::Field("/row".into());
+        out.parts.push(crate::OutcomePart {
+            at: PartPlace::Text(1),
+            label: 0,
+            origin: None,
+        });
+        out
+    }
+
+    #[test]
+    fn a_held_subtree_has_local_reference_indexes_and_the_enclosing_limits() {
+        let out = notes();
+        let outer: Label =
+            serde_json::from_value(json!({"confidentiality":[[{"user":"bob"}]],"integrity":[]}))
+                .unwrap();
+        let parts = out
+            .resolve_parts(&outer, |label, _| Some(label.clone()))
+            .unwrap();
+        let row = parts.iter().position(|p| p.index == 1).unwrap();
+        let child = parts.iter().find(|p| p.index == 0).unwrap();
+        assert_eq!(child.parent, Some(row));
+        assert_eq!(child.label, parts[row].held);
+        assert_eq!(child.label.0.confidentiality.len(), 2);
+        let original = out.view.as_ref().unwrap();
+        assert!(parts[row].at.names(original, 1));
+        assert!(!parts[row].at.names(original, 0));
+        let held = parts[row].at.content(&out);
+        assert_eq!(held["referents"], json!([out.referents[1]]));
+        assert_eq!(
+            held["view"]["field_referents"],
+            json!([{"pointer":"/id","referent":0}])
+        );
+        let mut shown = original.clone();
+        parts[row].at.withhold(&mut shown, "h_row");
+        assert_eq!(
+            shown.fields.as_ref().unwrap()["row"],
+            json!({"withheld":"h_row"})
+        );
+        assert_eq!(original.withheld_referents(&shown), BTreeSet::from([1]));
+        let text = PartPlace::Text(1);
+        assert!(text.names(original, 0));
+        assert_eq!(text.content(&out)["referents"], json!([out.referents[0]]));
+        text.withhold(&mut shown, "h_text");
+        assert_eq!(shown.text[1], Span::Text("[withheld h_text]".into()));
+        assert_eq!(original.withheld_referents(&shown), BTreeSet::from([1]));
+        assert!(original.withheld_referents(original).is_empty());
+        assert!(
+            PartPlace::Text(0).content(&out)["referents"]
+                .as_array()
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn every_part_and_reference_needs_a_distinct_resolvable_place() {
+        let invalid = |out: ToolOutcome| {
+            assert!(
+                out.resolve_parts(&Label::default(), |l, _| Some(l.clone()))
+                    .is_err()
+            );
+        };
+        for at in [
+            PartPlace::Text(5),
+            PartPlace::Field("/x~9".into()),
+            PartPlace::Field("/missing".into()),
+            PartPlace::Field("/row".into()),
+        ] {
+            let mut out = notes();
+            out.parts[0].at = at;
+            invalid(out);
+        }
+        let mut out = notes();
+        out.parts[0].label = 9;
+        invalid(out);
+        let mut out = notes();
+        out.view.as_mut().unwrap().field_referents[0].pointer = "/visible".into();
+        invalid(out);
+        let mut out = notes();
+        out.view.as_mut().unwrap().field_referents[0].pointer = "/missing".into();
+        invalid(out);
+        let mut out = notes();
+        out.view.as_mut().unwrap().text.push(Span::Referent(2));
+        invalid(out);
+        let mut out = notes();
+        assert!(out.resolve_parts(&Label::default(), |_, _| None).is_err());
+        out.view = None;
+        invalid(out.clone());
+        out.parts.clear();
+        assert!(
+            out.resolve_parts(&Label::default(), |_, _| None)
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn whole_and_partial_handles_cannot_be_confused_with_a_shortened_view() {
+        let call = CallId::from("run:reply:0");
+        assert_ne!(
+            HeldValue::identity(&call),
+            HeldValue::part_identity(&call, 0)
+        );
+        assert_ne!(
+            HeldValue::part_identity(&call, 0),
+            HeldValue::part_identity(&call, 1)
+        );
+        let handle = Handle::from("h_note");
+        let mut shown = ShownView::withheld(Some(&handle));
+        assert_eq!(shown.held(), Some(handle));
+        assert_eq!(ShownView::withheld(None).held(), None);
+        let cut = Cut {
+            shown_bytes: 3,
+            whole_bytes: 7,
+        };
+        assert!(cut.note().contains("3 of its 7"));
+        shown.cut = Some(cut);
+        assert_eq!(shown.held(), None);
+        let fields = json!({"ok":true});
+        assert_eq!(Cut::whole(String::new(), Some(&fields)), fields.to_string());
+        assert_eq!(Cut::whole("ok".into(), None), "ok");
+        assert_eq!(
+            Cut::whole("ok".into(), Some(&fields)),
+            format!("ok\n\n{fields}")
+        );
+    }
+
+    #[test]
+    fn the_classes_of_a_tool_failure_keep_their_wire_names() {
+        for (class, name) in [
+            (Class::unsupported(), "unsupported"),
+            (Class::configuration(), "configuration"),
+            (Class::gateway(), "gateway"),
+            (Class::interrupted(), "interrupted"),
+            (Class::superseded(), "superseded"),
+            (Class::timeout(), "timeout"),
+            (Class::fault(), "fault"),
+            (Class::plan_changed(), "plan-changed"),
+            (Class::unknown_effect(), "unknown-effect"),
+            (Class::declined(), "declined"),
+            (Class::evidence(), "evidence"),
+            (Class::invalid(), "invalid"),
+            (Class::not_found(), "not-found"),
+        ] {
+            assert_eq!(serde_json::to_value(&class).unwrap(), name);
+            assert_eq!(class, Class::new(name).unwrap());
+        }
+    }
+}
