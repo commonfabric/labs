@@ -53,6 +53,7 @@ fn policy(name: &str) -> PolicyDef {
 
 fn scenario(case: Case, strict: bool) -> ExecutablePlan {
     let mut plan = fixture();
+    confirm_click(&mut plan);
     plan.policies = [(ALICE, policy("alice")), (BOB, policy("bob"))].into();
     plan.types.extend([
         TypeDef::Array { element: LINK },
@@ -316,12 +317,7 @@ fn replay(
     case: Case,
     bit: u8,
     depth: u8,
-) -> (
-    VisibleRun,
-    VisibleRun,
-    VisibleRun,
-    Result<Vec<Change>, Refusal>,
-) {
+) -> (VisibleRun, VisibleRun, VisibleRun, Vec<Change>) {
     let mut first = baseline(plan);
     let installed = InstalledPlan::install(&first.plans[0].bytes, first.subscription.plan).unwrap();
     let verified = installed.verified();
@@ -537,7 +533,7 @@ fn replay(
         .unwrap();
     let paint = blocked.tick(0.0).unwrap();
     assert_eq!(
-        matches!(paint.changes.as_slice(), [Change::Refused { .. }]),
+        matches!(paint.changes.as_slice(), [Change::ViewRefused { subscription }] if *subscription == first.subscription.id),
         restricted
     );
     let mut browser = BrowserCore::default();
@@ -550,12 +546,12 @@ fn replay(
         handles: Default::default(),
         payload: Default::default(),
     };
-    let submitted = browser.submit(gesture, 0.0).map(|s| {
-        assert_eq!(s.event.unwrap().handler, HANDLER);
-        s.render.changes
-    });
-    assert_eq!(submitted.is_err(), exhausted, "{case:?} {submitted:?}");
-    (low, high, partial, submitted)
+    // Even when the server runs out of fuel, the browser sends the scan
+    // without inspecting the hidden branch of the handler.
+    let submitted = browser.submit(gesture, 0.0).unwrap();
+    assert_eq!(submitted.event.unwrap().handler, HANDLER);
+    assert!(submitted.render.changes.is_empty(), "{case:?}");
+    (low, high, partial, submitted.render.changes)
 }
 
 #[test]

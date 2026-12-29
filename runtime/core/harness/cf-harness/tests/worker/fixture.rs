@@ -731,6 +731,7 @@ impl Worker {
                     session_values: event.session_scope_values,
                     dependencies: vec![],
                     evidence: Some(bytes.to_vec()),
+                    statement: vec![],
                 });
             } else {
                 let message = ClientMessage::decode(&bytes).unwrap();
@@ -842,6 +843,7 @@ impl Worker {
             request: None,
             generation: 1,
             disposition,
+            not_kept: vec![],
             observation: None,
         }));
         send(

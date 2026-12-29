@@ -22,6 +22,7 @@ import {
   writeObservation,
   writeResponse,
 } from "../src/protocol/outcome.ts";
+import { textLost } from "../src/render/renderer.ts";
 import * as abi from "../../core/abi/browser-codec.ts";
 
 describe("protocol", () => {
@@ -149,6 +150,84 @@ describe("protocol", () => {
     }]);
   });
 
+  it("reads that a committed event lost a value, and skips an unknown tag", () => {
+    const frame = messages.find((m) => m.kind === "frame")!;
+    const committed = {
+      clientEventId: "62",
+      kind: "committed" as const,
+      generation: 1n,
+      positions: { space: 3n },
+      result: { kind: "withheld" as const },
+      minted: [],
+    };
+    const lost = { ...committed, notKept: { fields: [], others: true } };
+    const encoded = encodeMessage({ ...frame, outcomes: [lost] });
+    const read = () => {
+      const message = decodeServerMessage(encoded);
+      if (message.kind !== "frame") throw new Error("Missing event frame");
+      return message.outcomes;
+    };
+    expect(read()).toEqual([lost]);
+    // One extension without content, then the frame's own extension count.
+    const notice = encoded.length - (1 + 4 + 4);
+    expect(encoded.slice(notice - 4, notice + 5)).toEqual(
+      new Uint8Array([1, 0, 0, 0, 4, 0, 0, 0, 0]),
+    );
+    encoded[notice] = 200;
+    expect(read()).toEqual([committed]);
+  });
+
+  it("reads the names of the lost fields within their limits", () => {
+    const frame = messages.find((m) => m.kind === "frame")!;
+    const reply = (fields: readonly string[], others = false) => ({
+      clientEventId: "62",
+      kind: "committed" as const,
+      generation: 1n,
+      positions: { space: 3n },
+      result: { kind: "withheld" as const },
+      minted: [],
+      notKept: { fields, others },
+    });
+    const write = (fields: readonly string[], others?: boolean) =>
+      encodeMessage({ ...frame, outcomes: [reply(fields, others)] });
+    const eight = Array.from({ length: 8 }, (_, n) => `${n}`);
+    for (
+      const [fields, others] of [
+        [["note"], false],
+        [["ü".repeat(64)], false],
+        [eight, true],
+      ] as const
+    ) {
+      const message = decodeServerMessage(write(fields, others));
+      expect(message.kind === "frame" && message.outcomes)
+        .toEqual([reply(fields, others)]);
+    }
+    for (const fields of [[...eight, "8"], [""], ["ü".repeat(65)]]) {
+      expect(() => write(fields)).toThrow(RangeError);
+    }
+    // Without a name, the notice itself says that something was lost.
+    expect(() => write([], false)).toThrow(TypeError);
+
+    // The bytes before the content end with its tag and its length.
+    const base = encodeMessage({ ...frame, outcomes: [reply(["a"])] });
+    const tail = [0, 1, 0, 0, 0, 1, 0, 0, 0, 97];
+    const at = base.lastIndexOf(97) - tail.length + 1;
+    expect([...base.slice(at, at + tail.length)]).toEqual(tail);
+    const refused: [number, number][] = [
+      [0, 2], // Not a flag.
+      [1, 0], // No name, and bytes after the list.
+      [1, 9], // More names than the limit.
+      [5, 0], // An empty name.
+      [6, 1], // A name that is longer than the content.
+      [9, 255], // Not UTF-8.
+    ];
+    for (const [offset, byte] of refused) {
+      const broken = base.slice();
+      broken[at + offset] = byte;
+      expect(() => decodeServerMessage(broken)).toThrow();
+    }
+  });
+
   it("keeps the class of a reason whose case it does not know", () => {
     const frame = messages.find((m) => m.kind === "frame")!;
     const encode = (reason: Reason) =>
@@ -185,6 +264,7 @@ describe("protocol", () => {
       "hops",
       "call-depth",
       "value-depth",
+      "daily-calls",
     ]);
     for (const limit of limits) {
       const message = {
@@ -203,13 +283,13 @@ describe("protocol", () => {
   it("validates observations even when it skips a future bound", async () => {
     const path = new URL("../../core/server/tests/limits.hex", import.meta.url);
     const vectors = (await Deno.readTextFile(path)).trim().split("\n");
-    expect(vectors.length).toBe(13);
+    expect(vectors.length).toBe(limits.length + 4);
     for (const [index, vector] of vectors.entries()) {
       const w = new FrameWriter("payload");
       w.blob(Uint8Array.fromHex(vector));
       const bytes = w.finish();
       const decode = () => readResponse(new FrameReader(bytes, "payload"));
-      if (index >= 11) {
+      if (index >= limits.length + 2) {
         expect(decode).toThrow();
         continue;
       }
@@ -219,7 +299,7 @@ describe("protocol", () => {
         generation: 1n,
         reason: { class: "budget" },
       };
-      if (index >= 9) {
+      if (index >= limits.length) {
         expect(reply).toEqual(bare);
         continue;
       }
@@ -616,6 +696,38 @@ describe("protocol", () => {
 });
 
 describe("CLIENT-7", () => {
+  it("requires the exact page export after the opening choice", () => {
+    const message = {
+      kind: "subscribe" as const,
+      subId: 1,
+      requestId: 2,
+      space: "0100",
+      instance: "0080",
+      view: 0,
+      page: "private" as const,
+      parameters: new Uint8Array(),
+      window: { cursor: new Uint8Array(), count: 10 },
+      heldPlanHashes: [],
+      includeChanges: false,
+    };
+    const bytes = encodeMessage(message);
+    expect(decodeClientMessage(bytes)).toEqual(message);
+    // Keep the field length valid and prepend a UTF-8 byte order mark.
+    const marked = Uint8Array.of(
+      ...bytes.slice(0, -4),
+      0xef,
+      0xbb,
+      0xbf,
+      ...bytes.slice(-4),
+    );
+    const lengths = new DataView(marked.buffer);
+    lengths.setUint32(6, marked.length - 10, true);
+    lengths.setUint32(bytes.length - 9, 8, true);
+    expect(() => decodeClientMessage(marked)).toThrow(
+      "Invalid page subscription",
+    );
+  });
+
   it("subscribes with the values of the tab", () => {
     const message = {
       kind: "subscribe" as const,
@@ -631,6 +743,8 @@ describe("CLIENT-7", () => {
       sessionValues: Uint8Array.of(0, 0xff),
     };
     expect(decodeClientMessage(encodeMessage(message))).toEqual(message);
+    const stated = { ...message, provenance: new Uint8Array(16) };
+    expect(decodeClientMessage(encodeMessage(stated))).toEqual(stated);
   });
 });
 
@@ -683,9 +797,56 @@ describe("browserCoreCodec.decodeSubmit", () => {
       reason: { class: "handler", detail: "The list is full." },
     }]);
   });
+
+  it("names the pending events that a new one can run before", () => {
+    const message = {
+      kind: "event" as const,
+      clientEventId: "07",
+      instance: "0300",
+      space: "0200",
+      planHash: "11".repeat(32),
+      handler: 1,
+      createdAtMs: 5,
+      arguments: new Uint8Array(),
+      dependencies: [],
+      sessionValues: new Uint8Array(),
+    };
+    const write = new FrameWriter("payload");
+    write.u32(0);
+    write.u32(0);
+    write.u8(1);
+    write.u32(7);
+    write.blob(encodeMessage(message));
+    write.list(["05", "0600"], (id) => write.identifier(id));
+    const result = abi.browserCoreCodec.decodeSubmit(write.finish());
+    expect(result).toMatchObject({
+      subId: 7,
+      event: message,
+      independentOf: ["05", "0600"],
+    });
+  });
 });
 
 describe("browserCoreCodec.decodeChanges", () => {
+  it("distinguishes lost text from a refusal of one view", () => {
+    const write = new FrameWriter("payload");
+    write.u32(0);
+    write.u32(2);
+    write.u8(15);
+    write.u8(16);
+    write.u32(7);
+    const { changes } = abi.browserCoreCodec.decodeChanges(write.finish());
+    expect(changes).toEqual([
+      { kind: "Refused", event: undefined, reason: textLost },
+      {
+        kind: "Refused",
+        subId: 7,
+        event: undefined,
+        reason: { class: "policy" },
+      },
+    ]);
+  });
+
   it("gives the reason of a list that has no rows", () => {
     // A list that is pending or syncing still loads. The others failed.
     for (
@@ -735,6 +896,7 @@ describe("browserCoreCodec.encodeGesture", () => {
   const gesture = (payload: Record<string, unknown>) =>
     ({
       instance: 1,
+      subId: 1,
       bindingIndex: 0,
       eventType: "click",
       handles: {},

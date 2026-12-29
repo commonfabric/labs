@@ -247,9 +247,7 @@ impl SpaceInstance {
                 return Err(guard());
             }
             SpaceVerb::Grant(subject, role) => {
-                if (subject == Subject::Everyone && role.is_owner())
-                    || (role == Role::Sender && !self.sender_role_enabled)
-                {
+                if subject == Subject::Everyone && role.is_owner() {
                     return Err(guard());
                 }
                 (subject, Some(role), ChangeCause::Grant)
@@ -295,6 +293,7 @@ impl SpaceInstance {
 /// Uniform DATA-61 refusal for a missing, deleted or inaccessible space.
 pub fn not_found(event: &[u8]) -> Outcome {
     Outcome {
+        not_kept: vec![],
         observation: None,
         event: Some(event.to_vec()),
         request: None,

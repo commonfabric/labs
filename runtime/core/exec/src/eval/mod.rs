@@ -196,8 +196,7 @@ pub struct Evaluator<'a> {
     /// host that runs a call by the verb's export, or does not know, leaves
     /// this unset.
     pub from_view: bool,
-    /// The principal behind an `EventOrigin::Delegate`
-    /// event, where the deployment records it as an `AuthoredFor` claim.
+    /// The authenticated delegate named in an `AuthoredFor` claim.
     pub delegate: Option<&'a str>,
     pub(crate) plan: &'a VerifiedPlan<'a>,
     pub world: &'a World,
@@ -215,6 +214,8 @@ pub struct Evaluator<'a> {
     #[cfg(any(feature = "server", not(target_arch = "wasm32")))]
     pub reader: Option<&'a dyn SnapshotReader>,
     pub seek: Option<&'a crate::runtime::Seek<'a>>,
+    /// Supplies the edits of a shared text that the host left out of the world.
+    pub text_edits: Option<&'a crate::runtime::collaborative::ReadEdits<'a>>,
     pub query_bindings: Option<&'a dyn QueryBindings>,
     pub bindings: &'a PlanTable<InputId, Vec<OutputRow>>,
     pub policies: Option<&'a PlanTable<PolicyId, TimedLabel>>,
@@ -239,6 +240,10 @@ pub struct Evaluator<'a> {
     /// reason in its place (VIEW-79). For a handler, an effect or a rule the
     /// whole query fails.
     pub(crate) isolated: bool,
+    /// Set where the world lacks relations that the plan reads. An expression
+    /// that needs one of them fails by itself, and none can ask whether it is
+    /// there.
+    pub(crate) partial: bool,
 }
 
 impl<'a> Evaluator<'a> {
@@ -296,6 +301,7 @@ impl<'a> Evaluator<'a> {
             derivations: None,
             audit: None,
             seek: None,
+            text_edits: None,
             query_bindings: None,
             #[cfg(not(target_arch = "wasm32"))]
             postings: None,
@@ -313,6 +319,7 @@ impl<'a> Evaluator<'a> {
             empty_rooms: None,
             depth: 0,
             isolated: false,
+            partial: false,
         }
     }
 
@@ -582,7 +589,8 @@ impl<'a> Evaluator<'a> {
         labels: &mut LabelDictionary,
         budget: u64,
     ) -> Result<Run, Refusal> {
-        let run = self.predict_handler(handler, args, ingress, labels, budget)?;
+        let reads = &mut Default::default();
+        let run = self.predict_handler(handler, args, ingress, labels, budget, reads)?;
         if run.result.is_err() {
             return Err(Refusal::Refused);
         }
@@ -759,8 +767,9 @@ impl<'a> Evaluator<'a> {
     }
 
     /// Runs a handler for a caller that acts on some failures. A run that lacks
-    /// support, or that ended with a `throw` or a refused library call, is
-    /// returned without its writes, if the session may know why it ended.
+    /// support, reached a limit, or ended with a `throw` or a refused library
+    /// call returns without its writes if the session may know why it ended.
+    /// `reads` gets what a refused run read.
     pub(crate) fn predict_handler(
         &self,
         handler: HandlerId,
@@ -768,6 +777,7 @@ impl<'a> Evaluator<'a> {
         ingress: u64,
         labels: &mut LabelDictionary,
         budget: u64,
+        reads: &mut crate::runtime::Observations,
     ) -> Result<Run, Refusal> {
         let (mut run, shared) = self.execute_handler(handler, args, ingress, labels, budget)?;
         if let Err(fault) = &run.result
@@ -777,7 +787,7 @@ impl<'a> Evaluator<'a> {
                         && !run.observations.allocations.contains_key(&key.id)
                 }),
                 RunFault::FailedAssertion(_) => true,
-                _ => false,
+                _ => run.bound.is_some(),
             }
             && [&fault.label, &run.fuel_label]
                 .iter()
@@ -786,6 +796,20 @@ impl<'a> Evaluator<'a> {
             run.observations.allocations.clear();
             return Ok(run);
         }
+        if let Err(refusal) = self.admit(&run, shared, labels) {
+            reads.extend_reads(run.observations);
+            return Err(refusal);
+        }
+        Ok(run)
+    }
+
+    /// Whether the session may know the result of a run and make its writes.
+    fn admit(
+        &self,
+        run: &Run,
+        shared: Option<FunctionId>,
+        labels: &mut LabelDictionary,
+    ) -> Result<(), Refusal> {
         if let Some(source) = shared {
             self.record_reuse(source);
             let result = run.result.as_ref().map_err(|_| Refusal::Refused)?;
@@ -795,7 +819,7 @@ impl<'a> Evaluator<'a> {
                 return Err(Refusal::Refused);
             }
         } else {
-            crate::cfc::event_admitted(&run, self.session.clearance(), labels)?;
+            crate::cfc::event_admitted(run, self.session.clearance(), labels)?;
         }
         for entry in &run.changes {
             use crate::runtime::Destination;
@@ -812,7 +836,7 @@ impl<'a> Evaluator<'a> {
                 labels,
             )?;
         }
-        Ok(run)
+        Ok(())
     }
 
     /// Runs a verified pure function against this snapshot.
@@ -968,7 +992,10 @@ impl<'a> Evaluator<'a> {
         let Some((row, field)) = self.world.inputs.get(&id) else {
             #[cfg(any(feature = "server", not(target_arch = "wasm32")))]
             if def.wish.is_some() {
-                return self.wish(id, labels).map_err(|_| Refusal::Refused);
+                return self.wish(id, labels).map_err(|error| {
+                    self.waits_for(error);
+                    Refusal::Refused
+                });
             }
             return self.constant(def.default.ok_or(Refusal::Missing)?, labels);
         };
@@ -1061,6 +1088,23 @@ impl<'a> Evaluator<'a> {
         };
         Ok(constant_datum(value, label))
     }
+}
+
+/// The inputs of `part` that read as their declared default, because its page does
+/// not pass them. Nothing stores a value for such a field yet (DATA-37). The
+/// browser has the session fields.
+pub fn left_out(
+    part: &ExecutablePlan,
+    passed: impl Fn(&InputId) -> bool,
+) -> impl Iterator<Item = InputId> {
+    part.inputs.iter().filter_map(move |(id, input)| {
+        let reads_default = input.default.is_some()
+            && input.wish.is_none()
+            && input.scope != Some(Scope::PerSession)
+            && !part.interface.member_inputs.contains_key(id)
+            && !passed(id);
+        reads_default.then_some(*id)
+    })
 }
 
 /// Converts a portable literal into a labeled value.

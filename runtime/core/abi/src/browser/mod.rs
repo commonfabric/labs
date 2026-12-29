@@ -6,14 +6,14 @@ use commonfabric_core_exec::{
     Datum, Refusal, Value,
     client::{
         Allocation, BrowserPolicy, BrowserSession, BrowserSubscription, ConfirmedDelta,
-        ConfirmedRow, Event, First, Frame, Gesture, GestureMode, Outcome, PlanBytes, RowEdit,
-        SessionFields, Settlement, TabLists, TabValues, tab_lists::TabRow,
+        ConfirmedRow, Event, First, Frame, Gesture, GestureMode, Outcome, PlanBytes, Provenance,
+        RowEdit, SessionFields, Settlement, TabLists, TabValues, tab_lists::TabRow,
     },
     render::{Change, InstanceRef},
     subs::ViewWindow,
 };
 use commonfabric_core_ir::plan::*;
-use commonfabric_core_protocol::MAX_SESSION_VALUES;
+use commonfabric_core_protocol::{MAX_SESSION_VALUES, place, statement};
 use commonfabric_core_store::{
     image,
     schema::projection::{AllocationCause, Place},
@@ -70,6 +70,10 @@ impl Core {
                 read.u64()?;
                 return collaborative::map(read);
             }
+            if bytes[wire::HEADER.len()..].starts_with(&(u64::MAX - 2).to_le_bytes()) {
+                read.u64()?;
+                return self.locate(read);
+            }
             // A reserved non-finite prefix distinguishes a reviewed preview
             // from a committing gesture, even for a zero host clock.
             let preview = bytes[wire::HEADER.len()..].starts_with(&(u64::MAX - 1).to_le_bytes());
@@ -101,6 +105,10 @@ impl Core {
                         if let Some(event) = result.event {
                             output.u32(event.subscription)?;
                             blob_out(&mut output, &event_message(&event)?)?;
+                            output.len(result.independent_of.len())?;
+                            for id in &result.independent_of {
+                                blob_out(&mut output, id)?;
+                            }
                         }
                         Ok(output)
                     })
@@ -216,18 +224,35 @@ impl Core {
             return presence::receive(self, read).or_else(|_| Ok(Writer::success()));
         }
         if fragment == 0x47 {
+            // A number names one view, whose session goes on.
+            let ended = read.remaining().is_empty();
+            let resumed = if ended {
+                self.browser.resume_session()
+            } else {
+                Vec::from_iter(self.browser.resume_view(read.u32()?))
+            };
             read.finish()?;
             let mut edits = Vec::new();
-            for (sub, values) in self.browser.resume_session() {
-                edits.push((sub, resumed_values(values)?));
+            for (sub, values) in resumed {
+                let values = resumed_values(values)?;
+                let fields = self.browser.stated_fields(&values);
+                let provenance = statement::Provenance {
+                    fields,
+                    ..Default::default()
+                };
+                let values = session_values(&values, &Default::default())?;
+                edits.push((sub, values, provenance.encode()?));
             }
-            self.browser.reconnect();
+            if ended {
+                self.browser.reconnect();
+            }
             let mut output = Writer::success();
             if !edits.is_empty() {
                 count(&mut output, edits.len())?;
-                for (sub, values) in &edits {
+                for (sub, values, provenance) in &edits {
                     output.u32(*sub)?;
                     blob_out(&mut output, values)?;
+                    blob_out(&mut output, provenance)?;
                 }
             }
             return Ok(output);
@@ -686,6 +711,7 @@ fn read_policy(
     } else {
         None
     };
+    use commonfabric_core_exec::runtime::MemberSubject;
     let space_members = if read.remaining().starts_with(&(u32::MAX - 2).to_le_bytes()) {
         read.u32()?;
         list(read, |r| {
@@ -693,8 +719,9 @@ fn read_policy(
                 id: id_from_bytes(&r.fixed()?),
                 role: read_role(r)?,
                 subject: match r.byte()? {
-                    0 => None,
-                    1 => Some(r.fixed()?),
+                    0 => MemberSubject::Everyone,
+                    1 => MemberSubject::Principal(r.fixed()?),
+                    2 => MemberSubject::Group(read_text(r)?),
                     _ => return Err(Error::Encoding),
                 },
             })
@@ -740,7 +767,7 @@ fn read_policy(
                 instance: id_from_bytes(&r.fixed()?),
                 plan: PlanHash(r.fixed()?),
                 view: ViewId(r.u32()?),
-                changes: views::read(r)?,
+                changes: views::read(r)?.into(),
             };
             record(r.remaining().len());
             Ok(mount)
@@ -1037,9 +1064,11 @@ fn event_message(event: &Event) -> Result<Vec<u8>> {
     }
     output.byte(0)?; // Evidence.
     // Tag 1 carries the executable the client used to bind this gesture.
-    output.u32(1)?;
+    output.u32(2)?;
     output.byte(1)?;
     blob_out(&mut output, &event.plan.0)?;
+    output.byte(statement::FIELD)?;
+    blob_out(&mut output, &stated(&event.provenance)?)?;
     let mut bytes = output.finish();
     let body = wire::HEADER.len() + 1 + 4;
     let length = (bytes.len() - body) as u32;
@@ -1047,9 +1076,50 @@ fn event_message(event: &Event) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
-/// Encodes the values that a new session gets. One that the message cannot hold
+/// Encodes what the page states about an event. The host adds the number of the
+/// delivery, because it numbers the deliveries to this core itself.
+fn stated(page: &Provenance) -> Result<Vec<u8>> {
+    let handle = |bytes: &[u8]| <[u8; 32]>::try_from(bytes).ok();
+    let control = page.control.as_ref().and_then(|control| {
+        // A press on a control inside more patterns than that says nothing
+        // about its place.
+        if control.path.len() > place::MAX_PATH {
+            return None;
+        }
+        let steps = control.path.iter().map(|step| place::Step {
+            template: step.template.0,
+            row: *step.row.as_bytes(),
+            slot: step.slot,
+        });
+        Some(statement::Control {
+            sub_id: control.subscription,
+            node: control.node,
+            at: place::Occurrence {
+                space: handle(&control.space)?,
+                instance: handle(&control.instance)?,
+                path: steps.collect(),
+                plan: control.plan.0,
+                template: control.template.0,
+                row: control.row.map(|row| *row.as_bytes()),
+                mount: control.mount,
+            },
+        })
+    });
+    statement::Statement {
+        delivery: None,
+        control,
+        provenance: statement::Provenance {
+            trigger: page.trigger.clone(),
+            arguments: page.arguments.clone(),
+            fields: page.fields.clone(),
+        },
+    }
+    .encode()
+}
+
+/// Selects the values that a subscription gets. One that the message cannot hold
 /// stays in this tab alone.
-fn resumed_values(values: SessionFields) -> Result<Vec<u8>> {
+fn resumed_values(values: SessionFields) -> Result<SessionFields> {
     let encode = |values: &SessionFields| session_values(values, &Default::default());
     let mut room = MAX_SESSION_VALUES;
     let mut kept = SessionFields::new();
@@ -1063,7 +1133,7 @@ fn resumed_values(values: SessionFields) -> Result<Vec<u8>> {
             kept.insert(slot, value);
         }
     }
-    encode(&kept)
+    Ok(kept)
 }
 
 /// Encodes the values of a tab that an event carries. The lists follow the
@@ -1709,11 +1779,11 @@ mod tests {
 
     /// Returns a page that has just refused more plans than it can hold.
     fn overfull() -> Core {
-        let plan = |i: u8| PlanBytes {
-            hash: PlanHash([i; 32]),
+        let plan = |i: u16| PlanBytes {
+            hash: PlanHash(i.to_le_bytes().repeat(16).try_into().unwrap()),
             bytes: vec![],
         };
-        let (core, refused) = opened(PlanHash([0; 32]), (0..33).map(plan).collect());
+        let (core, refused) = opened(PlanHash([0; 32]), (0..257).map(plan).collect());
         assert_eq!(refused, Some(Refusal::Limit));
         core
     }
@@ -1749,7 +1819,7 @@ mod tests {
         let mut core = overfull();
         assert_eq!(
             core.page_reply(Err(Error::Limit)),
-            Writer::error("limit_exceeded", "plans 32")
+            Writer::error("limit_exceeded", "plans 256")
         );
         assert_eq!(core.page_reply(Err(Error::Limit)), Error::Limit.reply());
     }
@@ -1827,14 +1897,18 @@ mod tests {
             owning_row: None,
             arguments: PlanTable::new(),
             dependencies: vec![vec![0xdd]],
+            provenance: Default::default(),
         })
         .unwrap();
         let mut expected = vec![
-            0x43, 0x52, 0x41, 0x42, 1, 3, 91, 0, 0, 0, 1, 0, 0, 0, 0xaa, 1, 0, 0, 0, 0xbb, 1, 0, 0,
-            0, 0xcc, 9, 0, 0, 0, 0, 0, 0, 0, 0, 0xe0, 0x5e, 0x40, 0, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-            0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 0xdd, 0, 1, 0, 0, 0, 1, 32, 0, 0, 0,
+            0x43, 0x52, 0x41, 0x42, 1, 3, 121, 0, 0, 0, 1, 0, 0, 0, 0xaa, 1, 0, 0, 0, 0xbb, 1, 0,
+            0, 0, 0xcc, 9, 0, 0, 0, 0, 0, 0, 0, 0, 0xe0, 0x5e, 0x40, 0, 4, 0, 0, 0, 0, 0, 0, 0, 0,
+            0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 0xdd, 0, 2, 0, 0, 0, 1, 32, 0, 0, 0,
         ];
         expected.extend([0x12; 32]);
+        // Nothing is known about the control or the values.
+        expected.extend([12, 25, 0, 0, 0]);
+        expected.extend([0; 25]);
         assert_eq!(bytes, expected);
     }
 
@@ -1949,6 +2023,7 @@ mod tests {
             owning_row: Some(provisional),
             arguments: [(0, nested)].into(),
             dependencies: vec![vec![0x44]],
+            provenance: Default::default(),
         };
         let bytes = event_message(&event).unwrap();
         assert_eq!(bytes, event_message(&event).unwrap());

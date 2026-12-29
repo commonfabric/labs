@@ -14,7 +14,7 @@ import type {
   SubmitResult,
 } from "../../client/src/host/core-codec.ts";
 import type { ValueShape } from "../../client/src/render/ir.ts";
-import { changedReview } from "../../client/src/render/renderer.ts";
+import { changedReview, textLost } from "../../client/src/render/renderer.ts";
 import { TrustedValue } from "../../client/src/render/sinks.ts";
 import type {
   Attribute,
@@ -90,11 +90,17 @@ function rowId(read: FrameReader): string {
 function parent(read: FrameReader): MountParent {
   switch (read.u8()) {
     case 0:
-      return { kind: "root" };
+      return { kind: "root", subId: read.u32() };
     case 1:
       return { kind: "list-item", list: listRef(read) };
     case 2:
       return { kind: "slot", instance: instance(read), slot: read.u32() };
+    case 3: {
+      const owner = instance(read);
+      const slot = read.u32();
+      const step = { template: read.u32(), row: rowId(read), slot };
+      return { kind: "slot", instance: owner, slot, step };
+    }
     default:
       throw new TypeError("Invalid parent tag");
   }
@@ -291,13 +297,6 @@ function change(read: FrameReader): Change {
         slot: read.u32(),
         text: optional(read, () => read.text()),
       };
-    case 10:
-      return {
-        kind: "SlotError",
-        instance: instance(read),
-        slot: read.u32(),
-        reason: "error",
-      };
     case 11:
       return {
         kind: "Refused",
@@ -325,6 +324,15 @@ function change(read: FrameReader): Change {
           : "failed",
       };
     }
+    case 15:
+      return { kind: "Refused", event: undefined, reason: textLost };
+    case 16:
+      return {
+        kind: "Refused",
+        subId: read.u32(),
+        event: undefined,
+        reason: { class: "policy" },
+      };
     default:
       throw new TypeError("Invalid render command tag");
   }
@@ -690,6 +698,35 @@ export const browserCoreCodec: HostCoreCodec = {
     return write.finish();
   },
 
+  encodeLocate(painted): Bytes {
+    const write = new FrameWriter();
+    write.u64(0xffff_ffff_ffff_fffdn);
+    write.list(painted, (instance) => writeInstance(write, instance));
+    return write.finish();
+  },
+
+  decodeLocate(payload) {
+    const read = new FrameReader(payload, "payload");
+    const places = read.list(() =>
+      optional(read, () => ({
+        subId: read.u32(),
+        space: read.identifier(),
+        instance: read.identifier(true),
+        path: read.list(() => ({
+          template: read.u32(),
+          row: rowId(read),
+          slot: read.u32(),
+        })),
+        planHash: rowId(read),
+        view: read.u32(),
+        template: read.u32(),
+        row: optional(read, () => rowId(read)),
+      }))
+    );
+    read.end();
+    return places;
+  },
+
   decodeSubmit(payload: Bytes): SubmitResult {
     const read = new FrameReader(payload, "payload");
     const render = batch(read);
@@ -699,7 +736,13 @@ export const browserCoreCodec: HostCoreCodec = {
     const subId = read.u32();
     const event = decodeClientMessage(read.blob());
     if (event.kind !== "event") throw new TypeError("Expected core event");
-    return { ...publications(render, read.rest()), subId, event };
+    const independentOf = read.list(() => read.identifier());
+    return {
+      ...publications(render, read.rest()),
+      subId,
+      event,
+      independentOf,
+    };
   },
 
   decodeChanges(payload: Bytes): RenderBatch {

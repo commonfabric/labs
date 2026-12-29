@@ -126,9 +126,17 @@ fn policy(write: &mut Writer, p: &BrowserPolicy, expose: &dyn Fn(&Label) -> Labe
         for entry in &p.space_members {
             write.bytes(entry.id.as_bytes())?;
             write.byte(entry.role as u8)?;
-            write.byte(u8::from(entry.subject.is_some()))?;
-            if let Some(subject) = entry.subject {
-                write.bytes(&subject)?;
+            use commonfabric_core_exec::runtime::MemberSubject;
+            match &entry.subject {
+                MemberSubject::Everyone => write.byte(0)?,
+                MemberSubject::Principal(subject) => {
+                    write.byte(1)?;
+                    write.bytes(subject)?;
+                }
+                MemberSubject::Group(name) => {
+                    write.byte(2)?;
+                    write.text(&name.to_utf16())?;
+                }
             }
         }
     }
@@ -526,6 +534,7 @@ fn frame(
                 Outcome::Busy => unreachable!(),
             };
             Response::Settled(outcome::Outcome {
+                not_kept: vec![],
                 observation: None,
                 event: Some(event.id.clone()),
                 request: None,
@@ -665,6 +674,11 @@ mod tests {
         };
         let prior = [window(1), window(2)];
         let expected = BrowserPolicy {
+            space_members: vec![commonfabric_core_exec::runtime::SpaceMember {
+                id: id_from_bytes(&[9; 32]),
+                subject: commonfabric_core_exec::runtime::MemberSubject::Group("group".into()),
+                role: commonfabric_core_store::schema::Role::Reader,
+            }],
             mounts: Some(vec![window(3), window(1), window(2)]),
             undrawn: vec![Undrawn {
                 parent: 1,
@@ -694,7 +708,16 @@ mod tests {
             read.finish()?;
             Ok::<_, Error>(result)
         };
-        assert!(decode(1, Some(&prior)).unwrap() == expected);
+        let decoded = decode(1, Some(&prior)).unwrap();
+        assert!(decoded == expected);
+        let mounts = decoded.mounts.unwrap();
+        for (retained, previous) in mounts[1..].iter().zip(&prior) {
+            assert!(std::sync::Arc::ptr_eq(&retained.changes, &previous.changes));
+        }
+        assert!(!std::sync::Arc::ptr_eq(
+            &mounts[0].changes,
+            &prior[0].changes
+        ));
         assert!(decode(1, None).is_err());
         assert!(decode(0, Some(&prior)).is_err());
         assert!(decode(2, Some(&prior)).is_err());

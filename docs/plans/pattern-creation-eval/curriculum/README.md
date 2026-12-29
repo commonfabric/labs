@@ -106,7 +106,7 @@ cover the full multi-role curriculum on its own.
    require a founding owner first. If the scenario names none, create a separate
    fixture owner and keep every named writer in the writer role.
 
-   For a `sender`, enable `sender_role` on the host. In native `cf test`, check
+   For a `sender` in native `cf test`, check
    submission and refusal with direct calls and verify the recorded offer as a
    member with read access. The runner refuses sender view reads and
    `.returns(undefined)` checks only a unit result. Verify the sender’s receipt

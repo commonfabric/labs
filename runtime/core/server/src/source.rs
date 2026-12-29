@@ -2,7 +2,6 @@
 //! operation on the space's exclusive writer.
 
 mod lower;
-pub mod succession;
 pub(crate) mod wire;
 
 pub use lower::NativeEmitter;
@@ -30,7 +29,7 @@ use commonfabric_core_store::{
     members::Members,
     sequencer::Sequencer,
 };
-use commonfabric_core_verify::{InstalledPlan, succession::PlanSource};
+use commonfabric_core_verify::{InstalledPlan, PlanSource};
 use tokio::sync::oneshot;
 
 use crate::{
@@ -344,6 +343,7 @@ impl PatternCommand {
                             return Err("Missing source installation receipt".into());
                         };
                         let outcome = Outcome {
+                            not_kept: vec![],
                             observation: None,
                             event: None,
                             request: None,

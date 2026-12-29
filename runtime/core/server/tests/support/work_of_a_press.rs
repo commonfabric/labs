@@ -7,8 +7,15 @@
 //! `work_of_a_press.json` holds the accepted growth of each press. A press whose
 //! growth is not 0 also has a reason there.
 
-use std::{collections::BTreeMap, env, process::Command, time::Duration};
+use std::{
+    collections::BTreeMap,
+    env,
+    process::Command,
+    sync::atomic::{AtomicUsize, Ordering::Relaxed},
+    time::Duration,
+};
 
+use commonfabric_core_server::directory::measurement::{OBSERVER, Observation};
 use serde::{Deserialize, Serialize};
 
 use super::{
@@ -130,7 +137,7 @@ struct Pages {
 
 impl Pages {
     /// Installs a pattern as an instance beside the root.
-    async fn install(source: &str) -> Self {
+    async fn install(source: &str, parts: bool) -> Self {
         let (mut desk, root) = Desk::rooted(PAGE).await;
         let app = desk.install(source).await;
         let n = desk.next();
@@ -138,12 +145,32 @@ impl Pages {
         commit(&mut desk.owner, desk.space, n, everyone).await;
         let url = format!("ws://{}/ws", desk.server.addr);
         Self {
-            tab: socket::authenticate_url(url, 1).await,
+            tab: if parts {
+                socket::open_with_features(
+                    url,
+                    1,
+                    socket::browser(),
+                    None,
+                    vec!["base".into(), "parts".into(), "list-reason".into()],
+                )
+                .await
+                .0
+            } else {
+                socket::authenticate_url(url, 1).await
+            },
             desk,
             root,
             app,
             others: Vec::new(),
             sent: 0,
+        }
+    }
+
+    /// Adds the rows while nobody has the page open.
+    async fn fill(&mut self, items: u64) {
+        let add = self.event(self.app.address, "add").await;
+        for _ in 0..items {
+            self.send(&add, true).await;
         }
     }
 
@@ -216,15 +243,18 @@ async fn frame(tab: &mut Socket) -> FrameMessage {
 
 /// Counts each press on a page with `items` items that `others` have open.
 #[tokio::main]
-async fn count(log: &Path, source: &str, presses: &[&str], items: u64, others: u64) -> Vec<Counts> {
+async fn count(
+    log: &Path,
+    source: &str,
+    presses: &[&str],
+    items: u64,
+    others: u64,
+    parts: bool,
+) -> Vec<Counts> {
     fs::write(log, []).unwrap();
-    let mut pages = Pages::install(source).await;
+    let mut pages = Pages::install(source, parts).await;
     let page = pages.app.address;
-    let add = pages.event(page, "add").await;
-    for _ in 0..items {
-        // Nobody has the page open yet, so no change arrives.
-        pages.send(&add, true).await;
-    }
+    pages.fill(items).await;
     let mut events = Vec::new();
     for &verb in presses {
         // Only a card has this verb.
@@ -242,6 +272,44 @@ async fn count(log: &Path, source: &str, presses: &[&str], items: u64, others: u
     drop((pages.tab, pages.others));
     pages.desk.server.stop().await;
     last_events(log, 2 * presses.len(), presses.len())
+}
+
+/// Counts rows loaded from memory too. The test runs alone in its process,
+/// with one page open, and each press waits for its own delivery.
+#[tokio::main]
+async fn count_typing(log: &Path, items: u64) -> Vec<Counts> {
+    static ROWS_LOADED: AtomicUsize = AtomicUsize::new(0);
+    OBSERVER.get_or_init(|| {
+        |event| {
+            if let Observation::Rows(rows) = event {
+                ROWS_LOADED.fetch_add(rows, Relaxed);
+            }
+        }
+    });
+    fs::write(log, []).unwrap();
+    let mut pages = Pages::install(typed_fields::EDITORS, false).await;
+    pages.fill(items).await;
+    ROWS_LOADED.store(0, Relaxed);
+    pages.open(0).await;
+    assert!(
+        ROWS_LOADED.load(Relaxed) >= items as usize,
+        "The page must load the list"
+    );
+    let first = typed_fields::refresh(&pages.tab, &pages.app, 1, 1, "draft", "a");
+    let next = typed_fields::refresh(&pages.tab, &pages.app, 2, 1, "draft", "ab");
+    pages.press(&first).await;
+    ROWS_LOADED.store(0, Relaxed);
+    pages.press(&next).await;
+    let loaded = ROWS_LOADED.load(Relaxed);
+    drop(pages.tab);
+    pages.desk.server.stop().await;
+    let mut counts = last_events(log, 2, 1);
+    assert!(
+        counts[0]["projections"] > 0,
+        "Expected a directory projection"
+    );
+    counts[0].insert("rows_loaded", loaded as u64);
+    counts
 }
 
 /// Adds the growth of each press between two sizes.
@@ -344,21 +412,38 @@ fn a_press_does_only_the_accepted_work_for_each_item() {
     let titles = cards_page("entry.title");
     let page = ("a page that lists cards", "card");
     measure(&mut found, &presses, page, [10, 100], |n| {
-        count(log, &titles, &presses, n, 0)
+        count(log, &titles, &presses, n, 0, false)
     });
     let presses = ["hit", "note", "like", "add"];
     let numbers = cards_page("entry.card.likes");
     let page = ("a page that shows a number of each card", "card");
     measure(&mut found, &presses, page, [10, 100], |n| {
-        count(log, &numbers, &presses, n, 0)
+        count(log, &numbers, &presses, n, 0, false)
     });
+    let shown = cards_page("entry.card");
+    for (parts, name) in [
+        (false, "a page that draws cards"),
+        (true, "a page that opens cards"),
+    ] {
+        let presses = ["hit", "note", "add"];
+        measure(&mut found, &presses, (name, "card"), [10, 100], |n| {
+            count(log, &shown, &presses, n, 0, parts)
+        });
+    }
     let presses = ["hit", "add"];
     measure(
         &mut found,
         &presses,
         ("a page of rows", "row"),
         [10, 100],
-        |n| count(log, ROWS, &presses, n, 0),
+        |n| count(log, ROWS, &presses, n, 0, false),
+    );
+    measure(
+        &mut found,
+        &["type"],
+        ("a page of rows", "row"),
+        [10, 100],
+        |n| count_typing(log, n),
     );
     // The server computes open pages in groups and takes readers of the store for
     // each group. The size of a group depends on the number of processors, so the
@@ -369,7 +454,7 @@ fn a_press_does_only_the_accepted_work_for_each_item() {
         &["hit"],
         ("an open page", "other person"),
         [1, 4],
-        |n| count(log, ROWS, &["hit"], 10, n),
+        |n| count(log, ROWS, &["hit"], 10, n, false),
     );
 
     let accepted: BTreeMap<String, Accepted> =

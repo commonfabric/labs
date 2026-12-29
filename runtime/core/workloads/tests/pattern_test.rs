@@ -747,9 +747,9 @@ ada.sends(main.open,{{text:"Late"}}){steps}"#
     }
 }
 
-// A server refuses the same creation.
+// A server makes the same instance. Nobody reads its text yet.
 #[test]
-fn a_creation_that_names_no_reader_is_refused() {
+fn a_creation_can_name_a_list_without_readers() {
     let main = r#"import {handler, pattern, UI, type Confidential, type Default, type InstanceRef, type PatternState, type Principal, type UserRole} from "@commonfabric/pattern-language";
 type Letter = { readers: Principal[]; text: Confidential<string, readonly [UserRole<"readers">]> };
 type Card = { title: string };
@@ -766,10 +766,10 @@ export const letters = test("letters", t => {
   const ada = t.owner("Ada");
   const app = App({});
   return [
-    ada.sends(app.write, { alone: true }).refused("invalid"),
-    ada.sees(app.titles, []),
-    ada.sends(app.write, { alone: false }),
+    ada.sends(app.write, { alone: true }),
     ada.sees(app.titles, ["Letter"]),
+    ada.sends(app.write, { alone: false }),
+    ada.sees(app.titles, ["Letter", "Letter"]),
   ];
 });"#;
     let report = list_test(main, tests);
@@ -808,10 +808,46 @@ fn a_function_in_a_handler_creates_an_instance() {
         r#"ada.sends(main.open,{text:"Good"}),ada.sends(main.open,{text:"Fair"}),
 ada.sees(main.lines,["Rye 1: Good 3 -","Oat 1: Fair 3 -"])"#,
     );
+    // The function can return before it creates.
+    let found = r#"const make=(name:string):Ref|null=>{if(name==="")return null;for(const visit of s.visits){if(visit.note!==name)continue;const bakery:Ref=Bakery({name:"Rye",reviews:[{text}]});return bakery;}return null;};const bakery=make(text);if(bakery)s.bakeries.push({bakery});"#;
+    run(
+        found.into(),
+        r#"ada.sends(main.visit,{note:"Good"}),ada.sends(main.open,{text:"Fair"}),
+ada.sees(main.lines,[]),ada.sends(main.open,{text:"Good"}),ada.sees(main.lines,["Rye 1: Good 3 -"])"#,
+    );
     // One event can create only one instance.
     run(
         format!(r#"{push}add("Rye");add("Oat");"#),
         r#"ada.sends(main.open,{text:"Good"}).refused("unsupported"),ada.sees(main.lines,[])"#,
+    );
+}
+
+#[test]
+fn a_handler_creates_an_instance_in_the_place_that_an_event_reaches() {
+    let create = r#"const bakery:Ref=Bakery({name:"Rye",reviews:[{text}]});
+    s.bakeries.push({bakery});"#;
+    let run = |body: &str, steps: &str| {
+        let edit = |main: String| {
+            assert!(main.contains(create));
+            main.replace(create, body)
+        };
+        let report = bakery_test(edit, r#"name:"Rye",reviews:[{text}]"#, steps);
+        assert!(report.contains("PASS"), "{body}: {report}");
+    };
+    run(
+        &format!(
+            r#"if(text==="Good"){{{create}}}else{{const other:Ref=Bakery({{name:"Oat"}});s.bakeries.push({{bakery:other}});}}"#
+        ),
+        r#"ada.sends(main.open,{text:"Fair"}),ada.sends(main.open,{text:"Good"}),
+ada.sees(main.lines,["Oat 0: ","Rye 1: Good 3 -"])"#,
+    );
+    // The event that reaches both creations changes nothing.
+    run(
+        &format!(
+            r#"{create}if(text==="Good"){{const other:Ref=Bakery({{name:"Oat"}});s.bakeries.push({{bakery:other}});}}"#
+        ),
+        r#"ada.sends(main.open,{text:"Good"}).refused("unsupported"),ada.sees(main.lines,[]),
+ada.sends(main.open,{text:"Fair"}),ada.sees(main.lines,["Rye 1: Fair 3 -"])"#,
     );
 }
 
@@ -1436,6 +1472,100 @@ export const joined = test("joined", t => {
 });"#;
     let report = list_test(main, tests);
     assert_eq!(report.kind, ResultKind::Passed, "{report}");
+}
+
+#[test]
+fn a_press_at_a_place_differs_from_one_with_the_keyboard() {
+    let main = r#"import {type Default, handler, pattern, type PatternState, type TrustedActionWrite, UI} from "@commonfabric/pattern-language";
+type State = {
+  log: Default<string, "">; pins: Default<number, 0>; folds: Default<number, 0>;
+  kept: TrustedActionWrite<Default<string, "">, typeof keep, "Keep", "Map">;
+};
+const pin = handler<{ x?: number; y?: number }, Pick<State, "log">>((e, s) => {
+  s.log = e.x === undefined ? "no place" : `${e.x} ${e.y ?? 0}`;
+});
+const down = handler<{ fractionX?: number }, Pick<State, "pins">>((e, s) => { s.pins = e.fractionX ?? 0; });
+const fold = handler<void, Pick<State, "folds">>((_, s) => { s.folds = s.folds + 1; });
+const keep = handler<{ fractionX?: number; fractionY?: number }, Pick<State, "kept" | "log">>((e, s) => {
+  s.kept = e.fractionX === undefined ? "no place" : `${e.fractionX} ${e.fractionY ?? 0}`;
+});
+export default pattern((s: PatternState<State>) => {
+  const put = pin(s);
+  const save = keep(s);
+  return {
+    log: s.log,
+    pins: s.pins,
+    folds: s.folds,
+    kept: s.kept,
+    [UI]: <main>
+      <button aria-label="Map" onPointerDown={down(s)}
+        onClick={(e) => put({ x: e.fractionX, y: e.fractionY })} />
+      <cf-collapsible oncf-toggle={fold(s)}>
+        <button slot="trigger" aria-label="Fold" onPointerDown={down(s)}
+          onClick={(e) => put({ x: e.fractionX, y: e.fractionY })} />
+      </cf-collapsible>
+      <section data-ui-pattern="Map" data-ui-event-integrity="Map">
+        <button data-ui-action="Keep" discloses={[s.log]} onPointerDown={down(s)}
+          onClick={save}>Keep</button>
+        <p>{s.log}</p>
+      </section>
+    </main>,
+  };
+});"#;
+    let tests = r#"import {button, test} from "@commonfabric/pattern-language/test";
+import Page from "./main.tsx";
+export const places = test("places", t => {
+  const ada = t.owner("Ada");
+  const page = Page({});
+  return [
+    ada.presses(button("Map"), { at: [0.25, 0.75] }),
+    ada.sees(page.log, "0.25 0.75"),
+    ada.sees(page.pins, 0.25),
+    ada.presses(button("Map")),
+    ada.sees(page.log, "no place"),
+    ada.sees(page.pins, 0.25),
+  ];
+});
+export const trigger = test("a trigger", t => {
+  const ada = t.owner("Ada");
+  const page = Page({});
+  return [
+    ada.presses(button("Fold"), { at: [0.5, 0.125] }),
+    ada.sees(page.log, "0.5 0.125"),
+    ada.sees(page.pins, 0.5),
+    ada.sees(page.folds, 1),
+  ];
+});
+export const reviewed = test("a reviewed button", t => {
+  const ada = t.owner("Ada");
+  const page = Page({});
+  return [
+    ada.presses(button("Keep"), { at: [0.5, 0.25] }),
+    ada.sees(page.kept, "0.5 0.25"),
+    ada.sees(page.pins, 0.5),
+    ada.presses(button("Keep")),
+    ada.sees(page.kept, "no place"),
+    ada.sees(page.pins, 0.5),
+  ];
+});"#;
+    let report = list_test(main, tests);
+    assert_eq!(report.kind, ResultKind::Passed, "{report}");
+
+    // A component sends no place, so the step does not pass without one.
+    let native = r#"<button data-ui-action="Keep" discloses={[s.log]} onPointerDown={down(s)}
+          onClick={save}>Keep</button>"#;
+    let component = r#"<cf-button data-ui-action="Keep" discloses={[s.log]}
+          onClick={() => save({})}>Keep</cf-button>"#;
+    // A chip draws its remove button itself.
+    let chip = r#"<cf-chip label="Keep" removable oncf-remove={fold(s)} />"#;
+    let chip = format!("{native}{chip}");
+    let removed = tests.replace(r#"button("Keep")"#, r#"button("Remove Keep")"#);
+    assert!(main.contains(native));
+    for (element, tests) in [(component, tests), (chip.as_str(), removed.as_str())] {
+        let report = list_test(&main.replace(native, element), tests);
+        let message = "`at` needs a native element";
+        assert!(report.to_string().contains(message), "{report}");
+    }
 }
 
 #[test]
@@ -2743,6 +2873,54 @@ const finish = handler<{ name: string }, State>(({ name }, s) => { s.done.push({
     ada.sees(app.sent, [{ pending: false }])"#,
     );
     assert_eq!(report.kind, ResultKind::Passed, "{report}");
+}
+
+#[test]
+fn a_call_reads_what_a_handler_returned_from_a_branch() {
+    let report = rule_test(
+        r#"const copy = handler<{ name: string }, State>(({ name }, s) => {
+  s.copies.push({ name });
+  if (name === "fig") return;
+  for (const row of s.items) { if (row.name === "plum" && name === "plum") return "a " + row.name; }
+  s.done.push({ name });
+  return "no " + name;
+});"#,
+        r#"const copyItem = copy(s);
+  return { addItem, copyItem, copies: s.copies, done: s.done, sent: s.items.map(item => once<string>(copyItem, { name: item.name })) };"#,
+        r#"ada.sends(app.addItem, { name: "fig" }),
+    ada.sends(app.addItem, { name: "plum" }),
+    ada.sends(app.addItem, { name: "pear" }),
+    ada.sees(app.copies, [{ name: "fig" }, { name: "plum" }, { name: "pear" }]),
+    ada.sees(app.done, [{ name: "pear" }]),
+    ada.sees(app.sent, [{ pending: false }, { pending: false, result: "a plum" }, { pending: false, result: "no pear" }])"#,
+    );
+    assert_eq!(report.kind, ResultKind::Passed, "{report}");
+}
+
+/// The type that a call names can list the same cases in another order.
+#[test]
+fn a_call_reads_which_record_a_handler_returned() {
+    let (size, name) = (
+        r#"{ kind: "size"; size: number }"#,
+        r#"{ kind: "name"; name: string }"#,
+    );
+    for [first, second] in [[size, name], [name, size]] {
+        let body = format!(
+            "const copyItem = copy(s);
+  return {{ addItem, copyItem, sent: s.items.map(item => once<{first} | {second}>(copyItem, {{ name: item.name }})) }};"
+        );
+        let report = rule_test(
+            r#"const copy = handler<{ name: string }, State>(({ name }, s) => {
+  if (name === "fig") return { kind: "size", size: 3 } as const;
+  return { kind: "name", name } as const;
+});"#,
+            &body,
+            r#"ada.sends(app.addItem, { name: "fig" }),
+    ada.sends(app.addItem, { name: "plum" }),
+    ada.sees(app.sent, [{ pending: false, result: { kind: "size", size: 3 } }, { pending: false, result: { kind: "name", name: "plum" } }])"#,
+        );
+        assert_eq!(report.kind, ResultKind::Passed, "{first}: {report}");
+    }
 }
 
 #[test]

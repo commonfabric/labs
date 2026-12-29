@@ -3,7 +3,7 @@
 use std::rc::Rc;
 
 use commonfabric_core_ir::{identity::Id, plan::*};
-use commonfabric_core_kernel::{Clearance, LabelDictionary, TimedLabel};
+use commonfabric_core_kernel::{Clearance, LabelDictionary, Recipient, TimedLabel};
 use commonfabric_core_oplib::Fuel;
 
 use super::{Datum, RowKey, RowTable, RunFault};
@@ -321,23 +321,25 @@ impl Row {
     /// Estimates decoded field storage and the identity and order entries
     /// of a cached row. Shared payloads are charged to each occurrence.
     fn estimated_bytes(&self) -> usize {
-        fn bytes(value: &Datum) -> usize {
-            let extra = match &*value.value {
-                super::Value::Text(t)
-                | super::Value::Principal(t)
-                | super::Value::Trusted(_, t) => t.index_key().len(),
-                super::Value::Bytes(b) | super::Value::Opaque(b) => b.0.len(),
-                super::Value::Blob(b) => 104 + b.media_type.len(),
-                super::Value::Vector { components, .. } => components.len() * 4,
-                _ => 0,
-            };
-            std::mem::size_of::<Datum>()
-                + std::mem::size_of::<super::Value>()
-                + extra
-                + value.children().map(bytes).sum::<usize>()
-        }
-        256 + self.fields.values().map(bytes).sum::<usize>()
+        256 + self.fields.values().map(datum_bytes).sum::<usize>()
     }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn datum_bytes(value: &Datum) -> usize {
+    let extra = match &*value.value {
+        super::Value::Text(t) | super::Value::Principal(t) | super::Value::Trusted(_, t) => {
+            t.index_key().len()
+        }
+        super::Value::Bytes(b) | super::Value::Opaque(b) => b.0.len(),
+        super::Value::Blob(b) => 104 + b.media_type.len(),
+        super::Value::Vector { components, .. } => components.len() * 4,
+        _ => 0,
+    };
+    std::mem::size_of::<Datum>()
+        + std::mem::size_of::<super::Value>()
+        + extra
+        + value.children().map(datum_bytes).sum::<usize>()
 }
 
 impl World {
@@ -355,11 +357,13 @@ impl World {
 
 #[cfg(not(target_arch = "wasm32"))]
 impl World {
-    /// Estimated size of the decoded rows, text history and indexes after evaluation.
+    /// Estimated size of the decoded rows, text history, indexes after evaluation,
+    /// and values of other instances.
     pub fn projection_bytes(&mut self) -> usize {
         use super::collaborative::{Address, TextState};
 
         self.rows.decoded_bytes()
+            + self.member_values.values().map(datum_bytes).sum::<usize>()
             + self.text.len() * size_of::<(Address, TextState)>()
             + self.text.values().map(TextState::heap_bytes).sum::<usize>()
             + self.positions.len() * size_of::<(Address, Address)>()
@@ -374,7 +378,9 @@ impl World {
 pub struct EmbeddingBinding {
     pub model: [u8; 32],
     pub dimension: usize,
-    pub ceiling: TimedLabel,
+    pub recipient: Recipient,
+
+    /// What an answer of the service carries as evidence.
     pub response: TimedLabel,
 }
 
@@ -482,8 +488,16 @@ pub struct World {
     pub presence: PlanTable<FieldUse, PlanTable<u64, (Text, Datum)>>,
     /// Foreign instance projections authenticated for a single reader.
     pub instance_members: PlanTable<Id, (Text, super::MemberSnapshot)>,
-    /// Authenticated viewer, effective role and source space audience for each handle.
-    pub instance_roles: PlanTable<Id, (Text, commonfabric_core_store::schema::Role, TimedLabel)>,
+    /// Authenticated viewer, their own role if they have one, and source space audience
+    /// for each handle. A viewer can read for a person without a role (IDENT-24).
+    pub instance_roles: PlanTable<
+        Id,
+        (
+            Text,
+            Option<commonfabric_core_store::schema::Role>,
+            TimedLabel,
+        ),
+    >,
     pub references: RowTable<ReferenceRead>,
     /// Exact deferred leaves in a strict, query-local member projection.
     /// Projecting such a leaf refuses the read. Nothing is stored at this address.
@@ -508,10 +522,7 @@ pub struct World {
     /// Reader-scoped targets for parameterized queries. The client receives
     /// the projected result, never a provider's private execution frame.
     #[cfg(not(target_arch = "wasm32"))]
-    pub member_queries: PlanTable<
-        (Id, InterfaceId),
-        PlanTable<crate::eval::member::Member, Rc<crate::eval::member::QuerySource>>,
-    >,
+    pub member_queries: PlanTable<(Id, InterfaceId), crate::eval::member::QuerySources>,
     /// Bind a list input to the same projected value as a direct field read.
     #[cfg(not(target_arch = "wasm32"))]
     pub member_arrays: PlanTable<InputId, ArraySource>,
@@ -535,6 +546,9 @@ pub struct World {
     #[cfg(any(feature = "server", not(target_arch = "wasm32")))]
     pub wishes: crate::wish::Sources,
     pub inputs: PlanTable<InputId, (RowKey, FieldId)>,
+    /// The inputs of a part that read as their declared default, because its
+    /// page leaves them out. The elements of a list get their identity from the ID.
+    pub left_out: PlanTable<InputId, Id>,
     #[cfg(any(feature = "server", not(target_arch = "wasm32")))]
     pub embeddings: PlanTable<String, EmbeddingBinding>,
     /// Only the authenticated session for this partition can see non-space rows.
@@ -566,6 +580,13 @@ pub struct World {
     pub context: PlanTable<ContextValue, Datum>,
     pub reasons: PlanTable<ParameterId, Datum>,
     pub destinations: PlanTable<Destination, WritePolicy>,
+    /// The lists that another instance lends. `destinations` holds what the plan of
+    /// this instance says about them, which decides nothing.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub lent: PlanTable<RelationId, super::Lent>,
+
+    /// Who learns what the service of an effect receives.
+    pub services: PlanTable<EffectId, Recipient>,
     pub integrity: Versioned<PlanTable<PolicyId, Clearance>>,
 }
 

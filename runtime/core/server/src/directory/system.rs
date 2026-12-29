@@ -166,6 +166,10 @@ pub static HOME_ROOT: LazyLock<Pattern> = LazyLock::new(|| {
                 "model.ts",
                 include_str!("../../../../../patterns/system/home/model.ts"),
             ),
+            (
+                "saved-pieces.ts",
+                include_str!("../../../../../patterns/system/home/saved-pieces.ts"),
+            ),
         ],
         Some(HOME_LINEAGE),
         BTreeMap::new(),
@@ -311,12 +315,6 @@ static CURRENT: LazyLock<Proposals> = LazyLock::new(|| {
     Proposals::new(PROPOSALS.hash(), &PROPOSALS.plan, lock)
 });
 
-/// Whether the server has a rule of its own for the verb that `surface` names.
-pub(super) fn decides(surface: &Surface) -> bool {
-    let mut decisions = CURRENT.decisions.iter();
-    decisions.any(|d| (&d.plan, d.kind, d.verb) == (&surface.plan, surface.kind, surface.verb))
-}
-
 /// The plans whose verbs the server binds to rules of its own. A Home can
 /// run an earlier release of the Proposals pattern than the one in this
 /// server, and the same rules apply to it.
@@ -380,26 +378,15 @@ impl Supplied {
     }
 }
 
-/// EFFECT-54. A deployment can configure another verb of the same plan as
-/// reviewed. Its gesture still signs a nonce from the server.
+/// EFFECT-54. The same decisions need a press across releases.
 #[test]
 fn only_a_decision_on_a_proposal_names_the_view_that_shows_it() {
     let earlier = publication::edited(&[("    expire: expire(", "    withdraw: expire(")]);
     let releases = [&*PROPOSALS, &earlier];
     assert_ne!(releases[0].hash(), releases[1].hash());
-    let propose = releases.map(|pattern| Surface {
-        plan: hex(&pattern.hash().0),
-        kind: super::SurfaceKind::Verb,
-        verb: pattern.verb("propose"),
-        template: hex(&[2; 32]),
-        action: "Propose".into(),
-        purpose: "propose".into(),
-        inputs: BTreeMap::new(),
-    });
     let lock = &earlier.compiled.updated_lock;
     let release = Proposals::new(earlier.hash(), &earlier.plan, lock);
     let policy = super::CreationPolicy {
-        reviewed_actions: propose.into(),
         supplied: Supplied {
             earlier: vec![release].into(),
             ..Default::default()
@@ -410,7 +397,7 @@ fn only_a_decision_on_a_proposal_names_the_view_that_shows_it() {
     for (pattern, last) in releases.into_iter().zip(["expire", "withdraw"]) {
         let view = |name| {
             let surface = policy.surface(pattern.hash(), pattern.verb(name), None);
-            surface.unwrap().1
+            surface.and_then(|binding| binding.1)
         };
         assert_eq!(view("propose"), None);
         for name in ["approve", "reject", last] {

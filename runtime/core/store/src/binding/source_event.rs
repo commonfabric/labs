@@ -328,6 +328,7 @@ impl Sequencer<'_> {
                     evidence: event.evidence.clone(),
                     admitted_at_ms: event.admitted_at_ms,
                     random_seed: event.random_seed,
+                    provenance: None,
                 },
                 plans: &plans,
                 checked: source.validate(&plans, Some(&files))?,
@@ -357,7 +358,9 @@ impl Sequencer<'_> {
         image: Option<&mut MemoryImage>,
         provenance: Option<Provenance>,
     ) -> Result<BatchReport> {
-        if let Some(root) = install.plans.last()
+        // The host installs the followed release's own source (LIFE-90).
+        if install.event.principal != crate::history::HOST.0
+            && let Some(root) = install.plans.last()
             && self
                 .store()
                 .is_lineage_followed(root.plan.header.lineage.0)?

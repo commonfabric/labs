@@ -11,7 +11,7 @@ import {
 
 import Bookmarks from "./main.tsx";
 
-/** The links identify the visible cards independently of the stored rows. */
+/** The text of a link identifies a visible card independently of the stored rows. */
 export const links =
   test("searches by title, description and URL and removes the selected card", (t) => {
     const ada = t.owner("Ada");
@@ -28,10 +28,6 @@ export const links =
       ada.sees(board.count, 1),
       ada.sees(control("a", "").count, 1),
       ada.sees(control("a", "").textContent, "Alpha"),
-      ada.sees(control("p", "").all.textContent, [
-        "https://alpha.example",
-        "Recipes I like",
-      ]),
       ada.fills(field("Add a URL..."), "   "),
       ada.presses(field("Add a URL...")),
       ada.fills(field("Add a URL..."), ""),

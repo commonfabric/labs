@@ -75,6 +75,9 @@ let submission: PromiseWithResolvers<void> | undefined;
 const actions: string[] = [];
 let toolbar: ReturnType<typeof mountHistory> | undefined;
 let subscription = first.sub.subId;
+const unsaved = new Map<HTMLElement, HTMLElement>();
+let closed = false;
+
 let branch: bigint | undefined;
 let baseline: PromiseWithResolvers<void> | undefined;
 let loaded = false;
@@ -100,6 +103,7 @@ async function settled() {
 function show(id?: bigint) {
   listener.connected(false);
   host.unmount(subscription);
+  for (const title of unsaved.values()) title.hidden = false;
   branch = id;
   baseline = Promise.withResolvers<void>();
   loaded = false;
@@ -189,6 +193,8 @@ export const host = createHost({
   root,
   document: first.document,
   sessionId: config.session,
+  // The relay opens its session with every feature of the browser core.
+  mountReuse: true,
   // A relay reset replaces the signing session while the browser socket stays open.
   recoverSaves: () => socket?.readyState === WebSocket.OPEN,
   codec: {
@@ -210,7 +216,12 @@ export const host = createHost({
         if (result.subId !== subscription) {
           throw new Error("Retired event binding");
         }
-        events.track(result.event, actions[0]);
+        events.track(
+          result.event,
+          actions[0],
+          undefined,
+          result.independentOf,
+        );
       }
       finishGesture();
       return result;
@@ -231,6 +242,23 @@ export const host = createHost({
     );
     if (outcome.kind === "busy") replay();
     checkDrained();
+  },
+  onUnsavedText(notice, subId) {
+    if (closed) return;
+    const alert = document.createElement("section");
+    alert.setAttribute("role", "alert");
+    const dismiss = document.createElement("button");
+    dismiss.textContent = "Dismiss";
+    dismiss.onclick = () => {
+      unsaved.delete(alert);
+      alert.remove();
+    };
+    const title = document.createElement("strong");
+    title.textContent = "Unsaved text from a previous view";
+    title.hidden = subId === subscription;
+    alert.append(title, notice, dismiss);
+    unsaved.set(alert, title);
+    root.before(alert);
   },
   renderer: { components: first.components },
   entryCounter: {
@@ -360,6 +388,9 @@ export const host = createHost({
     };
   },
   releaseCore() {
+    closed = true;
+    for (const notice of unsaved.keys()) notice.remove();
+    unsaved.clear();
     events.stopRecovery();
     clearTimeout(retry);
     mounted.disconnect();

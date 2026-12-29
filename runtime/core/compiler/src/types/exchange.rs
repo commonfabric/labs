@@ -73,13 +73,7 @@ fn call<'a>(expr: Expr<'a>) -> Option<&'a CallExpression<'a>> {
 
 impl<'a> Checker<'a, '_> {
     fn policy_error(&self, at: Span, message: &str) -> Diagnostic {
-        Diagnostic::at(
-            &self.file,
-            self.source().program.source_text,
-            at.start as usize,
-            "LANG-27",
-            message,
-        )
+        self.source().error(&self.file, at, "LANG-27", message)
     }
 
     /// A re-export points back to the original declaration in the linked graph.
@@ -336,9 +330,7 @@ impl<'a> Checker<'a, '_> {
                     )
                 })?;
                 if rule["preCondition"]["integrity"][0]["type"] == TRANSFORMED {
-                    // The change that lets a server create this evidence
-                    // removes the notice. A release before it, servers and
-                    // browsers have to accept the evidence from each other.
+                    // The declaration is valid even when no server supplies its evidence.
                     let mut notice = self.policy_error(
                         arg.span(),
                         "No server gives `TransformedBy` evidence yet, so this rule never applies.",

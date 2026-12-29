@@ -316,6 +316,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "clap_complete"
+version = "4.6.12"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6a35200383f20018d41c14d1ab19c1727c697f544492143f7d93aa39f0187848"
+dependencies = [
+ "clap",
+]
+
+[[package]]
 name = "clap_derive"
 version = "4.6.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -374,6 +383,7 @@ version = "0.0.0"
 dependencies = [
  "base64",
  "clap",
+ "clap_complete",
  "commonfabric-core-abi",
  "commonfabric-core-address",
  "commonfabric-core-client",
@@ -382,6 +392,7 @@ dependencies = [
  "commonfabric-core-identity",
  "commonfabric-core-ir",
  "commonfabric-core-kernel",
+ "commonfabric-core-protocol",
  "commonfabric-core-server",
  "commonfabric-core-store",
  "commonfabric-core-verify",
@@ -483,6 +494,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "commonfabric-core-fetch"
+version = "0.0.0"
+dependencies = [
+ "fluent-uri",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "nix",
+ "tokio",
+ "tokio-rustls",
+ "webpki-roots 1.0.12",
+]
+
+[[package]]
 name = "commonfabric-core-floors"
 version = "0.0.0"
 dependencies = [
@@ -520,7 +545,6 @@ dependencies = [
 name = "commonfabric-core-ir"
 version = "0.0.0"
 dependencies = [
- "commonfabric-core-cose",
  "commonfabric-core-oplib",
  "hmac",
  "serde_json",
@@ -589,6 +613,7 @@ dependencies = [
  "commonfabric-core-client",
  "commonfabric-core-compiler",
  "commonfabric-core-exec",
+ "commonfabric-core-fetch",
  "commonfabric-core-identity",
  "commonfabric-core-ir",
  "commonfabric-core-kernel",
@@ -1074,12 +1099,12 @@ dependencies = [
 name = "harness-browsing"
 version = "0.0.0"
 dependencies = [
+ "commonfabric-core-fetch",
  "commonfabric-core-kernel",
  "getrandom 0.4.4",
  "harness-kit",
  "harness-loop",
  "harness-records",
- "harness-web",
  "serde",
  "serde_json",
  "time",
@@ -1235,6 +1260,7 @@ dependencies = [
 name = "harness-skills"
 version = "0.0.0"
 dependencies = [
+ "commonfabric-core-fetch",
  "commonfabric-core-kernel",
  "harness-loop",
  "harness-records",
@@ -1242,7 +1268,9 @@ dependencies = [
  "serde",
  "serde_json",
  "serde_yaml_ng",
+ "sha1",
  "tempfile",
+ "time",
  "tokio",
 ]
 
@@ -1264,20 +1292,14 @@ dependencies = [
 name = "harness-web"
 version = "0.0.0"
 dependencies = [
+ "commonfabric-core-fetch",
  "commonfabric-core-kernel",
- "fluent-uri",
  "harness-loop",
  "harness-records",
- "http-body-util",
- "hyper",
- "hyper-util",
- "nix",
  "serde",
  "serde_json",
  "time",
  "tokio",
- "tokio-rustls",
- "webpki-roots 1.0.12",
 ]
 
 [[package]]

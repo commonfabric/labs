@@ -9,12 +9,15 @@ import {
   type Deployment,
   type DeviceConnection,
   DeviceIdentity,
+  didFromDigest,
   DirectoryBusy,
   hostChannel,
   hostProofBytes,
   RowDisconnected,
+  type RowDriver,
   RowSession,
   RowUnavailable,
+  spaceDigest,
 } from "@commonfabric/lib-shell/row";
 import { interaction, type SignedDescription } from "@commonfabric/client";
 import { binaryRecords } from "@commonfabric/client/host";
@@ -49,9 +52,13 @@ import {
   identityConnections,
   matchesDelegation,
   openingAddress,
+  openingSpace,
   sendRowAction,
+  spaceActFor,
   startRowShell,
 } from "../src/row/entry.ts";
+import { consumeDeviceLinkFragment } from "../src/lib/device-link.ts";
+import { hasPendingInvitation } from "../src/row/join-link.ts";
 import { openExternalUrl } from "../src/row/location.ts";
 import {
   bootRowShell,
@@ -70,6 +77,9 @@ import {
   empty,
   type LoadingNotice,
   registrationStatus,
+  reservedInstance,
+  resolveOpening,
+  whenRunnable,
   whileLoading,
 } from "../src/row/panels.ts";
 import { previewExport } from "../src/row/pattern-history.ts";
@@ -124,9 +134,21 @@ class Control {
     this.parentNode = undefined;
   }
 
+  setAttribute() {}
+  addEventListener() {}
+
   querySelector() {
     return null;
   }
+
+  get isConnected() {
+    return this.parentNode !== undefined;
+  }
+}
+
+/** Finds a button of the join page by its label. */
+function joinButton(body: Control, label: string) {
+  return body.children.find((control) => control.textContent === label)!;
 }
 
 /** Installs a top-level shell document and a single replaceable history entry. */
@@ -749,6 +771,56 @@ describe("previewExport()", () => {
   });
 });
 
+describe("resolveOpening()", () => {
+  it("shows one notice until the space answers, then removes it", async () => {
+    using _browser = browser();
+    const panel = new Control();
+    new Control().append(panel);
+    const asked: string[] = [];
+    const notices: string[][] = [];
+    const driver = {
+      resolve(address: string): ReturnType<RowDriver["resolve"]> {
+        asked.push(address);
+        if (asked.length < 3) {
+          return Promise.resolve({ kind: "unavailable", retryAfterMs: 10 });
+        }
+        return Promise.resolve({ kind: "notFound" });
+      },
+    };
+    const answer = await resolveOpening(
+      panel as unknown as HTMLElement,
+      driver,
+      "page",
+      () => notices.push(panel.children.map((line) => line.textContent)),
+      0,
+    );
+    expect(answer.kind).toBe("notFound");
+    expect(asked).toEqual(["page", "page", "page"]);
+    expect(notices).toEqual([[
+      "This page is not available right now",
+      "The server cannot open its space. The page opens when it can.",
+    ]]);
+    expect(panel.children).toEqual([]);
+  });
+
+  it("stops retrying when the page has closed", async () => {
+    using _browser = browser();
+    const panel = new Control();
+    const opening = resolveOpening(
+      panel as unknown as HTMLElement,
+      {
+        resolve: () =>
+          Promise.resolve({ kind: "unavailable", retryAfterMs: 10 }),
+      },
+      "page",
+      undefined,
+      0,
+    );
+    await expect(opening).rejects.toThrow("Server unavailable");
+    expect(panel.children).toEqual([]);
+  });
+});
+
 describe("describeRunnable()", () => {
   it("says so only for an instance that the server cannot run", async () => {
     using _browser = browser();
@@ -1020,6 +1092,66 @@ describe("LoadingNotice", () => {
   });
 });
 
+describe("whenRunnable()", () => {
+  const stopped = new RowUnavailable("Request refused", "unavailable");
+
+  /** Returns the next result for each call. */
+  function server(answers: (Error | Described)[]) {
+    const describe = () => {
+      const answer = answers.shift()!;
+      return answer instanceof Error
+        ? Promise.reject(answer)
+        : Promise.resolve(answer);
+    };
+    return { answers, describe };
+  }
+
+  it("reopens the page once the server runs the plan", async () => {
+    using time = new FakeTime();
+    const closed = new RowDisconnected("closed");
+    const asked = server([stopped, closed, {} as Described]);
+    let reopened = 0;
+    const done = whenRunnable(
+      asked,
+      "page",
+      { isConnected: true },
+      () => reopened++,
+    );
+    await time.tickAsync(2_000);
+    await time.tickAsync(4_000);
+    expect([asked.answers.length, reopened]).toEqual([1, 0]);
+    await time.tickAsync(8_000);
+    await done;
+    expect(reopened).toBe(1);
+  });
+
+  it("resolves the address again when the instance is gone", async () => {
+    using time = new FakeTime();
+    const asked = server([new RowUnavailable("Request refused")]);
+    let reopened = false;
+    const done = whenRunnable(asked, "page", { isConnected: true }, () => {
+      reopened = true;
+    });
+    await time.tickAsync(2_000);
+    await done;
+    expect(reopened).toBe(true);
+  });
+
+  it("stops when the message has left the page", async () => {
+    using time = new FakeTime();
+    const asked = server([stopped]);
+    const message = { isConnected: true };
+    const done = whenRunnable(asked, "page", message, () => {
+      throw new Error("reopened");
+    });
+    await time.tickAsync(2_000);
+    message.isConnected = false;
+    await time.tickAsync(4_000);
+    await done;
+    expect(asked.answers).toEqual([]);
+  });
+});
+
 describe("registrationStatus()", () => {
   it("reports a background rejection before the panel is ready and skips Home", async () => {
     const recording = Promise.withResolvers<boolean>();
@@ -1188,6 +1320,139 @@ describe("startSession()", () => {
     page.location.href = next;
     globalThis.dispatchEvent(new Event("pagehide"));
     expect(page.location.href).toBe(next);
+  });
+});
+
+describe("openingSpace()", () => {
+  it("returns the space of a pattern's page and of a panel", () => {
+    const restore = installGlobals({
+      location: new URL("https://shell.invalid/"),
+    });
+    try {
+      const base = new URL("https://shell.invalid/");
+      const { did } = new SigningKey();
+      const address = `cf://shell.invalid/${did}/~root`;
+      for (const panel of [undefined, "members"] as const) {
+        const url = rowLocation(base, { address, embed: false, panel });
+        expect(openingSpace(url)).toBe(did);
+      }
+    } finally {
+      restore();
+    }
+  });
+
+  it("returns nothing for the personal page and an invalid address", () => {
+    for (const path of ["", "index.html", "not-a-space?panel=other"]) {
+      expect(openingSpace(new URL("https://shell.invalid/" + path)))
+        .toBeUndefined();
+    }
+  });
+});
+
+describe("reservedInstance()", () => {
+  const did = new SigningKey().did;
+
+  /** Asks for the space where the server gives `answer`. */
+  async function ask(
+    answer: Awaited<ReturnType<RowDriver["resolve"]>>,
+  ) {
+    using _browser = browser("https://shell.invalid/");
+    const [asked, forgotten]: string[][] = [[], []];
+    const connection = {
+      driver: {
+        resolve(address: string) {
+          asked.push(address);
+          return Promise.resolve(answer);
+        },
+      },
+      forgetPlans: (space: string) => void forgotten.push(space),
+    };
+    const instance = await reservedInstance(connection, did);
+    expect(asked).toEqual([`cf://shell.invalid/${did}/~space`]);
+    return { instance, forgotten };
+  }
+
+  it("forgets a missing page even when the space is readable", async () => {
+    const entity = "ab".repeat(32);
+    const found = {
+      kind: "found",
+      space: spaceDigest(did),
+      entity,
+      target: { kind: "instance", plan: "cd".repeat(32) },
+    } as Awaited<ReturnType<RowDriver["resolve"]>>;
+    expect(await ask(found)).toEqual({
+      instance: entity,
+      forgotten: [spaceDigest(did)],
+    });
+  });
+
+  it("removes the kept plans of a space that the server does not find", async () => {
+    expect(await ask({ kind: "notFound" })).toEqual({
+      instance: undefined,
+      forgotten: [spaceDigest(did)],
+    });
+  });
+});
+
+describe("spaceActFor()", () => {
+  const page = { subId: 1, space: "11".repeat(32), instance: "22".repeat(32) };
+  const part = { subId: 2, space: "33".repeat(32), instance: "44".repeat(32) };
+  const address = "cf://shell.invalid/" +
+    didFromDigest(Uint8Array.fromHex(page.space)) + "/~root/value";
+
+  it("preserves the page export and addresses a part by its own space and instance", async () => {
+    const sent: unknown[] = [];
+    const errors: unknown[] = [];
+    const propose = spaceActFor(address, page, (...args) => {
+      sent.push(args);
+      return Promise.resolve();
+    }, (error) => errors.push(error));
+    const input = { verb: "invite" };
+    // The connection assigned this page a different subscription at mount.
+    await propose!(input, "page plan", { ...page, subId: 7 }, 7);
+    await propose!(input, "part plan", part, 7);
+    const space = didFromDigest(Uint8Array.fromHex(part.space));
+    expect(sent).toEqual([
+      [address, page.instance, "page plan", input],
+      [
+        "cf://shell.invalid/" + space + "/cfrow1:" + part.instance,
+        part.instance,
+        "part plan",
+        input,
+      ],
+    ]);
+    expect(errors).toEqual([]);
+  });
+
+  it("skips views without an instance and views on a branch", async () => {
+    const send = () => {
+      throw new Error("Unexpected proposal");
+    };
+    const fail = (error: unknown) => {
+      throw error;
+    };
+    expect(spaceActFor(address, { ...page, branch: 1n }, send, fail))
+      .toBeUndefined();
+    expect(spaceActFor(address, {}, send, fail)).toBeUndefined();
+    const propose = spaceActFor(address, page, send, fail);
+    await propose!({}, "plan", { ...part, branch: 0n }, 7);
+    await propose!({}, "plan", { ...part, instance: undefined }, 7);
+  });
+
+  it("reports a failed proposal and an invalid part address", async () => {
+    const errors: unknown[] = [];
+    const lost = new Error("Connection closed");
+    const propose = spaceActFor(
+      address,
+      page,
+      () => Promise.reject(lost),
+      (error) => errors.push(error),
+    );
+    await propose!({}, "plan", part, 7);
+    await propose!({}, "plan", { ...part, instance: "ff" }, 7);
+    expect(errors[0]).toBe(lost);
+    expect(errors[1]).toBeInstanceOf(Error);
+    expect(errors).toHaveLength(2);
   });
 });
 
@@ -1629,31 +1894,19 @@ describe("Row shell browser", () => {
     });
   });
 
-  it("routes gestures to their issuing view before matching an identical target", async () => {
+  it("sends a journaled action through the mounted page", async () => {
     const lease = directory(await linked());
-    const sent: string[] = [];
-    const view = (name: string) => ({
-      send() {
-        sent.push(name);
+    const event = lease.driver.event(7, Uint8Array.of(3), undefined, lease);
+    const bytes = encodeMessage(event);
+    const sent: Uint8Array[] = [];
+    const page = {
+      send(frame: Uint8Array) {
+        sent.push(frame);
         return true;
       },
-      owns: (id: string) => id === name,
-      matches: (space: string, instance: string) =>
-        space === lease.space && instance === lease.instance,
-    });
-    const first = "01".repeat(32);
-    const second = "02".repeat(32);
-    const sibling = "03".repeat(32);
-    for (const id of [first, second, sibling]) {
-      const event = lease.driver.event(7, Uint8Array.of(3), id, lease);
-      expect(
-        sendRowAction(encodeMessage(event), view(first), lease.driver, [
-          view(sibling),
-          view(second),
-        ]),
-      ).toBe(true);
-    }
-    expect(sent).toEqual([first, second, sibling]);
+    };
+    expect(sendRowAction(bytes, page, lease.driver)).toBe(true);
+    expect(sent).toEqual([bytes]);
   });
 
   it("submits and settles a signed projected action without a mounted pattern", async () => {
@@ -1781,7 +2034,7 @@ describe("Row shell browser", () => {
     expect(page.entries).toEqual(["https://shell.invalid/join"]);
     expect(page.location.href).toBe(page.entries[0]);
     await boot;
-    const join = page.body.children[3];
+    const join = joinButton(page.body, "Join");
     await join.onclick!({ isTrusted: false });
     expect(wire).toEqual([]);
     expect(page.requests).toEqual([]);
@@ -1796,13 +2049,10 @@ describe("Row shell browser", () => {
     expect(page.requests).toEqual([]);
   });
 
-  it("previews explicitly and clears the secret even if redemption fails (T-SHARE-5)", async () => {
+  it("previews explicitly and clears the secret after a join (T-SHARE-5)", async () => {
     using page = browser(link + "#" + fragment);
     const { client, wire, buffers, terms } = invitations();
-    const join = consumeRowJoin({
-      ...client,
-      join: () => Promise.reject(new Error(fragment)),
-    })!;
+    const join = consumeRowJoin(client)!;
     expect(page.location.hash).toBe("");
     expect(await join.preview()).toEqual(terms);
     expect(wire).toEqual([{
@@ -1810,10 +2060,89 @@ describe("Row shell browser", () => {
       address,
       arguments: { invitationId, secret },
     }]);
-    await expect(join.join()).rejects.toThrow("Invitation unavailable");
+    await join.join();
     expect(buffers[0]).toEqual(new Uint8Array(secret.length));
     await expect(join.join()).rejects.toThrow("Invitation unavailable");
     expect(page.logs).toEqual([]);
+  });
+
+  it("keeps the invitation when a preview or a join fails (SHARE-27)", async () => {
+    using page = browser(link + "#" + fragment);
+    const { client, wire } = invitations();
+    let connected = false;
+    const lost = () => Promise.reject(new Error(fragment));
+    await bootRowShell({
+      preview: (request) => connected ? client.preview(request) : lost(),
+      join: (request) => connected ? client.join(request) : lost(),
+    }, () => {
+      throw new Error("Unexpected runtime startup");
+    });
+    const [preview, join, cancel] = ["Preview invitation", "Join", "Cancel"]
+      .map((label) => joinButton(page.body, label)!);
+    const problem = () =>
+      page.body.children.some(({ textContent }) =>
+        textContent.startsWith("Invitation unavailable. ")
+      );
+
+    for (const button of [preview!, join!]) {
+      await button.onclick!({ isTrusted: true });
+      expect(problem()).toBe(true);
+      expect([preview, join, cancel].map((b) => b!.disabled)).toEqual([
+        false,
+        false,
+        false,
+      ]);
+      expect(hasPendingInvitation()).toBe(true);
+    }
+    connected = true;
+    await join!.onclick!({ isTrusted: true });
+
+    expect(wire).toEqual([{
+      address,
+      arguments: { invitationId, secret },
+    }]);
+    expect(problem()).toBe(false);
+    expect(page.session.size).toBe(0);
+    expect(hasPendingInvitation()).toBe(false);
+    expect(page.logs).toEqual([]);
+  });
+
+  it("ends the invitation when a join fails after its expiry (SHARE-27)", async () => {
+    using page = browser(link + "#" + fragment);
+    const { terms } = invitations();
+    await bootRowShell({
+      preview: () => Promise.resolve({ ...terms, expires: 500n }),
+      join: () => Promise.reject(new Error("Refused")),
+    }, () => {
+      throw new Error("Unexpected runtime startup");
+    });
+    const join = joinButton(page.body, "Join")!;
+    await joinButton(page.body, "Preview invitation")!
+      .onclick!({ isTrusted: true });
+    expect(page.session.size).toBe(1);
+    await join.onclick!({ isTrusted: true });
+    expect(page.session.size).toBe(0);
+    expect(joinButton(page.body, "Join")).toBeUndefined();
+    expect(page.body.children.map((node) => node.textContent)).toContain(
+      "Invitation ended. Ask for a new one.",
+    );
+  });
+
+  it("opens the invitation again when the browser brings the join page back", async () => {
+    // The pages of earlier cases still listen, and do so only once.
+    globalThis.dispatchEvent(new Event("pagehide"));
+    using page = browser(link + "#" + fragment);
+    globalThis.dispatchEvent(new Event("pageshow"));
+    let reloads = 0;
+    Object.assign(page.location, { reload: () => reloads++ });
+    await bootRowShell(invitations().client, () => {
+      throw new Error("Unexpected runtime startup");
+    });
+    expect(reloads).toBe(0);
+    globalThis.dispatchEvent(new Event("pagehide"));
+    globalThis.dispatchEvent(new Event("pageshow"));
+    expect(reloads).toBe(1);
+    expect(page.session.size).toBe(1);
   });
 
   it("refuses path, query, duplicate and short secrets without starting a session", () => {
@@ -2397,6 +2726,176 @@ describe("Row shell browser", () => {
         }),
       ).rejects.toThrow("authentication");
       expect(established).toBe(0);
+    }
+  });
+
+  for (const answer of ["Cancel", "Sign in"]) {
+    it(`asks about a waiting link after a failed sign-in, and overwrites its key on "${answer}"`, async () => {
+      const controls: SignInControl[] = [];
+      let shown = Promise.withResolvers<void>();
+      class SignInControl extends Control {
+        type = "";
+        files: File[] = [];
+        onchange?: () => void;
+        constructor(readonly tag = "") {
+          super();
+          controls.push(this);
+        }
+        override get isConnected() {
+          return true;
+        }
+        override setAttribute() {}
+        prepend() {}
+        focus() {}
+        closest() {
+          return this;
+        }
+        override showModal() {
+          super.showModal();
+          shown.resolve();
+        }
+      }
+      const decoded: Uint8Array[] = [];
+      const from = Uint8Array.from;
+      const location = new URL("https://shell.invalid/");
+      const restore = installGlobals({
+        location,
+        top: globalThis,
+        navigator: { userActivation: { isActive: true } },
+        history: {
+          replaceState: (_state: unknown, _title: string, url: string) =>
+            location.href = url,
+        },
+        localStorage: { getItem: () => null, setItem() {}, removeItem() {} },
+        indexedDB: recordStore(new Map()),
+        MutationObserver: class {
+          observe() {}
+          disconnect() {}
+        },
+        document: {
+          body: new SignInControl(),
+          hasFocus: () => true,
+          createElement: (tag: string) => new SignInControl(tag),
+        },
+      });
+      const dialogs = () => controls.filter((c) => c.open);
+      const press = (label: string) =>
+        controls.findLast((c) => c.tag === "button" && c.textContent === label)!
+          .onclick!({ isTrusted: true });
+      const reports: unknown[] = [];
+      const login = deviceLogin(
+        { kind: "absent" },
+        (error) => reports.push(error),
+      );
+      try {
+        const opening = Promise.withResolvers<void>();
+        const socket = Promise.withResolvers<never>();
+        let opened = 0;
+        const server: Deployment = {
+          base: new URL("https://server.invalid/"),
+          identity: new SigningKey().did,
+          channels: {
+            open() {
+              opened++;
+              opening.resolve();
+              return socket.promise;
+            },
+            refresh: () => Promise.resolve(),
+            close() {},
+          },
+        };
+        const signed = login.authenticate(
+          server,
+          () => Promise.resolve(),
+          () => Promise.resolve(),
+        );
+        await shown.promise;
+        const file = controls.find((c) => c.type === "file")!;
+        file.files = [new File([new Uint8Array(32).fill(1)], "identity.key")];
+        file.onchange!();
+        await opening.promise;
+        expect(dialogs()).toEqual([]);
+
+        shown = Promise.withResolvers();
+        const linked = new Uint8Array(32).fill(2);
+        location.hash = "k=" +
+          linked.toBase64({ alphabet: "base64url", omitPadding: true });
+        // Keeps the bytes that the page decodes from the link.
+        Uint8Array.from = function (...args: unknown[]) {
+          const bytes = Reflect.apply(from, Uint8Array, args);
+          if (typeof args[0] === "string") decoded.push(bytes);
+          return bytes;
+        } as typeof Uint8Array.from;
+        globalThis.dispatchEvent(new Event("hashchange"));
+        Uint8Array.from = from;
+        expect(decoded).toEqual([linked]);
+        expect(location.href).toBe("https://shell.invalid/");
+        expect(dialogs()).toEqual([]);
+
+        const lost = new Error("The server refused");
+        socket.reject(lost);
+        await shown.promise;
+        expect(reports).toEqual([lost]);
+        const [dialog] = dialogs();
+        const text = () => dialog.children.map((c) => c.textContent);
+        expect(text()).toContain("Sign in with linked key?");
+        expect(text()).toContain(
+          "Another sign-in link arrived while you were signing in.",
+        );
+        expect(text()).toContain(new SigningKey(linked).did);
+        expect(decoded).toEqual([linked]);
+        press(answer);
+        if (answer === "Cancel") {
+          expect(decoded).toEqual([new Uint8Array(32)]);
+          expect(text()).toContain("Sign in on this device");
+          press("Cancel");
+          await expect(signed).rejects.toThrow("Sign-in canceled");
+          expect(opened).toBe(1);
+        } else {
+          await expect(signed).rejects.toBe(lost);
+          expect(decoded).toEqual([new Uint8Array(32)]);
+          expect(opened).toBe(2);
+        }
+        expect(dialogs()).toEqual([]);
+        expect(reports).toEqual([lost]);
+      } finally {
+        Uint8Array.from = from;
+        login.dispose();
+        restore();
+      }
+    });
+  }
+
+  it("overwrites the key of a link that arrives in a frame", () => {
+    const seed = new Uint8Array(32).fill(3);
+    const from = Uint8Array.from;
+    for (const framed of [true, false]) {
+      const decoded: Uint8Array[] = [];
+      const location = new URL("https://shell.invalid/space");
+      location.hash = "k=" +
+        seed.toBase64({ alphabet: "base64url", omitPadding: true });
+      const restore = installGlobals({
+        location,
+        top: framed ? {} : globalThis,
+        history: {
+          replaceState: (_state: unknown, _title: string, url: string) =>
+            location.href = url,
+        },
+      });
+      Uint8Array.from = function (...args: unknown[]) {
+        const bytes = Reflect.apply(from, Uint8Array, args);
+        decoded.push(bytes);
+        return bytes;
+      } as typeof Uint8Array.from;
+      try {
+        const link = consumeDeviceLinkFragment();
+        expect(link.kind).toBe(framed ? "absent" : "entropy");
+        expect(decoded).toEqual([framed ? new Uint8Array(32) : seed]);
+        expect(location.href).toBe("https://shell.invalid/space");
+      } finally {
+        Uint8Array.from = from;
+        restore();
+      }
     }
   });
 

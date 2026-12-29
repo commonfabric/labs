@@ -37,7 +37,7 @@ to who wrote the value.
 | `operations.rs`, `collaborative.rs` in the same folder | `Issue`, the event of a rule; `stage_editor`, a live edit | drops | pass on; compute |
 | `exec/src/cfc/mod.rs`, `exec/src/sources/mod.rs`, `exec/src/eval/mod.rs` | `project_field`, `project_label`; `observe`; `input`, `list_input` | keeps | read |
 | `exec/src/runtime/collaborative.rs`, `exec/src/members/interface.rs` | `project_text`; row check, `reproject` | drops | read |
-| `exec/src/instances/query.rs`, `exec/src/rules/trigger.rs`, `server/src/exec_core.rs` | the row loop; `row_label`; `RowAccess::effective` | differs, own code | read |
+| `exec/src/instances/query.rs`, `server/src/exec_core.rs` | the row loop; `RowAccess::effective` | differs, own code | read |
 | `server/src/directory/application/inputs.rs` | `Reference::label`, a link to a field of another instance | drops, own code | read |
 | `exec/src/eval/query.rs` | `depend`, `share`, `observe` | limits only | observation |
 | | `guarded_parameter` | drops | pass on |
@@ -207,6 +207,96 @@ four functions for nested values.
    Convert `outbox/dialog.rs`, `client/presence.rs`, `client/local_model.rs` and
    `client/prediction.rs`. Keep `Datum::joined_label` alone. About +120, −250.
    Depends on 4. Changes 1 to 5: about +1,520, −1,670.
+
+7. **One's own words can be edited.** `attest` in
+   `exec/src/runtime/machine/state.rs` refuses three things that no label
+   requires.
+   - A field that only says `AuthoredByCurrentUser`, `RepresentsCurrentUser` or
+     `AuthoredForCurrentUser` can be filled once and never edited, because it
+     "names no writer". `Task.text` in module 02 is such a field. An edit names
+     whoever makes it. A pattern in which only the first author may edit
+     declares the writers. `exec/tests/execution/authorship.rs` expects the
+     refusal today.
+   - `RepresentsCurrentUser` in an optional field is always refused, because
+     `attest` does not look into `Some`. `passed_claims` does.
+     `patterns/showcase/oven-2-is-lying` has a workaround, which goes.
+   - An input of an instance cannot be set to a value that records its author
+     (`binding` in `server/src/directory/admin.rs`). With this change it can.
+     The caller names the label of the value itself, so the server never takes
+     an author from there. For a link to a field, the author comes from the
+     field at each read (`reference` in `application/inputs.rs`), and the label
+     that the caller names adds only limits. For a value that the caller sends,
+     the server records the author as for a write of the same session.
+     `stamp_binding`, which adds the limits of an agent, keeps the author that
+     the server recorded.
+
+   Tests: Ada corrects a task; Ben edits the same task, which then names Ben,
+   and not if the field declares Ada as its writer; the optional field, empty
+   and filled; an input that is linked to a text by Ada names Ada, also when an
+   agent links it; a value that Ben sends with a label that claims Ada as its
+   author names Ben. *A person notices:* a typing mistake can be corrected.
+   About +220, −60. Depends on change 1 of plan 13, which edits `state.rs` too.
+
+## Open question: does the existence of a row take away a certificate?
+
+A new value keeps `PolicyCertified` only if every input has it. Reading a stored
+field also observes the existence of its row, and that label names no
+certificate. If it counts as an input, nothing computed from a stored field is
+ever certified. Change 1 has to know, because it decides what is given to
+`depend`.
+
+Today it counts. `read_stored_field` (`exec/src/runtime/machine/state.rs`) gives
+the existence label to `use_read_label`, which joins it into the branch label. A
+query starts with a label without certificates (`ExecutionOrigin::Query` and
+`Machine::query`), so a list that a view makes has none either. In a handler
+that stores into a field with `RequiresIntegrity`, where `sealed`, `other`,
+`open` and the list `both` are certified:
+
+| Stored value | Result |
+| --- | --- |
+| `s.sealed`, `s.both` | stored; `copied_integrity` restores the certificate |
+| `[s.sealed]`, `s.open ? [s.sealed] : []` | refused |
+| `s.sealed + s.other`, `s.sealed.trim()` | refused |
+| `s.sealed` inside `if (s.open)` | refused |
+| `s.both.filter(...)`, `[]` | refused |
+| the same with a text that is not certified | refused |
+
+The CFC specification supports both answers:
+
+- _It counts._ Joining several observations keeps only what every one of them
+  has, and the example there includes observations of shape (§4.2.2). The
+  default transition intersects over all inputs (§8.9.3).
+- _It adds readers only._ A read of a scalar joins the observations of shape
+  into its confidentiality and may keep its integrity (§4.5.2). `taintPc` leaves
+  integrity as it is (§8.9.2). Control integrity is "not a value-label source"
+  (§3.4).
+
+The result of today conforms with either answer, because claiming too little is
+sound (§8.9.3, "Staged conformance"). The second answer lets values keep more
+certificates, so it goes through the specification first. With it, these must
+stay refused in a view and in a handler: a certified text that a condition
+without a certificate chose, a list with one text that is not certified, a list
+filtered by such a text, and a certified text joined with one.
+
+The check of an input then has to read the elements too. The specification wants
+one certificate that every label within the value has (§8.10.3,
+`collectConsumedLabelsOverlapping`). `meets_requirements`
+(`exec/src/cfc/parts.rs`) reads the label of the list alone, and a list that a
+view makes does not have the labels of its elements in its own
+(`machine/collections.rs`). Today the label of the query hides this. With the
+second answer and a certified `open`, `s.open ? [s.plain] : []` would pass
+although `plain` has no certificate.
+
+An empty list belongs to the same question. A list that is computed from
+certified texts and turns out empty has no element whose certificate could
+count. Today it has none, so a reader that requires the certificate does not get
+it. That conforms: joining no labels gives no integrity (`intersectAtoms`,
+§8.9.2), and the check needs a certificate on the list itself (§8.10.3). The
+weakest link (§5.5.3) does not say what holds for no inputs. Decide whether an
+empty list takes the certificate that all its sources share.
+
+The tests in `server/tests/support/part_requirements.rs` show what a view gives
+today. The question is only which certified values are held back.
 
 ## Stored data and running clients
 

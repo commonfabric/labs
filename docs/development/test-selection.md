@@ -131,7 +131,8 @@ the crates it builds and those they depend on by path, and the size budget and
 the ABI's two builds by the lockfile and the toolchain too. Two tests of the
 pattern language start the compiler: `compare.test.ts` compares what it refuses
 with a record, and `table-parity.test.ts` compares its table with the
-declarations. A change to the compiler's crates, or to another file that
+declarations, and the verifier's component names with those that the browser
+has. A change to the compiler's crates, or to another file that
 `native.ts` names for the test, reaches them as well. Beyond what a change
 reaches, each is chosen by its history, like any other test. A package's own
 unit suite leaves out the files `native.ts` claims, so a member whose tests all

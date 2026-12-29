@@ -1,6 +1,8 @@
 //! Executes one authenticated step against the preceding committed snapshot.
 
 use super::*;
+#[cfg(test)]
+use commonfabric_core_exec::runtime::{Destination, WritePolicy};
 use commonfabric_core_exec::{
     Refusal,
     cfc::{self, Session, resolve_readers},
@@ -9,13 +11,16 @@ use commonfabric_core_exec::{
     eval::{self, EventOrigin, OutputRow, QueryBindings},
     firing::Outcome,
     runtime::{
-        Change, Destination, WritePolicy, apply_rows,
+        Change, apply_rows,
         collaborative::{Address, TextWrite, durable},
     },
 };
 use commonfabric_core_ir::identity::Id;
 use commonfabric_core_kernel::{Clearance, Label};
-use commonfabric_core_server::exec_core::composition::Frame;
+use commonfabric_core_server::{
+    directory,
+    exec_core::composition::{Frame, ReferenceSite, SpaceAccess},
+};
 use commonfabric_core_store::{
     binding,
     events::{Admission, EventTarget},
@@ -370,52 +375,6 @@ fn principal_bindings(
     Ok(bindings)
 }
 
-fn integrity_floor(
-    expr: &IntegrityExpr,
-    viewer: &str,
-) -> Option<Vec<commonfabric_core_kernel::IntegrityPattern>> {
-    use commonfabric_core_kernel::IntegrityPattern;
-    match expr {
-        IntegrityExpr::All { terms } => {
-            let mut result = vec![];
-            for term in terms {
-                result.extend(integrity_floor(term, viewer)?);
-            }
-            Some(result)
-        }
-        IntegrityExpr::Atom { atom } if atom.guards.is_empty() && atom.evidence.is_empty() => {
-            let [arg] = atom.parameters.as_slice() else {
-                return None;
-            };
-            let subject = || match arg {
-                AtomParameter::Principal { value } => String::from_utf16(&value.to_utf16()).ok(),
-                AtomParameter::Context {
-                    value: ContextValue::Principal,
-                } => Some(viewer.to_owned()),
-                _ => None,
-            };
-            Some(vec![match atom.kind {
-                atom_kind::AUTHORED_BY => IntegrityPattern::AuthoredBy {
-                    sender: Some(subject()?),
-                    message_id: None,
-                },
-                atom_kind::AUTHORED_FOR => IntegrityPattern::AuthoredFor {
-                    principal: subject()?,
-                },
-                atom_kind::REPRESENTS_PRINCIPAL => IntegrityPattern::RepresentsPrincipal {
-                    subject: subject()?,
-                },
-                atom_kind::POLICY_CERTIFIED => IntegrityPattern::PolicyCertified {
-                    policy_id: Some(arg.nonempty_text()?),
-                    enforcer: None,
-                },
-                _ => return None,
-            }])
-        }
-        _ => None,
-    }
-}
-
 fn text_field(lineage: LineageId, (row, column): &Address) -> Field {
     Field {
         relation: RelationKey {
@@ -485,6 +444,7 @@ fn restore_text(
                         let shape = classes.dictionary().resolve(label).map_err(|_| invalid())?;
                         dictionary.intern(shape.clone()).map_err(|_| invalid())
                     },
+                    true,
                 )?;
             }
             Ok(())
@@ -499,7 +459,6 @@ impl Runner<'_> {
             self.actors[self.session_principals[actor]]
                 .session
                 .principal,
-            true,
         )
     }
 
@@ -611,12 +570,12 @@ impl Runner<'_> {
             0,
         );
         let declaration = source.declaration(source.source.plans.len() - 1)?;
-        let role = self.role(actor).ok_or("missing role")?;
-        let site = commonfabric_core_server::exec_core::composition::ReferenceSite {
+        let access = SpaceAccess::new(self.role(actor), false).ok_or("missing role")?;
+        let site = ReferenceSite {
             selected: None,
             handle: id,
             interface,
-            role,
+            access,
             audience: self.labels.public(),
             path: Default::default(),
         };
@@ -662,7 +621,12 @@ impl Runner<'_> {
                         } else {
                             row.owner == owner(instance.id, who, def.scope)
                         };
-                        if belongs && row.partition == partition(def.scope, partition_id) {
+                        // An answer that one person may read is in the
+                        // partition of that person, whatever its scope.
+                        let answers = plan.reply(RuleId(relation.0)).is_some();
+                        let of_reader = answers && row.partition == partition_id;
+                        let loaded = row.partition == partition(def.scope, partition_id);
+                        if belongs && (loaded || of_reader) {
                             rows.push(client::ConfirmedRow {
                                 relation,
                                 row: row.into(),
@@ -715,8 +679,8 @@ impl Runner<'_> {
             if declaration.integrity != IntegrityExpr::None {
                 policy.floors.insert(
                     id,
-                    integrity_floor(&declaration.integrity, &browser.principal)
-                        .ok_or("unsupported integrity floor")?,
+                    cfc::integrity_floor(&declaration.integrity, &browser.principal)
+                        .map_err(|_| "unsupported integrity floor")?,
                 );
             }
         }
@@ -745,18 +709,23 @@ impl Runner<'_> {
             for (field, &col) in &names[&ScopeName::Field(r)] {
                 let column = FieldId(col);
                 let data = &def.fields[&column];
-                for kind in ["state", "input"] {
-                    let input =
-                        InputId(names[&ScopeName::Export][&format!("{kind}:{root}.{field}")]);
+                let [state, input] = ["state", "input"].map(|kind| {
+                    InputId(names[&ScopeName::Export][&format!("{kind}:{root}.{field}")])
+                });
+                // A wish that the test does not give stays open, as on a server.
+                let wished = |id| plan.inputs.get(id).is_some_and(|i| i.wish.is_some());
+                if !inputs.contains_key(&input) && [&state, &input].into_iter().any(wished) {
+                    continue;
+                }
+                for id in [state, input] {
                     policy.inputs.insert(
-                        input,
+                        id,
                         FieldUse {
                             relation,
                             field: column,
                         },
                     );
                 }
-                let input = InputId(names[&ScopeName::Export][&format!("input:{root}.{field}")]);
                 if let Some(binding) = inputs.get(&input) {
                     match &binding.source {
                         Source::Value(v) => {
@@ -804,8 +773,11 @@ impl Runner<'_> {
         let mut world = client::materialize(&policy, &plan, rows, &mut self.labels, &classes)
             .map_err(|e| format!("policy resolution: {e:?}"))?;
         world.issue_instance = Some(Id::from_bytes(instance.id));
-        commonfabric_core_server::directory::attach(&plan, &policy, &mut world)
-            .ok_or("invalid collection input")?;
+        // Nothing in a test offers a value to a wish.
+        world.wishes.reset(space);
+        world.wishes.no_root(space);
+        world.wishes.no_root(session.home_space());
+        directory::attach(&plan, &policy, &mut world).ok_or("invalid collection input")?;
         restore_text(&self.store, &plan, &mut world, &mut self.labels, &durable)?;
         for (key, SessionRow { row, order, .. }) in
             instance.sessions.get(&actor).into_iter().flatten()
@@ -885,7 +857,7 @@ impl Runner<'_> {
     }
 
     fn check_readable(&self, actor: usize) -> Result<()> {
-        if !space::admits_message(self.role(actor), space::SpaceMessageKind::Read, true) {
+        if !space::admits_message(self.role(actor), space::SpaceMessageKind::Read) {
             return Err("read refused: not-found".into());
         }
         Ok(())
@@ -1514,6 +1486,10 @@ impl Runner<'_> {
             Cause::Verb => Some(self.labels.public()),
             Cause::Reviewed(_) | Cause::Rule(_) => None,
         };
+        let from_view = matches!(
+            &cause,
+            Cause::Page | Cause::Reviewed(gesture::Surface::Template { .. })
+        );
         let (review, firing) = match cause {
             Cause::Page | Cause::Verb => (None, None),
             Cause::Reviewed(review) => (Some(review), None),
@@ -1531,7 +1507,7 @@ impl Runner<'_> {
                 .contains(&handler)
                 .then_some(space::Role::Sender)
         };
-        if !space::admit_sender_verb(role, declared, true) {
+        if !space::admit_sender_verb(role, declared) {
             let required = declared.unwrap_or(space::Role::Writer);
             return Ok(refused(ReasonClass::missing_role(Some(role), required)));
         }
@@ -1589,13 +1565,9 @@ impl Runner<'_> {
         let plan = instance.plan.verified();
         Frame::prepare_creations(&plan, &mut snap.world, &mut self.labels).map_err(debug)?;
         for id in plan.effects.keys() {
-            snap.world.destinations.insert(
-                Destination::Effect(*id),
-                WritePolicy {
-                    ceiling: self.labels.public(),
-                    integrity: None,
-                },
-            );
+            snap.world
+                .services
+                .insert(*id, commonfabric_core_kernel::Recipient::Service);
         }
         let principal = self.actors[self.session_principals[actor]]
             .session
@@ -1660,6 +1632,7 @@ impl Runner<'_> {
                 session_values: Default::default(),
                 created_at: self.time as f64,
                 owning_row: None,
+                provenance: Default::default(),
                 arguments: fields.clone(),
                 dependencies: vec![],
             })
@@ -1770,11 +1743,21 @@ impl Runner<'_> {
             plan.rules[&firing.rule].budget.fuel
         } else {
             eval.origin = EventOrigin::Session;
+            eval.from_view = from_view;
             FUEL
         };
         let mut args = vec![arg];
         for &input in definition.state.values() {
-            args.push(eval.input(input, &mut self.labels).map_err(debug)?);
+            let value = eval.input(input, &mut self.labels);
+            // A value that the test gives fails for another reason.
+            if value.is_err()
+                && !snap.world.inputs.contains_key(&input)
+                && let Some(refusal) = eval.wish_refusal(input)
+            {
+                self.store.0.admission_mut().release(&admission);
+                return Ok(refusal);
+            }
+            args.push(value.map_err(debug)?);
         }
         let mut cause = None;
         let mut returned = None;
@@ -1817,41 +1800,6 @@ impl Runner<'_> {
                 (vec![], d)
             }
         };
-        if role == space::Role::Sender {
-            let owners = self.actors.iter().filter(|a| {
-                space::role(self.store.members(), a.session.principal, true)
-                    == Some(space::Role::Owner)
-            });
-            let mut owners_clearance = std::collections::HashMap::new();
-            for a in owners {
-                let browser = client::BrowserSession {
-                    id: vec![],
-                    principal: a.key.did().to_string(),
-                };
-                owners_clearance.insert(
-                    a.session.principal,
-                    client::BrowserPolicy::default()
-                        .session(&browser, self.time / 1000, &self.labels)
-                        .map_err(debug)?
-                        .0,
-                );
-            }
-            for change in &changes {
-                let label = self.labels.resolve(&change.label).map_err(debug)?;
-                if space::check_sender_write_owner_readable(
-                    role,
-                    label,
-                    owners_clearance.keys().copied(),
-                    |id, l| owners_clearance[&id].clearance().allows(l),
-                )
-                .is_err()
-                {
-                    disposition = refused(ReasonClass::Policy);
-                    changes.clear();
-                    break;
-                }
-            }
-        }
         let mut creations = changes
             .iter()
             .filter(|e| matches!(e.change, Change::CreateInstance { .. }));
@@ -1941,7 +1889,8 @@ impl Runner<'_> {
                             return Ok(refused(reason));
                         }
                     };
-                    sends.push((*id, bytes, label, staged.label.clone()));
+                    let label = self.labels.join_ids(&label, &staged.label).map_err(debug)?;
+                    sends.push((*id, bytes, label));
                     continue;
                 }
                 Change::Enqueue(id, payload) => {
@@ -1950,7 +1899,11 @@ impl Runner<'_> {
                         &mut self.labels,
                     )
                     .ok_or("invalid fetch payload")?;
-                    sends.push((*id, req.bytes, req.label, staged.label.clone()));
+                    let label = self
+                        .labels
+                        .join_ids(&req.label, &staged.label)
+                        .map_err(debug)?;
+                    sends.push((*id, req.bytes, label));
                     continue;
                 }
                 _ => return Err("unsupported non-row handler effect".into()),
@@ -1985,17 +1938,16 @@ impl Runner<'_> {
                 .map_err(debug)
         };
         let mut requests = vec![];
-        for (id, bytes, label, branch) in sends {
+        for (id, bytes, label) in sends {
             let effect = &plan.effects[&id];
             let sink_id = content_hash(text(&effect.sink).as_bytes());
             requests.push(commonfabric_core_exec::outbox::OutboxRequest {
                 sink_id,
+                person: principal,
                 site: commonfabric_core_ir::identity::SiteId(content_hash(&id.0.to_le_bytes())),
                 ordinal: requests.len() as u64,
                 payload_bytes: bytes,
                 request_label: class(&label)?,
-                branch_label: class(&branch)?,
-                grant: effects::grant(sink_id, principal),
                 expires_at_ms: i64::MAX,
                 response_target: EventTarget {
                     instance: instance.id,
@@ -2009,6 +1961,7 @@ impl Runner<'_> {
         let public = self.public;
         let event = admission.queue(plan.hash().0, arguments, evidence, self.time, random);
         let mut edits = vec![];
+        let wished = directory::wish_columns(&plan, Some(&instance.source.lock));
         for key in touched {
             let rel = RelationKey {
                 lineage: plan.header.lineage,
@@ -2049,7 +2002,7 @@ impl Runner<'_> {
                     link: public,
                     integrity: public,
                 };
-                let stored = binding::Row {
+                let mut stored = binding::Row {
                     id,
                     partition: part,
                     owner: owner(instance.id, principal.0, def.scope),
@@ -2063,6 +2016,10 @@ impl Runner<'_> {
                     reference_labels: Map::new(),
                     visibility: Default::default(),
                 };
+                let relation = key.relation;
+                directory::label_absent(def, &mut stored, |field| {
+                    wished.contains(&FieldUse { relation, field })
+                });
                 records.push((rel, stored));
                 continue;
             }
@@ -2136,6 +2093,7 @@ impl Runner<'_> {
             });
         }
         let receipt = Receipt {
+            not_kept: vec![],
             observation: None,
             event: None,
             request: None,
@@ -2181,7 +2139,6 @@ impl Runner<'_> {
         let mut pending = Some(overlay);
         let report = commonfabric_core_exec::outbox::OutboxCheck {
             sinks: &self.effects.sinks,
-            subject: effects::did,
         }
         .submit(
             &mut sequencer,
@@ -2353,7 +2310,10 @@ export const add = test("create a row", t => {
         ceiling: public.clone(),
         integrity: None,
     };
+    let time = reference::Value::Time(super::START / 1000);
+    let time = reference::Datum::new(time, public.clone());
     let oracle = reference::World {
+        context: [(ContextValue::Time, time)].into(),
         destinations: [
             (reference::Destination::Membership(items), write.clone()),
             (reference::Destination::Field(items, titles), write),
@@ -2551,7 +2511,10 @@ export const add = test("create a card", t => {
         inputs: snap.world.inputs.clone(),
         ..Default::default()
     };
+    let time = reference::Value::Time(super::START / 1000);
+    let time = reference::Datum::new(time, public.clone());
     let oracle = reference::World {
+        context: [(ContextValue::Time, time)].into(),
         destinations: [
             reference::Destination::Membership(cards),
             reference::Destination::Field(cards, card),

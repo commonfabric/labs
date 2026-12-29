@@ -1,4 +1,5 @@
 import type { UploadedFile } from "../protocol/blob.ts";
+import type { PatternStep } from "../protocol/collaborative.ts";
 import type { Reason } from "../protocol/outcome.ts";
 import type { HoleId, TemplateKey } from "./ir.ts";
 
@@ -21,7 +22,7 @@ export type ListKey = string | number | bigint;
 
 /** The destination of a mount. List items are staged until `ListInsert`. */
 export type MountParent =
-  | { readonly kind: "root" }
+  | { readonly kind: "root"; readonly subId: number }
   | {
     readonly kind: "region";
     readonly instance: InstanceRef;
@@ -30,6 +31,7 @@ export type MountParent =
   | { readonly kind: "list-item"; readonly list: ListRef }
   | {
     readonly kind: "slot";
+    readonly step?: PatternStep;
     readonly instance: InstanceRef;
     readonly slot: number;
   };
@@ -41,12 +43,6 @@ export type Change =
     readonly instance: InstanceId;
     readonly templateKey: TemplateKey;
     readonly parent: MountParent;
-  }
-  | {
-    readonly kind: "SlotError";
-    readonly instance: InstanceRef;
-    readonly slot: number;
-    readonly reason: "error";
   }
   | {
     /** Says why the list has no items, or that it has items again. */
@@ -99,6 +95,8 @@ export type Change =
   }
   | {
     readonly kind: "Refused";
+    /** The affected view when the core withholds its drawing. */
+    readonly subId?: number;
     readonly event: unknown;
     readonly reason: Reason;
   }
@@ -116,6 +114,9 @@ export type EventValue =
 
 /** The declared handles and payload of one template event. */
 export interface RenderEvent {
+  /** The subscription that drew this binding. */
+  readonly subId: number;
+
   readonly instance: InstanceRef;
   readonly bindingIndex: number;
   readonly eventType: string;
