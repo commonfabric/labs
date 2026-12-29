@@ -2174,7 +2174,6 @@ mod tests {
             (7, 2, &[]),
             (0, 3, &[]),
             (7, 4, &[0; 8]),
-            (7, 8, &[]),
         ] {
             let reply = core.deliver(&refused_request(sub, code, detail));
             assert_eq!(reply[5], 1, "subscription {sub}, reason {code}");
@@ -2183,6 +2182,8 @@ mod tests {
         missing[22..26].fill(0);
         assert_eq!(core.deliver(&missing)[5], 1);
         assert_eq!(core.deliver(&refused_request(7, 5, &[]))[5], 0);
+        // A reason that this build does not know is whole without a detail.
+        assert_eq!(Core::default().deliver(&refused_request(7, 8, &[]))[5], 0);
     }
 
     #[test]
