@@ -3687,9 +3687,90 @@ export const Page = pattern((s:PatternState<State>)=>({
                 }
             }
         }
+        // The second person reads for the first one, whose grant can have a limit. The
+        // page of the root is refused if it reads a row beyond that. A wish for a
+        // field reads it like one whose row was removed.
+        for limited in [true, false] {
+            let limit = limited.then(|| vec![key(2).did().clone()]);
+            let grant = super::observations::read_grant_to(2, &[10], limit);
+            let texts = if limited { absent } else { known };
+            for kind in [ClientKind::Row, socket::browser()] {
+                let url = format!("ws://{}/ws", server.addr);
+                let (mut tab, _) =
+                    socket::open_with_reader(url, 2, kind.clone(), Some(&grant)).await;
+                for ((app, lock), text) in [(root, &card), (app, &wish)].into_iter().zip(texts) {
+                    // Only a browser gets the texts that it draws itself.
+                    if app == root && kind == ClientKind::Row {
+                        continue;
+                    }
+                    let view = lock.views.active["entry#Page.[UI]"];
+                    let shown = open_view(&mut tab, subscription(app.0, app.1, view)).await;
+                    if app == root && limited && !removed {
+                        assert!(matches!(shown, ServerMessage::Refusal(_)), "{shown:?}");
+                    } else {
+                        shows(shown, text);
+                    }
+                }
+            }
+        }
         server.stop().await;
     }
     assert_eq!(answers[..2], answers[2..]);
+}
+
+/// DATA-15. A page elsewhere wishes for a field of its reader's home.
+#[tokio::test]
+async fn a_wish_reads_a_field_of_a_home_whose_row_was_removed_as_absent() {
+    let source = r#"
+import {handler,pattern,type Default,type PatternState,UI} from "@commonfabric/pattern-language";
+interface Note {text:string}
+type State = {notes:Default<Note[],[]>; chosen?:Note};
+const write = handler<{},State>((_,s)=>{
+    const first = s.notes.at(0);
+    if (first !== undefined) { s.notes.remove(first); return; }
+    s.notes.push({text:"written"}); s.chosen = s.notes.at(0);
+});
+export const Page = pattern((s:PatternState<State>)=>({
+    title:s.chosen === undefined ? "no note" : s.chosen.text, write:write(s), [UI]: <p>root</p>
+}));
+"#;
+    let modules = [("main.tsx", source)];
+    for way in ["set up", "installed", "designated"] {
+        let dir = tempfile::tempdir().unwrap();
+        let server = Server::start(dir.path(), 99).await;
+        let none = |_: &PlanLock| Default::default();
+        let home = if way == "designated" {
+            let mut owner = server.connect(1).await;
+            let mut space = genesis(1, 1, 7);
+            space.genesis.root = Some(commonfabric_core_ir::plan::LineageId([42; 32]));
+            space.genesis.sign(&key(1)).unwrap();
+            let target = (id(1), create(&mut owner, &space).await);
+            let card = save_as(&mut owner, target, source, 1, true).await;
+            let root = instance(&mut owner, target, &card, 2, &[]).await;
+            designate(&mut owner, root).await;
+            root
+        } else {
+            let (frame, _, space) = if way == "set up" {
+                set_up_home(&server, &modules, none).await
+            } else {
+                install_instance(&server, 1, "main.tsx", &modules, none, true).await
+            };
+            let Value::Bytes(root) = result(&frame) else {
+                panic!("{frame:?}")
+            };
+            (space.0, root.as_slice().try_into().unwrap())
+        };
+        let (mut owner, target) = setup(&server).await;
+        let page = SPACE_WISH.replace(r#""space""#, r#""home""#);
+        let page = pattern(&mut owner, target, &page, 4).await;
+        let app = instance(&mut owner, target, &page, 5, &[]).await;
+        shows(open(&server, 1, app, &page).await, "no note");
+        for (nonce, text) in [(6, "written"), (7, "no note")] {
+            invoke_unit(&mut owner, home, "write", nonce).await;
+            shows(open(&server, 1, app, &page).await, text);
+        }
+        server.stop().await;
+    }
 }
 
 /// The handler gets the whole state, so its call carries the wish.

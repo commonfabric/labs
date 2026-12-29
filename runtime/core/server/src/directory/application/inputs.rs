@@ -1572,7 +1572,7 @@ fn collection_input(
 
 /// The lists that an instance with these bindings reads from another one. It reads the
 /// bindings only where the plan has an input for a list.
-pub(super) fn lent_lists(
+pub(crate) fn lent_lists(
     plan: &ExecutablePlan,
     bindings: impl FnOnce() -> commonfabric_core_store::binding::Result<BTreeMap<InputId, Binding>>,
 ) -> Vec<RelationId> {

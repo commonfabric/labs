@@ -1,7 +1,11 @@
 //! References whose row was removed read as absent (DATA-15).
 
 use super::{ConfirmedRow, TabValues};
-use crate::{Datum, Reference, Refusal, RowKey, Value, World, eval::Evaluator, runtime::RowTable};
+use crate::{
+    Datum, Reference, Refusal, RowKey, Value, World,
+    eval::Evaluator,
+    runtime::{RowTable, Versioned},
+};
 use commonfabric_core_ir::plan::{
     ExecutablePlan, FieldId, FieldType, FieldUse, RefKind, RelationId, Scope, TypeDef, TypeId,
 };
@@ -23,22 +27,34 @@ pub fn mark_gone<E>(
     let Some(definition) = plan.relations.get(&entry.relation) else {
         return Ok(());
     };
+    let mut mark = |row_type, value: &mut Stored| {
+        if let Stored::Ref(id) = *value
+            && gone(row_type, &id)?
+        {
+            *value = Stored::Opaque(id.to_vec());
+        }
+        Ok(())
+    };
     for (id, value) in entry.row.fields.iter_mut() {
         if let Some(field) = definition.fields.get(&FieldId(*id)) {
-            mark(plan, field.ty.ty, value, &mut gone)?;
+            references(plan, field.ty.ty, value, &mut mark)?;
         }
     }
     Ok(())
 }
 
-fn mark<E>(
+/// Visits each value whose type is a reference to a row or to a field of one, with
+/// the type of the row. A value of another type can have the same bytes as a mark.
+fn references<E>(
     plan: &ExecutablePlan,
     ty: TypeId,
     value: &mut Stored,
-    gone: &mut impl FnMut(TypeId, &[u8; 32]) -> Result<bool, E>,
+    visit: &mut impl FnMut(TypeId, &mut Stored) -> Result<(), E>,
 ) -> Result<(), E> {
     match (plan.types.get(ty.0 as usize), value) {
-        (Some(TypeDef::Optional { value: ty }), value) => return mark(plan, *ty, value, gone),
+        (Some(TypeDef::Optional { value: ty }), value) => {
+            return references(plan, *ty, value, visit);
+        }
         (
             Some(TypeDef::Reference {
                 kind:
@@ -47,28 +63,22 @@ fn mark<E>(
                     | RefKind::FieldRef { row_type, .. },
             }),
             value,
-        ) => {
-            if let Stored::Ref(id) = *value
-                && gone(*row_type, &id)?
-            {
-                *value = Stored::Opaque(id.to_vec());
-            }
-        }
+        ) => return visit(*row_type, value),
         (Some(TypeDef::Array { element }), Stored::Array(items)) => {
             for item in items.iter_mut().flatten() {
-                mark(plan, *element, item, gone)?;
+                references(plan, *element, item, visit)?;
             }
         }
         (Some(TypeDef::Record { fields }), Stored::Record(values)) => {
             for (id, value) in values.iter_mut() {
                 if let Some(field) = fields.get(id) {
-                    mark(plan, field.ty, value, gone)?;
+                    references(plan, field.ty, value, visit)?;
                 }
             }
         }
         (Some(TypeDef::Union { cases }), Stored::Union(tag, Some(payload))) => {
             if let Some(ty) = cases.get(tag) {
-                mark(plan, *ty, payload, gone)?;
+                references(plan, *ty, payload, visit)?;
             }
         }
         _ => {}
@@ -76,23 +86,37 @@ fn mark<E>(
     Ok(())
 }
 
-/// Adds the rows of a stored value that `mark_gone` marked.
-pub(super) fn marked(value: &Stored, found: &mut Vec<Vec<u8>>) {
-    match value {
-        Stored::Opaque(id) => found.push(id.clone()),
-        Stored::Array(items) => {
-            for item in items.iter().flatten() {
-                marked(item, found);
+/// Adds the rows that a stored value names to `marked` if `mark_gone` marked them,
+/// and else takes them out of `gone`, because the host sends the value again if the
+/// reader has the row again.
+pub(super) fn marked(
+    plan: &ExecutablePlan,
+    ty: TypeId,
+    value: &mut Stored,
+    marked: &mut BTreeSet<[u8; 32]>,
+    gone: &mut Versioned<RowTable<()>>,
+) -> Result<(), Refusal> {
+    references(plan, ty, value, &mut |row_type, value| {
+        match value {
+            Stored::Opaque(id) => {
+                let id = id
+                    .as_slice()
+                    .try_into()
+                    .map_err(|_| Refusal::InvalidInput)?;
+                marked.insert(id);
             }
-        }
-        Stored::Record(values) => {
-            for value in values.values() {
-                marked(value, found);
+            Stored::Ref(id) if !gone.is_empty() => {
+                let relation = relation(plan, row_type).ok_or(Refusal::InvalidInput)?;
+                let id = commonfabric_core_ir::identity::Id::from_bytes(*id);
+                let key = RowKey { relation, id };
+                if gone.contains_key(&key) {
+                    gone.remove(&key);
+                }
             }
+            _ => {}
         }
-        Stored::Union(_, Some(payload)) => marked(payload, found),
-        _ => {}
-    }
+        Ok(())
+    })
 }
 
 /// Whether a field of a tab can name a row of a list, such as the one that a person

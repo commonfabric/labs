@@ -2497,8 +2497,17 @@ impl Execution<'_> {
             let mut readers = restricted.iter();
             readers.try_for_each(|(&relation, readers)| readers.restrict(relation, world, labels))
         };
-        let person = delegated.unwrap_or(actor);
-        let knows = crate::exec_core::Knows::new(plan, &policy, person, &store);
+        let mut reads = policy.clone();
+        let facts = delegated.map(|p| commonfabric_core_kernel::Atom::User(did(&p.0)));
+        reads.access.facts.extend(facts);
+        // A read of the root has the labels of `classes` below.
+        let class = |id| {
+            let shape = cursor::resolved_class(&store, id).ok_or("Missing class")?;
+            let label = bindings::portable(shape).ok_or("Missing label")?;
+            let admitted = !root_read || admits(&store, shape, &label);
+            Ok(if admitted { label } else { nobody() })
+        };
+        let knows = crate::exec_core::Knows::with_classes(plan, &reads, actor, Box::new(class));
         let knows = if restricted.is_empty() {
             knows
         } else {

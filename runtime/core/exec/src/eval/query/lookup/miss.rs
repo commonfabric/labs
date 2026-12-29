@@ -168,6 +168,9 @@ impl<'a> Walk<'a, '_> {
     fn read(&mut self, key: &RowKey) -> Option<Option<&'a crate::Row>> {
         if self.plan.relations.get(&key.relation)?.scope != Scope::PerSpace
             || self.world.omitted.contains_key(key)
+            // The rows can still have one that this reader does not have. A row that
+            // names it comes again when that changes.
+            || self.world.gone.contains_key(key)
         {
             return None;
         }
