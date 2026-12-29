@@ -768,8 +768,18 @@ impl Signed {
         {
             let reserved = e.target.instance == space_instance;
             check(!reserved || e.sealed_burst.is_none())?;
-            if matches!(e.authority, Authority::Space(_)) {
-                check(reserved && e.plan_hash == space_plan)?
+            if let Authority::Space(signed) = &e.authority {
+                let id = self
+                    .space
+                    .as_slice()
+                    .try_into()
+                    .map_err(|_| Error::Encoding)?;
+                check(
+                    reserved
+                        && e.plan_hash == space_plan
+                        && signed.act.space == identity::did_from_public_key(id).digest()
+                        && signed.act.verb == e.target.handler,
+                )?;
             }
         }
         let payload = self.payload(verifier.anchor, seal_target, identity::sha256)?;

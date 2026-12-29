@@ -231,6 +231,20 @@ describe("Session interactions", () => {
         ),
       ).toBe(false);
       if (msg.kind === "event" && msg.authority.kind === "space") {
+        const destination = msg.authority.act.space.slice();
+        destination[0] ^= 1;
+        const other = codec.sign(
+          {
+            ...msg,
+            authority: {
+              ...msg.authority,
+              act: { ...msg.authority.act, space: destination },
+            },
+          },
+          anchor,
+          new SigningKey(hex(vectors.seed)),
+        );
+        expect(codec.verify(other, session, key, space)).toBe(false);
         expect(
           codec.verify(msg, session, key, {
             ...space,

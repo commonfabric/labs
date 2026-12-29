@@ -864,7 +864,7 @@ impl Live {
     > {
         use crate::protocol::ReasonClass;
         use commonfabric_core_exec::space_instance::ActEvidence;
-        use commonfabric_core_identity::{did_from_public_key, space_digest};
+        use commonfabric_core_identity::space_digest;
         use commonfabric_core_protocol::interaction::{Action, Authority, Body, Signed};
         let invalid = ReasonClass::Evidence;
         let envelope =
@@ -886,9 +886,7 @@ impl Live {
             || e.arguments != message.arguments
             || message.handler != e.target.handler
             || peer.session.principal != peer.verified.access_principal()
-            || did_from_public_key(envelope.space.as_slice().try_into().map_err(|_| invalid)?)
-                .digest()
-                != space_id
+            || signed.act.space != space_id
         {
             return Err(invalid.into());
         }
@@ -908,7 +906,7 @@ impl Live {
             )
             .map_err(|_| invalid)?;
         let expires = i64::try_from(signed.until_ms).map_err(|_| invalid)?;
-        if time > expires || signed.act.space != space_id || signed.act.verb != message.handler {
+        if time > expires {
             return Err(invalid.into());
         }
         let payload = envelope

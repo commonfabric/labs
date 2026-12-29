@@ -904,6 +904,9 @@ export function verify(
     if (
       i.authority.kind === "space" &&
       (!reserved || !same(space.planHash, i.planHash) ||
+        i.spaceId.length !== PUBLIC_KEY_LENGTH ||
+        i.authority.act.space.length !== 32 ||
+        didFromPublicKey(i.spaceId) !== didFromDigest(i.authority.act.space) ||
         i.authority.act.verb !== i.target.handler ||
         i.authority.untilMs !== i.createdAtMs + 86_400_000n)
     ) return false;

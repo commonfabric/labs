@@ -203,6 +203,25 @@ fn c1_interactions() {
                 );
                 if c["name"] == "space" {
                     assert!(msg.verify(&verifier, key, [1; 32], [3; 32], None).is_err());
+                    let mut other = msg.clone();
+                    let Body::Invoke(Invocation {
+                        action: Action::Event(event),
+                        ..
+                    }) = &mut other.body
+                    else {
+                        panic!("expected a space event");
+                    };
+                    let Authority::Space(act) = &mut event.authority else {
+                        panic!("expected a signed act");
+                    };
+                    act.act.space[0] ^= 1;
+                    let payload = other.payload(anchor, None, sha256).unwrap();
+                    other.signature = signer.try_sign_cose(&payload).unwrap().to_vec();
+                    assert!(
+                        other
+                            .verify(&verifier, key, [0; 32], [3; 32], None)
+                            .is_err()
+                    );
                 }
                 let mut changed = msg.clone();
                 changed.signature[0] ^= 1;
