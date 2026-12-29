@@ -292,7 +292,6 @@ impl Live {
             || !overlay.outbox.is_empty()
             || !overlay.rule_firings.is_empty()
             || effects.progress.is_some()
-            || effects.issue_failure.is_some()
             || effects.issue_result.is_some()
             || !self.application.busy_sources.borrow().is_empty()
             || overlay.upserts.iter().any(|(key, row)| {
@@ -385,7 +384,7 @@ impl Live {
         settings: &CreationPolicy,
         preview: bool,
         prefix: &Prefix,
-    ) -> Result<(QueuedEvent, EventOverlay, FieldId), ReasonClass> {
+    ) -> Result<(QueuedEvent, EventOverlay, FieldId), Unprepared> {
         let (instance, installed, handler, role) = self
             .authorize(peer, m, None)
             .map_err(|_| ReasonClass::Invalid)?;
@@ -430,7 +429,7 @@ impl Live {
             || self.application.effects.harness_target(instance).is_some()
             || self.application.supplied.contains(installed.hash)
         {
-            return Err(ReasonClass::Invalid);
+            return Err(ReasonClass::Invalid.into());
         }
         if !installed
             .checked()
@@ -438,7 +437,7 @@ impl Live {
             .verified()
             .speculative_setter(handler)
         {
-            return Err(ReasonClass::Invalid);
+            return Err(ReasonClass::Invalid.into());
         }
         let message = self.resolve_arguments(peer, m, &installed, handler, installed.hash)?;
         let time = now();
@@ -448,7 +447,7 @@ impl Live {
                     commonfabric_core_store::events::AdmissionConfig::default().retry_window_ms,
                 ) as f64
         {
-            return Err(ReasonClass::Invalid);
+            return Err(ReasonClass::Invalid.into());
         }
         let queued = QueuedEvent {
             ingress: 0,
@@ -485,12 +484,19 @@ impl Live {
         .map_err(|_| ReasonClass::Unavailable)?;
         // A source in use can withhold a value, or make the handler fail.
         if !self.application.busy_sources.borrow().is_empty() {
-            return Err(ReasonClass::Unavailable);
+            return Err(ReasonClass::Unavailable.into());
         }
-        let (overlay, requests, effects) = prepared.map_err(|reason| reason.class())?;
+        let (overlay, requests, effects) = prepared?;
+        if let EventOutcome::Invocation {
+            receipt,
+            applied: false,
+        } = &overlay.commit_decision
+        {
+            return Err(Unprepared::Answer(receipt.disposition.clone()));
+        }
         let field = setter_field(plan, handler).ok_or(ReasonClass::Invalid)?;
         let [(key, row)] = overlay.upserts.as_slice() else {
-            return Err(ReasonClass::Invalid);
+            return Err(ReasonClass::Invalid.into());
         };
         let prior = if plan.interface.reviewed_writers.is_empty() {
             None
@@ -510,7 +516,7 @@ impl Live {
                 prior.as_ref().map(|row| (field, row)),
             )
         {
-            return Err(ReasonClass::Invalid);
+            return Err(ReasonClass::Invalid.into());
         }
         Ok((queued, overlay, field))
     }
@@ -1154,11 +1160,14 @@ impl Live {
                 match self.prepare_setter(peer, &edit, settings, false, &prefix) {
                     Ok(prepared) => prepared,
                     Err(
-                        reason @ (ReasonClass::Unavailable
-                        | ReasonClass::Unsupported(Unsupported::Tables)),
+                        Unprepared::Refused(reason)
+                        | Unprepared::Answer(Disposition::Refused { reason }),
                     ) => {
-                        let outcome = self.before_admission(peer, reason);
+                        let outcome = self.before_admission_reason(peer, reason);
                         return Ok((self, Some(outcome), None));
+                    }
+                    Err(Unprepared::Answer(Disposition::Fault)) => {
+                        return Ok((self, Some(Outcome::Fault), None));
                     }
                     Err(_) => return Ok((self, Some(rejected(ReasonClass::Invalid)), None)),
                 };
@@ -2778,12 +2787,7 @@ impl Execution<'_> {
     }
 
     fn declined(&self, input: Input<'_>, d: Disposition) -> Prepared {
-        let mut effects = Effects::default();
-        if matches!(input, Input::Issue(..) | Input::Notice(..))
-            && let Disposition::Refused { reason } = &d
-        {
-            effects.issue_failure = Some(reason.class());
-        }
+        let effects = Effects::default();
         let outcome = match input {
             Input::Verb(_, m, ..) => invocation(self.generation, m, d, false),
             Input::Call(call) => calls::receipt(self.generation, call.key, d, false),
@@ -4205,15 +4209,15 @@ impl Execution<'_> {
                 &mut labels,
             );
             let (_, display) = recipient.policy.session(&session, 0, &labels)?;
-            run = match frame.invoke(
+            let (execution, detail) = frame.invoke(
                 &destination,
                 &self.application.identity,
                 &mut labels,
-                handler,
-                argument,
+                (handler, argument),
                 event.ingress,
                 &display,
-            ) {
+            );
+            run = match execution {
                 Ok((run, inner)) => {
                     if matches!(inner, Disposition::Undisclosed) {
                         disposition = Disposition::Undisclosed;
@@ -4221,8 +4225,10 @@ impl Execution<'_> {
                     }
                     run
                 }
-                Err((failure, detail)) => {
-                    if matches!(disposition, Disposition::Undisclosed) {
+                Err(failure) => {
+                    if matches!(disposition, Disposition::Undisclosed)
+                        || matches!(failure, Disposition::Undisclosed)
+                    {
                         return declined(Disposition::Undisclosed);
                     }
                     self.report_unmet(&frame.world, &lenders);
@@ -4323,7 +4329,7 @@ impl Execution<'_> {
         .map(|role| peer.map_or(role, |p| role.min(p.verified.cap())));
         let refuse = |reason: call::Reason| {
             if !matches!(input, Input::Verb(..) | Input::Call(_)) {
-                return Err(reason.class().into());
+                return Err(Unprepared::Refused(reason));
             }
             let mut prepared = declined(Disposition::Refused { reason })?;
             prepared

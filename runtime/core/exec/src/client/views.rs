@@ -963,7 +963,7 @@ fn application_support(
         let row = match support_row(evaluator, display, &key, labels, None) {
             Ok(row) => row,
             // An absent target and a denied target produce the same delivery.
-            Err(Refusal::Unavailable) => continue,
+            Err(Refusal::Unavailable | Refusal::Denied(_)) => continue,
             Err(error) => return Err(error),
         };
         for field in row.fields.values() {

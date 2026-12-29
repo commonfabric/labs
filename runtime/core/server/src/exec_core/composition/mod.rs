@@ -713,24 +713,21 @@ impl Frame {
         decl: &Declaration,
         identity: &SpaceIdentity,
         labels: &mut LabelDictionary,
-        handler: HandlerId,
-        event: Datum,
+        (handler, event): (HandlerId, Datum),
         ingress: u64,
         viewer: &Clearance,
-    ) -> Result<(Run, Disposition), (Disposition, Option<Label>)> {
-        let (execution, observation) = self
-            .with_handler(
-                decl,
-                identity,
-                labels,
-                handler,
-                event,
-                |eval, args, labels| {
-                    eval.invoke_labeled(handler, args, ingress, labels, 16_777_216, viewer)
-                },
-            )
-            .map_err(|error| (error, None))?;
-        execution.map_err(|error| (error, observation))
+    ) -> (Result<(Run, Disposition), Disposition>, Option<Label>) {
+        self.with_handler(
+            decl,
+            identity,
+            labels,
+            handler,
+            event,
+            |eval, args, labels| {
+                eval.invoke_labeled(handler, args, ingress, labels, 16_777_216, viewer)
+            },
+        )
+        .unwrap_or_else(|error| (Err(error), None))
     }
 
     fn with_handler<R>(

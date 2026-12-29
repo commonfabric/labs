@@ -667,6 +667,10 @@ impl DerivedRequests {
             .map(|key| key.label_class)
             .collect::<BTreeSet<_>>()
         {
+            // A demand key carries no row deadline to bind an expiry slot.
+            if senders.labels.label(class).is_none() {
+                continue;
+            }
             let source = resolve(&senders.labels, class)?;
             let Some(reader) = sole_reader(source) else {
                 partitions.insert(class, (0, None));
@@ -687,11 +691,10 @@ impl DerivedRequests {
         }
         // Several people can ask for the same request. Each of them may send it or not.
         for (key, asked) in &mut current {
-            let label = senders
-                .labels
-                .label(key.label_class)
-                .ok_or_else(invalid_row)?
-                .clone();
+            let Some(label) = senders.labels.label(key.label_class).cloned() else {
+                asked.clear();
+                continue;
+            };
             for input in std::mem::take(asked) {
                 let person = input.asking.person;
                 if let Some(sink) = sink

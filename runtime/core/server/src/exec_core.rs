@@ -1736,7 +1736,9 @@ impl BrowserBindings {
             }
             Ok(dispatch::Delivery::Stopped(failure, detail)) => {
                 worlds.invalidate_instance(request.target.instance);
-                if matches!(disposition, Disposition::Undisclosed) {
+                if matches!(disposition, Disposition::Undisclosed)
+                    || matches!(failure, Disposition::Undisclosed)
+                {
                     return finish(Disposition::Undisclosed);
                 }
                 let mut stopped = finish(failure)?;

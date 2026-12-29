@@ -220,6 +220,11 @@ fn fault_keeps_the_vm_cause() {
     let report = run(&main, TEST, 10, None);
     assert_eq!(report.kind, ResultKind::TestFailed, "{report}");
     assert!(report.to_string().contains("fault: Range"), "{report}");
+    let expected = TEST
+        .replace("})),", r#"})).refused("handler"),"#)
+        .replace("votes: 1", "votes: 0");
+    let report = run(&main, &expected, 10, None);
+    assert_eq!(report.kind, ResultKind::Passed, "{report}");
 }
 
 #[test]

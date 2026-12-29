@@ -1768,6 +1768,7 @@ impl<'p> Machine<'p, '_, '_> {
                 Some((limit, value)) => Failure(Box::new(FailureKind::Bound(limit, value))),
                 None => Failure::limit(),
             },
+            crate::Refusal::Unavailable if self.isolated => Failure::read_refused(),
             error => Failure::from(error),
         })?;
         self.use_read_label(&output.existence)?;

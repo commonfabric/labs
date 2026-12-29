@@ -2355,7 +2355,10 @@ impl Runner<'_> {
             }
         }
         if let Some(cause) = cause {
-            return Err(format!("fault: {cause}"));
+            if disposition == Disposition::Fault {
+                return Err(format!("fault: {cause}"));
+            }
+            self.handler_fault = Some(cause);
         }
         match &report.outcomes[0].1 {
             EventOutcome::Invocation { receipt, .. } => Ok(receipt.disposition.clone()),

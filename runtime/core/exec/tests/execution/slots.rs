@@ -1141,7 +1141,7 @@ fn member_send_resolves_the_bound_provider_export_across_distinct_verb_ids() {
     ] {
         assert_eq!(
             wrong.resolve_send(&reader, &provider, &staged[0], &mut labels),
-            Err(Refusal::Unavailable)
+            Err(Refusal::InvalidInput)
         );
     }
 }

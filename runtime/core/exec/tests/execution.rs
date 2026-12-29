@@ -8229,7 +8229,7 @@ fn overwrite_checks_only_the_declared_integrity_floor() {
         }],
         MemoPosition::default(),
     ));
-    assert_eq!(replace(&data, &mut labels), Err(Refusal::Unavailable));
+    assert_eq!(replace(&data, &mut labels), Err(Refusal::Evidence));
 }
 
 #[test]

@@ -78,7 +78,9 @@ fn compare(actual: Result<QueryOutput, Refusal>, expected: Result<QueryOutput, R
                 assert_eq!(left.record, right.record);
             }
         }
-        (Err(a), Err(b)) => assert_eq!(a, b.withheld()),
+        // A cached failure cannot repeat the kernel decision of the fresh read.
+        (Err(Refusal::Unavailable), Err(Refusal::Denied(_))) => {}
+        (Err(a), Err(b)) => assert_eq!(a, b),
         (Err(error), _) => panic!("unexpected refusal {error:?}"),
         (_, Err(error)) => panic!("expected refusal {error:?}"),
     }

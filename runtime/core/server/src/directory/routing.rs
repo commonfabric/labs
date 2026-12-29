@@ -6021,13 +6021,12 @@ impl Shared {
                                     | SpaceVerbId::Name
                                     | SpaceVerbId::Unname
                             ) {
-                            let private_store = commonfabric_core_kernel::Label {
+                            commonfabric_core_kernel::Label {
                                 confidentiality: vec![vec![commonfabric_core_kernel::Atom::User(
                                     peer.verified.issuer().to_string(),
                                 )]],
                                 ..Default::default()
-                            };
-                            private_store
+                            }
                         } else {
                             Default::default()
                         };

@@ -2234,7 +2234,18 @@ fn only_reviewed_writers_can_post_edit_and_obliterate_the_same_body() {
                 }]
             );
         } else {
-            assert!(matches!(result, Err(Refusal::Denied(_))));
+            if name == "unlisted" {
+                assert!(
+                    matches!(&result, Err(Refusal::Observed(reason))
+                    if reason.class() == commonfabric_core_store::schema::outcome::ReasonClass::Label),
+                    "{name}: {result:?}"
+                );
+            } else {
+                assert!(
+                    matches!(result, Err(Refusal::Denied(_))),
+                    "{name}: {result:?}"
+                );
+            }
         }
         stored = world.rows;
     }
@@ -4315,11 +4326,10 @@ fn t_lang_25_and_t_label_39_profile_projection_and_guarded_admission() {
         assert!(admit(&mut app, "alice").is_err());
         for subject in ["alice", "bob"] {
             set(&mut app, &[subject], Some("bob"));
-            assert_eq!(
-                app.query_with_budget(query, &mut EvalCounters::default(), 1_000_000)
-                    .err(),
-                Some(Refusal::Unavailable)
-            );
+            assert!(matches!(
+                app.query_with_budget(query, &mut EvalCounters::default(), 1_000_000),
+                Err(Refusal::Denied(_))
+            ));
             assert!(admit(&mut app, "alice").is_err());
         }
         app.world.rows.remove(&key);

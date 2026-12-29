@@ -1162,7 +1162,9 @@ impl Machine<'_, '_, '_> {
                 if matches!(&change, Change::Set(_, field, _) if *field == owner)
                     || *issuer.value != Value::Principal(self.principal()?)
                 {
-                    return Err(RunFault::WriteRefused(site).into());
+                    return Err(Failure(Box::new(FailureKind::Evidence(
+                        RunFault::WriteRefused(site),
+                    ))));
                 }
             }
         }

@@ -1263,7 +1263,7 @@ impl Requests {
             {
                 Access::Allowed => {
                     let shape = labels.resolve(&request.label).map_err(AskError::Fault)?;
-                    let class = self.classes.name(shape).ok_or(AskError::Budget)?;
+                    let class = self.classes.name(shape).ok_or(AskError::NoClass)?;
                     let key = request.key(&route.site, route.service_id, class, self.time as u64);
                     return Ok((key, *person));
                 }
@@ -1281,7 +1281,7 @@ enum AskError {
     NoReader,
     Denied(commonfabric_core_kernel::Denied),
     Fault(commonfabric_core_kernel::KernelFault),
-    Budget,
+    NoClass,
 }
 
 impl From<AskError> for super::event::Unprepared {
@@ -1291,7 +1291,8 @@ impl From<AskError> for super::event::Unprepared {
             AskError::NoReader => ReasonClass::NotFound.into(),
             AskError::Denied(denied) => Refusal::Denied(denied).into(),
             AskError::Fault(fault) => Self::fault(fault),
-            AskError::Budget => ReasonClass::Budget.into(),
+            // No new time interval can give this space another class number.
+            AskError::NoClass => crate::protocol::call::Reason::budget().into(),
         }
     }
 }
@@ -1314,7 +1315,7 @@ impl Host for Requests {
                     eprintln!("Cannot check the request label: {fault}");
                     "Unavailable"
                 }
-                AskError::Budget => "Budget",
+                AskError::NoClass => "Denied",
             })
     }
 

@@ -324,7 +324,11 @@ fn a_commit_checks_the_label_of_each_row_that_it_reads() {
         };
         let publish = |rows| inbox.commit("publish", rows);
         assert_eq!(publish(public(1..ROWS + 1)).unwrap().1, Label::default());
-        assert_eq!(publish(public(1..ROWS)).unwrap_err(), Refusal::Unavailable);
-        assert_eq!(publish(public(0..0)).unwrap_err(), Refusal::Unavailable);
+        for visible in [1..ROWS, 0..0] {
+            assert!(
+                matches!(publish(public(visible)), Err(Refusal::Observed(reason))
+                if reason.class() == commonfabric_core_store::schema::outcome::ReasonClass::Label)
+            );
+        }
     }
 }

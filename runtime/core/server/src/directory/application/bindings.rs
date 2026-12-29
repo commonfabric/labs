@@ -3310,7 +3310,11 @@ export const Links=pattern((s:PatternState<State>)=>({
                     }
                     assert_eq!(
                         eval.handler(handler, args, 1, &mut labels, 1_000_000),
-                        Err(commonfabric_core_exec::Refusal::Unavailable)
+                        Err(if matches!(outcome, LinkOutcome::NoWriter) {
+                            commonfabric_core_exec::Refusal::Unavailable
+                        } else {
+                            commonfabric_core_exec::Refusal::Evidence
+                        })
                     );
                     return;
                 }

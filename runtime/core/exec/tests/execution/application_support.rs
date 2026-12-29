@@ -459,7 +459,10 @@ fn a_field_asked_for_by_name_is_refused_to_who_may_not_read_it() {
     let target = f.world.rows.get_mut(&key(3)).unwrap();
     target.fields.get_mut(&KEY).unwrap().label = label;
     for (viewer, display) in [("reader", "other"), ("other", "reader")] {
-        assert_eq!(f.named(viewer, display, KEY), Err(Refusal::Unavailable));
+        assert!(matches!(
+            f.named(viewer, display, KEY),
+            Err(Refusal::Denied(_))
+        ));
         let row = f.named(viewer, display, COUNT).unwrap();
         assert_eq!(row.fields.keys().copied().collect::<Vec<_>>(), [COUNT.0]);
     }

@@ -642,6 +642,33 @@ fn debounces_ten_changes_and_never_displays_a_superseded_result() {
 }
 
 #[test]
+fn a_class_without_its_deadline_does_not_stop_the_other_requests() {
+    let mut f = Fixture::new();
+    let queue = &mut f.outbox;
+    let class = LabelStore::open(queue.store())
+        .unwrap()
+        .write(queue.store_mut(), |tx| {
+            tx.intern_class(Label {
+                confidentiality: vec![vec![Atom::Expires(60)]],
+                ..Default::default()
+            })
+        })
+        .unwrap();
+    assert!(
+        LabelStore::open(queue.store())
+            .unwrap()
+            .label(class)
+            .is_none()
+    );
+    f.ask(1, class, b"bound", 0);
+    f.ask(2, 0, b"public", 0);
+    let report = f.fire(0);
+    assert_eq!(report.outbox.len(), 1);
+    assert_eq!(report.outbox[0].payload, b"public");
+    assert_eq!(f.rows().len(), 1);
+}
+
+#[test]
 fn a_missing_policy_record_does_not_settle_a_request_as_denied() {
     let mut f = Fixture::new();
 

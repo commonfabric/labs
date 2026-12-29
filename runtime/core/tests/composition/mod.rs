@@ -590,7 +590,7 @@ fn t_data_4_21_handler_and_view_recheck_access_and_admit_only_fitting_copies() {
             .len(),
         1
     );
-    assert_eq!(
+    assert!(matches!(
         handler(
             &plan,
             &world,
@@ -599,8 +599,8 @@ fn t_data_4_21_handler_and_view_recheck_access_and_admit_only_fitting_copies() {
             &link,
             Datum::new(Value::Int(3), secret.clone())
         ),
-        Err(Refusal::Unavailable)
-    );
+        Err(Refusal::Observed(reason)) if reason.class() == commonfabric_core_store::schema::outcome::ReasonClass::Label
+    ));
     world.rows.get_mut(&key(1)).unwrap().existence = secret;
     let changed = MemoPosition {
         policy: 0,
