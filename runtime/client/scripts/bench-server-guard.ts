@@ -8,6 +8,10 @@ import { join } from "@std/path";
 import { z } from "zod";
 
 import {
+  labelCounts,
+  timingName as labelTimingName,
+} from "../../../tasks/add-label-check-benchmarks.ts";
+import {
   chartedFigures,
   chartNames,
 } from "../../../tasks/add-topics-engine-benchmarks.ts";
@@ -85,6 +89,11 @@ const gateA: Record<string, Operation[]> = {
       size: 100,
     })),
   ],
+  labels: labelCounts.map((size) => ({
+    name: labelTimingName(size),
+    operation: "commit",
+    size,
+  })),
 };
 
 /** The parts of a printed figure that say what was timed, and its time. */
