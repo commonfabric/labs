@@ -136,6 +136,15 @@ jobs:
           deno run --allow-read --allow-write tasks/add-topics-benchmarks.ts \
             "$RUNNER_TEMP/topics.jsonl" bench-results/results.json
 
+      # Opens FabriChat, Lunch Poll and Home in the web shell on the same
+      # connection as the Topics page, with a second page beside each.
+      - name: 🏋️ Time FabriChat, Lunch Poll and Home
+        timeout-minutes: 30
+        run: |
+          deno task bench-apps --iterations 7 --output "$RUNNER_TEMP/apps.json"
+          deno run --allow-read --allow-write tasks/add-app-benchmarks.ts \
+            "$RUNNER_TEMP/apps.json" bench-results/results.json
+
       # Opens pattern pages in the web shell and presses their controls. The times
       # join the report. The counts of rows, bytes and writes are the same on any
       # machine, so the run fails when they grow past the accepted ones.
