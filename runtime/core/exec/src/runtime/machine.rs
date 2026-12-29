@@ -967,11 +967,11 @@ impl<'p> Machine<'p, '_, '_> {
         Ok(())
     }
 
-    /// Lets an event pay for reading the text that it carries. Returns what the
-    /// text could still pay.
-    fn parses(&mut self, text: &Datum) -> u64 {
-        let allowed = self.input.allowed(text);
-        let paid = self.input.spend(text, InputFuel::reading(&text.value));
+    /// Lets an event pay for reading the text or bytes that it carries.
+    /// Returns the unused allowance for that input.
+    fn parses(&mut self, input: &Datum) -> u64 {
+        let allowed = self.input.allowed(input);
+        let paid = self.input.spend(input, InputFuel::reading(&input.value));
         self.fuel = Fuel::new(self.fuel.remaining().saturating_add(paid));
         allowed - paid
     }

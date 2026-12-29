@@ -3556,6 +3556,7 @@ fn bootstrap_profile_admits_and_executes_structured_library_calls() {
 
 /// A field that a mail can lack is an optional field of the plan's type. The
 /// first field of what `pop` gives is always there and can hold `undefined`.
+/// Taking a key out of a header leaves both fields of the rest optional.
 #[test]
 fn a_library_result_has_its_optional_fields_where_the_operation_leaves_them_out() {
     let mut plan = fixture();
@@ -3571,7 +3572,7 @@ fn a_library_result_has_its_optional_fields_where_the_operation_leaves_them_out(
         headers,
         mail,
     ] = std::array::from_fn(|at| TypeId(first + at as u32));
-    let [maybe, popped] = [TypeId(mail.0 + 1), TypeId(mail.0 + 2)];
+    let [maybe, popped, rest, pair] = std::array::from_fn(|at| TypeId(mail.0 + 1 + at as u32));
     let absent = |ty| FieldType {
         optional: true,
         ..field(ty)
@@ -3609,7 +3610,19 @@ fn a_library_result_has_its_optional_fields_where_the_operation_leaves_them_out(
         ]),
         TypeDef::Optional { value: STRING },
         record(vec![field(maybe), field(strings)]),
+        record(vec![text(), text()]),
+        record(vec![field(maybe), field(rest)]),
     ]);
+    let zero = ConstantId(plan.constants.len() as u32);
+    plan.constants.push(Constant::Value {
+        ty: INT,
+        value: Literal::Int { value: 0 },
+    });
+    let key = ConstantId(plan.constants.len() as u32);
+    plan.constants.push(Constant::Value {
+        ty: STRING,
+        value: Literal::String { value: "0".into() },
+    });
     let source = ConstantId(plan.constants.len() as u32);
     plan.constants.push(Constant::Value {
         ty: STRING,
@@ -3633,6 +3646,31 @@ fn a_library_result_has_its_optional_fields_where_the_operation_leaves_them_out(
             },
         ),
         instruction(Some(popped), library(BootstrapLibraryOp::ArrayPop, 3)),
+        instruction(
+            Some(headers),
+            Operation::RecordGet {
+                record: ValueId(2),
+                field: 5,
+            },
+        ),
+        instruction(Some(INT), Operation::Constant { constant: zero }),
+        instruction(
+            Some(header),
+            Operation::ArrayGet {
+                array: ValueId(5),
+                index: ValueId(6),
+                out_of_range: OutOfRange::Fault,
+            },
+        ),
+        instruction(Some(STRING), Operation::Constant { constant: key }),
+        instruction(
+            Some(pair),
+            Operation::Library {
+                op: LibraryOpId(BootstrapLibraryOp::RecordDestructure as u32),
+                arguments: vec![ValueId(7), ValueId(8)],
+                regex: None,
+            },
+        ),
     ];
     install(&plan, &[]).unwrap();
     for (ty, at, changed) in [
@@ -3642,6 +3680,9 @@ fn a_library_result_has_its_optional_fields_where_the_operation_leaves_them_out(
         (mail, 7, absent(strings)),
         (file, 2, field(STRING)),
         (popped, 0, absent(STRING)),
+        (rest, 1, field(STRING)),
+        (rest, 1, absent(NUMBER)),
+        (mail, 15, text()),
     ] {
         mutation(&plan, ResultType, |plan| {
             let TypeDef::Record { fields } = &mut plan.types[ty.0 as usize] else {

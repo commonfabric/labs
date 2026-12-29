@@ -1279,8 +1279,8 @@ fn a_handler_reads_a_large_mail_message() {
     assert_eq!(load(500_000), Some(RunFault::FuelExhausted));
 }
 
-/// Reading the first line of an mbox file takes little fuel. What is left
-/// of the event's allowance cannot pay for reading the same bytes again.
+/// Each parse scans the mbox separator without copying it into the result.
+/// Only the first can use the allowance for the bytes of the event.
 #[test]
 fn reading_mail_pays_only_for_the_first_parse() {
     let mut app = App::new(
@@ -1296,12 +1296,16 @@ fn reading_mail_pays_only_for_the_first_parse() {
     "#,
     );
     let mut run = |length| {
-        let raw = format!("From {}\n\n", "x".repeat(length));
+        let raw = format!(
+            "From {}@example.org Tue Dec  1 10:00:00 2026\n\n",
+            "x".repeat(length)
+        );
         let bytes = Datum::new(Value::Bytes(Bytes(raw.into_bytes())), app.labels.public());
         let (run, _) = app.send("load", Value::Record([(0, bytes)].into()), "alice");
         run.result.err().map(|reason| reason.fault)
     };
-    assert_eq!(run(400_000), None);
+    assert_eq!(run(350_000), None);
+    assert_eq!(run(400_000), Some(RunFault::FuelExhausted));
     assert_eq!(run(650_000), Some(RunFault::FuelExhausted));
 }
 

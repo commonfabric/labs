@@ -109,12 +109,20 @@ pub(crate) fn parse(args: Vec<Data>, fuel: &mut Fuel) -> Result<Data> {
         parts: 0,
         fuel,
     };
-    // The first line of a message in an mbox file is not a header.
-    let raw = match raw.strip_prefix(b"From ") {
-        Some(_) => &raw[line_end(raw)..],
-        None => raw,
-    };
-    let (headers, body) = reader.headers(raw)?;
+    let mut message = raw.as_slice();
+    if message.starts_with(b"From ") {
+        let end = line_end(message);
+        reader.charge(end)?;
+        if end < message.len() && mbox_envelope(trim_break(&message[..end])) {
+            message = &message[end..];
+        }
+    }
+    let (headers, mut body) = reader.headers(message)?;
+    // A message without headers can start with the word From and have no
+    // empty line before the text. Keep that line along with the rest.
+    if headers.is_empty() && message.starts_with(b"From ") {
+        body = message;
+    }
     reader.envelope(&headers);
     let place = Place {
         depth: 0,
@@ -463,6 +471,44 @@ fn record<const N: usize>(fields: [Option<Data>; N]) -> Data {
         value.map(|value| (id.to_string().encode_utf16().collect(), value))
     });
     Data::Record(fields.collect())
+}
+
+/// Recognizes an mbox separator by its sender and the date in ctime format.
+fn mbox_envelope(line: &[u8]) -> bool {
+    let Ok(line) = std::str::from_utf8(line) else {
+        return false;
+    };
+    let mut words = line.split_ascii_whitespace();
+    let [
+        Some("From"),
+        Some(_),
+        Some(day),
+        Some(month),
+        Some(date),
+        Some(time),
+        Some(year),
+    ] = std::array::from_fn(|_| words.next())
+    else {
+        return false;
+    };
+    let [h, i, b':', m, n, b':', s, t] = time.as_bytes() else {
+        return false;
+    };
+    words.next().is_none()
+        && ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"].contains(&day)
+        && [
+            "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+        ]
+        .contains(&month)
+        && date.len() <= 2
+        && date.bytes().all(|d| d.is_ascii_digit())
+        && matches!(date.parse::<u8>(), Ok(1..=31))
+        && [h, i, m, n, s, t].into_iter().all(u8::is_ascii_digit)
+        && &time[..2] < "24"
+        && *m < b'6'
+        && *s < b'6'
+        && year.len() == 4
+        && year.bytes().all(|d| d.is_ascii_digit())
 }
 
 /// The length of the first line with its line break.
@@ -829,11 +875,12 @@ fn decode_quoted(text: &[u8]) -> (Vec<u8>, bool) {
     (out, clean)
 }
 
-/// Decodes base64 and skips other characters. Also returns whether the text
-/// was complete and held no other characters than white space.
+/// Decodes a body or one encoded word. Only the last group can have
+/// padding. Keep the readable bytes of a damaged group and report the damage.
 fn decode_base64(text: &[u8]) -> (Vec<u8>, bool) {
     let mut out = Vec::with_capacity(text.len() / 4 * 3);
     let (mut bits, mut count, mut clean) = (0_u32, 0, true);
+    let mut padding = 0_usize;
     for &byte in text {
         let value = match byte {
             b'A'..=b'Z' => byte - b'A',
@@ -841,10 +888,8 @@ fn decode_base64(text: &[u8]) -> (Vec<u8>, bool) {
             b'0'..=b'9' => byte - b'0' + 52,
             b'+' => 62,
             b'/' => 63,
-            // Text that was encoded in pieces has padding between them.
             b'=' => {
-                clean &= count != 6;
-                (bits, count) = (0, 0);
+                padding += 1;
                 continue;
             }
             _ => {
@@ -852,6 +897,10 @@ fn decode_base64(text: &[u8]) -> (Vec<u8>, bool) {
                 continue;
             }
         };
+        if padding != 0 {
+            clean = false;
+            (bits, count, padding) = (0, 0, 0);
+        }
         bits = bits << 6 | u32::from(value);
         count += 6;
         if count >= 8 {
@@ -859,7 +908,10 @@ fn decode_base64(text: &[u8]) -> (Vec<u8>, bool) {
             out.push((bits >> count) as u8);
         }
     }
-    (out, clean && count != 6)
+    // Two digits leave four unused bits and need two padding characters.
+    // Three leave two bits and need one. Unused bits must be zero.
+    let complete = matches!((count, padding), (0, 0) | (4, 2) | (2, 1));
+    (out, clean && complete && bits & ((1 << count) - 1) == 0)
 }
 
 /// The first identifier of a header.
@@ -1157,6 +1209,98 @@ mod tests {
             }
             assert_eq!(mail, expected, "{}", case["about"]);
         }
+    }
+
+    #[test]
+    fn parse_mail_takes_one_byte_array_and_returns_new_values() {
+        use crate::profile::{self, BootstrapLibraryOp as Op, RegExp};
+
+        let id = Op::ParseMail as u32;
+        let operation = profile::operation(id).unwrap();
+        assert!(Op::server_only(id));
+        assert!(!operation.reads_in_place());
+        assert_eq!(Op::elements_from(id), None);
+        let mut fuel = Fuel::new(100_000);
+        let raw = b"To: Team: a@b.test, c@d.test;\r\n\r\n";
+        let input = Data::Bytes(raw.to_vec());
+        let data = operation.run(vec![input.clone()], None, &mut fuel).unwrap();
+        let header = mailparse::parse_mail(raw).unwrap();
+        assert_eq!(
+            value(&data, &MAIL)["to"],
+            reference_addresses(&header.headers[0]).unwrap()
+        );
+        for args in [
+            vec![],
+            vec![input.clone(), input.clone()],
+            vec![Data::text("text")],
+        ] {
+            assert!(matches!(
+                operation.run(args, None, &mut fuel),
+                Err(Error::InvalidOperands)
+            ));
+        }
+        let regex = RegExp {
+            source: &[],
+            flags: &[],
+        };
+        assert!(matches!(
+            operation.run(vec![input], Some(regex), &mut fuel),
+            Err(Error::InvalidOperands)
+        ));
+        assert!(matches!(
+            operation.run_in_place(&[], &mut fuel),
+            Err(Error::InvalidOperands)
+        ));
+    }
+
+    #[test]
+    fn a_body_that_starts_with_from_keeps_its_first_line() {
+        assert!(!mbox_envelope(b"From \xff Tue Dec 1 00:00:00 2026"));
+        for text in [
+            "From here",
+            "From my trip\n\nHello",
+            "From ann Tue Dec 1 noon 2026\n\nx",
+            "From ann@example.com Tue Dec  1 10:00:00 2026",
+            "From ann@example.com Tue Dec  1 30:00:00 2026\n\nHello",
+        ] {
+            let mail = read(text.as_bytes());
+            assert_eq!(mail["text"], text);
+            assert!(!mail["problems"].as_array().unwrap().is_empty());
+        }
+    }
+
+    #[test]
+    fn only_the_last_group_of_base64_can_have_padding() {
+        for (body, expected, damaged) in [
+            ("YQ==", "a", false),
+            ("YQ=\r\n= ", "a", false),
+            ("YWI=", "ab", false),
+            ("YWJj", "abc", false),
+            ("Kz4+", "+>>", false),
+            ("=YQ==", "a", true),
+            ("YQ==Yg==", "ab", true),
+            ("YQ", "a", true),
+            ("YQ=", "a", true),
+            ("YQ===", "a", true),
+            ("YWI==", "ab", true),
+            ("YWJj=", "abc", true),
+            ("YR==", "a", true),
+        ] {
+            let raw = format!("Content-Transfer-Encoding: base64\r\n\r\n{body}");
+            let mail = read(raw.as_bytes());
+            assert_eq!(mail["text"], expected, "{body}");
+            assert_eq!(
+                !mail["problems"].as_array().unwrap().is_empty(),
+                damaged,
+                "{body}"
+            );
+        }
+        let mail = read(b"Content-Type: application/octet-stream\nContent-Transfer-Encoding: base64\n\nYQ==Yg==");
+        assert_eq!(mail["attachments"][0]["content"], "6162");
+        assert_eq!(
+            mail["problems"],
+            json!(["The encoded content of a part is damaged."])
+        );
     }
 
     #[test]

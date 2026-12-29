@@ -212,7 +212,8 @@ bytes from outside keep the label they arrived with.
     sets and nested parts
     ([LANG-148](../specs/compiled-row-runtime/02-pattern-language.md)). A
     malformed message gives the parts that could be read and a list of problems.
-    Only a handler can call it. _Needs_ step 12.
+    Only a handler that runs on the server and leaves the tab’s `PerSession`
+    state unchanged can call it.
 
 Steps 15 and 16 are built in for now and are meant to move into WebAssembly
 modules once patterns can use them. Keep each a function of its arguments, with
