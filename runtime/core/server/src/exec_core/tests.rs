@@ -2410,3 +2410,172 @@ export const Page = pattern((s: PatternState<State>) => ({
     }
     Ok(())
 }
+
+/// DATA-15 on each form in which a stored field can name rows. A reference is
+/// marked only if all relations of its row type were read, because a row that was
+/// not loaded is not a removed one.
+#[test]
+fn a_reference_is_absent_only_if_its_row_was_looked_for() {
+    use commonfabric_core_exec::{Reference, Value};
+    use commonfabric_core_kernel::LabelDictionary;
+    const THERE: [u8; 32] = [1; 32];
+    const GONE: [u8; 32] = [2; 32];
+    let mut plan = fixture();
+    let mut add = |ty| {
+        plan.types.push(ty);
+        TypeId(plan.types.len() as u32 - 1)
+    };
+    let reference = add(TypeDef::Reference {
+        kind: RefKind::RowRef { row_type: ROW },
+    });
+    let optional = add(TypeDef::Optional { value: reference });
+    let list = add(TypeDef::Array { element: reference });
+    let holes = add(TypeDef::Array { element: optional });
+    let mut maybe = field(reference);
+    maybe.optional = true;
+    let record = add(TypeDef::Record {
+        fields: [(1, field(reference)), (2, maybe.clone())].into(),
+    });
+    let union = add(TypeDef::Union {
+        cases: [(1, reference)].into(),
+    });
+    let maybe_case = add(TypeDef::Union {
+        cases: [(1, optional)].into(),
+    });
+    let mut naming = plan.relations[&REL].clone();
+    let column = naming.fields[&KEY].clone();
+    let forms = [
+        field(reference),
+        maybe,
+        field(list),
+        field(holes),
+        field(record),
+        field(union),
+        field(maybe_case),
+    ];
+    naming.fields = (1..)
+        .zip(forms)
+        .map(|(id, ty)| {
+            (
+                FieldId(id),
+                FieldDef {
+                    ty,
+                    ..column.clone()
+                },
+            )
+        })
+        .collect();
+    naming.row_type = TypeId(plan.types.len() as u32);
+    plan.types.push(TypeDef::Row {
+        fields: naming
+            .fields
+            .iter()
+            .map(|(&id, def)| (id, def.ty.clone()))
+            .collect(),
+    });
+    let source = RelationId(9);
+    plan.relations.insert(source, naming);
+
+    let [there, gone] = [THERE, GONE].map(Stored::Ref);
+    let row = |id: &Stored| {
+        let pair = [(1, id.clone()), (2, id.clone())].into();
+        let both = vec![Some(there.clone()), Some(id.clone())];
+        image::Row {
+            fields: [
+                (1, id.clone()),
+                (2, id.clone()),
+                (3, Stored::Array(both.clone())),
+                (4, Stored::Array(both)),
+                (5, Stored::Record(pair)),
+                (6, Stored::Union(1, Some(Box::new(id.clone())))),
+                (7, Stored::Union(1, Some(Box::new(id.clone())))),
+            ]
+            .into(),
+            ..Default::default()
+        }
+    };
+    let read = |id: &Stored, has: Option<bool>| {
+        let mut row = client::ConfirmedRow {
+            relation: source,
+            row: row(id),
+        };
+        let stored = row.clone();
+        client::mark_gone(&plan, &mut row, |ty, id| {
+            assert_eq!(ty, ROW);
+            world::gone(&plan, ty, |_| {
+                HostResult::Ok(if *id == THERE { Some(true) } else { has })
+            })
+        })
+        .unwrap();
+        assert_eq!(row.row != stored.row, has == Some(false), "{has:?}");
+        let mut world = commonfabric_core_exec::World::default();
+        let references = if has == Some(false) {
+            vec![THERE]
+        } else {
+            vec![THERE, GONE]
+        };
+        client::update_rows(
+            &mut world,
+            &Default::default(),
+            &plan,
+            vec![row],
+            &Default::default(),
+            &LabelDictionary::new().public(),
+            &references.into_iter().map(|id| (id, REL)).collect(),
+        )
+        .unwrap();
+        let fields = world.rows.pop_first().unwrap().1.fields;
+        let values = fields.values().map(|value| show(&value.value));
+        (values.collect::<Vec<_>>().join(" "), world.gone.len())
+    };
+    fn show(value: &Value) -> String {
+        let parts = |values: &mut dyn Iterator<Item = &Value>| {
+            values.map(show).collect::<Vec<_>>().join(",")
+        };
+        match value {
+            Value::Undefined => "-".into(),
+            Value::Reference(Reference::Row(key)) => key.id.as_bytes()[0].to_string(),
+            Value::Some(value) => format!("some({})", show(&value.value)),
+            Value::Array(items) => format!("[{}]", parts(&mut items.iter().map(|v| &*v.value))),
+            Value::Record(values) => {
+                format!("{{{}}}", parts(&mut values.values().map(|v| &*v.value)))
+            }
+            Value::Union { payload, .. } => format!("case({})", show(&payload.value)),
+            _ => unreachable!("{value:?}"),
+        }
+    }
+    let kept = "2 2 [1,2] [some(1),some(2)] {2,2} case(2) case(some(2))";
+    assert_eq!(read(&gone, Some(true)), (kept.into(), 0));
+    assert_eq!(read(&gone, None), (kept.into(), 0));
+    // The required ones keep the name of the row, and no read finds it.
+    let absent = "2 - [1] [some(1),-] {2,-} case(2) case(-)";
+    assert_eq!(read(&gone, Some(false)), (absent.into(), 1));
+
+    // A plan of another compiler can have a second list with the same row type. A
+    // stored field cannot name a row of a list that a tab keeps.
+    let second = RelationId(10);
+    let answers = [Some(true), Some(false), None];
+    for scope in [Scope::PerSpace, Scope::PerUser, Scope::PerSession] {
+        let def = RelationDef {
+            scope,
+            ..plan.relations[&REL].clone()
+        };
+        plan.relations.insert(second, def);
+        for (first, other) in answers.map(|a| answers.map(|b| (a, b))).concat() {
+            let absent = first == Some(false) && (scope == Scope::PerSession || other == first);
+            let found = |relation| Ok::<_, ()>(if relation == second { other } else { first });
+            assert_eq!(world::gone(&plan, ROW, found), Ok(absent), "{scope:?}");
+        }
+    }
+    // Who cannot say whether there is a row says neither.
+    assert_eq!(world::gone(&plan, ROW, |_| Err("unread")), Err("unread"));
+    let mut entry = client::ConfirmedRow {
+        relation: source,
+        row: row(&gone),
+    };
+    let failed = client::mark_gone(&plan, &mut entry, |_, _| Err("unread"));
+    assert_eq!(failed, Err("unread"));
+    plan.relations.remove(&REL);
+    let none = world::gone(&plan, ROW, |_| -> Result<_, ()> { unreachable!() });
+    assert_eq!(none, Ok(false));
+}

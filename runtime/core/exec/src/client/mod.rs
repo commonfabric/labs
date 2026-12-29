@@ -16,6 +16,7 @@ use crate::{
     subs::{BrowserMounts, Subscription, ViewWindow},
 };
 
+mod gone;
 mod image;
 #[cfg(test)]
 mod local_model;
@@ -37,6 +38,7 @@ use commonfabric_core_ir::identity::Id;
 pub use prediction::{AllocationCause, Creation, Target};
 pub mod release;
 mod session;
+pub use gone::{forget_gone, is_choice, mark_gone, relations_named_by};
 pub use image::{
     ConfirmedRow, RowEdit, decode_field, encode_field, encode_result, materialize, session_key,
     storage_columns, update_rows, valid_input,
@@ -2151,7 +2153,7 @@ impl BrowserCore {
                 );
                 let decides = binding.prediction != Prediction::ConfirmedOnly;
                 match run {
-                    Ok(run) if !session_local && prediction::missing(&run, &world) => {
+                    Ok(run) if !session_local && prediction::missing(&run, &world, &verified) => {
                         // A window can show a reference without its stored
                         // row. Absence here does not decide membership.
                         capture_declared = true;
@@ -2199,7 +2201,7 @@ impl BrowserCore {
                         }
                     }
                 }
-                prediction::restore_found(&mut observed, &evaluator, &mut self.labels);
+                prediction::restore_found(&mut observed, &evaluator);
             }
         }
         // The clock or list can change which draft the server reads.
@@ -2215,7 +2217,6 @@ impl BrowserCore {
                     field: *field,
                 }) && let Some(value) =
                     evaluator.public_session_input(row, *field, &mut self.labels)
-                    && (capture_declared || evaluator.may_name(&value, &mut self.labels))
                 {
                     observed.fields.insert((row.clone(), *field), value);
                 }
@@ -3165,15 +3166,26 @@ impl BrowserCore {
             // Ordinary pages need one drawing. Only a protected place needs a
             // second drawing to supply its confirmed values and captures.
             let protected = !edits.is_empty() && render::protected(&verified, request.view);
-            let confirmed = protected.then(|| {
-                compose(
-                    &world,
+            let selected = |world: &World, labels: &mut LabelDictionary| {
+                let evaluator =
+                    Evaluator::new(&verified, world, &session, &identity, &bindings, &authority);
+                gone::forget_selected(&evaluator, labels)
+            };
+            let confirmed = if protected {
+                let changed = selected(&world, &mut self.labels)?;
+                Some(compose(
+                    changed.as_ref().unwrap_or(&world),
                     &mut delivered.clone(),
                     &mut self.labels,
                     &mut self.counters,
-                )
-            });
+                ))
+            } else {
+                None
+            };
             crate::runtime::apply_rows(&mut world, &edits, session.partition());
+            if let Some(changed) = selected(&world, &mut self.labels)? {
+                world = changed;
+            }
             let mut scene = compose(&world, &mut delivered, &mut self.labels, &mut self.counters);
             if let Some(confirmed) = confirmed {
                 scene = match (scene, confirmed) {
@@ -3898,11 +3910,16 @@ fn visit_value(
 
 // A delivered query can supply a real reference without shipping the source relation.
 fn names_row(value: &Datum, id: Id) -> bool {
+    names(value, &|row| row.id == id)
+}
+
+/// Whether a value names a row for which `found` is true.
+fn names(value: &Datum, found: &impl Fn(&crate::RowKey) -> bool) -> bool {
     match &*value.value {
         Value::Reference(crate::Reference::Row(row) | crate::Reference::Field { row, .. }) => {
-            row.id == id
+            found(row)
         }
-        _ => value.children().any(|child| names_row(child, id)),
+        _ => value.children().any(|child| names(child, found)),
     }
 }
 

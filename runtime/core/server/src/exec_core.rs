@@ -38,6 +38,7 @@ pub use install::{
     collection_refusal,
 };
 pub(crate) mod embedded;
+mod knows;
 mod links;
 pub(crate) mod lookups;
 pub(crate) mod mounts;
@@ -117,7 +118,9 @@ pub(crate) use text::PublishedText;
 pub(crate) use text::tests::{assert_matches_scan, search_plan};
 mod world;
 use commonfabric_core_exec::client::views;
+pub(crate) use knows::Knows;
 pub use world::Worlds;
+pub(crate) use world::gone;
 
 use crate::{
     HostResult,
@@ -138,7 +141,7 @@ use crate::{
 };
 use commonfabric_core_exec::{
     Value,
-    cfc::{integrity_floor, unwrap_singleton, with_release_reader},
+    cfc::{self, integrity_floor, unwrap_singleton, with_release_reader},
     client::{
         self, BrowserPolicy, BrowserSession, BrowserSubscription, ConfirmedRow,
         release::{CheckedFirst, CheckedFrame, Recipient, Release},
@@ -1327,6 +1330,7 @@ impl BrowserBindings {
                 crate::describe::visible_in(overlay.durable_snapshot(), actor.principal, labels, id)
             },
         )?;
+        let loaded = projection.whole();
         let dictionary = &mut projection.dictionary;
         let world = &mut projection.world;
         let homes = self.roots.attach(actor, plan, world);
@@ -1486,7 +1490,7 @@ impl BrowserBindings {
         } else {
             None
         };
-        let Some(values) =
+        let Some(mut values) =
             commonfabric_core_abi::Core::tab_values(&message.session_values, &supplied, &created)
         else {
             return unnamed(ReasonClass::Invalid);
@@ -1495,14 +1499,27 @@ impl BrowserBindings {
         if !crate::resolve::valid_tab_values(plan, definition, &policy, world, &values) {
             return decline(ReasonClass::Invalid);
         }
-        // Later events of the batch find a projection without these rows.
-        let mut stated = std::borrow::Cow::Borrowed(&*world);
-        if !values.lists.is_empty() {
-            let world = stated.to_mut();
-            client::tab_lists::state_lists(world, &values.lists, &session, &supplied);
-        }
         let bindings = BTreeMap::new();
         let authority = BTreeMap::new();
+        let gone = checked(values.forget_gone(
+            &Evaluator::new(
+                &verified,
+                world,
+                &session,
+                self.identity.as_ref().ok_or("Missing mint")?,
+                &bindings,
+                &authority,
+            ),
+            |key| loaded.contains(&key.relation),
+            dictionary,
+        ))?;
+        // Later events of the batch find a projection without these rows.
+        let mut stated = std::borrow::Cow::Borrowed(&*world);
+        if !values.lists.is_empty() || !gone.is_empty() {
+            let world = stated.to_mut();
+            world.gone.extend(gone);
+            client::tab_lists::state_lists(world, &values.lists, &session, &supplied);
+        }
         let allocations = Default::default();
         let mut evaluator = Evaluator::new(
             &verified,
@@ -1515,7 +1532,7 @@ impl BrowserBindings {
         if owner.is_some_and(|id| {
             client::tab_lists::has_row(&values.lists, &id)
                 || !evaluator.may_name_owner(&id, dictionary)
-        }) || !client::tab_lists::may_name(&evaluator, &values.lists, dictionary)
+        }) || !client::tab_lists::may_hold(&evaluator, &values.lists, dictionary)
         {
             return decline(ReasonClass::NotFound);
         }
@@ -2016,11 +2033,12 @@ impl BrowserBindings {
             Some(output) => output,
             None => query.project(&verified, &mut demand, read.worlds)?,
         };
+        let knows = Knows::new(plan, &policy, actor.principal, read.labels);
         let mut rows = self.reader_rows(
             image.sequenced(),
             plan,
             &policy,
-            actor.principal,
+            &knows,
             read.labels,
             &demand.relations,
         )?;
@@ -2046,14 +2064,11 @@ impl BrowserBindings {
         for row in &mut rows {
             demand.mask_editor(plan, &policy.inputs, row);
         }
+        let reader = self.reader(actor.principal, policy.instance);
+        let support = demand.support(image.sequenced(), plan, reader, &knows, &rows)?;
+        drop(knows);
         mounts::Places::deliver(mounts, &mut policy);
         self.bind_slots(&mut policy, &demand, &applied, &rows)?;
-        let support = demand.support(
-            image.sequenced(),
-            plan,
-            self.reader(actor.principal, policy.instance),
-            &rows,
-        )?;
         let mut classes = table(read.labels, &policy, &rows)?;
         classes.extend(table(read.labels, &policy, &support)?);
         self.roots
@@ -2293,19 +2308,42 @@ impl BrowserBindings {
                 let mut edits = Vec::new();
                 if !demand.projected_only {
                     let viewer = self.reader(peer.actor.principal, instance);
-                    for &(k, id) in changed {
+                    let knows = Knows::new(plan, &policy, peer.actor.principal, labels);
+                    // A field that names a row is absent for who does not have
+                    // that row, so it changes when they gain or lose it. The rights
+                    // of a person do not change while a page has rows here, because
+                    // the server draws a page whose labels name a role.
+                    let mut touched = changed.iter().copied().collect::<BTreeSet<_>>();
+                    let mut moved = vec![];
+                    for (k, id) in changed {
+                        // An update of the pattern can add relations.
+                        if k.lineage != plan.header.lineage
+                            || !plan.relations.contains_key(&k.relation)
+                        {
+                            continue;
+                        }
+                        // A browser gets only rows that its person may know of.
+                        let had = peer.recipient.confirmed(sub, id).is_some();
+                        let has = world::has(root, plan, &viewer, &knows, k.relation, id)?;
+                        if had != (has == Some(true)) {
+                            moved.push((*k, *id));
+                        }
+                    }
+                    touched.extend(world::naming(root, plan, &demand.relations, moved.iter()));
+                    for (k, id) in touched {
                         if k.lineage != plan.header.lineage
                             || !demand.relations.contains(&k.relation)
                         {
                             continue;
                         }
                         let source = root.relation(k).ok_or("Missing loaded relation")?;
-                        let current = source
-                            .slot(&id)
-                            .and_then(|slot| source.row(slot))
-                            .filter(|row| viewer.visible(plan, k.relation, row))
-                            .map(|row| {
-                                let mut row = confirmed_row(k.relation, row);
+                        let current = source.slot(&id);
+                        let current = current.and_then(|slot| source.unindexed_row(slot));
+                        let current = current
+                            .map(|row| world::row(root, plan, &viewer, &knows, k.relation, row))
+                            .transpose()?
+                            .flatten()
+                            .map(|mut row| {
                                 demand.mask_editor(
                                     plan,
                                     &self.installations[&instance].inputs,
@@ -2335,9 +2373,10 @@ impl BrowserBindings {
                             root,
                             plan,
                             viewer.clone(),
+                            &knows,
                             demand.relations.iter().copied(),
                         )?;
-                        let support = demand.support(root, plan, viewer, &rows)?;
+                        let support = demand.support(root, plan, viewer, &knows, &rows)?;
                         let ids = support.iter().map(|r| r.row.id).collect::<BTreeSet<_>>();
                         for old in peer
                             .recipient

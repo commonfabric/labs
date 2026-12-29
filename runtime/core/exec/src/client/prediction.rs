@@ -371,14 +371,9 @@ pub(super) struct Candidate<'a> {
 }
 
 /// Puts what the handler found in the fields of the tab in place of what the run
-/// left there, because the server runs the handler again from these values. A
-/// found value that names a row which the page does not have stays out. Another
-/// person may have removed that row, and the server would refuse the event.
-pub(super) fn restore_found(
-    observed: &mut Observations,
-    evaluator: &Evaluator,
-    labels: &mut LabelDictionary,
-) {
+/// left there, because the server runs the handler again from these values. If
+/// a found value names a row that somebody has removed, it is absent there.
+pub(super) fn restore_found(observed: &mut Observations, evaluator: &Evaluator) {
     let (plan, world) = (evaluator.plan.executable(), evaluator.world);
     for ((row, field), value) in observed.fields.iter_mut() {
         if plan.relations[&row.relation].scope != Scope::PerSession {
@@ -395,9 +390,7 @@ pub(super) fn restore_found(
             (None, Some(label)) => Datum::new(Value::Undefined, label.clone()),
             (None, None) => continue,
         };
-        if evaluator.may_name(&found, labels) {
-            *value = found;
-        }
+        *value = found;
     }
 }
 
@@ -471,13 +464,27 @@ pub(super) fn dependencies(
 
 /// A tombstone records a known removal. A window can otherwise show
 /// the handle of a row without supplying the row to this recipient.
-pub(super) fn missing(run: &crate::runtime::Run, world: &World) -> bool {
+/// This also holds for a row that a tab selected, even if the run only
+/// compared the selection.
+pub(super) fn missing(
+    run: &crate::runtime::Run,
+    world: &World,
+    plan: &commonfabric_core_ir::plan::ExecutablePlan,
+) -> bool {
+    let absent = |key: &RowKey| {
+        !world.rows.contains_key(key)
+            && !world.tombstones.contains_key(key)
+            && !run.observations.allocations.contains_key(&key.id)
+    };
+    let selections = run.observations.fields.iter().filter(|((row, _), _)| {
+        let relation = plan.relations.get(&row.relation);
+        relation.is_some_and(|def| def.scope == Scope::PerSession)
+    });
     run.observations.missing_list
-        || run.observations.rows.iter().any(|key| {
-            !world.rows.contains_key(key)
-                && !world.tombstones.contains_key(key)
-                && !run.observations.allocations.contains_key(&key.id)
-        })
+        || run.observations.rows.iter().any(absent)
+        || selections
+            .map(|(_, value)| value)
+            .any(|value| names(value, &absent))
 }
 
 /// A shifted loop can no longer supply a provisional row to the next press.
@@ -527,7 +534,7 @@ impl Pending {
             failed.insert(self.id.clone());
             return None;
         };
-        if missing(&run, &stated) {
+        if missing(&run, &stated, replay.plan) {
             failed.insert(self.id.clone());
             return None;
         }

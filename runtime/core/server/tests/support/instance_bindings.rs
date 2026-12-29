@@ -3556,6 +3556,223 @@ export const Page = pattern((s:PatternState<State>):{title:Confidential<string,O
     assert!(stored_open(&store, row), "{row:?}");
 }
 
+/// DATA-15. A wish reads a field of the root that names a row of a list with a declared
+/// policy. The person who may know of the row reads it through the field, and it is
+/// absent for them after its removal.
+#[tokio::test]
+async fn a_wish_reads_a_field_that_names_a_row_of_a_restricted_list() {
+    let owner = format!(
+        r#"readonly [{{type:"https://commonfabric.org/cfc/atom/User"; subject:"{}"}}]"#,
+        did(&id(1))
+    );
+    let private = format!("Confidential<Note[],{owner}>");
+    let shown = format!("Confidential<string,{owner}>");
+    let chosen = format!("Confidential<Note,{owner}>");
+    for (list, field, title) in [
+        ("Note[]", "Note", "string"),
+        ("MaxConfidentiality<Note[],readonly []>", "Note", "string"),
+        ("WriteAuthorizedBy<Note[],typeof write>", "Note", "string"),
+        (&private, &chosen, &shown),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let server = Server::start(dir.path(), 99).await;
+        let mut owner = server.connect(1).await;
+        let target = space_for_root(&mut owner).await;
+        let source = r#"
+import {handler,pattern,type Confidential,type JSX,type MaxConfidentiality,type PatternState,type Verb,type WriteAuthorizedBy,UI} from "@commonfabric/pattern-language";
+interface Note {text:string}
+type State = {notes:LIST; chosen?:FIELD};
+const write: (s:State)=>Verb<{}> = handler<{},State>((_,s)=>{
+    const first = s.notes.at(0);
+    if (first !== undefined) { s.notes.remove(first); return; }
+    s.notes.push({text:"written"}); s.chosen = s.notes.at(0);
+});
+export const Page = pattern((s:PatternState<State>):{title:TITLE; write:Verb<{}>; [UI]:JSX.Element}=>({
+    title:s.chosen === undefined ? "no note" : s.chosen.text, write:write(s), [UI]: <p>root</p>
+}));
+"#
+        .replace("LIST", list)
+        .replace("FIELD", field)
+        .replace("TITLE", title);
+        let card = save_as(&mut owner, target, &source, 1, true).await;
+        let root = instance(&mut owner, target, &card, 2, &[]).await;
+        designate(&mut owner, root).await;
+        let page = pattern(&mut owner, target, SPACE_WISH, 4).await;
+        let app = instance(&mut owner, target, &page, 5, &[]).await;
+        shows(open(&server, 1, app, &page).await, "no note");
+        invoke_unit(&mut owner, root, "write", 6).await;
+        shows(open(&server, 1, app, &page).await, "written");
+        invoke_unit(&mut owner, root, "write", 7).await;
+        shows(open(&server, 1, app, &page).await, "no note");
+        server.stop().await;
+    }
+}
+
+/// Changes the last row of a list in the store of a space that no server has open.
+/// Then only the first person may know of the row, or there is none.
+fn change_last(dir: &Path, space: [u8; 32], lock: &PlanLock, list: &str, remove: bool) {
+    let user = Atom::User(did(&id(1)));
+    let label = Label {
+        confidentiality: vec![vec![user]],
+        ..Default::default()
+    };
+    let class = intern(dir, space, label);
+    let relation = schema::RelationKey {
+        lineage: lineage(lock),
+        relation: RelationId(lock.relations.active[&format!("entry#Page.{list}")]),
+    };
+    let mut store = Store::open(database(dir, space)).unwrap();
+    let mut rows = store.read(|s| s.scan_relation(relation)).unwrap();
+    rows.sort_by_key(|row| row.occurrence.clone());
+    let mut row = rows.pop().unwrap();
+    row.labels.existence = class;
+    for value in row.visibility.values_mut() {
+        *value = class;
+    }
+    let change = store.write(|w| {
+        if remove {
+            w.delete(relation, &row.id)?;
+            return Ok(());
+        }
+        w.upsert(relation, &row)
+    });
+    change.unwrap();
+}
+
+/// DATA-15. A public field names a row that only the first person may know of. The
+/// second one reads the field like one whose row was removed, on the page of the root
+/// and through a wish.
+#[tokio::test]
+async fn a_wish_shows_a_hidden_row_like_a_removed_one() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let mut owner = server.connect(1).await;
+    let target = space_for_root(&mut owner).await;
+    let grant = SpaceVerb::Grant(person(2), Role::Reader);
+    commit(&mut owner, target, 7, grant).await;
+    let source = r#"
+import {handler,pattern,type Default,type PatternState,type PerSession,UI} from "@commonfabric/pattern-language";
+interface Shelf {code:number}
+type State = {shelves:Default<Shelf[],[]>; items:Default<{shelf:Shelf; other?:Shelf}[],[]>;
+    chosen?:Shelf; selected:PerSession<Default<number,7>>};
+const fill = handler<{},State>((_,s)=>{
+    s.shelves.push({code:7}); s.shelves.push({code:8});
+    const shelf = s.shelves.at(0); s.chosen = s.shelves.at(1);
+    if (shelf !== undefined) s.items.push({shelf, other:s.chosen});
+});
+export const Page = pattern((s:PatternState<State>)=>({
+    title:s.chosen === undefined ? "no shelf" : "a shelf", fill:fill(s),
+    [UI]: <main>{s.items.filter(i => i.shelf.code === s.selected).slice(0,5)
+        .map(i => <p>{i.other === undefined ? "no other" : "another"}</p>)}</main>
+}));
+"#;
+    let card = save_as(&mut owner, target, source, 1, true).await;
+    let root = instance(&mut owner, target, &card, 2, &[]).await;
+    designate(&mut owner, root).await;
+    invoke_unit(&mut owner, root, "fill", 3).await;
+    let wish = pattern(&mut owner, target, SPACE_WISH, 4).await;
+    let app = instance(&mut owner, target, &wish, 5, &[]).await;
+    server.stop().await;
+
+    let absent = ["no other", "no shelf"];
+    let mut answers = vec![];
+    for (removed, known) in [(false, ["another", "a shelf"]), (true, absent)] {
+        change_last(dir.path(), target.0, &card, "shelves", removed);
+        let server = Server::start(dir.path(), 99).await;
+        for (person, texts) in [(1, known), (2, absent)] {
+            for ((app, lock), text) in [(root, &card), (app, &wish)].into_iter().zip(texts) {
+                let first = shows(open(&server, person, app, lock).await, text);
+                if person == 2 {
+                    answers.push(first.rows);
+                }
+            }
+        }
+        // The second person reads for the first one, whose grant can have a limit. The
+        // page of the root is refused if it reads a row beyond that. A wish for a
+        // field reads it like one whose row was removed.
+        for limited in [true, false] {
+            let limit = limited.then(|| vec![key(2).did().clone()]);
+            let grant = super::observations::read_grant_to(2, &[10], limit);
+            let texts = if limited { absent } else { known };
+            for kind in [ClientKind::Row, socket::browser()] {
+                let url = format!("ws://{}/ws", server.addr);
+                let (mut tab, _) =
+                    socket::open_with_reader(url, 2, kind.clone(), Some(&grant)).await;
+                for ((app, lock), text) in [(root, &card), (app, &wish)].into_iter().zip(texts) {
+                    // Only a browser gets the texts that it draws itself.
+                    if app == root && kind == ClientKind::Row {
+                        continue;
+                    }
+                    let view = lock.views.active["entry#Page.[UI]"];
+                    let shown = open_view(&mut tab, subscription(app.0, app.1, view)).await;
+                    if app == root && limited && !removed {
+                        assert!(matches!(shown, ServerMessage::Refusal(_)), "{shown:?}");
+                    } else {
+                        shows(shown, text);
+                    }
+                }
+            }
+        }
+        server.stop().await;
+    }
+    assert_eq!(answers[..2], answers[2..]);
+}
+
+/// DATA-15. A page elsewhere wishes for a field of its reader's home.
+#[tokio::test]
+async fn a_wish_reads_a_field_of_a_home_whose_row_was_removed_as_absent() {
+    let source = r#"
+import {handler,pattern,type Default,type PatternState,UI} from "@commonfabric/pattern-language";
+interface Note {text:string}
+type State = {notes:Default<Note[],[]>; chosen?:Note};
+const write = handler<{},State>((_,s)=>{
+    const first = s.notes.at(0);
+    if (first !== undefined) { s.notes.remove(first); return; }
+    s.notes.push({text:"written"}); s.chosen = s.notes.at(0);
+});
+export const Page = pattern((s:PatternState<State>)=>({
+    title:s.chosen === undefined ? "no note" : s.chosen.text, write:write(s), [UI]: <p>root</p>
+}));
+"#;
+    let modules = [("main.tsx", source)];
+    for way in ["set up", "installed", "designated"] {
+        let dir = tempfile::tempdir().unwrap();
+        let server = Server::start(dir.path(), 99).await;
+        let none = |_: &PlanLock| Default::default();
+        let home = if way == "designated" {
+            let mut owner = server.connect(1).await;
+            let mut space = genesis(1, 1, 7);
+            space.genesis.root = Some(commonfabric_core_ir::plan::LineageId([42; 32]));
+            space.genesis.sign(&key(1)).unwrap();
+            let target = (id(1), create(&mut owner, &space).await);
+            let card = save_as(&mut owner, target, source, 1, true).await;
+            let root = instance(&mut owner, target, &card, 2, &[]).await;
+            designate(&mut owner, root).await;
+            root
+        } else {
+            let (frame, _, space) = if way == "set up" {
+                set_up_home(&server, &modules, none).await
+            } else {
+                install_instance(&server, 1, "main.tsx", &modules, none, true).await
+            };
+            let Value::Bytes(root) = result(&frame) else {
+                panic!("{frame:?}")
+            };
+            (space.0, root.as_slice().try_into().unwrap())
+        };
+        let (mut owner, target) = setup(&server).await;
+        let page = SPACE_WISH.replace(r#""space""#, r#""home""#);
+        let page = pattern(&mut owner, target, &page, 4).await;
+        let app = instance(&mut owner, target, &page, 5, &[]).await;
+        shows(open(&server, 1, app, &page).await, "no note");
+        for (nonce, text) in [(6, "written"), (7, "no note")] {
+            invoke_unit(&mut owner, home, "write", nonce).await;
+            shows(open(&server, 1, app, &page).await, text);
+        }
+        server.stop().await;
+    }
+}
+
 /// The handler gets the whole state, so its call carries the wish.
 #[tokio::test]
 async fn a_handler_reads_a_wish_that_the_root_lacks_as_absent() {

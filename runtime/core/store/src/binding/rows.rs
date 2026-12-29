@@ -185,8 +185,14 @@ pub enum ScanBatch<'a> {
     Rows(&'a [Row]),
 }
 
-/// Row identity, partition, and owner, before decoding field values.
-pub type ScanHeader = ([u8; 32], u32, [u8; 32]);
+/// What is known of a row before its field values are decoded.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ScanHeader {
+    pub id: [u8; 32],
+    pub partition: u32,
+    pub owner: [u8; 32],
+    pub existence: LabelClassId,
+}
 
 #[derive(Clone, Copy)]
 pub(super) enum Observer<'a> {
@@ -564,11 +570,17 @@ impl Snapshot<'_> {
         Ok(count)
     }
 
-    /// Register visible targets before decoding any reference fields.
-    pub fn collection_ids(&self, relation: RelationKey, owner: &[u8; 32]) -> Result<Vec<[u8; 32]>> {
+    /// Registers visible targets, each with the label of its existence, before any
+    /// reference field is decoded.
+    pub fn collection_ids(
+        &self,
+        relation: RelationKey,
+        owner: &[u8; 32],
+    ) -> Result<Vec<([u8; 32], LabelClassId)>> {
         let table = self.catalog.schema(relation)?.table(relation);
-        let sql = format!("SELECT id FROM {table} WHERE part=0 AND owner=?");
-        self.db.query(&sql, params![owner], |r| r.get(0))
+        let sql = format!("SELECT id, exist FROM {table} WHERE part=0 AND owner=?");
+        self.db
+            .query(&sql, params![owner], |r| Ok((r.get(0)?, r.get(1)?)))
     }
 
     /// Delivers complete batches, optionally scoped to one per-space owner.
@@ -609,12 +621,14 @@ impl Snapshot<'_> {
             None => (None, None),
         };
         if let Some(visit) = inline.or(parallel.map(|visit| visit as &dyn Fn(ScanBatch<'_>))) {
-            visit(ScanBatch::Headers(
-                &mut ranges
-                    .iter()
-                    .flatten()
-                    .map(|r| (r.row.id, r.row.partition, r.row.owner)),
-            ));
+            visit(ScanBatch::Headers(&mut ranges.iter().flatten().map(|r| {
+                ScanHeader {
+                    id: r.row.id,
+                    partition: r.row.partition,
+                    owner: r.row.owner,
+                    existence: r.row.labels.existence,
+                }
+            })));
         }
         let catalog = self.catalog;
         let table = table.as_str();

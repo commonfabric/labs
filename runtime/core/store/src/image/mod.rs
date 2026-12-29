@@ -268,7 +268,7 @@ impl RelationColumnSpec {
         for field in self.fields.values() {
             width += match field {
                 FieldKind::Ref(_) => 40 + Map::<(RowId, Slot), ()>::node_bytes(),
-                FieldKind::Handle => 32,
+                FieldKind::Handle => 33,
                 FieldKind::Value(key::Kind::Number) => 9,
                 FieldKind::Value(kind) => kind.fixed_width().unwrap_or(32 + size_of::<usize>()),
             };
@@ -408,10 +408,10 @@ impl Root {
         let source = self.relation(source_rel)?;
         source.live_id(source_slot)?;
         let column = source.reference(field)?;
-        let reference = column.get(source_slot)?;
+        let reference = column.get(source_slot).filter(|r| !r.gone())?;
         let target = self.relation(column.target)?;
         let slot = reference
-            .slot
+            .slot()
             .filter(|&slot| target.live_id(slot) == Some(reference.id))
             .or_else(|| target.lookup_slot(&reference.id))?;
         Some((column.target, slot))
@@ -476,12 +476,12 @@ impl Root {
             .get(&source)
             .and_then(|image| image.reference(field))
             .expect("Declared reference column");
-        if let Some(reference) = column.get(slot) {
+        if let Some(reference) = column.get(slot).filter(|r| !r.gone()) {
             let target = self
                 .relations
                 .get(&column.target)
                 .and_then(|image| image.lookup_slot(&reference.id));
-            if target != reference.slot {
+            if target != reference.slot() {
                 self.relation_mut(source)
                     .resolve_reference(field, slot, target);
             }
@@ -508,8 +508,9 @@ impl Root {
         let lookup = |id| target.and_then(|image| image.lookup_slot(&id));
         let mut edits = Vec::new();
         for (id, slot) in column.references() {
+            let reference = column.get(slot).expect("Live reference");
             let resolved = lookup(id);
-            if column.get(slot).expect("Live reference").slot != resolved {
+            if !reference.gone() && reference.slot() != resolved {
                 edits.push((slot, resolved));
             }
         }

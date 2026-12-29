@@ -140,3 +140,57 @@ async fn a_drawn_pattern_shows_the_row_that_a_field_names() {
         }
     }
 }
+
+/// A row that a page hands to a pattern is no row more in a list, neither in one that
+/// the pattern gets beside it nor in one of the page.
+#[tokio::test]
+async fn a_row_that_a_field_names_extends_no_list() {
+    let both = r#"const Both = pattern((k: PatternState<{ note: Note; notes: LIST }>) => ({
+  [UI]: <p><Line note={k.note} /><h2>{k.notes.length}</h2>{k.notesSHOWN.map((note) => <i>{note.text}</i>)}</p>,
+}));"#;
+    for (list, handed) in [(SHARED, "PerSpace<Note[]>"), (OWN[0], "PerUser<Note[]>")] {
+        for window in [".slice(-1)", r#".filter((note) => note.text !== "one")"#] {
+            let shown =
+                |rows: &str, body: &str| format!("{{s.chosen !== undefined && {body}}}{rows}");
+            for (kid, body) in [
+                // The server draws a pattern that gets a list.
+                (
+                    both.replace("LIST", handed).replace("SHOWN", window),
+                    shown("", "<Both note={s.chosen} notes={s.notes} />"),
+                ),
+                (
+                    String::new(),
+                    shown(
+                        &format!(
+                            "<h2>{{s.notes.length}}</h2>{{s.notes{window}.map((note) => <i>{{note.text}}</i>)}}"
+                        ),
+                        "<Line note={s.chosen} />",
+                    ),
+                ),
+            ] {
+                let page = PAGE
+                    .replace("LIST", list)
+                    .replace("OUTER", &kid)
+                    .replace("BODY", &body);
+                for answer in [
+                    "",
+                    r#"<em>{generateText({ prompt: "" }).result ?? "idle"}</em>"#,
+                ] {
+                    let plan = compile(&page.replace("ANSWER", answer));
+                    let mut app = Harness::install(plan, &[1]).await;
+                    for step in ["one", "Choose", "two"] {
+                        fire(&mut app, 0, step).await;
+                    }
+                    for _ in 0..2 {
+                        let view = app.view(0);
+                        assert_eq!(texts(view, "b"), ["one"], "{list} {body} {window}");
+                        assert_eq!(texts(view, "h2"), ["2"], "{list} {body} {window}");
+                        assert_eq!(texts(view, "i"), ["two"], "{list} {body} {window}");
+                        app.reload(0).await;
+                    }
+                    app.shutdown().await;
+                }
+            }
+        }
+    }
+}

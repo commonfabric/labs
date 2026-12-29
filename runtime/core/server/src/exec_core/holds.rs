@@ -66,7 +66,10 @@ impl Holds {
         }
         let mut browser = cursor::BrowserInputs::default();
         cursor::inspect(plan, demand.subscription.view, false, &mut browser);
-        if demand.text_properties.is_empty() && browser.predicted.is_empty() {
+        if demand.text_properties.is_empty()
+            && browser.predicted.is_empty()
+            && demand.choices.is_empty()
+        {
             return Self::default();
         }
         let mut holds = BTreeMap::new();
@@ -74,8 +77,10 @@ impl Holds {
         for &id in &demand.remote {
             // Keep unrelated lists as windows. A control can change several
             // views, including a list outside the template of the button.
-            let predicts =
-                affected.contains(&id) || demand.projected_only && browser.predicted.contains(&id);
+            // With the whole list, the browser also shows a choice at once.
+            let predicts = affected.contains(&id)
+                || demand.choices.contains(&id)
+                || demand.projected_only && browser.predicted.contains(&id);
             if !predicts && !demand.text_properties.contains_key(&id) {
                 continue;
             }
@@ -395,9 +400,9 @@ fn inputs(
     demand: &Demand,
     id: ViewId,
 ) -> Option<BTreeSet<RelationId>> {
-    let mut relations = BTreeSet::new();
+    let mut needed = BTreeSet::new();
     for input in demand::dependencies(plan, [ViewInput::View { view: id }]) {
-        let relation = match input {
+        match input {
             ViewInput::View { view } => {
                 // A later installation can replace the index while this
                 // instance keeps its plan. Both paths must send the same
@@ -428,23 +433,34 @@ fn inputs(
                 }
                 continue;
             }
-            ViewInput::Relation { relation } | ViewInput::NextExpiry { relation } => relation,
+            ViewInput::Relation { relation } | ViewInput::NextExpiry { relation } => {
+                needed.insert(relation);
+            }
             ViewInput::Binding { input } if plan.inputs[&input].wish.is_none() => {
-                let relation = policy.inputs.get(&input)?.relation;
+                let field = policy.inputs.get(&input)?;
+                let def = &plan.relations[&field.relation];
                 // A tab already has its own drafts and selections. They
                 // require neither a stored singleton nor its support rows.
-                if plan.relations[&relation].scope == Scope::PerSession {
-                    continue;
+                // With the whole list, the browser also sees that a selected
+                // row was removed (`client::gone::forget_selected`).
+                if def.scope == Scope::PerSession {
+                    let ty = def.fields[&field.field].ty.ty;
+                    let named = client::relations_named_by(plan, vec![ty]).into_iter();
+                    needed.extend(named.filter(|id| plan.relations[id].scope != Scope::PerSession));
+                } else {
+                    needed.insert(field.relation);
                 }
-                relation
             }
             ViewInput::PolicyPosition
             | ViewInput::GrantPosition
             | ViewInput::Viewer
             | ViewInput::CurrentDate
-            | ViewInput::TimeBucket { .. } => continue,
+            | ViewInput::TimeBucket { .. } => {}
             _ => return None,
-        };
+        }
+    }
+    let mut relations = BTreeSet::new();
+    for relation in needed {
         let def = &plan.relations[&relation];
         if def.scope != Scope::PerSpace
             || def.source != RelationSource::Stored

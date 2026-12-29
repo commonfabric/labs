@@ -35,6 +35,8 @@ pub(super) struct Demand {
     // A slow writer can lose the removal while this projection is unavailable.
     pub withdrawn: Option<Box<FirstMessage>>,
     pub remote: BTreeSet<ViewId>,
+    /// The views that are in `remote` only because they read which row a tab chose.
+    pub choices: BTreeSet<ViewId>,
     pub controls: BTreeMap<FieldUse, (u64, views::Field)>,
     pub waiting: crate::directory::application::Waiting,
     pub position: commonfabric_core_kernel::MemoPosition,
@@ -409,7 +411,9 @@ impl Demand {
             .values()
             .map(|editor| editor.field.relation)
             .collect::<BTreeSet<_>>();
-        let mut rows = world::rows(root, plan, viewer.reader.clone(), relations.iter().copied())?;
+        let knows = Knows::new(plan, policy, viewer.reader.principal, labels);
+        let reader = viewer.reader.clone();
+        let mut rows = world::rows(root, plan, reader, &knows, relations.iter().copied())?;
         let defaults = viewer.user_defaults(plan, policy, labels, |r| {
             !relations.contains(&r) || rows.iter().any(|row| row.relation == r)
         })?;
@@ -726,37 +730,40 @@ impl Demand {
             .collect::<BTreeSet<_>>();
         include_targets(plan, &mut targets);
         targets.retain(|r| !relations.contains(r));
-        let mut remote: BTreeSet<_> = mounted
-            .iter()
-            .copied()
-            .filter(|id| {
-                let view = &plan.views[id];
-                view.inputs.iter().any(|i| match i {
-                    ViewInput::Relation { relation }
-                    | ViewInput::BindingRelation { relation, .. }
-                    | ViewInput::NextExpiry { relation } => !relations.contains(relation),
-                    ViewInput::ThroughField { field, target } => {
-                        !relations.contains(&field.relation) || !relations.contains(target)
-                    }
-                    ViewInput::Binding { input } => {
-                        plan.inputs[input].wish.is_some() && !policy.inputs.contains_key(input)
-                    }
-                    ViewInput::View { .. } | ViewInput::Members { .. } => true,
-                    _ => false,
-                }) || plan.queries[&view.query].nodes.iter().any(|n| {
-                    matches!(
-                        n.operator,
-                        Operator::PerRow { .. }
-                            | Operator::PerRowRef { .. }
-                            | Operator::Members { .. }
-                            | Operator::Input { .. }
-                            | Operator::TextSearch { .. }
-                            | Operator::IndexedSearch { .. }
-                            | Operator::RecomputedSearch { .. }
-                    )
-                })
+        // Only the server knows that a row is gone which a tab still names, unless
+        // the browser has the whole list (`holds`).
+        let by_server = |id: &ViewId, choices: bool| {
+            let view = &plan.views[id];
+            view.inputs.iter().any(|i| match i {
+                ViewInput::Relation { relation }
+                | ViewInput::BindingRelation { relation, .. }
+                | ViewInput::NextExpiry { relation } => !relations.contains(relation),
+                ViewInput::ThroughField { field, target } => {
+                    !relations.contains(&field.relation) || !relations.contains(target)
+                }
+                ViewInput::Binding { input } => match policy.inputs.get(input) {
+                    Some(field) => choices && client::is_choice(plan, field),
+                    None => plan.inputs[input].wish.is_some(),
+                },
+                ViewInput::View { .. } | ViewInput::Members { .. } => true,
+                _ => false,
+            }) || plan.queries[&view.query].nodes.iter().any(|n| {
+                matches!(
+                    n.operator,
+                    Operator::PerRow { .. }
+                        | Operator::PerRowRef { .. }
+                        | Operator::Members { .. }
+                        | Operator::Input { .. }
+                        | Operator::TextSearch { .. }
+                        | Operator::IndexedSearch { .. }
+                        | Operator::RecomputedSearch { .. }
+                )
             })
-            .collect();
+        };
+        let mut remote = mounted.clone();
+        remote.retain(|id| by_server(id, true));
+        let mut choices = remote.clone();
+        choices.retain(|id| !by_server(id, false));
         // Keep the checked text for a page that loses an input hold.
         remote.extend(text_properties.keys());
         // A member's plan is selected by the released occurrence. Check
@@ -916,6 +923,7 @@ impl Demand {
             session_editors,
             text_properties,
             remote,
+            choices,
             projected_only,
             prediction: if projected_only
                 && !directory
@@ -1074,6 +1082,26 @@ pub(super) fn carries_instances(plan: &ExecutablePlan, relation: &RelationDef) -
     )
 }
 
+/// The relations whose rows a field of `relation` names itself.
+pub(super) fn named_relations(plan: &ExecutablePlan, relation: RelationId) -> BTreeSet<RelationId> {
+    let types = plan.relations[&relation].fields.values();
+    client::relations_named_by(plan, types.map(|f| f.ty.ty).collect())
+}
+
+/// The relations of this instance that cannot say whether a row is there. A row of
+/// a list that another instance lends can name a row of its owner's other lists,
+/// and this instance does not have those.
+pub(crate) fn unlent(
+    plan: &ExecutablePlan,
+    borrowed: &BTreeMap<RelationId, [u8; 32]>,
+) -> BTreeSet<RelationId> {
+    let named = borrowed.iter().flat_map(|(&list, owner)| {
+        let named = named_relations(plan, list).into_iter();
+        named.filter(move |relation| borrowed.get(relation) != Some(owner))
+    });
+    named.collect()
+}
+
 fn type_targets(
     plan: &ExecutablePlan,
     mut work: Vec<TypeId>,
@@ -1163,6 +1191,7 @@ impl Demand {
         root: &image::Root,
         plan: &ExecutablePlan,
         reader: Reader,
+        knows: &Knows,
         rows: &[ConfirmedRow],
     ) -> HostResult<Vec<ConfirmedRow>> {
         if self.targets.is_empty() {
@@ -1188,13 +1217,14 @@ impl Demand {
                 let source = root
                     .relation(key(plan, relation))
                     .ok_or("Missing support relation")?;
-                if let Some(row) = source.slot(&id).and_then(|slot| source.row(slot))
-                    && reader.visible(plan, relation, &row)
-                {
-                    for value in row.fields.values() {
+                let row = source.slot(&id);
+                let row = row.and_then(|slot| source.unindexed_row(slot));
+                let row = row.map(|row| world::row(root, plan, &reader, knows, relation, row));
+                if let Some(row) = row.transpose()?.flatten() {
+                    for value in row.row.fields.values() {
                         collect(value, &mut pending)
                     }
-                    result.push(confirmed_row(relation, row));
+                    result.push(row);
                     break;
                 }
             }

@@ -143,12 +143,10 @@ impl Edits {
     ) -> HostResult<()> {
         let mut reordered = BTreeSet::new();
         for entry in &run.changes {
-            if !world.scoped_fields.is_empty() {
-                if let Change::Set(row, field, _) = &entry.change {
-                    self.written.insert((row.clone(), *field));
-                } else {
-                    self.structural = true;
-                }
+            if let Change::Set(row, field, _) = &entry.change {
+                self.written.insert((row.clone(), *field));
+            } else {
+                self.structural = true;
             }
             if entry.text.is_some() || matches!(&entry.change, Change::Create(..)) {
                 self.text.push(entry.clone());
@@ -408,11 +406,19 @@ impl Edits {
                 }
                 // Stage ordinary columns first. Each text edit consumes its
                 // predecessor's string, including a row created in this run.
-                let value = if edits.contains(&(&row_key, *field)) {
-                    if let Some(previous) = prior.remove(&field.0) {
-                        row.fields.insert(field.0, previous);
-                        continue;
+                let edited = edits.contains(&(&row_key, *field));
+                // A field that the handler did not write keeps what is stored.
+                // The handler can have read a reference in it as absent.
+                if (edited || !self.written.contains(&(row_key.clone(), *field)))
+                    && let Some(previous) = prior.remove(&field.0)
+                {
+                    if !edited {
+                        row.field_labels.insert(field.0, resolve(&value.label)?);
                     }
+                    row.fields.insert(field.0, previous);
+                    continue;
+                }
+                let value = if edited {
                     initial
                         .get(&row_key)
                         .and_then(|row| row.fields.get(field))

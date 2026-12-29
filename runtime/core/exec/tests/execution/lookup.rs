@@ -691,6 +691,43 @@ fn unrelated_history_does_not_add_visits_to_warm_detail_reads() {
     }
 }
 
+/// The image can still hold a row that the reader does not have. The index must not
+/// look at it, so an answer is the one of the ordinary scan. `compare` checks that.
+#[test]
+fn an_index_reads_nothing_through_a_link_to_an_absent_row() {
+    let mut labels = LabelDictionary::new();
+    let identity = SpaceIdentity::new(&[11; 32]);
+    let target = key(&identity, 5);
+    for form in [Form::Linked, Form::Optional, Form::Conjunction] {
+        let plan = plan(form);
+        let mut w = data(&labels, 32);
+        // The rows that name the target come again when it goes and when it is back.
+        let again = |w: &mut World| {
+            let mut naming = vec![];
+            for (key, row) in &w.rows {
+                let link = row.fields.get(&LINK).map(|link| &*link.value);
+                if matches!(link, Some(Value::Reference(Reference::Row(row))) if *row == target) {
+                    naming.push((key.clone(), row.clone()));
+                }
+            }
+            assert!(!naming.is_empty());
+            for (key, row) in naming {
+                w.rows.insert(key, row);
+            }
+        };
+        let read = |w: &World, labels: &mut LabelDictionary| {
+            [5, 7, 100].map(|needle| compare(&plan, w, labels, needle, 100_000).0)
+        };
+        let before = read(&w, &mut labels);
+        w.gone.insert(target.clone(), ());
+        again(&mut w);
+        assert_ne!(read(&w, &mut labels), before, "{form:?}");
+        w.gone.remove(&target);
+        again(&mut w);
+        assert_eq!(read(&w, &mut labels), before, "{form:?}");
+    }
+}
+
 #[test]
 fn changing_order_membership_and_clearance_cannot_reuse_stale_hits() {
     let mut labels = LabelDictionary::new();

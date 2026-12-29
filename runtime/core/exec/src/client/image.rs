@@ -353,6 +353,7 @@ pub(super) struct Decoded {
     rows: SnapshotTable<Row>,
     order: SnapshotTable<(u64, TimedLabel)>,
     partitions: RowTable<Vec<u8>>,
+    gone: crate::runtime::Versioned<RowTable<()>>,
 }
 
 #[derive(Clone, Default)]
@@ -512,6 +513,7 @@ impl Decoded {
         world.rows = self.rows.clone();
         world.row_order = self.order.clone();
         world.partitions = self.partitions.clone();
+        world.gone = self.gone.clone();
     }
 
     pub fn world(
@@ -597,6 +599,7 @@ impl Refresh<'_> {
             rows: world.rows.clone(),
             order: world.row_order.clone(),
             partitions: world.partitions.clone(),
+            gone: world.gone.clone(),
         };
         // Default session singletons belong to this invocation only.
         bind_inputs(&mut world, policy, plan, &public)?;
@@ -673,7 +676,7 @@ pub fn update_rows(
                 .insert(key.clone(), (u64::from_be_bytes(bytes), existence.clone()));
         }
         let mut fields = Vec::with_capacity(row.fields.len());
-        for (id, value) in row.fields {
+        for (id, mut value) in row.fields {
             let id = FieldId(id);
             // The table can have fields of a later plan than this one.
             let Some(field) = definition.fields.get(&id) else {
@@ -685,10 +688,15 @@ pub fn update_rows(
                     .copied()
                     .unwrap_or(row.labels.derived),
             )?;
-            fields.push((
-                id,
-                decode(plan, field.ty.ty, value, &field_label, references, 0)?,
-            ));
+            let mut marked = Default::default();
+            super::gone::marked(plan, field.ty.ty, &mut value, &mut marked, &mut world.gone)?;
+            let mut value = decode(plan, field.ty.ty, value, &field_label, references, 0)?;
+            if !marked.is_empty() {
+                // The image can have the row and the reader may still not know it.
+                let mut gone = |key: &RowKey| marked.contains(key.id.as_bytes());
+                super::gone::forget(plan, &field.ty, &mut value, &mut gone, &mut world.gone);
+            }
+            fields.push((id, value));
         }
         // The populated prefix is in field order. Append absent slots and
         // merge once, even when all of their IDs precede the populated ones.
@@ -993,6 +1001,33 @@ pub(super) fn decode(
                 id: parse_id(&id),
             }))
         }
+        // The host found no row for this reference (`mark_gone`). It still
+        // equals only itself, and nothing can be read through it.
+        (
+            TypeDef::Reference {
+                kind:
+                    kind @ (RefKind::RowRef { row_type }
+                    | RefKind::Writable { row_type, .. }
+                    | RefKind::FieldRef { row_type, .. }),
+            },
+            S::Opaque(id),
+        ) => {
+            let id = id.try_into().map_err(|_| Refusal::InvalidInput)?;
+            let row = RowKey {
+                relation: super::gone::relation(plan, *row_type).ok_or(Refusal::InvalidInput)?,
+                id: Id::from_bytes(id),
+            };
+            Value::Reference(match kind {
+                RefKind::Writable { field, .. } | RefKind::FieldRef { field, .. } => {
+                    Reference::Field {
+                        row,
+                        field: *field,
+                        writable: matches!(kind, RefKind::Writable { .. }),
+                    }
+                }
+                _ => Reference::Row(row),
+            })
+        }
         (
             TypeDef::Reference {
                 kind: RefKind::Verb { .. } | RefKind::Instance { .. },
@@ -1172,6 +1207,77 @@ fn removing_a_target_revalidates_unchanged_references() {
             .decode(&policy, &plan, &mut labels, &classes);
     assert!(matches!(result, Err(Refusal::Refused)));
     assert_eq!(next.rows.len(), 2);
+}
+
+/// The host sends a row again if a row that it names goes or comes back.
+#[test]
+fn a_row_that_comes_back_is_not_absent_any_more() {
+    use crate::browser_fixture as fixture;
+
+    let mut plan = fixture::fixture();
+    let relation = plan.relations.get_mut(&fixture::REL).unwrap();
+    relation.fields.get_mut(&fixture::KEY).unwrap().ty.ty = fixture::REF;
+    let naming = |version, target: Stored| {
+        let mut row = fixture::confirmed(1, version);
+        row.row.fields.insert(0, target);
+        row
+    };
+    let mut target = fixture::confirmed(2, 1);
+    target.row.fields.insert(0, Stored::Ref([2; 32]));
+    let put = |row| RowEdit::Put(Box::new(row));
+    let mut labels = LabelDictionary::new();
+    let (policy, classes) = (super::BrowserPolicy::default(), PlanTable::new());
+    let initial = vec![naming(1, Stored::Opaque(vec![2; 32]))];
+    let first = Refresh::first(&initial).unwrap();
+    let first = first.decode(&policy, &plan, &mut labels, &classes).unwrap();
+    assert_eq!(first.gone.len(), 1);
+    let confirmed = Confirmed::new(&plan, initial).unwrap();
+    let edits = [put(target), put(naming(2, Stored::Ref([2; 32])))];
+    let next = first.refresh(&confirmed, &edits).unwrap();
+    let next = next.decode(&policy, &plan, &mut labels, &classes).unwrap();
+    assert_eq!((next.rows.len(), next.gone.len()), (2, 0));
+}
+
+/// A value of another type can have the bytes of a row's identifier.
+#[test]
+fn only_a_reference_marks_a_row_as_absent() {
+    use crate::browser_fixture as fixture;
+    use commonfabric_core_ir::plan::TypeId;
+
+    const ROW: [u8; 32] = [2; 32];
+    let mut plan = fixture::fixture();
+    let mut add = |ty| {
+        plan.types.push(ty);
+        TypeId(plan.types.len() as u32 - 1)
+    };
+    let opaque = add(TypeDef::Opaque);
+    let record = add(TypeDef::Record {
+        fields: [
+            (1, fixture::field(opaque)),
+            (2, fixture::field(fixture::REF)),
+        ]
+        .into(),
+    });
+    let relation = plan.relations.get_mut(&fixture::REL).unwrap();
+    relation.fields.get_mut(&fixture::KEY).unwrap().ty.ty = record;
+    for (reference, gone) in [(Stored::Ref(ROW), 0), (Stored::Opaque(ROW.to_vec()), 1)] {
+        let mut row = fixture::confirmed(1, 1);
+        let pair = [(1, Stored::Opaque(ROW.to_vec())), (2, reference)];
+        row.row.fields.insert(0, Stored::Record(pair.into()));
+        let references = [(ROW, fixture::REL)].into_iter().collect();
+        let mut world = World::default();
+        update_rows(
+            &mut world,
+            &Default::default(),
+            &plan,
+            vec![row],
+            &PlanTable::new(),
+            &LabelDictionary::new().public(),
+            &references,
+        )
+        .unwrap();
+        assert_eq!(world.gone.len(), gone);
+    }
 }
 
 #[test]

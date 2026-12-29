@@ -2,7 +2,7 @@
 
 use super::*;
 use commonfabric_core_exec::{
-    Datum, Refusal, cfc,
+    Datum, Refusal,
     demand::{Cached, Consumer, Key},
     eval::{
         EvalCounters, QueryOutput, indexed,
@@ -129,6 +129,13 @@ fn a_departure_invalidates_both_loads_of_a_refresh() {
     // Without an interrupted read the comparison sees both original values.
     let pair = for_recipient(|| false, || (Some(1), Some(2)));
     assert_eq!(pair, (Some(1), Some(2)));
+}
+
+impl<'a> Read<'a> {
+    /// Which rows the person of this read may know of.
+    pub(super) fn knows(&self, plan: &'a ExecutablePlan) -> Knows<'a> {
+        Knows::new(plan, self.policy, self.actor.principal, self.labels)
+    }
 }
 
 impl Read<'_> {
@@ -330,15 +337,29 @@ impl Read<'_> {
         Ok(false)
     }
 
-    /// The last change to rows in this reader's collection. Loading a new
-    /// image counts as a change to every collection.
+    /// The last change to rows in this reader's collection, or to those that its
+    /// fields can name if this reader gained or lost one. Loading a new image
+    /// counts as a change to every collection.
     pub(super) fn revision(&self, plan: &ExecutablePlan, relation: RelationId) -> u64 {
+        self.last(&self.revisions.rows, plan, relation)
+            .max(self.members(plan, relation))
+            .max(self.host.loaded)
+    }
+
+    fn last(&self, last: &revisions::Last, plan: &ExecutablePlan, relation: RelationId) -> u64 {
         let selection = &self.host.installations[&self.policy.instance].selection;
         let scope = plan.relations[&relation].scope;
-        let key = key(plan, relation);
-        self.revisions
-            .selected(key, selection, scope, self.actor.principal)
-            .max(self.host.loaded)
+        last.selected(key(plan, relation), selection, scope, self.actor.principal)
+    }
+
+    /// The last change with which this reader gained or lost a row that the
+    /// fields of `relation` can name.
+    fn members(&self, plan: &ExecutablePlan, relation: RelationId) -> u64 {
+        let named = demand::named_relations(plan, relation);
+        let named = named
+            .iter()
+            .map(|&r| self.last(&self.revisions.members, plan, r));
+        named.max().unwrap_or_default()
     }
 
     fn positions(&self, plan: &ExecutablePlan, demand: &Demand, view: ViewId) -> Positions {
@@ -360,10 +381,10 @@ impl Read<'_> {
                     ViewInput::GrantPosition => self.policy.position.grants,
                     ViewInput::Binding { input } => {
                         self.policy.inputs.get(input).map_or(pos.batch, |field| {
-                            demand
-                                .controls
-                                .get(field)
-                                .map_or_else(|| revision(field.relation), |v| v.0)
+                            demand.controls.get(field).map_or_else(
+                                || revision(field.relation),
+                                |v| v.0.max(self.members(plan, field.relation)),
+                            )
                         })
                     }
                     ViewInput::ThroughField { field, target } => {
@@ -466,6 +487,7 @@ impl Read<'_> {
             text_properties: _,
             projected_only: _,
             remote: _,
+            choices: _,
             // `targets_read` tells whether the page met a reference. The basis
             // has the position of the place that a later one is written to.
             shows_exports: _,
@@ -825,6 +847,15 @@ impl Read<'_> {
             demand.cache.park();
         }
         let result = (|| -> HostResult<world::Output> {
+            let (session, display) = checked(self.policy.session(self.session, 0, dictionary))?;
+            let reader = self.host.reader(self.actor.principal, self.policy.instance);
+            let knows = Knows::new(plan, self.policy, self.actor.principal, self.labels);
+            // A tab can name a row that somebody has removed since.
+            let gone = |row: &commonfabric_core_exec::RowKey, _: &mut LabelDictionary| {
+                let id = row.id.as_bytes();
+                let found = world::has(self.root, plan, &reader, &knows, row.relation, id);
+                Ok(found.map_err(|_| Refusal::Refused)? == Some(false))
+            };
             for (field, (_, packed)) in &demand.controls {
                 let key = client::session_key(
                     self.policy.instance,
@@ -832,9 +863,17 @@ impl Read<'_> {
                     self.policy.partition,
                 );
                 let ty = &plan.relations[&field.relation].fields[&field.field].ty;
-                let value = packed.restore(plan, ty, dictionary).map_err(|e| {
+                let mut value = packed.restore(plan, ty, dictionary).map_err(|e| {
                     Failure::new("restore_control", e).at("editor", demand.subscription.view)
                 })?;
+                checked(client::forget_gone(
+                    plan,
+                    ty,
+                    &mut value,
+                    gone,
+                    &mut world.gone,
+                    dictionary,
+                ))?;
                 let row = world
                     .rows
                     .get_mut(&key)
@@ -842,7 +881,6 @@ impl Read<'_> {
                 saved.entry(key).or_insert_with(|| row.clone());
                 row.fields.insert(field.field, value);
             }
-            let (session, display) = checked(self.policy.session(self.session, 0, dictionary))?;
             let supplied = homes.bind_selected(
                 verified,
                 world,
@@ -1777,11 +1815,12 @@ impl ExecSpaceCore {
         )?;
         mounts::Places::deliver(mounts, &mut policy);
         let inputs = policy.inputs.clone();
+        let knows = Knows::new(plan, &policy, actor.principal, read.labels);
         let mut rows = host.reader_rows(
             old.sequenced(),
             plan,
             &policy,
-            actor.principal,
+            &knows,
             read.labels,
             &demand.relations,
         )?;
@@ -1796,13 +1835,10 @@ impl ExecSpaceCore {
             read.labels,
             &views,
         )?);
+        let reader = host.reader(actor.principal, policy.instance);
+        let support = demand.support(old.sequenced(), plan, reader, &knows, &rows)?;
+        drop(knows);
         host.bind_slots(&mut policy, &demand, &applied, &rows)?;
-        let support = demand.support(
-            old.sequenced(),
-            plan,
-            host.reader(actor.principal, policy.instance),
-            &rows,
-        )?;
         let mut classes = table(read.labels, &policy, &rows)?;
         classes.extend(table(read.labels, &policy, &support)?);
         // Positions carry no record of the old reads-for delegation. Only
@@ -1862,14 +1898,10 @@ impl ExecSpaceCore {
         }
         policy.inputs = inputs;
         let root = host.root.as_ref().ok_or("Missing current image")?;
-        let mut rows = host.reader_rows(
-            root,
-            plan,
-            &policy,
-            actor.principal,
-            read.labels,
-            &current.relations,
-        )?;
+        let knows = Knows::new(plan, &policy, actor.principal, read.labels);
+        let mut rows =
+            host.reader_rows(root, plan, &policy, &knows, read.labels, &current.relations)?;
+        drop(knows);
         rows.extend(with_release_reader(reader.clone(), || {
             current.prediction_rows(
                 Release {

@@ -336,11 +336,19 @@ async fn a_list_that_is_too_large_for_an_event_changes_nothing() {
 }
 
 /// A modified page puts the note of another person into its line. Neither the
-/// session nor its person was ever sent that note.
+/// session nor its person was ever sent that note. The answer is the one for a
+/// note that never was. The directory refuses each identifier that it did not
+/// send to the session. For the engine alone the line has no note.
 #[tokio::test]
 async fn a_stated_line_names_no_note_of_another_person() {
     let act = "s.saved = s.lines.at(0)?.note?.body ?? \"no note\";";
-    for page in pages(LIST, act) {
+    let [engine, directory] = pages(LIST, act);
+    for (page, refused, exists) in [
+        (&engine, false, true),
+        (&engine, false, false),
+        (&directory, true, true),
+        (&directory, true, false),
+    ] {
         let page = page
             .replace(
                 "interface Line {",
@@ -389,13 +397,20 @@ const act =",
         assert_ne!(own, other);
         let values = &mut press.event.as_mut().unwrap().session_values;
         let end = values.len() - 32;
-        values[end..].copy_from_slice(&other);
-        let answer = app.settle(press).await.outcome;
-        assert!(
-            matches!(answer, Some(Outcome::Refused { .. })),
-            "{answer:?}"
-        );
-        assert_eq!(texts(app.view(1), "p"), ["0", ""]);
+        values[end..].copy_from_slice(if exists { &other } else { &[9; 32] });
+        let answer = app.settle(press).await;
+        let saved = if refused {
+            let outcome = answer.outcome;
+            assert!(
+                matches!(outcome, Some(Outcome::Refused { .. })),
+                "{outcome:?}"
+            );
+            ""
+        } else {
+            committed(&answer);
+            "no note"
+        };
+        assert_eq!(texts(app.view(1), "p"), ["0", saved]);
 
         committed(&app.settle(theirs).await);
         assert_eq!(texts(app.view(0), "p"), ["0", "theirs"]);

@@ -2526,7 +2526,7 @@ fn relation_scan_checks_shared_blobs_and_reads_one_snapshot() {
         rows[1..]
     );
     use commonfabric_core_store::{
-        binding::ScanBatch,
+        binding::{ScanBatch, ScanHeader},
         image::{self, FieldKind},
         schema::key::Kind,
     };
@@ -2563,7 +2563,12 @@ fn relation_scan_checks_shared_blobs_and_reads_one_snapshot() {
             .into_inner()
             .unwrap()
             .into_iter()
-            .eq(rows[1..].iter().map(|r| (r.id, r.partition, r.owner)))
+            .eq(rows[1..].iter().map(|r| ScanHeader {
+                id: r.id,
+                partition: r.partition,
+                owner: r.owner,
+                existence: r.labels.existence,
+            }))
     );
     let mut observed = batches.into_inner().unwrap();
     observed.sort_unstable_by_key(|r| r.id);

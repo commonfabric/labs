@@ -249,6 +249,56 @@ fn store_37_deletion_preserves_the_historical_row_and_never_reuses_its_slot() {
     );
 }
 
+/// A mark says that the row of the reference was removed (DATA-15). It is another
+/// value than the reference, although both have the same identifier.
+#[test]
+fn a_reference_keeps_the_mark_that_its_row_was_removed() {
+    let target = id(97);
+    let gone = Value::Opaque(target.to_vec());
+    for kind in [FieldKind::Ref(TARGET), FieldKind::Handle] {
+        let mut image = MemoryImage::new(positions(0));
+        let spec = RelationColumnSpec {
+            fields: PlanTable::from([(REF, kind)]),
+            ..RelationColumnSpec::default()
+        };
+        let source = |value: &Value| Row {
+            id: id(11),
+            fields: PlanTable::from([(REF, value.clone())]),
+            ..Row::default()
+        };
+        let read = |image: &MemoryImage| {
+            let root = image.reader().durable();
+            let slot = root.relation(RELATION).unwrap().slot(&id(11)).unwrap();
+            let value = root.relation(RELATION).unwrap().row(slot).unwrap().fields[&REF].clone();
+            (value, root.follow_ref(RELATION, slot, REF).is_some())
+        };
+        install(&mut image, RELATION, &spec, [source(&gone)]);
+        assert_eq!(read(&image), (gone.clone(), false));
+        // The arrival of a row with the identifier does not take the mark away.
+        install(&mut image, TARGET, &score_spec(), [score_row(97, 4)]);
+        assert_eq!(read(&image), (gone.clone(), false));
+
+        let there = Value::Ref(target);
+        let follows = matches!(kind, FieldKind::Ref(_));
+        for (n, value, found) in [
+            (1, &there, follows),
+            (2, &gone, false),
+            (3, &there, follows),
+        ] {
+            commit(&mut image, batch(n, [upsert(RELATION, source(value))]));
+            assert_eq!(read(&image), (value.clone(), found));
+        }
+        let accounting = image.accounting();
+        for damaged in [Value::Opaque(vec![1; 31]), Value::Int(1)] {
+            assert!(
+                accounting
+                    .build_relation(RELATION, &spec, [source(&damaged)])
+                    .is_err()
+            );
+        }
+    }
+}
+
 #[test]
 fn store_36_resolves_reference_slots_on_load_delete_reinsert_and_eviction() {
     let mut image = MemoryImage::new(positions(0));
@@ -1358,4 +1408,45 @@ mod server {
             })
             .unwrap();
     }
+}
+
+#[test]
+fn a_relation_finds_the_rows_that_name_a_row() {
+    let mut image = MemoryImage::new(positions(0));
+    let spec = RelationColumnSpec {
+        fields: PlanTable::from([
+            (REF, FieldKind::Ref(TARGET)),
+            (SCORE, FieldKind::Value(Kind::Int)),
+        ]),
+        ..RelationColumnSpec::default()
+    };
+    let row = |own, target: Option<u32>| Row {
+        id: id(own),
+        fields: target
+            .map(|t| (REF, Value::Ref(id(t))))
+            .into_iter()
+            .collect(),
+        ..Row::default()
+    };
+    let rows = [
+        row(1, Some(96)),
+        row(2, Some(97)),
+        row(3, None),
+        row(4, Some(97)),
+        row(5, Some(98)),
+    ];
+    install(&mut image, RELATION, &spec, rows);
+    let named = |image: &MemoryImage, target| {
+        let root = image.reader().durable();
+        let relation = root.relation(RELATION).unwrap();
+        let slots = relation.sources(REF, &id(target)).unwrap();
+        let mut ids: Vec<_> = slots.map(|s| relation.row_header(s).unwrap().id).collect();
+        ids.sort();
+        ids
+    };
+    assert_eq!(named(&image, 97), [id(2), id(4)]);
+    assert!(named(&image, 99).is_empty());
+    let root = image.reader().durable();
+    let relation = root.relation(RELATION).unwrap();
+    assert!(relation.sources(SCORE, &id(97)).is_none());
 }

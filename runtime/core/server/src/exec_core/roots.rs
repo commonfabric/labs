@@ -591,6 +591,8 @@ enum SnapshotRows {
     Dynamic {
         rows: Vec<ConfirmedRow>,
         lock: Option<Vec<u8>>,
+        /// The lists that another instance lends. `rows` has none of theirs.
+        lent: Vec<RelationId>,
     },
     Resident {
         root: Arc<image::Root>,
@@ -652,9 +654,14 @@ fn class_counts(
         return Ok(counts);
     }
     let mut counts = BTreeMap::new();
-    for row in world::rows(image, plan, reader.clone(), relations.iter().copied())? {
-        for id in row_classes(&row.row) {
-            *counts.entry(id).or_default() += 1;
+    for &relation in relations {
+        let source = image.relation(key(plan, relation));
+        let source = source.ok_or("Unloaded relation")?;
+        let rows = source.slots().filter_map(|slot| source.unindexed_row(slot));
+        for row in rows.filter(|row| reader.visible(plan, relation, row)) {
+            for id in row_classes(&row) {
+                *counts.entry(id).or_default() += 1;
+            }
         }
     }
     Ok(counts)
@@ -903,6 +910,7 @@ impl Snapshot {
         {
             return Ok(None);
         }
+        let lent = crate::directory::application::inputs::lent_lists(plan, || Ok(bindings));
         let pos = image.sequenced().positions();
         let classes = table(&labels, &policy, &rows)?;
         let externals = snapshot_externals_from_rows(store, plan, &rows, Some(id))?;
@@ -925,7 +933,7 @@ impl Snapshot {
             classes,
             externals,
             policy,
-            rows: SnapshotRows::Dynamic { rows, lock },
+            rows: SnapshotRows::Dynamic { rows, lock, lent },
         };
         Ok(Some(Arc::new(snapshot)))
     }
@@ -957,7 +965,7 @@ impl Snapshot {
         labels: &LabelStore,
         changed: &[commonfabric_core_store::sequencer::RowKey],
     ) -> HostResult<Option<Self>> {
-        let SnapshotRows::Dynamic { rows, lock } = &self.rows else {
+        let SnapshotRows::Dynamic { rows, lock, .. } = &self.rows else {
             return Ok(None);
         };
         let plan = self.assets.entries[&self.hash]
@@ -1014,6 +1022,7 @@ impl Snapshot {
             &labels.dictionary().public(),
         )
         .ok_or("Missing Home bindings")?;
+        let lent = crate::directory::application::inputs::lent_lists(plan, || Ok(bindings));
         let mut revisions = self.revisions.clone();
         if updated {
             revisions
@@ -1036,6 +1045,7 @@ impl Snapshot {
             rows: SnapshotRows::Dynamic {
                 rows,
                 lock: lock.clone(),
+                lent,
             },
         }))
     }
@@ -1111,7 +1121,7 @@ impl wish::Root for Snapshot {
         &self.identity
     }
     fn materialize(&self, time: u64, labels: &mut LabelDictionary) -> Result<World, Refusal> {
-        self.read_for(time, labels, |_| true)
+        self.read_for(time, labels, None, |_| true)
     }
 
     fn handle(&self, reader: [u8; 32], id: Id) -> Id {
@@ -1136,10 +1146,13 @@ impl wish::Root for Snapshot {
 }
 
 impl Snapshot {
+    /// Reads the root for a session that may read what `admits` allows, as itself or
+    /// for `person`.
     fn read_for(
         &self,
         time: u64,
         labels: &mut LabelDictionary,
+        person: Option<PrincipalId>,
         admits: impl Fn(&FactoredLabel) -> bool,
     ) -> Result<World, Refusal> {
         let plan = self.plan();
@@ -1152,20 +1165,48 @@ impl Snapshot {
             })
             .transpose()
             .map_err(|_| Refusal::Refused)?;
+        // What the session may not read has a label that nobody satisfies. That
+        // decides also which rows it may know of.
+        let mut portable = BTreeMap::new();
         let mut classes = BTreeMap::from([(0, labels.public())]);
         for (&id, label) in &self.classes {
-            let mut shape = FactoredLabel::try_from(label.clone()).map_err(|_| Refusal::Refused)?;
-            if !admits(&shape) {
-                shape = crate::directory::application::nobody()
-                    .try_into()
-                    .map_err(|_| Refusal::Refused)?;
-            }
-            classes.insert(id, labels.intern(shape).map_err(|_| Refusal::Refused)?);
+            let shape = FactoredLabel::try_from(label.clone()).map_err(|_| Refusal::Refused)?;
+            let label = if admits(&shape) {
+                label.clone()
+            } else {
+                crate::directory::application::nobody()
+            };
+            let class = labels.intern(label.clone());
+            classes.insert(id, class.map_err(|_| Refusal::Refused)?);
+            portable.insert(id, label);
         }
         let mut policy = self.policy.clone();
         policy.time = time;
+        let mut reads = policy.clone();
+        let facts = person.map(|person| Atom::User(subject(person)));
+        reads.access.facts.extend(facts);
+        let class = |id| Ok(portable.get(&id).ok_or("Missing class")?.clone());
+        let knows = |reader| Knows::with_classes(&plan, &reads, reader, Box::new(class));
         let rows = match &self.rows {
-            SnapshotRows::Dynamic { rows, .. } => rows.clone(),
+            SnapshotRows::Dynamic { rows, lent, .. } => {
+                let knows = knows(PrincipalId(self.space));
+                let existence = |entry: &ConfirmedRow| {
+                    let row = &entry.row;
+                    ((entry.relation, row.id), row.labels.existence)
+                };
+                let held = rows.iter().map(existence).collect::<BTreeMap<_, _>>();
+                let mut rows = rows.clone();
+                for entry in &mut rows {
+                    client::mark_gone(&plan, entry, |ty, id| {
+                        world::gone(&plan, ty, |relation| match held.get(&(relation, *id)) {
+                            Some(&existence) => knows.row(relation, existence).map(Some),
+                            None => Ok((!lent.contains(&relation)).then_some(false)),
+                        })
+                    })
+                    .map_err(|_| Refusal::Refused)?;
+                }
+                rows
+            }
             SnapshotRows::Resident {
                 root,
                 reader,
@@ -1173,7 +1214,9 @@ impl Snapshot {
                 defaults,
                 ..
             } => {
-                let mut rows = world::rows(root, &plan, reader.clone(), relations.iter().copied())
+                let knows = knows(reader.principal);
+                let relations = relations.iter().copied();
+                let mut rows = world::rows(root, &plan, reader.clone(), &knows, relations)
                     .map_err(|_| Refusal::Refused)?;
                 rows.extend(defaults.iter().cloned());
                 if let Some((directory, _)) = &inputs {
@@ -1225,8 +1268,9 @@ impl wish::Root for SessionRoot {
             self.root.policy.position,
             time,
         );
-        self.root
-            .read_for(time, labels, |shape| admits(shape).unwrap_or(false))
+        self.root.read_for(time, labels, self.reader, |shape| {
+            admits(shape).unwrap_or(false)
+        })
     }
 }
 
@@ -1678,7 +1722,7 @@ impl BrowserBindings {
     fn latest_write(&self, plan: &ExecutablePlan, reads: &BTreeSet<RelationId>) -> u64 {
         reads
             .iter()
-            .filter_map(|&r| self.revisions.get(&key(plan, r)))
+            .filter_map(|&r| self.revisions.rows.get(&key(plan, r)))
             .copied()
             .max()
             .unwrap_or_default()
@@ -2039,6 +2083,7 @@ fn cached_projection_releases_replaced_home_and_its_query_parameter() -> HostRes
             rows: SnapshotRows::Dynamic {
                 rows: vec![],
                 lock: None,
+                lent: vec![],
             },
         })
     };

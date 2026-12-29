@@ -493,7 +493,14 @@ impl RelationImage {
     pub fn cached_ref_slot(&self, slot: Slot, field: u32) -> Option<Slot> {
         self.touch();
         self.header.live(slot).then_some(())?;
-        self.reference(field)?.get(slot)?.slot
+        self.reference(field)?.get(slot)?.slot()
+    }
+
+    /// The live rows whose reference in `field` names the row, or `None` if the
+    /// field is not a column of references.
+    pub fn sources(&self, field: u32, target: &RowId) -> Option<impl Iterator<Item = Slot> + '_> {
+        self.touch();
+        Some(self.reference(field)?.sources(*target))
     }
 
     /// Returns slots in a kernel-approved visibility class and key range.

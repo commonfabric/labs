@@ -118,7 +118,13 @@ impl Window {
         self.plan
             .relations
             .keys()
-            .filter_map(|&id| engine.bindings.revisions.get(&super::key(&self.plan, id)))
+            .filter_map(|&id| {
+                engine
+                    .bindings
+                    .revisions
+                    .rows
+                    .get(&super::key(&self.plan, id))
+            })
             .copied()
             .max()
             .unwrap_or_default()
@@ -136,7 +142,7 @@ impl Window {
             instances.iter().map(move |&instance| {
                 let owner =
                     crate::directory::application::owner(instance, person.0, relation.scope);
-                engine.bindings.revisions.of(key, owner)
+                engine.bindings.revisions.rows.of(key, owner)
             })
         });
         relations.max().unwrap_or_default()

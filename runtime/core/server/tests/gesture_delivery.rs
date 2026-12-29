@@ -23,6 +23,8 @@ mod collection_reads;
 mod gesture;
 #[path = "gesture_delivery/hidden_fields.rs"]
 mod hidden_fields;
+#[path = "gesture_delivery/lost_rows.rs"]
+mod lost_rows;
 #[path = "gesture_delivery/missed_changes.rs"]
 mod missed_changes;
 #[path = "gesture_delivery/new_rows.rs"]

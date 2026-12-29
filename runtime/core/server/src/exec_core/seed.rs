@@ -275,12 +275,12 @@ impl BrowserBindings {
         root: &image::Root,
         plan: &ExecutablePlan,
         policy: &BrowserPolicy,
-        principal: PrincipalId,
+        knows: &Knows,
         labels: &LabelStore,
         relations: &BTreeSet<RelationId>,
     ) -> HostResult<Vec<ConfirmedRow>> {
-        let reader = self.reader(principal, policy.instance);
-        let mut rows = world::rows(root, plan, reader.clone(), relations.iter().copied())?;
+        let reader = self.reader(knows.principal, policy.instance);
+        let mut rows = world::rows(root, plan, reader.clone(), knows, relations.iter().copied())?;
         let defaults = self.user_defaults(plan, policy, &reader, labels, |r| {
             !relations.contains(&r) || rows.iter().any(|row| row.relation == r)
         })?;

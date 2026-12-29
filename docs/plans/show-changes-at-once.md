@@ -178,6 +178,13 @@ its complete rows replace a window. Where the browser cannot identify
 all the controls needed for a later change of hold, the page keeps its
 finished windows.
 
+A view that reads which row a tab chose gets a hold only if the server can
+send every list whose rows the choice can name, each complete. The browser
+then sees by itself that a chosen row was removed (DATA-15). A view that the
+server would draw only because of the choice gets this hold also without a
+predicted control, so that a choice shows at once. If a list is longer or
+belongs to one person, the choice shows with the server's answer.
+
 A reconnect tells the server the position of the page. That position
 cannot tell it whether an earlier frame replaced rows with a window.
 Where the choice can vary, the server sends a fresh first message.
