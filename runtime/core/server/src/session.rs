@@ -423,8 +423,7 @@ impl Session {
                             reader.deliver(authority, target.instance, receipt).is_ok()
                         });
                 if !released {
-                    receipt.observation = None;
-                    receipt.disposition = crate::protocol::Disposition::Undisclosed;
+                    receipt.withhold();
                 }
             } else {
                 // Non-directory test adapters have no session dictionary.

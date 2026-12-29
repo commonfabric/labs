@@ -414,8 +414,8 @@ async fn a_page_that_reached_a_limit_is_not_evaluated_before_its_time() {
         socket: socket::authenticate_url(url, 1).await,
         pages: &pages,
     };
-    // On a machine that takes more than a second for the two answers, the
-    // second one says nothing.
+    // A busy reply proves the delay even if a slow machine took more than
+    // a second to evaluate the first request.
     let mut request = 10;
     loop {
         request += 2;
@@ -424,7 +424,7 @@ async fn a_page_that_reached_a_limit_is_not_evaluated_before_its_time() {
         let end = UnsubscribeMessage { sub_id: 1 };
         tab.send(ClientMessage::Unsubscribe(end)).await;
         let early = tab.open(0, 2, request + 1).await;
-        if asked.elapsed() < Duration::from_secs(1) {
+        if is_busy(&early) || asked.elapsed() < Duration::from_secs(1) {
             Tab::asks(early, 2, request + 1).await;
             break;
         }

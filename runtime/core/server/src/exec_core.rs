@@ -131,7 +131,8 @@ use crate::{
     plans::verified::{Declared, SpacePlans, declared},
     protocol::{
         Disposition, EventMessage, FirstMessage, Outcome, Reason, ReasonClass, Refusal,
-        ServerMessage, Shown, SubscribeMessage, Unsupported, WindowMessage, call,
+        ServerMessage, Shown, SubscribeMessage, Unsupported, WindowMessage,
+        call::{self, NotKept},
     },
     queue::{
         AdmittedRequest, BatchDelivery, BatchEnd, CoreRead, EventInput, EventPreparer,
@@ -310,9 +311,6 @@ pub struct BrowserBindings {
     session_edits:
         BTreeMap<commonfabric_core_store::events::IngressId, BTreeMap<FieldUse, views::Field>>,
     session_results: BTreeMap<commonfabric_core_store::events::IngressId, client::SessionResult>,
-    /// Exported verbs that need a reviewed press. A call from another instance
-    /// does not carry the evidence of one.
-    reviewed: BTreeSet<(PlanHash, VerbId)>,
     identity: Option<SpaceIdentity>,
     connections: Arc<SpaceIdentity>,
     installations: BTreeMap<[u8; 32], install::State>,
@@ -568,7 +566,6 @@ impl BrowserBindings {
             unread: Default::default(),
             session_edits: Default::default(),
             session_results: Default::default(),
-            reviewed: Default::default(),
             identity: None,
             installations: Default::default(),
             root: None,
@@ -1046,6 +1043,7 @@ fn policy_time(seq: &Sequencer) -> HostResult<i64> {
 
 fn receipt(request: &AdmittedRequest, generation: u64, disposition: Disposition) -> call::Outcome {
     call::Outcome {
+        not_kept: vec![],
         observation: None,
         event: Some(request.message.client_event_id.clone()),
         request: None,
@@ -4160,6 +4158,7 @@ pub trait Bindings {
             EventOutcome::Refused(reason) => reason.disposition(),
         };
         Ok(Outcome::Receipt(Box::new(call::Outcome {
+            not_kept: vec![],
             observation: None,
             event: None,
             request: None,
@@ -4530,11 +4529,6 @@ impl ExecSpaceCore {
     ) -> Option<&crate::plans::verified::PlanAsset> {
         let asset = self.assets.installed_plan(hash)?;
         (asset.bytes.as_ref() == bytes).then_some(asset)
-    }
-
-    /// Names the exported verbs that the deployment reviews (CLIENT-70).
-    pub(crate) fn require_reviews(&mut self, verbs: BTreeSet<(PlanHash, VerbId)>) {
-        self.bindings.reviewed = verbs;
     }
 
     /// Provides the deployment key for standalone deliveries without a directory.
@@ -5712,10 +5706,10 @@ fn check_delivery(
         labels.dictionary(),
     ))?;
     let instance = Id::from_bytes(instance);
-    if snapshot.instance(instance)?.is_none() {
-        receipt.disposition = Disposition::Undisclosed;
+    let Some(installed) = snapshot.instance(instance)? else {
+        receipt.withhold();
         return Ok(now..=through.get());
-    }
+    };
     let allows = |label: &FactoredLabel| {
         observe(label.confidentiality());
         for unit in label.exchange_units() {
@@ -5740,7 +5734,7 @@ fn check_delivery(
                 .is_some_and(allows)
         })
     {
-        receipt.disposition = Disposition::Undisclosed;
+        receipt.withhold();
         return Ok(now..=through.get());
     }
     let label = observation.map(|o| o.label).unwrap_or_default();
@@ -5757,8 +5751,12 @@ fn check_delivery(
                     })
             })
     });
-    let mut visible = |id: &[u8; 32]| -> HostResult<bool> {
+    // An ID alone stands for the row that has it, in whichever relation.
+    let mut visible_in = |id: &[u8; 32], relation: Option<RelationKey>| -> HostResult<bool> {
         for key in snapshot.relations() {
+            if relation.is_some_and(|relation| relation != key) {
+                continue;
+            }
             let Some(row) = snapshot.get(key, id)? else {
                 continue;
             };
@@ -5795,6 +5793,32 @@ fn check_delivery(
         }
         Ok(false)
     };
+    // CALL-31. A caller who may not read the row does not learn that the event
+    // lost a value there. One row per field is enough to name it.
+    let mut kept = BTreeSet::new();
+    let mut not_kept = vec![];
+    for lost in std::mem::take(&mut receipt.not_kept) {
+        if let NotKept::Field {
+            plan,
+            relation,
+            field,
+            row,
+        } = &lost
+            && !kept.contains(&(*plan, *relation, *field))
+            && visible_in(
+                row,
+                Some(RelationKey {
+                    lineage: installed.lineage,
+                    relation: RelationId(*relation),
+                }),
+            )?
+        {
+            kept.insert((*plan, *relation, *field));
+            not_kept.push(lost);
+        }
+    }
+    receipt.not_kept = not_kept;
+    let mut visible = |id: &[u8; 32]| visible_in(id, None);
     match &mut receipt.disposition {
         Disposition::Committed { minted, result, .. } => {
             let mut keep = Vec::new();

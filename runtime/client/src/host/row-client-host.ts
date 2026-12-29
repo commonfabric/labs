@@ -172,6 +172,12 @@ export interface RowClientHostOptions {
     bound?: Bound,
   ) => void;
 
+  /**
+   * Whether the session understands `mount-reuse`, for a page whose relay
+   * signs the session. Such a page has no welcome that lists the feature.
+   */
+  readonly mountReuse?: boolean;
+
   /** Reports whether a signed relay can still query installation receipts. */
   readonly recoverSaves?: () => boolean;
 
@@ -2168,7 +2174,9 @@ export class RowClientHost {
     // Only the complete frame on the negotiated connection can opt in.
     const mountReuse = message.kind === "frame" && bytes[5] === 5 &&
       message.deltas.length === 1 &&
-      this.#options.transport.welcome?.offers?.includes("mount-reuse") === true;
+      (this.#options.mountReuse === true ||
+        this.#options.transport.welcome?.offers?.includes("mount-reuse") ===
+          true);
     const isolated = message.kind === "frame" &&
       this.#options.core.deliverAndTick !== undefined &&
       !this.#running && !this.#queue.length && !this.#recoveringSubs.size &&
@@ -2688,6 +2696,7 @@ export class RowClientHost {
           }
           if (outcome.kind !== "committed") continue;
           const { clientEventId: id, positions } = outcome;
+          if (outcome.notKept) this.#renderer.pendingEdits.notKept(id);
           this.#renderer.sentTexts.forget(id);
           const sub = this.#subscriptions.get(
             this.#pending.subscriptionOf(id) ?? 0,

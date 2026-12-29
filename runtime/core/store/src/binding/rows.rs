@@ -1188,7 +1188,67 @@ impl WindowRead<'_> {
     }
 }
 
-impl Writer<'_> {
+enum Write<'a> {
+    Insert(&'a mut String),
+    Upsert,
+    Replace(&'a RawRow),
+}
+
+/// The stored representation of a row verified in this write transaction.
+pub(crate) struct CheckedRow<'w, 'db> {
+    writer: &'w Writer<'db>,
+    relation: RelationKey,
+    prior: RawRow,
+}
+
+impl CheckedRow<'_, '_> {
+    /// Applies the change after history has retained the prior values.
+    pub(crate) fn apply(self, after: Option<&Row>) -> Result<()> {
+        let id = self.prior.row.id;
+        match after {
+            Some(row) if row.id == id => {
+                self.writer
+                    .write_row(self.relation, row, Write::Replace(&self.prior))
+            }
+            Some(_) => Err(Error::Format("Mismatched replacement row")),
+            None => self
+                .writer
+                .delete_row(self.relation, &id, Some(self.prior))
+                .map(|_| ()),
+        }
+    }
+}
+
+impl<'db> Writer<'db> {
+    /// Checks the sequencer's prior value and retains its packed bytes and
+    /// column keys for blob accounting and index maintenance.
+    pub(crate) fn check_row(
+        &self,
+        relation: RelationKey,
+        id: &[u8; 32],
+        expected: &Row,
+    ) -> Result<CheckedRow<'_, 'db>> {
+        let schema = self.catalog.schema(relation)?;
+        let table = schema.table(relation);
+        let changed = || Error::Format("Durable row changed outside the sequencer");
+        let mut prior = previous_row(self.db, &table, id, schema)?.ok_or_else(changed)?;
+        prior.unpack(
+            Some(self.db),
+            self.catalog,
+            &table,
+            schema,
+            &mut BlobCache::default(),
+        )?;
+        if &prior.row != expected {
+            return Err(changed());
+        }
+        Ok(CheckedRow {
+            writer: self,
+            relation,
+            prior,
+        })
+    }
+
     /// Returns one row by primary identifier inside the active write transaction.
     pub fn get(&self, relation: RelationKey, id: &[u8; 32]) -> Result<Option<Row>> {
         let schema = self.catalog.schema(relation)?;
@@ -1207,7 +1267,7 @@ impl Writer<'_> {
                 Box::new(row.clone()),
             )
         });
-        self.write_row(relation, row, None)
+        self.write_row(relation, row, Write::Upsert)
     }
 
     /// Inserts a row absent in the sequencer snapshot. The primary key
@@ -1218,15 +1278,10 @@ impl Writer<'_> {
         row: &Row,
         sql: &mut String,
     ) -> Result<()> {
-        self.write_row(relation, row, Some(sql))
+        self.write_row(relation, row, Write::Insert(sql))
     }
 
-    fn write_row(
-        &self,
-        relation: RelationKey,
-        row: &Row,
-        insert: Option<&mut String>,
-    ) -> Result<()> {
+    fn write_row(&self, relation: RelationKey, row: &Row, write: Write<'_>) -> Result<()> {
         self.row_operation(|| {
             self.note_change(relation);
             let schema = self.catalog.schema(relation)?;
@@ -1234,22 +1289,26 @@ impl Writer<'_> {
             let aggregates = self.catalog.aggregates.contains_key(&relation);
             let files = schema.can_hold_files();
             if aggregates || files {
-                let prior = if insert.is_none() {
-                    self.get(relation, &row.id)?
-                } else {
-                    None
+                let fetched;
+                let prior = match &write {
+                    Write::Insert(_) => None,
+                    Write::Replace(prior) => Some(&prior.row),
+                    Write::Upsert => {
+                        fetched = self.get(relation, &row.id)?;
+                        fetched.as_ref()
+                    }
                 };
                 if files {
-                    super::files::change(self.db, prior.as_ref(), Some(row))?;
+                    super::files::change(self.db, prior, Some(row))?;
                 }
                 if aggregates {
-                    self.update_aggregates(relation, prior.as_ref(), Some(row))?;
+                    self.update_aggregates(relation, prior, Some(row))?;
                 }
             }
-            if insert.is_none() {
+            if !matches!(write, Write::Insert(_)) {
                 super::sender::refresh(self.db, relation, schema, row)?;
             }
-            write_values(self.db, self.catalog, &table, &table, schema, row, insert)?;
+            write_values(self.db, self.catalog, &table, &table, schema, row, write)?;
             clear_row_deadlines(self.db, relation, &row.id)
         })
     }
@@ -1265,18 +1324,38 @@ impl Writer<'_> {
 
     /// Deletes a row and releases its large value references and deadline bindings.
     pub fn delete(&self, relation: RelationKey, id: &[u8; 32]) -> Result<bool> {
+        self.delete_row(relation, id, None)
+    }
+
+    fn delete_row(
+        &self,
+        relation: RelationKey,
+        id: &[u8; 32],
+        checked: Option<RawRow>,
+    ) -> Result<bool> {
         self.row_operation(|| {
             let schema = self.catalog.schema(relation)?;
             let table = schema.table(relation);
-            let Some(prior) = previous_row(self.db, &table, id, schema)? else {
-                return Ok(false);
+            let decoded = checked.is_some();
+            let prior = match checked {
+                Some(prior) => prior,
+                None => {
+                    let Some(prior) = previous_row(self.db, &table, id, schema)? else {
+                        return Ok(false);
+                    };
+                    prior
+                }
             };
             self.note_change(relation);
             let hashes = prior.blob_hashes(self.catalog, &table, schema)?;
             let aggregates = self.catalog.aggregates.contains_key(&relation);
             let files = schema.can_hold_files();
             if aggregates || files {
-                let before = prior.decode(self.db, self.catalog, &table, schema)?;
+                let before = if decoded {
+                    prior.row
+                } else {
+                    prior.decode(self.db, self.catalog, &table, schema)?
+                };
                 if files {
                     super::files::change(self.db, Some(&before), None)?;
                 }
@@ -1344,14 +1423,26 @@ impl RawRow {
     }
 
     fn decode_with_blobs(
-        self,
+        mut self,
         db: Option<&Database>,
         catalog: &Catalog,
         table: &str,
         schema: &Schema,
         blobs: &mut BlobCache,
     ) -> Result<Row> {
-        let mut row = self.row;
+        self.unpack(db, catalog, table, schema, blobs)?;
+        Ok(self.row)
+    }
+
+    fn unpack(
+        &mut self,
+        db: Option<&Database>,
+        catalog: &Catalog,
+        table: &str,
+        schema: &Schema,
+        blobs: &mut BlobCache,
+    ) -> Result<()> {
+        let row = &mut self.row;
         if let Some(db) = db {
             db.record_decode();
         }
@@ -1377,7 +1468,7 @@ impl RawRow {
             };
             row.fields.insert(field, kind.load(stored)?);
         }
-        Ok(row)
+        Ok(())
     }
 
     pub(super) fn blob_hashes(
@@ -1495,7 +1586,7 @@ pub(super) fn upsert(
     schema: &Schema,
     row: &Row,
 ) -> Result<()> {
-    write_values(db, catalog, relation, table, schema, row, None)
+    write_values(db, catalog, relation, table, schema, row, Write::Upsert)
 }
 
 fn write_values(
@@ -1505,7 +1596,7 @@ fn write_values(
     table: &str,
     schema: &Schema,
     row: &Row,
-    insert: Option<&mut String>,
+    write: Write<'_>,
 ) -> Result<()> {
     schema.accepts_columns(row).map_err(Error::Format)?;
     let mut fields = Cow::Borrowed(&row.fields);
@@ -1525,7 +1616,7 @@ fn write_values(
         Some(hash)
     };
     let payload = layout.encode(&packed, &mut externalize)?;
-    let change_blobs = insert.is_none()
+    let change_blobs = matches!(write, Write::Upsert)
         && (schema
             .fields
             .values()
@@ -1534,10 +1625,14 @@ fn write_values(
                 .layouts
                 .values()
                 .any(|(owner, layout)| owner == relation && !layout.fields().is_empty()));
-    let prior = if change_blobs {
-        previous_row(db, table, &row.id, schema)?
-    } else {
-        None
+    let fetched;
+    let prior = match &write {
+        Write::Replace(prior) => Some(*prior),
+        Write::Upsert if change_blobs => {
+            fetched = previous_row(db, table, &row.id, schema)?;
+            fetched.as_ref()
+        }
+        _ => None,
     };
     // SQLite rewrites both directions of every index whose columns
     // appear in SET. Skip unchanged keys when updating a packed field.
@@ -1644,7 +1739,7 @@ fn write_values(
         }
     }
 
-    if let Some(sql) = insert {
+    if let Write::Insert(sql) = write {
         if sql.is_empty() {
             let columns = schema.value_columns();
             *sql = format!(

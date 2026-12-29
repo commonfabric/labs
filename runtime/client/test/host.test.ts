@@ -274,6 +274,7 @@ function fixture(
       | "confirmReview"
       | "recoverEvents"
       | "renderer"
+      | "mountReuse"
     >
     & {
       callerOwnedCore?: boolean;
@@ -1242,6 +1243,27 @@ describe("host", () => {
       expect(f.typed()).toBe("");
       expect(f.errors).toEqual([]);
       await f.host.close();
+    });
+
+    it("keeps the text that the server did not keep", () => {
+      const f = answers();
+      const field = f.root.elements("cf-input")[0]!;
+      const document = { activeElement: field };
+      Object.assign(field, { getRootNode: () => document });
+      f.type("Milk", typed("Milk"));
+      f.answer("none", {
+        ...committed("Milk"),
+        notKept: { fields: ["note"], others: false },
+      });
+      expect(f.typed()).toBe("Milk");
+      f.deliver("theirs");
+      f.submit({ event: event("next"), changes: [] });
+      expect(f.typed()).toBe("Milk");
+      f.type("Mint", typed("Mint"));
+      f.answer("Mint", committed("Mint"));
+      f.answer("theirs");
+      expect(f.typed()).toBe("theirs");
+      expect(f.errors).toEqual([]);
     });
 
     it("keeps the text when the server refuses or changes earlier letters", () => {
@@ -2340,6 +2362,22 @@ describe("host", () => {
       expect(f.modes.at(-1)).toBe("live");
       f.transport.receive({ ...frame(4n, [], [delta]), identifiers });
       expect(f.modes.at(-1)).toBe("mountReuse");
+    });
+
+    it("resolves mounts for a page whose relay signed the session", () => {
+      for (const mountReuse of [undefined, true]) {
+        const f = fixture(undefined, { mountReuse });
+        f.show();
+        f.transport.receive({
+          ...frame(2n, [], [{
+            subId: 1,
+            positions: { space: 10n, user: 1n },
+            delta: empty,
+          }]),
+          identifiers: new Uint8Array([1, 0, 0, 0, 1, 0, 0, 0]),
+        });
+        expect(f.modes.at(-1)).toBe(mountReuse ? "mountReuse" : "live");
+      }
     });
 
     it("delivers an unsolicited First without a mount reuse tag", () => {
