@@ -21,7 +21,7 @@ handle and the checked digest. A host can reuse the handle for any function in
 the plan's table. Reinstalling the same executable digest returns the same
 handle. Installation checks the pure scalar profile, constructs the scalar
 function table, and verifies it before publishing a handle. An instance holds up
-to 32 plans and 32 MiB of canonical scalar programs.
+to 256 plans and 32 MiB of canonical scalar programs.
 
 Install refusal details are JSON objects with a `rule` string and a `location`
 object. Every location names a `section`. Its `kind` is `section` for a whole

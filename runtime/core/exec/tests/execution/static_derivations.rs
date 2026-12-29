@@ -533,7 +533,7 @@ fn replay(
         .unwrap();
     let paint = blocked.tick(0.0).unwrap();
     assert_eq!(
-        matches!(paint.changes.as_slice(), [Change::Refused { .. }]),
+        matches!(paint.changes.as_slice(), [Change::ViewRefused { subscription }] if *subscription == first.subscription.id),
         restricted
     );
     let mut browser = BrowserCore::default();
