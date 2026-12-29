@@ -150,6 +150,10 @@ export const Home = pattern((state: PatternState<HomeInput>, { viewer }) => {
       role: row.role,
     })),
     announceAgent: announceAgent(state),
+    // Keep the private view and its relation together across a server rollback.
+    agentNotices: state.agentNotices.map(
+      (r) => ({ queue: r.queue, requestId: r.requestId, space: r.space }),
+    ),
     // Ended requests stay here until their requester removes them.
     agentRuns: state.runs.map((r) => ({
       queue: r.queue,
@@ -621,10 +625,7 @@ export const Home = pattern((state: PatternState<HomeInput>, { viewer }) => {
                           <h3 style="font-size:15px;margin:0 0 12px">
                             Default profile
                           </h3>
-                          <div
-                            className="cf-inline-space"
-                            aria-label={chosen.address}
-                          />
+                          {chosen.target}
                         </section>
                       )}
                       {state.profileRoot !== "" && (

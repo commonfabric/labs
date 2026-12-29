@@ -88,6 +88,13 @@ export interface Persona {
   label: string;
 }
 
+/** A private notice that an installed Home can still hold for an active run. */
+interface AgentNotice {
+  requestId: string;
+  space: string;
+  queue: string;
+}
+
 /** One agent request. `title` is its identifier. */
 interface Run {
   title: string;
@@ -129,6 +136,7 @@ interface HomeInput extends InboxState {
   personas: PerSpace<Private<Default<Persona[], []>>>;
 
   journal: PerSpace<Private<Default<Journal[], []>>>;
+  agentNotices: PerSpace<Private<Default<AgentNotice[], []>>>;
   runs: PerSpace<Private<Default<Run[], []>>>;
   refusals: PerSpace<Private<Default<Refusal[], []>>>;
   membership: PerSession<Private<Default<string, "saved">>>;
@@ -177,9 +185,20 @@ const announceAgent = handler<
   RequiresOwner<
     { requestId: string; space: string; queue: string; status: string }
   >,
-  Pick<HomeInput, "owner" | "runs">
+  Pick<HomeInput, "owner" | "agentNotices" | "runs">
 >(({ requestId, space, queue, status }, state, { issuer }) => {
   requireOwner(state.owner, issuer);
+  // Only an installed notice follows a run that changes queues. Replacing
+  // it keeps the notice creation site in the lock for a server rollback.
+  const notice = state.agentNotices.find((r) => r.requestId === requestId);
+  const ended = status === "removed" || status === "completed" ||
+    status === "canceled";
+  const moved = notice !== undefined &&
+    (notice.space !== space || notice.queue !== queue);
+  if (notice !== undefined && (ended || moved)) {
+    state.agentNotices.remove(notice);
+  }
+  if (moved && !ended) state.agentNotices.push({ requestId, space, queue });
   const run = state.runs.find((r) => r.title === requestId);
   if (status === "removed") {
     if (run !== undefined) state.runs.remove(run);

@@ -121,7 +121,7 @@ impl Server {
         fs::write(root.join("spaces/follow.json"), policy.to_string()).unwrap();
         let creation = json!({
             "creators": { did(1): 5 },
-            "sender_role": true, "invitation_lifetime_ms": 120000, "invitation_by_secret": true
+            "invitation_lifetime_ms": 120000
         });
         fs::write(root.join("creation.json"), creation.to_string()).unwrap();
         let config = json!({
@@ -542,7 +542,7 @@ fn a_button_that_waits_for_the_server_is_a_notice_on_check_and_save() {
     let space = created["address"].as_str().unwrap();
     let source = r#"import {handler,pattern,UI,type PatternState,type Default} from '@commonfabric/pattern-language';
 type State={items:Default<{name:string}[],[]>};
-const add=handler<void,State>((_,s)=>{if(s.items.length===0)s.items.push({name:"Ada"});});
+const add=handler<void,State>((_,s,ctx)=>{if(ctx.random()<0.5)s.items.push({name:"Ada"});});
 export const App=pattern((s:PatternState<State>)=>({[UI]:<button onClick={add(s)}>Add</button>}));"#;
     fs::write(s.dir.path().join("names.tsx"), source).unwrap();
     for command in ["check", "save"] {

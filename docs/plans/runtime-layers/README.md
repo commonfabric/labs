@@ -102,9 +102,8 @@ only a part of the change needs it.
 | 11.2 | Remove what no deployment sets |  |  |  |
 | 11.3 | Agents are named as the writer |  |  |  |
 | 11.4 | `skip` decides |  | E, only if CFC §8.17.2 does not cover a row without a certificate |  |
-| 11.5a | Links and senders without a switch |  |  | Nothing changes on the team's servers, which set both keys |
+| 11.5a | Links and senders without a switch |  |  | A sender may write a row that no owner may read |
 | 11.6a | No endorsed plans, no reviewed actions |  | specs#158 | `Supplied::proposals` stays until 7.3. Removes `CreationPolicy::names_plans` and its use in `follow/recompile.rs` (LIFE-99) |
-| 11.11 | A restored value keeps its author |  | D |  |
 | 13.1 | A stored value has the readers of its place |  | A | Rows stored before keep their labels |
 | 13.9 | An export may have fewer readers than its space |  |  | Whoever may not read it loses the whole page until 1.5 |
 | 14.5 | A link to a page on another server can be pressed |  |  |  |
@@ -120,7 +119,6 @@ Changes 1.5, 4.6 and 13.1 edit `state.rs`. Land them in that order.
 | --- | --- | --- | --- | --- |
 | 5.1 | A role belongs to a write |  |  | A reader's act sends no request until 6.2b. The test of labs#11113 stays green |
 | 12.1 | A press names where the control was drawn |  |  |  |
-| 1.2 | A page says why it did not open |  |  |  |
 | 9.3a | Work that waits in its own space needs no open page | [labs#11154](https://github.com/commonfabric/labs/pull/11154), [labs#11168](https://github.com/commonfabric/labs/pull/11168) |  | A call into another space still ends with the session of an agent until 9.3b |
 | 9.12 | Rules that read another instance of their space | [labs#11112](https://github.com/commonfabric/labs/pull/11112) |  |  |
 | 1.7 | An undo looks up the version that each row uses | [labs#11040](https://github.com/commonfabric/labs/pull/11040) |  | Built. Rows whose label names the people of an input still refuse an undo, and an event on a branch cannot create an instance |
@@ -157,7 +155,7 @@ One after the other, because they edit the same file: `event.rs`: 5.1, 1.3 and
 | 12.3 | The page opens parts | 12.1 |  | Another server reads "not supported yet" until 12.6 |
 | 1.4 | A refused write says why | 1.3 |  |  |
 | 1.6 | A withheld list withholds its place | 1.5 | E | Open pages reload (new feature name) |
-| 1.11 | Files and the shell say what happened | 1.2 |  |  |
+| 1.11 | Files and the shell say what happened |  |  |  |
 | 2.3a | Membership of any space on one server | 2.2 |  |  |
 | 3.11 | A cursor reaches whoever may read it | 3.1, 2.2 |  |  |
 | 5.12 | A reader can upload to their own draft | 5.1 |  | Decide the limit for each person first |
@@ -187,7 +185,6 @@ One after the other, because they edit the same file: `event.rs`: 5.3, 5.4a,
 | 9.2 | Several calls, calls with writes | 5.4a; signed acts: 10.2 |  | Deliver waiting rows before 9.3b |
 | 10.3 | Handlers call the space | 10.1, 10.2, 5.4a; 9.2 for another space | B |  |
 | 1.9 | An input, a role and a row opened by its address withhold only themselves | 1.5, 1.6 |  |  |
-| 12.4 | Home uses a reference | 12.3 |  |  |
 | 13.3 | One word leaves rows out | 13.1, 1.6 | A, E |  |
 | 13.8 | The compiler says what it can see | 13.2, 1.5, 1.6 |  | Read the notes of all patterns before it lands |
 | 7.2 | The harness asks | 7.1, 3.4, 2.2, 13.1 | specs#158 | Delegations that name `propose` need `ask` and `withdraw` |
@@ -215,7 +212,7 @@ One after the other, because they edit the same file: `event.rs`: 5.6, 10.3,
 | 11.9 | Drafts and "Update for Family" | 11.8, 3.4, 8.9 | D | An agent that states no limit needs a press or a statement in a shared space from here on |
 | 13.5 | `cf test` looks as a second person | 13.2, 1.5, 1.6, 5.1 | E | Read the notes of all patterns before it lands |
 | 13.7 | The documents | 13.1, 13.3, 13.8 | A |  |
-| 12.5 | Remove the evaluation of parts in a page | 12.4, measurements |  | Not beside 5.9. Older sessions get `update-required` |
+| 12.5 | Remove the evaluation of parts in a page | measurements |  | Not beside 5.9. Older sessions get `update-required` |
 
 One after the other, because they edit the same file: `calls.rs`: 3.6, 9.3b,
 9.4.

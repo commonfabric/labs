@@ -3491,11 +3491,7 @@ impl Live {
                 current.omissions.insert((q, key.clone()), source);
                 Ok(())
             };
-            let mut options = crate::exec_core::composition::Listing {
-                skip_for_integrity: self.application.composition.skip_for_integrity,
-                audit: &mut audit,
-            };
-            host.listing(&d, query, via, &mut current.labels, &mut options, |id| {
+            host.listing(&d, query, via, &mut current.labels, &mut audit, |id| {
                 let Some(value) = exports.get(&(id, interface, field)) else {
                     return Ok(None);
                 };

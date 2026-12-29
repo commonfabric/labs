@@ -905,7 +905,7 @@ your harness. A failed run records its reason.
 - `cf agent show ID` adds the prompt, claimant, lease, progress and result.
 - `cf agent cancel ID` stops a waiting or running request. A worker stops
   when it reads the change. Of a cancellation and an answer, the first to
-  commit stands. An ended request refuses cancellation (exit 24).
+  commit stands. An ended request refuses cancellation (exit 26).
 - `cf agent remove ID` deletes the prompt, progress and result once the pattern
   has received its answer. Cancel an active request first.
 

@@ -36,8 +36,8 @@ export class RefusalNotice {
   readonly #made = new Map<string, Made>();
   #order = 0;
   #shownAt = 0;
-  /** When the person made the edit that the message says was lost. */
-  #lostAt?: Made;
+  /** Which action the current message describes. */
+  #noticeFor?: Made;
 
   /** Constructs an instance that shows its message with `notice`. */
   constructor(notice: Notice) {
@@ -47,7 +47,7 @@ export class RefusalNotice {
   /** Shows a message in place of the one before it. */
   show(message: string): void {
     this.#shownAt = Date.now();
-    this.#lostAt = undefined;
+    this.#noticeFor = undefined;
     this.#notice.show(message);
   }
 
@@ -59,34 +59,41 @@ export class RefusalNotice {
   /**
    * Removes the message if an event committed that the person made after it
    * appeared. The answer to something that they did before does not take it
-   * away. An event that committed without one of its values puts a message
-   * about that in its place.
+   * away. Report a fault or a value that the server did not keep only
+   * while the page still wants the result.
    */
-  settle(outcome: Settled): void {
+  settle(outcome: Settled, report = true): void {
     if (outcome.kind === "busy") return;
     const madeAt = this.#made.get(outcome.clientEventId);
     this.#made.delete(outcome.clientEventId);
-    if (outcome.kind !== "committed") return;
-    if (outcome.notKept) {
-      // Both edits can precede both replies. Show the later edit's loss.
+    if (!report) return;
+    const message = outcome.kind === "fault"
+      ? "The action failed on the server."
+      : outcome.kind === "committed" && outcome.notKept
+      ? notKeptMessage(outcome.notKept)
+      : undefined;
+    if (message) {
+      // Both actions can precede both replies. Keep the later action's message.
       if (madeAt) {
-        const last = this.#lostAt;
+        const last = this.#noticeFor;
         if (last && last.at === madeAt.at) {
           if (madeAt.order <= last.order) return;
         } else if (madeAt.at <= (last?.at ?? this.#shownAt)) {
           return;
         }
       }
-      this.show(notKeptMessage(outcome.notKept));
-      this.#lostAt = madeAt;
-    } else if (madeAt && madeAt.at > this.#shownAt) {
+      this.show(message);
+      this.#noticeFor = madeAt;
+    } else if (
+      outcome.kind === "committed" && madeAt && madeAt.at > this.#shownAt
+    ) {
       this.hide();
     }
   }
 
   /** Removes the message, for example when its view closes. */
   hide(): void {
-    this.#lostAt = undefined;
+    this.#noticeFor = undefined;
     this.#notice.hide();
   }
 }

@@ -60,7 +60,7 @@ fn reviewed(outcome: Outcome) -> Result<(), ReviewError> {
 }
 
 impl SpaceInstance {
-    /// Sets the deployment's lifetime bound and explicit open-invitation opt-in
+    /// Sets the deployment's lifetime bound
     /// for this writer. The default admits no new issuance.
     pub fn set_invitation_settings(&mut self, settings: InvitationSettings) {
         self.settings = settings;
@@ -111,7 +111,7 @@ impl SpaceInstance {
                 now_ms,
             );
         };
-        if !self.settings.invitation_by_secret || !self.matches(id, p).ok()? {
+        if !self.matches(id, p).ok()? {
             return None;
         }
         let t = self
@@ -317,7 +317,7 @@ impl SpaceInstance {
         })
     }
 
-    /// Checks the deployment setting on every presentation, including retries.
+    /// Checks the presentation against the digest, including on a retry.
     pub fn redeem_digest(
         &mut self,
         session: Session,
@@ -332,7 +332,6 @@ impl SpaceInstance {
             || self.metadata.is_home
             || session.acts_for
             || !(16..=crate::client::MAX_IDENTIFIER_BYTES).contains(&event.len())
-            || (presented.is_some() && !self.settings.invitation_by_secret)
         {
             return Ok(not_found(event));
         }

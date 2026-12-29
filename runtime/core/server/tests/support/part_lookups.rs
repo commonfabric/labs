@@ -748,7 +748,11 @@ async fn a_page_names_a_created_instance_that_has_no_view() {
         call(&mut owner, app, name, n, vec![("name", title)]).await;
     }
     let (_, render) = Tab::open(&server, "the page", app, &lock).await;
-    let texts = ["plain", "drawn", "This item is not available."];
+    let texts = [
+        "plain",
+        "drawn",
+        "This page does not exist, or you cannot open it.",
+    ];
     assert_eq!(texts.map(|text| times(&render, text)), [1, 2, 1]);
 }
 

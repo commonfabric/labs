@@ -333,6 +333,7 @@ pub(super) fn describe(request_id: u32, role: Role, peer: &super::Peer, live: &L
                 ("restored", "int"),
                 ("removed", "int"),
                 ("expired", "array"),
+                ("target", "bytes"),
             ]),
             Branch | Instantiate => Type::Scalar("bytes".into()),
             _ => Type::Scalar("unit".into()),

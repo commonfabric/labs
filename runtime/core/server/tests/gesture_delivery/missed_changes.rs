@@ -37,7 +37,7 @@ struct Field {
 }
 
 const LINES: &str = "lines: SCOPE<Default<Line[], []>>;";
-// Counting first keeps the append on the server and the list in a window.
+// The window cases below add a random draw to each list handler.
 const LINE: &str = "if (s.lines.length === 0) s.lines.push({ done: false });";
 
 const FIELDS: [Field; 7] = [
@@ -127,6 +127,15 @@ impl Field {
             .replace("SET", self.set)
             .replace("CLEAR", self.clear)
             .replace("SHOW", self.show);
+        // Keep a window through reconnect for every edit of this list.
+        let source = if self.start == LINE {
+            source.replace(
+                "((_, s) => {",
+                "((_, s, ctx) => { if (ctx.random() < 0) return;",
+            )
+        } else {
+            source
+        };
         compile(&source)
     }
 }
@@ -252,5 +261,33 @@ async fn a_page_that_reconnects_receives_only_what_its_person_can_read() {
     assert!(!carries(&answer, "berry"), "{answer:?}");
     assert_eq!(texts(app.view(0), "p"), ["apple", "apple"]);
     assert_eq!(texts(app.view(1), "p"), ["berry", "berry"]);
+    app.shutdown().await;
+}
+
+/// A finished view with no visible rows does not prove that a list is empty.
+#[tokio::test]
+async fn a_count_waits_when_another_persons_review_is_hidden() {
+    let source = REVIEWS
+        .replace(
+            "const add =",
+            r#"const count = handler<void, State>((_, s) => {
+            if (s.reviews.length === 0) throw new Error("Empty");
+        });
+        const add ="#,
+        )
+        .replace(
+            "<main>",
+            r#"<main><button onClick={count(s)}>Count</button>"#,
+        );
+    let mut app = Harness::install(compile(&source), &[1, 2]).await;
+    press(&mut app, 1, "Berry").await;
+    assert_eq!(texts(app.view(1), "p"), ["berry"]);
+    assert!(texts(app.view(0), "p").is_empty());
+    let count = app.submit(0, click("Count"));
+    assert!(count.event.is_some());
+    assert!(!count.predicted.refused);
+    assert!(texts(&count.predicted, "p").is_empty());
+    app.settle(count).await;
+    assert!(texts(app.view(0), "p").is_empty());
     app.shutdown().await;
 }

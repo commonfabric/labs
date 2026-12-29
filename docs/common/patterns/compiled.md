@@ -1160,6 +1160,67 @@ which only the browser has: clear a draft in another handler. One handler run
 can store about 450,000 bytes of Markdown, which is far more than an ordinary
 page has. LANG-144 lists what is kept.
 
+## Read a mail message
+
+`parseMail` splits a message into its headers, addresses, text, HTML and
+attachments. Mail services give the whole message as base64:
+
+```tsx
+// Shown as a compiled pattern.
+import {
+  decode,
+  type Default,
+  handler,
+  htmlToMarkdown,
+  parseMail,
+  pattern,
+  type PatternState,
+} from "@commonfabric/pattern-language";
+
+interface Letter {
+  from: string;
+  subject: string;
+  text: string;
+  sent?: Temporal.Instant;
+}
+
+type State = { letters: Default<Letter[], []> };
+
+const receive = handler<{ raw: string }, State>(({ raw }, s) => {
+  const mail = parseMail(Uint8Array.fromBase64(raw, { alphabet: "base64url" }));
+  const sent = decode<Temporal.Instant>(mail.date ?? "");
+  s.letters.push({
+    from: mail.from[0]?.address ?? "",
+    subject: mail.subject ?? "",
+    text: mail.html ? htmlToMarkdown(mail.html) : mail.text ?? "",
+    sent: sent.status === "fulfilled" ? sent.value : undefined,
+  });
+});
+
+export default pattern((s: PatternState<State>) => ({
+  letters: s.letters,
+  receive: receive(s),
+}));
+```
+
+Call it in a handler and store what the view shows. The browser does not have
+the function, so the result appears when the server has run the handler.
+
+Many messages have their text only as HTML. `mail.text` can then be missing, or
+hold no more than the footer of a mailing list.
+
+A malformed message does not refuse the event. `mail.problems` lists what could
+not be read. Send one message per event as bytes. If the handler decodes the
+message from base64, allow about 500,000 bytes for a message with a file or
+300,000 bytes for one whose text you store. The exact limit depends on the
+message and the other work the handler does. Ask the mail service for large
+files on their own.
+
+The sender decides what a message says. `from` does not prove who wrote it, and
+a file name can hold a path.
+
+LANG-148 lists the fields and limits.
+
 ## Work with local arrays and records
 
 A function and a handler can change an array that they made. An array from the
@@ -1771,7 +1832,7 @@ part has a `PerSession` field of its own. Pass the part the value, and pass a
 handler of the page as a `Verb` for its control.
 A part cannot store other data yet. If the page omits a `PerUser` or shared field, the part
 reads its declared default without storing it. Without a default, the place of
-the part shows "This item is not available." and the rest of the page works.
+the part shows "This page does not exist, or you cannot open it." and the rest of the page works.
 The same applies when a handler of the part reads or writes a field that the page
 passed, as in `<Rating stars={state.stars} />`. A part that fails for another
 reason shows the same text.
@@ -1799,7 +1860,7 @@ compose it, the browser does. The browser cannot resolve a wish, so each wish th
 this page declares is unavailable: `isUnavailable` returns `true` for it, and
 any other expression that uses it shows nothing. The rest of the page is shown.
 A part with an unbound `PerUser` or shared field that has no default shows
-"This item is not available."
+"This page does not exist, or you cannot open it."
 If the browser composes a page that also has a text editor, the place of an
 optional instance from a stored reference stays empty. Where the server composes
 the page, a text editor makes no difference.
@@ -2659,10 +2720,16 @@ times 1,000). The page uses the time of the press on its clock. The server
 uses its own clock, so the confirmed time may move a row in a sorted list.
 A handler that uses `ctx.random()` waits for the server.
 
-The browser shows the result of some events before the server answers. For each
-event binding where it cannot, `cf check` and `cf save` return a `CLIENT-50`
-notice, and the page shows the result only when the answer arrives. The notice
-is for information. It remains when the control shows a pending action.
+Counting a shared list, finding an item by a field and removing completed
+items can show at once when the page holds the complete list. A complete
+empty list counts as zero. With only a finished view, even an empty one,
+the page waits for the server. It also waits for personal lists and for
+writes to shared rows that depend on a list of this tab.
+
+`cf check` and `cf save` give a `CLIENT-50` notice for a binding that cannot
+run on the page. A binding that can run may still wait for a missing row or
+list. The notice is for information. It remains when the control shows a
+pending action.
 
 A pressed control that still waits for the server's answer after 150 ms, and
 whose result the page does not show yet, pulses slowly between 90 and 70 percent
