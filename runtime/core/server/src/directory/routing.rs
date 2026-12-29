@@ -17130,8 +17130,8 @@ export default pattern((s: PatternState<State>) => {{
         let directory = super::super::Directory::open(root.path(), policy)?;
         let (id, _) = create_space(&directory, &writer)?;
         let shared = &directory.shared;
-        assert!(shared.may_download(shared.turn(id).await?, &writer));
-        assert!(shared.may_download(shared.turn(id).await?, &agent));
+        assert!(shared.may_download(shared.turn(id).await?, &writer)?);
+        assert!(shared.may_download(shared.turn(id).await?, &agent)?);
         let stored = shared.upload(
             shared.turn(id).await?,
             &agent,
