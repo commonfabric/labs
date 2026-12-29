@@ -1848,9 +1848,11 @@ collaboration were compared against the real-time targets:
   ran.
 - **CLIENT-93.** A view displays a membership change with `cf-access`.
   Its `value` is one `Access` record. The compiler projects each field into
-  a separate scalar hole. The verifier checks the complete set of properties
-  and binds each hole to the reviewed control containing that display. A
-  control may disclose several acts. Each is shown once inside the control.
+  a separate scalar hole. When the record is a union, a field absent in the
+  current case delivers `false`, distinct from every value of that field.
+  The verifier checks the complete set of properties. A reviewed control
+  discloses every field of each act it contains. Each act is shown once in
+  that control. A display outside a control cannot supply evidence for it.
 
   The host supplies the face and the viewer's name for the principal or a
   proved profile. For an unknown principal it shows "Not known to you"

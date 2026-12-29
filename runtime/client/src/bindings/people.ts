@@ -99,9 +99,9 @@ export interface PeopleProvider {
 
   /**
    * Calls `onChange` whenever an answer the host gave may differ from the
-   * last one. It is called once, when the first face is drawn, with the
-   * references drawn then, and stands for every face drawn later; the
-   * returned function ends it when the last face goes.
+   * last one. It is called once, when the first face or space is drawn,
+   * with the person references drawn then. It covers every name drawn
+   * later. The returned function ends it when the last name goes.
    */
   subscribe?(
     references: readonly PersonReference[],
@@ -405,6 +405,7 @@ export class People {
   readonly #provider: PeopleProvider;
   readonly #watched = new Map<string, Watched>();
   readonly #queued = new Set<string>();
+  readonly #spaces = new Set<() => void>();
   #batch = 0;
   #stop: (() => void) | undefined;
 
@@ -433,14 +434,17 @@ export class People {
       if (watched.listeners.size) return;
       if (this.#watched.get(key) !== watched) return;
       this.#watched.delete(key);
-      // The last face is gone: so is the host's subscription. Faces that
-      // are redrawn in the same task keep it.
-      queueMicrotask(() => {
-        if (this.#watched.size) return;
-        this.#stop?.();
-        this.#stop = undefined;
-      });
+      this.#release();
     };
+  }
+
+  /** A control redrawn in the same task keeps the subscription. */
+  #release() {
+    queueMicrotask(() => {
+      if (this.#watched.size || this.#spaces.size) return;
+      this.#stop?.();
+      this.#stop = undefined;
+    });
   }
 
   #ask(key: string) {
@@ -449,15 +453,16 @@ export class People {
   }
 
   /**
-   * One subscription for as long as any face is drawn. The set of faces
-   * changing does not end it: the host's change covers all of its people.
+   * One subscription for as long as any face or space name is drawn.
+   * A change covers every name the host supplies.
    */
   #subscribe() {
-    if (this.#stop || !this.#watched.size) return;
+    if (this.#stop || (!this.#watched.size && !this.#spaces.size)) return;
     this.#stop = this.#provider.subscribe?.(
       [...this.#watched.values()].map((entry) => entry.reference),
       () => {
         for (const key of this.#watched.keys()) this.#ask(key);
+        for (const read of this.#spaces) read();
       },
     ) ?? (() => {});
   }
@@ -478,9 +483,29 @@ export class People {
       : checkedResults(found);
   }
 
-  /** The space name the viewer knows. */
-  async space(did: string) {
-    return await this.#provider.space?.(did);
+  /** Follows the name of a space, including for an act with no person. */
+  watchSpace(did: string, show: (name?: string) => void) {
+    let latest = 0;
+    const read = async () => {
+      const batch = ++latest;
+      let name: unknown;
+      try {
+        name = await this.#provider.space?.(did);
+      } catch {
+        // No title is available while the space cannot be read.
+      }
+      if (batch === latest) {
+        show(typeof name === "string" ? name.slice(0, NAME_LIMIT) : undefined);
+      }
+    };
+    this.#spaces.add(read);
+    queueMicrotask(() => this.#subscribe());
+    void read();
+    return () => {
+      latest++;
+      this.#spaces.delete(read);
+      this.#release();
+    };
   }
 
   /** Asks the host to open its own page for a person. */

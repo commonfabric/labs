@@ -964,7 +964,11 @@ describe("RowDriver", () => {
 
       it("separates simultaneous follows and ignores unrelated baselines", async () => {
         const { home, target, sent, deliver } = directoryPair();
-        const one = home.follow("11".repeat(32), 17);
+        const stop = new AbortController();
+        const one = home.follow("11".repeat(32), 17, {
+          signal: stop.signal,
+          wholeList: true,
+        });
         const two = target.follow("22".repeat(32), 17);
         const a = one.next();
         const b = two.next();
@@ -995,7 +999,9 @@ describe("RowDriver", () => {
         baseline(3n, 7, 8);
         baseline(4n, right.subId, right.requestId);
         expect((await next).value).toMatchObject({ message: { seq: 4n } });
-        await one.return();
+        const idle = one.next();
+        stop.abort();
+        expect((await idle).done).toBe(true);
         await two.return();
         expect(sent.slice(2).map((bytes) => decodeClientMessage(bytes)))
           .toMatchObject([

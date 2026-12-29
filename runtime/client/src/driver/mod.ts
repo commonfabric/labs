@@ -731,17 +731,41 @@ export class RowDriver {
    * subscription takes its ID from the descending end of the session's
    * request range, leaving low IDs for caller-managed subscriptions.
    */
-  async *follow(instance: string, view: number) {
+  async *follow(
+    instance: string,
+    view: number,
+    options: { signal?: AbortSignal; wholeList?: boolean } = {},
+  ) {
+    const { signal } = options;
+    if (signal?.aborted) return;
     const subId = 0xffff_ffff - this.#transcript.request;
-    const first = await this.subscribe(subId, undefined, { instance, view });
+    const count = options.wholeList && this.#welcome?.limits.window;
+    const first = await this.subscribe(subId, undefined, {
+      instance,
+      view,
+      ...(count && { window: { count, cursor: new Uint8Array() } }),
+    });
     if (first.kind === "refusal") throw refusedView(first);
     if (first.kind !== "first") throw new RowUnavailable("View unavailable");
+    // Wake the reader on an idle connection too. Readers of other exports
+    // recheck their own position before taking the next delivery.
+    const wake = () => {
+      this.#transcript.changed.resolve();
+      this.#transcript.changed = Promise.withResolvers<void>();
+    };
+    signal?.addEventListener("abort", wake);
     try {
+      if (signal?.aborted) return;
       yield { subId, message: first };
       // Renderer-only deliveries do not occupy directory history.
       let index = this.#transcript.messages.lastIndexOf(first) + 1;
-      while (true) {
-        const message = await this.receive(index++);
+      while (!signal?.aborted) {
+        if (index >= this.#transcript.messages.length) {
+          if (this.#transcript.failure) throw this.#transcript.failure;
+          await this.#transcript.changed.promise;
+          continue;
+        }
+        const message = this.#transcript.messages[index++];
         if (message.kind === "first" && message.subId === subId) {
           yield { subId, message };
         } else if (
@@ -761,6 +785,7 @@ export class RowDriver {
         }
       }
     } finally {
+      signal?.removeEventListener("abort", wake);
       if (!this.#transcript.failure) this.unsubscribe(subId);
     }
   }

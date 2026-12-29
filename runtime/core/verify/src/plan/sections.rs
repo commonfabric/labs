@@ -218,7 +218,7 @@ impl Schema<'_> {
                 sites: template.reviewed_sites(),
                 shown: template.root.shown_holes(),
             };
-            self.access_disclosures(&scene)?;
+            self.access_disclosures(template, &scene.sites)?;
             self.template_node(
                 &scene,
                 &template.root,
@@ -1608,9 +1608,13 @@ impl Schema<'_> {
     }
 
     /// A membership act is one display. Every field belongs to that display
-    /// alone and is disclosed together with the others by its enclosing control.
-    fn access_disclosures(&self, scene: &Scene<'_>) -> Check {
-        let template = scene.template;
+    /// alone. A control that contains it discloses every field. A display
+    /// outside a control cannot serve as evidence for any control.
+    pub(super) fn access_disclosures(
+        &self,
+        template: &TemplateDef,
+        sites: &PlanTable<u32, ReviewedSite<'_>>,
+    ) -> Check {
         let mut owners = PlanTable::new();
         let mut pending = vec![(&template.root, None)];
         while let Some((node, enclosing)) = pending.pop() {
@@ -1632,10 +1636,24 @@ impl Schema<'_> {
                         let ty = self.ty(slot.ty)?;
                         let field = name.index_key();
                         require(
-                            matches!(ty, TypeDef::Enum { .. })
+                            matches!(ty, TypeDef::Enum { .. } | TypeDef::Union { .. })
                                 == matches!(property, Attribute::Named { .. }),
                             InvalidTemplate,
                         )?;
+                        let ty = match ty {
+                            TypeDef::Union { cases } => {
+                                require(
+                                    properties.len() == 7
+                                        && !matches!(field, b"accessAct" | b"accessSpace")
+                                        && cases.len() == 2
+                                        && self.ty(*cases.get(&1).ok_or(InvalidTemplate)?)?
+                                            == &TypeDef::Bool,
+                                    InvalidTemplate,
+                                )?;
+                                self.ty(*cases.get(&0).ok_or(InvalidTemplate)?)?
+                            }
+                            _ => ty,
+                        };
                         require(
                             matches!(&slot.sink, SinkClass::ComponentProperty { property } if property == name)
                                 && match field {
@@ -1671,6 +1689,15 @@ impl Schema<'_> {
                                     b"accessSpace",
                                     b"accessUntil"
                                 ]
+                                | [
+                                    b"accessAct",
+                                    b"accessLimit",
+                                    b"accessMembers",
+                                    b"accessRole",
+                                    b"accessSpace",
+                                    b"accessSubject",
+                                    b"accessUntil"
+                                ]
                         ),
                         InvalidTemplate,
                     )?;
@@ -1694,7 +1721,7 @@ impl Schema<'_> {
             });
             pending.extend(children.iter().map(|child| (child, control.or(enclosing))));
         }
-        for (&id, site) in &scene.sites {
+        for (&id, site) in sites {
             if let EventBindingTarget::Reviewed { discloses, .. } = &site.event.target {
                 for hole in discloses {
                     if let Some(owner) = owners.get(hole) {
@@ -1706,7 +1733,7 @@ impl Schema<'_> {
         for (hole, owner) in &owners {
             if let Some(id) = owner {
                 require(
-                    matches!(&scene.sites[id].event.target, EventBindingTarget::Reviewed { discloses, .. } if discloses.contains(hole)),
+                    matches!(&sites[id].event.target, EventBindingTarget::Reviewed { discloses, .. } if discloses.contains(hole)),
                     InvalidEventBinding,
                 )?;
             }

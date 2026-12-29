@@ -1,7 +1,11 @@
 /** Reads the personal directory's projected lists and invokes its public verbs. */
 
 import { isPersonAddress, type PeopleProvider } from "@commonfabric/client";
-import { spaceDigest } from "@commonfabric/lib-shell/row";
+import {
+  Backoff,
+  DirectoryBusy,
+  spaceDigest,
+} from "@commonfabric/lib-shell/row";
 import {
   type Bytes,
   type Described,
@@ -37,6 +41,9 @@ export interface DirectoryPort {
 
   /** Reads every item of a projected list. */
   list(view: ReadableExport): Promise<readonly (ResultValue | undefined)[]>;
+
+  /** Follows the same window that list() reads. */
+  follow(view: ReadableExport, signal: AbortSignal): AsyncIterable<unknown>;
 
   /** Invokes a named verb on the same executable. */
   invoke(name: string, args: Bytes, eventId?: string): Promise<EventOutcome>;
@@ -243,6 +250,26 @@ export function personalDirectory(port: DirectoryPort) {
         payload(run.membershipId, { relation: runs, id: run.id }),
         id,
       ),
+    /** A baseline closes the gap between the first lookup and subscribing. */
+    async watchNames(signal: AbortSignal, changed: () => void) {
+      const views = port.description.exports.filter((e): e is ReadableExport =>
+        e.kind !== "verb" &&
+        ["personas", "profileNames", "spaces"].includes(e.name)
+      );
+      let remaining = views.length;
+      await Promise.all(views.map(async (view) => {
+        let first = true;
+        for await (const _ of port.follow(view, signal)) {
+          if (signal.aborted) return;
+          if (first) {
+            first = false;
+            // One refresh after all baselines covers the initial lookup.
+            if (--remaining) continue;
+          }
+          changed();
+        }
+      }));
+    },
     /** Profile names that the viewer's directory checked against their publishers. */
     async profileNames() {
       if (!port.description.exports.some((v) => v.name === "profileNames")) {
@@ -296,17 +323,21 @@ export function personalDirectory(port: DirectoryPort) {
 export function directoryPeople(
   principal: string,
   directory: () => Promise<
-    Pick<PersonalDirectory, "personas" | "profileNames">
+    Pick<PersonalDirectory, "personas" | "profileNames" | "watchNames">
   >,
   space: PeopleProvider["space"],
+  forgetSpaces?: () => void,
 ): PeopleProvider {
   /** The viewer's names take precedence over what a profile calls itself. */
-  async function peopleNames() {
+  async function peopleNames(signal?: AbortSignal) {
+    signal?.throwIfAborted();
     const home = await directory();
+    signal?.throwIfAborted();
     const [personas, profiles] = await Promise.all([
       home.personas(),
       home.profileNames(),
     ]);
+    signal?.throwIfAborted();
     const yours = new Map(personas.map((p) => [p.principal, p.label]));
     yours.set(principal, "You");
     const proved = new Map<string, string>();
@@ -320,6 +351,38 @@ export function directoryPeople(
 
   return {
     space,
+    subscribe(_, onChange) {
+      const backoff = new Backoff();
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      let current = new AbortController();
+      const changed = () => {
+        forgetSpaces?.();
+        onChange();
+      };
+      async function listen() {
+        const listener = current;
+        try {
+          const home = await directory();
+          if (!listener.signal.aborted) {
+            await home.watchNames(listener.signal, changed);
+          }
+        } catch (error) {
+          if (listener.signal.aborted) return;
+          listener.abort();
+          changed();
+          if (error instanceof DirectoryBusy) {
+            backoff.postpone(error.retryAfterMs);
+          }
+          current = new AbortController();
+          timer = setTimeout(listen, backoff.next());
+        }
+      }
+      void listen();
+      return () => {
+        clearTimeout(timer);
+        current.abort();
+      };
+    },
     async resolve(references) {
       const { yours, proved } = await peopleNames();
       return references.map((reference) => {
@@ -335,7 +398,7 @@ export function directoryPeople(
             principal: id,
             name,
             yourName,
-            inPeople: !!yourName,
+            inPeople: yours.has(id),
           };
         }
         return yourName
@@ -344,11 +407,11 @@ export function directoryPeople(
       });
     },
     async search(text, options) {
-      const { yours, proved } = await peopleNames();
-      const names = new Map([
-        ...yours,
-        ...[...proved].filter(([id]) => !yours.has(id)),
-      ]);
+      const { yours, proved } = await peopleNames(options.signal);
+      const names = new Map(proved);
+      for (const [id, name] of yours) {
+        if (name.trim()) names.set(id, name);
+      }
       if (!options.includeSelf) names.delete(principal);
       for (const ref of options.exclude ?? []) {
         if ("principal" in ref) names.delete(ref.principal);

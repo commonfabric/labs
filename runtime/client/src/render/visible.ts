@@ -975,7 +975,8 @@ function findAnywhere(part: Drawn): Found {
  * Returns why a person could not see all that a press confirms, or
  * `undefined` if they could. The control has to be in view. A disclosed value
  * outside of the control can be scrolled away, because the person has seen it
- * on the way. If the page shows a value more than once, one place is enough.
+ * on the way. One occurrence of an ordinary value suffices. Every word
+ * of a membership act must be visible inside the pressed control.
  */
 export function unseen(confirmed: Confirmed): Unseen | undefined {
   const control = drawControl(confirmed);

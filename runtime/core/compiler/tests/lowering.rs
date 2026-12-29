@@ -6399,6 +6399,21 @@ fn a_membership_act_is_disclosed_once_inside_the_pressed_control() {
             act,
         )));
     }
+    let stored = source
+        .replace("type PatternState", "type PatternState,type Access")
+        .replace("space:string;", "act:Access;")
+        .replace(
+            r#"{ act:"invite", role:"writer", subject:ctx.viewer, space:s.space } as const"#,
+            "s.act",
+        );
+    let (_, mut plan) = accepted(&request(&stored));
+    assert_eq!(
+        named_properties(&mut plan)
+            .iter()
+            .filter(|(name, _)| name.starts_with("access"))
+            .count(),
+        5
+    );
     let dynamic = source
         .replace("space:string;", r#"space:string; role:"reader"|"writer";"#)
         .replace(r#"role:"writer""#, "role:s.role");

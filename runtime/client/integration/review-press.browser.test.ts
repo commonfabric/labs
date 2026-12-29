@@ -151,6 +151,56 @@ const cases: Record<string, (press: Press, page: Page) => Promise<void>> = {
     expect(link).toContain("Whoever opens the link, up to 20 people, until");
     expect(link).toContain("2040");
     expect(link).toContain("can read and change · Family");
+    await page.locator("cf-access").nth(3).evaluate((element) => {
+      Object.assign(element, {
+        accessAct: "delete",
+        accessRole: false,
+        accessUntil: false,
+        accessLimit: undefined,
+        accessMembers: 2,
+      });
+    });
+    expect(await displays.nth(3).innerText()).toBe(
+      "Delete Family, for all 2 members",
+    );
+  },
+
+  async "a stored act changes case without retaining a previous subject"(
+    press,
+    page,
+  ) {
+    const [person, space] = await page.evaluate(() =>
+      document.pressApi.people()
+    );
+    const absent = { tag: 1, payload: false };
+    const button = "button:has(cf-access)";
+    const display = page.locator("cf-access article[data-shown]");
+    await press.apply([
+      mount(10, 10),
+      setHole(10, 0, "invite"),
+      setHole(10, 1, space),
+      setHole(10, 2, { tag: 0, payload: person }),
+      setHole(10, 3, { tag: 0, payload: "reader" }),
+      setHole(10, 4, absent),
+      setHole(10, 5, absent),
+      setHole(10, 6, absent),
+    ]);
+    expect(await display.innerText()).toContain("Ben");
+    await press.click(button);
+    await press.expect({
+      pressed: [`invite ${space} ${person} reader false false false`],
+    });
+    await press.apply([
+      setHole(10, 0, "delete"),
+      setHole(10, 2, absent),
+      setHole(10, 3, absent),
+      setHole(10, 6, { tag: 0, payload: 5 }),
+    ]);
+    expect(await display.innerText()).toBe("Delete Family, for all 5 members");
+    await press.click(button);
+    await press.expect({
+      pressed: [`delete ${space} false false false false 5`],
+    });
   },
 
   async "membership changes show the host's names and stay visible for the press"(
@@ -209,6 +259,19 @@ const cases: Record<string, (press: Press, page: Page) => Promise<void>> = {
       "aria-describedby",
     );
     expect(described).toBe(await page.locator("cf-access").getAttribute("id"));
+    await page.locator(button).evaluate((element) => {
+      element.removeAttribute("aria-label");
+      element.setAttribute(
+        "aria-describedby",
+        "other " + element.getAttribute("aria-describedby"),
+      );
+    });
+    await press.apply([setHole(9, 2, "reader")]);
+    expect(await page.locator("cf-access").getAttribute("id")).toBeNull();
+    expect(await page.locator(button).getAttribute("aria-describedby")).toBe(
+      "other",
+    );
+    await press.apply([setHole(9, 2, "writer")]);
     await page.keyboard.down("Space");
     await page.evaluate(() => document.pressApi.rename("Benjamin"));
     expect(await display.innerText()).toContain("Benjamin");

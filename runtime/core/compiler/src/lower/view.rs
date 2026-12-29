@@ -1574,6 +1574,81 @@ impl<'a> Lower<'a, '_> {
         })
     }
 
+    /// Each hole in a review signs a scalar. An act chosen at run time can
+    /// change its fields, so every case supplies the same columns. False
+    /// marks an absent field and is distinct from every membership value.
+    fn access_fields(
+        &mut self,
+        f: &mut Frame,
+        act: &Value,
+        span: Span,
+    ) -> Result<Vec<(String, Value)>> {
+        let TypeDef::Union { cases } = self.plan.types[act.ty.0 as usize].clone() else {
+            let names = self
+                .names
+                .get(&act.ty)
+                .cloned()
+                .ok_or_else(|| f.fail("expected one membership act"))?;
+            return names
+                .into_iter()
+                .map(|name| {
+                    let field = self.member(f, act.clone(), &name, span)?;
+                    Ok((name, field))
+                })
+                .collect();
+        };
+        let mut fields = Vec::new();
+        let absent = self.ty(TypeDef::Bool);
+        for name in [
+            "act", "space", "subject", "role", "limit", "until", "members",
+        ] {
+            let payload = self.ty(match name {
+                "subject" => TypeDef::Principal,
+                "limit" | "until" | "members" => TypeDef::Number,
+                _ => TypeDef::String,
+            });
+            let ty = if matches!(name, "act" | "space") {
+                payload
+            } else {
+                self.ty(TypeDef::Union {
+                    cases: [(0, payload), (1, absent)].into(),
+                })
+            };
+            let mut arms = Map::new();
+            for (&tag, &case) in &cases {
+                let mut arm = self.branch_frame(f, tag)?;
+                let value = if self
+                    .names
+                    .get(&case)
+                    .is_some_and(|names| names.iter().any(|n| n == name))
+                {
+                    let record = arm.push(
+                        case,
+                        Operation::UnionGet { union: act.id, tag },
+                        act.trace.clone(),
+                    );
+                    let field = self.member(&mut arm, record, name, span)?;
+                    self.cast_value(&mut arm, field, payload, span)?
+                } else {
+                    self.literal(&mut arm, TypeDef::Bool, Literal::Bool { value: false })
+                };
+                let column = self.cast_value(&mut arm, value, ty, span)?;
+                arms.insert(tag, arm.arm(ty, Some(column.id)));
+            }
+            let field = f.push(
+                ty,
+                Operation::Switch {
+                    value: act.id,
+                    arms,
+                    default: None,
+                },
+                act.trace.clone(),
+            );
+            fields.push((name.to_owned(), field));
+        }
+        Ok(fields)
+    }
+
     fn element(
         &mut self,
         f: &mut Frame,
@@ -1941,13 +2016,8 @@ impl<'a> Lower<'a, '_> {
                     }
                     if tag == "cf-access" && key == "value" {
                         let act = self.expr(f, e)?;
-                        let names = self
-                            .names
-                            .get(&act.ty)
-                            .cloned()
-                            .ok_or_else(|| f.fail("expected one membership act"))?;
                         let mut holes = Vec::new();
-                        for name in names {
+                        for (name, field) in self.access_fields(f, &act, a.span)? {
                             let property = match name.as_str() {
                                 "act" => "accessAct",
                                 "space" => "accessSpace",
@@ -1958,7 +2028,6 @@ impl<'a> Lower<'a, '_> {
                                 "members" => "accessMembers",
                                 _ => return Err(f.fail("unexpected field in a membership act")),
                             };
-                            let field = self.member(f, act.clone(), &name, a.span)?;
                             let shape = self.property_shape(f, tag, property, field.ty)?;
                             let sink = SinkClass::ComponentProperty {
                                 property: property.into(),

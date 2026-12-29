@@ -897,6 +897,9 @@ async function browserRuntime(
                     if (name) return name;
                     return await rootTitle((await connect(did)).driver, did);
                   },
+                  () => {
+                    spaceNames = undefined;
+                  },
                 ),
                 onSubmit: history.preserve,
                 onCommit: history.changed,

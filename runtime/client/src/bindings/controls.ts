@@ -395,8 +395,13 @@ export function registerRowControls() {
     }
 
     #set(name: string, value: unknown) {
-      if (this.#fields.get(name) === value) return;
-      this.#fields.set(name, value);
+      // A union supplies false for the fields its current act lacks.
+      if (value === undefined || value === false) {
+        if (!this.#fields.delete(name)) return;
+      } else {
+        if (this.#fields.get(name) === value) return;
+        this.#fields.set(name, value);
+      }
       if (!this.isConnected) return;
       if (name === "accessSubject" || name === "accessSpace") this.#follow();
       else this.render();
@@ -406,6 +411,7 @@ export function registerRowControls() {
     #follow() {
       this.#stop?.();
       const generation = ++this.#generation;
+      this.#stop = undefined;
       this.#face = undefined;
       this.#space = undefined;
       const people = peopleFor(this);
@@ -443,8 +449,14 @@ export function registerRowControls() {
           this.#space = name?.trim();
           this.render();
         };
-        if (people) people.space(space).then(show, () => show());
-        else show();
+        if (people) {
+          const stopFace = this.#stop;
+          const stopSpace = people.watchSpace(space, show);
+          this.#stop = () => {
+            stopFace?.();
+            stopSpace();
+          };
+        } else show();
       }
       this.render();
     }

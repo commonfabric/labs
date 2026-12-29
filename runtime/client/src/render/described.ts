@@ -32,11 +32,14 @@ export function describeControl(
   read: () => readonly Value[],
 ) {
   let note: HTMLElement | undefined;
+  const added = new Set<string>();
+  const generated = new Map<Element, string>();
   return () => {
     const all = read();
     const previous = element.getAttribute("aria-describedby");
     const others = (previous ?? "")
-      .split(/\s+/).filter((id) => id && id !== note?.id);
+      .split(/\s+/).filter((id) => id && id !== note?.id && !added.has(id));
+    added.clear();
     // Refer to the display itself so a host lookup or rename updates what
     // a person hears. Each act has several holes, but only one description.
     const values = all.filter(({ nodes }) => {
@@ -48,21 +51,29 @@ export function describeControl(
         element.hasAttribute("aria-labelledby") ||
         element.hasAttribute("aria-label") || !isSpoken(act)
       ) {
-        act.id ||= `cf-act-${crypto.randomUUID()}`;
-        if (!others.includes(act.id)) others.push(act.id);
+        if (!act.id) {
+          act.id = `cf-act-${crypto.randomUUID()}`;
+          generated.set(act, act.id);
+        }
+        if (!others.includes(act.id)) {
+          added.add(act.id);
+          others.push(act.id);
+        }
       }
       return false;
     });
-    if (others.length && previous !== others.join(" ")) {
-      element.setAttribute("aria-describedby", others.join(" "));
+    for (const [act, id] of generated) {
+      if (act.id === id && added.has(id)) continue;
+      if (act.id === id) act.removeAttribute("id");
+      generated.delete(act);
     }
     if (!values.length || isNamedByContent(element, values)) {
-      if (!note) return;
-      note.remove();
+      note?.remove();
       note = undefined;
-      if (others.length) {
+      if (!others.length) element.removeAttribute("aria-describedby");
+      else if (previous !== others.join(" ")) {
         element.setAttribute("aria-describedby", others.join(" "));
-      } else element.removeAttribute("aria-describedby");
+      }
       return;
     }
     if (!note) {

@@ -272,6 +272,53 @@ renderer.registerTemplate(
   constants,
 );
 
+// A stored Access chooses a case at run time. Each varying column carries
+// its scalar or false, together with the case tag that the renderer unwraps.
+const fields = [
+  ["accessAct", ""],
+  ["accessSpace", ""],
+  ["accessSubject", "principal"],
+  ["accessRole", "string"],
+  ["accessLimit", "number"],
+  ["accessUntil", "number"],
+  ["accessMembers", "number"],
+];
+renderer.registerTemplate(
+  key(10),
+  template(
+    element(
+      "button",
+      [{
+        kind: "Component",
+        component: "cf-access",
+        properties: new Map<string, Attribute>(
+          fields.map(([name, type], hole) => [name, {
+            kind: "Hole",
+            hole,
+            shape: type
+              ? {
+                kind: "union",
+                name: "",
+                fields: [type, "boolean"].map((kind) => ({
+                  kind,
+                  name: "",
+                  fields: [],
+                })),
+              }
+              : undefined,
+          }]),
+        ),
+        events: new Map(),
+        children: [],
+      }],
+      [...surface],
+      [reviewed(1, fields.map((_, hole) => hole))],
+    ),
+    fields.map(([property]) => ({ kind: "ComponentProperty", property })),
+  ),
+  constants,
+);
+
 let name = "Ben";
 let refresh: (() => void) | undefined;
 const api = {
