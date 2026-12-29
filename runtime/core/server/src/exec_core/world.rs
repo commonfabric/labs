@@ -167,6 +167,7 @@ pub(super) struct Projection {
     pub(super) pages: PageRows,
     pub instance: [u8; 32],
     session: Option<SessionId>,
+    answers: Option<AnswerReaders>,
     last_use: u64,
     retained_bytes: usize,
     reservation: Option<tokio::sync::SemaphorePermit<'static>>,
@@ -295,7 +296,9 @@ pub(super) fn promote_with(
             let reader = query
                 .host
                 .reader(query.actor.principal, query.policy.instance);
-            if !columns::private(plan)
+            // The fused scan has no issuer with which to select private answers.
+            if !h.demand.join_responses
+                && !columns::private(plan)
                 && !reader.selection.scoped()
                 && h.worlds.touched.is_empty()
                 && (width == 1 || pending.len() <= width)
@@ -816,7 +819,8 @@ impl Projected<'_> {
         relations: BTreeSet<RelationId>,
     ) -> HostResult<()> {
         let policy = query.policy;
-        let reader = query.host.reader(query.actor.principal, policy.instance);
+        let mut reader = query.host.reader(query.actor.principal, policy.instance);
+        reader.answers = self.projection.as_ref().and_then(|p| p.answers);
         let directory = reader
             .selection
             .directory
@@ -1232,7 +1236,7 @@ impl Worlds {
         let viewer = viewer.into();
         let reader = &viewer.reader;
         let cache_key = (plan.header.lineage, policy.instance, reader.principal.0);
-        let session = if columns::session_local(plan) {
+        let session = if reader.answers.is_some() || columns::session_local(plan) {
             viewer.session()
         } else {
             None
@@ -1256,6 +1260,7 @@ impl Worlds {
         entry.inputs.time = policy.time;
         entry.inputs.position.grants = policy.position.grants;
         let mut rebuild = entry.head != head
+            || entry.answers != reader.answers
             || !entry.loaded.is_subset(&loaded)
             // `load` binds the inputs, fills in rows that are not stored and
             // restores the fields of a session. A row of the running event can be
@@ -1388,6 +1393,7 @@ impl Worlds {
             *entry = Projection {
                 plan: Some(verified.hash()),
                 session,
+                answers: reader.answers,
                 loaded: required,
                 head,
                 dirty: std::mem::take(&mut entry.dirty),

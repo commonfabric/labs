@@ -142,8 +142,6 @@ pub(super) enum Registration {
 pub(super) struct Live {
     pub stages: BTreeMap<SpaceId, space_instance::following::Stage>,
     pub consumers: Vec<super::follow::Subscription>,
-    /// The revision of each lineage whose source was last looked at.
-    pub compared: BTreeMap<LineageId, u64>,
     pub engine: Option<super::engine::Engine>,
     pub core: SpaceInstance,
     // The large parts are in boxes, because each step of an evaluation moves this
@@ -219,7 +217,6 @@ impl Live {
             generation,
             journal_gap_gen: 0,
             stages: Default::default(),
-            compared: Default::default(),
             consumers: vec![],
             engine: None,
             position: 1,
@@ -1036,7 +1033,7 @@ pub(crate) struct Shared {
     #[cfg(test)]
     pub(super) collected: tokio::sync::Notify,
     /// The timers for events that a read caused, with the sessions that wait.
-    pub(super) held_reads: Mutex<BTreeMap<super::routing::HeldRead, std::sync::Weak<super::Peer>>>,
+    pub(super) held_reads: Mutex<BTreeMap<super::routing::HeldRead, super::routing::ReadTimer>>,
     pub(super) homes: crate::exec_core::roots::Homes,
     pub(super) heads: Arc<crate::exec_core::HeadTable>,
     pub(super) cold: Mutex<super::catchup::Mounted>,
@@ -1600,7 +1597,7 @@ fn reconcile(
                 super::restore::transfer_engine_intent(live.core.store(), id, catalog)?;
                 // The server can have stopped after the last commit and before
                 // the catalog had the rules in other spaces that it evaluates.
-                // The session that made the commit has ended.
+                // Who made the commit is not known any more.
                 let head = live.core.store().read(|s| s.image_positions())?;
                 let cut = (head.generation, head.space_position);
                 let writer = super::routing::RuleWriter::ended(PrincipalId(owner));
@@ -1963,6 +1960,9 @@ impl SpaceSlot {
         store.install_origins()?;
         let mut application = super::application::Worker::new(&mut store, policy)?;
         application.effects = effects.clone();
+        effects
+            .rates()
+            .restore(id, &store, crate::lifecycle::now())?;
         // A space that has never sent a request opens without this work.
         if requests {
             let dispatcher = OutboxDispatcher::open(store, effects.specs().clone())?;

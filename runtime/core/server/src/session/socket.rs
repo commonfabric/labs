@@ -593,6 +593,7 @@ impl Routing {
     /// Answers a request the gate refused: a routed stream ends with the
     /// refusal, while a session on the socket can reach other spaces.
     fn refuse(
+        state: &HttpState,
         peer: &Peer,
         scope: Option<&Scope>,
         request: &Request,
@@ -601,7 +602,18 @@ impl Routing {
         if scope.is_some() {
             return Err(refusal.into());
         }
-        peer.defer(request);
+        // A page can move to another server while a one-time read is
+        // outside its turn. The socket cannot open it there on either try.
+        if matches!(refusal, GateRefusal::GateClosed { current: None })
+            && matches!(request, Request::View(ClientMessage::Subscribe(_), options) if options.page.is_some())
+            && peer
+                .target(request)
+                .is_some_and(|space| state.directory.shared.elsewhere(space))
+        {
+            peer.refuse_with(request, Refusal::NotSupported);
+        } else {
+            peer.defer(request);
+        }
         Ok(())
     }
 
@@ -787,7 +799,7 @@ impl Routing {
         let mut request = request;
         let mut permit = match Self::admit(state, &peer, scope, &request) {
             Ok(permit) => permit,
-            Err(refusal) => return Self::refuse(&peer, scope, &request, refusal),
+            Err(refusal) => return Self::refuse(state, &peer, scope, &request, refusal),
         };
         let place = queued(&request, &extensions).then(crate::directory::next_place);
         let Some(mut admission) = directory.admit(&peer, &mut request, true, place) else {
@@ -824,7 +836,7 @@ impl Routing {
                 // compilation does not hold up a seal.
                 permit = match Self::admit(state, &peer, scope, &request) {
                     Ok(permit) => permit,
-                    Err(refusal) => return Self::refuse(&peer, scope, &request, refusal),
+                    Err(refusal) => return Self::refuse(state, &peer, scope, &request, refusal),
                 };
                 (request, extensions, compiled)
             } else {
@@ -900,7 +912,7 @@ impl Routing {
             let (request, admission) = resumed.admission(next.clone());
             let permit = match Self::admit(state, &peer, scope, &request) {
                 Ok(permit) => permit,
-                Err(refusal) => return Self::refuse(&peer, scope, &request, refusal),
+                Err(refusal) => return Self::refuse(state, &peer, scope, &request, refusal),
             };
             let turn = directory.route(&peer, &request, permit).await;
             let work = (request, Options::default(), Default::default());

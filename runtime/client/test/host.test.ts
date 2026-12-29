@@ -553,20 +553,21 @@ function fixture(
     },
   });
 
-  function open(subId = 1, space = "space"): void {
+  function open(subId = 1, space = "space", part = false): void {
     host.subscribe({
       subId,
+      ...(part ? { page: "public" as const } : {}),
       space: options?.confirmReview ? oldHash : id(space),
       instance: options?.confirmReview ? newHash : id("instance"),
-      view: 1,
+      view: part ? 0 : 1,
       window: { cursor: empty, count: 50 },
       parameters: empty,
       includeChanges: false,
     });
   }
 
-  function show(): void {
-    open();
+  function show(part = false): void {
+    open(1, "space", part);
     changes = [mountScreen, setHole(1, 0, "confirmed")];
     if (pendingDisplay && !editor) changes.push(setHole(1, 1, "pending"));
     transport.receive(first(transport.subscriptions()[0]!));
@@ -690,8 +691,9 @@ describe("host", () => {
     f.scheduler.paint();
     f.open(2);
     f.host.unmount(1);
-    f.open(3);
-    for (const subId of [2, 3]) {
+    f.open(3, "space", true);
+    f.open(4);
+    for (const subId of [2, 3, 4]) {
       f.stage([
         {
           kind: "Mount",
@@ -699,7 +701,7 @@ describe("host", () => {
           templateKey: key(1, oldHash),
           parent: { kind: "root", subId },
         },
-        setHole(subId, 1, subId === 2 ? "Part" : "Branch"),
+        setHole(subId, 1, subId === 4 ? "Branch" : "Part"),
       ]);
       f.transport.receive(
         first(f.transport.subscriptions()[subId - 1]!, BigInt(subId)),
@@ -2365,7 +2367,8 @@ describe("host", () => {
       expect(f.errors).toEqual([]);
     });
 
-    it("reviews the new row and labels from an unsolicited First", async () => {
+    /** Reviews the replacement row using the view that delivered it. */
+    async function reviewReplacement(part: boolean) {
       const payload = JSON.stringify({
         user_inputs: {},
         template_hash: newHash,
@@ -2389,12 +2392,29 @@ describe("host", () => {
         token: empty,
         serverSignature: empty,
       };
-      f.show();
+      f.show(part);
       const request = f.transport.subscriptions()[0]!;
+      const view = 1;
+      const ids = new FrameWriter("payload");
+      ids.identifier(oldHash);
+      ids.text("viewer");
+      ids.identifier(request.space);
+      ids.identifier(newHash);
+      ids.bytes(Uint8Array.fromHex(oldHash));
+      ids.u32(view);
+      // No parameters, window bounds, evidence, bindings, floors or inputs.
+      ids.u32(0);
+      ids.bool(false);
+      ids.bool(false);
+      ids.bytes(new Uint8Array(3 * 8 + 4));
+      ids.blob(empty);
+      ids.u32(0);
+      ids.u32(0);
+      ids.u32(0);
       const w = new FrameWriter("payload");
       w.u32(0);
       w.u32(1);
-      w.u32(request.view);
+      w.u32(view);
       w.u32(0);
       w.u32(2);
       // Window existence and a new row sharing one label.
@@ -2414,7 +2434,11 @@ describe("host", () => {
       w.u32(0);
       w.u32(0);
       const rows = w.finish();
-      const replacement = { ...first(request, 2n), rows };
+      const replacement = {
+        ...first(request, 2n),
+        rows,
+        identifiers: ids.finish(),
+      };
       const bytes = encodeMessage(replacement);
       baselineMode.set(bytes, "live");
       f.stage([setHole(1, 0, "replacement")]);
@@ -2427,7 +2451,7 @@ describe("host", () => {
       const labels = new ReviewLabels();
       labels.apply(rows, false);
       const bindings = labels.bindings({
-        view: request.view,
+        view,
         template: 0,
         planHash: oldHash,
         columns: new Map([["0", 0]]),
@@ -2437,13 +2461,19 @@ describe("host", () => {
       expect(f.transport.events()[0]?.evidence).toEqual(
         templateEvidence(
           { seq: 2n, bindings },
-          request,
+          { subId: request.subId, view },
           replacement.positions,
           payload,
         ),
       );
       await f.host.close();
-    });
+    }
+
+    it("reviews the new row and labels from an unsolicited First", () =>
+      reviewReplacement(false));
+
+    it("reviews a part with the view the server selected for it", () =>
+      reviewReplacement(true));
 
     it("preserves the original negotiation and delta count through recovery", () => {
       for (

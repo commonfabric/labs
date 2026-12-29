@@ -108,6 +108,15 @@ impl Drop for Held {
 }
 
 impl ReadGate {
+    /// Keeps new reads from starting, ends reuse of the snapshot and
+    /// tells the long reads to end.
+    pub(super) fn close(&self) {
+        let mut state = self.state.lock().expect("read gate");
+        state.closed = true;
+        self.combined.close();
+        self.end_reads(&state, Duration::ZERO);
+    }
+
     /// Starts a long read that ends when the result drops. The caller holds the
     /// writer, so that no commit and no other work on the log can have paused
     /// the reads for longer than a moment. It fails if one has, and never waits.
@@ -236,13 +245,6 @@ impl Running {
         state.paused = true;
         let timeout = state.timeout(PATIENCE);
         self.drain(state, timeout)
-    }
-
-    /// Keeps new reads from starting, and tells the long ones to end.
-    pub(super) fn close(&self) {
-        let mut state = self.state.lock().expect("read gate");
-        state.closed = true;
-        self.end_reads(&state, Duration::ZERO);
     }
 
     /// Keeps new reads from starting, and waits for those that run. The long

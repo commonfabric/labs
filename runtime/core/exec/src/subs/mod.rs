@@ -267,7 +267,7 @@ impl BrowserMounts {
         } else {
             entry.remove(&mut batch.changes);
             if !entry.refused {
-                batch.changes.push(Change::Refused { event: None });
+                batch.changes.push(Change::ViewRefused { subscription: id });
             }
             entry.refused = true;
         }

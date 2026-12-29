@@ -363,6 +363,7 @@ export async function install(
     visit: (url: string) => Promise<void>,
     measureSize = false,
     assets = build.assets,
+    env: Record<string, string> = {},
   ) {
     const config = join(base, "server.json");
     await Deno.writeTextFile(
@@ -372,7 +373,7 @@ export async function install(
     const child = new Deno.Command(server, {
       cwd: root,
       args: ["--compile-mode", "in-process", config],
-      env: { CF_SIGNING_SEED_FILE: seed },
+      env: { ...env, CF_SIGNING_SEED_FILE: seed },
       stdout: "null",
       stderr: "piped",
     }).spawn();
@@ -834,12 +835,16 @@ export async function install(
       await host(source, "seed", visit);
       return await directorySizes(source);
     },
-    /** Runs a visit on a copy. `assets` replaces the demo client's files. */
+    /**
+     * Runs a visit on a copy. `assets` replaces the demo client's files, and
+     * `env` adds variables to the server's environment.
+     */
     async serve(
       layer: string,
       last: boolean,
       visit: (url: string) => Promise<void>,
       assets?: string,
+      env?: Record<string, string>,
     ) {
       try {
         await run("cp", [
@@ -847,7 +852,7 @@ export async function install(
           source,
           data,
         ]);
-        return await host(data, layer, visit, last, assets);
+        return await host(data, layer, visit, last, assets, env);
       } finally {
         await Deno.remove(data, { recursive: true });
       }
