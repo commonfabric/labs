@@ -670,7 +670,8 @@ async function members(connection: DeviceConnection) {
     if (subject?.kind !== "bytes" || role?.kind !== "enum") {
       throw new Error("Invalid membership");
     }
-    result.set(membershipSubject(subject.value), roles[role.value]);
+    const name = membershipSubject(subject.value);
+    if (name !== undefined) result.set(name, roles[role.value]);
   }
   return result;
 }

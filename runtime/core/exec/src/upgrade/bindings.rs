@@ -60,22 +60,33 @@ pub struct UnmatchedCall {
 /// [`broken_binding`] accepts (XSPACE-37). A pattern and the instances that it
 /// creates take their new versions together, so calls between them match.
 pub fn unmatched_calls(
-    store: &Store,
+    space: &SpaceInstance,
     old: &PlanSchema<'_>,
     new: &VerifiedPlan<'_>,
 ) -> binding::Result<BTreeSet<UnmatchedCall>> {
     let mut calls = BTreeSet::new();
-    check_home(store, &Moves::installed(old, new), &mut calls)?;
+    let removed = |id| space.removed_instance(id);
+    check_home(
+        space.store(),
+        &removed,
+        &Moves::installed(old, new),
+        &mut calls,
+    )?;
     calls.retain(|call| call.caller != call.provider);
     Ok(calls)
 }
 
-pub(crate) fn broken_binding(store: &Store, moves: &Moves<'_>) -> binding::Result<Option<Broken>> {
-    check_home(store, moves, &mut BTreeSet::new())
+pub(crate) fn broken_binding(
+    store: &Store,
+    removed: &dyn Fn(Id) -> bool,
+    moves: &Moves<'_>,
+) -> binding::Result<Option<Broken>> {
+    check_home(store, removed, moves, &mut BTreeSet::new())
 }
 
 fn check_home(
     store: &Store,
+    removed: &dyn Fn(Id) -> bool,
     moves: &Moves<'_>,
     calls: &mut BTreeSet<UnmatchedCall>,
 ) -> binding::Result<Option<Broken>> {
@@ -83,7 +94,16 @@ fn check_home(
     let created = moves.created.keys().copied().collect();
     let moving = store.read(|s| s.moving_instances(lineage, &created))?;
     let version = |instance: Instance| (instance.plan, None);
-    check_bindings(store, View::Home { moving: &moving }, moves, version, calls)
+    check_bindings(
+        store,
+        View::Home {
+            moving: &moving,
+            removed,
+        },
+        moves,
+        version,
+        calls,
+    )
 }
 
 pub(super) fn require_generation_bindings(
@@ -179,6 +199,7 @@ pub(crate) fn broken_branch_binding<'a>(
 
 enum View<'a> {
     Home {
+        removed: &'a dyn Fn(Id) -> bool,
         moving: &'a Moving,
     },
     Cutover {
@@ -194,6 +215,24 @@ enum View<'a> {
 }
 
 impl View<'_> {
+    /// Whether this view no longer has a top-level instance. The store keeps the
+    /// rows and the bindings of such an instance, because a branch from before the
+    /// removal still shows it.
+    fn removed(&self, id: Id) -> bool {
+        match self {
+            Self::Home { removed, .. } => removed(id),
+            Self::Branch {
+                space,
+                base,
+                removed,
+            } => {
+                removed.contains(id.as_bytes())
+                    || space.removed_instance(id) && !space.instance_at(id, *base)
+            }
+            Self::Cutover { .. } => false,
+        }
+    }
+
     fn find<T>(
         &self,
         home: &binding::Snapshot<'_>,
@@ -239,7 +278,9 @@ fn check_bindings<'a>(
         // Compare the endpoints with the versions visible at the fork.
         let linked_plan = |instance: Instance| -> binding::Result<PlanHash> {
             if let View::Branch { base, .. } = &view {
-                return Ok(home.plan_before_move(instance.id, *base)?.unwrap_or(instance.plan));
+                return Ok(home
+                    .plan_before_move(instance.id, *base)?
+                    .unwrap_or(instance.plan));
             }
             Ok(instance.plan)
         };
@@ -255,41 +296,57 @@ fn check_bindings<'a>(
                     Leaves::Created(from) => Some(from),
                 })
                 .collect();
-            let consumes = edge.consumer_moves.and_then(|leaves| moves.versions(leaves));
-            let provides = edge.provider_moves.and_then(|leaves| moves.versions(leaves));
+            let consumes = edge
+                .consumer_moves
+                .and_then(|leaves| moves.versions(leaves));
+            let provides = edge
+                .provider_moves
+                .and_then(|leaves| moves.versions(leaves));
             let external = provides.is_none()
                 && consumes.is_some()
-                && matches!(edge.binding.source,Source::Instance(_))
-                && view.find(home, |s| s.external_instance(edge.provider))?.is_some();
-            if let View::Branch {
-                space,
-                base,
-                removed,
-            } = view
-            {
-                for id in [edge.child.id, edge.provider] {
-                    if external && id == edge.provider { continue; }
-                    if removed.contains(id.as_bytes()) {
-                        return Ok(true);
-                    }
-                    if !space.instance_at(id, base) {
-                        match home.row_owned_at(id, base)? {
-                            Some(true) => {}
-                            Some(false) => return Ok(true),
-                            None => return Ok(false),
-                        }
+                && matches!(edge.binding.source, Source::Instance(_))
+                && view
+                    .find(home, |s| s.external_instance(edge.provider))?
+                    .is_some();
+            for id in [edge.child.id, edge.provider] {
+                if external && id == edge.provider {
+                    continue;
+                }
+                if view.removed(id) {
+                    // A surviving consumer still opens with the binding, but
+                    // no value can pass through it without the provider.
+                    return Ok(id == edge.child.id
+                        || consumes.is_none_or(|v| keeps_slot(v.old, v.new, &edge)));
+                }
+                if let View::Branch { space, base, .. } = view
+                    && !space.instance_at(id, base)
+                {
+                    match home.row_owned_at(id, base)? {
+                        Some(true) => {}
+                        Some(false) => return Ok(true),
+                        None => return Ok(false),
                     }
                 }
             }
             if consumes.is_some_and(|v| !input_fits(v.old, v.new, &edge)) {
                 return Ok(false);
             }
+            // This branch still has the consumer at its base. The main line
+            // may have advanced its stored plan to one without this input.
+            let historical = matches!(view, View::Branch { space, .. }
+                if space.removed_instance(edge.child.id));
             // The remote plan is checked at use. Do not look up its address
             // digest as a local endpoint or permit a stronger minimum.
             if let Some(Versions { old, new }) = consumes.filter(|_| external) {
-                return Ok(edge.child.plan == old.hash() && handle_identity_fits(old,&edge)
-                    && edge.binding.fields.is_empty() && !edge.binding.allow_skip
-                    && new.accepts_export(new.inputs[&edge.input].ty,old,old.inputs[&edge.input].ty)
+                return Ok((historical || edge.child.plan == old.hash())
+                    && handle_identity_fits(old, &edge)
+                    && edge.binding.fields.is_empty()
+                    && !edge.binding.allow_skip
+                    && new.accepts_export(
+                        new.inputs[&edge.input].ty,
+                        old,
+                        old.inputs[&edge.input].ty,
+                    )
                     && retained_queries(old, new, edge.input));
             }
             let handle = matches!(edge.binding.source, Source::Instance(_) | Source::Verb(_));
@@ -325,7 +382,7 @@ fn check_bindings<'a>(
             };
             // Signature and collection numbers belong to the authenticated
             // consumer. Its selected executable can intern those types anew.
-            if handle {
+            if handle && !historical {
                 let hash = edge.child.plan;
                 let stored;
                 let schema = if let Some(v) = consumes.filter(|v| v.old.hash() == hash) {
@@ -381,16 +438,26 @@ fn check_bindings<'a>(
                             break;
                         }
                         let Some(next) = view.find(home, |s| {
-                            let Some(child) = s.instance(owner)? else { return Ok(None) };
+                            let Some(child) = s.instance(owner)? else {
+                                return Ok(None);
+                            };
                             let bindings = s.authenticated_bindings(child)?;
-                            let Some(Source::Instance(link)) = bindings.get(&input).map(|b| &b.source)
-                            else { return Ok(None) };
+                            let Some(Source::Instance(link)) =
+                                bindings.get(&input).map(|b| &b.source)
+                            else {
+                                return Ok(None);
+                            };
                             Ok((link.label == 0).then_some(Id::from_bytes(link.instance)))
-                        })? else {break};
-                        if seen.contains(&next) || matches!(view, View::Branch { removed, .. } if removed.contains(next.as_bytes())) {
+                        })?
+                        else {
+                            break;
+                        };
+                        if seen.contains(&next) || view.removed(next) {
                             break;
                         }
-                        let Some((installed, linked)) = view.find(home, |s| s.binding_endpoint(next))? else {
+                        let Some((installed, linked)) =
+                            view.find(home, |s| s.binding_endpoint(next))?
+                        else {
                             break;
                         };
                         ends = false;
@@ -400,7 +467,11 @@ fn check_bindings<'a>(
                             delegate = v.new.interface.delegate;
                             continue;
                         }
-                        let (hash, private) = if linked { (linked_plan(installed)?, None) } else { version(installed) };
+                        let (hash, private) = if linked {
+                            (linked_plan(installed)?, None)
+                        } else {
+                            version(installed)
+                        };
                         if !load_plan(store, home, &view, hash, private, &mut delegates)? {
                             return Ok(false);
                         }
@@ -445,21 +516,17 @@ fn check_bindings<'a>(
             } => snapshot
                 .unwrap_or(home)
                 .generation_bindings_fit(moving, accepts),
-            View::Branch {
-                space,
-                base,
-                removed,
-            } => home.branch_bindings_fit(
+            View::Branch { space, base, .. } => home.branch_bindings_fit(
                 lineage,
                 base,
                 |id, input| {
-                    (space.instance_at(id, base) && !removed.contains(id.as_bytes()))
+                    (space.instance_at(id, base) && !view.removed(id))
                         .then(|| space.prior_binding_batch(id, input, base))
                         .flatten()
                 },
                 accepts,
             ),
-            View::Home { moving } => home.generation_bindings_fit(moving, accepts),
+            View::Home { moving, .. } => home.generation_bindings_fit(moving, accepts),
         }
     })?;
     Ok((!fits).then_some(Broken {
@@ -722,7 +789,7 @@ fn input_fits(old: &PlanSchema<'_>, new: &VerifiedPlan<'_>, edge: &RetainedBindi
             let lists = passed_list(old, a.ty).zip(passed_list(new, b.ty));
             match lists.filter(|_| edge.child_linked) {
                 Some((before, after)) => before == after,
-                None => handle_kind(old, a.ty) == handle_kind(new, b.ty),
+                None => handle_shape(old, a.ty) == handle_shape(new, b.ty),
             }
         }
         Source::Value(_) => true,
@@ -730,7 +797,7 @@ fn input_fits(old: &PlanSchema<'_>, new: &VerifiedPlan<'_>, edge: &RetainedBindi
 }
 
 /// The kind of handle that an input takes, and whether it can be absent.
-fn handle_kind(
+fn handle_shape(
     plan: &PlanSchema<'_>,
     ty: TypeId,
 ) -> Option<(std::mem::Discriminant<RefKind>, bool)> {
@@ -762,15 +829,42 @@ pub(crate) fn passed_list(plan: &ExecutablePlan, ty: TypeId) -> Option<RelationI
         .map(|(&id, _)| id)
 }
 
-fn handle_identity_fits(stored: &PlanSchema<'_>, edge: &RetainedBinding) -> bool {
-    let Some(slot) = stored.inputs.get(&edge.input) else {
+/// A binding to a removed provider needs a slot of its kind. Its provider
+/// can supply neither values nor calls against a particular interface.
+fn keeps_slot(old: &PlanSchema<'_>, new: &VerifiedPlan<'_>, edge: &RetainedBinding) -> bool {
+    let Some(input) = new.inputs.get(&edge.input) else {
         return false;
     };
-    let ty = match stored.types[slot.ty.0 as usize] {
+    if matches!(edge.binding.source, Source::Instance(_) | Source::Verb(_)) {
+        return matches!(
+            (handle_kind(old, edge.input), handle_kind(new, edge.input)),
+            (
+                Some(RefKind::Instance { .. }),
+                Some(RefKind::Instance { .. })
+            ) | (Some(RefKind::Verb { .. }), Some(RefKind::Verb { .. }))
+                | (
+                    Some(RefKind::Collection { .. }),
+                    Some(RefKind::Collection { .. })
+                )
+        );
+    }
+    crate::space_instance::compatible(new, input, &edge.binding)
+}
+
+fn handle_kind(plan: &ExecutablePlan, input: InputId) -> Option<&RefKind> {
+    let slot = plan.inputs.get(&input)?;
+    let ty = match plan.types[slot.ty.0 as usize] {
         TypeDef::Optional { value } => value,
         _ => slot.ty,
     };
-    let TypeDef::Reference { kind } = &stored.types[ty.0 as usize] else {
+    match &plan.types[ty.0 as usize] {
+        TypeDef::Reference { kind } => Some(kind),
+        _ => None,
+    }
+}
+
+fn handle_identity_fits(stored: &PlanSchema<'_>, edge: &RetainedBinding) -> bool {
+    let Some(kind) = handle_kind(stored, edge.input) else {
         return false;
     };
     match (&edge.binding.source, kind) {
@@ -793,14 +887,7 @@ fn handle_fits(
     ends: bool,
     calls: &mut BTreeSet<UnmatchedCall>,
 ) -> bool {
-    let Some(slot) = reader.inputs.get(&edge.input) else {
-        return false;
-    };
-    let ty = match reader.types[slot.ty.0 as usize] {
-        TypeDef::Optional { value } => value,
-        _ => slot.ty,
-    };
-    let TypeDef::Reference { kind } = &reader.types[ty.0 as usize] else {
+    let Some(kind) = handle_kind(reader, edge.input) else {
         return false;
     };
     let id = match (&edge.binding.source, kind) {

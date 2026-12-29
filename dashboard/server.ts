@@ -19,6 +19,8 @@
  *   GCP_BILLING_TABLE                 cloud-spend tile, over the BigQuery REST
  *                                     API, authenticating as the workload in
  *                                     GKE or with GCP_SA_KEY locally
+ *   ROUTER_USAGE_TABLES               router usage tile, over the same API with
+ *                                     the same credentials
  *   DISCORD_BOT_TOKEN, DISCORD_GUILD_ID   online-by-role tile
  *   GH_TOKEN                          GitHub tiles; read access to the
  *                                     organization's members also powers the

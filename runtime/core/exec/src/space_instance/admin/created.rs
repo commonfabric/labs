@@ -212,6 +212,7 @@ impl CreatedPlans<'_> {
         let current = || Ok(linked.iter().map(|(hash, _)| *hash).collect());
         let created = match self.created_upgrades(
             compiled,
+            &|_| false,
             current,
             versions,
             LabelBasis::Installed,
@@ -251,6 +252,7 @@ impl CreatedPlans<'_> {
     pub(super) fn created_upgrades(
         &self,
         compiled: &CompiledSave<'_>,
+        removed: &dyn Fn(Id) -> bool,
         current: impl FnOnce() -> binding::Result<BTreeSet<PlanHash>>,
         installed: Versions<'_>,
         labels: LabelBasis<'_>,
@@ -274,7 +276,7 @@ impl CreatedPlans<'_> {
             .filter(|(old, _)| current.contains(&old.hash))
             .filter_map(|(old, schema)| Some((old.hash, schema.as_ref()?)))
             .collect::<Vec<_>>();
-        let recompiled = self.recompiled(compiled, installed, labels, &named)?;
+        let recompiled = self.recompiled(compiled, installed, labels, removed, &named)?;
 
         let mut steps = Vec::new();
         for (old, schema) in stored.iter().zip(&schemas) {
@@ -322,7 +324,7 @@ impl CreatedPlans<'_> {
                 installed,
                 created: created.collect(),
             };
-            let Some(broken) = broken_binding(self.store, &moves)? else {
+            let Some(broken) = broken_binding(self.store, removed, &moves)? else {
                 break;
             };
             let missed = steps
@@ -386,6 +388,7 @@ impl CreatedPlans<'_> {
         compiled: &CompiledSave<'a>,
         installed: Versions<'_>,
         labels: LabelBasis<'_>,
+        removed: &dyn Fn(Id) -> bool,
         named: &[(PlanHash, &PlanSchema<'_>)],
     ) -> binding::Result<BTreeMap<PlanHash, &'a VerifiedPlan<'a>>> {
         let LabelBasis::Recompiled(root) = labels else {
@@ -410,7 +413,7 @@ impl CreatedPlans<'_> {
             },
             created: created.collect(),
         };
-        if broken_binding(self.store, &moves)?.is_some() {
+        if broken_binding(self.store, removed, &moves)?.is_some() {
             plans.clear();
         }
         Ok(plans)

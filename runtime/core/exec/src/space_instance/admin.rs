@@ -364,6 +364,10 @@ struct Pending {
 }
 
 impl Administration {
+    pub(super) fn removed_instance(&self, id: Id) -> bool {
+        self.removed.contains_key(&id)
+    }
+
     // Once the first managed update replaces the configured head, neither
     // source history nor the active plan identifies the old head reliably.
     // Keep its exact prefix with that update, including plan-only installs.
@@ -917,7 +921,7 @@ impl SpaceInstance {
     /// Whether an event removed this top-level instance. An instance that is
     /// neither live nor removed has a record that this space could not adopt.
     pub fn removed_instance(&self, id: Id) -> bool {
-        self.admin.removed.contains_key(&id)
+        self.admin.removed_instance(id)
     }
 
     /// Enumerates the top-level instances that events have removed.
@@ -1741,8 +1745,9 @@ impl SpaceInstance {
         };
         let broken_binding = |plan: &VerifiedPlan<'_>| {
             if branch.is_none() {
+                let gone = |id| self.removed_instance(id);
                 let moves = crate::upgrade::Moves::installed(verified, plan);
-                let broken = crate::upgrade::broken_binding(&self.store, &moves)?;
+                let broken = crate::upgrade::broken_binding(&self.store, &gone, &moves)?;
                 return Ok(broken.map(|broken| broken.reason));
             }
             crate::upgrade::broken_branch_binding(self, base, &removed, verified, plan, |peer| {
@@ -1808,6 +1813,7 @@ impl SpaceInstance {
                 .collect::<binding::Result<Vec<_>>>()?;
             created = self.created_plans().created_upgrades(
                 &compiled,
+                &|id| self.removed_instance(id),
                 || {
                     let imports = self.schema_imports(previous, prior)?;
                     Ok(imports.into_iter().map(|(hash, _)| hash).collect())

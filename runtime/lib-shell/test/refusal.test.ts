@@ -6,32 +6,21 @@ import { describe, it } from "@commonfabric/test-support/test";
 
 import { RefusalNotice } from "../src/row/refusal.ts";
 
-/** A page whose first element can be the message. */
+/** A window that keeps the message it shows. */
 function page() {
-  const shown: (string | null)[] = [];
-  const alert = {
-    role: "",
-    textContent: "",
-    setAttribute(_name: string, value: string) {
-      this.role = value;
-    },
-    remove() {
-      shown.length = 0;
-    },
-  };
+  const shown: string[] = [];
   const notice = new RefusalNotice({
-    prepend: ({ textContent }: Pick<Element, "textContent">) =>
-      shown.splice(0, 1, textContent),
-  }, alert);
-  return { alert, notice, shown };
+    show: (text) => void shown.splice(0, 1, text),
+    hide: () => void shown.splice(0),
+  });
+  return { notice, shown };
 }
 
 describe("RefusalNotice", () => {
-  it("shows the last message as an alert", () => {
-    const { alert, notice, shown } = page();
+  it("shows the last message", () => {
+    const { notice, shown } = page();
     notice.show("Choose a room");
     notice.show("The page changed");
-    expect(alert.role).toBe("alert");
     expect(shown).toEqual(["The page changed"]);
   });
 
@@ -66,6 +55,37 @@ describe("RefusalNotice", () => {
       notice.show("The page changed");
       notice.settle({ clientEventId: "between", kind: "committed" });
       expect(shown).toEqual(["The page changed"]);
+    });
+
+    it("keeps a newer notice when an earlier edit lost a value", () => {
+      using _time = new FakeTime(1_000);
+      const { notice, shown } = page();
+      notice.made("earlier", 999);
+      notice.show("The page changed");
+      const notKept = { fields: ["note"], others: false };
+      notice.settle({ clientEventId: "earlier", kind: "committed", notKept });
+      expect(shown).toEqual(["The page changed"]);
+      notice.settle({ clientEventId: "unknown", kind: "committed", notKept });
+      expect(shown[0]).toContain('"note" is not kept');
+    });
+
+    it("names the later lost edit in either order of the replies", () => {
+      using _time = new FakeTime(1_020);
+      for (const later of [1_000, 1_010]) {
+        for (const order of [["note", "title"], ["title", "note"]]) {
+          const { notice, shown } = page();
+          notice.made("note", 1_000);
+          notice.made("title", later);
+          for (const field of order) {
+            notice.settle({
+              clientEventId: field,
+              kind: "committed",
+              notKept: { fields: [field], others: false },
+            });
+          }
+          expect(shown[0]).toContain('"title" is not kept');
+        }
+      }
     });
 
     it("says for each event which of its values are not kept", () => {
@@ -123,7 +143,7 @@ describe("RefusalNotice", () => {
   it("removes the message when its view closes", () => {
     const { notice, shown } = page();
     notice.show("The page changed");
-    notice.remove();
+    notice.hide();
     expect(shown).toEqual([]);
   });
 });

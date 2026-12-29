@@ -1888,18 +1888,19 @@ async fn waiting_stops_before_it_would_overrun_the_budget() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let (mut client, mut peer) = journal_session(Journal(dir.path().to_owned())).await?;
     let seen = notices(&mut client);
-    // Exponential backoff: 40 ms + 80 ms = 120 ms fit in 160 ms; a third wait
-    // (160 ms) would end at ~280 ms and exceed the budget.
+    // The waits are the requested delay times 1, 2 and 4: 10 ms, 20 ms and
+    // 59,980 ms. The third is within the budget alone, but not after the 30 ms
+    // that the first two take.
     client.set_busy_retry(Some(crate::BusyRetry {
-        max_wait: Duration::from_millis(160),
+        max_wait: Duration::from_secs(60),
         min_delay: Duration::from_millis(10),
+        max_delay: Duration::from_secs(60),
         jitter_pct: 0,
-        ..Default::default()
     }));
     let address = client.home_address()?;
     let respond = async {
-        for seq in 1..=3 {
-            resolution(&mut peer, seq, Some(40)).await?;
+        for (seq, delay) in [(1, 10), (2, 10), (3, 14_995)] {
+            resolution(&mut peer, seq, Some(delay)).await?;
         }
         Ok::<_, Box<dyn std::error::Error + Send + Sync>>(())
     };
@@ -1908,13 +1909,12 @@ async fn waiting_stops_before_it_would_overrun_the_budget() -> Result<()> {
     let (result, ()) = timeout(TIMEOUT, async { tokio::try_join!(resolve, respond) }).await??;
     let error = result.unwrap_err();
     assert!(error.is_busy(), "{error:?}");
-    assert_eq!(error.retry_after_ms(), Some(40));
-    assert!(started.elapsed() >= Duration::from_millis(120));
+    assert_eq!(error.retry_after_ms(), Some(14_995));
+    assert!(started.elapsed() >= Duration::from_millis(30));
     let seen = seen.lock().unwrap();
     assert_eq!(seen.len(), 2);
-    assert_eq!(seen[0].wait, Duration::from_millis(40));
-    assert_eq!(seen[1].wait, Duration::from_millis(80));
-    assert!(seen.iter().map(|n| n.wait).sum::<Duration>() <= Duration::from_millis(160));
+    assert_eq!(seen[0].wait, Duration::from_millis(10));
+    assert_eq!(seen[1].wait, Duration::from_millis(20));
     Ok(())
 }
 

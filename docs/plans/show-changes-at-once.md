@@ -10,8 +10,8 @@ how they were made.
       ([#11262](https://github.com/commonfabric/labs/pull/11262))
 - [x] Exact count from the compiled plans
 - [x] Step 1: send the rows of a short list for eligible views of shared data
-- [ ] Step 2: draw choices, ticks, new rows and removed rows at once
-- [ ] Step 3: time in a new row
+- [x] Step 2: draw choices, ticks, new rows and removed rows at once
+- [x] Step 3: time in a new row
 - [ ] Step 4: handlers that read a whole list
 - [ ] Step 5: long lists, with a design of its own
 
@@ -53,38 +53,29 @@ need the embedded patterns to be decided one by one.
 
 ## Why the page waits
 
-There are four causes. A check list has the first three, so no single repair
-helps it.
-
-1. **The compiler** marks a handler as predicted only if it sets single fields
-   of the pattern's own state, or changes nothing but this tab and reads no
-   stored row (`event_prediction` in `runtime/core/compiler/src/lower/view.rs`).
-   A handler that reads or writes a row of a list is never predicted.
-2. **The page can lack the rows a handler needs.** A finished view
-   contains the server's result. For example, a list can show the titles
-   of two items without giving the page either stored row. An input hold
-   gives the page the complete inputs of that view instead.
-3. **The page draws single values only.** Where a prediction runs,
-   `Scene::predict` copies the predicted holes and regions of one template into
-   the confirmed page. It adds, moves and removes no row of a list.
-4. **Pages with embedded patterns** draw no prediction of a stored value. The
-   refresh in `runtime/core/exec/src/client/mod.rs` leaves that branch before
-   the pending events run.
+A press waits if its handler needs information the page lacks, such as
+the result of a search or rows outside a window.
+The compiler checks what a handler reads and calls. The browser can run
+eligible handlers only where it has the rows that the handler needs.
+For example, a finished view can show two titles without supplying either
+stored row. An input hold gives the page the complete inputs of that view.
 
 The server first decides which views it must compute (`Demand::new` in
 `runtime/core/server/src/exec_core/demand.rs`). The count below measures that
 decision before choosing input holds. An instance added to a space begins
 with finished views for the whole page. So does a root with a field private
-to one person, a computed link, title or image, or a reviewed control.
-`exec_core/holds.rs` then tests which individual views can use rows.
+to one person, a computed link, title or image, a reviewed control, or a value
+of another instance. `exec_core/holds.rs` then tests which individual views can
+use rows.
 
 143 of the 186 entries have a page. The table counts the reasons for finished
 views on a page that is the root of its space:
 
 | Reason | Pages | Pages with only this reason |
 | --- | ---: | ---: |
-| None | 80 | |
-| A link, title or image address that the server checks | 49 | 36 |
+| None | 78 | |
+| A link, title or image address that the server checks | 49 | 22 |
+| A value of another instance, which the server reads | 27 | 2 |
 | A field with fewer readers than the space | 7 | 5 |
 | A form that names its reviewed writers | 7 | 3 |
 | Embedded patterns that the server puts together | 10 | 1 |
@@ -178,17 +169,14 @@ server has to do these things:
   ordinary native text fields such as `value={item.title}`. A component
   that can require public text keeps the server's checked result.
 
-The server keeps its projection for checking the next change. A prediction
-updates holes in its own template. A view without a predicted control or
-a checked text property keeps its window, even when a sibling view has a
-predicted control. This avoids reading a list again when it changes.
-The server can omit a window on an added instance or a page that
-otherwise gets only finished views. On an ordinary configured root, the
-exception is for a view with checked text. The other windows retain delta
-resume. Pages with checked addresses, reviewed controls, projected parts or
-editors stay with the server for now. On an ordinary root, a field of the
-tab can open a region locally. Such a page keeps its finished windows so
-the server can always supply the right one when a hold ends.
+The server keeps its projection for checking the next change. It considers
+holds for views that a predicted handler changes, including counts and lists
+outside the control's template. Unrelated lists keep their windows and
+delta resume. Pages with checked addresses, reviewed controls, projected parts or
+editors stay with the server for now. A tab keeps sending its selections for a collection even when
+its complete rows replace a window. Where the browser cannot identify
+all the controls needed for a later change of hold, the page keeps its
+finished windows.
 
 A reconnect tells the server the position of the page. That position
 cannot tell it whether an earlier frame replaced rows with a window.
@@ -203,9 +191,11 @@ the stored absence of a field.
 A scan of the in-memory table visits at most 51 slots. If the scan
 cannot finish there, an ordinary root keeps its window. For an instance
 added to a directory, the server can instead seek that instance's rows
-by owner in the store. A configured collection in a directory can have
-several authors as owners, so it keeps its window without a scan. A
-sibling instance's size cannot change the choice.
+by owner in the store. A configured collection can have several authors
+as owners. If the server already has the complete selection for this reader
+at the current revision, it reads those rows by identifier and checks them
+again. Otherwise a collection with excluded owners keeps its window. The
+size of a sibling instance cannot change the choice.
 
 The limit across the page is 50 rows and 512 KiB of decoded field values.
 Positions start at zero and have no gaps. A large value or an unreadable
@@ -242,11 +232,7 @@ projection. The trial raised the row limit to measure the larger lists.
 | 200 | 2.70 ms | 1,408 | 2.64 ms | 4,808 |
 | 1,000 | 9.54 ms | 7,008 | 11.62 ms | 26,008 |
 
-Two drawings of 1,000 rows would already take over 16 ms. The initial
-limit of 50 leaves time for the second drawing in step 2, DOM updates
-and slower devices. In `bench-pages`, both Counter buttons predict with
-these inputs. No button of Habit Tracker is predicted, so its lists stay
-finished windows. A tick still needs the handler and drawing work of step 2.
+The limit of 50 leaves time for DOM updates and slower devices.
 
 ### 2. Choices, ticks, new rows and removed rows
 
@@ -257,32 +243,33 @@ includes `if (s.items.includes(item)) s.selection = item`, which changes only
 this tab. The compiler and the verifier also allow a handler that the parent
 pattern passes in, if that handler itself is predicted.
 
-**Draw from the visible state.** Presence already works this way: the page is
-composed from a copy of its rows with the pending entries applied
-(`presence::preview`). The same copy takes all pending events, and the whole
-page is composed from it, embedded patterns included. Then trusted places are
-put back from the confirmed page. `Scene::predict` and its list of holes go
-away. Filters, order, counts and rows then follow from the ordinary evaluation.
+**Draw from the visible state.** The browser applies pending edits in order
+to a working copy of the rows. It draws the page and its embedded patterns
+from that copy. Filters, order, counts and list membership follow from the
+ordinary evaluation. Only a page with trusted places needs a second drawing
+to restore the confirmed values and the branches and lists that show them.
 
-Drawing twice for each press costs time. Before `Scene::predict` is removed, the
-smallest form of the new drawing is measured with 50 and with 1,000 rows. If a
-press takes longer than 16 ms at 1,000 rows, this design changes or the bound of
-step 1 is lower.
+The December 26, 2026 trial changed one title after checking membership.
+The table gives median WebAssembly `submit` times in V8 for 26 presses
+after ten warmups. Each press returned the changed text. The times exclude
+delivery, the first drawing and DOM work. Only the trial raised the input
+limit to 1,000 rows.
+
+| Rows | Title | Position and title |
+| ---: | ---: | ---: |
+| 50 | 0.35 ms | 0.30 ms |
+| 1,000 | 3.59 ms | 5.44 ms |
 
 **Which new row is which.** A predicted row is matched with the server's row by
 the statement that created both and by their order there (CLIENT-46). In a loop
 this can be the wrong row. For example, a handler copies all open items. The
 page knows of B, and the server also has A, so the page would take its B for the
-server's A. Until this step a page shows no such row before the answer. A press
-on B before the answer stays pending until the server answers. It is refused
-then and reaches no other row, which has tests.
-Once the page shows B, its element would become that of A, with the focus and
-the text that somebody typed there. So an element is kept only if nothing else
-is possible: the statement created as many rows on the server as in the page,
-each confirmed row has the values that the page predicted for it, and no two of
-these rows have the same values. Otherwise the elements of these rows are made
-again from the confirmed rows. This is part of this step and must not follow
-later.
+server's A. A press on B before the answer stays pending until the server answers.
+It is refused then and reaches no other row. Focus and typed text must stay
+with B. The page keeps an element only if the statement created as many rows
+on the server as on the page, each confirmed row has the predicted values,
+and no two of these rows have the same values. Otherwise the page builds new
+elements from the confirmed rows.
 
 **A view that the server evaluates** and that has no incremental form, such as a
 search, keeps its confirmed rows until the answer (CLIENT-49).
@@ -294,17 +281,16 @@ step removes again.
 
 ### 3. Time in a new row
 
-The server gives an event its time from its own clock (SERVER-16). The page uses
-its own clock for the prediction. The confirmed row replaces it. Two rules are
-needed:
+The page uses the browser clock at the press and keeps that time when it
+runs the handler again. The server gives the event its own time (SERVER-16).
+A handler reads whole seconds with `ctx.time` or the same time in milliseconds
+with `Date.now()`. When the confirmed row replaces the predicted one, its
+time can change and a sorted list can put it in another place (CLIENT-50).
 
-- If the handler ends with a `throw` in the browser after it read the time, the
-  event is sent all the same, because the server's time can decide otherwise.
-  CLIENT-48 says that nothing is sent, so it needs this exception.
-- A random number stays with the server. A dice roll must not show two results.
-
-The verifier refuses such a plan today (`Predict` with `Time`), and CLIENT-50
-says nothing about time. Both change in this step.
+If the handler reads the time and then throws, the page sends the event
+without showing the failure or any partial edits. The server's clock can
+decide otherwise (CLIENT-48). A throw before the read still ends the press
+on the page. A random draw waits for the server so it shows only one result.
 
 ### 4. Handlers that read a whole list
 
@@ -330,8 +316,8 @@ topic is open, so they come with the answer in any case.
 | --- | --- | --- |
 | Refused | Takes the change and all changes that build on it back, and shows the reason | Yes (CLIENT-48) |
 | Another order | Moves the element. Focus and text stay | Yes (CLIENT-33) |
-| A filter hides the row | The prediction uses the same filter. If the server's rows differ, the row goes with the answer | With step 2 |
-| The server created other rows | A predicted row becomes the server's row only if their values agree. Otherwise it is removed, and the server's row is added | With step 2 |
+| A filter hides the row | The prediction uses the same filter. If the server's rows differ, the row goes with the answer | Yes |
+| The server created other rows | A predicted row becomes the server's row only if their values agree. Otherwise it is removed, and the server's row is added | Yes |
 | Somebody else changed the row | The handler runs again on the new row | Yes (CLIENT-45) |
 
 A trusted place always shows confirmed values. A predicted row is no evidence of
@@ -376,11 +362,11 @@ gzip. How small the rows get with gzip is not measured yet. The server of
 89ba795313 opened that check list with 200 items and not with 300. The one of
 d446443222 opens it with 300. More were not tried.
 
-| Step | Browser module, estimated |
+| Step | Browser module, estimated unless measured |
 | --- | --- |
 | 0 | 0, and about 2,300 bytes of script before compression |
 | 1 | Below 1 KB |
-| 2 | One way to draw replaces another. Below 2 KB |
+| 2 | Measured growth of 7,918 bytes with gzip, to 649,736 bytes |
 | 3 | Close to 0 |
 | 4 | Below 1 KB |
 | 5 | Unknown |

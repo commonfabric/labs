@@ -389,6 +389,24 @@ fn retained(
     })
 }
 
+/// The number of the type of a handle input, which is local to the plan.
+fn handle_type(plan: &ExecutablePlan, input: InputId) -> Option<u32> {
+    let slot = plan.inputs.get(&input)?;
+    let ty = match plan.types.get(slot.ty.0 as usize)? {
+        TypeDef::Optional { value } => *value,
+        _ => slot.ty,
+    };
+    let TypeDef::Reference { kind } = plan.types.get(ty.0 as usize)? else {
+        return None;
+    };
+    match kind {
+        RefKind::Instance { interface } => Some(interface.0),
+        RefKind::Verb { signature } => Some(signature.0),
+        RefKind::Collection { row_type } => Some(row_type.0),
+        _ => None,
+    }
+}
+
 impl Writer<'_> {
     /// Advances authenticated addresses, their one-shot capture records and
     /// the instances themselves in the plan publication transaction. Created
@@ -425,25 +443,12 @@ impl Writer<'_> {
                 if let Some((plan, hash)) = edge.consumer_moves.and_then(next) {
                     target.consumer = hash.0;
                     // Signature and collection type numbers are local to the consumer.
-                    let Some(slot) = plan.inputs.get(&edge.input) else {
-                        return Ok(false);
-                    };
-                    let ty = match plan.types.get(slot.ty.0 as usize) {
-                        Some(TypeDef::Optional { value }) => *value,
-                        _ => slot.ty,
-                    };
-                    target.interface = match plan.types.get(ty.0 as usize) {
-                        Some(TypeDef::Reference {
-                            kind: RefKind::Instance { interface },
-                        }) => interface.0,
-                        Some(TypeDef::Reference {
-                            kind: RefKind::Verb { signature },
-                        }) => signature.0,
-                        Some(TypeDef::Reference {
-                            kind: RefKind::Collection { row_type },
-                        }) => row_type.0,
-                        _ => return Ok(false),
-                    };
+                    // An update can drop an input only if every instance that had it was
+                    // removed. A branch can still show such an instance, so its binding
+                    // stays, with the number of the last plan that had the input.
+                    if let Some(number) = handle_type(plan, edge.input) {
+                        target.interface = number;
+                    }
                 }
                 if let Some((_, hash)) = edge.provider_moves.and_then(next) {
                     target.provider = hash.0;

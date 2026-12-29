@@ -54,7 +54,7 @@ const COUNTS: &str = r#"s.turns = s.turns + 1;
 "#;
 
 /// The page with another field in each line, and `value` for it in new lines.
-fn page(field: &str, value: &str) -> String {
+pub(super) fn page(field: &str, value: &str) -> String {
     page_with(field, value, "", r#"[{text:"first", rank:7 VALUE}]"#)
 }
 

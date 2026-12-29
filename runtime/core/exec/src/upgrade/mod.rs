@@ -44,11 +44,15 @@ pub use labels::{FieldDefault, missing_defaults};
 /// with the installed plan and the migration of the rows. A follow tries a
 /// refused release again where an earlier version refused it (FOLLOW-24). Raise
 /// it in a change that can accept a release which was refused before.
-pub const COMPARISON: u32 = 4;
+pub const COMPARISON: u32 = 5;
 
-fn require_bindings(store: &Store, input: &UpgradeCheckInput<'_>) -> Result<()> {
+fn require_bindings(
+    store: &Store,
+    removed: &dyn Fn(Id) -> bool,
+    input: &UpgradeCheckInput<'_>,
+) -> Result<()> {
     let moves = Moves::installed(input.current, input.candidate);
-    if let Some(broken) = broken_binding(store, &moves)? {
+    if let Some(broken) = broken_binding(store, removed, &moves)? {
         return Err(Error::Rejected(broken.reason));
     }
     Ok(())

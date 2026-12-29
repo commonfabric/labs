@@ -56,8 +56,10 @@ a stated durable position ([Store and commit](06-store-and-commit.md)).
 - **XSPACE-5.** The grant is evaluated at each read against the granting
   space's current durable state
   ([LABEL-52](08-labels-and-policy.md#grants-and-revocation)).
-- **XSPACE-6.** Every row that leaves a space passes the grant check and the
-  delivery check for the requesting viewer. This holds on every path: the
+- **XSPACE-6.** The source space checks the requesting viewer's role
+  ([SPACE-10](21-spaces-and-membership.md#members-and-roles)) even when
+  the viewer reads through a reference on a page elsewhere. Each row also
+  passes the grant and delivery checks for that viewer. This covers the
   first rows, the target rows of a join, and the changes sent after a
   cursor.
 - **XSPACE-7.** The part of a query that runs against another space is a
@@ -699,6 +701,10 @@ after the first ([VIEW-87](07-queries-views-and-rules.md)).
   type. The type of a field that is itself a reference to an instance includes
   that instance's interface. The other fields of the instance and its view are
   not affected.
+  A binding stays stored after one of its two instances is removed, because a
+  branch from before the removal still shows that instance. An upgrade does
+  not check the binding of a removed consumer. For a removed provider, it
+  checks only that a consumer that is left keeps the input.
 - **XSPACE-38.** When a binding is made, fields are matched by exported
   name and type as [DATA-34](05-data-model.md) says, and the binding stores
   the match. After that a field is matched by its identifier. It is never

@@ -53,6 +53,7 @@ fn policy(name: &str) -> PolicyDef {
 
 fn scenario(case: Case, strict: bool) -> ExecutablePlan {
     let mut plan = fixture();
+    confirm_click(&mut plan);
     plan.policies = [(ALICE, policy("alice")), (BOB, policy("bob"))].into();
     plan.types.extend([
         TypeDef::Array { element: LINK },
@@ -545,14 +546,11 @@ fn replay(
         handles: Default::default(),
         payload: Default::default(),
     };
+    // Even when the server runs out of fuel, the browser sends the scan
+    // without inspecting the hidden branch of the handler.
     let submitted = browser.submit(gesture, 0.0).unwrap();
-    if exhausted {
-        assert!(submitted.event.is_none());
-        let text = "The handler reached the fuel limit (1000000).".into();
-        assert_eq!(submitted.render.changes, [Change::Threw { text }]);
-    } else {
-        assert_eq!(submitted.event.unwrap().handler, HANDLER);
-    }
+    assert_eq!(submitted.event.unwrap().handler, HANDLER);
+    assert!(submitted.render.changes.is_empty(), "{case:?}");
     (low, high, partial, submitted.render.changes)
 }
 
