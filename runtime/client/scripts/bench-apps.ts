@@ -427,7 +427,7 @@ export interface Prepared {
 }
 
 const urlOf = (local: string, path: string) =>
-  `http://${local}` + rowPath(`cf://${local}${path}`, false, local);
+  `http://${local}` + rowPath("cf://" + local + path, false, local);
 
 /** Runs `step`. When it fails, prints what each open page showed. */
 async function explained(browser: Browser, step: () => Promise<void>) {
