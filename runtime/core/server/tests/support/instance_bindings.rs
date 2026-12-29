@@ -12913,11 +12913,10 @@ import {myRole,pattern,type PatternState} from "@commonfabric/pattern-language";
 export const Page = pattern((s:PatternState<{title:string}>)=>({title:s.title,role:""+myRole()}));
 "#;
 
-/// A bound on what a session reads limits what the server sends it, and not what its
-/// handler reads, because the result stays in the space (IDENT-17). The handler can call
-/// a verb of another space, and not decide this with the role, which has the label of
-/// the space (LANG-125). A session whose bound the space does not meet is not told how its
-/// event ended.
+/// The handler can copy the local card and can call a verb of another
+/// space. It cannot decide to call based on the role, which has the label
+/// of the space (LANG-125). The sender learns the disposition only when
+/// the session admits every space that it depends on (IDENT-17, CALL-16).
 #[tokio::test]
 async fn a_handler_reads_a_card_beyond_the_bound_of_its_session() {
     let (_dir, server, mut owner, [near, middle, _]) = three_spaces().await;
@@ -12991,8 +12990,10 @@ async fn a_handler_reads_a_card_beyond_the_bound_of_its_session() {
                     let event = unit_event(&mut owner, app, "copy", n + 2).await;
                     n += 3;
                     let reply = invoke_when_free(tab, event).await;
-                    let outcome = format!("{:?}", reply.outcomes);
-                    eprintln!("{name} {read} {editing}: {outcome}");
+                    let hidden = matches!(
+                        &reply.outcomes[0].kind,
+                        Outcome::Receipt(receipt) if receipt.disposition == Disposition::Undisclosed
+                    );
                     // The other space gets the call after the event has ended.
                     let mut shown = open(&server, 1, app, &page).await;
                     for _ in 0..50 {
@@ -13007,7 +13008,7 @@ async fn a_handler_reads_a_card_beyond_the_bound_of_its_session() {
                         .into_iter()
                         .filter(|text| gives(&shown, text))
                         .collect();
-                    if outcome.contains("Undisclosed") {
+                    if hidden {
                         texts.push("hidden");
                     }
                     stored.push(texts.join("+"));
@@ -13023,15 +13024,18 @@ async fn a_handler_reads_a_card_beyond_the_bound_of_its_session() {
         (
             "near",
             "call",
-            "empty+called | empty+called | empty+called+hidden",
+            "empty+called | empty+called+hidden | empty+called+hidden",
         ),
-        ("near", "choice", "empty | empty | empty+hidden"),
+        // The middle session admits the page alone. A call, even a
+        // refused one, depends on the other space. With the card there,
+        // the choice sees no role and makes no call.
+        ("near", "choice", "empty | empty+hidden | empty+hidden"),
         ("other space", "title", "empty | empty | empty+hidden"),
         ("other space", "role", "empty | empty | empty+hidden"),
         (
             "other space",
             "call",
-            "empty+called | empty+called | empty+called+hidden",
+            "empty+called | empty+called+hidden | empty+called+hidden",
         ),
         ("other space", "choice", "empty | empty | empty+hidden"),
     ];
