@@ -149,7 +149,7 @@ impl<'a> Checker<'a, '_> {
     ) -> Result<Ty> {
         let s = call.span;
         let args = self.args(&call.arguments);
-        // Admit only the two complete forms so no clock or host Date
+        // Recognize only complete calls on the global `Date`. No host
         // object enters the value language.
         if call.type_arguments.is_none()
             && !call.optional
@@ -161,6 +161,15 @@ impl<'a> Checker<'a, '_> {
                 m.property.name.as_str(),
                 args.as_slice(),
             ) {
+                (Expression::Identifier(id), "now", [])
+                    if id.name == "Date" && self.symbol(id).is_none() =>
+                {
+                    let key = (self.file.clone(), s.start, s.end);
+                    self.facts
+                        .calls
+                        .insert(key, (call, T::Builtin("Date.now".into()), vec![]));
+                    return Ok(T::Number);
+                }
                 (Expression::Identifier(id), "parse", [iso])
                     if id.name == "Date" && self.symbol(id).is_none() =>
                 {

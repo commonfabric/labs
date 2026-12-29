@@ -33,7 +33,7 @@ pub fn predictable(
         || effects
             .context
             .iter()
-            .any(|context| *context != ContextValue::Principal)
+            .any(|context| !matches!(context, ContextValue::Principal | ContextValue::Time))
     {
         return false;
     }

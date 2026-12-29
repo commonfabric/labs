@@ -13,6 +13,8 @@ mod installed;
 #[path = "support/socket.rs"]
 mod socket;
 
+#[path = "gesture_delivery/asking.rs"]
+mod asking;
 #[path = "support/bundle.rs"]
 mod bundle;
 #[path = "support/collection_reads.rs"]
@@ -3745,13 +3747,17 @@ async fn rows_over_the_rate_are_asked_for_when_the_next_interval_starts() {
 }
 
 /// Both pages are computed before either request is sent. The request that is
-/// sent second counts the first one.
+/// sent second counts the first one, because visitors count as one person.
 #[tokio::test]
-async fn the_requests_of_all_viewers_count_toward_the_rate() {
+async fn the_requests_of_all_visitors_count_toward_one_rate() {
     use commonfabric_core_abi::Core;
     use commonfabric_core_ir::plan::{HandlerId, PlanHash};
     use commonfabric_core_server::protocol::ServerMessage;
-    use commonfabric_core_store::{binding::Store, schema::Value};
+    use commonfabric_core_store::{
+        binding::Store,
+        members::{Role, Subject},
+        schema::Value,
+    };
     use futures_util::SinkExt;
     use std::collections::BTreeSet;
     use tokio_tungstenite::tungstenite::Message;
@@ -3781,7 +3787,10 @@ export default pattern((s: PatternState<State>) => {
     let compiled = compile(source);
     let dir = tempfile::tempdir().unwrap();
     install_source(dir.path(), source, &compiled);
-    installed::writer(dir.path(), 7, 2);
+    Store::open(installed::path(dir.path(), 7))
+        .unwrap()
+        .set_member(Subject::Everyone, Some(Role::Writer))
+        .unwrap();
     let server = serve_requests(dir.path(), &compiled, "model").await;
     let prompts = Default::default();
     let service = tokio::spawn(answer_prompts(server.service, prompts, Default::default()));
@@ -3789,7 +3798,7 @@ export default pattern((s: PatternState<State>) => {
     let lock = &compiled.updated_lock;
     let ui = lock.views.active[&format!("{}.[UI]", compiled.root)];
     let mut browsers = vec![];
-    for signer in [1, 2] {
+    for signer in [2, 3] {
         let address = server.ready.address;
         let (browser, _) = socket::connect_view(address, 7, hash, signer, false, ui).await;
         browsers.push(browser);
@@ -4367,10 +4376,10 @@ export default pattern((s:PatternState<{path:Default<string,"/read">}>)=>{
 }
 
 /// A rename in the lock lets a request continue the table of a removed one
-/// (PLAN-12). No service receives a private prompt, and a person who could read
-/// the old answers there does not read what the private request shows.
+/// (PLAN-12). A person who could read the old answers there still cannot read an
+/// answer to a private prompt.
 #[tokio::test]
-async fn a_private_request_stays_private_in_the_table_of_an_earlier_public_one() {
+async fn a_private_answer_stays_private_in_the_table_of_an_earlier_public_request() {
     use commonfabric_core_compiler::{
         CompileRequest, CompileResponse, LockMode, PlanLock, compile_in_process,
     };
@@ -4424,7 +4433,7 @@ export default pattern((s:PatternState<State>)=>{{
     let view = first.updated_lock.views.active[&format!("{}.answer", first.root)];
 
     let server = serve_requests(dir.path(), &first, "model").await;
-    answer_prompt(&server, view, "public", "an open answer").await;
+    answer_prompt(&server, view, 1, "public", "an open answer").await;
     let (_reader, before) = read_answer(&server, view, 2).await;
     assert!(shows(&before, "an open answer"), "{before:?}");
     let address = server.ready.address;
@@ -4434,13 +4443,13 @@ export default pattern((s:PatternState<State>)=>{{
 
     let server = serve_requests(dir.path(), &second, "model").await;
     run_verb(server.ready.address, &second, "hide", 9).await;
-    let (mut owner, message) = read_answer(&server, view, 1).await;
-    wait_for_answer(&mut owner, message, "Denied").await;
-    let sent = tokio::time::timeout(std::time::Duration::ZERO, server.service.accept()).await;
-    assert!(sent.is_err(), "the service received a private prompt");
+    answer_prompt(&server, view, 1, "private", "a hidden answer").await;
+    // The constant that the handler stored has no readers of its own. The page of
+    // the other person asks with that person's access and gets its own answer.
+    answer_prompt(&server, view, 2, "private", "another answer").await;
     let (_reader, after) = read_answer(&server, view, 2).await;
-    assert!(shows(&after, "Denied"), "{after:?}");
-    assert!(!shows(&after, "an open answer"), "{after:?}");
+    assert!(shows(&after, "another answer"), "{after:?}");
+    assert!(!shows(&after, "a hidden answer"), "{after:?}");
     server.ready.stop.send(()).unwrap();
     server.task.await.unwrap().unwrap();
 }
@@ -4494,12 +4503,12 @@ fn shows(message: &commonfabric_core_server::protocol::ServerMessage, text: &str
 }
 
 /// Answers the next model request, which must have `prompt`, and waits until the
-/// owner sees the answer in `view`.
-async fn answer_prompt(server: &DemandServer, view: u32, prompt: &str, text: &str) {
+/// person who asks sees the answer in `view`.
+async fn answer_prompt(server: &DemandServer, view: u32, signer: u8, prompt: &str, text: &str) {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     const LIMIT: std::time::Duration = std::time::Duration::from_secs(60);
-    let (mut ws, message) = read_answer(server, view, 1).await;
+    let (mut ws, message) = read_answer(server, view, signer).await;
     let accepted = tokio::time::timeout(LIMIT, server.service.accept()).await;
     let Ok(Ok((mut stream, _))) = accepted else {
         let state = tokio::time::timeout(LIMIT, socket::receive(&mut ws)).await;

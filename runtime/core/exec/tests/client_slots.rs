@@ -221,8 +221,8 @@ fn a_page_with_too_many_plans_names_that_limit_once() {
 
     let mut plan = fixture::fixture();
     let mut first = fixture::baseline(&plan);
-    for lineage in 2..34 {
-        plan.header.lineage = LineageId([lineage; 32]);
+    for lineage in 1..=256_u16 {
+        plan.header.lineage = LineageId(lineage.to_le_bytes().repeat(16).try_into().unwrap());
         first.plans.push(PlanBytes {
             hash: executable_hash(&plan).unwrap(),
             bytes: encode_executable(&plan).unwrap(),
@@ -230,7 +230,7 @@ fn a_page_with_too_many_plans_names_that_limit_once() {
     }
     let mut core = BrowserCore::default();
     assert_eq!(core.first(first.clone()), Err(Refusal::Limit));
-    assert_eq!(core.take_limit(), Some(("plans", 32)));
+    assert_eq!(core.take_limit(), Some(("plans", 256)));
     assert_eq!(core.take_limit(), None);
     first.plans.pop();
     core.first(first).unwrap();

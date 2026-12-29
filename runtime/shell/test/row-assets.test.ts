@@ -3276,6 +3276,40 @@ it("refuses a reviewed press if a value that it sends has changed", () =>
     [ORDER],
   ));
 
+it("uses the browser clock until a timestamped row commits or is refused", () =>
+  withPatterns(async ({ page, install, writer, open }) => {
+    const hold = await holdGestures(page);
+    const address = await install(
+      "runtime/shell/test/event-clock.fixture.tsx",
+      "root",
+    );
+    await writer(address);
+    await open(address);
+    const click = (name: string) =>
+      page.getByRole("button", { name, exact: true }).click();
+    await click("Start");
+    await settled(page);
+    const start = Number(await page.locator("main i").innerText());
+    const marker = `Marker ${start - 1000}`;
+    const now = start - 3000;
+    await page.clock.setFixedTime(now);
+    const notes = page.getByRole("paragraph");
+    await hold(() => click("Add"), async () => {
+      await page.getByText(`Note ${now}`, { exact: true }).waitFor();
+      expect(await notes.allTextContents()).toEqual([`Note ${now}`, marker]);
+    });
+    const confirmed = await notes.allTextContents();
+    expect(confirmed).toEqual([marker, expect.stringMatching(/^Note \d+$/)]);
+    expect(Number(confirmed[1].slice(5))).toBeGreaterThanOrEqual(start);
+    await hold(() => click("Early entry"), async () => {
+      await page.getByText(`Early ${now}`, { exact: true }).waitFor();
+    });
+    expect(await page.getByRole("alert").innerText()).toBe(
+      "The pattern says: Too late",
+    );
+    expect(await notes.allTextContents()).toEqual(confirmed);
+  }));
+
 it("draws a checklist row, its editor and the counts before the reply", () =>
   withPatterns(async ({ page, install, writer, open }) => {
     const hold = await holdGestures(page);

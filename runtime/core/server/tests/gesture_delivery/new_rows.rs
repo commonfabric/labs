@@ -823,3 +823,136 @@ async fn a_name_does_not_tell_which_branch_ran() {
     assert_eq!(texts(app.view(0), "p"), ["new:", "new:struck"]);
     app.shutdown().await;
 }
+
+const CLOCK: &str = r#"
+import { type Default, handler, pattern, type PatternState, type PerSession, UI } from "@commonfabric/pattern-language";
+interface Line { name: string; at: number }
+interface State { draft: PerSession<Default<string, "">>; start: Default<number, 0>; lines: Default<Line[], []> }
+const start = handler<void, State>((_, s, ctx) => {
+  s.draft = "typed";
+  s.start = ctx.time * 1000;
+  s.lines.push({name: "marker", at: s.start - 1000});
+});
+const add = handler<void, State>((_, s) => {
+  const now = Date.now();
+  s.lines.push({name: "note", at: now});
+  GUARD
+});
+const edit = handler<{line: Line}, State>(({line}) => { line.name = "edited"; });
+export default pattern((s: PatternState<State>) => {
+  const rename = edit(s);
+  return { [UI]: <main>
+    <button onClick={start(s)}>Start</button><button onClick={add(s)}>Add</button>
+    <i>{s.start}</i>
+    {s.lines.toSorted((a,b) => a.at - b.at).map(line =>
+      <div><p>{line.name}</p><b>{line.at}</b><button onClick={() => rename({line})}>Edit</button></div>)}
+  </main> };
+});"#;
+
+async fn slow_clock(guard: &str) -> (Harness, u64) {
+    let mut app = Harness::install(compile(&CLOCK.replace("GUARD", guard)), &[1]).await;
+    app.fire(0, click("Start")).await;
+    let start = app.view(0).one("i").text.parse::<u64>().unwrap();
+    (app, start - 3000)
+}
+
+#[tokio::test]
+async fn server_time_reorders_a_new_row_and_keeps_the_following_edit() {
+    let (mut app, now) = slow_clock("").await;
+    let add = app.submit_at(0, click("Add"), now as f64 + 123.);
+    assert_eq!(texts(&add.predicted, "p"), ["note", "marker"]);
+    assert_eq!(texts(&add.predicted, "b")[0], now.to_string());
+    let edit = app.submit(0, click("Edit").nth(0));
+    assert_eq!(texts(&edit.predicted, "p"), ["edited", "marker"]);
+    assert_eq!(texts(&edit.predicted, "b")[0], now.to_string());
+    assert!(matches!(
+        app.settle(add).await.outcome,
+        Some(Outcome::Committed { .. })
+    ));
+    let rows = texts(app.view(0), "p");
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0], "marker");
+    assert!(matches!(rows[1].as_str(), "note" | "edited"));
+    assert!(matches!(
+        app.settle(edit).await.outcome,
+        Some(Outcome::Committed { .. })
+    ));
+    assert_eq!(texts(app.view(0), "p"), ["marker", "edited"]);
+    assert!(texts(app.view(0), "b")[1].parse::<u64>().unwrap() >= now + 3000);
+    app.reload(0).await;
+    assert_eq!(texts(app.view(0), "p"), ["marker", "edited"]);
+    app.shutdown().await;
+}
+
+#[tokio::test]
+async fn the_server_decides_a_throw_after_a_clock_read() {
+    use commonfabric_core_store::schema::outcome::Detail;
+    let (mut app, now) = slow_clock(
+        r#"if (now < s.start) throw new Error("Too early");
+        s.lines.push({name: s.draft, at: now + 1000});"#,
+    )
+    .await;
+    let add = app.submit_at(0, click("Add"), now as f64);
+    assert!(!add.predicted.refused);
+    assert_eq!(texts(&add.predicted, "p"), ["marker"]);
+    assert!(matches!(
+        app.settle(add).await.outcome,
+        Some(Outcome::Committed { .. })
+    ));
+    assert_eq!(texts(app.view(0), "p"), ["marker", "note", "typed"]);
+    app.shutdown().await;
+
+    let (mut app, now) = slow_clock(r#"if (now >= s.start) throw new Error("Too late");"#).await;
+    let add = app.submit_at(0, click("Add"), now as f64);
+    assert_eq!(texts(&add.predicted, "p"), ["note", "marker"]);
+    let Some(Outcome::Refused { reason }) = app.settle(add).await.outcome else {
+        panic!()
+    };
+    assert_eq!(
+        reason.detail(),
+        Some(&Detail::Handler("Too late".encode_utf16().collect()))
+    );
+    assert!(app.view(0).refused);
+    assert_eq!(texts(app.view(0), "p"), ["marker"]);
+    app.shutdown().await;
+}
+
+/// The unvisited clock read cannot change the result of this press.
+#[tokio::test]
+async fn a_throw_before_the_clock_read_stays_local() {
+    let source = CLOCK.replace("GUARD", "").replace(
+        "const now = Date.now();",
+        r#"if (s.start === 0) throw new Error("Start first");
+        const now = Date.now();"#,
+    );
+    let mut app = Harness::install(compile(&source), &[1]).await;
+    let add = app.submit(0, click("Add"));
+    assert!(add.event.is_none());
+    assert!(add.predicted.refused);
+    assert!(texts(&add.predicted, "p").is_empty());
+    app.shutdown().await;
+}
+
+/// The page can show a personal row without holding it. An edit that needs
+/// the row before the clock and the draft must still send the draft.
+#[tokio::test]
+async fn a_missing_row_before_the_clock_read_still_sends_the_draft() {
+    let source = CLOCK
+        .replace("GUARD", "")
+        .replace("type PerSession,", "type PerSession, type PerUser,")
+        .replace("lines: Default<Line[], []>", "lines: PerUser<Default<Line[], []>>")
+        .replace(
+            r#"handler<{line: Line}, State>(({line}) => { line.name = "edited";"#,
+            "handler<{line: Line}, State>(({line}, s) => { line.name = line.name + s.draft; line.at = Date.now();",
+        );
+    let mut app = Harness::install(compile(&source), &[1]).await;
+    app.fire(0, click("Start")).await;
+    let edit = app.submit(0, click("Edit"));
+    assert_eq!(texts(&edit.predicted, "p"), ["marker"]);
+    assert!(matches!(
+        app.settle(edit).await.outcome,
+        Some(Outcome::Committed { .. })
+    ));
+    assert_eq!(texts(app.view(0), "p"), ["markertyped"]);
+    app.shutdown().await;
+}

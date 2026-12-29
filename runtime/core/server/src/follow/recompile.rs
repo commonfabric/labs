@@ -471,6 +471,8 @@ fn finish(
         Ok(new) => {
             log_error(&plan, format!("replaced by {}", hex(&new.plan_hash.0)));
             live.publication_changed(true)?;
+            #[cfg(test)]
+            dir.following.compiler_changed.notify_waiters();
             Ok(Some(()))
         }
         Err(declined) => {

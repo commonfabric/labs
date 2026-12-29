@@ -660,7 +660,7 @@ export default pattern((s: PatternState<State>) => ({ same: s.same, load: load(s
 }
 
 #[test]
-fn a_press_can_change_its_row_but_cannot_predict_a_scan_or_a_clock_read() {
+fn a_press_can_predict_a_row_edit_using_the_event_clock() {
     let source = r#"
 import { handler, pattern, type Default, type PatternState, UI } from "@commonfabric/pattern-language";
 interface Item { count: number }
@@ -680,7 +680,10 @@ export default pattern((s: PatternState<State>) => {
         ("s.items.push({count: item.count});", true),
         ("if (s.items.includes(item)) s.items.remove(item);", true),
         ("item.count = s.items.length;", false),
-        ("item.count = ctx.time;", false),
+        ("item.count = ctx.time;", true),
+        ("s.items.push({count: Date.now()});", true),
+        ("item.count = ctx.utcDay;", true),
+        ("item.count = Date.now() + ctx.random();", false),
         ("item.count = ctx.random();", false),
     ] {
         let (_, plan) = accepted(&request(&source.replace("CHANGE", change)));
@@ -10323,6 +10326,90 @@ fn projection_keeps_a_conditional_delete_with_an_unused_result() {
             _ => false,
         }
     }));
+}
+
+#[test]
+fn a_prediction_cannot_replace_a_member_address() {
+    let source = r#"import {pattern,handler,UI,type PatternState,type InstanceRef} from "@commonfabric/pattern-language";
+    type Profile = InstanceRef<{name:string}>;
+    type State = {profile:Profile; other:Profile};
+    const change = handler<void,State>((_,s)=>{s.profile=s.other;});
+    export default pattern((s:PatternState<State>)=>({
+        [UI]:<div onClick={change(s)}>{s.profile}</div>
+    }));"#;
+    let (_, mut plan) = accepted(&request(source));
+    let template = plan
+        .templates
+        .values_mut()
+        .find(|t| !t.root.sites().is_empty())
+        .unwrap();
+    let TemplateNode::Element {
+        events, children, ..
+    } = &mut template.root
+    else {
+        panic!()
+    };
+    let TemplateNode::MemberView { member, .. } = &children[0] else {
+        panic!()
+    };
+    let event = events.values_mut().next().unwrap();
+    event.prediction = Prediction::Predict {
+        holes: [*member].into(),
+    };
+    assert!(matches!(
+        verify_plan(&plan),
+        Err(PlanRejection::InvalidTemplate)
+    ));
+}
+
+#[test]
+fn a_conditional_event_shares_the_address_of_its_child() {
+    let source = r#"import {pattern,handler,UI,type PatternState,type InstanceRef} from "@commonfabric/pattern-language";
+    type State = {rows:{profile:InstanceRef<{name:string}>}[]; enabled:boolean};
+    const hit = handler<void,State>((_,s)=>{s.enabled=false;});
+    export default pattern((s:PatternState<State>)=>({
+        [UI]:<div>{s.rows.map(row=><div onClick={s.enabled ? hit(s) : undefined}>{row.profile}</div>)}</div>
+    }));"#;
+    accepted(&request(source));
+}
+
+#[test]
+fn a_reviewed_argument_beside_a_part_keeps_the_reference_column() {
+    let source = r#"import {pattern,handler,UI,type PatternState,type InstanceRef,type TrustedActionWrite} from "@commonfabric/pattern-language";
+    type Profile = InstanceRef<{name:string}>;
+    type Row = {profile:Profile};
+    type State = {rows:Row[]; sent:TrustedActionWrite<Profile,typeof save,"Save","Room">};
+    const save = handler<Row,State>(({profile},s)=>{s.sent=profile;});
+    export default pattern((s:PatternState<State>)=>{
+        const commit=save(s);
+        return {[UI]:<div>{s.rows.map(row=><div>{row.profile}
+            <button type="button" discloses={[row.profile]} data-ui-pattern="Room" data-ui-event-integrity="Room" data-ui-action="Save" onClick={()=>commit({profile:row.profile})}>Confirm</button></div>)}</div>};
+    });"#;
+    for source in [
+        source.to_owned(),
+        source.replace("discloses={[row.profile]}", ""),
+    ] {
+        let (_, plan) = accepted(&request(&source));
+        let template = plan
+            .templates
+            .values()
+            .find(|t| t.has_reviewed_event())
+            .unwrap();
+        let [TemplateNode::MemberView { member, .. }] = template.root.sites()[..] else {
+            panic!()
+        };
+        let argument = template
+            .reviewed(0)
+            .unwrap()
+            .arguments
+            .values()
+            .next()
+            .unwrap();
+        let EventArgument::Column { field } = argument else {
+            panic!()
+        };
+        assert_ne!(*field, template.holes[member].field);
+    }
 }
 
 #[test]
