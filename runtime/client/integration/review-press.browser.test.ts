@@ -118,6 +118,187 @@ const covered = { refused: ["covered"] };
 const changed = { refused: ["changed"] };
 
 const cases: Record<string, (press: Press, page: Page) => Promise<void>> = {
+  async "membership displays name the audience, period and effect"(
+    _press,
+    page,
+  ) {
+    await page.evaluate(() => {
+      const [accessSubject, accessSpace] = document.pressApi.people();
+      for (
+        const fields of [
+          { accessAct: "take", accessSubject },
+          { accessAct: "delete", accessMembers: 5 },
+          { accessAct: "give", accessRole: "reader", accessSubject },
+          {
+            accessAct: "link",
+            accessRole: "writer",
+            accessLimit: 20,
+            accessUntil: Date.UTC(2040, 2, 2, 15),
+          },
+        ]
+      ) {
+        const display = document.createElement("cf-access");
+        Object.assign(display, { accessSpace }, fields);
+        document.querySelector("main")!.append(display);
+      }
+    });
+    const displays = page.locator("cf-access article[data-shown]");
+    await displays.nth(3).waitFor();
+    const [take, remove, grant, link] = await displays.allInnerTexts();
+    expect(take).toContain("Ben from Family");
+    expect(remove).toBe("Delete Family, for all 5 members");
+    expect(grant).toContain("can read · Family and everything already in it");
+    expect(link).toContain("Whoever opens the link, up to 20 people, until");
+    expect(link).toContain("2040");
+    expect(link).toContain("can read and change · Family");
+    await page.locator("cf-access").nth(3).evaluate((element) => {
+      Object.assign(element, {
+        accessAct: "delete",
+        accessRole: false,
+        accessUntil: false,
+        accessLimit: undefined,
+        accessMembers: 2,
+      });
+    });
+    expect(await displays.nth(3).innerText()).toBe(
+      "Delete Family, for all 2 members",
+    );
+  },
+
+  async "a stored act changes case without retaining a previous subject"(
+    press,
+    page,
+  ) {
+    const [person, space] = await page.evaluate(() =>
+      document.pressApi.people()
+    );
+    const absent = { tag: 1, payload: false };
+    const button = "button:has(cf-access)";
+    const display = page.locator("cf-access article[data-shown]");
+    await press.apply([
+      mount(10, 10),
+      setHole(10, 0, "invite"),
+      setHole(10, 1, space),
+      setHole(10, 2, { tag: 0, payload: person }),
+      setHole(10, 3, { tag: 0, payload: "reader" }),
+      setHole(10, 4, absent),
+      setHole(10, 5, absent),
+      setHole(10, 6, absent),
+    ]);
+    expect(await display.innerText()).toContain("Ben");
+    await press.click(button);
+    await press.expect({
+      pressed: [`invite ${space} ${person} reader false false false`],
+    });
+    await press.apply([
+      setHole(10, 0, "delete"),
+      setHole(10, 2, absent),
+      setHole(10, 3, absent),
+      setHole(10, 6, { tag: 0, payload: 5 }),
+    ]);
+    expect(await display.innerText()).toBe("Delete Family, for all 5 members");
+    await press.click(button);
+    await press.expect({
+      pressed: [`delete ${space} false false false false 5`],
+    });
+  },
+
+  async "membership changes show the host's names and stay visible for the press"(
+    press,
+    page,
+  ) {
+    const [person, space, other, proved, mismatch] = await page.evaluate(() =>
+      document.pressApi.people()
+    );
+    const button = "button:has(cf-access)";
+    const display = page.locator("cf-access article[data-shown]");
+    await press.apply([
+      mount(9, 9),
+      setHole(9, 0, "invite"),
+      setHole(9, 1, person),
+      setHole(9, 2, "writer"),
+      setHole(9, 3, space),
+    ]);
+    await press.style(
+      button,
+      "color:transparent;--cf-theme-color-primary:white;font-size:1px",
+    );
+    const words = await display.innerText();
+    expect(words).toContain("Ben");
+    expect(words).toContain("can read and change");
+    expect(words).toContain("Family and everything already in it");
+    expect(words).not.toContain("Mallory");
+    expect(
+      await display.evaluate((el) => {
+        const style = getComputedStyle(el);
+        return [style.color, style.backgroundColor, style.fontSize];
+      }),
+    ).toEqual(["rgb(20, 33, 54)", "rgb(255, 255, 255)", "16px"]);
+    await press.click(button);
+    await press.expect({ pressed: [`invite ${person} writer ${space}`] });
+    await page.locator(button).hover({ position: { x: 3, y: 3 } });
+    await page.mouse.down();
+    await press.apply([setHole(9, 1, other)]);
+    expect(await display.innerText()).toContain(
+      "Not known to you · " + other.slice(-6),
+    );
+    await press.apply([setHole(9, 1, person)]);
+    await display.waitFor();
+    await page.mouse.up();
+    await press.expect(changed);
+    await press.focus(button);
+    await page.keyboard.down("Space");
+    await press.apply([setHole(9, 2, "owner")]);
+    expect(await display.innerText()).toContain(
+      "can do everything, also remove you",
+    );
+    await press.apply([setHole(9, 2, "writer")]);
+    await page.keyboard.up("Space");
+    await press.expect(changed);
+    const described = await page.locator(button).getAttribute(
+      "aria-describedby",
+    );
+    expect(described).toBe(await page.locator("cf-access").getAttribute("id"));
+    await page.locator(button).evaluate((element) => {
+      element.removeAttribute("aria-label");
+      element.setAttribute(
+        "aria-describedby",
+        "other " + element.getAttribute("aria-describedby"),
+      );
+    });
+    await press.apply([setHole(9, 2, "reader")]);
+    expect(await page.locator("cf-access").getAttribute("id")).toBeNull();
+    expect(await page.locator(button).getAttribute("aria-describedby")).toBe(
+      "other",
+    );
+    await press.apply([setHole(9, 2, "writer")]);
+    await page.keyboard.down("Space");
+    await page.evaluate(() => document.pressApi.rename("Benjamin"));
+    expect(await display.innerText()).toContain("Benjamin");
+    await page.evaluate(() => document.pressApi.rename("Ben"));
+    await page.keyboard.up("Space");
+    await press.expect(changed);
+    await press.apply([setHole(9, 1, proved)]);
+    expect(await display.innerText()).toContain("Ana · Not known to you");
+    await press.apply([setHole(9, 1, mismatch)]);
+    expect(await display.innerText()).toContain(
+      "Not known to you · " + mismatch.slice(-6),
+    );
+    await press.apply([setHole(9, 3, other)]);
+    expect(await display.count()).toBe(0);
+    await page.locator(button).press("Enter");
+    await press.expect(covered);
+    await press.apply([setHole(9, 3, space), setHole(9, 1, person)]);
+    await display.waitFor();
+    await press.style("cf-access", "display:none");
+    await page.locator(button).press("Enter");
+    await press.expect(covered);
+    await press.style("cf-access", "");
+    await press.cover("cf-access", "background:white;pointer-events:none");
+    await page.locator(button).press("Enter");
+    await press.expect(covered);
+  },
+
   async "a control in plain sight, by pointer and by key"(press, page) {
     await press.click(share);
     await press.expect(sent);

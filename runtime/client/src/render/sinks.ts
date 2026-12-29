@@ -245,6 +245,11 @@ const componentProperties = new Map<string, readonly string[]>([
     "cf-list-item",
     "description disabled expandable expanded label".split(" "),
   ],
+  [
+    "cf-access",
+    "accessAct accessSubject accessSpace accessRole accessLimit accessUntil accessMembers"
+      .split(" "),
+  ],
   ["cf-principal", []],
   ["cf-principal-input", []],
   [
