@@ -788,10 +788,12 @@ trigger query, a handler, the principal it runs as, a budget, and a mode.
   user-scope call ([EFFECT-61](10-effects-and-agents.md)) has the principal of
   the user it fires for: the one whose commit caused it, or the one whose
   session's read caused it, in which case the firing is recorded with that
-  session's principal as an event of that session is. A reader's act also evaluates these
-  calls. Each write needs the role for its scope or the handler's declared role.
+  session's principal as an event of that session is. A reader's commit also
+  evaluates these calls. Opening a page alone sends none of them for a reader.
+  Each write needs the role for its scope or the handler's declared role.
   A creator who still belongs to the space but lacks the role for a write
-  leaves the call pending for a later evaluation. An event of an `agent` call (LANG-137) has the
+  leaves the call pending. A higher role evaluates it again.
+  An event of an `agent` call (LANG-137) has the
   principal of the person whose event began the chain that made it due, because
   a run works for one person. For this the chain goes on through the events and
   the answers that an event leads to, also through those of the creator, while
@@ -804,17 +806,18 @@ trigger query, a handler, the principal it runs as, a budget, and a mode.
   who may write. The answer to a request that only a view reads begins a chain
   of its own, for the principal of the request. A harness takes a run, and
   records its result, in a session of the person whom the run works for and with
-  verbs that need the role `writer`. A chain that was begun by someone who may
-  not write to the space therefore sends no event of an `agent` call in it. The
-  next evaluation that a person who may write causes sends it for that person.
+  verbs that need the role `writer`. A reader's act has no request allowance.
+  An `agent` call due for the reader records a `budget` refusal and starts no
+  run. A sender's act leaves the call for the next evaluation by a writer.
   The record that fixes the principal (LABEL-99) is the record of the
   instance's creation, or the causing event's own record, beside which the
   firing is written (VIEW-65), so no party chooses it afterwards. The check of
   VIEW-67 is made for that principal when the firing runs. A person whose
   access ended between the write and the firing causes a refusal, which is
   recorded. An event of an `agent` call that the budget held back (VIEW-69) then
-  reads as an error: `role` where the person may no longer write to the space,
-  `policy` where they may no longer read the instance, and `session` where they
+  reads as an error. The error is `budget` for a reader whose run comes due,
+  `role` where the person has lost their role, `policy` where they may no longer
+  read the instance, and `session` where they
   still have access and only the session that lent its authority has ended
   (XSPACE-70). The error has the label of the event, so it tells this to those
   who may see the event. That also happens when the session of the person's own
@@ -823,9 +826,9 @@ trigger query, a handler, the principal it runs as, a budget, and a mode.
   or read of the same person sends it, but not while an open session whose read
   caused it waits to send it. A page that reads the call meanwhile evaluates it
   again when the budget renews, so it sends the event if the other session has
-  ended by then. Where the instance's creator may no longer write to the space
-  or read the instance, an event that would run as the creator is refused at the
-  next evaluation that a person who may write causes and in which the trigger
+  ended by then. Where the instance's creator has lost membership in the space
+  or access to the instance, an event that would run as the creator is refused at
+  the next evaluation that a person who may read causes and in which the trigger
   has the event for that person. The call then reads as the error
   `creator-lost-access`, labeled with the trigger. The error tells whoever reads
   the call that its creator has lost access. It needs no label for that, because
@@ -898,9 +901,9 @@ trigger query, a handler, the principal it runs as, a budget, and a mode.
   once that space is free. If the changed space has a later change that asks for
   the same evaluation by the time the rule runs, the earlier one no longer sends
   an event that has the principal of a person. It is as if the later change had
-  come before the evaluation began: the next evaluation that somebody who may
-  write causes sends what is due, for that person (VIEW-90). So where the later
-  change is by somebody who may not write in the space of the rule, the event
+  come before the evaluation began. The next evaluation that somebody who may
+  read causes sends what is due for that person (VIEW-90). Where the later
+  change is by somebody who may not read the space of the rule, the event
   waits for the next change by a person who may. An event of a person that the
   budget still holds back (VIEW-69) is not sent any more. It is refused as the
   budget allows, and its call then reads as the error `unavailable`. A rule that

@@ -98,19 +98,17 @@ impl Snapshot<'_> {
             };
             let schema = self.catalog.schema(relation)?;
             let table = schema.table(relation);
-            let mut changed = std::collections::BTreeSet::new();
-            for (key, row) in upserts {
-                if *key == relation && belongs(row) {
-                    changed.insert(row.id);
+            // The sequencer applies deletes last and keeps the last upsert.
+            let mut changed: std::collections::BTreeSet<_> = deletes
+                .iter()
+                .filter(|(key, _)| *key == relation)
+                .map(|(_, id)| *id)
+                .collect();
+            for (key, row) in upserts.iter().rev() {
+                if *key == relation && changed.insert(row.id) && belongs(row) {
                     total += encoded_bytes(schema, row)?;
                 }
             }
-            changed.extend(
-                deletes
-                    .iter()
-                    .filter(|(key, _)| *key == relation)
-                    .map(|(_, id)| *id),
-            );
             let sql = format!("SELECT id FROM {table} WHERE part=? AND (? OR owner=?)");
             self.db
                 .scan(&sql, params![partition, marker, owner], |raw| {
@@ -139,6 +137,7 @@ impl Snapshot<'_> {
         (instance, configured): ([u8; 32], bool),
         person: PrincipalId,
         writes: &[(LineageId, SiteId, Id, crate::instances::Labeled)],
+        deletes: &[RowKey],
     ) -> Result<u64> {
         let mut changed = BTreeMap::new();
         for (lineage, column, row, value) in writes {
@@ -167,6 +166,11 @@ impl Snapshot<'_> {
                 Ok(true)
             },
         )?;
+        for (key, id) in deletes {
+            if *key == relation {
+                changed.remove(id);
+            }
+        }
         Ok(changed.values().map(|bytes| bytes + 32).sum())
     }
 }

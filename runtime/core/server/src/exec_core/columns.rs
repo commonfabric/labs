@@ -215,7 +215,7 @@ pub fn fits_personal(
     let owner = if configured {
         actor.0
     } else {
-        commonfabric_core_ir::bundle::content_hash(&[instance, actor.0].concat())
+        crate::directory::application::owner(instance, actor.0, Scope::PerUser)
     };
     let mut bytes = snapshot.personal_bytes(
         relations,
@@ -232,6 +232,7 @@ pub fn fits_personal(
                 (instance, configured),
                 actor,
                 flags,
+                deletes,
             )?;
         }
     }

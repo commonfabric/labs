@@ -1860,7 +1860,7 @@ values and write their own `PerUser` values. The server allows up to 1 MiB of
 personal rows per reader in each instance. A reader's act starts no paid
 request. Test the control with a second person and a second tab.
 
-Writing shared state or creating an instance needs a writer. If a reader
+By default, writing shared state or creating an instance needs a writer. If a reader
 presses "Save" and the handler attempts a shared write, the whole event is
 refused, even if the new value equals the old one. A path that makes no such
 write can succeed. A called instance checks the person's role in its own space,

@@ -4011,7 +4011,14 @@ impl Execution<'_> {
                 .map_err(|_| ReasonClass::Unavailable)?,
                 None => false,
             };
-            (id, &*forwarded, handler, role, recipient.policy, configured)
+            (
+                id,
+                &*forwarded,
+                handler,
+                required.max(role),
+                recipient.policy,
+                configured,
+            )
         } else {
             (instance, installed, handler, required, policy, configured)
         };
@@ -4086,7 +4093,7 @@ impl Execution<'_> {
             .filter_map(|entry| write_scope(plan, &entry.change))
             .filter_map(|scope| needed_role(scope, declared))
             .fold(required, Role::max);
-        if access.is_none_or(|role| role < required) {
+        if !matches!(input, Input::Demand(..)) && access.is_none_or(|role| role < required) {
             if matches!(input, Input::Issue(..)) {
                 return Err(ReasonClass::Role(required));
             }
@@ -4995,8 +5002,14 @@ impl Execution<'_> {
             )?);
         }
         overlay.deletes.extend(markers);
+        // The caller checks a personal rule's writes together with its marker.
+        // A forwarded write spends the receiving instance's own allowance.
+        let with_marker = matches!(input, Input::Issue(_, rule, ..)
+            if origin.0 == instance
+                && commonfabric_core_exec::firing::personal(&origin.1.plan.rules[&rule].principal));
         if !access.is_some_and(Role::can_write)
             && user
+            && !with_marker
             && !self
                 .reader
                 .borrow_mut()

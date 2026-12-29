@@ -2221,6 +2221,7 @@ impl Runner<'_> {
                 .map_err(debug)?
         {
             use commonfabric_core_store::schema::outcome::{Detail, Limit};
+            self.rules.storage_full = true;
             return Ok(Disposition::Refused {
                 reason: Reason::detailed(Detail::Limit {
                     limit: Limit::ValueBytes,
@@ -2274,6 +2275,9 @@ impl Runner<'_> {
                     value,
                 });
         }
+        overlay
+            .remove_owned
+            .extend(owners.iter().copied().map(Id::from_bytes));
         overlay.deletes = deletes;
 
         for (rel, mut stored) in records {
@@ -2346,6 +2350,9 @@ impl Runner<'_> {
                 }
                 instance.children.insert(state);
             }
+            instance
+                .columns
+                .retain(|(_, key, _), _| !owners.contains(key.id.as_bytes()));
             instance.columns.extend(columns);
             let rows = instance.sessions.entry(actor).or_default();
             let mut published = PlanKeys::new();

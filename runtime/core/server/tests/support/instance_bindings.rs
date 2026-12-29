@@ -1448,13 +1448,17 @@ export const Page = pattern((s:PatternState<State>)=>({
         lineage: lineage(&page),
         relation: RelationId(page.relations.active["entry#Page.items"]),
     };
-    let charge = |instance, configured| {
+    let charge = |instance, configured, deletes: &[_]| {
         store
-            .read(|s| s.personal_column_bytes(relation, site, (instance, configured), actor, &[]))
+            .read(|s| {
+                s.personal_column_bytes(relation, site, (instance, configured), actor, &[], deletes)
+            })
             .unwrap()
     };
-    assert!(charge(app.1, false) > 0);
-    assert_eq!(charge([0; 32], true), 0);
+    assert!(charge(app.1, false, &[]) > 0);
+    assert_eq!(charge([0; 32], true, &[]), 0);
+    let row = store.read(|s| s.scan_relation(relation)).unwrap().remove(0);
+    assert_eq!(charge(app.1, false, &[(relation, row.id)]), 0);
 }
 
 /// Each row has two texts: `note` belongs to a person, and `draft` to a session.

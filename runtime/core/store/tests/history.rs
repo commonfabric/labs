@@ -849,6 +849,32 @@ fn sender(mut overlay: EventOverlay, limits: SenderLimits) -> EventOverlay {
 }
 
 #[test]
+fn personal_storage_counts_only_the_final_version_of_a_row() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = setup(&dir.path().join("test"));
+    assert!(submit(&mut store, 1, writes(vec![row(1, 1)], &[])).applied());
+    let charge = |writes: &[_], deletes: &[_]| {
+        store
+            .read(|snapshot| {
+                snapshot.personal_bytes(
+                    [(R, false)].into_iter(),
+                    ([0; 32], OWNER, 0),
+                    &OWNER.0,
+                    writes,
+                    deletes,
+                )
+            })
+            .unwrap()
+    };
+    let mut large = row(1, 2);
+    large.fields.insert(2, Value::Int(23));
+    let edits = [(R, large), (R, row(1, 3))];
+    assert!(charge(&edits[..1], &[]) > charge(&[], &[]));
+    assert_eq!(charge(&edits, &[]), charge(&[], &[]));
+    assert_eq!(charge(&edits, &[(R, [1; 32])]), 0);
+}
+
+#[test]
 fn t_share_10_added_columns_charge_the_same_bytes_as_explicit_values() {
     let dir = tempfile::tempdir().unwrap();
     let mut s = setup(&dir.path().join("test"));

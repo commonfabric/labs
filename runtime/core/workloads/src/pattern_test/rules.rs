@@ -42,6 +42,8 @@ const FIRINGS_PER_STEP: usize = 10_000;
 pub(super) struct Rules {
     /// Whether the last step made a durable change or sent a request.
     pub(super) caused: bool,
+    /// A refusal marker would itself exceed the personal storage limit.
+    pub(super) storage_full: bool,
     /// Events over their rule's allowance, by instance and marker.
     held: Map<(usize, Id), Held>,
     /// When a cause whose rules have a request over the rate runs them again.
@@ -420,8 +422,8 @@ impl Runner<'_> {
     }
 
     /// The session in which the events of a rule that `cause` started run
-    /// (VIEW-90). None where they would run as the instance's creator, who may
-    /// no longer write.
+    /// (VIEW-90). None where they would run as the instance's creator, who
+    /// has lost access.
     fn runner(&self, cause: usize, index: usize, rule: &RulePrincipal) -> Option<usize> {
         if firing::personal(rule) {
             return Some(cause);
@@ -610,6 +612,7 @@ impl Runner<'_> {
                 self.record_refusal(actor, index, &firing, Outcome::Stopped)?;
                 continue;
             }
+            self.rules.storage_full = false;
             let result = if depth > HOP_LIMIT {
                 refused(ReasonClass::Budget)
             } else if !allowed {
@@ -626,20 +629,15 @@ impl Runner<'_> {
             };
             let reason = match &result {
                 Disposition::Refused { reason } => {
-                    use commonfabric_core_store::schema::outcome::{Detail, Limit};
-                    if matches!(
-                        reason.detail(),
-                        Some(Detail::Limit {
-                            limit: Limit::ValueBytes,
-                            ..
-                        })
-                    ) {
+                    if self.rules.storage_full {
+                        *used -= 1;
                         continue;
                     }
                     if !personal
                         && let ReasonClass::Role(required) = reason.class()
                         && self.role(actor).is_some_and(|role| role < required)
                     {
+                        *used -= 1;
                         continue;
                     }
                     reason.class()
@@ -656,6 +654,8 @@ impl Runner<'_> {
             // A later call can depend on the error only if the refusal fits.
             if self.record_refusal(actor, index, &firing, outcome)? {
                 passes.fired();
+            } else {
+                *used -= 1;
             }
         }
         Ok(())

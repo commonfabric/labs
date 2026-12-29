@@ -158,7 +158,7 @@ struct Runner<'a> {
 type Person<'a> = (PrincipalId, Option<&'a Peer>);
 
 /// Chooses who runs a rule, or none where that person cannot run it now. There
-/// is no `person` where the one who caused the evaluation may not write.
+/// is no `person` where the one who caused the evaluation may not read.
 fn runner<'a>(
     rule: &RulePrincipal,
     creator: Option<(PrincipalId, &'a Peer)>,
@@ -1247,7 +1247,7 @@ impl Live {
     }
 
     /// A creator's call has no marker until the creator can do its writes.
-    /// Queue a scan for each effective promotion. The grant carries no
+    /// Queue a scan on an effective increase, including a first grant. The grant carries no
     /// session for personal events. The ordinary scan keeps any work that
     /// exceeds this turn's allowance and resumes it after a restart.
     pub(in crate::directory) fn creators_promoted(
@@ -1267,7 +1267,8 @@ impl Live {
                 Subject::Everyone => change.before.max(own),
                 _ => continue,
             };
-            if before.is_none() || self.core.role(actor) <= before {
+            let after = self.core.role(actor);
+            if after <= before {
                 continue;
             }
             let id = row.instance_id;
@@ -1421,7 +1422,7 @@ impl Live {
     /// Returns whether this changed anything, and when to send the others.
     /// The event of the person who `began` the chain led to the evaluation, or
     /// that of `NOBODY` whose authority the chain can use. They are also the
-    /// `person` whose own events it sends, unless they may not write.
+    /// `person` whose own events it sends, while they may read.
     fn evaluate_issues(
         mut self,
         (began, person): (PrincipalId, Option<Person<'_>>),
@@ -1987,8 +1988,10 @@ impl Live {
                             retry = retry.into_iter().chain([at]).min();
                             break;
                         }
-                        let limited =
-                            personal && !self.core.role(actor).is_some_and(Role::can_write);
+                        let limited = personal
+                            && !peer
+                                .map_or_else(|| self.core.role(actor), |p| p.access(&self))
+                                .is_some_and(Role::can_write);
                         let mut store = self.core.into_store()?;
                         let class = LabelStore::open(&store)?
                             .write(&mut store, |tx| tx.intern_class_shape(&shape))?;
@@ -2078,6 +2081,9 @@ impl Live {
                                 self.core = SpaceInstance::open(store, settings.sender_role)?;
                                 settings.configure(&mut self.core);
                                 self.application.reserved()?.release(&entry);
+                                if first {
+                                    *used -= 1;
+                                }
                                 break;
                             }
                         }
