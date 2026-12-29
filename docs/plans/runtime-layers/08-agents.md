@@ -336,7 +336,13 @@ result, for example: "Invited Ben to Family. You wrote: 'Invite Ben to Family'."
    `write_label` and `write_reason`, with their replay in
    `audit/src/{replay,outcomes}.rs`. A child (`loop/src/child.rs`) needs its
    parent's grant only for a call that leaves and changes. The classes of tools
-   stay only to say whether a lost call may be repeated. The description of a
+   stay only to say whether a lost call may be repeated. Three tools test labels
+   or evidence once more, and would still refuse what `may_leave` admits, also
+   in `observe`: the browser (`browsing/src/lib.rs`), the sandbox
+   (`sandbox/src/driver.rs`) and the tool that acquires a skill
+   (`skills/src/acquire.rs`). Those tests go, and so does the rule that the
+   browser does not open in `observe`. What a tool needs for another reason,
+   such as a path inside the sandbox, stays. The description of a
    verb says whether it, or a verb that it sends to, has an effect outside. The
    mode `observe` stays: a missing command or a label that does not fit is
    recorded as a gap, and the call goes on. The harness states the labels to the
@@ -426,20 +432,50 @@ result, for example: "Invited Ben to Family. You wrote: 'Invite Ben to Family'."
     the view. A decision names the part, and `audit/src/{replay,outcomes}.rs`
     replay it. `projection` states the parts instead of joining them. A result
     without `parts` works as today, so other tools and endpoints follow one by
-    one, first those that answer several requests at once. _Tests,_
-    `loop/tests/turn.rs` and `fabric/tests/`: of three rows the agent may not
-    read one, so the model sees two and "withheld" with a handle, and the
-    conversation has no limit of the third; the same for one field of a row; the
-    handle passes the row to a verb with that row's label; a row that may not be
-    known about does not appear, nor in a count; the list of a recipe with
-    public and private notes, read in full, has the limits of both; an endpoint
-    without parts gives the same decision as before; a result that is cut in the
-    middle of a part shows nothing of a withheld one; a command and a quote in
-    one result keep their roles. _A person notices:_ Ana's agent may read what
-    the family reads. It plans the week from the family's list, although one
-    entry has a private note of Ana's. In a chat that it reads, it knows who
-    wrote which message. +500 −100. Depends on labs#11075. Change 7 edits
-    `loop/src/calls.rs` after it.
+    one, first those that answer several requests at once. The server states the
+    label of every outcome of a call, also of a refusal without a detail: the
+    join of the arguments and of the stored values that decided it. A refusal
+    for its form alone, such as an unknown verb, adds nothing. If the session
+    may not read that label, the outcome stays `Undisclosed`. Today a refusal
+    without a label gives the conversation the whole read limit of the agent
+    (`harness/fabric/src/events.rs`), so one refused call can end all further
+    work in a shared space. That fallback stays only for a server that states
+    none. _Tests,_ `loop/tests/turn.rs` and `fabric/tests/`: of three rows the
+    agent may not read one, so the model sees two and "withheld" with a handle,
+    and the conversation has no limit of the third; the same for one field of a
+    row; the handle passes the row to a verb with that row's label; a row that
+    may not be known about does not appear, nor in a count; the list of a recipe
+    with public and private notes, read in full, has the limits of both; an
+    endpoint without parts gives the same decision as before; a result that is
+    cut in the middle of a part shows nothing of a withheld one; a command and a
+    quote in one result keep their roles; a call that is refused because of its
+    own arguments leaves the limits of the conversation as they were, and one
+    that is refused because of a private row adds the limit of that row and no
+    other. _A person notices:_ Ana's agent may read what the family reads. It
+    plans the week from the family's list, although one entry has a private note
+    of Ana's. In a chat that it reads, it knows who wrote which message. +500
+    −100. Depends on labs#11075. Change 7 edits `loop/src/calls.rs` after it.
+
+12. **An agent finds what its person has.** `fabric_instances` lists only what
+    this agent made, and does not say that there is more
+    (`harness/fabric/src/views.rs`). It lists what the person sees in the spaces
+    of the delegation, and marks what the agent made. Naming, binding and
+    removing an instance of another space is refused as a wrong argument
+    (`events.rs`). The call goes to the space of the instance, and the
+    delegation and the role decide there. Today, only the conversation that
+    acquired a skill can read it, and one store holds content of one label
+    (`harness/skills/src/`). With this change the skill belongs to the person.
+    Every session that acts for the person reads it, and the text has the label
+    of its origin. Its digest is compared as today. The reasons of the tools say
+    what happened: the sandbox has one text about a path for a label, a terminal
+    and a limit, and `perform` in `harness/skills/src/lib.rs` answers
+    `authority` to a missing argument and to a canceled call. They become
+    `invalid` and `interrupted`, which `acquire_skill` already uses for a
+    canceled call. _Tests,_ `fabric/tests/` and `skills/tests/`: an agent finds
+    a list that Ana made and renames it; one in a space outside the delegation
+    is not listed; a second conversation reads the skill; a skill from a private
+    address keeps that limit. _A person notices:_ "Add it to my shopping list"
+    works, although the agent did not make the list. +350 −200. Depends on 2.
 
 **Later.**
 
@@ -488,9 +524,16 @@ An agent with a page costs what a browser tab costs: measure server memory with
   declaration in the pattern's own plan suffices. §13.13.19.7 has standing
   instructions for browsing: extend them to every act outside.
 - LANG-137, EFFECT-55 and 62, RUN-15: remove "carries no direct command".
-  AGENT-30 and 49, T-AGENT-19: only for a call that leaves and changes
-  something. AGENT-56: for every call that leaves. AGENT-50, RUN-26, HTEST-10
-  and their row in module 26: remove the list of surfaces.
+  AGENT-30, 49 and 55, AH-TOOL-4, T-AGENT-4, 7 and 19: only for a call that
+  leaves and changes something. AGENT-29: an event states the label of each
+  argument (plan 3, change 1), so the Fabric provider attaches one. AGENT-39:
+  the network of a child follows from `may_leave`. TOOL-17 and 18: an outcome
+  has a label for each part (11). TOOL-20 and TOOL-48 to 50: change 12. Three
+  rows under "Rulings needed" in module 26 are answered: the limits of an
+  event's arguments (plan 3), the surfaces that give a command (6), and commands
+  in a request of a pattern (5). `harness/cf-harness/README.md` follows.
+  AGENT-56: for every call that leaves. AGENT-50, RUN-26, HTEST-10 and their row
+  in module 26: remove the list of surfaces.
 - CFC, pull request F of plan 15: "An agent's statement is evidence that its
   principal asked for an act. It is of its own kind, weaker than a press and
   than a bound command. It names the act, the released arguments and the reason.

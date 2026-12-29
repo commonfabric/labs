@@ -31,6 +31,8 @@ mod new_rows;
 mod own_rows;
 #[path = "gesture_delivery/private_conditions.rs"]
 mod private_conditions;
+#[path = "gesture_delivery/private_presses.rs"]
+mod private_presses;
 #[path = "gesture_delivery/reviewed_arguments.rs"]
 mod reviewed_arguments;
 #[path = "gesture_delivery/shown_tab_lists.rs"]

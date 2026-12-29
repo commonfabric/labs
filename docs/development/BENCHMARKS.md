@@ -201,6 +201,11 @@ results for 90 days.
   to the same report under `match=bench-pages`. The next section describes the
   task.
 
+- The job then times FabriChat, Lunch Poll and Home in the web shell with
+  `deno task bench-apps`, and `tasks/add-app-benchmarks.ts` adds the times to the
+  same report under `match=bench-apps`. "Opening FabriChat, Lunch Poll and Home"
+  below describes the task.
+
 The dashboard reads only `bench-results`. The job saves its Rust dependencies in
 a build cache for later runs.
 
@@ -283,6 +288,40 @@ prints the page's counts.
 
 `--pages FILE` times patterns outside the repository. The accepted counts are
 then in `FILE` with `.work.json` in place of `.json`.
+
+## Opening FabriChat, Lunch Poll and Home
+
+`deno task bench-apps` times what people wait for in three shipped apps. It
+installs them from this checkout on a new local server, fills them with
+generated data, and opens them in Chrome through the web shell. The connection is
+that of the Topics page: a 28 ms round trip and 15 Mbit/s.
+
+| App | Data | The timed change |
+| --- | --- | --- |
+| FabriChat | One room with 1,000 messages from two people | A person sends a message |
+| Lunch Poll | 10 voters, 14 restaurants and 140 votes | A person changes a vote |
+| Home | 30 space labels | The owner adds a label |
+
+Each app has four times:
+
+- **Open**: from the navigation until the newest data is drawn, on a device that is
+  signed in and has not opened the app before. The server is running and has the
+  space in memory. Signing in opens Home, so for Home this is a later visit.
+- **Reload**: the same, when the page is loaded again on that device.
+- **Your own change**: from the click or key press until the page of the person who
+  made the change draws it in its final place. FabriChat shows a preview of a
+  message earlier, which is not timed.
+- **Another person's change**: from the same click until a second page draws it.
+  Only its owner can open a Home, so there the second page is another device of the
+  owner.
+
+The first round is discarded. The change of a round is taken back before the next
+one, except in FabriChat, where the measured messages stay.
+
+The generated messages are invented. Their lengths are not measured from a real
+room. When you change the data or a size, change `dataName` in
+`runtime/client/scripts/bench-apps.ts` too, so that the new times are not compared
+with the earlier ones. `--quick` checks in a short time that the benchmark works.
 
 ## How the work of a press grows
 
@@ -480,6 +519,20 @@ When `main` can use the patterns of no commit, nothing is compared. The run then
 fails, also with `--report-only`, so that missing timings are noticed. A
 replaced baseline does not fail a run.
 
+## The nightly comparison of FabriChat, Lunch Poll and Home
+
+The Apps timing workflow (`.github/workflows/apps-timing.yml`) compares the times
+of `deno task bench-apps`, and the bytes that each step moves over the page's
+socket. `deno task bench-apps-guard` runs it locally. It orders the runs, repeats
+a failure and searches for the cause as the comparison of the server does.
+`runtime/client/bench/apps-timing-baseline.json` names its baseline commit and its
+limits. Its workflow passes `--report-only`, so a slowdown does not fail it.
+
+The `bench-apps.ts` of this checkout times both versions. Each version runs its own
+`cf`, web shell and patterns, so an app that does more work also counts as slower.
+The baseline can therefore be older than the benchmark, as long as its pages have
+the same controls.
+
 ## When the nightly comparison comments on a pull request
 
 A nightly comparison that fails because of a slowdown lists the slow actions in
@@ -506,13 +559,13 @@ between nights. A hidden line in the first comment holds it.
 If your pull request got such a comment, do one of these:
 
 - **Repair the slowdown** in a new pull request. `deno task bench-topics-guard`,
-  `deno task bench-server-guard` or `deno task bench-patterns-guard` runs the same
-  comparison locally. The nightly run passes again when the action is within its
-  limit.
+  `deno task bench-server-guard`, `deno task bench-patterns-guard` or
+  `deno task bench-apps-guard` runs the same comparison locally. The nightly run
+  passes again when the action is within its limit.
 - **Accept the cost.** Move the accepted version forward to a commit that contains
-  your change, in `topics-timing-baseline.json`, `server-timing-baseline.json` or
-  `pattern-timing-baseline.json` in `runtime/client/bench/`. State the timings
-  before and after in the pull request.
+  your change, in `topics-timing-baseline.json`, `server-timing-baseline.json`,
+  `pattern-timing-baseline.json` or `apps-timing-baseline.json` in
+  `runtime/client/bench/`. State the timings before and after in the pull request.
 - **Say that it is not the cause**, in a reply. The search names the first version
   that is nearer to the slow one, and the limit is measured from the accepted version. Smaller
   slowdowns that merged earlier can therefore be part of the change.
