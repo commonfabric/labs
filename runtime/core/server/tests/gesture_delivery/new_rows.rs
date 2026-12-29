@@ -368,9 +368,8 @@ async fn a_tab_holds_no_new_row_after_two_different_runs() {
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
-/// A list of the tab can hold a new row too. The server returns no values of a
-/// press that adds to such a list, so the tab has what its own run added. That
-/// must not become an entry for another row.
+/// A tab that knows only its own choice never transfers it to another row.
+/// A tab that receives the committed list has the server's choice (CLIENT-143).
 #[tokio::test]
 async fn an_entry_of_a_tabs_list_names_no_row_that_the_tab_did_not_choose() {
     let add = r#"for (const text of ["other", "mine"]) if (s.open || text !== "other") s.lines.push({ text });
@@ -392,20 +391,27 @@ async fn an_entry_of_a_tabs_list_names_no_row_that_the_tab_did_not_choose() {
         assert_eq!(source.matches(part).count(), 1);
         source = source.replace(part, with_list);
     }
-    for (list, lines) in [
-        (List::Kept, ["other marked", "mine"].as_slice()),
-        (List::Closed, &["mine"]),
-    ] {
-        let mut app = Harness::install(compile(&source), &[1, 2]).await;
-        let added = app.submit(1, click("Add"));
-        if list == List::Closed {
-            app.fire(0, click("Close")).await;
+    for older in [true, false] {
+        let closed: &[&str] = if older { &["mine"] } else { &["mine marked"] };
+        for (list, lines) in [
+            (List::Kept, ["other marked", "mine"].as_slice()),
+            (List::Closed, closed),
+        ] {
+            let mut app = Harness::install(compile(&source), &[1, 2]).await;
+            if older {
+                app.reopen_older().await;
+            }
+            let added = app.submit(1, click("Add"));
+            if list == List::Closed {
+                app.fire(0, click("Close")).await;
+            }
+            let answer = app.settle(added).await;
+            assert!(matches!(answer.outcome, Some(Outcome::Committed { .. })));
+            let strike = app.fire(1, click("Strike")).await;
+            assert!(matches!(strike.outcome, Some(Outcome::Committed { .. })));
+            assert_eq!(texts(app.view(0), "p"), lines, "{list:?} {older}");
+            app.shutdown().await;
         }
-        let answer = app.settle(added).await;
-        assert!(matches!(answer.outcome, Some(Outcome::Committed { .. })));
-        app.fire(1, click("Strike")).await;
-        assert_eq!(texts(app.view(0), "p"), lines, "{list:?}");
-        app.shutdown().await;
     }
 }
 

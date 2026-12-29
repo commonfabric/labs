@@ -399,8 +399,8 @@ the lineage's revision (LIFE-63). An `event` may name a branch.
 - **CLIENT-86.** No `first`, `frame`, or `stream` message carries a
   bundle, a module, a source record, or a debug section. The server sends
   them only in a `bundle` message, in response to a `source` request that
-  names a plan by its hash, and only to a session that may receive that
-  plan (LABEL-96). The bytes of a first screen are the same whether the
+  names a plan by its hash, and only to a session that may read its
+  source (LABEL-96). The bytes of a first screen are the same whether the
   plans it carries have bundles or not.
 - **CLIENT-87.** The browser build holds no compiler (CORE-106). A client
   that edits a pattern sends its bundle in a `save`, and shows the
@@ -469,9 +469,37 @@ states what a committed outcome and a refusal carry:
   moment. The client keeps what it shows, marks the view as loading, and
   asks again after the stated time. A `busy` that names the `subscribe` of
   an open view ends that view, for example because its space moves to
-  another server. The client then subscribes again in the same way. A page
-  whose own space the server cannot open asks again until it opens, and says
-  so after ten seconds.
+  another server, or because a commit made the view reach a bound that the
+  viewer may be told (READ-20). The client then subscribes again in the same
+  way. The other views of the session stay open. A page whose own space the
+  server cannot open asks again until it opens, and says so after ten seconds.
+
+  When a mounted view receives a refusal with a bound for its `subscribe`,
+  the client removes what the view showed, says which limit was reached,
+  and keeps the subscription. A retry brings the values of the tab and their
+  provenance from that request until the view opens again. For views served
+  through the engine queue, the server keeps the subscription as one of the session's
+  subscriptions, until the session ends, the client sends `unsubscribe`, the
+  session has no free subscription for it, or the person may no longer read
+  the space. When a commit changes, adds, or removes a row of the view's own
+  pattern that this person may read completely, the server sends one `busy`
+  that names the refused `subscribe`, and the client subscribes again after
+  the stated time. The server evaluates a refused view for no other reason.
+  It waits after an evaluation that reached a bound for twenty times as long
+  as the evaluation took, but at least one second and at most one minute, so
+  that one view takes only a small part of the time of its space. The `busy`
+  states what is left of this time, or one second if less is left. A
+  `subscribe` of the same view and window that comes from the session before
+  the time is over is answered with `busy` and what is left, and evaluates
+  nothing. A change within this time can therefore take up to one minute to
+  bring the view back, because the server cannot tell without an evaluation
+  whether the view is within the bound. The client subscribes at the end of
+  the time even if nothing else changes. A new session does not wait.
+  A projection made directly by the directory ends at the limit and needs
+  a new subscription. Other changes, such as one to an
+  instance of another pattern or the passing of time, send no `busy`. Neither
+  does the removal of a row from a long collection that the server has not
+  loaded, because it cannot tell who could read the row.
 - **CLIENT-26.** After a `plan-changed` outcome the client subscribes again,
   naming the plans it holds, and the `first` message carries the new plan.
   The client uses the same subscription identifier. The new view replaces
@@ -795,8 +823,8 @@ the only source of confirmed state.
   holds for a place that two rows of _e_ share. Every pass of a loop reaches
   the same instructions, so a row that a loop creates has no place. An event
   can name it once the outcome of _e_ has arrived, and is refused before.
-  No outcome that is sent states a place, because a place tells what the
-  handler branched on. The core therefore cannot tell whether a named row
+  No outcome that is sent states the place of a stored row, because a place
+  tells what the handler branched on. The core therefore cannot tell whether a named row
   exists where no site and ordinal match, and keeps the later event pending
   until its own outcome arrives. A row the server created and the client did
   not predict arrives in the frame.
@@ -1124,15 +1152,20 @@ server's durable store (DATA-24).
   follow later because another space is in use. A value carries the
   confidentiality that it has on the server and no integrity, since the
   client cannot vouch for it in a later event. The client's own run stays
-  in force for changes to a session-scope list, and for the fields too where
-  nothing is returned. A client that lacks a stored field which the handler
-  writes runs it only once the event has committed, and drops that run if it
-  read anything that the space stores. Nothing is returned in these cases:
-  - The person may not read one of the values on this page, or a later event
-    could not restore its confidentiality from the declaration of the field.
+  in force where nothing is returned, and for changes to a session-scope list
+  if the session does not name the feature of CLIENT-143. A client that lacks a
+  stored field which the handler writes runs it only once the event has
+  committed, and drops that run if it read anything that the space stores.
+  Nothing is returned in these cases:
+  - The person may not read one of the values on this page.
   - The label of the instance can hide the outcome (CALL-16).
-  - One of the values is a pattern reference or names a row of a session-scope
-    list, whose rows the client's run creates.
+  - A later event could not restore the confidentiality of one of the values
+    from the declaration of its field, or one of the values is a pattern
+    reference, or names a row of a session-scope list whose changes are not
+    returned. To a session that names the feature of CLIENT-143, the outcome
+    returns the other values. It names this field, and the client keeps what its
+    own run left there. Only a session that may read the value gets this
+    outcome.
   - The handler belongs to a parent pattern and an embedded child calls it.
   - The event is on a branch.
   - The outcome reaches the client without the deltas of its frame, or from
@@ -1152,6 +1185,36 @@ server's durable store (DATA-24).
   holds the rows. The server's row at that place can therefore have another
   content, if the handler read a stored row that the client lacks or drew a
   random number.
+- **CLIENT-143.** To a session that names the feature `tab-list-changes`, the
+  committed outcome of CLIENT-54 also states what the server's run changed in
+  the session-scope lists that the handler can write. For each list these are
+  the steps in their order. A step creates a row, sets values of a row, moves it
+  behind another one or removes it. The client applies them in place of what its
+  own run did to this list, so that its rows are the ones that the server knows.
+  If its own run created the same row, the client keeps the identifier that the
+  row has on the page. It is the same row if both runs created it in the same
+  place (CLIENT-46). The outcome states no place for a row that a loop created,
+  nor to a session with limits, because a place tells what the handler branched
+  on. The site, ordinal and returned values have to agree then. If a value
+  is withheld, both runs must also create the same number of rows at that
+  site in this list.
+  A value that a later event could not restore the confidentiality of stays on
+  the server. The step says that there is one, and the client keeps the value
+  that its own run gave the row or that the row has. The value is unavailable
+  if the client has none. If the declaration of the list does not add the
+  confidentiality of what decided a step, the outcome says only that the list
+  has changes which the tab does not learn, and the client keeps what its own
+  run did. The same holds for another list with rows from the same site, because
+  the ordinals count the rows of both. Only a session that may know what decided
+  a change gets such a note, and the note does not state the confidentiality. An
+  outcome whose changes exceed a budget of 262,144 bytes states no lists,
+  and the client keeps what its own run did. The server applies this limit
+  twice. While collecting the changes it counts 36 bytes per step plus the
+  memory allocated for its values. Before returning them it counts the packed
+  lists, including labels, row references and positions, plus the encoded
+  labels of withheld lists and values. For each atom that the server can
+  redact it counts the larger of the stated and redacted sizes (CLIENT-89).
+  If it cannot pack the changes, it states no lists.
 - **CLIENT-55.** The last stage of a view, which reads session-scope rows, is
   evaluated by the core in the browser. A value that stage computes for a
   hole whose sink class is not plain display is checked by the kernel in the
@@ -1850,8 +1913,31 @@ collaboration were compared against the real-time targets:
   key never ran, replaying an unrecorded `burst_id` as a standalone single
   `event` first and asking for a fresh gesture if `client_event_id` never
   ran.
-- **CLIENT-93.** The component library has one control by which a
-  pattern's view asks the person to make a space or to change one,
+- **CLIENT-93.** A view displays a membership change with `cf-access`.
+  Its `value` is one `Access` record. The compiler projects each field into
+  a separate scalar hole. When the record is a union, a field absent in the
+  current case delivers `false`, distinct from every value of that field.
+  The verifier checks the complete set of properties. A reviewed control
+  discloses every field of each act it contains. Each act is shown once in
+  that control. A display outside a control cannot supply evidence for it.
+
+  The host supplies the face and the viewer's name for the principal or a
+  proved profile. For an unknown principal it shows "Not known to you"
+  and the last six characters. The host supplies the viewer's name for the
+  space, then its title. The space identifier goes to the server for that
+  lookup, so it takes public data. Without a name or a title the display
+  is incomplete. Home
+  supplies the viewer's persona labels and the active profiles whose
+  principal the kernel attests. A profile outside the viewer's own names
+  carries the unfamiliar-person warning even when it supplies a name.
+  The display names the role in words and says that access includes what
+  the space already holds. A link shows its use limit and expiration. A
+  removal names the person and space, and deletion names the space and the
+  number of members. The display has its own text and background colors.
+  CLIENT-65 applies to all its words. A change during the press, including
+  a change of a name supplied by the host, cancels the press.
+
+  A pattern's view asks the person to make a space or to change one with
   `cf-space-act`. Its `act` is one of five:
 
   | Act | The view proposes | The shell sends |
@@ -2181,12 +2267,11 @@ presence.
   guest node, by a request outside the socket with the session's token in a
   header ([CONN-13](17-connection-and-compatibility.md#opening-a-session)).
   The request names the plan by its hash and the file by its specifier. The
-  server returns the bytes to a session that may receive the plan (LABEL-96)
-  through a live engine or directory UI subscription. A row-only session,
-  a session whose last qualifying subscription ended, and a missing file all
-  receive an empty `404` with `Cache-Control: no-store`. The client checks each
-  file against the hash in the guest node and makes no frame from a file that
-  differs. A file's bytes never change under a plan's hash, so the client
+  server returns the bytes to a session that may read that revision's source
+  (LABEL-96), including a row session with no subscription. A refusal and a
+  missing file both give an empty `404` with `Cache-Control: no-store`. The
+  client checks each file against the hash in the guest node and makes no
+  frame from a file that differs. A file's bytes never change under a plan's hash, so the client
   keeps them for as long as it keeps the plan. No `first` and no `frame`
   carries a guest's file (CLIENT-86).
 - **CLIENT-106.** The authoring package ships a _guest module_, which a

@@ -43,8 +43,14 @@ pub(in crate::directory) fn permits(
 ) -> bool {
     let allows = |plan: &ExecutablePlan, id| {
         plan.interface.verbs.get(&id).is_some_and(|v| {
-            String::from_utf16(&v.name.current.to_utf16())
-                .is_ok_and(|name| session.permits(plan.header.lineage.0, &name))
+            String::from_utf16(&v.name.current.to_utf16()).is_ok_and(|name| {
+                session.permits_role(
+                    plan.header.lineage.0,
+                    &name,
+                    crate::describe::verb_role(plan, v.handler)
+                        .unwrap_or(commonfabric_core_exec::roles::Role::Reader),
+                )
+            })
         })
     };
     allows(plan, verb)

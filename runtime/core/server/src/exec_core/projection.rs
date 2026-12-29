@@ -684,11 +684,11 @@ impl Read<'_> {
             columns::Source::Store(self.store),
         );
         if demand.join_responses {
-            viewer.reader.answers = Some(AnswerReaders {
-                instance: self.policy.instance,
-                actor: self.actor.principal,
-                delegated: self.roots.reader(self.actor),
-            });
+            viewer.reader.answers = Some(AnswerReaders::for_page(
+                self.policy.instance,
+                self.actor,
+                self.roots,
+            ));
         }
         let mut projection = worlds.project_without(
             &demand.optional,
@@ -1280,10 +1280,7 @@ impl Read<'_> {
                 walk,
                 Err(Refusal::Refused | Refusal::InvalidInput | Refusal::Missing)
             ) && ((self.host.has_instances(self.policy.instance) || demand.reads_members)
-                && world
-                    .member_unavailable
-                    .values()
-                    .any(|v| !matches!(*v.value, commonfabric_core_exec::Value::Bool(false)))
+                && world.lacks_member()
                 || provider::hides_instance_input(plan, world, session.clearance(), dictionary)?)
             {
                 // A page with an instance input that this reader may not read

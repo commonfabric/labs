@@ -29,8 +29,8 @@ Fabric provider to `~/.cf/agent-provider.json` and prints that path. Copy the
 JSON object into the `providers` list of a
 [harness profile](../../runtime/core/harness/cf-harness/README.md#a-fabric-provider).
 The home is private to you, so the provider opens there only when the profile's
-`ceiling` names you, and the gateway's `service` label has to admit that ceiling.
-`cf-harness config person` sets both, and `cf-harness config init --fabric FILE`
+`ceiling` names you.
+`cf-harness config person` sets that ceiling, and `cf-harness config init --fabric FILE`
 does so in new files. What the agent reads of your data then goes to the
 gateway's model provider, unless its label excludes the provider.
 The object names the agent's key and link by path. Keep the personal key out
@@ -90,8 +90,8 @@ own. A committed call has `not_kept` in its result if the instance runs an
 earlier version of its pattern and wrote a value for a field that the installed
 version no longer has. That value is lost, and the rest is saved. A value that
 the caller may not read, or that equals the field's default, is not reported.
-The result does not name the field. Only a page that shows the instance gets the name,
-because the names are in the pattern's source, and `cf call` has no page open.
+The result names the field when the caller can read the source of the
+instance's version and its lock gives the name. No open page is needed.
 
 ### Configure services
 
@@ -471,10 +471,10 @@ cf read "$app/count"
   the present lock and `--update-lock`. The save takes the next revision and
   keeps every row. It is checked like any other update. Rows keep their
   present values. Use `undo` or `recover` to change them back. Take the
-  modules from version control, because `cf source` serves only the present
-  bundle. Reverse a `--rename` with another one. A name that only the later
-  version had is retired, and declaring it again gives it a new identifier
-  and no earlier values.
+  modules from version control. An earlier plan is available from `cf source`
+  only while a visible instance runs it. Reverse a `--rename` with another
+  one. A name that only the later version had is retired, and declaring it
+  again gives it a new identifier and no earlier values.
 - When an update removes and adds names in the same section, `PLAN-11`
   lists the missing and added names. Use the exact section and names
   printed, including any prefixes. Sections are `relations`,
@@ -488,9 +488,8 @@ cf read "$app/count"
   A decision about a request in `relations` also applies to its site,
   handlers, view, export and policy. A decision about an `interface:` name in
   `exports`, which stands for the type of an `InstanceRef` or another contract,
-  also applies to the contract's verbs and policies. An update that changes only
-  one of these names needs no decision about it. They count apart from the other
-  names in `exports`, because neither can continue the other.
+  also applies to the contract's verbs and policies. An update never asks for
+  such a decision.
 
   For example, if `principal` replaces `profile` with a different meaning,
   preview and commit the retirement with the same flags. Substitute the
@@ -530,10 +529,13 @@ cf read "$app/count"
     --retire 'templates:entry#FabriChat.[UI]/region/27/0' \
     --retire 'templates:entry#FabriChat.[UI]/region/27/1'
   ```
-- `source SPACE PLAN_HASH` fetches an owner's saved entry, module texts,
-  lock and compiler information directly, with the lineage's `revision`. It
-  needs no running instance or subscription. A plan without source returns
-  `no-source`.
+- `source SPACE PLAN_HASH` fetches the entry, modules, lock, compiler
+  version, lineage revision and debug section (`debug`, in hexadecimal when
+  present). Readers and writers in their own unrestricted sessions can fetch
+  a pattern with an instance they can see. An owner can also fetch an unused
+  pattern. No subscription is needed. An agent acting for a member or a
+  session with a read bound cannot read source. A readable plan without
+  source returns `no-source`.
 - `lineages SPACE` and `instances SPACE` read the two catalogs.
   `instantiate SPACE LINEAGE [--bindings JSON] [--root]` creates an instance
   with optional input bindings keyed by decimal input ID or by input name.
@@ -948,7 +950,11 @@ target, verb, arguments, timestamp and exact request under `--journal-dir DIR`,
 `CF_JOURNAL` or `$HOME/.cf/journal`. Protect this directory. It can
 contain source, results, invitation secrets and signed evidence in plaintext.
 A receipt is stored separately. On a transport error the client can reconnect
-and retry once within the server's retry window.
+and retry once within the server's retry window. It does so too when the server
+announces a restart and states a time to wait, when the session expires, and
+when the server refuses the new connection as `unavailable`. It then waits at
+least as long as the server asks. It returns the error at once if that wait
+would end more than 30 seconds after the write began.
 
 - `journal [--pending]` lists local events and any receipts. Network commands
   warn about entries without receipts.

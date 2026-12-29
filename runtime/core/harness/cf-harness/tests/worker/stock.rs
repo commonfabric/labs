@@ -863,8 +863,8 @@ export const Work=pattern((s:PatternState<State>)=>{
         Scenario::PublicProfile => Some(
             "Your agent did not run. Not everyone can read this space, and your agent's settings \
              admit only what everyone can read. To let it work here, name yourself in the \
-             profile's `ceiling` and in the gateway's `service` label. The command `cf-harness \
-             config person` does both.",
+             profile's `ceiling`. The command `cf-harness \
+             config person` names you.",
         ),
         _ => None,
     };
