@@ -473,9 +473,9 @@ CREATE INDEX dep_by_source ON dep_edges (source_space, edge_kind, consumer_space
 | Fault | What happens |
 | --- | --- |
 | A handler exhausts its fuel, traps, is refused, or makes a change that the writer running it does not support | The event gets its outcome, and the other events of its batch run. The host is not involved. |
-| The core panics during a space's turn | The panic is caught at the entry point. The space's memory is discarded and the space is reopened from its database, which holds the last commit because a batch writes in one transaction. The batch's events are run again one at a time. An event that panics again gets a `fault` outcome and is recorded as poisoned. |
+| The core panics during a space's turn | The panic is caught at the entry point. The space's memory is discarded and the space is reopened from its database, which holds the last commit because a batch writes in one transaction. The batch's events are run again one at a time. An event that panics again gets a `fault` outcome and is recorded as poisoned (SERVER-66). |
 | The core panics during a read | The read gets a uniform `fault` result. The space is not reopened. |
-| A space cannot be opened, or its turn, its recovery, or its maintenance fails with an error, such as a full disk | The space is fenced: its files are closed and it serves nothing. The server reopens it from its files after a delay (SERVER-64), and its clients are told to repeat their requests (SERVER-65). |
+| A space cannot be opened, or its turn, its recovery, or its maintenance fails with an error, such as a full disk | The space is fenced: its files are closed and it serves nothing. The server reopens it from its files after a delay (SERVER-64), and its clients are told to repeat their requests (SERVER-65). An event that keeps causing this gets a `fault` outcome (SERVER-66). |
 | SQLite reports corruption | The space is fenced until an operator repairs its files and restarts the server. The server's log names it as damaged. The server repairs nothing by itself. |
 | A space exceeds its memory budget | The core drops relations and parks views. If that is not enough, new loads get `busy`. A relation that would not fit in the budget by itself is never loaded, and an operator that needs a pass over it is refused as `budget` ([STORE-84](06-store-and-commit.md#the-memory-image)). |
 | An entry into the core runs past the bound its fuel implies | The watchdog records a defect with the request identifier. |
@@ -525,10 +525,53 @@ CREATE INDEX dep_by_source ON dep_edges (source_space, edge_kind, consumer_space
   Its delay is half of the time since the damage was found, but at least 30
   seconds and at most five minutes. After the space reopens, a repeated event
   that had committed gets its stored outcome (CALL-9), and one that had not
-  runs. An `unsubscribe` has no answer. Fencing a space ends its subscriptions,
+  runs, within the limits of SERVER-66. An `unsubscribe` has no answer. Fencing a space ends its subscriptions,
   and closes each connection that held one, so that the client connects and
   subscribes again. The space's membership is in the closed files, so any
   signed-in session that names the space gets the same answer.
+- **SERVER-66.** The server gives up on an event that keeps failing: it records
+  the outcome `fault`, as it records any other outcome, and the event does not
+  run again. This holds for each event that a session sends, whichever part of
+  the server runs it, including an act on the space. An event has _failed_ if its
+  turn panicked or ended with an error and the reopened space holds no outcome
+  for it. If the space holds one, the event committed, so the sender gets that
+  outcome and nothing below applies.
+
+  - _After a panic_ the server runs the events of the batch again at once, one at
+    a time. It gives up on an event that panics in that run.
+  - _After an error_ the event runs only when its sender sends it again, and then
+    alone in its batch. The server gives up after four errors that count. The
+    error of a batch of several events counts for none of them, because it does
+    not show which one is the cause.
+  - _An error counts only while the server works otherwise._ Once the space has
+    reopened, the server writes the count to the space's database, and shows that
+    the space's restore journal and the server's directory take a write too. If
+    one of these writes fails, the error does not count. Nor does it if another
+    event of the space has failed with an error since an event last committed
+    there. An error in opening or maintaining a space, an error of another space,
+    and a `busy` are no failures of the event.
+  - _The count outlasts the process._ It is stored under the event's retry key
+    until the event settles or its retry window ends, so a restart, a park or a
+    move of the space does not start it again. An event that ends the server's
+    process is not counted. It can come back after each restart until its retry
+    window ends (STORE-17).
+  - _The event waits longer than the others._ The server answers it `busy`, for 5
+    seconds after its first error and twice as long after each further one, up to
+    five minutes, and does not run it earlier. An `outcome` query finds no record
+    of it ([CALL-7](20-invocation-and-outcomes.md#the-states-of-an-event)). Other
+    events run as soon as the space has reopened.
+  - _One event closes its space at most four times_ if each of its errors counts,
+    each time for the delay of SERVER-64 and the recovery checks. The four delays
+    are less than four seconds in all if nothing else has failed there in the
+    five minutes before, and at most two minutes otherwise.
+
+  The server cannot always tell a bad event from a server that fails only for
+  that event. An almost full disk, for example, can take the count and not the
+  event's own commit. The event then gets `fault`, although it could have
+  committed later. It has changed nothing, and its sender can do the action again
+  as a new event (STORE-16).
+
+  SERVER-66 is built only for the panic of an event that the browser engine runs.
 - **SERVER-37.** A `fault` result names no cause to a caller, because the
   cause may depend on data the caller cannot read
   ([LABEL-33](08-labels-and-policy.md#observations)). The cause goes to the
@@ -705,6 +748,7 @@ relies on are taken outside the code they measure:
 | A target that assumes parallel workers is reported from a run on one thread | SERVER-7, SERVER-34 | T-SERVER-7 | A-066, A-260 |
 | A caller opens the store before the engine, and the engine takes a slower wake path | SERVER-29 | T-SERVER-7 | A-010 |
 | A passing failure, such as a full disk, makes a space unusable until the server restarts, or makes a client report a committed event as failed | SERVER-64, SERVER-65 | T-SERVER-19 | |
+| One event that fails every time closes its space again and again, and its sender is never told | SERVER-66 | T-SERVER-20 | |
 | A failed wake leaves a space half open | SERVER-32 | T-SERVER-7 | A-016 |
 | A parked space still holds megabytes of operator state | SERVER-35 | T-SERVER-7 | A-018 |
 | A message's reported size is an estimate that differs from its encoding | SERVER-9 | T-SERVER-4 | C-146 |
@@ -872,6 +916,21 @@ relies on are taken outside the code they measure:
   nothing. An event of a `once` call that reads the home is sent then, with
   nobody connected in between. A call from another space whose verb reads the
   caller's home gets its outcome then too, without being sent again.
+- **T-SERVER-20. An event that keeps failing.** The write of one event is made
+  to fail each time, and its sender sends it again whenever it is told to.
+  Events of others commit in between. After the fourth failure the event gets
+  `fault`, its rows are absent, its handler does not run again, and the space
+  stays open. The space was closed four times, and no longer than SERVER-66
+  allows. The same holds with a restart of the server after each failure, for
+  the handler of a page, an exported verb and a grant of a role. If each of the
+  three panics instead, it gets `fault` after its second panic, in the same
+  recovery. An event whose commit is stored before the turn fails gets its
+  stored outcome, however often that happens. While the space's database, its
+  restore journal or the directory takes no write, an event gets only `busy`,
+  for more than four attempts, and commits once after the cause has passed. When
+  two events fail in turn, neither gets `fault` until others commit. When a
+  batch of three fails because of one of them, the other two commit. Only the
+  part about the panic of a page's handler is built.
 
 ## Interfaces to other modules
 
