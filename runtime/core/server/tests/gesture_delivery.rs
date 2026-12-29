@@ -286,9 +286,8 @@ async fn a_tab_changes_at_once_beside_values_of_other_instances() {
     }
 }
 
-/// Bob adds a note while Alice closes the list, so his page still shows it as
-/// open. A page does not predict a row of a shared list. It gets the rows of the
-/// branch that the server runs.
+/// Bob sees two pending notes. Alice closes the list before his press arrives,
+/// so the server creates a single late note instead.
 #[tokio::test]
 async fn a_page_shows_only_the_rows_of_the_branch_that_the_server_ran() {
     let source = r#"
@@ -317,7 +316,8 @@ export default pattern((s: PatternState<State>) => ({
     let mut app = Harness::install(compile(source), &[1, 2]).await;
     let added = app.submit(1, click("Add"));
     assert_eq!(added.predicted.one("em").text, "open");
-    assert!(texts(&added.predicted, "p").is_empty());
+    assert_eq!(texts(&added.predicted, "p"), ["first", "second"]);
+    assert!(texts(app.view(0), "p").is_empty());
     app.fire(0, click("Close")).await;
     assert_eq!(app.view(1).one("em").text, "closed");
     let added = app.settle(added).await;
@@ -1370,7 +1370,21 @@ export const Editor = pattern((s: PatternState<State>) => ({
 
 #[tokio::test]
 async fn mixed_write_clears_committed_draft_and_preserves_refused_draft() {
-    check_publication(compile(EDITOR), false).await;
+    check_publication(compile(EDITOR), true).await;
+    // Looking up a blocked draft requires the server to read the list.
+    let moderated = EDITOR
+        .replace(
+            "interface State {",
+            "interface State { blocked: PerSpace<Default<{text:string}[], []>>;",
+        )
+        .replace(
+            "  s.published =",
+            r#"  for (const line of s.blocked) {
+    if (line.text === s.draft) throw new Error("Blocked");
+  }
+  s.published ="#,
+        );
+    check_publication(compile(&moderated), false).await;
 }
 
 #[tokio::test]
@@ -2033,6 +2047,9 @@ export const Owned = pattern((s: PatternState<State>) => {
 #[tokio::test]
 async fn server_refuses_non_owner_without_changing_shared_state() {
     let mut app = Harness::install(compile(OWNED), &[1, 2]).await;
+    // Both people press before they know who owns the counter.
+    let pending = app.submit(1, click("Bump"));
+    assert!(pending.event.is_some());
     let owner = app.fire(0, click("Bump")).await;
     assert!(
         matches!(owner.outcome, Some(Outcome::Committed { .. })),
@@ -2040,7 +2057,7 @@ async fn server_refuses_non_owner_without_changing_shared_state() {
         owner.outcome
     );
     assert_eq!(app.view(1).one("span").text, "1");
-    let visitor = app.fire(1, click("Bump")).await;
+    let visitor = app.settle(pending).await;
     assert!(
         matches!(visitor.outcome, Some(Outcome::Refused { .. })),
         "{:?}",
@@ -2050,6 +2067,12 @@ async fn server_refuses_non_owner_without_changing_shared_state() {
     assert!(!visitor.submission.predicted.refused);
     assert!(app.view(1).refused);
     assert_eq!(visitor.broadcasts, 0);
+
+    // With the owner known, the same guard refuses before sending the press.
+    let refused = app.fire(1, click("Bump")).await;
+    assert!(refused.submission.event.is_none());
+    assert!(refused.submission.predicted.refused);
+    assert_eq!(refused.broadcasts, 0);
     for i in 0..2 {
         assert_eq!(app.view(i).one("span").text, "1");
     }
