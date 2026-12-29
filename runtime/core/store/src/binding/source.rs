@@ -356,8 +356,8 @@ impl Store {
         Ok(bytes)
     }
 
-    /// Reads source on demand. The caller checks plan delivery permission
-    /// before looking up the hash (LABEL-96).
+    /// Reads source on demand. The caller checks access to the revision
+    /// before returning any of its contents (LABEL-96).
     pub fn source_bundle(&self, hash: PlanHash) -> Result<Option<StoredSourceBundle>> {
         read(&self.db, hash)
     }
