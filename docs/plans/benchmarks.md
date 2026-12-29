@@ -6,10 +6,11 @@ switch to the Rust runtime removed 111 benchmark files. The
 lists them and what exists today.
 
 `deno task work-limits` fails a pull request that makes a main action in one of
-four apps do more work. The Topics page and some server operations are timed
-every night, and the work of a list of pages is compared every four hours. A test
-compares how the work of a press grows in small patterns. Other tests limit what
-single requests read, and check that some views of the Topics app use an index.
+four apps do more work. The pages of Topics, FabriChat, Lunch Poll and Home and
+some server operations are timed every night, and the work of a list of pages is
+compared every four hours. A test compares how the work of a press grows in small
+patterns. Other tests limit what single requests read, and check that some views
+of the Topics app use an index.
 
 ## Goals
 
@@ -194,7 +195,7 @@ The order puts first what people use most and what nothing measures today.
 | 4 | **Several people at once.** Ten people cast 100 votes, four people send eight messages, and one fixed steady load on a server. | Waiting in line appears only with several writers. In the same December 15 run, a burst of 100 votes took 5.2 s to reach a second person's page. | Runtime developers; whoever plans server capacity | Medium: the programs exist, but the steady load needs a Linux machine and a stable setting. |
 | 5 | **A person's first visit.** Create a Home, a profile and a first room, from an empty browser. | It is every new person's first impression. The old report had it at 11.4 s for the Home alone. No page timing covers it now, although a target does. | The onboarding work | Medium: the steps must be scripted in the published page. |
 | 6 | **Compile, check and install a pattern.** One small and one large pattern. | Pattern authors and agents wait for this many times a day. Nothing times it. | Pattern authors, agents | Small: it runs `cf` commands. |
-| 7 | **Information-flow checks as labels grow.** A commit with 10, 100 and 1,000 different labels. | The check runs on every write. Today one size is measured, by hand, and it cannot show growth. | Runtime and security developers | Small: it extends `gate-a`. |
+| 7 | **Information-flow checks as labels grow.** A commit with 10, 100 and 1,000 different labels. | The check runs on every write. The charts show its time at the three sizes. The nightly comparison does not include them yet. | Runtime and security developers | Small: it extends `gate-a`. |
 | 8 | **Many watchers of one space.** 10, 100 and 500 people watch while one writes. | One busy room was the lowest limit found in the December 15 load test. | Runtime developers; capacity planning | Medium: `load.py` has most of it. |
 
 Build these only when a page timing points to them: the time for an event to

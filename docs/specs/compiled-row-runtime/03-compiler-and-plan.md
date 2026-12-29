@@ -168,9 +168,10 @@ with it.
   one such name is gone and one is new, the new contract takes the identifier
   of the earlier one, which stored references have. That holds also where the
   source replaced one contract by an unrelated one. What the contract declares
-  goes with it by name. Where more names are gone or new, the compiler asks
-  which contract continues which (LIFE-3). It asks about contracts and about
-  other names apart, because neither can continue the other.
+  goes with it by name. Where more names are gone or new, each new contract
+  takes a new identifier. The compiler never asks which contract continues
+  which, because a save writes these identifiers anew wherever they are
+  stored (LIFE-3).
 - **PLAN-12.** A site has a permanent identifier that the lock records
   ([LIFE-4](13-lifecycle-and-migration.md)). The compiler matches a site to
   its entry by the declaration that contains it and by what the site
@@ -877,6 +878,9 @@ error: this write to a field anyone in the space may read reveals whether
   or a handler that read the result, or an effect request computed from it.
   The influences are the predicates, the join keys, the order keys, the
   references followed, and the bounds of a window or an aggregate.
+  An output is no write. If its type declares no readers, the compiler
+  refuses no flow into it. The output carries the label of what it shows,
+  and the kernel decides for each reader.
 - **PLAN-85.** The analysis is part of the checker (PLAN-67). It needs type
   checking, resolution, and label derivation, and it needs no lowering and
   no engine. It reports on every body the checker accepts, so a handler is
@@ -929,7 +933,7 @@ know about a plan without reading its body.
   ([CLIENT-98](09-client-and-rendering.md#guest-frames)), and each file with
   its specifier, its SHA-256 hash, its size, and its media type, which a fixed
   table gives from the specifier's extension. A plan's hash therefore covers a
-  guest's code and its grants. An endorsement of the template covers both
+  guest's code and its grants. The gesture names that plan hash
   (CLIENT-70). The verifier
   rejects a guest node whose bindings do not have the types the node states,
   whose verb binding is neither a bound handler nor a field reference, whose
@@ -1270,8 +1274,9 @@ the language and counts which ones compile to a plan that runs.
   and a site it reports as allowed is never refused. Compiling the same
   sources with the analysis off changes no outcome of any event.
 - **T-PLAN-22. What a query reveals.** A count, a filter, and an order over
-  confidential rows, each reaching an output everyone may read, produce a
-  diagnostic that names the aggregate, the predicate, or the order key.
+  confidential rows, each reaching an output whose type declares a reader who
+  may not read the rows, produce a diagnostic that names the aggregate, the
+  predicate, or the order key.
 - **T-PLAN-23. Strings in the canonical encoding.** Two plans that differ
   only in one string constant, an unpaired surrogate in one and the
   replacement character in the other, have different canonical bytes and

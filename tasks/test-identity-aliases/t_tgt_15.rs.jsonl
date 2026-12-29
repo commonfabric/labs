@@ -1,0 +1,1 @@
+{"date": "2026-12-27", "from": {"k": "unit", "s": "core", "n": "runtime/core/server/tests/t_tgt_15.rs::direct_signed_action_checks_the_deployment_policy_at_commit"}, "to": {"k": "unit", "s": "core", "n": "runtime/core/server/tests/t_tgt_15.rs::direct_signed_action_uses_the_installed_template"}}

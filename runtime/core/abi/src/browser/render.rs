@@ -91,6 +91,7 @@ enum Tag {
     ListReason = 14,
     TextLost = 15,
     ViewRefused = 16,
+    Ended = 17,
 }
 
 pub(super) fn commands(
@@ -227,13 +228,17 @@ fn change(write: &mut Writer, change: &Change) -> Result<()> {
             list_ref(write, list)?;
             super::optional_reason(write, *reason)
         }
-        Change::Refused { event } => {
+        Change::Refused { event, reason } => {
             write.byte(Tag::Refused as u8)?;
             write.byte(u8::from(event.is_some()))?;
             if let Some(event) = event {
                 super::blob_out(write, event)?;
             }
-            Ok(())
+            super::outcome::write_reason(write, reason)
+        }
+        Change::Ended { subscription } => {
+            write.byte(Tag::Ended as u8)?;
+            write.u32(*subscription)
         }
         Change::Threw { text } => {
             write.byte(Tag::Threw as u8)?;

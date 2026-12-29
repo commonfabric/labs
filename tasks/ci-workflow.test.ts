@@ -618,6 +618,7 @@ test("Pull Request Comments follows CI and the nightly comparisons by name", asy
       "topics-timing.yml",
       "server-timing.yml",
       "pattern-timing.yml",
+      "apps-timing.yml",
     ]
   ) {
     names.push((await parsedWorkflow(file)).name);
@@ -2018,6 +2019,7 @@ for (
     ["Topics", "topics-timing", "bench-topics-guard"],
     ["server", "server-timing", "bench-server-guard"],
     ["pattern", "pattern-timing", "bench-patterns-guard"],
+    ["apps", "apps-timing", "bench-apps-guard"],
   ]
 ) {
   test(`the ${name} comparison runs without a passing version, and skips its upload only without a finding`, async () => {

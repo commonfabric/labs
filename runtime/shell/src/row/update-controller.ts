@@ -111,8 +111,8 @@ export interface Runtime {
    */
   recovers?(error: unknown): boolean;
 
-  /** The number of mounted views, which give up their subscriptions at the end. */
-  views?(): number;
+  /** The number of subscriptions the page releases when the tab closes. */
+  subscriptions?(): number;
 }
 
 /** Scrubs invitations before constructing a runtime or opening a connection. */
@@ -191,7 +191,7 @@ export async function startSession(runtime: Runtime, current?: RowLocation) {
     globalThis.removeEventListener("pagehide", close);
     // A page can be reloaded before the write at the end of the start.
     writeLocation();
-    session.close(runtime.views?.());
+    session.close(runtime.subscriptions?.());
     stop();
   }
   globalThis.addEventListener("pagehide", close);
