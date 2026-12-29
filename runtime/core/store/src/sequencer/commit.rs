@@ -151,9 +151,10 @@ impl PreparedBatch {
         let mut prior_rows = Vec::with_capacity(self.rows.changes.len());
         for ((relation, id), RowChange { before, after }) in std::mem::take(&mut self.rows.changes)
         {
-            if before.is_some() && writer.get(relation, &id)? != before {
-                return Err(Error::Format("Durable row changed outside the sequencer"));
-            }
+            let checked = before
+                .as_ref()
+                .map(|row| writer.check_row(relation, &id, row))
+                .transpose()?;
             let schema = match self.rows.schemas.entry(relation) {
                 Entry::Occupied(entry) => entry.into_mut(),
                 Entry::Vacant(entry) => entry.insert(load_schema(writer.db(), relation)?),
@@ -171,14 +172,12 @@ impl PreparedBatch {
                 &self.rows.sender_origins,
             )?;
             prior_rows.push(prior);
-            match after {
-                Some(row) if new => {
-                    writer.insert_new(relation, &row, inserts.entry(relation).or_default())?
-                }
-                Some(row) => writer.upsert(relation, &row)?,
-                None => {
-                    writer.delete(relation, &id)?;
-                }
+            if let Some(checked) = checked {
+                checked.apply(after.as_ref())?;
+            } else if let Some(row) = after {
+                writer.insert_new(relation, &row, inserts.entry(relation).or_default())?;
+            } else {
+                writer.delete(relation, &id)?;
             }
             report.change_index_writes +=
                 change_index::write(writer, relation, &id, &old_keys, &new_keys, &self.positions)?;
