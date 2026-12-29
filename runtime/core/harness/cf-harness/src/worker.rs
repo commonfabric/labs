@@ -1646,8 +1646,10 @@ impl Worker {
                 }
                 self.announce(&args, &mut event).await
             };
-            match result {
-                Ok(true) => return Ok(()),
+            match result.map_err(client::ClientError::classify) {
+                // Home and its history verb are optional. Look again on a
+                // new status or subscription if either is absent.
+                Ok(true) | Err(client::ClientError::NotFound(_)) => return Ok(()),
                 // A permanent refusal must not fill the journal with fresh
                 // events. A new subscription will reconcile this row again.
                 Ok(false) => {
