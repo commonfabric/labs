@@ -6702,7 +6702,7 @@ impl Live {
                 let delivery = deliveries.remove(&peer.id);
                 let mut rows = FrameDelivery::default();
                 let mut ended = departed.remove(&peer.id).unwrap_or_default();
-                let mut replaced = Vec::new();
+                let mut retry = Vec::new();
                 let mut policies = Vec::new();
                 // Preserve atomic multi-demand frames and enqueue each author
                 // before starting the independent recipient checks.
@@ -6817,7 +6817,7 @@ impl Live {
                                 return true;
                             }
                             let ends = if read.replaced(self, &peer, demand.branch) {
-                                &mut replaced
+                                &mut retry
                             } else {
                                 &mut ended
                             };
@@ -6862,9 +6862,18 @@ impl Live {
                                     background.filter(|_| !spared),
                                 )
                             },
-                        )
-                        .ok()
-                        .flatten();
+                        );
+                        let result = match result {
+                            Ok(result) => result,
+                            Err(error) => {
+                                // A failed snapshot tells us nothing about visibility.
+                                // End even a deferred view and have the client reopen it
+                                // under fresh authority (CLIENT-25).
+                                crate::auth::log_error("Cannot read a publication snapshot", error);
+                                retry.push((sub, demand.request));
+                                return false;
+                            }
+                        };
                         if result.is_some() {
                             self.queue_missing_requests(&peer, sub, &read);
                         }
@@ -6927,7 +6936,7 @@ impl Live {
                             .as_ref()
                             .is_some_and(|read| read.replaced(self, &peer, demand.branch))
                         {
-                            &mut replaced
+                            &mut retry
                         } else {
                             &mut ended
                         };
@@ -6945,7 +6954,7 @@ impl Live {
                 }
                 // Queue the end before another space can reuse the same ID.
                 let mut subs = peer.subs.lock().expect("session subscriptions");
-                for (sub, _) in ended.iter().chain(&replaced) {
+                for (sub, _) in ended.iter().chain(&retry) {
                     self.forget_editors(&peer, *sub);
                     subs.remove(sub);
                 }
@@ -6956,7 +6965,7 @@ impl Live {
                 {
                     peer.closed.cancel();
                 }
-                for (sub, request) in replaced {
+                for (sub, request) in retry {
                     peer.end_for_now(self.core.space_id(), sub, request);
                 }
                 !subscriber.demands.is_empty()
@@ -14174,6 +14183,41 @@ export const Consumer = pattern((s: PatternState<ConsumerState>) => {
                 // one head. The step budget includes the full-load check.
                 assert!(work.rows_read <= 3, "{work:?}");
                 assert!(work.read_steps <= 180, "{work:?}");
+                Ok(())
+            },
+        )
+    }
+
+    #[test]
+    fn a_publication_without_a_snapshot_reopens_even_a_deferred_view() -> HostResult<()> {
+        with_editor_page(
+            DIRECTORY_MEMBER_VIEW,
+            |shared, turn, [(owner, inbox), _], page| {
+                let view = crate::http::root_view(&page.plan.plan).unwrap().0;
+                open_view(shared, turn, owner, inbox, page.instance, view, 1)?;
+                let live = turn.slot.live.as_mut().unwrap();
+                let subscriber = live.subscribers.get_mut(&owner.id).unwrap();
+                let demand = subscriber.demands.get_mut(&1).unwrap();
+                demand.application.as_mut().unwrap().deferred = true;
+
+                // Dropping the writer closes the gate before the snapshot begins.
+                let closed = commonfabric_core_store::binding::Store::open_in_memory()?.reader()?;
+                let reader = live.reader.replace(closed);
+                live.release([], true, None, Publication::Rebind(page.instance))?;
+                live.reader.replace(reader);
+
+                assert!(!live.subscribers.contains_key(&owner.id));
+                assert!(!owner.subs.lock().unwrap().contains_key(&1));
+                let ServerMessage::Refusal(end) = ServerMessage::decode(&inbox.try_recv()?.0)?
+                else {
+                    panic!("Expected a retry for the open view");
+                };
+                assert_eq!((end.sub_id, end.request_id), (1, 1));
+                assert_eq!(
+                    end.reason,
+                    crate::protocol::Refusal::Busy { retry_after_ms: 0 }
+                );
+                open_view(shared, turn, owner, inbox, page.instance, view, 1)?;
                 Ok(())
             },
         )
