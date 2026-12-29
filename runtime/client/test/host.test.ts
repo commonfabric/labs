@@ -274,6 +274,7 @@ function fixture(
       | "confirmReview"
       | "recoverEvents"
       | "renderer"
+      | "mountReuse"
     >
     & {
       callerOwnedCore?: boolean;
@@ -2361,6 +2362,22 @@ describe("host", () => {
       expect(f.modes.at(-1)).toBe("live");
       f.transport.receive({ ...frame(4n, [], [delta]), identifiers });
       expect(f.modes.at(-1)).toBe("mountReuse");
+    });
+
+    it("resolves mounts for a page whose relay signed the session", () => {
+      for (const mountReuse of [undefined, true]) {
+        const f = fixture(undefined, { mountReuse });
+        f.show();
+        f.transport.receive({
+          ...frame(2n, [], [{
+            subId: 1,
+            positions: { space: 10n, user: 1n },
+            delta: empty,
+          }]),
+          identifiers: new Uint8Array([1, 0, 0, 0, 1, 0, 0, 0]),
+        });
+        expect(f.modes.at(-1)).toBe(mountReuse ? "mountReuse" : "live");
+      }
     });
 
     it("delivers an unsolicited First without a mount reuse tag", () => {
