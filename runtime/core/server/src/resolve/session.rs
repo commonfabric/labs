@@ -446,7 +446,7 @@ impl Resolver<'_> {
         ids: &SessionIds,
         event: &EventMessage,
         installed: bool,
-        verified: Option<(PlanHash, &ExecutablePlan)>,
+        verified: Option<(PlanHash, PlanHash, &ExecutablePlan)>,
     ) -> Result<Datum, ReasonClass> {
         use ReasonClass::{Invalid, NotFound, Unavailable};
         // Each reference among the arguments is resolved under `access`.
@@ -461,16 +461,20 @@ impl Resolver<'_> {
         else {
             return Err(NotFound);
         };
-        if event.plan.is_some_and(|hash| hash != instance.plan.0) {
-            return Err(Invalid);
-        }
-        // The directory has already verified these exact installed bytes.
-        // Session identity, target visibility and reference checks still run.
+        // The directory verifies the path from the installed page to the
+        // handler. An applied handler declares its own argument types.
         let declarations;
         let plan = match verified {
-            Some((hash, plan)) if hash == instance.plan => plan,
+            Some((page, handler, plan))
+                if page == instance.plan && event.plan == Some(handler.0) =>
+            {
+                plan
+            }
             Some(_) => return Err(Invalid),
             None => {
+                if event.plan.is_some_and(|hash| hash != instance.plan.0) {
+                    return Err(Invalid);
+                }
                 declarations =
                     super::Declarations::load(store, instance.plan).map_err(|_| Unavailable)?;
                 &declarations.plan

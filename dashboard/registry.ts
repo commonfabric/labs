@@ -29,6 +29,7 @@ import { placeholder } from "./tiles/placeholder.ts";
 import { prodErrors } from "./tiles/prod-errors.ts";
 import { prodUptime } from "./tiles/prod-uptime.ts";
 import { recentCommits } from "./tiles/recent-commits.ts";
+import { routerUsage } from "./tiles/router-usage.ts";
 import {
   cfsSelectionTiles,
   labsSelectionTiles,
@@ -41,8 +42,8 @@ const { flakes: cfsFlakes, selection: cfsSelection } = cfsSelectionTiles;
  * The grid four tiles across, which is also the order the page lists them in.
  * Down its first five rows, the second column holds labs' tiles and the third
  * cfs'. The fourth holds weaver's, then the spend tiles. The first holds the ci
- * tile, the benchmarks, then production. The last row holds the people: the
- * testers being onboarded, then the counts.
+ * tile, the benchmarks, then production, which goes on into the sixth row. The
+ * last row holds the people: the testers being onboarded, then the counts.
  */
 const FOUR_ACROSS: Tile[][] = [
   [ciHealth,      labsCiTrust,      cfsCiTrust,      weaverCiTrust],
@@ -50,6 +51,7 @@ const FOUR_ACROSS: Tile[][] = [
   [benchmark,     labsFlakes,       cfsFlakes,       githubCiSpend],
   [prodUptime,    labsSelection,    cfsSelection,    gcpSpend],
   [prodErrors,    labsCoverageDebt, cfsCoverageDebt, modelSpend],
+  [routerUsage,   placeholder,      placeholder,     placeholder],
   [onboarding,    dau,              githubMembers,   discordOnline],
 ];
 
@@ -57,7 +59,11 @@ const FOUR_ACROSS: Tile[][] = [
  * Tiles in the order the page lists them, followed by the placeholder, which
  * only some arrangements show, and the tiles shown on pages of their own.
  */
-export const TILES: Tile[] = [...FOUR_ACROSS.flat(), placeholder, recentCommits];
+export const TILES: Tile[] = [
+  ...FOUR_ACROSS.flat().filter((tile) => tile !== placeholder),
+  placeholder,
+  recentCommits,
+];
 
 const THREE_ACROSS: Tile[][] = [
   [ciHealth,         keyBenchmarks,   benchmark],
@@ -66,24 +72,25 @@ const THREE_ACROSS: Tile[][] = [
   [labsFlakes,       cfsFlakes,       onboarding],
   [labsSelection,    cfsSelection,    dau],
   [labsCoverageDebt, cfsCoverageDebt, githubMembers],
-  [prodUptime,       prodErrors,      discordOnline],
+  [placeholder,      placeholder,     discordOnline],
+  [prodUptime,       prodErrors,      routerUsage],
   [githubCiSpend,    gcpSpend,        modelSpend],
 ];
 
 const FIVE_ACROSS: Arrangement<Tile> = [
-  [labsCiTrust,      cfsCiTrust,      weaverCiTrust,    ciHealth,      onboarding],
-  [labsCiDuration,   cfsCiDuration,   weaverCiDuration, keyBenchmarks, dau],
-  [labsFlakes,       cfsFlakes,       prodUptime,       benchmark,     githubMembers],
-  [labsSelection,    cfsSelection,    prodErrors,       placeholder,   discordOnline],
-  [labsCoverageDebt, cfsCoverageDebt, githubCiSpend,    gcpSpend,      modelSpend],
+  [labsCiTrust,      cfsCiTrust,      weaverCiTrust,    keyBenchmarks, ciHealth],
+  [labsCiDuration,   cfsCiDuration,   weaverCiDuration, benchmark,     onboarding],
+  [labsFlakes,       cfsFlakes,       prodUptime,       githubCiSpend, dau],
+  [labsSelection,    cfsSelection,    prodErrors,       gcpSpend,      githubMembers],
+  [labsCoverageDebt, cfsCoverageDebt, routerUsage,      modelSpend,    discordOnline],
 ];
 
 /** Returns `rows` turned on its side: a row for each of its columns. */
 const onItsSide = (rows: Tile[][]): Arrangement<Tile> =>
   rows[0].map((_, column) => rows.map((row) => row[column]));
 
-const SIX_ACROSS = onItsSide(FOUR_ACROSS);
-const EIGHT_ACROSS = onItsSide(THREE_ACROSS);
+const SEVEN_ACROSS = onItsSide(FOUR_ACROSS);
+const NINE_ACROSS = onItsSide(THREE_ACROSS);
 
 /**
  * A single column, which can keep each kind of tile across the repositories
@@ -110,6 +117,7 @@ const ONE_ACROSS: Arrangement<Tile> = [
   benchmark,
   prodUptime,
   prodErrors,
+  routerUsage,
   githubCiSpend,
   gcpSpend,
   modelSpend,
@@ -125,15 +133,15 @@ const ONE_ACROSS: Arrangement<Tile> = [
  * in the first. Each keeps related tiles together, in a line across or down:
  * each repository's tiles, each kind of tile across the repositories, the
  * benchmarks, production, the spend tiles, and the people; the single column
- * keeps all but each repository's tiles. The placeholder fills the cell that
- * five across has to spare, and the others leave it out.
+ * keeps all but each repository's tiles. The placeholder fills every cell that
+ * an arrangement has to spare. Five across and the single column have none.
  */
 export const ARRANGEMENTS: Arrangements<Tile> = [
   FOUR_ACROSS,
   THREE_ACROSS,
   FIVE_ACROSS,
-  SIX_ACROSS,
-  EIGHT_ACROSS,
+  SEVEN_ACROSS,
+  NINE_ACROSS,
   ONE_ACROSS,
 ];
 

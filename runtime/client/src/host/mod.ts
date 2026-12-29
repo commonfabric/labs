@@ -1,3 +1,9 @@
+export {
+  forgetPlans,
+  KeptPlans,
+  preparePlans,
+  updatePlanOwner,
+} from "./kept-plans.ts";
 export { binaryRecords, recordBytes } from "./records.ts";
 export type {
   HostCoreCodec,

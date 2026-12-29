@@ -27,6 +27,18 @@ use std::{
     rc::Rc,
 };
 
+/// The view of `part` that a page of `host` draws at `place`, if it draws one.
+pub(super) fn drawn_view(
+    host: &VerifiedPlan,
+    place: SubPlanUseId,
+    part: &VerifiedPlan,
+) -> Option<ViewId> {
+    if host.interface.ref_outputs.contains_key(&place) {
+        return Some(host.slot_output(place, part)?.0);
+    }
+    web_view(part).or(part.interface.delegate_mount)
+}
+
 /// Checked static leaves from one pass over a viewer's projection. The
 /// packed inputs carry resolved labels, including nested deadlines, across
 /// changes of the projection's label dictionary.
@@ -421,6 +433,7 @@ fn walk(
                     parts,
                     &selection,
                     &mut failure,
+                    None,
                 )
                 .is_some()
             {
@@ -474,6 +487,86 @@ fn part(
     })
 }
 
+/// The same inputs and output that a delivery gives an applied pattern.
+pub(crate) struct Applied {
+    pub inputs: BTreeMap<InputId, Datum>,
+    pub plan: Arc<crate::plans::verified::PlanAsset>,
+    pub request: BrowserSubscription,
+    pub image: views::Image,
+    pub session: Session,
+    pub world: World,
+}
+
+/// Follows only applications on the path of the pressed control. Each step
+/// has to name a row present in the view of the previous step.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn review_path(
+    source: &mut impl Source,
+    eval: &Evaluator,
+    request: &BrowserSubscription,
+    display: &Clearance,
+    image: &views::Image,
+    labels: &mut LabelDictionary,
+    roster: &Roster,
+    path: &[commonfabric_core_protocol::place::Step],
+) -> Option<Applied> {
+    let mut trail = Trail::new(request.instance.as_slice().try_into().ok()?);
+    let mut applied: Option<Applied> = None;
+    for step in path {
+        let (bindings, authority) = Default::default();
+        let verified;
+        let child;
+        let (page, request, image) = if let Some(part) = &applied {
+            verified = part.plan.verified();
+            child = Evaluator::new(
+                &verified,
+                &part.world,
+                &part.session,
+                eval.identity,
+                &bindings,
+                &authority,
+            );
+            (&child, &part.request, &part.image)
+        } else {
+            (eval, request, image)
+        };
+        let template = TemplateId(step.template);
+        let mut owners = projected::owners(page, request, display.clone(), image, labels)
+            .ok()?
+            .into_iter()
+            .filter(|owner| owner.template == template && owner.row.id.as_bytes() == &step.row);
+        let row = owners.next()?.row;
+        if owners.next().is_some() {
+            return None;
+        }
+        let slot = step.slot as usize;
+        let node = *projected::sites(&page.plan().templates.get(&template)?.root).get(slot)?;
+        if !matches!(node, TemplateNode::Application { .. }) {
+            return None;
+        }
+        let mut found = None;
+        mount(
+            source,
+            page,
+            request,
+            display,
+            labels,
+            0,
+            (template, &row, slot),
+            node,
+            &trail,
+            roster,
+            &mut SharedParts::default(),
+            &Selection::default(),
+            &mut Failure::new("mount", Refusal::Missing),
+            Some(&mut found),
+        )?;
+        applied = Some(found?);
+        trail = trail.application()?;
+    }
+    applied
+}
+
 /// Adds the window of one slot, and those of the slots inside it. A slot that
 /// has nothing to show gets none.
 #[allow(clippy::too_many_arguments)]
@@ -491,8 +584,10 @@ fn mount(
     parts: &mut SharedParts,
     selection: &Selection,
     failure: &mut Failure,
+    review: Option<&mut Option<Applied>>,
 ) -> Option<()> {
     let host = eval.plan();
+    let mut inputs = BTreeMap::new();
     let mut selection = Cow::Borrowed(selection);
     let def = &host.templates[&template];
     let mut context = None;
@@ -715,6 +810,9 @@ fn mount(
                 }
             };
             looks_up = !matches!(part.found, Found::Nothing);
+            if review.is_some() {
+                inputs = values.clone();
+            }
             let captured = (values, relations);
             let passed = |id: &InputId| captures.contains_key(id);
             let found = (&part.found, &*own);
@@ -724,13 +822,10 @@ fn mount(
                 return Some(());
             }
             nested = &mut part.parts;
-            let view = if host.interface.ref_outputs.contains_key(sub_plan) {
-                host.slot_output(*sub_plan, &child)?.0
-            } else {
-                let Some(view) = web_view(&child).or(child.interface.delegate_mount) else {
-                    return Some(());
-                };
-                view
+            let Some(view) = drawn_view(host, *sub_plan, &child) else {
+                // A place that needs an output which the part lacks has failed.
+                let output = host.interface.ref_outputs.contains_key(sub_plan);
+                return (!output).then_some(());
             };
             (
                 hash,
@@ -858,6 +953,17 @@ fn mount(
         next.remember(key, hash, view, input, &image);
     }
     source.release(&verified, &mut image);
+    if let Some(review) = review {
+        *review = Some(Applied {
+            inputs,
+            plan: assets.entries.get(&hash)?.clone(),
+            request: sub,
+            image,
+            session: session.clone(),
+            world,
+        });
+        return Some(());
+    }
     if member || dynamic {
         source.deliver(&assets, instance, hash, member)?;
     }
@@ -1374,6 +1480,7 @@ impl Source for Windows<'_, '_> {
                 source,
                 &visible,
                 Some(self.demand),
+                None,
                 &trail.restart(*id.as_bytes()),
             )
             .ok()?;
@@ -1458,6 +1565,7 @@ impl Source for Windows<'_, '_> {
         let mut handles = Handles::new();
         let selected = |id: &InputId| open.contains(id);
         wished_handles(&eval, &supplied, labels, selected, &mut handles).ok()?;
+        let neighbors = provider::Neighbors::new(read, self.worlds, self.demand, false);
         provider::project_handles(
             part,
             world,
@@ -1470,7 +1578,7 @@ impl Source for Windows<'_, '_> {
                 .get(&read.actor.id)
                 .map(Arc::as_ref),
             &|id| Ok(read.store.read(|s| s.external_instance(id))?),
-            Some((&mut self.demand.targets_read, &mut self.demand.expiry)),
+            Some(neighbors),
             trail,
         )
         .ok()?;

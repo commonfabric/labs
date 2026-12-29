@@ -220,6 +220,53 @@ pub fn owners(
     image: &views::Image,
     labels: &mut LabelDictionary,
 ) -> Result<Vec<Owner>, Refusal> {
+    let scene = owner_scene(eval, request, display, image, labels)?;
+    scene_owners(eval.plan(), scene)
+}
+
+/// Selects one visible control in the same scene as the application sites.
+/// A static control without an output row can take constants and payloads.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn control_row(
+    eval: &Evaluator,
+    request: &BrowserSubscription,
+    display: Clearance,
+    image: &views::Image,
+    labels: &mut LabelDictionary,
+    template: TemplateId,
+    row: Option<[u8; 32]>,
+) -> Result<Option<crate::eval::OutputRow>, Refusal> {
+    let mut selected = Err(Refusal::Missing);
+    let mut found = false;
+    owner_scene(eval, request, display, image, labels)?.visit_templates(
+        eval.plan(),
+        |id, owner, _| {
+            // The application step identifies the root. Its local
+            // singleton row can have a browser-generated identifier.
+            if id == template
+                && (eval.plan().templates[&id].view == request.view
+                    || row == owner.as_ref().map(|row| *row.id.as_bytes()))
+            {
+                selected = if found {
+                    Err(Refusal::Missing)
+                } else {
+                    Ok(owner)
+                };
+                found = true;
+            }
+        },
+    );
+    selected
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn owner_scene(
+    eval: &Evaluator,
+    request: &BrowserSubscription,
+    display: Clearance,
+    image: &views::Image,
+    labels: &mut LabelDictionary,
+) -> Result<render::Scene, Refusal> {
     let delivered = views::restore(eval.plan(), image, labels)?;
     let sub = Subscription {
         plan: request.plan,
@@ -239,8 +286,7 @@ pub fn owners(
         delivered: Some((&delivered, &sub.parameters)),
         ..*eval
     };
-    let scene = crate::subs::compose(&evaluator, &sub, labels, &mut Default::default(), BUDGET)?;
-    scene_owners(eval.plan(), scene)
+    crate::subs::compose(&evaluator, &sub, labels, &mut Default::default(), BUDGET)
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -249,7 +295,8 @@ pub(super) fn scene_owners(
     scene: render::Scene,
 ) -> Result<Vec<Owner>, Refusal> {
     let mut result = vec![];
-    scene.visit_owners(plan, |template, row, selected_by| {
+    scene.visit_templates(plan, |template, row, selected_by| {
+        let Some(row) = row else { return };
         if !plan.interface.reviewed_writers.is_empty()
             || !sites(&plan.templates[&template].root).is_empty()
         {
@@ -396,7 +443,7 @@ pub(super) struct Entry {
     path: Vec<Step>,
     plan: PlanHash,
     verbs: PlanTable<InputId, (Id, PlanHash, HandlerId)>,
-    view: ViewId,
+    pub(super) view: ViewId,
     changes: Arc<views::Changes>,
     delivered: Rc<views::Delivered>,
 }
@@ -811,7 +858,10 @@ impl Windows {
             let old_entry = (!replaced(&regions, &parent_slot.instance))
                 .then(|| {
                     old.iter().position(|e| {
-                        e.parent == parent_slot && e.instance == m.instance && e.plan == m.plan
+                        e.parent == parent_slot
+                            && e.instance == m.instance
+                            && e.plan == m.plan
+                            && e.path == path
                     })
                 })
                 .flatten();
@@ -905,12 +955,13 @@ impl Windows {
                         instance,
                         plan,
                         template,
-                        parent: Parent::Root,
+                        parent: Parent::Root(_),
                     } => Command::MountSlot {
                         instance,
                         plan,
                         template,
                         parent: parent_slot.clone(),
+                        step: path.last().copied(),
                         key: key.clone(),
                     },
                     other => Command::Render(other),
@@ -1018,4 +1069,38 @@ impl Windows {
             .retain(|(p, a)| *p == 0 || self.renderer.contains(*p, a));
         Ok(removals)
     }
+}
+
+/// Finds the local handlers that a page binds to a child's verb input. A
+/// forwarded handle or a capture from another instance needs the server.
+pub fn parent_verbs(
+    parent: &ExecutablePlan,
+    child: PlanHash,
+    input: InputId,
+) -> Option<PlanTable<SiteId, HandlerId>> {
+    let mut handlers = PlanTable::new();
+    for template in parent.templates.values() {
+        for node in sites(&template.root) {
+            let TemplateNode::Application { sub_plan, bindings } = node else {
+                continue;
+            };
+            let site = &parent.sub_plans[sub_plan];
+            if site.target != (SubPlanTarget::Plan { hash: child }) {
+                continue;
+            }
+            let Binding::Verb { handler, state } =
+                bindings.get(&input).or_else(|| site.bindings.get(&input))?
+            else {
+                return None;
+            };
+            let bound = &parent.handlers[handler].state;
+            if !state.iter().all(|(at, capture)| matches!(capture, Binding::Input { input } if bound.get(at) == Some(input)))
+                || !commonfabric_core_verify::predictable(parent, *handler, |_| true)
+                || handlers.insert(site.site, *handler).is_some_and(|old| old != *handler)
+            {
+                return None;
+            }
+        }
+    }
+    (!handlers.is_empty()).then_some(handlers)
 }

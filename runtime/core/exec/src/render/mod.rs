@@ -25,7 +25,7 @@ pub struct ListRef {
 /// Destination of a new explicit mount.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Parent {
-    Root,
+    Root(u32),
     ListItem(ListRef),
 }
 
@@ -94,6 +94,9 @@ pub enum Change {
     },
     /// The batch paints the new baseline of a view that the page already showed.
     Baseline,
+    /// The page shows a new version of its pattern, which has no place for a
+    /// text that the person typed.
+    TextLost,
     /// The element of a gesture is gone, or stands for another row or view.
     Outdated,
     /// A handler refused its gesture in the browser with this message.
@@ -141,20 +144,21 @@ pub(crate) struct Node {
 
 #[cfg(not(target_arch = "wasm32"))]
 impl Scene {
-    /// Visit the owners in a fresh mount's command order. Lists mount from
+    /// Visit each visible template, including a static root without a row.
+    /// Follow a fresh mount's command order. Lists mount from
     /// the end so each item can name its already mounted successor. The last
     /// argument of `visit` holds the labels of what selected the template: the
     /// rows around it, and the selector of each region that it is in.
-    pub(crate) fn visit_owners(
+    pub(crate) fn visit_templates(
         self,
         plan: &ExecutablePlan,
-        mut visit: impl FnMut(TemplateId, OutputRow, &[TimedLabel]),
+        mut visit: impl FnMut(TemplateId, Option<OutputRow>, &[TimedLabel]),
     ) {
         fn walk(
             node: Node,
             plan: &ExecutablePlan,
             selected_by: &mut Vec<TimedLabel>,
-            visit: &mut impl FnMut(TemplateId, OutputRow, &[TimedLabel]),
+            visit: &mut impl FnMut(TemplateId, Option<OutputRow>, &[TimedLabel]),
         ) {
             let outer = selected_by.len();
             let def = &plan.templates[&node.template];
@@ -166,9 +170,7 @@ impl Scene {
             };
             let selectors: Vec<_> = region_selectors(&def.root).iter().map(label).collect();
             let row = node.row.as_ref().map(|row| row.record.label.clone());
-            if let Some(row) = node.row {
-                visit(node.template, row, selected_by);
-            }
+            visit(node.template, node.row, selected_by);
             selected_by.extend(row);
             for (selector, (_, child)) in selectors.into_iter().zip(node.regions) {
                 if let Some(child) = child {
@@ -217,83 +219,137 @@ enum Slot {
     Member(InterfaceId, ViewId, Option<Id>),
 }
 
-impl Scene {
-    /// Combines one prediction with its preceding visible snapshot before diffing.
-    pub(crate) fn predict(
-        &mut self,
-        mut next: Self,
-        template: TemplateId,
-        holes: &PlanKeys<HoleId>,
-    ) {
-        fn visit(
-            current: &mut Node,
-            next: &mut Node,
-            template: TemplateId,
-            holes: &PlanKeys<HoleId>,
-            definitions: &PlanTable<TemplateId, Registration>,
-        ) {
-            if current.template != next.template {
-                return;
-            }
-            if current.template == template {
-                let def = &definitions[&template].definition;
-                // A fully covered projection can also change the owning row.
-                if def.holes.iter().all(|(key, hole)| {
-                    holes.contains(key) && !matches!(hole.sink, SinkClass::Trusted { .. })
-                }) {
-                    current.row = next.row.clone();
+/// Places whose values come exclusively from a confirmed drawing.
+fn protected_hole(hole: &Hole) -> bool {
+    matches!(hole.sink, SinkClass::Trusted { .. } | SinkClass::Title)
+}
+
+fn protected_template(def: &PlanTemplate) -> bool {
+    def.has_reviewed_event() || def.holes.values().any(protected_hole)
+}
+
+/// A press can switch to another arm or add the first row of an empty list.
+/// Check those templates too, but skip unrelated views of the same plan.
+pub(crate) fn protected(plan: &ExecutablePlan, view: ViewId) -> bool {
+    let Some(root) = plan.views.get(&view).and_then(|view| view.template) else {
+        return false;
+    };
+    let mut pending = vec![root];
+    let mut seen = PlanKeys::new();
+    while let Some(id) = pending.pop() {
+        if !seen.insert(id) {
+            continue;
+        }
+        let template = &plan.templates[&id];
+        if protected_template(template) {
+            return true;
+        }
+        let mut nodes = vec![&template.root];
+        while let Some(node) = nodes.pop() {
+            match node {
+                TemplateNode::Fragment { children }
+                | TemplateNode::Element { children, .. }
+                | TemplateNode::Component { children, .. } => nodes.extend(children),
+                TemplateNode::Region { arms, default, .. } => {
+                    pending.extend(arms.values().chain(default).copied());
                 }
-                for id in holes {
-                    let hole = &def.holes[id];
-                    if matches!(hole.sink, SinkClass::Trusted { .. }) {
-                        continue;
-                    }
-                    if let Some(value) = next.holes.get(id) {
-                        Rc::make_mut(&mut current.holes).insert(*id, value.clone());
-                    } else {
-                        Rc::make_mut(&mut current.holes).remove(id);
-                    }
-                    if let (Some(old), Some(new)) = (&mut current.row, &next.row)
-                        && let (Ok(fields), Ok(values)) = (old.fields(), new.fields())
-                    {
-                        let mut fields = fields.clone();
-                        match values.get(&hole.field.0) {
-                            Some(v) => {
-                                fields.insert(hole.field.0, v.clone());
-                            }
-                            None => {
-                                fields.remove(&hole.field.0);
-                            }
-                        }
-                        old.record = Datum::new(Value::Record(fields), new.record.label.clone());
-                    }
-                }
-                for (index, key) in region_selectors(&def.root).iter().enumerate() {
-                    if holes.contains(key)
-                        && !matches!(def.holes[key].sink, SinkClass::Trusted { .. })
-                    {
-                        // The whole selected subtree is already the prediction.
-                        // Leave no child to visit again below.
-                        current.regions[index] = std::mem::take(&mut next.regions[index]);
-                    }
-                }
-            }
-            for ((_, old), (_, new)) in current.regions.iter_mut().zip(&mut next.regions) {
-                if let (Some(old), Some(new)) = (old, new) {
-                    visit(old, new, template, holes, definitions)
-                }
-            }
-            for (list, new) in current.lists.iter_mut().zip(&mut next.lists) {
-                for (id, child) in list {
-                    if let Some((_, node)) = new.iter_mut().find(|(key, _)| key == id) {
-                        visit(child, node, template, holes, definitions)
-                    }
-                }
+                TemplateNode::List { item, .. } => pending.push(*item),
+                _ => {}
             }
         }
-        if let (Some(current), Some(new)) = (&mut self.root, &mut next.root) {
-            visit(current, new, template, holes, &next.registrations);
-            self.registrations.extend(next.registrations);
+    }
+    false
+}
+
+impl Scene {
+    /// Restores trusted displays and their capture rows. A different branch or
+    /// membership can expose a control too, even when all its text is constant.
+    pub(crate) fn restore(&mut self, confirmed: Self) {
+        self.registrations.extend(confirmed.registrations);
+        let definitions = &self.registrations;
+        match (&mut self.root, confirmed.root) {
+            (Some(visible), Some(prior)) => visible.restore(prior, definitions),
+            (_, prior) => self.root = prior,
+        }
+    }
+}
+
+impl Node {
+    fn protected(&self, definitions: &PlanTable<TemplateId, Registration>) -> bool {
+        protected_template(&definitions[&self.template].definition)
+            || self
+                .regions
+                .iter()
+                .filter_map(|(_, child)| child.as_ref())
+                .chain(self.lists.iter().flatten().map(|(_, child)| child))
+                .any(|child| child.protected(definitions))
+    }
+
+    fn restore(&mut self, confirmed: Self, definitions: &PlanTable<TemplateId, Registration>) {
+        let def = &definitions[&self.template].definition;
+        if self.template != confirmed.template {
+            if self.protected(definitions) || confirmed.protected(definitions) {
+                *self = confirmed;
+            }
+            return;
+        }
+        if def.has_reviewed_event() {
+            *self = confirmed;
+            return;
+        }
+        let mut restore_hole = |id| {
+            let holes = Rc::make_mut(&mut self.holes);
+            if let Some(value) = confirmed.holes.get(&id) {
+                holes.insert(id, value.clone());
+            } else {
+                holes.remove(&id);
+            }
+        };
+        for (&id, hole) in &def.holes {
+            if protected_hole(hole) {
+                restore_hole(id);
+            }
+        }
+        for ((visible, old), selector) in self
+            .regions
+            .iter_mut()
+            .zip(confirmed.regions)
+            .zip(region_selectors(&def.root))
+        {
+            if protected_hole(&def.holes[&selector])
+                || visible.0 != old.0
+                    && visible
+                        .1
+                        .iter()
+                        .chain(&old.1)
+                        .any(|node| node.protected(definitions))
+            {
+                restore_hole(selector);
+                *visible = old;
+            } else if let (Some(node), Some(prior)) = (&mut visible.1, old.1) {
+                node.restore(prior, definitions);
+            }
+        }
+        for (i, (visible, old)) in self.lists.iter_mut().zip(confirmed.lists).enumerate() {
+            if !visible
+                .iter()
+                .chain(&old)
+                .any(|(_, child)| child.protected(definitions))
+            {
+                continue;
+            }
+            if visible
+                .iter()
+                .map(|row| row.0)
+                .ne(old.iter().map(|row| row.0))
+            {
+                *visible = old;
+                self.reasons[i] = confirmed.reasons[i];
+            } else {
+                for ((_, node), (_, prior)) in visible.iter_mut().zip(old) {
+                    node.restore(prior, definitions);
+                }
+            }
         }
     }
 }
@@ -776,6 +832,135 @@ mod tests {
     use crate::{browser_fixture as fixture, runtime::QueryOrder};
     use commonfabric_core_kernel::LabelDictionary;
 
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_static_root_is_visible_without_an_output_row() {
+        let mut plan = fixture::fixture();
+        fixture::scan_template(&mut plan, fixture::REL, fixture::ROW);
+        let root = plan.templates.get_mut(&TemplateId(0)).unwrap();
+        root.holes.clear();
+        root.root = TemplateNode::Fragment { children: vec![] };
+        let shown = scene(
+            &plan,
+            executable_hash(&plan).unwrap(),
+            fixture::VIEW,
+            &[],
+            None,
+            &mut |_, _| unreachable!(),
+            &mut |_, _, _, _| unreachable!(),
+        )
+        .unwrap();
+        let mut visible = Vec::new();
+        shown.visit_templates(&plan, |id, row, _| visible.push((id, row.is_some())));
+        assert_eq!(visible, [(TemplateId(0), false)]);
+    }
+
+    #[test]
+    fn a_trusted_sibling_preserves_a_switch_between_ordinary_arms() {
+        let mut plan = fixture::fixture();
+        fixture::scan_template(&mut plan, fixture::REL, fixture::ROW);
+        let ordinary = plan.templates[&TemplateId(0)].clone();
+        plan.templates.insert(TemplateId(1), ordinary.clone());
+        plan.templates.insert(TemplateId(2), ordinary.clone());
+        let mut other = ordinary;
+        other.holes.get_mut(&HoleId(0)).unwrap().sink = SinkClass::Trusted {
+            policy: PolicyId(0),
+        };
+        plan.templates.insert(TemplateId(3), other.clone());
+        assert!(!protected(&plan, fixture::VIEW));
+        let mut root = other;
+        let mut selector = root.holes[&HoleId(0)].clone();
+        selector.sink = SinkClass::Text;
+        root.holes.insert(HoleId(1), selector);
+        root.root = TemplateNode::Fragment {
+            children: vec![
+                TemplateNode::Hole { hole: HoleId(0) },
+                TemplateNode::Region {
+                    selector: HoleId(1),
+                    arms: [(1, TemplateId(1)), (2, TemplateId(2))].into(),
+                    default: None,
+                },
+            ],
+        };
+        plan.templates.insert(TemplateId(0), root);
+        assert!(protected(&plan, fixture::VIEW));
+        let hash = executable_hash(&plan).unwrap();
+        let public = LabelDictionary::default().public();
+        let draw = |n| {
+            let row = OutputRow {
+                id: Id::from_bytes([1; 32]),
+                record: Datum::new(
+                    Value::Record(
+                        [(fixture::KEY.0, Datum::new(Value::Int(n), public.clone()))].into(),
+                    ),
+                    public.clone(),
+                ),
+                order: Rc::new(QueryOrder::Ordinal(0)),
+            };
+            scene(
+                &plan,
+                hash,
+                fixture::VIEW,
+                &[row],
+                None,
+                &mut |_, _| unreachable!(),
+                &mut |_, _, _, v| Ok(Some(v.clone())),
+            )
+            .unwrap()
+        };
+        let mut visible = draw(2);
+        visible.restore(draw(1));
+        let root = visible.root.unwrap();
+        assert_eq!(*root.holes[&HoleId(0)].value, Value::Int(1));
+        assert_eq!(root.regions[0].1.as_ref().unwrap().template, TemplateId(2));
+    }
+
+    #[test]
+    fn only_the_ordinary_display_changes_before_confirmation() {
+        let mut plan = fixture::fixture();
+        fixture::scan_template(&mut plan, fixture::REL, fixture::ROW);
+        let def = plan.templates.get_mut(&TemplateId(0)).unwrap();
+        let mut trusted = def.holes[&HoleId(0)].clone();
+        trusted.sink = SinkClass::Trusted {
+            policy: PolicyId(0),
+        };
+        def.holes.insert(HoleId(1), trusted);
+        def.root = TemplateNode::Fragment {
+            children: vec![
+                TemplateNode::Hole { hole: HoleId(0) },
+                TemplateNode::Hole { hole: HoleId(1) },
+            ],
+        };
+        let hash = executable_hash(&plan).unwrap();
+        let public = LabelDictionary::default().public();
+        let draw = |number| {
+            let value = Datum::new(Value::Int(number), public.clone());
+            let row = OutputRow {
+                id: Id::from_bytes([1; 32]),
+                record: Datum::new(
+                    Value::Record([(fixture::KEY.0, value)].into()),
+                    public.clone(),
+                ),
+                order: Rc::new(QueryOrder::Ordinal(0)),
+            };
+            scene(
+                &plan,
+                hash,
+                fixture::VIEW,
+                &[row],
+                None,
+                &mut |_, _| unreachable!(),
+                &mut |_, _, _, v| Ok(Some(v.clone())),
+            )
+            .unwrap()
+        };
+        let mut visible = draw(9);
+        visible.restore(draw(7));
+        let root = visible.root.unwrap();
+        assert_eq!(*root.holes[&HoleId(0)].value, Value::Int(9));
+        assert_eq!(*root.holes[&HoleId(1)].value, Value::Int(7));
+    }
+
     #[test]
     fn list_bindings_follow_their_keys_and_recheck_display_access() {
         let mut plan = fixture::fixture();
@@ -827,7 +1012,7 @@ mod tests {
             .unwrap();
             let mut batch = RenderBatch::default();
             let root = renderer
-                .render(previous, scene, &mut batch)
+                .render(1, previous, scene, &mut batch)
                 .unwrap()
                 .unwrap();
             (root, batch)

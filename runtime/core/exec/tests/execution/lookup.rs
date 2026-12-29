@@ -927,6 +927,7 @@ fn policy_refresh_keeps_lookups_only_for_clock_changes() {
             authorized_writers: None,
         },
     );
+    confirm_click(&mut plan);
     plan.relations.get_mut(&REL).unwrap().policies.write_ceiling = Some(id);
     let mut policy = BrowserPolicy::default();
     policy.floors.insert(

@@ -210,7 +210,8 @@ impl Read<'_> {
         let mut references = BTreeMap::new();
         let mut targets = BTreeSet::new();
         for id in ids {
-            let Some(row) = pages.get(snapshot, key(plan, source), id.as_bytes())? else {
+            let Some(row) = pages.get(self.root, snapshot, key(plan, source), id.as_bytes())?
+            else {
                 return Ok(None);
             };
             if target.is_some() {
@@ -227,7 +228,7 @@ impl Read<'_> {
         }
         if let Some(target) = target {
             for id in targets {
-                let Some(row) = pages.get(snapshot, key(plan, target), &id)? else {
+                let Some(row) = pages.get(self.root, snapshot, key(plan, target), &id)? else {
                     return Ok(None);
                 };
                 if !scope.visible(plan, target, &row)
@@ -443,6 +444,8 @@ impl Read<'_> {
             applied,
             member_interfaces,
             wishes,
+            // The instances that references lead to have no position here, and
+            // neither have the ones that those read.
             targets_read,
             // The basis has the positions of what these name, and the expiry.
             mounted: _,
@@ -477,6 +480,7 @@ impl Read<'_> {
             parameters: _,
             relations: _,
             targets: _,
+            tab_targets: _,
             deferred: _,
             optional: _,
             children: _,
@@ -488,6 +492,10 @@ impl Read<'_> {
             text_properties: _,
             projected_only: _,
             remote: _,
+            // `targets_read` tells whether the page met a reference. The basis
+            // has the position of the place that a later one is written to.
+            shows_exports: _,
+            reads_members: _,
             // These are results of a projection, or calls that wait for one.
             links: _,
             leaves: _,
@@ -704,6 +712,7 @@ impl Read<'_> {
         )?;
         demand.begin(self.policy.time);
         if self.host.has_instances(self.policy.instance) {
+            let read = demand.shows_exports.then_some(self);
             demand.cache.park();
             self.host.compose_inputs(
                 &mut projection,
@@ -714,6 +723,7 @@ impl Read<'_> {
                 columns::Source::Store(self.store),
                 &|id| self.roots.sees(self.actor, self.store, self.labels, id),
                 Some(demand),
+                read,
                 &Trail::new(self.policy.instance),
             )?;
         }
@@ -887,22 +897,17 @@ impl Read<'_> {
             // reads an instance. Any other page here needs only the instances
             // that its own views look up.
             let has_editor = plan.shared_editors().next().is_some();
-            let externals = provider::resolve_external_handles(
+            let wishes = demand.wishes.clone();
+            let externals = self.resolve_handles(
                 verified,
                 &supplied,
                 world,
                 &session,
-                self.identity,
                 dictionary,
-                &self.roots.homes,
-                self.host
-                    .directory_links
-                    .get(&self.actor.id)
-                    .map(Arc::as_ref),
-                &|id| Ok(self.store.read(|s| s.external_instance(id))?),
-                &|wish| has_editor || demand.wishes.contains(&wish),
-                Some((&mut demand.targets_read, &mut demand.expiry)),
-                &Trail::new(self.policy.instance),
+                worlds,
+                demand,
+                &|wish| has_editor || wishes.contains(&wish),
+                (&Trail::new(self.policy.instance), false),
             )?;
             if !externals.is_empty() || demand.targets_read.len() > before_handles {
                 demand.cache.park();
@@ -1285,7 +1290,7 @@ impl Read<'_> {
             if matches!(
                 walk,
                 Err(Refusal::Refused | Refusal::InvalidInput | Refusal::Missing)
-            ) && (self.host.has_instances(self.policy.instance)
+            ) && ((self.host.has_instances(self.policy.instance) || demand.reads_members)
                 && world
                     .member_unavailable
                     .values()
@@ -1713,6 +1718,7 @@ impl ExecSpaceCore {
         // reader sees the difference and may have no access to the input.
         if collaborative::enabled(plan)
             || provider::declares_instances(plan)
+            || demand.reads_members
             || plan.reads_membership()
             || demand.project_children
             || demand.opens_parts

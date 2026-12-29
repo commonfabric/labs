@@ -140,6 +140,7 @@ fn commit_requires_the_nonce_to_match_the_endorsement_kind() -> crate::HostResul
         disclosed: Default::default(),
         bindings: Default::default(),
         inputs: Default::default(),
+        fractions: Default::default(),
         input_wrappers: Default::default(),
         captures: Default::default(),
         positions: Default::default(),
@@ -523,7 +524,11 @@ fn confirmation(
         return None;
     }
     let proof = SignedGesture {
-        payload: std::str::from_utf8(review.path.get(8..)?).ok()?.to_owned(),
+        payload: std::str::from_utf8(crate::lifecycle::interaction::gesture_payload(
+            message, &review,
+        )?)
+        .ok()?
+        .to_owned(),
         key: peer.verified.public_key.as_deref()?.to_vec(),
         signature: peer.verified.reviewed_signature(message)?,
     };
@@ -795,6 +800,21 @@ impl Transaction for Approval<'_> {
             }
         }
         let s = self.surface;
+        let mut inputs = s.inputs.clone();
+        if let Some(template) = self.template
+            && !template.fractions.is_empty()
+        {
+            // A keyboard press supplies no place. The signed keys must agree
+            // exactly with the fields present in the invocation.
+            let supplied = commonfabric_core_abi::event_arguments(
+                self.arguments,
+                &commonfabric_core_kernel::LabelDictionary::new().public(),
+            )?;
+            let commonfabric_core_exec::Value::Record(args) = &*supplied.value else {
+                return None;
+            };
+            inputs.retain(|id, _| !template.fractions.contains(id) || args.contains_key(id));
+        }
         Some(ReviewState {
             plan_hash: s.plan.clone(),
             template_hash: s.template.clone(),
@@ -804,9 +824,8 @@ impl Transaction for Approval<'_> {
                 || record.disclosed_bindings.clone(),
                 |t| t.disclosed.clone(),
             ),
-            inputs: s.inputs.values().cloned().collect(),
-            arguments: s
-                .inputs
+            inputs: inputs.values().cloned().collect(),
+            arguments: inputs
                 .values()
                 .map(|v| (v.clone(), Binding::Input(v.clone())))
                 .collect(),
@@ -818,12 +837,6 @@ impl Transaction for Approval<'_> {
     }
     fn authorize(&self, action: &Action<'_>, _: &ReviewState) -> bool {
         use commonfabric_core_store::schema::Value;
-        let fields = self
-            .surface
-            .inputs
-            .iter()
-            .map(|(&id, key)| (id, Value::text(&action.arguments[key].as_str().into())))
-            .collect();
         if let Some(current) = self.template {
             let Some(supplied) = commonfabric_core_abi::event_arguments(
                 self.arguments,
@@ -845,6 +858,20 @@ impl Transaction for Approval<'_> {
                     .is_some_and(|sent| sent.value.same_key(&value.value))
             });
             let confirmed = current.inputs.iter().all(|(id, key)| {
+                if current.fractions.contains(id) {
+                    let signed = action.arguments.get(key);
+                    let Some(arg) = args.get(id) else {
+                        return signed.is_none();
+                    };
+                    let Runtime::Number(n) = &*arg.value else {
+                        return false;
+                    };
+                    let value = f64::from_bits(n.bits());
+                    // The browser clamps at positive zero. Both zeros have
+                    // the same decimal spelling but distinct argument bits.
+                    return !value.is_sign_negative() && value <= 1.0
+                        && signed.is_some_and(|s| commonfabric_core_exec::cfc::review_number(value).as_ref() == Some(s));
+                }
                 let value = match (args.get(id), current.input_wrappers.get(id)) {
                     (Some(arg), Some(field)) => match &*arg.value {
                         Runtime::Record(record) if record.len() == 1 => record.get(field),
@@ -857,6 +884,12 @@ impl Transaction for Approval<'_> {
             });
             return self.peer.active() && known && unchanged && confirmed;
         }
+        let fields = self
+            .surface
+            .inputs
+            .iter()
+            .map(|(&id, key)| (id, Value::text(&action.arguments[key].as_str().into())))
+            .collect();
         self.peer.active()
             && commonfabric_core_abi::space::arguments(&fields).as_deref() == Some(self.arguments)
     }

@@ -102,7 +102,7 @@ impl QueryOutput {
     // A row that an instance reads from another one keeps its identity there.
     // A list that the other instance puts together can hold a row twice. The
     // second time it is known by its position.
-    pub(super) fn array_rows(
+    pub(crate) fn array_rows(
         identity: &SpaceIdentity,
         collection: Id,
         input: InputId,
@@ -1562,14 +1562,15 @@ impl Read<'_, '_> {
                     )
                     .map_err(|_| Refusal::Refused)?;
                 self.observe(&list.label)?;
-                self.charge(list.rows.len())?;
+                let members = list.for_plan(self.evaluator.plan(), node.row_type);
+                self.charge(members.len())?;
                 let mut rows = vec![];
-                for (i, (id, row)) in list.rows.iter().enumerate() {
+                for (i, (id, record)) in members.enumerate() {
                     self.push_row(
                         &mut rows,
                         OutputRow {
-                            id: *id,
-                            record: row.clone(),
+                            id,
+                            record,
                             order: ordinal(i),
                         },
                     )?;

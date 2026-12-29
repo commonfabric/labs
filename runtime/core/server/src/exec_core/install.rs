@@ -819,7 +819,6 @@ impl BrowserBindings {
         }
         self.reference_consumers.clear();
         let mut role_fields = BTreeSet::new();
-        self.programs.clear();
         let identity = store.space_identity()?;
         let mut locks = BTreeMap::new();
         for view in space.rule_instances().filter(|v| v.owning_row.is_none()) {
@@ -880,7 +879,7 @@ impl BrowserBindings {
                 Err(binding::Error::Format(_)) => Default::default(),
                 Err(e) => return Err(e.into()),
             };
-            let lock = match locks.entry(lineage) {
+            let lock = match locks.entry(instance.plan) {
                 std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
                 std::collections::btree_map::Entry::Vacant(entry) => {
                     entry.insert(space.lineage_lock(lineage)?.map(Arc::<[u8]>::from))
@@ -941,23 +940,29 @@ impl BrowserBindings {
             .values()
             .filter_map(|s| s.selection.directory.as_ref())
             .flat_map(|d| {
-                d.instances()
+                let bound = d.instances();
+                bound
                     .flat_map(|e| [PlanHash(e.consumer), PlanHash(e.provider)])
+                    .chain([d.plan])
             })
             .collect::<BTreeSet<_>>();
+        let mut current = BTreeMap::new();
         for hash in plans {
-            if let Some(asset) = self.assets.root(hash)
-                && let Some(lock) =
-                    space.instance_lock(asset.installed.verified().header.lineage, hash)?
-                && let Some(program) = crate::directory::application::Program::installed(
-                    self.assets.clone(),
-                    hash,
-                    &lock,
-                )
-            {
-                self.programs.insert(hash, program);
+            let Some(asset) = self.assets.root(hash) else {
+                continue;
+            };
+            let lineage = asset.installed.verified().header.lineage;
+            // A lineage without a running version has no lock of its own, but its
+            // plan can have one.
+            let lock = match locks.get(&hash).cloned().flatten() {
+                Some(lock) => Some(lock),
+                None => space.instance_lock(lineage, hash)?.map(Into::into),
+            };
+            if let Some(lock) = lock {
+                current.insert(hash, lock);
             }
         }
+        self.programs.replace(&self.assets, current);
         Ok(())
     }
 

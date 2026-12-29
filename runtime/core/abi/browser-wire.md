@@ -135,17 +135,20 @@ canonical envelopes.
   canceled events on this acknowledgment, before the next paint.
 - Before delivering views from a new authenticated session to a retained core,
   the host calls `deliver` with a local reconnect control. Its CRAB header is
-  followed by kind `0x47` and a zero u32 body length. It consumes no delivery
-  number. Its success payload is empty, or it is a list with a u32 subscription
-  number and two blobs for each subscription whose view reads values that the
-  tab gave to its own fields. The host puts the first blob, which is encoded as
-  the session values of an event, into the `subscribe` of the new session and
-  names no positions there. The blob is empty if none of the values can be sent.
-  The second blob is the [provenance](#where-the-values-of-an-event-are-from) of
-  these values, for tagged field 12 of the same `subscribe`. Each subscription
-  must resume through a catch-up or a fresh baseline before a live resync can
-  reuse its confirmed request. The first accepted baseline names the new
-  session.
+  followed by kind `0x47` and a zero u32 body length. When one view subscribes
+  again in the same session, for example because its pattern has a new version,
+  the body has the u32 subscription number, and the reply concerns that view
+  alone. The control consumes no delivery number. Its success payload is empty,
+  or it is a list with a u32 subscription number and two blobs for each
+  subscription whose view reads values that the tab gave to its own fields. The
+  host puts the first blob, encoded as the session values of an event, into the
+  `subscribe` and names no positions there. The blob is empty if none of the
+  values can be sent. The second blob is the
+  [provenance](#where-the-values-of-an-event-are-from) of these values, for
+  tagged field 12 of the same `subscribe`. The host omits field 12 when the
+  first blob is empty. Each subscription must resume through a catch-up or a
+  fresh baseline before a live resync can reuse its confirmed request. The first
+  accepted baseline names the new session.
 - `submit` accepts a binary64 host time in milliseconds, an instance reference,
   a u32 binding index, its event type as text, a list of named handles, a list
   of named payload fields, and a u32 with the number of Baseline commands that
@@ -471,6 +474,7 @@ numbers, and 2 session local.
 | Threw      | 11  | Text with the message of a handler that refused in the browser         |
 | Outdated   | 12  | Nothing. See below                                                     |
 | Baseline   | 13  | Nothing. The batch paints a new baseline of a view already on the page |
+| TextLost   | 15  | Nothing. See below                                                     |
 
 An Outdated command answers a gesture that lacks evidence for what it would act
 on. Its element is gone, or stands for another row, template or view, or two new
@@ -478,15 +482,29 @@ baselines of its view overtook the gesture. A reviewed gesture also gets it if
 one new baseline of its view overtook it, because the evidence names an earlier
 delivery (CLIENT-65).
 
+A TextLost command follows the first paint of a new version of the pattern that
+has no place for a text that the person typed (CLIENT-26).
+
 No view has instance 0. An Unmount of it is only the first command of the core's
 first tick. It tells the host to remove everything that it painted from the
 changes of the first message, with the templates, before it applies the other
 commands.
 
-A parent is tag 0 for a root or tag 1 followed by a list reference. A Refused
-command carries the uniform reason. Value tags are 0 undefined, 1 Boolean byte,
-2 i64, 3 binary64, 4 text, 5 blob bytes, 6 null, 7 u32 enum, 8 a list of values,
-9 a list of u32 field and value pairs, and 10 u32 relation and row identity.
+A parent starts with a one-byte tag. The slot number in tag 3 also identifies
+the slot of the application step. The step extends the path inherited from the
+parent instance.
+
+| Parent                        | Tag | Payload                                                        |
+| ----------------------------- | --- | -------------------------------------------------------------- |
+| Root                          | 0   | u32 subscription                                               |
+| List item                     | 1   | List reference                                                 |
+| Slot                          | 2   | Instance reference, u32 slot                                   |
+| Slot with an application step | 3   | Instance reference, u32 slot, u32 owner template, row identity |
+
+A Refused command carries the uniform reason. Value tags are 0 undefined, 1
+Boolean byte, 2 i64, 3 binary64, 4 text, 5 blob bytes, 6 null, 7 u32 enum, 8 a
+list of values, 9 a list of u32 field and value pairs, and 10 u32 relation and
+row identity.
 
 | Value tag | Payload                                                                    |
 | --------- | -------------------------------------------------------------------------- |
