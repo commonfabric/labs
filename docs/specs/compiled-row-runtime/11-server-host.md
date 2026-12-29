@@ -526,23 +526,26 @@ CREATE INDEX dep_by_source ON dep_edges (source_space, edge_kind, consumer_space
   Its delay is half of the time since the damage was found, but at least 30
   seconds and at most five minutes. After the space reopens, a repeated event
   that had committed gets its stored outcome (CALL-9), and one that had not
-  runs (SERVER-66). An `unsubscribe` has no answer.
-  Fencing a space ends its subscriptions,
-  and closes each connection that held one, so that the client connects and
-  subscribes again. The space's membership is in the closed files, so any
-  signed-in session that names the space gets the same answer.
+  runs (SERVER-66). An `unsubscribe` has no answer. Fencing a space ends its
+  subscriptions, and closes each connection that held one, so that the client
+  connects and subscribes again. The space's membership is in the closed files,
+  so any signed-in session that names the space gets the same answer.
 - **SERVER-66.** One person cannot keep a space closed with events that fail. An
   event _fails_ if its turn ends with an error or a panic, whichever part of the
   server runs it.
 
   - _The person waits, and others go on._ After an event fails, the server
-    answers the events of its principal in that space `busy`, until the default
-    wait (CONN-34) has passed since the space reopened. One count covers all
-    their sessions, keys and events there, and the events that rules and calls
-    make from theirs. The stated time is ten times as long as the recovery
-    checks took, so that the wait is also long enough for a space that reopens
-    slowly. The count starts again after that time without a failure, or after
-    30 seconds if that is longer.
+    answers the events of its principal in that space `busy`, until a wait has
+    passed since the space reopened. One count covers all their sessions, keys
+    and events there, and the events that rules and calls make from theirs.
+  - _The wait is the default (CONN-34) with two differences_, because each
+    failure also closes the connections of the others (SERVER-65). Its own part
+    doubles up to a minute, and starts again only after ten minutes without a
+    failure, counted from the end of the wait, or after the stated time if that
+    is longer. Once it has grown past 30 seconds, the connections of the others
+    last long enough for their own waits to start again (CONN-27). The stated
+    time is ten times as long as the recovery checks took, for a space that
+    reopens slowly.
   - _The error of a batch does not show whose event caused it._ Each principal
     with an event in the batch then has their events run alone, until their
     count would start again.
@@ -557,12 +560,13 @@ CREATE INDEX dep_by_source ON dep_edges (source_space, edge_kind, consumer_space
     count that has to outlast a process or follow a space that moves, and can
     refuse a principal past a limit.
 
-  Over several minutes, one principal can thus keep a space closed for at most
-  about an eighth of the time, and for less than a tenth where the recovery
-  checks take at most a quarter of a second. This does not bound several
-  principals together, for whom the router's limits for each address and an
-  operator's block (CONN-23) remain, nor an event that ends the server's
-  process.
+  Over an hour, one principal can thus keep a space closed for at most about a
+  tenth of the time. The open page of another person has no connection, or waits
+  for the space, for at most about a seventh of it on average. That is about a
+  fortieth while the principal's waits are a minute long and the recovery checks
+  take less than a second. This does not bound several principals together, for
+  whom the router's limits for each address and an operator's block (CONN-23)
+  remain, nor an event that ends the server's process.
 
   Of SERVER-66, only the second run after a panic is built, for an event that
   the browser engine runs. SERVER-62 and SERVER-64 still wait up to 30 seconds,
@@ -912,10 +916,15 @@ relies on are taken outside the code they measure:
   nothing. An event of a `once` call that reads the home is sent then, with
   nobody connected in between. A call from another space whose verb reads the
   caller's home gets its outcome then too, without being sent again.
-- **T-SERVER-20. Events that keep failing.** For ten minutes, two devices of one
-  person send events as fast as they may, and each event is made to fail. The
-  space is closed for no larger share of that time than SERVER-66 states, also
-  when its recovery checks take one second and ten. Events of others commit
+- **T-SERVER-20. Events that keep failing.** For an hour of a clock that the
+  test controls, two devices of one person send events as fast as they may, and
+  each event is made to fail. Others keep a page of the space open in the
+  browser and in the command line. The space is closed, and each of these pages
+  is without its live view, for no larger share of the hour than SERVER-66
+  states. This also holds when the recovery checks take one second and ten, and
+  when the person stops each time until their count starts again. While the
+  person's waits are a minute long, each page connects again after its first
+  wait and shows what was committed meanwhile. Events of others commit
   throughout, and so do the person's events in another space. The same holds for
   a handler of a page, an exported verb, a grant of a role and a rule that the
   events start, for panics, and when each event shares its batch with somebody
