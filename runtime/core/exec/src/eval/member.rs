@@ -559,6 +559,7 @@ pub fn rename_rows(value: &mut Datum, rows: &mut Rows, handle: Id) {
 pub fn receive(
     world: &mut World,
     session: &Session,
+    provider: Id,
     rows: Rows,
     labels: &mut LabelDictionary,
 ) -> Result<(), Refusal> {
@@ -578,7 +579,8 @@ pub fn receive(
                 }
             }
         }
-        let read = crate::runtime::ReferenceRead::new(reader.clone(), Ok(row));
+        let mut read = crate::runtime::ReferenceRead::new(reader.clone(), Ok(row));
+        read.provider = Some(provider);
         world.references.insert(key, read);
     }
     Ok(())
@@ -2333,7 +2335,7 @@ export const Reader=pattern((s: PatternState<{store:Store}>)=>({first:s.store.al
         );
         let mut world = World::default();
         world.rows.insert(key(2), row(text("mine")));
-        receive(&mut world, &session, rows, &mut labels).unwrap();
+        receive(&mut world, &session, handles[0], rows, &mut labels).unwrap();
         let read = |n| world.referenced(&session, &key(n)).unwrap().clone();
         assert_eq!(read(1), row(link(key(2))));
         assert_eq!(read(2), row(text("mine")));

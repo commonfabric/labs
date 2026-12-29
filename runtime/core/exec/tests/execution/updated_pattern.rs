@@ -128,7 +128,7 @@ impl Page {
     /// Delivers the answer to `event`, which a page of `version` sent. The
     /// answer to a committed event has the emptied field.
     fn answer(&mut self, version: &CompiledPlan, event: Event, outcome: Outcome) {
-        let mut frame = settled(3, event.id.clone(), outcome);
+        let mut frame = settled(3, event.id.clone(), outcome.clone());
         if outcome == Outcome::Committed {
             let plan = decode_executable(&version.plan_bytes).unwrap();
             let labels = LabelDictionary::new();
@@ -143,10 +143,13 @@ impl Page {
                 session: vec![SessionResult {
                     event: event.id,
                     plan: event.plan,
-                    values: vec![(
-                        slot,
-                        views::Field::pack(&plan, ty, &empty, &labels).unwrap(),
-                    )],
+                    changes: commonfabric_core_exec::client::TabChanges {
+                        fields: Some(vec![(
+                            slot,
+                            views::Field::pack(&plan, ty, &empty, &labels).unwrap(),
+                        )]),
+                        ..Default::default()
+                    },
                 }],
                 window: None,
                 subscription: 1,
@@ -351,7 +354,7 @@ fn a_press_that_ends_after_the_update_empties_or_keeps_the_text() {
     let next = next_version(&first, &with(NOTES, "First", "Second"));
     for (answer, outcome, shown) in [
         ("committed", Outcome::Committed, ""),
-        ("refused", Outcome::Refused, "Milk"),
+        ("refused", refusal_outcome(), "Milk"),
         ("of an older version", Outcome::PlanChanged, "Milk"),
     ] {
         let mut page = Page::open(page(&first, |_| {}));

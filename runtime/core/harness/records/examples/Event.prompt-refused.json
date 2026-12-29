@@ -1,5 +1,8 @@
 {
-  "schema": { "name": "Event", "revision": 7 },
+  "schema": {
+    "name": "Event",
+    "revision": 8
+  },
   "id": "ses_3bc2-e1",
   "session": "ses_3bc2",
   "position": 1,
@@ -15,16 +18,30 @@
         {
           "role": "value",
           "label": {
-            "confidentiality": [[{ "user": "did:key:z6MkAda" }]],
+            "confidentiality": [
+              [
+                {
+                  "user": "did:key:z6MkAda"
+                }
+              ]
+            ],
             "integrity": []
           }
         },
         {
           "role": "ceiling",
-          "label": { "confidentiality": [], "integrity": [] }
+          "label": {
+            "confidentiality": [],
+            "integrity": []
+          }
         }
       ]
     }
   },
-  "labels": { "conversation": { "confidentiality": [], "integrity": [] } }
+  "labels": {
+    "conversation": {
+      "confidentiality": [],
+      "integrity": []
+    }
+  }
 }

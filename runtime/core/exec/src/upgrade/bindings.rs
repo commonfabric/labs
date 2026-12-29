@@ -659,24 +659,14 @@ fn input_fits(old: &PlanSchema<'_>, new: &VerifiedPlan<'_>, edge: &RetainedBindi
         }
         // `handle_fits` compares the new type with what is bound, which can give
         // more than the old type asked for.
-        Source::Instance(_) | Source::Verb(_) => handle_shape(old, a.ty) == handle_shape(new, b.ty),
+        Source::Instance(_) | Source::Verb(_) => {
+            matches!(before, TypeDef::Optional { .. }) == matches!(after, TypeDef::Optional { .. })
+                && handle_kind(old, edge.input)
+                    .zip(handle_kind(new, edge.input))
+                    .is_some_and(|(x, y)| std::mem::discriminant(x) == std::mem::discriminant(y))
+        }
         Source::Value(_) => true,
     }
-}
-
-/// The kind of handle that an input takes, and whether it can be absent.
-fn handle_shape(
-    plan: &PlanSchema<'_>,
-    ty: TypeId,
-) -> Option<(std::mem::Discriminant<RefKind>, bool)> {
-    let (ty, optional) = match plan.types[ty.0 as usize] {
-        TypeDef::Optional { value } => (value, true),
-        _ => (ty, false),
-    };
-    let TypeDef::Reference { kind } = &plan.types[ty.0 as usize] else {
-        return None;
-    };
-    Some((std::mem::discriminant(kind), optional))
 }
 
 /// A binding to a removed provider needs a slot of its kind. Its provider

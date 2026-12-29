@@ -968,12 +968,11 @@ impl Gateway for ModelGateway {
                 .iter()
                 .map(|(name, tool)| NativeTool {
                     name: name.clone(),
-                    destination: tool.destination.clone(),
+                    recipient: tool.recipient,
                 })
                 .collect(),
             controls: controls.iter().map(|name| (*name).to_owned()).collect(),
             compacts: self.model.compaction,
-            service: config.service.clone(),
             credential: self.binding.clone(),
         }
     }

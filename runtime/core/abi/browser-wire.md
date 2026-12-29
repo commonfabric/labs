@@ -7,10 +7,10 @@ envelope.
 
 The detail of a `limit_exceeded` error from `deliver`, `submit` or `tick` can
 name the bound that the page reached, as a limit name, a space and a decimal
-value. `plans 32` is the number of plans one page can hold. `fuel 1048576` and
-the other limits of an evaluation appear only when the viewer may see every row
-that the evaluation was given, with all of its contents. Otherwise the detail is
-empty.
+value. `plans 256` bounds the number of plans one page can hold and
+`plan-bytes 33554432` bounds their combined size. `fuel 1048576` and the other
+limits of an evaluation appear only when the viewer may see every row that the
+evaluation was given, with all of its contents. Otherwise the detail is empty.
 
 ## Primitives
 
@@ -371,10 +371,29 @@ transport carries unchanged.
   left in its session fields: the identifier of the event, a plan hash, and a
   list of values. A value is a u32 relation, a u32 field, the state and value of
   a view field, a list of label blobs, and a list of row references, each with
-  its u32 relation. A zero-length blob leaves rows unchanged. To confirm a
-  window change, the correlated delta appends an optional 32-byte cursor and a
-  u32 count after the edit list, including an explicit zero edit count when the
-  rows are unchanged.
+  its u32 relation. Tag 5 carries a blob with the changes that the event made in
+  the tab. The same identifier and plan hash precede a byte that is 1 if a list
+  of lists follows and 0 otherwise. The lists have ascending relations. Each is
+  a u32 relation, a label blob that says who may know its rows, a byte that is 1
+  if the tab may not learn the changes and 0 otherwise, and its steps in order.
+  A list with flag 1 has zero steps. A step is a byte and the 32-byte identifier
+  of a row. After 0, which removes the row, nothing follows. After 1 the row
+  stays in its place. After 2 it is new and the last one, and the 32-byte site
+  and the u64 number of its creation follow, as in a receipt. After 3 it goes
+  behind the row whose identifier follows. Then 1, 2 and 3 have a strictly
+  ascending list of u32 field numbers. Each number is followed by a byte that is
+  0 if the tab may not learn the value, or 1 followed by the field state and
+  value, label blobs and row references of tag 4. The relation and field numbers
+  do not repeat here. In both tags the references ascend strictly by row
+  identifier. After the optional lists comes a list of the fields whose values
+  the tab keeps, each a u32 relation and a u32 field. Both this list and the
+  fields of tag 4 ascend strictly by relation and field. The server sends tag 5
+  only to a session that names `tab-list-changes`. A tag 5 blob always begins
+  with the event identifier and plan hash.
+- A zero-length frame delta blob leaves rows unchanged. To confirm a window
+  change, the correlated delta appends an optional 32-byte cursor and a u32
+  count after the edit list, including an explicit zero edit count when the rows
+  are unchanged.
 - A stream's hole blob carries an instance reference and a u32 hole number.
 
 Stored value tags are 0 unit, 1 Boolean byte, 2 i64, 3 binary64, 4 text, 5 blob
@@ -456,21 +475,23 @@ through 4 are column (u32), compute (u32), handle (text), constant (u32), and
 payload (text). Prediction tags are 0 confirmed only, 1 with a list of u32 hole
 numbers, and 2 session local.
 
-| Command    | Tag | Payload                                                                |
-| ---------- | --- | ---------------------------------------------------------------------- |
-| Mount      | 0   | u32 instance, plan hash, u32 template, parent                          |
-| Unmount    | 1   | Instance reference                                                     |
-| SetHole    | 2   | Instance reference, u32 hole, value                                    |
-| SetRegion  | 3   | Instance reference, u32 region, optional u32 arm                       |
-| ListInsert | 4   | List reference, row identity, optional row identity before, u32 item   |
-| ListMove   | 5   | List reference, row identity, optional row identity before             |
-| ListRemove | 6   | List reference, row identity                                           |
-| Rekey      | 7   | List reference, old row identity, new row identity                     |
-| Refused    | 8   | Optional event identifier                                              |
-| Threw      | 11  | Text with the message of a handler that refused in the browser         |
-| Outdated   | 12  | Nothing. See below                                                     |
-| Baseline   | 13  | Nothing. The batch paints a new baseline of a view already on the page |
-| TextLost   | 15  | Nothing. See below                                                     |
+| Command     | Tag | Payload                                                                |
+| ----------- | --- | ---------------------------------------------------------------------- |
+| Mount       | 0   | u32 instance, plan hash, u32 template, parent                          |
+| Unmount     | 1   | Instance reference                                                     |
+| SetHole     | 2   | Instance reference, u32 hole, value                                    |
+| SetRegion   | 3   | Instance reference, u32 region, optional u32 arm                       |
+| ListInsert  | 4   | List reference, row identity, optional row identity before, u32 item   |
+| ListMove    | 5   | List reference, row identity, optional row identity before             |
+| ListRemove  | 6   | List reference, row identity                                           |
+| Rekey       | 7   | List reference, old row identity, new row identity                     |
+| Refused     | 8   | Optional event identifier and the event reply reason                   |
+| Threw       | 11  | Text with the message of a handler that refused in the browser         |
+| Outdated    | 12  | Nothing. See below                                                     |
+| Baseline    | 13  | Nothing. The batch paints a new baseline of a view already on the page |
+| TextLost    | 15  | Nothing. See below                                                     |
+| ViewRefused | 16  | u32 subscription whose view is withheld                                |
+| Ended       | 17  | u32 subscription ended by the server                                   |
 
 An Outdated command answers a gesture that lacks evidence for what it would act
 on. Its element is gone, or stands for another row, template or view, or two new
@@ -497,10 +518,13 @@ parent instance.
 | Slot                          | 2   | Instance reference, u32 slot                                   |
 | Slot with an application step | 3   | Instance reference, u32 slot, u32 owner template, row identity |
 
-A Refused command carries the uniform reason. Value tags are 0 undefined, 1
-Boolean byte, 2 i64, 3 binary64, 4 text, 5 blob bytes, 6 null, 7 u32 enum, 8 a
-list of values, 9 a list of u32 field and value pairs, and 10 u32 relation and
-row identity.
+A Refused command carries the class and detail of an action. The host reads the
+code and bound of a subscription refusal from the server message. Ended tells
+the renderer which subscription to retire. A window refusal keeps the current
+drawing and produces no action notice. Value tags are 0 undefined, 1 Boolean
+byte, 2 i64, 3 binary64, 4 text, 5 blob bytes, 6 null, 7 u32 enum, 8 a list of
+values, 9 a list of u32 field and value pairs, and 10 u32 relation and row
+identity.
 
 | Value tag | Payload                                                                    |
 | --------- | -------------------------------------------------------------------------- |

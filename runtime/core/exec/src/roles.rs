@@ -6,8 +6,26 @@ pub use commonfabric_core_store::members::{Member, Role, Subject};
 use commonfabric_core_store::{
     binding::{self, Store},
     events::PrincipalId,
-    members::{MemberEntry, Members},
+    members::Members,
 };
+
+/// Whose requests count together. A space and a listed person can have
+/// identical identifier bytes and still have separate limits.
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub enum Payer {
+    Person(PrincipalId),
+    Visitors([u8; 32]),
+}
+
+impl Payer {
+    /// The identifier recorded with a request. Accounting uses the full key.
+    pub(crate) fn id(self) -> [u8; 32] {
+        match self {
+            Self::Person(person) => person.0,
+            Self::Visitors(space) => space,
+        }
+    }
+}
 
 /// A live view of the durable member relation.
 #[derive(Clone, Default)]
@@ -30,21 +48,14 @@ impl SpaceRoles {
         Self(members.clone())
     }
 
-    /// The person for whom the pages of an instance ask a service: its creator,
-    /// or an owner of the space after the creator lost the role.
-    pub fn asks_for_pages(&self, creator: PrincipalId) -> Option<PrincipalId> {
-        if role(creator, self).is_some_and(Role::can_write) {
-            return Some(creator);
+    /// A new key costs nothing, so everybody without an entry of their own
+    /// shares one limit in this space.
+    pub fn payer(&self, space: [u8; 32], person: PrincipalId) -> Payer {
+        if self.0.get(Subject::Principal(person)).is_some() {
+            Payer::Person(person)
+        } else {
+            Payer::Visitors(space)
         }
-        let owner = |entry: MemberEntry| match entry.member {
-            Member {
-                subject: Subject::Principal(person),
-                role: Role::Owner,
-                ..
-            } => Some(person),
-            _ => None,
-        };
-        self.0.snapshot()?.into_iter().filter_map(owner).min()
     }
 }
 

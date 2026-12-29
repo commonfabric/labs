@@ -167,6 +167,7 @@ pub(super) struct Projection {
     pub(super) pages: PageRows,
     pub instance: [u8; 32],
     session: Option<SessionId>,
+    answers: Option<AnswerReaders>,
     last_use: u64,
     retained_bytes: usize,
     reservation: Option<tokio::sync::SemaphorePermit<'static>>,
@@ -290,7 +291,9 @@ pub(super) fn promote_with(
             let reader = query
                 .host
                 .reader(query.actor.principal, query.policy.instance);
-            if !columns::private(plan)
+            // The fused scan has no issuer with which to select private answers.
+            if !h.demand.join_responses
+                && !columns::private(plan)
                 && !reader.selection.scoped()
                 && h.worlds.touched.is_empty()
                 && (width == 1 || pending.len() <= width)
@@ -744,7 +747,7 @@ impl Projected<'_> {
                     classes.borrow_mut().insert(id);
                     true
                 })?;
-                counts.insert(r, s.collection_len(k, &owner)?);
+                counts.insert(r, s.collection_len_in(query.root, k, &owner)?);
                 // A candidate-only page can hide a dangling reference on a
                 // rejected row. Check every required link before narrowing.
                 for (&id, field) in &self.plan.relations[&r].fields {
@@ -811,26 +814,36 @@ impl Projected<'_> {
         relations: BTreeSet<RelationId>,
     ) -> HostResult<()> {
         let policy = query.policy;
-        let reader = query.host.reader(query.actor.principal, policy.instance);
+        let mut reader = query.host.reader(query.actor.principal, policy.instance);
+        reader.answers = self.projection.as_ref().and_then(|p| p.answers);
         let directory = reader
             .selection
             .directory
             .as_ref()
             .ok_or("Missing directory")?;
         let plan = self.plan;
-        // All headers must be registered before any references are decoded.
         // On failure the guard must discard even the successful updates.
         let mut projection = self.projection.take().expect("live projection");
         let (shared, relations): (BTreeSet<_>, BTreeSet<_>) = relations
             .into_iter()
             .partition(|&r| query.root.relation(key(plan, r)).is_some());
         let ranges = projection.share(plan, &reader, query.root, &shared)?;
+        // A field can point into a later batch or another collection.
+        // Register those targets before decoding any values. Other rows
+        // supply their own IDs during the value scan.
+        let fields = relations
+            .iter()
+            .flat_map(|r| plan.relations[r].fields.values().map(|f| f.ty.ty))
+            .collect();
+        let mut targets = BTreeSet::new();
+        if demand::include_type_targets(plan, fields, &mut targets).is_none() {
+            targets.clone_from(&relations);
+        }
         let mut failure = None;
         let result = query.store.read_accounted(|s| {
-            for &r in &relations {
+            for &r in relations.intersection(&targets) {
                 let owner = directory.collection_instance(r);
                 let ids = s.collection_ids(key(plan, r), &owner)?;
-                projection.inspected.insert(r, ids.len());
                 for id in ids {
                     if projection.references.insert(id, r).is_some() {
                         return Err(binding::Error::Format("Duplicate row identity"));
@@ -839,7 +852,9 @@ impl Projected<'_> {
             }
             for &r in &relations {
                 let owner = directory.collection_instance(r);
+                let mut count = 0;
                 s.scan_selected(key(plan, r), Some(&owner), |batch| {
+                    count += batch.len();
                     let mut rows = Vec::with_capacity(batch.len());
                     for row in batch {
                         let row = image::Row::from(row);
@@ -849,10 +864,16 @@ impl Projected<'_> {
                         // Keep the stored form of a short collection in
                         // the same bounded cache as an indexed page. The
                         // browser's admission check needs every field label.
-                        if projection.inspected[&r] <= holds::MAX_ROWS {
+                        if count <= holds::MAX_ROWS {
                             projection.pages.remember((key(plan, r), row.id), &row);
                         }
                         rows.push(confirmed_row(r, row));
+                    }
+                    if !targets.contains(&r) {
+                        projection.register(&rows).map_err(|error| {
+                            failure = Some(error);
+                            binding::Error::Format("Duplicate row identity")
+                        })?;
                     }
                     projection
                         .update(plan, policy, query.labels, rows, true)
@@ -861,6 +882,7 @@ impl Projected<'_> {
                             binding::Error::Format("Invalid collection")
                         })
                 })?;
+                projection.inspected.insert(r, count);
             }
             Ok(())
         });
@@ -1227,7 +1249,7 @@ impl Worlds {
         let viewer = viewer.into();
         let reader = &viewer.reader;
         let cache_key = (plan.header.lineage, policy.instance, reader.principal.0);
-        let session = if columns::session_local(plan) {
+        let session = if reader.answers.is_some() || columns::session_local(plan) {
             viewer.session()
         } else {
             None
@@ -1251,6 +1273,7 @@ impl Worlds {
         entry.inputs.time = policy.time;
         entry.inputs.position.grants = policy.position.grants;
         let mut rebuild = entry.head != head
+            || entry.answers != reader.answers
             || !entry.loaded.is_subset(&loaded)
             // `load` binds the inputs, fills in rows that are not stored and
             // restores the fields of a session. A row of the running event can be
@@ -1383,6 +1406,7 @@ impl Worlds {
             *entry = Projection {
                 plan: Some(verified.hash()),
                 session,
+                answers: reader.answers,
                 loaded: required,
                 head,
                 dirty: std::mem::take(&mut entry.dirty),

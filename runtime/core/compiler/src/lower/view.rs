@@ -75,6 +75,8 @@ struct Projection {
     holes: Map<HoleId, Hole>,
     nodes: u32,
     disclosures: Vec<Vec<ValueId>>,
+    /// Each act travels as the scalar holes signed by the existing review.
+    access: Vec<(ValueId, Vec<HoleId>)>,
     /// For each entry of `disclosures`, the error for a control that sends more.
     undisclosed: Vec<Error>,
 
@@ -110,6 +112,7 @@ impl Projection {
             holes: Map::new(),
             nodes: 0,
             disclosures: vec![],
+            access: vec![],
             undisclosed: vec![],
             forwarded_columns: Map::new(),
             editors: PlanMap::new(),
@@ -124,6 +127,13 @@ impl Projection {
         let field = FieldId(self.values.len() as u32);
         self.values.push((field, v));
         field
+    }
+
+    /// Marks the next column as a property whose value leaves the page.
+    fn public_property(&mut self, tag: &str, key: &str, at: Error) {
+        let field = FieldId(self.values.len() as u32);
+        self.public.push((field, format!("{tag} {key}"), at));
+        self.public_only.insert(field.0);
     }
 
     fn hole(&mut self, v: Value, sink: SinkClass) -> HoleId {
@@ -763,6 +773,14 @@ impl<'a> Lower<'a, '_> {
                 .or_else(|| row_column(frame?, value))
         };
         let same = |a, b| a == b || column(a).is_some_and(|v| column(b) == Some(v));
+        let members: Set<_> = root
+            .sites()
+            .into_iter()
+            .filter_map(|node| match node {
+                TemplateNode::MemberView { member, .. } => Some(*member),
+                _ => None,
+            })
+            .collect();
         let mut pending = vec![&mut root];
         while let Some(item) = pending.pop() {
             match item {
@@ -780,10 +798,29 @@ impl<'a> Lower<'a, '_> {
                             continue;
                         };
                         for value in &p.disclosures[*node as usize] {
+                            let mut acts = p.access.iter().filter(|(id, holes)| {
+                                same(*id, *value)
+                                    && children
+                                        .iter()
+                                        .any(|child| child.shown_holes().contains(&holes[0]))
+                            });
+                            if let Some((_, holes)) = acts.next() {
+                                if acts.next().is_some() {
+                                    return Err(Error::error(
+                                        "",
+                                        "LANG-122",
+                                        "show a disclosed act once in its control",
+                                    ));
+                                }
+                                for &hole in holes {
+                                    discloses.insert(hole);
+                                }
+                                continue;
+                            }
                             let (&id, hole) = p
                                 .holes
                                 .iter()
-                                .find(|(_, hole)| {
+                                .filter(|(_, hole)| {
                                     !matches!(
                                         hole.sink,
                                         SinkClass::InsideLink
@@ -791,6 +828,7 @@ impl<'a> Lower<'a, '_> {
                                             | SinkClass::Title
                                     ) && same(p.values[hole.field.0 as usize].1.id, *value)
                                 })
+                                .min_by_key(|(id, _)| members.contains(id))
                                 .ok_or_else(|| {
                                     Error::error(
                                         "",
@@ -798,6 +836,12 @@ impl<'a> Lower<'a, '_> {
                                         "a disclosed value must fill a hole in the same template",
                                     )
                                 })?;
+                            // The part's address cannot attest a reference. A direct
+                            // row argument keeps its typed column and the verifier
+                            // checks its origin independently.
+                            if members.contains(&id) {
+                                continue;
+                            }
                             discloses.insert(id);
                             for arg in event.arguments.values_mut() {
                                 if let EventArgument::Column { field } = arg
@@ -1530,6 +1574,81 @@ impl<'a> Lower<'a, '_> {
         })
     }
 
+    /// Each hole in a review signs a scalar. An act chosen at run time can
+    /// change its fields, so every case supplies the same columns. False
+    /// marks an absent field and is distinct from every membership value.
+    fn access_fields(
+        &mut self,
+        f: &mut Frame,
+        act: &Value,
+        span: Span,
+    ) -> Result<Vec<(String, Value)>> {
+        let TypeDef::Union { cases } = self.plan.types[act.ty.0 as usize].clone() else {
+            let names = self
+                .names
+                .get(&act.ty)
+                .cloned()
+                .ok_or_else(|| f.fail("expected one membership act"))?;
+            return names
+                .into_iter()
+                .map(|name| {
+                    let field = self.member(f, act.clone(), &name, span)?;
+                    Ok((name, field))
+                })
+                .collect();
+        };
+        let mut fields = Vec::new();
+        let absent = self.ty(TypeDef::Bool);
+        for name in [
+            "act", "space", "subject", "role", "limit", "until", "members",
+        ] {
+            let payload = self.ty(match name {
+                "subject" => TypeDef::Principal,
+                "limit" | "until" | "members" => TypeDef::Number,
+                _ => TypeDef::String,
+            });
+            let ty = if matches!(name, "act" | "space") {
+                payload
+            } else {
+                self.ty(TypeDef::Union {
+                    cases: [(0, payload), (1, absent)].into(),
+                })
+            };
+            let mut arms = Map::new();
+            for (&tag, &case) in &cases {
+                let mut arm = self.branch_frame(f, tag)?;
+                let value = if self
+                    .names
+                    .get(&case)
+                    .is_some_and(|names| names.iter().any(|n| n == name))
+                {
+                    let record = arm.push(
+                        case,
+                        Operation::UnionGet { union: act.id, tag },
+                        act.trace.clone(),
+                    );
+                    let field = self.member(&mut arm, record, name, span)?;
+                    self.cast_value(&mut arm, field, payload, span)?
+                } else {
+                    self.literal(&mut arm, TypeDef::Bool, Literal::Bool { value: false })
+                };
+                let column = self.cast_value(&mut arm, value, ty, span)?;
+                arms.insert(tag, arm.arm(ty, Some(column.id)));
+            }
+            let field = f.push(
+                ty,
+                Operation::Switch {
+                    value: act.id,
+                    arms,
+                    default: None,
+                },
+                act.trace.clone(),
+            );
+            fields.push((name.to_owned(), field));
+        }
+        Ok(fields)
+    }
+
     fn element(
         &mut self,
         f: &mut Frame,
@@ -1608,6 +1727,7 @@ impl<'a> Lower<'a, '_> {
                 for id in shared.values[start..]
                     .iter()
                     .map(|(_, v)| v.id)
+                    .chain(shared.access.iter().map(|(id, _)| *id))
                     .chain(shared.disclosures.iter().flatten().copied())
                     .chain(choices.disclosed.iter().flatten().copied())
                 {
@@ -1723,6 +1843,7 @@ impl<'a> Lower<'a, '_> {
         p.editors.clone_from(&shared.editors);
         p.private_texts.clone_from(&shared.private_texts);
         p.disclosures.clone_from(&shared.disclosures);
+        p.access.clone_from(&shared.access);
         p.undisclosed.clone_from(&shared.undisclosed);
         p.forwarded_columns.clone_from(&shared.forwarded_columns);
         let mut node = node.clone();
@@ -1893,6 +2014,45 @@ impl<'a> Lower<'a, '_> {
                         }
                         continue;
                     }
+                    if tag == "cf-access" && key == "value" {
+                        let act = self.expr(f, e)?;
+                        let mut holes = Vec::new();
+                        for (name, field) in self.access_fields(f, &act, a.span)? {
+                            let property = match name.as_str() {
+                                "act" => "accessAct",
+                                "space" => "accessSpace",
+                                "subject" => "accessSubject",
+                                "role" => "accessRole",
+                                "limit" => "accessLimit",
+                                "until" => "accessUntil",
+                                "members" => "accessMembers",
+                                _ => return Err(f.fail("unexpected field in a membership act")),
+                            };
+                            let shape = self.property_shape(f, tag, property, field.ty)?;
+                            let sink = SinkClass::ComponentProperty {
+                                property: property.into(),
+                            };
+                            if self.takes_public_data(tag, property, &sink, field.ty) {
+                                p.public_property(
+                                    tag,
+                                    property,
+                                    self.graph.error(&f.file, a.span, "D18", ""),
+                                );
+                            }
+                            let hole = p.hole(field, sink);
+                            holes.push(hole);
+                            let attribute = match shape {
+                                Some(shape) => Attribute::Named {
+                                    hole,
+                                    shape: shape.into(),
+                                },
+                                None => Attribute::Hole { hole },
+                            };
+                            attributes.insert(property.into(), attribute);
+                        }
+                        p.access.push((act.id, holes));
+                        continue;
+                    }
                     if tag == "cf-principal" && key == "value" {
                         p.nodes += 1;
                         let value = self.expr(f, e)?;
@@ -2044,9 +2204,7 @@ impl<'a> Lower<'a, '_> {
                         if component && !editor && self.takes_public_data(tag, key, &sink, value.ty)
                         {
                             let at = self.graph.error(&f.file, a.span, "D18", "");
-                            let field = FieldId(p.values.len() as u32);
-                            p.public.push((field, format!("{tag} {key}"), at));
-                            p.public_only.insert(field.0);
+                            p.public_property(tag, key, at);
                         }
                         let private = match key {
                             "value" => self.private_text(f, tag, e, &value),

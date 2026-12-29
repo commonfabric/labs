@@ -240,7 +240,17 @@ export class ReviewPresses {
     if (!control || !unchanged) return;
     if (!this.#hasLayout) return { control, unchanged, stale: false };
     const problem = this.#problem(control, event);
-    return { control, unchanged, stale: false, problem };
+    // A host can rename someone without a delivery from the template.
+    const displays = [...control.element.querySelectorAll("cf-access")].map(
+      (act) => act.shadowRoot?.querySelector("article"),
+    );
+    return {
+      control,
+      unchanged: () =>
+        unchanged() && displays.every((display) => display?.isConnected),
+      stale: false,
+      problem,
+    };
   }
 
   #finish(event: Event, press: Press | undefined) {

@@ -961,7 +961,7 @@ impl<'a> Checker<'a, '_> {
         }
         if matches!(
             tag,
-            "cf-principal" | "cf-principal-input" | "cf-person-input" | "cf-people"
+            "cf-access" | "cf-principal" | "cf-principal-input" | "cf-person-input" | "cf-people"
         ) && !x.children.is_empty()
         {
             return Err(c.error(open.span, "principal controls have no children"));
@@ -1162,8 +1162,8 @@ fn accessibility_type(tag: &str, name: &str) -> Option<Ty> {
     })
 }
 
-const SERVER_ONLY: &str = "The browser computes what this event sends, and htmlToMarkdown runs \
-     only on the server. Send the HTML, and convert it in the handler.";
+const SERVER_ONLY: &str = "The browser computes what this event sends, and htmlToMarkdown and parseMail run \
+     only on the server. Send the source, and convert it in the handler.";
 
 fn has_field(ty: &Ty, name: &str) -> bool {
     ty.fields().is_some_and(|fields| fields.contains_key(name))
@@ -1315,6 +1315,48 @@ fn checkable(open: &JSXOpeningElement) -> Option<bool> {
 }
 
 impl Ty {
+    /// The four shapes of a membership display.
+    pub(crate) fn access() -> Self {
+        let words = |names: &[&str]| {
+            T::Union(
+                names
+                    .iter()
+                    .map(|s| T::Literal((*s).into()))
+                    .collect::<Vec<_>>()
+                    .into(),
+            )
+        };
+        let role = words(&["reader", "writer", "owner"]);
+        T::Union(
+            vec![
+                T::record([
+                    ("act", words(&["give", "invite"])),
+                    ("subject", T::Principal),
+                    ("role", role.clone()),
+                    ("space", T::String),
+                ]),
+                T::record([
+                    ("act", T::Literal("take".into())),
+                    ("subject", T::Principal),
+                    ("space", T::String),
+                ]),
+                T::record([
+                    ("act", T::Literal("delete".into())),
+                    ("space", T::String),
+                    ("members", T::Number),
+                ]),
+                T::record([
+                    ("act", T::Literal("link".into())),
+                    ("role", role),
+                    ("space", T::String),
+                    ("limit", T::Number),
+                    ("until", T::Number),
+                ]),
+            ]
+            .into(),
+        )
+    }
+
     /// Only a space action can address every authenticated principal.
     pub(crate) fn space_subject() -> Self {
         T::Union(vec![T::Principal, T::Literal("everyone".into())].into())
@@ -1354,6 +1396,7 @@ fn attribute_type(tag: &str, text: &str) -> Option<Ty> {
             Some(T::Array(marker.into(), Mode::Readonly))
         }
         "Principal" if tag == "cf-space-act" => Some(T::space_subject()),
+        "Access" => Some(T::access()),
         "Principal" => Some(T::Principal),
         "string[]" => Some(T::Array(T::String.into(), Mode::Readonly)),
         "boolean" | "boolean | CellLike<boolean>" => Some(T::Bool),

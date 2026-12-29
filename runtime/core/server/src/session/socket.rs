@@ -166,7 +166,7 @@ pub(super) async fn handshake(
         .await
         .ok()
         .flatten()
-        .ok_or_else(invalid)?;
+        .ok_or_else(unavailable)?;
     let bytes = loop {
         match timeout_at(deadline, socket.recv()).await {
             Ok(Some(Ok(Message::Binary(bytes)))) => {
@@ -180,7 +180,8 @@ pub(super) async fn handshake(
                 return Err(invalid());
             }
             Ok(Some(Ok(Message::Ping(_) | Message::Pong(_)))) => continue,
-            _ => return Err(invalid()),
+            Ok(_) => return Err(invalid()),
+            Err(_) => return Err(unavailable()),
         }
     };
     authenticate(auth, authority, &challenge, &bytes, keys)
@@ -201,8 +202,9 @@ fn authenticate(
         return Err(invalid());
     };
     let kind = open.kind.clone();
+    // A late answer says nothing about its credentials (CONN-10).
     if std::time::Instant::now() >= challenge.expires {
-        return Err(invalid());
+        return Err(Box::new(refuse(Refused::Unavailable, vec![])));
     }
     // The connection keeps what this `open` presented only once every check
     // below has passed: the keys it carried, and that it has had a
@@ -281,6 +283,7 @@ fn authenticate(
             (lease.failed_parts, "failed-parts"),
             (lease.first_drawing, session::FIRST_DRAWING),
             (lease.list_reason, "list-reason"),
+            (lease.tab_list_changes, session::TAB_LIST_CHANGES),
             (lease.release_session, session::RELEASE_SESSION),
             (lease.parts, session::PARTS),
         ] {
@@ -784,6 +787,16 @@ impl Routing {
         let mut request = request;
         let mut permit = match Self::admit(state, &peer, scope, &request) {
             Ok(permit) => permit,
+            Err(GateRefusal::GateClosed { current: None })
+                if scope.is_none()
+                    && matches!(&request, Request::View(ClientMessage::Subscribe(_), options) if options.page.is_some())
+                    && peer
+                        .target(&request)
+                        .is_some_and(|space| directory.elsewhere(space)) =>
+            {
+                peer.refuse_with(&request, Refusal::NotSupported);
+                return Ok(());
+            }
             Err(refusal) => return Self::refuse(&peer, scope, &request, refusal),
         };
         let place = queued(&request, &extensions).then(crate::directory::next_place);
@@ -1064,6 +1077,7 @@ pub(crate) fn register(
     verified.failed_parts = lease.failed_parts;
     verified.list_reason = lease.list_reason;
     verified.parts = lease.parts;
+    verified.tab_list_changes = lease.tab_list_changes;
     verified.description_suffix_bytes = description_suffix_bytes(lease.signed);
     // A session with no welcome, as a routed one, has no interaction
     // binding, so nothing it signs verifies.
@@ -2009,6 +2023,9 @@ async fn multiplex(
     let mut sessions = BTreeMap::new();
     let mut next = 0u32;
     let mut pending: Option<crate::auth::PendingChallenge<'_>> = None;
+    // Whether the last challenge expired before its `open` came. Its nonce is
+    // gone, so the flag only chooses the reason of the refusal.
+    let mut late = false;
     let mut opened = Some(first);
     let mut idle_until = None;
     let result = async {
@@ -2036,8 +2053,13 @@ async fn multiplex(
                     return Some(());
                 }
                 _=async {if let Some(at)=deadline { tokio::time::sleep_until(at.into()).await }}, if deadline.is_some()=> {
-                    pending=None;
-                    if sessions.is_empty(){return Some(())}
+                    if pending.take().is_none() {return Some(())}
+                    if sessions.is_empty() {
+                        return write(socket,0,None,refuse(Refused::Unavailable,vec![]).encode()?).await;
+                    }
+                    // A refusal that answers no `open` can look like one for
+                    // the first session, so it waits for the late `open`.
+                    late=true;
                     continue;
                 }
                 result=workers.join_next(),if !workers.is_empty()=>{if let Err(e)=result? && !e.is_cancelled(){return None} continue;}
@@ -2084,6 +2106,7 @@ async fn multiplex(
                     } else if let Some(challenge) = auth.challenge() {
                         let response = auth.deployment.challenge(challenge.nonce);
                         pending = Some(challenge);
+                        late = false;
                         response
                     } else {
                         refuse(Refused::Unavailable, vec![])
@@ -2092,7 +2115,13 @@ async fn multiplex(
                 14 => {
                     match pending
                         .take()
-                        .ok_or_else(|| Box::new(invalid()))
+                        .ok_or_else(|| {
+                            Box::new(if std::mem::take(&mut late) {
+                                refuse(Refused::Unavailable, vec![])
+                            } else {
+                                invalid()
+                            })
+                        })
                         .and_then(|c| authenticate(auth, authority, &c, &bytes, &mut keys))
                     {
                         Ok(session) => {
@@ -2426,6 +2455,52 @@ mod tests {
         // A worker that has ended reports its own reason.
         drop(rx);
         assert!(post(&tx, small()));
+    }
+
+    #[test]
+    fn a_proof_is_refused_as_unavailable_only_when_it_is_late() {
+        let signer = SigningKey::from_seed(&[2; 32]);
+        let reason = |lifetime, forged: bool| {
+            let auth = Auth::new(SigningKey::from_seed(&[1; 32]), Default::default())
+                .unwrap()
+                .with_challenge_limits(lifetime, 1);
+            let challenge = auth.challenge().unwrap();
+            let nonce = if forged { [0; 16] } else { challenge.nonce };
+            let open = Control::Open(session::Open {
+                kind: ClientKind::Row,
+                understands: vec!["base".into()],
+                requires: vec![],
+                client_nonce: [3; 16],
+                keys: vec![],
+                signing_key: signer.public_key().to_vec(),
+                signature: crate::lifecycle::open_proof(
+                    &signer,
+                    &nonce,
+                    auth.identity(),
+                    "localhost",
+                )
+                .unwrap(),
+                chain: vec![],
+                scope: None,
+                client: None,
+            });
+            let bytes = open.encode().unwrap();
+            let mut keys = Keys::default();
+            match authenticate(&auth, "localhost", &challenge, &bytes, &mut keys) {
+                Ok(_) => None,
+                Err(refusal) => Some(*refusal),
+            }
+        };
+        let minute = Duration::from_secs(60);
+        assert_eq!(reason(minute, false), None);
+        assert_eq!(
+            reason(minute, true),
+            Some(refuse(Refused::Authentication, vec![]))
+        );
+        assert_eq!(
+            reason(Duration::ZERO, false),
+            Some(refuse(Refused::Unavailable, vec![]))
+        );
     }
 
     #[test]

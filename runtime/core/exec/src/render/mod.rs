@@ -91,6 +91,15 @@ pub enum Change {
     },
     Refused {
         event: Option<Vec<u8>>,
+        reason: commonfabric_core_store::schema::outcome::Reason,
+    },
+    /// The server ended the subscription. Its reply gives the reason.
+    Ended {
+        subscription: u32,
+    },
+    /// The view is withheld until a fresh delivery permits it again.
+    ViewRefused {
+        subscription: u32,
     },
     /// The batch paints the new baseline of a view that the page already showed.
     Baseline,
@@ -558,8 +567,12 @@ impl Builder<'_, '_, '_> {
         if node.regions.is_empty() && node.lists.is_empty() && node.slots.is_empty() {
             node.leaf_cost = start - self.budget;
         }
-        Rc::make_mut(&mut node.holes).retain(|hole, _| {
-            definition.holes[hole].sink == SinkClass::Title || self.targets[&id].contains_key(hole)
+        Rc::make_mut(&mut node.holes).retain(|hole, value| {
+            let sink = &definition.holes[hole].sink;
+            *sink == SinkClass::Title
+                || self.targets[&id].contains_key(hole)
+                || (matches!(&*value.value, Value::Opaque(_))
+                    && targets::names_instance(definition, *hole))
         });
         for (id, datum) in Rc::make_mut(&mut node.holes).iter_mut() {
             let target = self.targets[&node.template].get(id).copied();

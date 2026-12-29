@@ -3,7 +3,7 @@
 use std::rc::Rc;
 
 use commonfabric_core_ir::{identity::Id, plan::*};
-use commonfabric_core_kernel::{Clearance, LabelDictionary, TimedLabel};
+use commonfabric_core_kernel::{Clearance, LabelDictionary, Recipient, TimedLabel};
 use commonfabric_core_oplib::Fuel;
 
 use super::{Datum, RowKey, RowTable, RunFault};
@@ -406,7 +406,9 @@ impl World {
 pub struct EmbeddingBinding {
     pub model: [u8; 32],
     pub dimension: usize,
-    pub ceiling: TimedLabel,
+    pub recipient: Recipient,
+
+    /// What an answer of the service carries as evidence.
     pub response: TimedLabel,
 }
 
@@ -450,6 +452,9 @@ impl ListingOmission {
 /// A read-only projection scoped to one reader and one invocation snapshot.
 #[derive(Clone)]
 pub struct ReferenceRead {
+    /// The handle that supplied a projected row. Its membership snapshot
+    /// can arrive after the fields of the row.
+    pub(crate) provider: Option<Id>,
     pub(crate) members: Option<super::MemberSnapshot>,
     pub(crate) role: Option<commonfabric_core_store::schema::Role>,
     reader: Text,
@@ -461,6 +466,7 @@ impl ReferenceRead {
         Self {
             reader,
             outcome,
+            provider: None,
             role: None,
             members: None,
         }
@@ -511,6 +517,9 @@ pub enum ArraySource {
 /// Authenticated inputs shared by function calls in one event.
 #[derive(Clone, Default)]
 pub struct World {
+    /// On a page, the stored lists delivered in full for handler predictions.
+    /// The server reads its own snapshot.
+    pub prediction_lists: Option<Rc<PlanKeys<RelationId>>>,
     pub issue_instance: Option<Id>,
     /// Set only on a writer's trigger evaluation. A normal read cannot schedule work.
     pub issues: Option<crate::issues::Candidates>,
@@ -618,6 +627,9 @@ pub struct World {
     /// this instance says about them, which decides nothing.
     #[cfg(not(target_arch = "wasm32"))]
     pub lent: PlanTable<RelationId, super::Lent>,
+
+    /// Who learns what the service of an effect receives.
+    pub services: PlanTable<EffectId, Recipient>,
     pub integrity: Versioned<PlanTable<PolicyId, Clearance>>,
 }
 

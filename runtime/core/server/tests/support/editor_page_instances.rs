@@ -44,7 +44,7 @@ export default Page;
 "#;
 
 /// What stands in the place of an instance that the page cannot draw.
-const UNDRAWN: &str = "This item is not available.";
+const UNDRAWN: &str = "This page does not exist, or you cannot open it.";
 
 /// What a page shows in the place of its card.
 fn card(first: &[u8]) -> Vec<&'static str> {

@@ -32,12 +32,14 @@ pub struct Replacement<'a> {
 impl Publication {
     /// Resolves both ends of a signed map, including the exact numbered
     /// release in the replacement publication and the latest plan at issue.
+    /// `old` is the plan that runs, and the hash of the release's plan. They
+    /// differ after the server has compiled the release again (LIFE-99).
     pub fn replacement<'a>(
         &'a self,
         follow: Follow,
         at: Occasion,
         apply: Apply<'_>,
-        old: &'a PlanSchema<'_>,
+        (old, released): (&'a PlanSchema<'_>, PlanHash),
         replacement: &Publication,
         next: &'a VerifiedPlan<'_>,
     ) -> Option<Replacement<'a>> {
@@ -62,7 +64,8 @@ impl Publication {
         };
         let to = replacement.live(*number)?;
         if entry.publisher != follow.target.publisher.0
-            || self.release(entry.number)?.plan()? != old.hash().0
+            || follow.installed_number != entry.number
+            || self.release(entry.number)?.plan()? != released.0
             || old.header.lineage.0 != entry.lineage
             || entry.lineage == *lineage
             || next.header.lineage.0 != *lineage
@@ -90,7 +93,7 @@ impl Publication {
                 follow.origin.owner
             }
             Apply::Owner(owner, members)
-                if crate::space_instance::role(members, owner, false) == Some(Role::Owner) =>
+                if crate::space_instance::role(members, owner) == Some(Role::Owner) =>
             {
                 owner
             }
