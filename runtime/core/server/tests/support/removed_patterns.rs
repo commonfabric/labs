@@ -360,7 +360,12 @@ async fn a_card_that_cannot_be_loaded_leaves_the_rest_of_the_page() {
     board.save(&with_note(), names).await;
     board.add("two").await;
     let lock = board.lock.clone();
-    let texts = ["one", "hello", "two", "This item is not available."];
+    let texts = [
+        "one",
+        "hello",
+        "two",
+        "This page does not exist, or you cannot open it.",
+    ];
     assert_eq!(board.page(board.app, &lock, &texts).await, [2, 2, 2, 0]);
 
     let keeps_source = |kept: bool| {

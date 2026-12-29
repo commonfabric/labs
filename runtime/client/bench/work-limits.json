@@ -182,7 +182,7 @@
   "lunch-poll, 14 votes: vote": {
     "rowsRead": 12,
     "rowsDecoded": 0,
-    "steps": 1172,
+    "steps": 307,
     "transactions": 1,
     "syncs": 1,
     "messages": 3,
@@ -209,7 +209,7 @@
   "lunch-poll, 140 votes: vote": {
     "rowsRead": 12,
     "rowsDecoded": 0,
-    "steps": 1172,
+    "steps": 307,
     "transactions": 1,
     "syncs": 1,
     "messages": 3,
@@ -218,11 +218,11 @@
   "home, 10 spaces: open after a restart": {
     "rowsRead": 110,
     "rowsDecoded": 21,
-    "steps": 9793,
+    "steps": 9808,
     "transactions": 0,
     "syncs": 0,
     "messages": 2,
-    "bytes": 113093
+    "bytes": 113184
   },
   "home, 10 spaces: open": {
     "rowsRead": 10,
@@ -231,34 +231,34 @@
     "transactions": 0,
     "syncs": 0,
     "messages": 2,
-    "bytes": 113093
+    "bytes": 113184
   },
   "home, 10 spaces: rename a space": {
     "rowsRead": 54,
     "rowsDecoded": 1,
-    "steps": 2083,
+    "steps": 568,
     "transactions": 1,
     "syncs": 1,
     "messages": 3,
-    "bytes": 7723
+    "bytes": 7739
   },
   "home, 10 spaces: search": {
-    "rowsRead": 9,
+    "rowsRead": 10,
     "rowsDecoded": 0,
-    "steps": 243,
+    "steps": 260,
     "transactions": 1,
     "syncs": 1,
     "messages": 2,
-    "bytes": 7159
+    "bytes": 6797
   },
   "home, 100 spaces: open after a restart": {
     "rowsRead": 290,
     "rowsDecoded": 201,
-    "steps": 15193,
+    "steps": 15208,
     "transactions": 0,
     "syncs": 0,
     "messages": 2,
-    "bytes": 143603
+    "bytes": 143694
   },
   "home, 100 spaces: open": {
     "rowsRead": 10,
@@ -267,24 +267,24 @@
     "transactions": 0,
     "syncs": 0,
     "messages": 2,
-    "bytes": 143603
+    "bytes": 143694
   },
   "home, 100 spaces: rename a space": {
     "rowsRead": 54,
     "rowsDecoded": 1,
-    "steps": 2083,
+    "steps": 568,
     "transactions": 1,
     "syncs": 1,
     "messages": 3,
-    "bytes": 7723
+    "bytes": 7739
   },
   "home, 100 spaces: search": {
-    "rowsRead": 9,
+    "rowsRead": 10,
     "rowsDecoded": 0,
-    "steps": 243,
+    "steps": 260,
     "transactions": 1,
     "syncs": 1,
     "messages": 2,
-    "bytes": 13159
+    "bytes": 9517
   }
 }

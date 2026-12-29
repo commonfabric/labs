@@ -96,7 +96,7 @@ fn part_notice(child: &PendingUse, target: &ExecutablePlan) -> Option<String> {
     let part = child.target.rsplit(['#', '/']).next()?;
     let names = (!names.is_empty()).then(|| names.join(", "))?;
     Some(format!(
-        "A page that draws `{part}` cannot run a handler that uses {names} yet. Its control does nothing, or the page shows \"This item is not available.\" in place of `{part}`. Keep the field and its control in the page, or pass a handler of the page to `{part}` as a `Verb` and give that to the control.",
+        "A page that draws `{part}` cannot run a handler that uses {names} yet. Its control does nothing, or the page shows \"This page does not exist, or you cannot open it.\" in place of `{part}`. Keep the field and its control in the page, or pass a handler of the page to `{part}` as a `Verb` and give that to the control.",
     ))
 }
 

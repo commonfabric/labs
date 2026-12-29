@@ -13,7 +13,7 @@ use commonfabric_core_ir::{
     plan::{
         ExecutablePlan, InputDef, InputId, InputKind, InterfaceId, LineageId, PlanHash, RefKind,
         SiteId, SubPlanTarget, TypeDef, TypeId, VectorSource, decode_executable, encode_executable,
-        executable_hash,
+        executable_hash, executable_lineage,
     },
 };
 use commonfabric_core_kernel::{Clearance, LabelDictionary, trusted::SessionCrypto};
@@ -1259,27 +1259,100 @@ impl SpaceInstance {
             .collect())
     }
 
-    /// RULING-PENDING(LIFE-72). The owner can read an uninstantiated lineage.
-    pub fn can_read_lineage_source(&self, role: Role, lineage: LineageId) -> bool {
-        !self.fenced
-            && !self.deleted()
-            && role.is_owner()
-            && self
-                .admin
-                .current(lineage)
-                .is_some_and(|s| s.bundle_id.is_some())
+    /// Finds the revision that supplies a plan or one of its imports.
+    /// The session provides its effective role and the visibility of each
+    /// instance, including its existence label (LABEL-96).
+    /// RULING-PENDING(LIFE-72). An owner can read an unused lineage.
+    pub fn readable_revision(
+        &self,
+        role: Role,
+        plan: PlanHash,
+        mut visible: impl FnMut(Id) -> Option<PlanHash>,
+    ) -> binding::Result<Option<Saved>> {
+        if self.fenced || self.deleted() || !role.can_read() {
+            return Ok(None);
+        }
+        let head = self.admin.running().find(|s| s.plan_hash == plan);
+        let head = if let Some(saved) = head {
+            saved
+        } else {
+            let Some(bytes) = self.executable_bytes(plan)? else {
+                return Ok(None);
+            };
+            if content_hash(&bytes) != plan.0 {
+                return Err(INVALID);
+            }
+            let Some(saved) = self.admin.current(executable_lineage(&bytes)?) else {
+                return Ok(None);
+            };
+            saved
+        };
+        let versions = || self.admin.newest_first(head.lineage);
+        let mut instances = self
+            .admin
+            .instances
+            .values()
+            .filter(|i| i.lineage == head.lineage)
+            .filter_map(|i| visible(i.instance_id).map(|hash| (hash, i)));
+        if let Some(saved) = versions().find(|s| s.plan_hash == plan) {
+            let readable =
+                role.is_owner() && saved == head || instances.any(|(hash, _)| hash == plan);
+            return Ok(readable.then_some(saved));
+        }
+        // Several revisions may import the same declaration. Check visibility
+        // once per instance and return the newest readable installation.
+        let mut visible_plans = Vec::new();
+        for saved in versions() {
+            let imports = self.lineage_imports(saved)?;
+            let linked = if saved.position == 0 {
+                saved.bundle_id.is_some()
+                    && saved.bundle_id == self.store.source_bundle_hash(plan)?
+            } else {
+                imports.contains(&plan.0)
+            };
+            if !linked {
+                continue;
+            }
+            if role.is_owner() && saved == head {
+                return Ok(Some(saved));
+            }
+            for (hash, instance) in instances.by_ref() {
+                let position = self
+                    .store
+                    .read(|s| s.last_move(instance.instance_id))?
+                    .unwrap_or(instance.created_at_position);
+                visible_plans.push((hash, position));
+            }
+            for &(hash, position) in &visible_plans {
+                if hash == saved.plan_hash {
+                    return Ok(Some(saved));
+                }
+                // A created instance and its dependencies come from the
+                // installation that last moved it, or the one that created it.
+                if self.admin.version_at(saved.lineage, position) == Some(saved)
+                    && (imports.contains(&hash.0)
+                        || (saved.position == 0
+                            && self.store.source_bundle_hash(hash)? == saved.bundle_id))
+                {
+                    return Ok(Some(saved));
+                }
+            }
+        }
+        Ok(None)
     }
 
+    /// Reads the current bundle for an administrative operation on the lineage.
     pub fn source(
         &self,
         actor: PrincipalId,
         lineage: LineageId,
     ) -> Result<(Saved, StoredSourceBundle)> {
-        if !self.can_read_lineage_source(self.require_role(actor)?, lineage) {
-            return Err(ReasonClass::NotFound.into());
-        }
-        let saved = self.admin.current(lineage).ok_or(INVALID)?;
-        let bundle = saved.bundle_id.ok_or(INVALID)?;
+        let role = self.require_role(actor)?;
+        let saved = self.admin.current(lineage).ok_or(ReasonClass::NotFound)?;
+        let saved = self
+            .readable_revision(role, saved.plan_hash, |_| None)?
+            .ok_or(ReasonClass::NotFound)?;
+        let bundle = saved.bundle_id.ok_or(ReasonClass::NotFound)?;
         let source = self.saved_source(saved.plan_hash, bundle)?.ok_or(INVALID)?;
         Ok((saved, source))
     }
@@ -3471,7 +3544,6 @@ impl SpaceInstance {
             ingress: self.admission(actor)?.ingress(),
             now_ms,
             plan_hash: [0; 32],
-            author: None,
         })
     }
 
@@ -3576,8 +3648,14 @@ pub fn undo_result(report: &UndoReport) -> Value {
             .iter()
             .map(|(l, reason)| {
                 let mut fields = BTreeMap::from([(1, location(l))]);
-                if let history::SkipReason::ModifiedSince { by_batch } = reason {
-                    fields.insert(2, Value::Bytes(by_batch.to_le_bytes().to_vec()));
+                match reason {
+                    history::SkipReason::ModifiedSince { by_batch } => {
+                        fields.insert(2, Value::Bytes(by_batch.to_le_bytes().to_vec()));
+                    }
+                    history::SkipReason::Policy => {
+                        fields.insert(3, Value::Bool(true));
+                    }
+                    history::SkipReason::LiveMismatch => {}
                 }
                 Some(Value::Record(fields))
             })
@@ -3593,7 +3671,7 @@ pub fn undo_result(report: &UndoReport) -> Value {
     )
 }
 
-/// Encodes the recovery counts and expired locations from the executor.
+/// The receipt records the requested point alongside the batch that restored it.
 pub fn recovery_result(report: &RecoveryReport) -> Value {
     Value::Record(
         [
@@ -3604,6 +3682,7 @@ pub fn recovery_result(report: &RecoveryReport) -> Value {
                 4,
                 Value::Array(report.expired.iter().map(|l| Some(location(l))).collect()),
             ),
+            (5, Value::Bytes(report.target.to_le_bytes().to_vec())),
         ]
         .into(),
     )

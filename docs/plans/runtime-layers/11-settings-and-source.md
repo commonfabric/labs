@@ -16,10 +16,8 @@ change 9). On 26 December 2026 the owner dropped a part of them ("Drop the
 check"): nobody is refused an invitation because of the label of a pattern's
 source.
 
-**Assumes:**
-
-- Anyone with a link may join once, until the link expires (SHARE-4). If not,
-  change 5 leaves `invitation_by_secret` out, and the shell stops offering it.
+The shell requests one use of a link. The server checks the invitation's
+remaining uses and expiration on redemption (SHARE-4).
 
 ## Today
 
@@ -30,16 +28,14 @@ Paths are in `runtime/core/` unless they start with another directory.
 
 | Setting (default) | Read in | Effect | From now on | Change |
 | --- | --- | --- | --- | --- |
-| `require_plan_endorsement` (off), `endorsed_plans` | `CreationPolicy::surface` in `directory/gesture.rs` | On: a trusted control works only if the operator listed the hash of its plan | As with it off: the verified template declares the control | 6 |
-| `reviewed_actions` (empty) | `surface`, through `reviews` and `requires_review` | The operator makes a verb of one plan need a press, or changes the inputs of a control | A press is needed where the field or handler declares it | 6 |
+| No setting for trusted controls | `CreationPolicy::surface` in `directory/gesture.rs` | The verified template declares the control. A field or handler can require a press | Keep the declared contract | 6 |
 | No setting: `Supplied::proposals` (`directory/system.rs`) | `surface` | The decisions of the proposals pattern need a press | Gone with that pattern (plan 7, change 3) | 6 |
 | `outcome_policies` (empty) | `application/mod.rs`, `engine.rs`, then `check_delivery` in `exec_core.rs` | The operator gives the result of one handler an extra limit or grant | A result has the label of its values | 2 |
 | `release_by_gesture` (off) | Nowhere; `launch.rs` copies it into `CompositionPolicy` | None | The declared release | Plan 3, 4 |
 | `successor_trust` | In no configuration; only in tests of the kernel | None | Gone | 2 |
 | No setting for delegate authorship | `application/event.rs` | An authored field names the principal and delegate in `AuthoredFor` | Use the same evidence for shared text | 3 |
-| `skip_for_integrity` (off) | `application/compose.rs`, `exec_core/composition/members.rs` | Off: a list that declares `skip` fails as a whole if one row lacks the evidence | On: that row is left out where the list and its provider declare `skip` | 4 |
-| `invitation_by_secret` (off) | `exec/src/space_instance/invitations.rs`, `store/src/invitations/mod.rs` | Off: a link for anybody is refused, although the Members dialog offers it | On, once and until it expires | 5 |
-| `sender_role` (off) | A flag in about 35 calls of `SpaceInstance::open` and `create` | Off: a member entry `sender` counts as none | On; an owner gives the entry | 5, until plan 10 removes the role |
+| `invitation_by_secret` | `directory/create.rs` | The server logs and ignores the key. An owner can issue a link | Remove the key after rollout | 5 |
+| `sender_role` | `directory/create.rs` | The server logs and ignores the key. An owner can grant the role | Remove the key after rollout | 5, until plan 10 removes the role |
 
 A configuration with an unknown key stops the server from starting
 (`deny_unknown_fields`). `commonfabric/infra` (commit `13b53399`) sets only the
@@ -49,17 +45,17 @@ last two keys, to `true`.
 statement about one plan holds for the next. Production makes none. Following a
 release writes a row into `release_succession`, which only tests read.
 
-**Source.** A person who is not an owner gets source and guest files only for a
-plan that their open page has loaded (`Shared::plan_file` in
-`server/src/files/access.rs`, `FetchSource` in `directory/routing.rs`), so not
-with `cf`. An owner gets any pattern of the space, unless the session states a
-limit on what it reads (`Live::source_request` in `directory/source.rs`). A
-member's agent gets none. A stored revision has no label, so a session with such
-a limit may not save either (`Peer::permits_save`, `save_recorded`).
+**Source.** `SpaceInstance::readable_revision` selects the revision for a
+source request, guest file or field name in a receipt. A reader or writer in
+their own unrestricted session can read the source of a pattern with a visible
+instance. An owner can also read an unused pattern. Revisions have no recorded
+label, so a session with a read bound can neither read nor save source
+(`Live::source_revision`, `Peer::permits_save`, `save_recorded`).
 
-**Recovery.** `Policy::prepare` (`store/src/history/policy.rs`) drops who wrote
-a restored value. `Policy::check` then refuses every table or field that asks
-for its author or its writers, and one refusal ends the whole recovery or undo.
+**Recovery.** Undo and recovery preserve the evidence of values from the
+space's own history. A field added later gets its original default without
+an author. An undo reports rows it cannot change. A recovery by an owner
+applies as a whole (CFC §8.12.10).
 
 **Markers.** 234 `RULING-PENDING` comments name 69 requirements. By module 08, a
 proposal that allows more waits behind a setting that is off.
@@ -162,10 +158,11 @@ pub fn readable_revision(&self, viewer: &Clearance, plan: PlanHash)
    wrote it for Ada. The agent's write cannot satisfy a field that requires a
    direct write from Ada's session. Bea's agent cannot write as Ada's.
    _A person notices:_ "Ada's agent wrote this". +40 −60.
-4. **`skip` decides.** Remove the flag, then `CompositionPolicy` and
-   `/api/composition-policy` with plan 3. _Tests:_ `composition/members.rs`,
-   `workloads/chat-extensions`: with `skip` the other entries appear; without
-   it, or without it at the provider, the list says why it fails. _A person
+4. **`skip` decides.** The listing and provider both authorize omission.
+   Remove `CompositionPolicy` and `/api/composition-policy` with plan 3.
+   _Tests:_ `composition/members.rs`, `workloads/chat-extensions`. With `skip`
+   the other entries appear. Without it at either end, the list says why it
+   fails. _A person
    notices:_ one incomplete entry no longer hides the chat. +60 −150.
 5. **Links and senders without a switch.** Three steps, 11.5a to 11.5c in the
    overview. (a) The code acts as with `true`, ignores both keys, and logs one
@@ -173,16 +170,15 @@ pub fn readable_revision(&self, viewer: &Clearance, plan: PlanHash)
    keys. (c) When (b) is applied on every host, the fields and the flag of
    `SpaceInstance::open` go, the error for an unknown key says "remove this
    key", and (a) is the oldest build to go back to.
-   `check_sender_write_owner_readable` goes with (a). _Tests:_
+   A sender may write a row that no owner may read. _Tests:_
    `store/tests/invitations.rs`, `space_admin_wire.rs`: a link lets one person
    in; the second person and an expired link are refused; a person with only an
    entry `sender` sends to a verb that admits senders and nowhere else, and
    reads nothing. _A person notices:_ links work on a server started with
    `bin/cf start`. +120 −350.
-6. **The operator names no plan and no control.** First (11.6a in the overview)
-   remove `require_plan_endorsement`, `endorsed_plans`, `reviewed_actions` and
-   their lookups in `surface` at the calls between instances (labs#11123) and at
-   rules for new members (labs#11129). `reviews` and the lookup of
+6. **The operator names no plan and no control.** A call between instances
+   and a rule for new members use the declarations of the installed pattern.
+   `reviews` and the lookup of
    `Supplied::proposals` stay until plan 7, change 3, or its decisions would
    need no press. Then (11.6b) remove them with `Surface`, `SurfaceKind`,
    `EndorsedSurface`, `ReviewNonce::kind`, the branch of `Live::review_pattern`
@@ -191,17 +187,14 @@ pub fn readable_revision(&self, viewer: &Clearance, plan: PlanHash)
    declared control works on a server without settings; changed values, another
    person's press and a control of another plan are refused. _A person notices:_
    nothing. +200 −900.
-7. **One function decides who reads source.** It carries out items 1 and 2 of
-   the [Target](#target), which holds the rulings of 2026-12-22. It adds
-   `readable_revision`, with every revision `Unknown`: the answers stay as
-   today, except that a visible instance of the pattern replaces "the page has
-   loaded the plan". Remove both arms in `routing.rs`, `current_delivery` and
-   `can_read_lineage_source` as checks. _Tests:_ `server/tests/source.rs`,
-   `files.rs`, `cf/tests`: a reader with `cf` reads source, lock and debug
-   section of a pattern in use; an unused pattern only an owner; a stranger, a
-   removed member, a member's agent and a session with a limit get the bytes of
-   an unknown hash. _A person notices:_ `cf` and "New room" work for a member.
-   +250 −250.
+7. **One function decides who reads source.** `readable_revision` treats
+   every revision as `Unknown`. A visible instance lets a member fetch the
+   source independently of any subscription. _Tests:_ `server/tests/source.rs`,
+   `plan_files.rs`, `cf/tests`. A reader with `cf` reads source, lock and debug
+   section of a pattern in use. Only an owner reads an unused pattern. A
+   stranger, a removed member, a member's agent and a session with a read
+   bound get the bytes of an unknown hash. _A person notices:_ `cf` and
+   "New room" work for a member.
 8. **Revisions have a label.** Items 1 to 5 and 7 of the target, without the
    draft and the release: the class in the admin log, branch log and release
    material; the clause of item 3 in the kernel, and its lookup; the test of
@@ -249,18 +242,7 @@ pub fn readable_revision(&self, viewer: &Clearance, plan: PlanHash)
     reader is not installed. When change 5 of plan 16 has landed, the same with
     Ben in a group. _A person notices:_ one more line when they invite. +450
     −100.
-11. **A restored value keeps its author.** `Action::Restore` keeps the recorded
-    evidence, joins today's limits as now, and tests that evidence against
-    today's requirements. A row that does not meet them, or a statement that
-    only its issuer may write (DATA-57), stays as it is and is listed in
-    `RecoveryReport` and `UndoReport`; the rest is restored. `Input::author`
-    goes. _Tests:_ `store/tests/history.rs`, `exec/tests/space_admin.rs`: Ada
-    restores a chat, and Ben's messages are Ben's; one entry that fails is
-    named; a person who may not restore changes nothing; a value that never had
-    an author gets none. _A person notices:_ restoring works for a chat. +250
-    −150.
-
-**Order.** 1 to 5, 7, 11 and the first part of 6 need nothing and can run at the
+**Order.** 1 to 5, 7 and the first part of 6 need nothing and can run at the
 same time; 7 follows labs#11075. The second part of 6 needs plan 7, change 3. 8
 needs 7, `Space(S)` of plan 2, change 1 of plan 3, changes 1 and 2 of plan 8,
 and the CFC text. 9 needs 8 and plan 8, change 9. 10 needs 9 and plan 10, change
@@ -297,8 +279,6 @@ load a room with 200 lineages, and to save in a space with 1,000 members.
 
 - CFC §18.6.2 and a new section "Stored program text", before change 8. It
   states the clause that names a revision, and when it counts as satisfied.
-  LIFE-19 and LIFE-24 change with 11; ask there whether kept evidence needs a
-  ruling.
 - Withdrawn: LABEL-97, CLIENT-70, FOLLOW-37, SHARE-16, D41, and the trust
   statements in PLAN-59. FOLLOW-36, 38, 56 to 58 and D42 keep what data can
   name: the handlers of a field and the verbs of a delegation.

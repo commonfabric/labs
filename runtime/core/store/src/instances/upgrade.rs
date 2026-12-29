@@ -171,6 +171,19 @@ impl Snapshot<'_> {
         Ok(Some((instance, linked)))
     }
 
+    /// The save that supplied the current plan of a created instance.
+    /// This position outlives the branch history in `moved_instances`.
+    pub fn last_move(&self, id: Id) -> Result<Option<u64>> {
+        Ok(self
+            .db()
+            .query(
+                "SELECT moved_batch FROM linked_instances WHERE id=? AND moved_batch IS NOT NULL",
+                [id.as_bytes()],
+                |row| row.get(0),
+            )?
+            .pop())
+    }
+
     /// The plan that a created instance ran at a batch, if a save has moved the
     /// instance since then.
     pub fn plan_before_move(&self, id: Id, base: u64) -> Result<Option<PlanHash>> {
@@ -478,10 +491,16 @@ impl Writer<'_> {
                 params![hash.0, lineage.0, hash.0],
             )?;
             for next in created {
+                let batch = self.instance_batch()?;
                 db.execute(
                     "INSERT INTO moved_instances SELECT ?,id,plan FROM instances
                      WHERE lineage=? AND plan=? AND id IN (SELECT id FROM linked_instances)",
-                    params![self.instance_batch()?, lineage.0, next.from.0],
+                    params![batch, lineage.0, next.from.0],
+                )?;
+                db.execute(
+                    "UPDATE linked_instances SET moved_batch=?1 WHERE id IN
+                     (SELECT id FROM moved_instances WHERE moved_batch=?1 AND plan=?2)",
+                    params![batch, next.from.0],
                 )?;
                 db.execute(
                     "UPDATE instances SET plan=? WHERE lineage=? AND plan=?

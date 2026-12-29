@@ -56,7 +56,7 @@ CREATE TABLE IF NOT EXISTS instances(
 ) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS instances_lineage ON instances(lineage);
 CREATE TABLE IF NOT EXISTS linked_instances(
-    id BLOB PRIMARY KEY REFERENCES instances(id) ON DELETE CASCADE
+    id BLOB PRIMARY KEY REFERENCES instances(id) ON DELETE CASCADE, moved_batch INTEGER
 ) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS instances_owner ON instances(owner) WHERE owner IS NOT NULL;
 CREATE TABLE IF NOT EXISTS bindings(
@@ -143,6 +143,13 @@ pub struct Binding {
     pub allow_skip: bool,
 }
 
+/// Metadata for the last instance on a reader. The stored inputs are
+/// independent of the caller. Authentication still checks each endpoint.
+pub(crate) struct StoredInstance {
+    instance: Instance,
+    inputs: Option<BTreeMap<InputId, Binding>>,
+}
+
 /// A transferable reference carries its home and bound inputs only.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct PatternReference {
@@ -175,7 +182,7 @@ pub enum Mark {
     Last,
 }
 
-fn encode(value: &impl Serialize) -> Result<Vec<u8>> {
+pub(crate) fn encode(value: &impl Serialize) -> Result<Vec<u8>> {
     rmp_serde::to_vec(value).map_err(|_| Error::Format("Cannot encode composition record"))
 }
 
@@ -296,6 +303,7 @@ impl Store {
                 'interface_keys','interface_asc','interface_desc',
                 'interface_classes','interface_add','interface_remove')
              AND (name!='instances' OR instr(lower(sql),'created_batch')>0)
+             AND (name!='linked_instances' OR instr(lower(sql),'moved_batch')>0)
              AND (name!='root_events' OR instr(lower(sql),'actor blob')>0)
              AND NOT EXISTS(SELECT 1 FROM sqlite_schema WHERE name IN ('pattern_references','upgrade_instances'))",
             [],
@@ -318,6 +326,9 @@ impl Store {
             // A missing creation batch leaves fork membership unknown.
             if db.query("SELECT 1 FROM pragma_table_info('instances') WHERE name='created_batch'", [], |_| Ok(()))?.is_empty() {
                 db.batch("ALTER TABLE instances ADD COLUMN created_batch INTEGER")?;
+            }
+            if db.query("SELECT 1 FROM pragma_table_info('linked_instances') WHERE name='moved_batch'", [], |_| Ok(()))?.is_empty() {
+                db.batch("ALTER TABLE linked_instances ADD COLUMN moved_batch INTEGER")?;
             }
             // Unscoped retries belong to the founding principal.
             if db.query("SELECT 1 FROM pragma_table_info('root_events') WHERE name='actor'", [], |_| Ok(()))?.is_empty() {
@@ -490,7 +501,7 @@ impl Writer<'_> {
         self.create_instance(instance, bindings)?;
         self.write_op(|db| {
             db.execute(
-                "INSERT INTO linked_instances VALUES(?)",
+                "INSERT INTO linked_instances(id) VALUES(?)",
                 params![instance.id.as_bytes()],
             )?;
             Ok(())
@@ -740,12 +751,17 @@ impl Snapshot<'_> {
     /// Returns the installed identity without evaluating any input.
     pub fn instance(&self, id: Id) -> Result<Option<Instance>> {
         let db = self.db();
-        if let Some(row) = db.instance.get().filter(|row| row.id == id) {
-            return Ok(Some(row));
+        if let Some(saved) = db.instance.borrow().as_ref()
+            && saved.instance.id == id
+        {
+            return Ok(Some(saved.instance));
         }
         let row = stored_instance(db, id)?;
         if db.reader_snapshot() {
-            db.instance.set(row);
+            db.instance.replace(row.map(|instance| StoredInstance {
+                instance,
+                inputs: None,
+            }));
         }
         Ok(row)
     }
@@ -767,17 +783,37 @@ impl Snapshot<'_> {
         )
     }
 
-    /// Loads the input map once when planning this instance.
+    /// Reads the installed inputs of one instance.
     pub fn bindings(&self, id: Id) -> Result<BTreeMap<InputId, Binding>> {
+        let db = self.db();
+        if let Some(saved) = db.instance.borrow().as_ref()
+            && saved.instance.id == id
+            && let Some(inputs) = &saved.inputs
+        {
+            crate::binding::check_wanted()?;
+            return Ok(inputs.clone());
+        }
         let mut bindings = BTreeMap::new();
-        self.db().scan(
+        let mut bytes = 0usize;
+        db.scan(
             "SELECT input,payload FROM bindings WHERE instance=?",
             [id.as_bytes()],
             |row| {
-                bindings.insert(InputId(row.get(0)?), decode(&row.get::<_, Vec<u8>>(1)?)?);
+                let payload = row.get::<_, Vec<u8>>(1)?;
+                bytes = bytes.saturating_add(payload.len());
+                bindings.insert(InputId(row.get(0)?), decode(&payload)?);
                 Ok(true)
             },
         )?;
+        // Sibling subscriptions often plan the same instance. Keep only
+        // small maps alongside the identity that the reader already holds.
+        if bindings.len() <= 32
+            && bytes <= 4096
+            && let Some(saved) = db.instance.borrow_mut().as_mut()
+            && saved.instance.id == id
+        {
+            saved.inputs = Some(bindings.clone());
+        }
         Ok(bindings)
     }
 
@@ -1126,7 +1162,8 @@ mod tests {
         store.prepare_instances()?;
         let db = rusqlite::Connection::open(&path)?;
         db.execute_batch(
-            "ALTER TABLE instances DROP COLUMN created_batch;
+            "ALTER TABLE linked_instances DROP COLUMN moved_batch;
+             ALTER TABLE instances DROP COLUMN created_batch;
              INSERT INTO instances(id,plan,owner,lineage)
              VALUES(zeroblob(32),zeroblob(32),zeroblob(32),zeroblob(32))",
         )?;

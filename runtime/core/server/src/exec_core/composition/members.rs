@@ -963,6 +963,8 @@ impl Frame {
     }
 
     /// Resolves a latest-N listing at the verified slice, after existence filtering.
+    /// A verified listing asks to skip withheld values. The provider must
+    /// also allow each omission, including one for missing evidence.
     /// `resolve` gives nothing for an instance whose value is unavailable.
     pub fn listing<'a>(
         &mut self,
@@ -970,7 +972,7 @@ impl Frame {
         query: QueryId,
         via: FieldId,
         labels: &mut LabelDictionary,
-        options: &mut Listing<'_>,
+        audit: &mut Audit<'_>,
         mut resolve: impl FnMut(Id) -> HostResult<Option<(&'a Declaration<'a>, &'a Projection)>>,
     ) -> HostResult<()> {
         let plan = &reader.plan;
@@ -1025,24 +1027,22 @@ impl Frame {
                 continue;
             };
             let readable = self.project(reader, &key, via, provider, projected, labels)?;
-            let mut sufficient = true;
-            // A row shows that its value failed. No other value has evidence.
-            let failed = projected.datum.reason().is_some();
-            for policy in policies.iter().filter(|_| !failed) {
+            // A refused field withholds its row. Other reasons stay with the
+            // row and have no value to check for evidence (VIEW-79, VIEW-82).
+            let reason = projected.datum.reason();
+            let mut withheld = !readable || reason == Some(UnavailableReason::Refused);
+            for policy in policies.iter().filter(|_| reason.is_none()) {
                 let floor = self
                     .world
                     .integrity
                     .get(policy)
                     .ok_or("Missing integrity requirement")?;
-                sufficient &= labels.satisfies_integrity_id(floor, &projected.datum.label)?;
+                withheld |= !labels.satisfies_integrity_id(floor, &projected.datum.label)?;
             }
-            if !sufficient && !options.skip_for_integrity {
-                return Err("Integrity required".into());
-            }
-            if !readable || !sufficient {
+            if withheld {
                 let omission = ListingOmission::authorized(&provider.plan, projected.view)
                     .ok_or("Strict provider")?;
-                (options.audit)(query, &key, omission.source())?;
+                audit(query, &key, omission.source())?;
                 self.world.listing_omissions.insert((query, key), omission);
             }
         }
@@ -1097,10 +1097,6 @@ pub(crate) fn unavailable(
 }
 
 pub type Audit<'a> = dyn FnMut(QueryId, &RowKey, (PlanHash, ViewId)) -> HostResult<()> + 'a;
-pub struct Listing<'a> {
-    pub skip_for_integrity: bool,
-    pub audit: &'a mut Audit<'a>,
-}
 
 fn contract(
     reader: &Declaration,

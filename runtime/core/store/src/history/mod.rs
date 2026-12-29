@@ -49,15 +49,13 @@ pub struct Location {
     pub field: Option<u32>,
 }
 
-/// Admission of a fresh history input. Only supply an author resolver when
-/// the authenticated write attests authorship for this principal.
+/// Admission of a history input. The actor requests the operation.
 #[derive(Clone, Copy)]
 pub struct Input {
     pub actor: PrincipalId,
     pub ingress: u64,
     pub now_ms: i64,
     pub plan_hash: [u8; 32],
-    pub author: Option<fn(PrincipalId) -> String>,
 }
 
 /// A rejected request or a failure of its durable transaction.

@@ -1245,6 +1245,7 @@ pub(crate) fn captured_world(
     relations: &std::collections::BTreeSet<RelationId>,
 ) -> World {
     let mut world = World {
+        prediction_lists: None,
         issue_instance: parent.issue_instance,
         issues: None,
         lent: Default::default(),
@@ -1333,7 +1334,11 @@ fn capture_rows(
 
 /// Projects children at their parent's image position. Only the released
 /// mounts and their handle dependencies survive this read.
-pub(super) struct Windows<'a, 'b> {
+pub(super) struct Windows<'a, 'b, 's> {
+    /// The address bindings of all the parts in this walk.
+    pub part_targets: Option<&'a binding::Snapshot<'s>>,
+    /// Whether this snapshot has any stored references to other spaces.
+    pub has_external_instances: Option<bool>,
     pub owners: Option<Vec<Owner>>,
     pub previous: Leaves,
     pub read: &'a projection::Read<'b>,
@@ -1343,12 +1348,21 @@ pub(super) struct Windows<'a, 'b> {
     pub places: Places,
 }
 
-impl Windows<'_, '_> {
+impl Windows<'_, '_, '_> {
     /// Where the instance of a reference is stored. `None` if it cannot be read.
-    fn target(&self, id: Id) -> Option<ExternalInstance> {
+    fn target(&mut self, id: Id) -> Option<ExternalInstance> {
         let read = self.read;
-        if let Some(target) = read.store.read(|s| s.external_instance(id)).ok()? {
-            return Some(target);
+        // A space that holds only local references needs one miss on the
+        // shared snapshot, even when the page shows hundreds of cards.
+        if self.has_external_instances != Some(false) {
+            let snapshot = self.part_targets?;
+            if let Some(target) = snapshot.external_instance(id).ok()? {
+                self.has_external_instances = Some(true);
+                return Some(target);
+            }
+            if self.has_external_instances.is_none() {
+                self.has_external_instances = Some(snapshot.has_external_instances().ok()?);
+            }
         }
         let session = read.host.roots.sessions.get(&read.actor.id);
         let homes = &read.host.roots.homes;
@@ -1360,7 +1374,7 @@ impl Windows<'_, '_> {
     }
 }
 
-impl Source for Windows<'_, '_> {
+impl Source for Windows<'_, '_, '_> {
     fn checked_owners(&mut self) -> Option<Vec<Owner>> {
         self.owners.take()
     }

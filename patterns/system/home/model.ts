@@ -14,6 +14,7 @@ import {
   type PerSpace,
   type PerUser,
   type Principal,
+  principalOf,
   type RequiresOwner,
   type Verb,
 } from "@commonfabric/pattern-language";
@@ -54,6 +55,21 @@ interface Space {
 /** What a profile space exports (`patterns/system/profile`). */
 export interface ProfileView {
   profile?: { principal: Principal; displayName: string; picture?: BlobRef };
+}
+
+/** Only the principal attested by the kernel can supply a profile name. */
+export function profileName(entry: ProfileEntry) {
+  if (isUnavailable(entry.target.profile) || isSyncing(entry.target.profile)) {
+    return undefined;
+  }
+  const record = entry.target.profile;
+  if (
+    record === undefined ||
+    principalOf(record.principal, "represents-principal") !== record.principal
+  ) {
+    return undefined;
+  }
+  return { name: record.displayName, principal: record.principal };
 }
 
 /** One profile space registered in Home. */

@@ -252,6 +252,25 @@ fn record(store: &Store, generation: u64, batch: u64) -> BatchRecord {
 }
 
 #[test]
+fn a_personal_column_of_a_transient_row_publishes_only_the_removal() -> Result<()> {
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = installed(&dir.path().join("source"));
+    let report = Sequencer::open(&mut store, BatchLimits::default())?.submit(
+        vec![event(1)],
+        &mut |_: &QueuedEvent, _: &mut OverlayView<'_>| {
+            let mut overlay = put(row(1, 0, 10));
+            overlay.personal_columns.push(((RELATION, id(1)), 7));
+            overlay.deletes.push((RELATION, id(1)));
+            Ok(overlay)
+        },
+        BatchOptions::default(),
+    )?;
+    assert!(report.changed.is_empty());
+    assert!(report.removed.contains(&id(1)));
+    Ok(())
+}
+
+#[test]
 fn space_replay_restores_each_committed_row_version() -> Result<()> {
     use commonfabric_core_store::{
         events::{
@@ -3500,6 +3519,7 @@ fn a_save_moves_created_instances_and_keeps_their_earlier_plan() -> Result<()> {
     for store in [&store, &replica] {
         let plans = store.read(|s| s.created_plans(LINEAGE))?;
         assert_eq!(plans, [hash(&next)].into());
+        assert_eq!(store.read(|s| s.last_move(card))?, Some(at.batch));
         for (base, plan) in [(at.batch - 1, Some(hash(&first))), (at.batch, None)] {
             assert_eq!(store.read(|s| s.plan_before_move(card, base))?, plan);
         }
@@ -3517,6 +3537,7 @@ fn a_save_moves_created_instances_and_keeps_their_earlier_plan() -> Result<()> {
     }
     let earlier = store.read(|s| s.plan_before_move(card, at.batch - 1))?;
     assert_eq!(earlier, None);
+    assert_eq!(store.read(|s| s.last_move(card))?, Some(at.batch));
     Ok(())
 }
 

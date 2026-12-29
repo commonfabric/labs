@@ -3,7 +3,7 @@
 //! one runs the version that the save brought (LIFE-15).
 
 use super::{instance_bindings::fork_now, *};
-use commonfabric_core_abi::administration::LockEdit;
+use commonfabric_core_abi::{administration::LockEdit, source::SourceResult};
 use commonfabric_core_compiler::PlanLock;
 
 /// A page that keeps the notes it makes. A note has a private field and a list.
@@ -1127,7 +1127,12 @@ async fn instances_of_a_pattern_that_left_the_source_keep_their_version() {
     let mut board = Board::new(&source).await;
     let first = board.make(60).await;
     let (texts, title) = (board.view("Note.texts"), board.view("Note.title"));
+    let original = board.plan(first).await;
+    let changed = source.replace("<article>", "<article>Edited");
+    accepted(board.save(&changed).await);
     let plan = board.plan(first).await;
+    assert_ne!(original, plan);
+    let revision = board.revision;
     accepted(board.save(&without).await);
     invoke_unit(&mut board.owner, first, "add", 61).await;
     accepted(board.save(&with_color(&source)).await);
@@ -1145,6 +1150,25 @@ async fn instances_of_a_pattern_that_left_the_source_keep_their_version() {
         Board::holds(board.value(1, second, "color").await, "red");
         assert_eq!(board.plan(first).await, plan);
         assert_ne!(board.plan(second).await, plan);
+
+        // The note still names the source that supplied its last version.
+        let request = SourceMessage::FetchSource {
+            request_id: 9,
+            space: board.target.0.to_vec(),
+            plan_hash: plan,
+        };
+        let reply = exchange(&mut board.owner, request.encode().unwrap()).await;
+        let (reply, options) = SourceMessage::decode_with(&reply).unwrap();
+        let SourceMessage::SourceReply {
+            result:
+                SourceResult::Found { bundle, .. } | SourceResult::FoundWithHistory { bundle, .. },
+            ..
+        } = reply
+        else {
+            panic!("missing source for the retained note: {reply:?}")
+        };
+        assert_eq!(options.revision, Some(revision));
+        assert_eq!(bundle.modules["main.tsx"], changed);
     }
     board.server.stop().await;
 }

@@ -486,8 +486,8 @@ async fn an_older_instance_says_when_it_does_not_keep_a_value() {
     ] {
         let event = unit_event(&mut older.owner, card, verb, nonce).await;
         let reply = not_kept(&mut older.owner, event.clone()).await;
-        // A program has no page open, so it does not get the name.
-        let expected: &[_] = if lost { &[NotKept::Unnamed] } else { &[] };
+        let named = [NotKept::Named("note".into())];
+        let expected: &[_] = if lost { &named } else { &[] };
         assert_eq!(reply, expected, "{verb}");
         // The log answers a repeated event, and it does not keep the notice.
         assert_eq!(not_kept(&mut older.owner, event).await, [], "{verb}");
@@ -502,10 +502,10 @@ async fn an_older_instance_says_when_it_does_not_keep_a_value() {
     older.shows("lines", text("added")).await;
 }
 
-/// The name of the field goes to a page that can fetch the source of the card.
+/// The name of the field goes to a session that can fetch the source of the card.
 /// Nobody learns of a value in a row that they may not read.
 #[tokio::test]
-async fn only_an_open_page_learns_which_field_an_older_instance_does_not_keep() {
+async fn only_a_source_reader_learns_which_field_an_older_instance_does_not_keep() {
     let mut older = Older::new(&noted_earlier()).await;
     let grant = SpaceVerb::Grant(person(2), Role::Sender);
     commit(&mut older.owner, older.target, 240, grant).await;
@@ -553,14 +553,14 @@ async fn only_an_open_page_learns_which_field_an_older_instance_does_not_keep() 
         assert_eq!(reply, [NotKept::Unnamed], "{n}");
     }
 
-    // The person gets the name as soon as their browser shows the card.
+    // The owner gets the name before and after opening the page.
     let url = format!("ws://{}/ws", older.server.addr);
     let mut page = socket::authenticate_url(url, 1).await;
     let fill = unit_event(&mut older.owner, card, "fill", 80).await;
-    assert_eq!(not_kept(&mut page, fill).await, [NotKept::Unnamed]);
+    let named = [NotKept::Named("note".into())];
+    assert_eq!(not_kept(&mut page, fill).await, named);
     let (space, instance) = (card.0.to_vec(), card.1.to_vec());
     let (mut page, _) = socket::subscription(page, space, instance, false, ui).await;
-    let named = [NotKept::Named("note".into())];
     for (nonce, verb) in [(81, "fill"), (82, "send")] {
         let event = unit_event(&mut older.owner, card, verb, nonce).await;
         assert_eq!(not_kept(&mut page, event).await, named, "{verb}");

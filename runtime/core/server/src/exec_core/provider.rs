@@ -933,22 +933,19 @@ impl BrowserBindings {
                     continue;
                 };
                 let plan = asset.installed.verified();
-                // A saved reference can still supply one field or method
-                // when the provider no longer gives the whole interface.
-                let supplies = |&slot| {
-                    let contract = &reader.interface.requires[&slot];
-                    reader.accepts_slot(slot, &plan)
-                        || contract
-                            .outputs
-                            .values()
-                            .any(|field| reader.gives_field(field, &plan))
-                        || contract
-                            .queries
-                            .values()
-                            .any(|query| reader.member_query(query, &plan).is_some())
-                };
                 if providers.contains(&provider)
-                    || plan.interface.delegate.is_none() && !slots.clone().any(supplies)
+                    || plan.interface.delegate.is_none()
+                        && !slots.clone().any(|slot| {
+                            let contract = &reader.interface.requires[slot];
+                            contract
+                                .outputs
+                                .values()
+                                .any(|field| reader.gives_field(field, &plan))
+                                || contract
+                                    .queries
+                                    .values()
+                                    .any(|query| reader.member_query(query, &plan).is_some())
+                        })
                 {
                     continue;
                 }
@@ -1902,7 +1899,6 @@ impl<'a, 'r> Neighbors<'a, 'r> {
             }
             owners.found.into_values().collect()
         } else {
-            // Projection reports each missing member under the label of the reference.
             let members = composition::MemberSelection {
                 fields: contract.outputs.keys().copied().collect(),
                 queries: contract.queries.keys().copied().collect(),
