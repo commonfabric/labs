@@ -12,6 +12,7 @@ import {
   type RowDriver,
   type RowSession,
   RowUnavailable,
+  spaceDigest,
 } from "@commonfabric/lib-shell/row";
 import type { ViewSubscription } from "@commonfabric/client";
 import { parseAddressStrict } from "@commonfabric/client/address";
@@ -164,7 +165,7 @@ export type MountInline = (
  * Watches `.cf-inline-space[aria-label]` hosts and mounts their target spaces.
  * `retry` opens those again that failed, and `stop` closes all of them.
  */
-function watchInlineSpaces(
+export function watchInlineSpaces(
   app: HTMLElement,
   hostSpace: string,
   connect: Connect,
@@ -253,6 +254,9 @@ function watchInlineSpaces(
           const resolved = await resolveSettled(connection.driver, address);
           if (disposed || active.get(host)?.token !== token) return;
           if (resolved.kind !== "found") {
+            if (resolved.kind === "notFound") {
+              connection.forgetPlans(spaceDigest(targetSpace));
+            }
             showFailure(host, entry, token, "Inline space unavailable.");
             return;
           }
@@ -314,6 +318,25 @@ function watchInlineSpaces(
       await Promise.all([...active.keys()].map((host) => teardown(host)));
     },
   };
+}
+
+/**
+ * Forgets the plans of a missing page (REPLICA-59) and returns the permanent
+ * instance of its space if the person can still read it.
+ */
+export async function reservedInstance(
+  { driver, forgetPlans }: Pick<DeviceConnection, "forgetPlans"> & {
+    driver: Pick<RowDriver, "resolve">;
+  },
+  did: string,
+) {
+  forgetPlans(spaceDigest(did));
+  const reserved = await resolveSettled(
+    driver,
+    `cf://${location.host}/${did}/~space`,
+  );
+  if (reserved.kind === "unavailable") throw new Error("Server unavailable");
+  if (reserved.kind === "found") return reserved.entity;
 }
 
 /** Keeps the page of a pattern across a lost connection. */
@@ -393,6 +416,32 @@ export async function describeRunnable(
       element("h2", "This page is not available right now"),
       element("p", "The server cannot run it. Its data has not changed."),
     );
+  }
+}
+
+/**
+ * Calls `reopen` when the server can run the plan or the instance is gone.
+ * Stops asking when the notice leaves the page.
+ */
+export async function whenRunnable(
+  driver: Pick<RowDriver, "describe">,
+  instance: string,
+  message: Pick<Element, "isConnected">,
+  reopen: () => void,
+) {
+  for (let wait = 2_000;; wait = Math.min(2 * wait, 60_000)) {
+    await new Promise((resolve) => setTimeout(resolve, wait));
+    if (!message.isConnected) return;
+    try {
+      await driver.describe(instance);
+    } catch (error) {
+      // Resolve the address again if the instance is gone or a limit applies.
+      if (!(error instanceof RowUnavailable) || error.code === "unavailable") {
+        continue;
+      }
+    }
+    if (message.isConnected) return reopen();
+    return;
   }
 }
 
@@ -825,13 +874,9 @@ async function drawPanels(
     readAgain(connection, false).catch((error) => notify(String(error)));
   }
   if (result.kind === "notFound") {
-    const reserved = await resolveSettled(
-      driver,
-      root(did).replace(/~root$/, "~space"),
-    );
-    if (reserved.kind === "unavailable") throw new Error("Server unavailable");
-    if (reserved.kind === "found" && address === root(did)) {
-      await empty(app, driver, reserved.entity);
+    const reserved = await reservedInstance(connection, did);
+    if (reserved && address === root(did)) {
+      await empty(app, driver, reserved);
     } else app.append(element("h2", "Address not found"));
     return;
   }
@@ -839,7 +884,11 @@ async function drawPanels(
     result.entity;
   try {
     const description = await describeRunnable(app, driver, instance);
-    if (!description) return;
+    if (!description) {
+      const message = app.lastElementChild!;
+      whenRunnable(driver, instance, message, () => location.reload());
+      return;
+    }
     if (state.panel === "inspector") {
       inspect(app, driver, description);
       return;

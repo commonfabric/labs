@@ -70,11 +70,12 @@ source bundled with the CLI.
 
 When the signed deployment advertises system patterns, setup with the bundled
 Home source and lineage follows its Home and Proposals releases automatically.
-Each matching follow keeps source and has no hold. Repeating setup preserves
-existing follow settings and withdrawals. To edit a followed lineage yourself,
-use `cf unfollow` before `cf save`. Custom Home sources, a different Home
-lineage, an explicit `cf dev --home-entry` and servers without system
-publications leave setup under manual control.
+The browser selects automatic updates for new Homes and for the Profile it
+creates with a new persona. Each follow keeps source and has no hold.
+Repeating setup preserves existing follow settings and withdrawals. To edit a
+followed lineage yourself, use `cf unfollow` before `cf save`. Custom Home
+sources, a different Home lineage, an explicit `cf dev --home-entry` and servers
+without system publications leave setup under manual control.
 
 Use `cf --help` or `cf COMMAND --help`
 for syntax. Most commands write one JSON result to stdout. `follow VIEW` writes one
@@ -87,69 +88,127 @@ out. When a call ends with either status, whether its event committed is
 unknown, and `cf outcome ID` finds out. `error` covers failures without a status of their
 own.
 
-### Bind a space to a connector
+### Configure services
 
-`cf serve` reads the optional `sinks` array in `server.json` at startup.
-Without a binding the server has no destination for the effect. Each entry
-selects a space DID, an immutable sink ID and a connector. Use a new sink ID
-for a different destination. The HTTP transport connects to a loopback IP.
-For an external provider run a local TLS proxy that fixes the upstream.
-A server also starts when `server.json` has the field `services`, which a later
-release reads. It writes one line to the log and has no such service.
-
-For example, put the following entry in the array, substituting the actual
-space, digests and effect information. All digests are 64 lowercase hex
-digits. Bind the verified plan hash, effect ID, declared sink name and site
-to an existing `send` grant for this sink in this space. The writer must
-also have a live write role. Startup creates no grants. The `cf grant`
-membership command cannot provision an outbox grant.
+A pattern reaches a model or a web address through a _service_ of the
+deployment. `cf serve` reads them at startup from the object `services` in
+`server.json`. The key of an entry is the name that a pattern states in its
+option `sink`. Without that option, model calls use the name `model`, and
+`fetch`, `fetchText` and `fetchJson` use the name `http`. A service works in
+every space, for every pattern and after every update, with no further setup.
+A request whose service has no entry is not sent, and the page reads an error.
 
 ```json
 {
-  "space": "SPACE_DID",
-  "sink_id": "SINK_DIGEST",
-  "url": "http://127.0.0.1:8100/",
-  "credential_file": "private/orders.json",
-  "connector": { "http": { "methods": ["POST"] } },
-  "timeout_ms": 5000,
-  "max_response_bytes": 65536,
-  "bindings": [{
-    "plan_hash": "PLAN_DIGEST",
-    "effect": 1,
-    "name": "orders",
-    "site": "SITE_DIGEST",
-    "grant": "GRANT_DIGEST",
-    "lifetime_ms": 3600000
-  }]
+  "services": {
+    "model": {
+      "kind": "model",
+      "address": "http://127.0.0.1:8401/v1/chat/completions",
+      "credential_file": "private/model.json",
+      "models": ["small"]
+    },
+    "http": {
+      "kind": "http",
+      "address": "https://api.example.org/",
+      "recipient": "everyone"
+    }
+  }
 }
 ```
 
-A binding holds for one plan, so a saved change needs a binding of its own.
-The exception is a replacement map, as `cf deprecate --replacement-map` signs
-it, that pairs the request with one of the replacement. The binding then also
-holds for that request of the replacement and of its later releases. In a later
-release the publisher decides which request that is, and a pattern can compute
-an address while it runs. Treat such a binding as permission to send every
-request that the entry allows, with its credential. For `http` that is each path
-of its `url` with each of its methods.
+| Field | Meaning |
+| --- | --- |
+| `kind` | `model` for chat completions, `http` for the paths of one origin, or `post` for one address, such as a webhook, that gets the body of a `POST` |
+| `address` | The complete address for `model` and `post`, and an origin for `http`. It uses `https`, or `http` with an address of this machine such as `127.0.0.1` |
+| `credential_file` | A file with the origin of the address and a token |
+| `headers` | Headers that each request has, such as `{"x-caller": "bakery"}` for a gateway that wants to know who calls. A secret does not belong here |
+| `recipient` | Who learns what the service receives: `deployment` or `everyone`. Required, except for `model`, where it is `deployment` |
+| `models` | For `model`: the names of the models that a pattern may ask for. A request that names none uses the first |
+| `model_header` | For `model`: a header that repeats the name of the model, for a gateway that routes by it |
+| `methods` | For `http`: the methods that a pattern may use. The default is `GET` alone. A page can cause a request only if `GET` is one of them |
+| `response_headers` | For `http`: the headers of a response that a pattern may read |
+| `idempotency_header` | The header with the key of a request. The default is `idempotency-key` |
+| `idempotent` | For `http` and `post`: whether the service performs a request only once when it arrives twice with the same key |
+| `paid` | Requests to a `model` always count against the daily limits. For other services this defaults to `false`. Set it to `true` for a paid service such as one that computes embeddings |
+| `limits` | `attempt_ms` (60,000), `request_ms` (3,600,000), `max_response_bytes` (262,144), `max_retries` (0) and `max_requests` (64) |
 
-The lock names a `fetch` in a handler by its address as the source has it, and
-shows the start of that address. An operator can read a key there that stands in
-a constant path, as in the address of some webhooks. If the lock does not show
-the whole address, it has a digest of it, and a short key can be guessed from
-that. Keep the whole address in a field of the pattern instead, and send to that
-field, as in `url: s.hook`. The lock then shows only the field's name.
+To choose the `recipient`, ask two questions. Can anybody else see what
+arrives? Can a later request read back what an earlier one sent? If either
+answer is yes, write `everyone`. Such a service takes requests only from a
+space that everybody may read, and a value whose label names its readers is not
+sent to it. A `deployment` service takes requests from every space, and it
+receives what the person who asks may read, private notes too. Only the readers
+of a request read its answer. A model at a provider that keeps no text for
+others, a map and a weather service are examples of `deployment`.
 
-`timeout_ms` limits how long the destination may take to answer, counted from
-the moment the server sends the request. `lifetime_ms` is counted from the event
-that made the request and includes the time it waits in the server. A request
-waits behind those that were made before it, so `lifetime_ms` must be longer than
-the longest such wait. Hundreds of requests can wait where a pattern makes one for
-each row of a long list, which is why the example allows an hour. The server has no
-default for either. A request that passes its `lifetime_ms` unsent fails as
-`Expired`, and one whose answer is too late as `Timeout`.
+A pattern sends to a `post` service with the path `/`, as in
+`fetch({ sink: "board", method: "POST", url: "/", body })`. Only the entry holds
+the address. The service gets the `body` and the headers of the call.
 
-`max_response_bytes` limits a response twice: the body as the destination
+Everybody who can open a page can cause its requests, and a service can cost
+money. A request counts for the person whose page or event caused it. A rule
+such as `once` reads and asks with the access of the creator, but its requests
+count for the person whose event started it, or for the creator if nobody's did.
+Each person can send up to `max_requests` requests per second to the service.
+Each request site in a pattern instance also has a limit per person for the
+interval the plan states. The default is 64 requests. The option `maxRequests`
+sets that limit. Visitors outside the member list of a space share these limits
+there. The limits count requests regardless of their price.
+
+Each space also has two numbers for a day, which starts at midnight UTC. They
+count the requests to services that are `paid` and the runs of agents.
+
+```json
+{ "daily_limits": { "people": 5000, "unattended": 1000 } }
+```
+
+`people` covers the requests that people cause, all of them together. A page or
+a press over it gets an error that states the number. `unattended` covers chains
+that nobody started. These wait for the next day, as does everything that a rule
+sends. The numbers above are the defaults. They are starting values that rest on
+examples and not on measured use. Zero allows no such request.
+
+The server saves the daily counts after committing the requests and reads them
+on restart. If it stops between the commit and the save, the last batch can be
+missing from the count and the space can exceed its limit by that many requests.
+
+A stored answer belongs to the name, the kind and the `response_headers` of its
+service. With a new address the server keeps the answers and repeats no paid
+request. So if you put another service behind an address, give the entry a new
+name. A new name, kind or list of `response_headers` starts without the earlier
+answers and refusals: pages and rules send their `GET` requests and model calls
+again, and the model calls cost money again. What a handler sent is not sent
+again.
+
+For a deployment with `sinks`, start the server once with that field in
+`server.json` before removing it. The server records the identifiers of the
+sites and their destinations in `answer-sites.msgpack` in the data directory.
+Keep that file with the deployment. It lets a page read its stored answers
+and errors even while the operator configures `services`. Only `services`
+can send a new request.
+
+If a pattern uses `generateObject`, list under `models` only models that accept
+an answer schema (`response_format` with `json_schema`). The call sends one and
+fails without it. `generateText` sends none. A model writes at most 16,384
+tokens for a call that states no `maxTokens`.
+
+`attempt_ms` limits how long the service may take to answer, counted from the
+moment the server sends the request. `request_ms` is counted from the event that
+made the request and includes the time it waits in the server. A request waits
+behind those that were made before it, so `request_ms` must be longer than the
+longest such wait. Hundreds of requests can wait where a pattern makes one for
+each row of a long list. A request that passes its `request_ms` unsent fails as
+`Expired`, or as `Canceled` if the server no longer has its service. One whose
+answer is too late fails as `Timeout`.
+
+A server that stops in the middle of an attempt sends the request again after
+its next start only if a repetition changes nothing: for a `model`, for an
+`http` service whose methods only read, and where `idempotent` is `true`.
+Otherwise the request ends with an unknown outcome. An `http` service that also
+allows `POST` is not `idempotent` unless its entry says so, which holds for its
+`GET` requests too. Only an idempotent service can have `max_retries`.
+
+`max_response_bytes` limits a response twice: the body as the service
 sends it, and the bytes that are stored. For `http` and `post`, 28 bytes or
 more of these are the status and the kept headers, so the largest body is
 that much smaller than the limit. A larger response fails the request.
@@ -159,29 +218,42 @@ largest.
 
 Keep the credential file outside the served asset tree, readable only by
 the server account. Paths resolve relative to the configuration file.
-The file contains `{"origin":"http://127.0.0.1:8100","bearer":"TOKEN"}`.
+The file contains `{"origin":"http://127.0.0.1:8401","bearer":"TOKEN"}`.
 The origin must match exactly, including the port and excluding the path.
 The token cannot contain a quotation mark or a backslash.
-The connector adds the bearer authorization header. An unreadable file,
+The server adds the bearer authorization header. An unreadable file,
 empty token or mismatched origin stops startup.
 
 A pattern's `fetch` can read the response headers `Cache-Control`,
 `Content-Encoding`, `Content-Language`, `Content-Type`, `ETag` and
 `Last-Modified`. To allow others, list every header that a request may ask for,
-as in `{"http":{"methods":["GET"],"response_headers":["Link","Retry-After"]}}`.
-A request for a header that is not listed is not sent, and the server prints the
-name. Cookies and authentication headers such as `WWW-Authenticate` stop
-startup. Use a new sink ID for another list. For the old ID the server keeps
-the stored responses, and also the stored refusals of unlisted headers.
+as in `"response_headers": ["Link", "Retry-After"]`. A request for a header that
+is not listed is refused. The log omits the header name. Cookies and
+authentication headers such as `WWW-Authenticate` stop startup.
 
-For model requests give `url` the complete endpoint path and set
-`connector` to `{"model":{"default":"small","allowed":["small"]}}`.
-Only listed models are accepted. For a raw body at a fixed HTTP path use
-`{"post":{"path":"/orders"}}` with an origin URL. For a demand rule,
-set `repeatable` to `true` and supply the sponsoring principal DID as
-`demand_installer` on the binding. The sponsor needs the send grant.
-The default ceiling accepts public data. Restart after changing the
-configuration or rotating credentials.
+The lock names a `fetch` in a handler by its address as the source has it, and
+shows the start of that address. An operator can read a key there that stands in
+a constant path, as in the address of some webhooks. If the lock does not show
+the whole address, it has a digest of it, and a short key can be guessed from
+that. Use a service of the kind `post` for such a webhook, or keep the whole
+address in a field of the pattern and send to that field, as in `url: s.hook`.
+The lock then shows only the field's name.
+
+No server can run an agent for a pattern yet. A call of `agent` fails at once
+with the error `unsupported`, and no entry changes that. The name `harness` is
+reserved for these calls.
+
+If a handler names a missing service, the server logs the reason without the
+name. A page reads `MissingService` for a missing entry. For a configured
+service, the log names the service and explains a refusal or an invalid model
+response. It omits text from the space, including names of unlisted models.
+The same line appears at most once an hour, and at most 1,000 different lines
+appear in an hour.
+
+Restart after changing the configuration or rotating credentials. If you remove
+an entry, its waiting requests stay until their `request_ms` is over. With an
+entry of the same name, kind and response headers, the server resumes sending
+them. Until then a page without the entry reads `MissingService`.
 
 ## Test a pattern locally
 
@@ -331,7 +403,10 @@ cf read "$app/count"
   [show a pending action](../common/patterns/compiled.md#show-a-pending-action)
   until then, and the notice remains. A `VIEW-11` notice names a read that
   scans or searches a collection. A `PLAN-104` notice says which values and
-  grants a guest receives. A replay can return the recorded installation
+  grants a guest receives. A `stored-rows` notice names a field or list that
+  now has `CurrentPrincipal` among its readers. On a read, that is the person
+  who reads, so the rule alone closes neither the rows that are already stored
+  nor a new row. A replay can return the recorded installation
   without compiling again or repeating the notices.
 - Both commands write JSON to stdout. A revision mismatch returns class
   `guard` (exit 26) with the installed `revision` when present. An unknown
@@ -342,13 +417,14 @@ cf read "$app/count"
   writes through a read-only link. In both cases the installed source and local
   lock stay unchanged. Use `--json` to omit the additional refusal summary
   on stderr.
-- An update can add a public stored column with a literal default, such as
-  `note: Default<string, "">`, to a populated record table. The store reads
+- An update can add a stored column with a literal default, such as
+  `note: Default<string, "">`, to a populated record table. The column can be
+  confidential. The store reads
   that default without rewriting existing rows or crediting a writer.
   Changing the default later leaves those values intact. This applies to
   plain scalar columns with inline values when the update only adds
-  columns to that table. A default needing a separate blob or a policy
-  label requires migration for existing rows.
+  columns to that table. A default needing a separate blob, or a field that
+  only certain writers may write, requires migration for existing rows.
 - An update keeps the search index of a `searchText` call that searches the
   same stored fields of the same collection in the same order. The server
   builds the index again when someone next opens or writes to the pattern if
@@ -485,6 +561,17 @@ cf read "$app/count"
   [number and text encodings](#read-and-call) for negative zero, NaN,
   infinities or unpaired surrogates. `remove SPACE INSTANCE` removes an instance.
   `forget SPACE LINEAGE` forgets an unused lineage.
+- `runtime-updates SPACE LINEAGE never-relax` states, as an owner, that no
+  update of the runtime loosens a pattern, for example a label or who may
+  write. A save is then refused if it keeps something that only a newer
+  compiler loosened. Where the server cannot compare the installed source,
+  it checks only the labels of stored rows and reports that limit in the save.
+  If a compile needed for the verdict times out, retry the save.
+  The statement does not hold back a release that a follow
+  installs, because that is the publisher's update. `allow` withdraws the
+  statement. It leaves a statement in the pattern's source as it is. `lineages`
+  shows the statement in the column `neverRelax`. Readers can see the active
+  statements in `~space/runtimeUpdateStatements`.
 - `delete SPACE` requests reviewed deletion of the space.
 
 ## Releases and following
@@ -511,10 +598,11 @@ links. Only the current publisher can append another statement.
 - `deprecate SPACE LINEAGE --note TEXT [--replacement-source SPACE
   --replacement-lineage LINEAGE [--replacement-map JSON]]` signs a note
   and optionally points to another lineage. A map also names the
-  replacement publisher DID and release number. Each pair maps an old
-  declaration ID to a new ID of the same kind. For example, use
-  `{"publisher":"DID","number":2,"sinks":[[1,4]],"verbs":[[5,7]]}`
-  with the replacement's DID.
+  replacement publisher DID and release number. Each pair of `verbs` maps an
+  old verb ID to a new one, for delegations that name the verb. For example, use
+  `{"publisher":"DID","number":2,"verbs":[[5,7]]}` with the replacement's
+  DID. A service needs no pair, because a pattern finds it by its name. A map
+  can still hold pairs of `sinks`, and they have no effect.
 - `hand-over SPACE LINEAGE SUCCESSOR_DID` names the next publisher.
   Existing follows suspend on a publisher change.
 - `publications SPACE` lists publication heads for owners.
@@ -803,6 +891,8 @@ can be sent back unchanged. The Rust client returns such text as
 A pattern can ask the caller's agent harness for a run. Each such request is a
 row in the queue of the space where it was made, and the caller's home lists it
 with the queue's address. These commands show only the caller's own requests.
+No server has such a queue yet, so a call of `agent` fails and the list stays
+empty.
 
 - `cf agent ls` prints every request the home lists as `id`, `queue` and
   `status`. The status is `pending`, `claimed`, `completed` or `canceled`.
@@ -881,6 +971,11 @@ For independent approval, set `require_plan_endorsement` to `true` in
 `creation.json` and restart the server. List each approved plan's lowercase
 hex hash in `endorsed_plans` or approve individual bindings below. A server
 with this flag set and neither kind of approval refuses the action.
+
+A server with `require_plan_endorsement` or `reviewed_actions` never compiles an
+installed pattern again by itself, because the new plan has another hash. A plan
+that this server refuses stays unavailable until an owner saves the pattern
+again. The settings then have to list the new plan's hash.
 
 To endorse a single binding, add a `reviewed_actions` entry with
 `"kind": "template"`. Set `verb` to the handler ID and name the exact plan

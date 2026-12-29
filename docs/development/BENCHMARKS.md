@@ -116,16 +116,21 @@ results for 90 days.
   pattern grows.
 - The job then times the Topics page in Chrome, on a generated board of 4,800
   topics at a 28 ms round trip and 15 Mbit/s, and
-  `tasks/add-topics-benchmarks.ts` adds six of its timings to the same report.
+  `tasks/add-topics-benchmarks.ts` adds eight of its timings to the same report.
   They are charted at `/bench` and served by `/bench/runs.json` and
   `/bench/steps.json` under `match=topics%20page`. These times are mostly
-  simulated network wait, so read them without the machine calibration. Opening
-  and reloading the board use the demo client, not the web shell, so they leave
-  out the time to load the shell's files. The benchmark starts the server anew
-  for each sample. "Open the board in the demo client" is the first visit to that
-  server and includes its first read of the board. The timing marked "server
-  already running" is a second person's visit, and is the one to compare with a
-  deployed server.
+  simulated network wait, so read them without the machine calibration. The two
+  times "in the web page" open the board in the web shell, as a person who has
+  already signed in there. Read these for what a person waits for. "Server just
+  started" is the first opening of the board on a new server, so it includes the
+  server's first read of the board. "Second visit" opens it again in the same
+  session. The other times come from the test page, which is the demo client. It
+  does not ask the server for the drawing of the first screen, so opening and
+  reloading the board there leave out what that drawing saves. In the test page,
+  "server just started" is the first visit to a new server and also includes the
+  first read of the board. "Server already running" is a second person's visit,
+  and is the one to compare with a deployed server. The benchmark starts the
+  server anew for each sample.
 
 - The job then opens pattern pages in the web shell and presses their controls
   with `deno task bench-pages`, and `tasks/add-page-benchmarks.ts` adds the times
@@ -168,7 +173,9 @@ is not timed.
 - "Finished" is the drawing of the last change. A press can show one style at
   once and the rest with the server's answer, so compare both.
 - "Answer" is the server's first message after the press.
-- The line "first" is the first opening after the server started.
+- The line "first" is the first opening after the server started. The browser
+  keeps the plans of that opening, and the other openings do not receive them
+  again.
 
 `"visitors": 10` repeats the rounds while ten other people have the page open.
 Each has a key made for the run and may write to the space. They connect without
@@ -179,11 +186,10 @@ tab. The table lists these presses again, with the number of visitors.
 "Visitors" is the time from the click until the last visitor received the
 change. Compare "server" and "rows" with those of the same press without
 visitors: they show what a change costs the server for each open page. The page
-`long-list` shows 20 of 2,000 rows. Its press "Count for me" changes nothing on
-the pages of the visitors, and they receive no update. The server still computes
-each visitor's page again to find that out, so this press costs more with
-visitors than without them. The difference is the cost of pages that do not
-change.
+`long-list` shows 20 of 2,000 rows. Its press "Count for me" changes only a
+number of the person who presses. The server skips the other visitors' pages
+when only that person's rows change. Compare this with "Mark 1.3", which
+changes a shared row and refreshes each visitor's window.
 
 "Server" and "rows" come from the server's `CF_WORK_LOG`. The line of an event
 covers the time and the store reads from the start of the request until the
@@ -231,6 +237,7 @@ in more groups, which changes `writer_rows_read`.
 | Lists cards and shows only their titles, which the page holds itself. Each card is an instance with rows of its own. | Adds 1 to a number of the page (`hit`), adds a plain row (`note`), makes a card (`add`) | The cards, 10 and 100 |
 | Lists the same cards and shows a number that each card holds | The three above, and one that adds 1 to the number of one card (`like`) | The cards, 10 and 100 |
 | Lists plain rows | Adds 1 to a number of the page (`hit`), adds a row (`add`) | The rows, 10 and 100 |
+| Shows a draft beside a list of rows | Types a second character in the draft (`type`) | The rows, 10 and 100 |
 | Lists ten plain rows | Adds 1 to a number of the page (`hit`) | The other people who have the page open, 1 and 4 |
 
 The first page shows the work that a press does for cards which its handler does
@@ -245,6 +252,10 @@ The counts come from the line that `CF_WORK_LOG` holds for the press:
 - `rows_read`: the rows that the server read to compute pages.
 - `writer_rows_read`, `transactions` and `syncs`: the work of saving the change.
   `writer_rows_read` also grows with the people who have the page open.
+
+For `type`, the server's projection observer also counts `rows_loaded` during
+the press, including rows already in memory. The test checks that opening the
+page loads the list and that the refresh uses a directory projection.
 
 The test needs no browser. It is part of the server's tests, so it runs on `main`
 and in `deno task test-gap`. A pull request runs it only if it changes the test,
@@ -272,22 +283,34 @@ The Topics page timing workflow (`.github/workflows/topics-timing.yml`) times
 table to the run's summary. `deno task bench-topics-guard` runs the same
 comparison locally. It builds both versions, discards one run of each and times
 each version twice. It compares each version's lowest time and lowest byte count.
+The summary names the machine's processor, because CI machines differ in speed.
+Compare the times of two nights only when both name the same processor and the
+same number of logical processors.
 
 `runtime/client/bench/topics-timing-baseline.json` names the baseline commit and
 the limits: one for time, and a smaller one for the bytes an action moves over
 the socket, which hardly vary between runs. Opening and reloading the board have
 a wider byte limit, because more than half of their bytes are the compiled app,
-which grows with its features. The workflow only reports. Without
-`--report-only`, the task repeats a comparison in which an action exceeds either
-limit, and fails when the same action exceeds the same limit again. A run that
-is cut off before the repeat ends does not succeed, but it leaves no finding, even
-when the first comparison exceeded a limit.
+which grows with its features. A search has the wider limit too, because it
+moves only about 33 kB, and a small addition to each message is a large share of
+that. The task repeats a comparison in which an action exceeds either limit, and
+fails when the same action exceeds the same limit again. With `--report-only` it
+only prints the comparison. A run that is cut off before the repeat ends does
+not succeed, but it leaves no finding, even when the first comparison exceeded a
+limit.
 
-It then searches for the cause. It builds and times versions between the baseline
-and `main`, starting at the last version that passed, and halves the range each
-time. The search ends at one commit, or when a version cannot be timed, or when
-no time is left for another version, which takes about 25 minutes on the CI
-machine. `--finding FILE` receives the slow actions with the commits that remain.
+It then searches for the cause. It builds and times versions between the
+baseline and `main`, starting at the last version that passed, and halves the
+range each time. The search ends at one commit, or when a version cannot be
+timed, or when no time is left for another version, which takes about 25 minutes
+on the CI machine. A single commit must be confirmed: the task builds and times
+it and the version before it once more. The commit must be slow again, the
+version before it must be fast again, and the commit must add at least half of
+the slowdown. If this does not confirm the commit, for example because several
+small slowdowns add up, all commits since the baseline remain. A search that
+stops earlier leaves the range that it had reached. The run's log gives both
+timings. `--finding FILE` receives the slow actions with the commits that
+remain.
 
 After a gain lands on `main`, move the baseline to that commit, so that a later
 slowdown is measured from the faster version. Move it too when the generated
@@ -307,19 +330,85 @@ search for the cause and `--finding` work alike. These parts differ:
 - Each version's programs are built once. Both versions run each program at the
   same moment, four times, so that a change of the machine's speed reaches both.
   The check compares the middle of the four ratios. Between copies of one program
-  on the CI machine's type, it differed by at most 2.2%, and by at most 3.8% when
-  one copy started 10 seconds late.
+  on the CI machine's type, most timings differed by less than 3%. Computing the
+  activity list of 10,000 topics differed by 7.6%, because each run of it took
+  either about 21.5 or about 23.3 ms. When one copy started 10 seconds late, the
+  largest difference was 3.8%.
 - It needs a machine with many cores. On four cores the two versions slow each
   other, and an operation can seem more than 10% slower because the other version
   was doing something else at that moment.
 - A search runs each older version beside `main`. One more version takes at most
   about 40 minutes.
 - `runtime/client/bench/server-timing-baseline.json` names the baseline commit
-  and the limit.
+  and the limits. Computing the activity list of 10,000 topics and the join of
+  2,000 topics, comments and mentions have wider limits, because single runs of
+  unchanged code can differ by more than 15% in them. Their smaller sizes have
+  the general limit.
 
 The baseline commit runs its own copy of the benchmark. After a change to what an
 operation does, move the baseline to a commit that contains the change. A
 comparison stops when a version lacks an operation.
+
+## The nightly comparison of compiling patterns
+
+The Pattern timing workflow (`.github/workflows/pattern-timing.yml`) compares
+compiling, checking and installing a small and a large pattern, the steps that
+`deno task bench-patterns` times. `deno task bench-patterns-guard` runs it
+locally. It orders the runs, repeats a failure and searches for the cause as the
+comparison of the server does. `runtime/client/bench/pattern-timing-baseline.json`
+names its baseline commit and its limit. Its workflow passes `--report-only`, so
+a slowdown does not fail it.
+
+Both versions use the patterns of the baseline, so a pattern that grows does not
+count as a slower compiler. The `bench-patterns.ts` of this checkout times both.
+
+A change to the pattern language can make `main` refuse the baseline's patterns.
+The check finds this out before it times anything. It then takes the oldest later
+commit whose patterns `main` can compile, check and install, and uses that commit
+as the baseline for the run. The summary gives the compiler's message and the
+commit that was used. A slowdown from before that commit no longer shows, so read
+the last runs that used the old baseline, and then move the baseline in the file.
+
+When `main` can use the patterns of no commit, nothing is compared. The run then
+fails, also with `--report-only`, so that missing timings are noticed. A
+replaced baseline does not fail a run.
+
+## When the nightly comparison comments on a pull request
+
+A nightly comparison that fails because of a slowdown lists the slow actions in
+its run's summary, with the commits that can be the cause. When the search ended
+at one commit and confirmed it, the Pull Request Comments workflow also comments
+on the pull request that merged as that commit. When several commits are left,
+or the commit has no pull request, it comments nowhere.
+`tasks/benchmark-comment.ts` writes both texts. A comparison that runs with
+`--report-only` searches for no cause, so it gets neither text.
+
+The comment names the version that the run compared with. For the patterns, that is
+not the version in the file when the run had to replace it.
+
+A pull request gets one comment for each benchmark. A later run that finds the
+same cause edits the comment, and GitHub notifies nobody of an edit. The comment
+stays when the slowdown is repaired.
+
+When runs find the same cause on three nights in a row, the workflow posts one
+reminder, so that GitHub notifies the author again. Later runs edit the reminder.
+A night on which the run passes, or finds no single cause, starts the count again.
+The count is per pull request and benchmark, so the slow actions can differ
+between nights. A hidden line in the first comment holds it.
+
+If your pull request got such a comment, do one of these:
+
+- **Repair the slowdown** in a new pull request. `deno task bench-topics-guard`,
+  `deno task bench-server-guard` or `deno task bench-patterns-guard` runs the same
+  comparison locally. The nightly run passes again when the action is within its
+  limit.
+- **Accept the cost.** Move the accepted version forward to a commit that contains
+  your change, in `topics-timing-baseline.json`, `server-timing-baseline.json` or
+  `pattern-timing-baseline.json` in `runtime/client/bench/`. State the timings
+  before and after in the pull request.
+- **Say that it is not the cause**, in a reply. The search names the first version
+  that is nearer to the slow one, and the limit is measured from the accepted version. Smaller
+  slowdowns that merged earlier can therefore be part of the change.
 
 ## Constraints on bench files
 

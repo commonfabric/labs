@@ -326,7 +326,9 @@ export async function install(
   count: number,
   home?: Awaited<ReturnType<typeof compile>>,
   profile?: Awaited<ReturnType<typeof compile>>,
+  piece?: Awaited<ReturnType<typeof compile>>,
 ) {
+  if (piece && !home) throw new Error("Saving a piece requires Home.");
   const source = join(base, "parked"), data = join(base, "sample");
   const bound = await bindPlans(build.fixture, app);
   const boundHome = home && await bindPlans(build.fixture, home);
@@ -336,14 +338,18 @@ export async function install(
   await Deno.writeFile(seed, random(), { mode: 0o600 });
   const identity = new SigningKey(await Deno.readFile(seed)).did;
   const secrets = Array.from({ length: count }, random);
+  const keyFile = join(base, "viewer.key");
+  await Deno.writeFile(keyFile, secrets[0], { mode: 0o600 });
   const keys = secrets.map((bytes) => new SigningKey(bytes));
   const viewers = keys.map((k) => k.did);
   const signers = { identity, keys };
-  const creators: Record<string, number> = { [viewers[0]]: 1 };
+  // The web shell makes a personal space for the viewer who signs in.
+  const creators: Record<string, number> = { [viewers[0]]: 2 };
   if (home) {
     const extra = profile ? 2 : 1;
     for (const did of viewers) creators[did] = (creators[did] ?? 0) + extra;
   }
+  if (piece) creators[viewers[0]]++;
   const creation = join(source, "creation.json");
   await Deno.writeTextFile(creation, JSON.stringify({ creators }));
   const listen = "127.0.0.1:" + port;
@@ -356,11 +362,12 @@ export async function install(
     phase: string,
     visit: (url: string) => Promise<void>,
     measureSize = false,
+    assets = build.assets,
   ) {
     const config = join(base, "server.json");
     await Deno.writeTextFile(
       config,
-      JSON.stringify({ listen, static_dir: build.assets, data_dir: dir }),
+      JSON.stringify({ listen, static_dir: assets, data_dir: dir }),
     );
     const child = new Deno.Command(server, {
       cwd: root,
@@ -652,6 +659,70 @@ export async function install(
       });
     }
   }
+  if (piece) {
+    // Only the first viewer saves this piece. Both can act in its own space.
+    await host(source, "piece", async (url) => {
+      const signer = new SigningKey();
+      const provider = await createSpace(
+        url,
+        identity,
+        keys[0],
+        piece.lock.lineage,
+        viewers[1],
+        signer,
+      );
+      const target = await RowDriver.connectDirectory(
+        url,
+        keys[0],
+        identity,
+        provider.space,
+      );
+      try {
+        await saveCompiled(target, piece);
+        await instantiate(target, piece.lock.lineage, true, []);
+      } finally {
+        await target.close();
+      }
+      const directory = await RowDriver.connectDirectory(
+        url,
+        keys[0],
+        identity,
+        homes[0],
+      );
+      try {
+        const resolved = await directory.resolve(
+          `cf://${new URL(url).host}/${signer.did}/~root`,
+        );
+        if (resolved.kind !== "found" || resolved.target.kind !== "instance") {
+          throw new Error("Missing piece");
+        }
+        const root = await directory.resolve(
+          `cf://${new URL(url).host}/${keys[0].did}/~root`,
+        );
+        if (root.kind !== "found") throw new Error("Missing Home");
+        const api = await directory.describe(root.entity);
+        const save = api.exports.find((e) => e.name === "savePiece");
+        if (save?.kind !== "verb" || save.event.kind !== "record") {
+          throw new Error("Missing savePiece");
+        }
+        const args = new FrameWriter("payload");
+        args.u32(1);
+        args.u32(save.event.fields[0].id);
+        args.u8(29);
+        args.bytes(Uint8Array.fromHex(resolved.space));
+        args.bytes(Uint8Array.fromHex(resolved.entity));
+        const outcome = await directory.call(save.id, args.finish(), {
+          instance: root.entity,
+          planHash: api.planHash,
+        });
+        if (outcome.kind !== "committed") {
+          throw new Error("Failed to save piece " + Deno.inspect(outcome));
+        }
+      } finally {
+        await directory.close();
+      }
+    });
+  }
   const inputs = home ? [] : JSON.parse(await load(null));
   if (inputs !== null) {
     await host(source, "instantiate", async (url) => {
@@ -737,6 +808,8 @@ export async function install(
     handlers: app.lock.handlers.active,
     credentials: (viewer: number) =>
       JSON.stringify({ seed: secrets[viewer].toHex(), identity, space }),
+    /** The file with which the first viewer signs in to the web shell. */
+    keyFile,
     servers,
     /** Saves a verified successor over the installed room without reseeding its rows. */
     async upgrade(next: Awaited<ReturnType<typeof compile>>, revision: bigint) {
@@ -761,10 +834,12 @@ export async function install(
       await host(source, "seed", visit);
       return await directorySizes(source);
     },
+    /** Runs a visit on a copy. `assets` replaces the demo client's files. */
     async serve(
       layer: string,
       last: boolean,
       visit: (url: string) => Promise<void>,
+      assets?: string,
     ) {
       try {
         await run("cp", [
@@ -772,7 +847,7 @@ export async function install(
           source,
           data,
         ]);
-        return await host(data, layer, visit, last);
+        return await host(data, layer, visit, last, assets);
       } finally {
         await Deno.remove(data, { recursive: true });
       }

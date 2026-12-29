@@ -36,7 +36,7 @@ Paths are in `runtime/core/` unless they start with another directory.
 | `outcome_policies` (empty) | `application/mod.rs`, `engine.rs`, then `check_delivery` in `exec_core.rs` | The operator gives the result of one handler an extra limit or grant | A result has the label of its values | 2 |
 | `release_by_gesture` (off) | Nowhere; `launch.rs` copies it into `CompositionPolicy` | None | The declared release | Plan 3, 4 |
 | `successor_trust` | In no configuration; only in tests of the kernel | None | Gone | 2 |
-| `record_delegate_authors` (off) | `application/mod.rs`, `application/event.rs` | Off: a field that shows authors stores nothing about what an agent wrote | On: `AuthoredFor { principal, delegate }` | 3 |
+| No setting for delegate authorship | `application/event.rs` | An authored field names the principal and delegate in `AuthoredFor` | Use the same evidence for shared text | 3 |
 | `skip_for_integrity` (off) | `application/compose.rs`, `exec_core/composition/members.rs` | Off: a list that declares `skip` fails as a whole if one row lacks the evidence | On: that row is left out where the list and its provider declare `skip` | 4 |
 | `invitation_by_secret` (off) | `exec/src/space_instance/invitations.rs`, `store/src/invitations/mod.rs` | Off: a link for anybody is refused, although the Members dialog offers it | On, once and until it expires | 5 |
 | `sender_role` (off) | A flag in about 35 calls of `SpaceInstance::open` and `create` | Off: a member entry `sender` counts as none | On; an owner gives the entry | 5, until plan 10 removes the role |
@@ -157,11 +157,11 @@ pub fn readable_revision(&self, viewer: &Clearance, plan: PlanHash)
    source, a field that names its writer keeps its rows and their author, and
    the handler still writes. A caller outside a result's label does not read it.
    _A person notices:_ nothing. +100 −2,900.
-3. **Agents are named as the writer.** Remove the flag in `event.rs` and
-   `application/mod.rs`; plan 8, change 2, adds shared text. _Tests:_
-   `client_server.rs`: a row says that the agent wrote it for Ada; it does not
-   satisfy a field that asks for Ada's own words; Bea's agent cannot write as
-   Ada's. _A person notices:_ "Ada's agent wrote this". +40 −60.
+3. **Agents are named as the writer.** Plan 8, change 2, adds shared text.
+   _Tests:_ `space_admin_wire.rs` checks that a row says that the agent
+   wrote it for Ada. The agent's write cannot satisfy a field that requires a
+   direct write from Ada's session. Bea's agent cannot write as Ada's.
+   _A person notices:_ "Ada's agent wrote this". +40 −60.
 4. **`skip` decides.** Remove the flag, then `CompositionPolicy` and
    `/api/composition-policy` with plan 3. _Tests:_ `composition/members.rs`,
    `workloads/chat-extensions`: with `skip` the other entries appear; without

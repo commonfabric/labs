@@ -1,11 +1,12 @@
 //! Read-your-writes rows and kernel-checked staging.
 
 use commonfabric_core_ir::{
-    identity::{Cause, Id, mint},
+    identity::{Cause, Id, mint_in_event},
     plan::*,
 };
 use commonfabric_core_kernel::{
-    FactoredLabel, IntegrityAtom, IntegrityPattern, Label, TimedLabel, integrity_satisfies_floor,
+    Access, FactoredLabel, IntegrityAtom, IntegrityPattern, Label, TimedLabel,
+    integrity_satisfies_floor,
 };
 
 use super::{Datum, Frame, Machine, RunFault, Staged, Step, Value};
@@ -644,6 +645,16 @@ impl Machine<'_, '_, '_> {
         default: bool,
         site: &InstructionSite,
     ) -> Step<bool> {
+        if let Destination::Effect(effect) = destination {
+            let environment = self.environment;
+            let recipient = environment.world.services.get(effect);
+            let recipient = *recipient.ok_or(RunFault::PolicyUnavailable)?;
+            let asking = environment.clearance;
+            return match self.labels.may_send(asking, label, recipient)? {
+                Access::Allowed => Ok(false),
+                Access::Refused(_) => Err(RunFault::WriteRefused(site.clone()).into()),
+            };
+        }
         let policy = self
             .environment
             .world
@@ -959,10 +970,21 @@ impl Machine<'_, '_, '_> {
         Ok(())
     }
 
+    /// The public time of the event in whole seconds (SERVER-16).
+    fn event_time(&self) -> Step<i64> {
+        let context = &self.environment.world.context;
+        match context.get(&ContextValue::Time).map(|time| &*time.value) {
+            Some(Value::Time(seconds)) => Ok(*seconds),
+            _ => Err(RunFault::PolicyUnavailable.into()),
+        }
+    }
+
     pub(super) fn created_id(&mut self, site: SiteId) -> Step<Id> {
+        let time = self.event_time()?;
         let ordinal = self.ordinals.entry(site).or_default();
-        let id = mint(
+        let id = mint_in_event(
             self.environment.identity,
+            time,
             &Cause::Created {
                 ingress: self.environment.ingress,
                 site,
@@ -976,8 +998,10 @@ impl Machine<'_, '_, '_> {
     pub(super) fn occurrence(&mut self, collection: Id) -> Step<Datum> {
         let ordinal = self.occurrence_ordinal;
         self.occurrence_ordinal = ordinal.checked_add(1).ok_or(RunFault::ResourceLimit)?;
-        let id = mint(
+        let time = self.event_time()?;
+        let id = mint_in_event(
             self.environment.identity,
+            time,
             &Cause::Occurrence {
                 collection,
                 ingress: self.environment.ingress,

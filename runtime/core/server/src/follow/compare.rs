@@ -17,12 +17,14 @@ use tokio::sync::OnceCell;
 const ATTEMPTS: u32 = 3;
 const RETRY: Duration = Duration::from_secs(30);
 
-/// The compiler that releases are compared with. The server owns it, and
-/// where it has none, releases are not compared.
+/// The compiler that compiles stored bundles again. The server owns it, and
+/// where it has none, no bundle is compiled again.
 pub(super) struct Compiler {
     pool: Weak<CompilePool>,
     /// Held during a compile, which leaves the pool's other workers to users.
     turn: Semaphore,
+    /// Only one background compile can queue ahead of a refused plan.
+    later: Semaphore,
 }
 
 impl Compiler {
@@ -30,7 +32,25 @@ impl Compiler {
         Self {
             pool,
             turn: Semaphore::new(1),
+            later: Semaphore::new(1),
         }
+    }
+
+    pub(super) fn pool(&self) -> Option<Arc<CompilePool>> {
+        self.pool.upgrade()
+    }
+
+    /// Waits for the turn to compile. Of the compiles that are not `urgent`,
+    /// at most one is in front of an urgent one that comes later.
+    pub(super) async fn turn(
+        &self,
+        urgent: bool,
+    ) -> Result<tokio::sync::SemaphorePermit<'_>, tokio::sync::AcquireError> {
+        let _later = match urgent {
+            true => None,
+            false => Some(self.later.acquire().await?),
+        };
+        self.turn.acquire().await
     }
 }
 
@@ -60,7 +80,10 @@ pub(super) fn start(dir: &Arc<Shared>, live: &mut Live) {
     let space = live.core.space_id();
     let releases = live.core.running_with_source().collect::<Vec<_>>();
     for release in releases {
-        let seen = live.compared.insert(release.lineage, release.revision);
+        let seen = live
+            .application
+            .compared
+            .insert(release.lineage, release.revision);
         if seen == Some(release.revision) {
             continue;
         }
@@ -82,7 +105,7 @@ pub(super) fn start(dir: &Arc<Shared>, live: &mut Live) {
 /// Returns true if the bundle may have been written on another server. A
 /// compile in this process needs an operator who trusts it (SERVER-50). A
 /// follow that has ended counts too, because its release can still run.
-fn from_peer(rt: &Runtime, live: &Live, lineage: LineageId) -> HostResult<bool> {
+pub(super) fn from_peer(rt: &Runtime, live: &Live, lineage: LineageId) -> HostResult<bool> {
     let follows = live.core.store().list_follows()?;
     Ok(follows
         .iter()
@@ -166,7 +189,7 @@ async fn compile(rt: &Runtime, source: &StoredSourceBundle, plan: PlanHash) -> O
     let server = PrincipalId(rt.key.did().digest());
     let mut failures = 0;
     loop {
-        let turn = rt.compiler.turn.acquire().await.ok()?;
+        let turn = rt.compiler.turn(false).await.ok()?;
         let pool = rt.compiler.pool.upgrade()?;
         let result = compiled_plan(&pool, server, source, plan).await;
         drop((pool, turn));
@@ -196,4 +219,4 @@ async fn compile(rt: &Runtime, source: &StoredSourceBundle, plan: PlanHash) -> O
 
 #[cfg(test)]
 #[path = "compare/tests.rs"]
-mod tests;
+pub(super) mod tests;

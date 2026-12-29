@@ -294,7 +294,7 @@ export const Profile = pattern(
               <cf-file oncf-files={setPicture(state)} />
               <div>
                 {members().some((m) =>
-                    m.subject === undefined &&
+                    m.subject === undefined && m.group === undefined &&
                     (m.role === "reader" || m.role === "writer")
                   )
                   ? (

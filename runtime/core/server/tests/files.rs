@@ -482,6 +482,7 @@ impl Page {
             session_values: vec![],
             owning_row: None,
             dependencies: vec![],
+            statement: vec![],
         });
         socket
             .send(Message::Binary(leave.encode().unwrap().into()))
@@ -2041,4 +2042,44 @@ async fn t_effect_20_a_writer_who_leaves_during_a_download_stores_nothing() {
     );
     drop(writer);
     pictures.stop().await;
+}
+
+#[tokio::test]
+async fn a_file_named_for_a_reader_without_a_role_returns_the_bytes_of_a_missing_space() {
+    let source = r#"
+import {handler, pattern, UI, type BlobRef, type Confidential, type Default, type PatternState}
+    from "@commonfabric/pattern-language";
+type Eve = readonly [{type:"https://commonfabric.org/cfc/atom/User"; subject:"EVE"}];
+type State = {files:Default<{file:Confidential<BlobRef,Eve>}[],[]>};
+const append = handler<{file:BlobRef},State>(({file},s)=>{s.files.push({file});});
+export const Page = pattern((s:PatternState<State>)=>({
+    append:append(s), shared:s.files.length, [UI]:<div>{s.files.map(f=><img src={f.file} alt="picture"/>)}</div>
+}));
+"#
+    .replace("EVE", key(2).did().as_ref());
+    let dir = tempfile::tempdir().unwrap();
+    let site = Site::install(dir.path(), 60_000, &gesture::compile(&source)).await;
+    let (writer, _) = add_picture(&site, 2, "append").await;
+    let (mut eve, token, rows) = site.connect(2).await;
+    let mut locations = site.locations(&rows);
+    assert_eq!(locations.len(), 1);
+    let mut at = locations.pop().unwrap();
+    let data = at.to_string();
+    let (status, _, bytes) = site.post(token, "fetch", data.as_bytes(), "").await;
+    assert_eq!((status, bytes.as_slice()), (200, b"picture".as_slice()));
+    site.leave(&mut eve).await;
+    let (status, _, bytes) = site.post(token, "fetch", data.as_bytes(), "").await;
+    assert_eq!(status, 404);
+    let missing = Page {
+        space: 42,
+        ..site.page
+    };
+    at["space"] = json!(hex(&installed::id(missing.space)));
+    let (absent, _, empty) = missing
+        .post(token, "fetch", at.to_string().as_bytes(), "")
+        .await;
+    assert_eq!((status, bytes), (absent, empty));
+    drop((writer, eve));
+    site.stop.send(()).unwrap();
+    site.task.await.unwrap().unwrap();
 }

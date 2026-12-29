@@ -116,7 +116,6 @@ that CFC already forbids needs neither a ruling nor a marker.
    | 1.3 | LABEL-74 | A check that lacks an input ends with a fault, not with the reason `label` |
    | 3.4 | LABEL-98 | A press on a declared control can release a wished value |
    | 5.12 | T-EFFECT-20 | A reader can upload a file, and the commit that stores the reference decides |
-   | 6.2a | EFFECT-46, LIFE-89 | The label of the request and the recipient decide, not a ceiling, also in `cf test` |
    | 6.5 | TOOL-8, TOOL-44 | A setting does not lower a label. The kernel decides from evidence |
    | 8.1 | LABEL-54 | An agent's session gets changes when a person's does |
    | 8.3 | FOLLOW-4 | The signature of the release decides, not the kind of session |
@@ -159,15 +158,6 @@ that CFC already forbids needs neither a ruling nor a marker.
    protects. Without either it is Blocking. A changed rule has a test with two
    people: one for whom the act works, and one who may not see the value."
    Depends on nothing.
-
-8. **Remove the second engine for rules.** `Engine` in
-   `exec/src/rules/scheduler.rs` runs rules on its own terms, and a search finds
-   only `runtime/core/tests/across_spaces/native.rs` as its user. Check that,
-   move what the test covers to `live_multi_space.rs`, and delete it with
-   `trigger.rs`. Two documents name `trigger.rs` and change with it: the entry
-   "Events" of the conformance statement, which then describes the engine of the
-   server, and the first table of [plan 4](04-passing-on.md). Depends on
-   nothing.
 
 ## Stored data and running clients
 

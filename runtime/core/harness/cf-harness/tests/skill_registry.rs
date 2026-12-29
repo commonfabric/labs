@@ -611,6 +611,10 @@ fn t_tool_12_a_registry_needs_its_gate_its_mediator_and_a_read_only_store() {
         changed("/mediator", Value::Null),
         changed("/default_label", Value::Null),
         changed("/default_label", private),
+        changed(
+            "/tools",
+            json!(["search_skills", "acquire_skill", "read_skill_resource"]),
+        ),
         changed(&format!("{settings}/acquired"), json!("../public")),
         changed(
             &format!("{settings}/registry/search"),

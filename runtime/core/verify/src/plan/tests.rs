@@ -3,7 +3,9 @@ use std::{cell::RefCell, collections::BTreeSet};
 use super::{reasons::*, *};
 
 mod charges;
+mod lookups;
 mod members;
+mod prediction;
 mod requests;
 
 const UNIT: TypeId = TypeId(0);
@@ -454,10 +456,9 @@ fn query_fixture() -> ExecutablePlan {
     plan
 }
 
-// RULING-PENDING(LABEL-97).
 #[test]
-fn t_life_15_succession_uses_the_installed_hash_and_lineage_after_reload() {
-    use crate::succession::PlanSource;
+fn t_life_15_source_uses_the_installed_hash_and_lineage_after_reload() {
+    use crate::PlanSource;
 
     let mut plan = fixture();
     let install = |plan: &ExecutablePlan| {
@@ -469,13 +470,9 @@ fn t_life_15_succession_uses_the_installed_hash_and_lineage_after_reload() {
     plan.header.language_version += 1;
     let second = install(&plan);
     assert_ne!(first.plan_hash, second.plan_hash);
-    let claim = first.succession_to(&second, [7; 32]).unwrap();
-    assert_eq!(claim.lineage, plan.header.lineage);
-    assert_eq!(claim.bundle_hash, Some([5; 32]));
-    assert_eq!(
-        first.succession_to(&install(&plan), [7; 32]).unwrap(),
-        claim
-    );
+    assert_eq!(second.lineage, plan.header.lineage);
+    assert_eq!(second.bundle_hash, first.bundle_hash);
+    assert_eq!(second, install(&plan));
 }
 
 #[test]
@@ -2584,6 +2581,13 @@ fn verifies_event_lookups_session_reads_and_prediction() {
     mutation(&plan, EventLookups, |plan| event_mut(plan).lookups.clear());
     mutation(&plan, EventSessionReads, |plan| {
         event_mut(plan).session_reads.clear()
+    });
+    // The handler reads a query. Even a page that shows its result
+    // cannot run a scan against the rows of a partial window.
+    mutation(&plan, EventPrediction, |plan| {
+        event_mut(plan).prediction = Prediction::Predict {
+            holes: PlanKeys::new(),
+        }
     });
     plan.functions[1].effects.context.insert(ContextValue::Time);
     plan.functions[1].body.instructions.push(instruction(
@@ -4943,6 +4947,36 @@ fn a_stored_plan_may_name_the_fields_of_a_linked_type_otherwise() {
     }
 }
 
+// Only the host reads stored plans.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_page_that_the_verifier_refuses_does_not_keep_a_stored_plan_from_an_upgrade() {
+    let stored = |plan: &ExecutablePlan| {
+        let expected = executable_hash(plan).unwrap();
+        PlanSchema::stored(plan, expected).map(|schema| schema.hash())
+    };
+    let mut hole = query_fixture();
+    hole.templates.get_mut(&TEMPLATE).unwrap().root = TemplateNode::Hole { hole: HoleId(9) };
+    let mut prediction = query_fixture();
+    event_mut(&mut prediction).prediction = Prediction::Predict {
+        holes: [HoleId(9)].into(),
+    };
+    for plan in [hole, prediction] {
+        verify_plan(&plan).unwrap_err();
+        stored(&plan).unwrap();
+    }
+
+    // The comparison reads queries and exports.
+    let mut query = query_fixture();
+    query.views.get_mut(&VIEW).unwrap().query = QueryId(9);
+    let mut export = query_fixture();
+    export.interface.sequences.insert(ViewId(9));
+    for (plan, reason) in [(query, UnknownQuery(QueryId(9))), (export, InvalidBinding)] {
+        assert_rejection(verify_plan(&plan).unwrap_err(), reason);
+        assert_rejection(stored(&plan).unwrap_err(), reason);
+    }
+}
+
 /// A plan whose handler creates an instance of the second plan and writes one
 /// row into its collection.
 fn creation_with_a_first_row() -> (ExecutablePlan, ExecutablePlan) {
@@ -6696,6 +6730,109 @@ fn plan_99_no_unguarded_wished_rows() {
     });
 }
 
+/// A stage of a list tests the wish. It counts only if the output reads that stage.
+#[test]
+fn plan_99_a_stage_of_a_list_guards_a_wished_list() {
+    let mut p = query_fixture();
+    let ty = TypeId(p.types.len() as u32);
+    let (available, signature) = (TypeId(ty.0 + 1), TypeId(ty.0 + 2));
+    p.types.extend([
+        TypeDef::Array { element: STRING },
+        TypeDef::Available { value: ty },
+        TypeDef::Signature {
+            parameters: vec![available, ROW],
+            result: BOOL,
+        },
+    ]);
+    let input = InputId(33);
+    p.inputs.insert(
+        input,
+        InputDef {
+            ty,
+            kind: InputKind::Value,
+            default: None,
+            requires_integrity: None,
+            scope: None,
+            wish: Some(WishSpec {
+                source: WishSource::Space,
+                name: "fruit".into(),
+            }),
+        },
+    );
+    let consumer = FunctionId(p.functions.len() as u32);
+    let mut keeps = p.functions[3].clone();
+    keeps.signature = signature;
+    keeps.body.parameters = vec![available, ROW];
+    keeps.body.instructions = vec![
+        instruction(
+            Some(INT),
+            Operation::RowGet {
+                row: ValueId(1),
+                field: FIELD,
+            },
+        ),
+        instruction(
+            Some(BOOL),
+            Operation::IntCompare {
+                op: Comparison::Equal,
+                left: ValueId(2),
+                right: ValueId(2),
+            },
+        ),
+    ];
+    keeps.body.exit = Exit::Return {
+        value: Some(ValueId(3)),
+    };
+    p.functions.push(keeps);
+    let wished = ParameterId(34);
+    let edge = |index| QueryEdge {
+        node: NodeId(index),
+        row_type: ROW,
+    };
+    let query = p.queries.get_mut(&QUERY).unwrap();
+    query.parameters.push(Parameter {
+        id: wished,
+        ty,
+        source: ParameterSource::Input { input },
+    });
+    query.guards.push(GuardedInput {
+        parameter: wished,
+        path: vec![],
+        consumer,
+    });
+    let stage = QueryNode {
+        row_type: ROW,
+        operator: Operator::Project {
+            from: edge(0),
+            sources: vec![],
+            arguments: vec![QueryArgument::GuardedParameter {
+                id: wished,
+                path: vec![],
+                available: true,
+            }],
+            function: consumer,
+            filter: true,
+            first: false,
+        },
+    };
+    query.nodes.insert(1, stage);
+    let filter = |from| Operator::Filter {
+        from: edge(from),
+        predicate: FunctionId(3),
+    };
+    query.nodes[2].operator = filter(1);
+    query.output = edge(2);
+    query.evaluation = Evaluation::Recompute;
+    query.inputs.insert(ViewInput::Binding { input });
+    p.views.get_mut(&VIEW).unwrap().inputs = query.inputs.clone();
+    mutation(&p, InvalidInputKind, |p| {
+        p.queries.get_mut(&QUERY).unwrap().nodes[2].operator = filter(0);
+    });
+    mutation(&p, InvalidInputKind, |p| {
+        p.queries.get_mut(&QUERY).unwrap().guards.clear();
+    });
+}
+
 #[test]
 fn byte_length_has_an_integer_result_and_does_not_make_bytes_mutable() {
     let mut plan = fixture();
@@ -7219,6 +7356,25 @@ fn constant_attributes_obey_the_destination_and_value_grammar() {
             attributes: [(name.into(), Attribute::Constant { value: id })].into(),
         };
         assert_eq!(verify_plan(&plan).is_ok(), valid, "{tag} {name} {text}");
+    }
+}
+
+/// The server runs the handler that receives an answer without the session that
+/// made the request. So a new plan may not let this handler do anything. A space
+/// that has such a plan still opens.
+#[test]
+fn a_new_plan_has_no_receiver_with_state_or_effects() {
+    let idle = fixture();
+    assert_eq!(verify_plan(&idle).unwrap().admit_new(), Ok(()));
+    let mut writes = idle.clone();
+    let receiver = writes.handlers.get_mut(&RECEIVE).unwrap();
+    receiver.effects.creates.insert(RELATION);
+    let mut binds = idle.clone();
+    binds.effects.get_mut(&EFFECT).unwrap().receiver = HANDLE;
+    assert_eq!(binds.handlers[&HANDLE].effects, Default::default());
+    for plan in [writes, binds] {
+        let stored = verify_plan(&plan).unwrap();
+        assert_eq!(stored.admit_new(), Err(InvalidBinding));
     }
 }
 

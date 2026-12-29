@@ -9,6 +9,7 @@ pub mod following;
 mod invitations;
 mod projection;
 mod published;
+mod recompile;
 pub use published::PublishedRoles;
 pub mod requests;
 mod sender;
@@ -31,6 +32,7 @@ pub use commonfabric_core_store::{
 };
 pub use evidence::*;
 pub use invitations::*;
+pub use recompile::*;
 pub use sender::*;
 pub use transaction::Call;
 pub use verbs::*;
@@ -38,6 +40,9 @@ pub use views::*;
 
 /// Reserved entity selected before any plan lookup (SPACE-16, SPACE-21).
 pub const SPACE_INSTANCE: &str = "~space";
+
+/// Owner statements visible to every reader of the space (LIFE-91).
+pub const RUNTIME_UPDATE_STATEMENTS: (u32, &str) = (19, "runtimeUpdateStatements");
 
 /// Fixed views exposed by the reserved entity.
 pub const SPACE_VIEWS: [&str; 14] = [
