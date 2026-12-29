@@ -24236,6 +24236,13 @@ export const Tasks=pattern((s:PatternState<State>)=>{
         child.submit(shared, &mut turn, 2, &first, "add")?;
         assert_eq!(count(&turn, "note")?, 0);
         assert_eq!(count(&turn, "copy")?, 0);
+        // A grant can leave the second event of a rule to the next round.
+        // Always split the pair so machine speed cannot decide the result.
+        *shared.rounds.lock().unwrap() = Some(Arc::new(TestRounds {
+            limit: std::time::Duration::ZERO,
+            due: Default::default(),
+            permits: tokio::sync::Semaphore::new(0),
+        }));
         // Reader suffices for the creator's personal copies. Restoring
         // membership as a writer sends only the two shared writes.
         for (role, shared_rows) in [
@@ -24248,6 +24255,24 @@ export const Tasks=pattern((s:PatternState<State>)=>{
             turn.slot.update(|live| {
                 live.membership_changed(&shared.policy, first.id, &mut Default::default())
             })?;
+            if matches!(role, Some(Role::Reader | Role::Writer)) {
+                let field = if role == Some(Role::Reader) {
+                    "copy"
+                } else {
+                    "note"
+                };
+                assert_eq!(count(&turn, field)?, 1);
+                let live = turn.slot.live.as_ref().unwrap();
+                let (&ingress, &at) = live.application.issue_deadlines.first_key_value().unwrap();
+                turn.slot.update(|mut live| {
+                    live.application.issue_time = Some(at);
+                    Ok(live
+                        .drain_issue_scan(Some(ingress), None, &shared.policy)?
+                        .0)
+                })?;
+            }
+            let live = turn.slot.live.as_ref().unwrap();
+            assert!(live.application.issue_deadlines.is_empty());
             assert_eq!(count(&turn, "note")?, shared_rows);
             assert_eq!(count(&turn, "copy")?, 2);
         }
