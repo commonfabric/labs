@@ -179,6 +179,8 @@ async fn compare(dir: &Arc<Shared>, space: SpaceId, release: Saved) -> Result<()
         let record =
             move |live: &mut Live| Ok(live.core.record_compiler(plan, bundle, &version)?);
         with_space(dir, space, record).await?;
+        #[cfg(test)]
+        dir.following.compiler_changed.notify_waiters();
     }
     Ok(())
 }
