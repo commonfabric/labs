@@ -168,9 +168,10 @@ with it.
   one such name is gone and one is new, the new contract takes the identifier
   of the earlier one, which stored references have. That holds also where the
   source replaced one contract by an unrelated one. What the contract declares
-  goes with it by name. Where more names are gone or new, the compiler asks
-  which contract continues which (LIFE-3). It asks about contracts and about
-  other names apart, because neither can continue the other.
+  goes with it by name. Where more names are gone or new, each new contract
+  takes a new identifier. The compiler never asks which contract continues
+  which, because a save writes these identifiers anew wherever they are
+  stored (LIFE-3).
 - **PLAN-12.** A site has a permanent identifier that the lock records
   ([LIFE-4](13-lifecycle-and-migration.md)). The compiler matches a site to
   its entry by the declaration that contains it and by what the site

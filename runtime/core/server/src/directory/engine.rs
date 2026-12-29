@@ -1040,8 +1040,7 @@ impl crate::exec_core::DirectoryLinks for Destinations {
             let edge = (target.space, handle, interface, audience);
             return Ok(
                 match image.project(&peer, reader, world, session, edge, labels) {
-                    Some(Ok(())) => Ok((target, current)),
-                    Some(Err(error)) => Err(failure(&*error)),
+                    Some(()) => Ok((target, current)),
                     None => {
                         self.record_departure(&peer);
                         Err(UnavailableReason::Refused)
@@ -1146,10 +1145,6 @@ impl crate::exec_core::DirectoryLinks for Destinations {
 /// Reports a provider that failed, and says what its reader learns.
 fn failure(error: &(dyn std::error::Error + Send + Sync + 'static)) -> UnavailableReason {
     if error.is::<super::application::Ended>() {
-        return UnavailableReason::Error;
-    }
-    if let Some(unfit) = error.downcast_ref() {
-        crate::exec_core::diagnostics::unfit(unfit);
         return UnavailableReason::Error;
     }
     crate::exec_core::diagnostics::provider(error);
