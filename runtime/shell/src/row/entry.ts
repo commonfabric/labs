@@ -1,8 +1,11 @@
 /** Browser entry for canonical row addresses and fragment-only invitations. */
 
 import {
+  AnotherVersionNeeded,
+  asksForUpdate,
   Backoff,
   browserDeployment,
+  claimUpdate,
   connectDevice,
   type Deployment,
   describeSettled,
@@ -539,10 +542,9 @@ async function browserRuntime(
     if (!session) {
       // Initial enrollment can require an update before a principal or
       // journal has been selected. No pending actions have been opened yet.
-      if (
-        message.reason === "update-required" || message.reason === "features"
-      ) {
+      if (asksForUpdate(message)) {
         const build = await verifiedBuild(server, "startup");
+        claimUpdate(build);
         history.replaceState({
           cfTab: history.state?.cfTab ?? crypto.randomUUID(),
           cfUpdate: build.manifest.identifier,
@@ -554,12 +556,15 @@ async function browserRuntime(
     ending = true;
     release();
     try {
-      if (!await session.end(message)) {
+      if (!await session.end(message, claimUpdate)) {
         showEnd("Session ended (" + message.reason + ").");
       }
-    } catch {
+    } catch (error) {
       showEnd(
-        "Could not verify the replacement build. Your unconfirmed actions are still on this page.",
+        (error instanceof AnotherVersionNeeded
+          ? error.message
+          : "Could not verify the replacement build.") +
+          " Your unconfirmed actions are still on this page.",
       );
     }
   }
@@ -1239,5 +1244,12 @@ export async function startRowShell(
     login.discardPending();
     assets?.startedWorker?.()?.close();
     report(error);
+    // The page ended before it had a session, and so without waiting actions.
+    if (error instanceof AnotherVersionNeeded) {
+      action(document.body, "Reconnect", () => {
+        location.reload();
+        return Promise.resolve();
+      });
+    }
   }
 }

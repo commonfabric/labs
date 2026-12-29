@@ -671,6 +671,7 @@ CONN-27, and CONN-28, are not built.
 | Session-scope rows of a client instance | The instance's person discards them (REPLICA-36) |
   | A resolved identifier | Always, as a designation ([ADDR-14](18-addresses.md#resolution)). What a name resolved to is not kept |
   | The principal's role, and what a refusal said | Never. Each is asked again |
+  | Which builds a tab loaded because a server asked for a newer one | The tab closes |
   | Which builds a page loaded because its core could not read a plan | The tab closes |
   | An unsettled event and its bytes | It settles or is rejected ([CALL-10](20-invocation-and-outcomes.md#the-states-of-an-event)) |
 
@@ -785,10 +786,12 @@ CONN-27, and CONN-28, are not built.
   unsettled events is told `update-required`. After it loads the new
   build, the three events are sent with their identifiers and settle
   once. With storage unavailable, the client shows the three actions and
-  does not reload until the person chooses. A client whose core refuses a
-  plan with a section it does not know loads the newest build once. It
-  stays and reports a message when that build has the same core, or when the
-  build cannot read the plan either.
+  does not reload until the person chooses. A client that is told
+  `update-required` again after it loaded the newest build stays, reports a
+  message, and keeps the events until the person connects again. A client
+  whose core refuses a plan with a section it does not know loads the newest
+  build once. It stays and reports a message when that build has the same
+  core, or when the build cannot read the plan either.
 - **T-CONN-11. A slow session.** A session stops reading while a space
   commits past the session's buffer. The session stays open, commits and
   other sessions are not delayed, and when it reads again it receives a

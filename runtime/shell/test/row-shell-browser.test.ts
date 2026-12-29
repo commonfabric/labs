@@ -1028,6 +1028,58 @@ describe("a page without its first content", { ignore: unavailable }, () => {
   });
 
   for (
+    const cut of [
+      {
+        before: "welcome",
+        message: { kind: "refused", reason: "update-required", features: [] },
+      },
+      { after: "welcome", message: { kind: "closing", reason: "features" } },
+    ] satisfies Cut[]
+  ) {
+    const { kind, reason } = cut.message;
+
+    it(`loads the newest build once on repeated ${kind} ${reason}, and sends the action after \`Reconnect\` (CONN-21)`, async () => {
+      await exerciseInstance(list, async (page) => {
+        const { later, found } = await pressWithoutConnection(page, [cut, cut]);
+        const loaded = page.waitForEvent("load");
+        found.resolve();
+        await loaded;
+        await page.getByText("This page needs another version").waitFor();
+        expect(later.opened).toHaveLength(2);
+        await page.getByRole("button", { name: "Reconnect" }).click();
+        const item = page.locator('p:text-is("Milk")');
+        await item.waitFor();
+        expect(await item.count()).toBe(1);
+        expect(later.opened).toHaveLength(3);
+      });
+    });
+  }
+
+  it("loads the newest build once when each sign-in is told `update-required` (CONN-21)", async () => {
+    await exerciseInstance(draft, async (page, key) => {
+      const context = await page.context().browser()!.newContext();
+      const guest = await context.newPage();
+      const cut = {
+        before: "welcome",
+        message: { kind: "refused", reason: "update-required", features: [] },
+      } satisfies Cut;
+      const { opened } = await cutConnections(guest, [cut, cut]);
+      await guest.goto(page.url());
+      const file = guest.getByLabel("Identity key file");
+      const loaded = guest.waitForEvent("load");
+      await file.setInputFiles(key);
+      await loaded;
+      await file.setInputFiles(key);
+      await guest.getByText("This page needs another version").waitFor();
+      expect(opened).toHaveLength(2);
+      await guest.getByRole("button", { name: "Reconnect" }).click();
+      await file.setInputFiles(key);
+      await guest.locator("cf-input input").waitFor();
+      await context.close();
+    });
+  });
+
+  for (
     const [why, cuts, answer] of [
       ["Could not reconnect.", [], () => "{}"],
       ["Could not verify the replacement build.", [{
