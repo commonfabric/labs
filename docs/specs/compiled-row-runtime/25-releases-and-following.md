@@ -933,7 +933,7 @@ specification. Every other row is built as proposed and marked.
 | Item | Proposed here | Alternatives |
 | --- | --- | --- |
 | What a follow conveys | FOLLOW-28: the admission of one kind of event, and no integrity | The issuer's integrity for what the upgrade writes |
-| Who reads a publication and its material | FOLLOW-7: the audience the publisher declared | Whoever may receive the plan in the source (LABEL-96) |
+| Who reads a publication and its material | FOLLOW-7: the audience the publisher declared | Whoever may read the revision in the original space (LABEL-96) |
 | What a follower's read tells the source | FOLLOW-43, under the ruling that a subscription across spaces is a flow to the source | A read that names the following space, so a publisher can count followers |
 
 ## Open questions

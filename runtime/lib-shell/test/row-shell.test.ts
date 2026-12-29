@@ -63,7 +63,9 @@ import {
   welcomeStatement,
 } from "../../client/src/identity/mod.ts";
 import {
+  AnotherVersionNeeded,
   browserDeployment,
+  claimUpdate,
   connectDevice,
   createRoom,
   deviceChannel,
@@ -2054,6 +2056,54 @@ describe("Compiled-row shell", () => {
     expect(test.snapshots).toEqual([]);
   });
 
+  describe("a server that asks for a newer build again", () => {
+    beforeEach(() => sessionStorage.clear());
+    afterEach(() => sessionStorage.clear());
+
+    it("loads each build once, and keeps the actions for the person's own reload (CONN-21)", async () => {
+      const test = run(disk());
+      test.submit();
+      expect(await test.original.end(updates[0], claimUpdate)).toBe(true);
+      expect(test.snapshots).toHaveLength(1);
+
+      const next = test.open();
+      await next.boot();
+      for (const update of updates) {
+        await expect(next.end(update, claimUpdate)).rejects.toThrow(
+          AnotherVersionNeeded,
+        );
+      }
+      expect(test.snapshots).toHaveLength(1);
+      expect(next.pending).toHaveLength(3);
+      expect(next.leaving).toBe(false);
+      expect(await next.reload()).toBe(true);
+      expect(test.snapshots).toHaveLength(2);
+      expect(test.snapshots[1][0]).toHaveLength(3);
+    });
+
+    it("loads a build that the server lists later", async () => {
+      await run(disk()).original.end(updates[0], claimUpdate);
+      const { manifest } = run(disk()).server;
+      const later = { ...manifest, identifier: "later" };
+      const build = { manifest: later } as Parameters<typeof claimUpdate>[0];
+      expect(() => claimUpdate(build)).not.toThrow();
+      expect(() => claimUpdate(build)).toThrow(AnotherVersionNeeded);
+    });
+
+    it("stays on the page if the tab cannot record the build", async () => {
+      const test = run(disk());
+      test.submit();
+      using _set = stub(Storage.prototype, "setItem", () => {
+        throw new DOMException("Full", "QuotaExceededError");
+      });
+      await expect(test.original.end(updates[0], claimUpdate)).rejects.toThrow(
+        AnotherVersionNeeded,
+      );
+      expect(test.snapshots).toEqual([]);
+      expect(test.original.pending).toHaveLength(3);
+    });
+  });
+
   describe("a browser core that cannot read a plan", () => {
     const old = "/assets/old/commonfabric_core_wasm.wasm";
     beforeEach(() => sessionStorage.clear());
@@ -2467,7 +2517,7 @@ describe("T-SHARE-14 room creation", () => {
           requestId: 0xffff_ffff,
           genesis: signGenesis(owner, owner.did),
         }),
-      ).rejects.toThrow("Space operation refused");
+      ).rejects.toThrow("declined to create this space");
       expect(attempts).toBe(1);
     }
 
@@ -2614,7 +2664,7 @@ describe("T-SHARE-14 room creation", () => {
           requestId: 0xffff_ffff,
           genesis: signGenesis(owner, owner.did),
         }),
-      ).rejects.toThrow("Space operation refused");
+      ).rejects.toThrow("declined to create this space");
       expect(attempts).toBe(1);
     }
 
@@ -2642,7 +2692,7 @@ describe("T-SHARE-14 room creation", () => {
           undefined,
           { maxWaitMs: 25 },
         ),
-      ).rejects.toThrow("Space operation refused");
+      ).rejects.toThrow("did not answer the space creation request");
     }
 
     // 4. Ignores unrelated replies, aborts retry backoff on socket close or
@@ -2711,7 +2761,7 @@ describe("T-SHARE-14 room creation", () => {
           undefined,
           { maxWaitMs: 0 },
         ),
-      ).rejects.toThrow("Space operation refused");
+      ).rejects.toThrow("did not answer the space creation request");
     }
     {
       // Already-closing socket aborts retry backoff immediately.

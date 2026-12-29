@@ -1105,8 +1105,8 @@ an outcome, a retry key, and a place in the batch log
 - **LIFE-72.** A space may hold a lineage with no instance: a pattern that
   was saved and not yet used, or one whose instances were removed. An
   owner reads its bundle with `source`, whether or not any subscription
-  carries the plan. This adds the owner to those
-  [LABEL-96](08-labels-and-policy.md) admits, and is a row of
+  carries the plan. This follows
+  [LABEL-96](08-labels-and-policy.md) and is a row of
   [Rulings needed](08-labels-and-policy.md#rulings-needed). Rows that
   the space holds for a lineage with no instance do not keep the space or
   its other instances from opening, also after the lineage is forgotten.
@@ -1518,7 +1518,7 @@ Every row is also in
 | Item | Why it needs a ruling |
 | --- | --- |
 | Declared-policy changes that are local to a branch | A rehearsal tests a tightened policy without changing the main line, while revocations stay global |
-| An owner reads the bundle of a lineage with no instance | LIFE-72 adds the owner to those who may read a plan's source |
+| An owner reads the bundle of a lineage with no instance | LIFE-72 and LABEL-96 allow an owner to read an unused pattern |
 | An owner reads the times of a space's positions | The `history` view of LIFE-68 shows when the space changed, which says when others acted |
 
 ## Open questions
