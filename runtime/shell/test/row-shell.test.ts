@@ -11,13 +11,16 @@ import {
   DeviceIdentity,
   didFromDigest,
   DirectoryBusy,
+  generateRecoveryPhrase,
   hostChannel,
   hostProofBytes,
   RowDisconnected,
   type RowDriver,
   RowSession,
   RowUnavailable,
+  ServerUnavailable,
   spaceDigest,
+  whenAvailable,
 } from "@commonfabric/lib-shell/row";
 import { interaction, type SignedDescription } from "@commonfabric/client";
 import { binaryRecords } from "@commonfabric/client/host";
@@ -67,6 +70,7 @@ import {
   joinRowSpace,
   pageParameters,
   readLocation,
+  resumeRun,
   rowLocation,
   showLocation,
   showUnconfirmed,
@@ -85,7 +89,12 @@ import {
 import { previewExport } from "../src/row/pattern-history.ts";
 import { appearanceControl } from "../src/row/theme.ts";
 import { proposalEvent } from "../src/row/proposals.ts";
-import { deviceLogin, openEnrolledConnection } from "../src/row/sign-in.ts";
+import { openWithNotice } from "../src/row/busy.ts";
+import {
+  deviceLogin,
+  openEnrolledConnection,
+  promptRoot,
+} from "../src/row/sign-in.ts";
 import { installGlobals } from "./browser-globals.ts";
 
 const space = "did:peer:3zQmYbQGZykuLvpX3kv1JUkSmhb2uf4eEHqzbN7m4uQnXJiL";
@@ -116,6 +125,7 @@ class Control {
   }
 
   replaceChildren(...children: Control[]) {
+    for (const child of this.children) child.parentNode = undefined;
     this.children = [];
     this.append(...children);
   }
@@ -143,6 +153,18 @@ class Control {
 
   get isConnected() {
     return this.parentNode !== undefined;
+  }
+}
+
+/** A control of a dialog that asks for the person's key. */
+class DialogControl extends Control {
+  value = "";
+  files: File[] = [];
+  onchange?: () => Promise<void>;
+  prepend() {}
+  focus() {}
+  closest() {
+    return this;
   }
 }
 
@@ -563,6 +585,96 @@ function invitations() {
   };
   return { wire, buffers, terms, client };
 }
+
+describe("resumeRun()", () => {
+  const instance = "12".repeat(32);
+  const membershipId = "34".repeat(16);
+  const run = {
+    kind: "leave",
+    did: space,
+    instance,
+    invitationId: "",
+    needsSecret: false,
+    membershipId,
+    id: "23".repeat(32),
+  } as const;
+
+  /** A person who has asked to leave a space that Home still lists. */
+  function leaving(leaves: boolean, instanceOfSpace = instance) {
+    let runs = [run];
+    let saved = [{ did: space, name: "Garden", membershipId, role: "writer" }];
+    let member = true;
+    const sent: number[] = [];
+    const outcome = (clientEventId: string) => ({
+      kind: "committed",
+      generation: 0n,
+      clientEventId,
+      minted: [],
+      positions: { space: 1n },
+      result: { kind: "withheld" },
+    } as const);
+    const unexpected = () => {
+      throw new Error("Unexpected join");
+    };
+    return {
+      sent,
+      home: {
+        principal: "guest",
+        pending: () => Promise.resolve(runs),
+        spaces: () => Promise.resolve(saved),
+        join: unexpected,
+        record: unexpected,
+        remove(_run: unknown, clientEventId: string) {
+          runs = [];
+          saved = [];
+          return Promise.resolve(outcome(clientEventId));
+        },
+      },
+      target: {
+        principal: "guest",
+        did: space,
+        instance: instanceOfSpace,
+        me: () =>
+          Promise.resolve(
+            member ? { membershipId, role: "writer" } : undefined,
+          ),
+        send(handler: number, _args: Uint8Array, clientEventId: string) {
+          sent.push(handler);
+          member = !leaves;
+          return Promise.resolve(outcome(clientEventId));
+        },
+      },
+    };
+  }
+
+  it("removes a space from Home once the person is no longer a member", async () => {
+    const { home, target, sent } = leaving(true);
+    expect(await resumeRun(home, target, run.id)).toBe("complete");
+    expect(sent).toEqual([spaceVerbs.leave]);
+    expect(await home.spaces()).toEqual([]);
+    // A run that has finished sends nothing more.
+    expect(await resumeRun(home, target, run.id)).toBe("complete");
+    expect(sent).toHaveLength(1);
+  });
+
+  it("keeps a space in Home while the person is still a member", async () => {
+    const { home, target } = leaving(false);
+    await expect(resumeRun(home, target, run.id)).rejects.toThrow(
+      "Leave unconfirmed (committed)",
+    );
+    expect(await home.pending()).toEqual([run]);
+    expect(await home.spaces()).toHaveLength(1);
+  });
+
+  it("sends nothing to another instance than the one the person left", async () => {
+    const { home, target, sent } = leaving(true, "45".repeat(32));
+    await expect(resumeRun(home, target, run.id)).rejects.toThrow(
+      "Target instance unconfirmed",
+    );
+    expect(sent).toEqual([]);
+    expect(await home.spaces()).toHaveLength(1);
+  });
+});
 
 describe("joinRowSpace()", () => {
   const principal = "guest";
@@ -1548,6 +1660,26 @@ describe("identityConnections()", () => {
     expect(opens).toBe(3);
   });
 
+  it("opens again inside a wait for an unavailable server (CONN-11)", async () => {
+    const identity = await linked();
+    const lease = directory(identity);
+    let opens = 0;
+    const pool = identityConnections(
+      () =>
+        ++opens < 3
+          ? Promise.reject(new ServerUnavailable(1))
+          : Promise.resolve(lease),
+      () => false,
+    );
+    const conn = await whenAvailable(
+      () => pool.connect(identity.device.principal),
+      undefined,
+      () => Promise.resolve(),
+    );
+    expect(conn.socket).toBe(lease.socket);
+    expect(opens).toBe(3);
+  });
+
   it("retries failed opens and closes a late welcome after sign-out", async () => {
     const identity = await linked();
     const lease = directory(identity);
@@ -1599,7 +1731,12 @@ describe("Row shell browser", () => {
       "Reconnect",
     ]);
     const waits = run.opened.slice(1).map((time, i) => time - run.opened[i]);
-    expect(waits).toEqual([0, 250, 3000, 1000]);
+    expect(waits).toHaveLength(4);
+    // Each wait is up to half longer at random.
+    for (const [i, least] of [0, 250, 3000, 1000].entries()) {
+      expect(waits[i]).toBeGreaterThanOrEqual(least);
+      expect(waits[i]).toBeLessThanOrEqual(least * 1.5);
+    }
     expect(run.discoveries).toBe(5);
     expect(await run.step()).toBe(false);
   });
@@ -2523,6 +2660,164 @@ describe("Row shell browser", () => {
     expect(reloads).toBe(1);
   });
 
+  it("waits and says so when either session of a new person is unavailable (CONN-11)", async () => {
+    const body = new Control();
+    const restore = installGlobals({
+      document: { body, createElement: () => new Control() },
+    });
+    try {
+      const shown: string[] = [];
+      const waits: (number | undefined)[] = [];
+      const server: Deployment = {
+        base: new URL("https://server.invalid/"),
+        identity: new SigningKey().did,
+        channels: {
+          inUse: false,
+          open: () => Promise.reject(new Error("Unexpected socket")),
+          refresh(ms) {
+            shown.push(body.children.map((c) => c.textContent).join());
+            waits.push(ms);
+            return Promise.resolve();
+          },
+          close() {},
+        },
+      };
+      const root = new SigningKey();
+      const conn = {
+        socket: { close() {} },
+        welcome: { offers: [] },
+        driver: { resolve: () => Promise.resolve({ kind: "notFound" }) },
+      } as unknown as DeviceConnection;
+      const log: string[] = [];
+      const refusing = <T>(name: string, value: T) => {
+        let refused = false;
+        return () => {
+          log.push(name);
+          refused = !refused;
+          return refused
+            ? Promise.reject(new ServerUnavailable(1000))
+            : Promise.resolve(value);
+        };
+      };
+      const candidate = { principal: root.did } as unknown as DeviceIdentity;
+      const opened = await openEnrolledConnection(
+        server,
+        root,
+        candidate,
+        false,
+        {
+          connect: refusing("connect", conn),
+          establish: refusing("establish", undefined),
+        },
+      );
+      expect(opened).toBe(conn);
+      expect(log).toEqual([
+        "connect",
+        "connect",
+        "establish",
+        "establish",
+        "connect",
+        "connect",
+      ]);
+      expect(waits.every((ms) => ms! >= 1000 && ms! <= 1500)).toBe(true);
+      expect(shown).toEqual(
+        Array(3).fill("The server is busy. Trying again…"),
+      );
+      expect(body.children).toEqual([]);
+    } finally {
+      restore();
+    }
+  });
+
+  for (const end of ["opens", "refuses", "is no longer wanted"]) {
+    it(`takes the notice away when a wait ${end}, and keeps it on a page that is drawn again (CONN-11)`, async () => {
+      const body = new Control();
+      const restore = installGlobals({
+        document: { body, createElement: () => new Control() },
+      });
+      try {
+        const shown: string[] = [];
+        let attempts = 0;
+        const waiting = openWithNotice(
+          {
+            base: new URL("https://server.invalid/"),
+            identity: new SigningKey().did,
+            channels: {
+              inUse: false,
+              open: () => Promise.reject(new Error("Unexpected socket")),
+              refresh() {
+                shown.push(body.children.map((c) => c.textContent).join());
+                // The page is drawn again before the next attempt.
+                body.replaceChildren();
+                return Promise.resolve();
+              },
+              close() {},
+            },
+          },
+          () => {
+            if (++attempts < 3) return Promise.reject(new ServerUnavailable(1));
+            return end === "opens" ? Promise.resolve("opened") : Promise.reject(
+              end === "refuses"
+                ? new Error("authentication")
+                : new ServerUnavailable(1),
+            );
+          },
+          () => end !== "is no longer wanted" || attempts < 3,
+        );
+        if (end === "opens") expect(await waiting).toBe("opened");
+        else {
+          await expect(waiting).rejects.toThrow(
+            end === "refuses" ? "authentication" : "Server unavailable",
+          );
+        }
+        expect(attempts).toBe(3);
+        expect(shown).toEqual(
+          Array(2).fill("The server is busy. Trying again…"),
+        );
+        expect(body.children).toEqual([]);
+      } finally {
+        restore();
+      }
+    });
+  }
+
+  it("reads the server's address again only while the page has no session", async () => {
+    const body = new Control();
+    const restore = installGlobals({
+      document: { body, createElement: () => new Control() },
+    });
+    try {
+      for (const inUse of [true, false]) {
+        let refreshes = 0;
+        let attempts = 0;
+        const opened = await openWithNotice(
+          {
+            base: new URL("https://server.invalid/"),
+            identity: new SigningKey().did,
+            channels: {
+              inUse,
+              open: () => Promise.reject(new Error("Unexpected socket")),
+              refresh() {
+                refreshes++;
+                return Promise.resolve();
+              },
+              close() {},
+            },
+          },
+          () =>
+            attempts++
+              ? Promise.resolve("opened")
+              : Promise.reject(new ServerUnavailable(1)),
+        );
+        expect(opened).toBe("opened");
+        expect(attempts).toBe(2);
+        expect(refreshes).toBe(inUse ? 0 : 1);
+      }
+    } finally {
+      restore();
+    }
+  });
+
   it("handles monolithic and distributed enrollment fallback in openEnrolledConnection", async () => {
     const root = new SigningKey();
     const server: Deployment = {
@@ -2807,6 +3102,7 @@ describe("Row shell browser", () => {
           base: new URL("https://server.invalid/"),
           identity: new SigningKey().did,
           channels: {
+            inUse: false,
             open() {
               opened++;
               opening.resolve();
@@ -2877,6 +3173,98 @@ describe("Row shell browser", () => {
       }
     });
   }
+
+  it("cancels a request for the person's key when the page is drawn again", async () => {
+    const body = new DialogControl();
+    let changed = () => {};
+    const restore = installGlobals({
+      MutationObserver: class {
+        constructor(callback: () => void) {
+          changed = callback;
+        }
+        observe() {}
+        disconnect() {}
+      },
+      document: { body, createElement: () => new DialogControl() },
+    });
+    try {
+      let answered = false;
+      const answer = expect(promptRoot()).rejects
+        .toThrow("Authorization canceled").finally(() => answered = true);
+      const [dialog] = body.children;
+      expect(dialog.open).toBe(true);
+      // Another change of the page leaves the request as it is.
+      body.append(new DialogControl());
+      changed();
+      await new Promise((resolve) => setTimeout(resolve));
+      expect([dialog.open, answered]).toEqual([true, false]);
+
+      body.replaceChildren();
+      changed();
+      await answer;
+      expect(dialog.open).toBe(false);
+    } finally {
+      restore();
+    }
+  });
+
+  it("asks again after a wrong key file or recovery phrase, and accepts the right phrase", async () => {
+    const body = new DialogControl();
+    const input = new DialogControl();
+    const restore = installGlobals({
+      MutationObserver: class {
+        observe() {}
+        disconnect() {}
+      },
+      document: {
+        body,
+        createElement: (tag: string) =>
+          tag === "textarea" ? input : new DialogControl(),
+      },
+    });
+    try {
+      let answered = false;
+      const answer = promptRoot().finally(() => answered = true);
+      const [dialog] = body.children;
+      const text = () => dialog.children.map((c) => c.textContent);
+      const press = (label: string) =>
+        dialog.children.find((c) => c.onclick && c.textContent === label)!
+          .onclick!({ isTrusted: true });
+      expect(text()).toContain("Verify your identity");
+      expect(text()).not.toContain("Create New Identity");
+
+      const label = dialog.children.find((c) =>
+        c.textContent === "Import Key File"
+      )!;
+      const file = label.children[0] as DialogControl;
+      file.files = [new File([new Uint8Array(31)], "identity.key")];
+      await file.onchange!();
+      expect(text()).toContain("Choose a 32-byte identity key file.");
+
+      press("Use Passphrase");
+      expect(text()).not.toContain("Choose a 32-byte identity key file.");
+      const { phrase, did } = generateRecoveryPhrase();
+      const refusal = "Enter all 24 recovery words.";
+      expect(text()).not.toContain(refusal);
+      input.value = phrase.split(" ").slice(1).join(" ");
+      press("Sign in with passphrase");
+      await new Promise((resolve) => setTimeout(resolve));
+      expect(text()).toContain(refusal);
+      expect([dialog.open, answered]).toEqual([true, false]);
+
+      press("Back");
+      expect(text()).toContain("Verify your identity");
+      expect(input.value).toBe("");
+
+      press("Use Passphrase");
+      input.value = phrase;
+      press("Sign in with passphrase");
+      expect((await answer).did).toBe(did);
+      expect([dialog.open, input.value]).toEqual([false, ""]);
+    } finally {
+      restore();
+    }
+  });
 
   it("overwrites the key of a link that arrives in a frame", () => {
     const seed = new Uint8Array(32).fill(3);
