@@ -133,6 +133,11 @@ export class FrameReader {
     return session === undefined ? {} : { session };
   }
 
+  /** Whether the cursor is at the end of the frame. */
+  get done(): boolean {
+    return this.#offset === this.#bytes.length;
+  }
+
   /** Returns the rest of the frame. */
   rest(): Bytes {
     return this.bytes(this.#bytes.length - this.#offset);
@@ -140,7 +145,7 @@ export class FrameReader {
 
   /** Requires that the frame end at the current cursor. */
   end(): void {
-    if (this.#offset !== this.#bytes.length) {
+    if (!this.done) {
       throw new TypeError("Trailing frame bytes");
     }
   }
@@ -307,6 +312,28 @@ export function readEnvelope(bytes: Bytes) {
   const body = frame.blob();
   frame.end();
   return { kind, body };
+}
+
+/**
+ * Returns a copy of `frame` with other contents in one of its byte fields.
+ *
+ * @param field The field's contents, as the view of `frame` that a
+ *   `FrameReader` returned.
+ */
+export function replaceField(frame: Bytes, field: Bytes, value: Bytes): Bytes {
+  const start = field.byteOffset - frame.byteOffset;
+  const writer = new FrameWriter("payload");
+  writer.bytes(frame.subarray(0, start - 4));
+  writer.blob(value);
+  writer.bytes(frame.subarray(start + field.length));
+  const bytes = writer.finish();
+  const bodyStart = header.length + 5;
+  new DataView(bytes.buffer).setUint32(
+    header.length + 1,
+    bytes.length - bodyStart,
+    true,
+  );
+  return bytes;
 }
 
 /** Local delivery metadata. Only the transport can mark a received baseline. */

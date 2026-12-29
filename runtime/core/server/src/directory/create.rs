@@ -137,14 +137,12 @@ pub(super) enum Registration {
 pub(super) struct Live {
     pub stages: BTreeMap<SpaceId, space_instance::following::Stage>,
     pub consumers: Vec<super::follow::Subscription>,
-    /// The revision of each lineage whose source was last looked at.
-    pub compared: BTreeMap<LineageId, u64>,
     pub engine: Option<super::engine::Engine>,
     pub core: SpaceInstance,
-    /// In a box, because each step of an evaluation moves this value.
+    // The large parts are in boxes, because each step of an evaluation moves this
+    // value.
     pub application: Box<super::application::Worker>,
-
-    pub reader: std::cell::RefCell<commonfabric_core_store::binding::Reader>,
+    pub reader: Box<std::cell::RefCell<commonfabric_core_store::binding::Reader>>,
     pub instance: SpaceId,
     pub generation: u64,
     pub journal_gap_gen: u64,
@@ -199,12 +197,11 @@ impl Live {
             core,
             application: Box::new(application),
 
-            reader: std::cell::RefCell::new(reader),
+            reader: Box::new(std::cell::RefCell::new(reader)),
             instance,
             generation,
             journal_gap_gen: 0,
             stages: Default::default(),
-            compared: Default::default(),
             consumers: vec![],
             engine: None,
             position: 1,
@@ -307,7 +304,16 @@ impl SpaceSlot {
         let live = self.live.take().expect("live directory entry");
         let directory = live.application.directory.clone();
         let id = live.core.space_id();
-        match apply(*live) {
+        // Any publication can end a subscription. Send the departed
+        // editors' carets after that turn has released its subscriber locks.
+        let updated = apply(*live).and_then(|live| {
+            if !live.core.deleted() && live.owes_carets() {
+                live.send_carets()
+            } else {
+                Ok(live)
+            }
+        });
+        match updated {
             Ok(mut live) => {
                 if let Some(engine) = &mut live.engine {
                     engine.queue_missing_requests(&mut live.application);
@@ -987,7 +993,7 @@ pub(crate) struct Shared {
     #[cfg(test)]
     pub(super) collected: tokio::sync::Notify,
     /// The timers for events that a read caused, with the sessions that wait.
-    pub(super) held_reads: Mutex<BTreeMap<super::routing::HeldRead, std::sync::Weak<super::Peer>>>,
+    pub(super) held_reads: Mutex<BTreeMap<super::routing::HeldRead, super::routing::ReadTimer>>,
     pub(super) homes: crate::exec_core::roots::Homes,
     pub(super) heads: Arc<crate::exec_core::HeadTable>,
     pub(super) cold: Mutex<super::catchup::Mounted>,
@@ -1003,6 +1009,8 @@ pub(crate) struct Shared {
     pub(super) hold_fences: std::sync::atomic::AtomicBool,
     #[cfg(test)]
     pub(super) issue_busy: tokio::sync::Notify,
+    #[cfg(test)]
+    pub(super) rounds: Mutex<Option<Arc<super::routing::TestRounds>>>,
     /// How many refreshes of each space for a source have started. The gate
     /// can still refuse one of them.
     #[cfg(test)]
@@ -1035,7 +1043,12 @@ pub(crate) struct Shared {
     pub(super) followed: Mutex<BTreeMap<SpaceId, tokio_util::sync::DropGuard>>,
     /// The peer streams that read each space.
     pub(crate) commits: Arc<crate::peer_protocol::commits::Commits>,
-    pub(super) authority: std::sync::RwLock<()>,
+    /// Orders a withdrawal ahead of a returning reader while the withdrawal
+    /// waits for earlier uses of a delegation.
+    pub(super) withdrawal: Mutex<()>,
+    /// Changes with each withdrawal so that a check made without this lock
+    /// can tell whether it still holds.
+    pub(super) authority: std::sync::RwLock<u64>,
     pub(super) effects: Arc<Effects>,
     pub(super) stop: tokio_util::sync::CancellationToken,
     pub(super) tasks: tokio_util::task::TaskTracker,
@@ -1351,6 +1364,8 @@ impl Directory {
             #[cfg(test)]
             issue_busy: Default::default(),
             #[cfg(test)]
+            rounds: Default::default(),
+            #[cfg(test)]
             refreshes: Default::default(),
             #[cfg(test)]
             completed_rules: Default::default(),
@@ -1363,6 +1378,7 @@ impl Directory {
             commits: Default::default(),
             columns: Default::default(),
             plans: Default::default(),
+            withdrawal: Default::default(),
             authority: Default::default(),
             effects,
             stop: Default::default(),
@@ -1538,7 +1554,7 @@ fn reconcile(
                 super::restore::transfer_engine_intent(live.core.store(), id, catalog)?;
                 // The server can have stopped after the last commit and before
                 // the catalog had the rules in other spaces that it evaluates.
-                // The session that made the commit has ended.
+                // Who made the commit is not known any more.
                 let head = live.core.store().read(|s| s.image_positions())?;
                 let cut = (head.generation, head.space_position);
                 let writer = super::routing::RuleWriter::ended(PrincipalId(owner));
@@ -1901,6 +1917,9 @@ impl SpaceSlot {
         store.install_origins()?;
         let mut application = super::application::Worker::new(&mut store, policy)?;
         application.effects = effects.clone();
+        effects
+            .rates()
+            .restore(id, &store, crate::lifecycle::now())?;
         // A space that has never sent a request opens without this work.
         if requests {
             let dispatcher = OutboxDispatcher::open(store, effects.specs().clone())?;
@@ -1975,7 +1994,19 @@ impl SpaceSlot {
         })
     }
 
+    /// Opens the space if it is closed, which also runs the rules that wait
+    /// there. A view of another space can need it, and that view's reader can
+    /// leave.
     pub(super) fn wake_for(
+        &mut self,
+        directory: &Shared,
+        id: SpaceId,
+        inputs: Option<&BTreeSet<SpaceId>>,
+    ) -> HostResult<()> {
+        commonfabric_core_store::binding::work_to_end(|| self.wake_fully(directory, id, inputs))
+    }
+
+    fn wake_fully(
         &mut self,
         directory: &Shared,
         id: SpaceId,
@@ -3630,4 +3661,13 @@ fn a_removal_of_an_unfinished_creation_can_stop_after_every_file() -> HostResult
         assert!(!data.exists());
     }
     Ok(())
+}
+
+/// The functions that evaluate take a space and return it, and call each other.
+/// Each call keeps room on the stack for several copies. The size differs between
+/// platforms. With 6,176 bytes, tests reached the end of a test thread's stack.
+#[test]
+fn a_space_that_each_step_moves_is_small() {
+    let size = size_of::<Live>();
+    assert!(size <= 2560, "{size}");
 }

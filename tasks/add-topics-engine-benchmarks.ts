@@ -52,7 +52,7 @@ const charts: Chart[] = [
     figure: { operation: "durable_create_and_window" },
   },
   {
-    name: "edit 100 topics in one batch and read the activity list",
+    name: "save 100 topic edits in one batch and read the activity list",
     figure: { operation: "durable_100_event_batch_and_window" },
   },
   ...[20, 200, 2000].map((topics) => ({

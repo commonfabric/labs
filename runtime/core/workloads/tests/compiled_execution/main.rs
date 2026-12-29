@@ -975,6 +975,7 @@ impl render::Snapshot for Snapshot<'_> {
         &self,
         key: &render::ChildKey,
         _: &PlanTable<InputId, Datum>,
+        _: &mut commonfabric_core_kernel::LabelDictionary,
     ) -> Result<render::ChildSnapshot<'_>, Refusal> {
         let (target, instance) = match key {
             render::ChildKey::Member { instance, .. } => {
@@ -1008,6 +1009,7 @@ impl render::Snapshot for Snapshot<'_> {
             .find(|(p, _)| p.verified().hash() == *hash)
             .ok_or(Refusal::Missing)?;
         Ok(render::ChildSnapshot {
+            confirmed: None,
             installed,
             view: *view,
             world: match key {
@@ -1025,6 +1027,7 @@ impl render::Snapshot for Snapshot<'_> {
         &self,
         _: &commonfabric_core_exec::subs::Subscription,
         _: Option<&commonfabric_core_exec::eval::OutputRow>,
+        _: InputId,
         binding: &Binding,
     ) -> Result<Datum, Refusal> {
         let Binding::Collection { relation } = binding else {
@@ -1180,14 +1183,13 @@ fn fabrichat_routes_thread_input_and_keeps_both_drafts_private() {
             _ => None,
         })
         .unwrap();
-    let gesture = commonfabric_core_exec::client::Gesture {
-        instance: render::InstanceRef::Explicit(instance),
-        binding: 0,
-        event_type: "cf-input".into(),
-        handles: Default::default(),
-        payload: Default::default(),
-    };
-    let (_, binding, _) = tree.event(&editor, &gesture).unwrap();
+    let (_, mounted, template, _) = tree
+        .mounted(&render::InstanceRef::Explicit(instance))
+        .unwrap();
+    assert_eq!(mounted, hash);
+    let template = &editor.executable().templates[&template];
+    let (name, binding) = render::event_binding(&template.root, &mut 0).unwrap();
+    assert_eq!(*name, "cf-input".into());
     let EventBindingTarget::Handler { handler } = binding.target else {
         panic!()
     };
@@ -3464,6 +3466,7 @@ export const Note=pattern((s:PatternState<State>)=>({[UI]:<cf-code-editor $value
             evidence: None,
             admitted_at_ms: 0,
             random_seed: [0; 32],
+            provenance: None,
         })
         .collect();
     let report = seq

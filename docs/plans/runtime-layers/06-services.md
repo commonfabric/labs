@@ -36,9 +36,12 @@ data has no clause for its space yet. The request label must also have no confid
 release rules to an `everyone` service awaits the ruling in specs#166. Plan 2,
 change 2 removes the condition on the space.
 
-**Requests count for each person**, in memory: `max_requests` for a service and
-`maxRequests` for a call. A visitor without an entry in the member list counts
-as one person with all other visitors of the space.
+**The server keeps rates per person in memory.** `max_requests` limits requests
+to a service and `maxRequests` limits requests at one site in a pattern
+instance. Visitors outside the member list of a space count as one person.
+The daily limits on paid requests apply to the whole space. The server stores
+the counts after each commit and reads them on restart. A stop between those
+writes can lose the count for that commit.
 
 **A press still needs the role `writer`** to send a request
 (`Senders::admits`), wherever its answer is written.

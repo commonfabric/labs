@@ -482,6 +482,7 @@ async fn a_history_fork_after_the_last_unsubscribe_keeps_the_directory_session()
             session_values: vec![],
             owning_row: None,
             dependencies: vec![],
+            statement: vec![],
         }),
     ] {
         browser
@@ -540,6 +541,7 @@ async fn signed_export_and_handler_with_the_same_number_on_one_mount() {
                     dependencies: vec![],
                     after_burst_id: None,
                     sealed_burst: None,
+                    statement: vec![],
                 })),
             }),
             signature: vec![],
@@ -937,8 +939,11 @@ export const Inbox = pattern((s: PatternState<State>) => ({
         let space = installed::id(7).to_vec();
         let (tab, first) =
             socket::subscription(reader, space, instance.to_vec(), false, view).await;
-        assert!(contains(&first.rows, &format!("{rows} rows")));
-        tabs.push(tab);
+        let mut core = Core::default();
+        let first = ServerMessage::First(first).encode().unwrap();
+        let painted = socket::paint(&mut core, &first);
+        assert!(contains(&painted, &format!("{rows} rows")));
+        tabs.push((tab, core));
     }
     let [added, more] = [1, 2].map(|n| format!("{} rows", rows + n));
     for (id, name, shown) in [
@@ -947,13 +952,15 @@ export const Inbox = pattern((s: PatternState<State>) => ({
         (11, "add", more.as_str()),
         (12, "change", "Row changed changed"),
     ] {
-        let mut press = socket::browser_event(&tabs[0], 7, hash, &[id; 32]);
+        let mut press = socket::browser_event(&tabs[0].0, 7, hash, &[id; 32]);
         press.handler = HandlerId(lock.handlers.active[&format!("entry#{name}")]);
         press.arguments.clear();
-        send(&mut tabs[0], &press).await;
-        for (page, tab) in tabs.iter_mut().enumerate() {
+        send(&mut tabs[0].0, &press).await;
+        for (page, (tab, core)) in tabs.iter_mut().enumerate() {
             let frame = expect_frame(tab, &[1], (page == 0).then_some(id)).await;
-            assert!(contains(&frame.deltas[0].delta, shown), "{name}: {frame:?}");
+            let message = ServerMessage::Frame(frame).encode().unwrap();
+            let painted = socket::paint(core, &message);
+            assert!(contains(&painted, shown), "{name} on page {page}: {shown}");
         }
     }
     drop(tabs);
@@ -1880,6 +1887,36 @@ async fn an_instance_whose_list_got_another_index_is_refused() {
     expect_other_tables(&create_after_an_edit(&ranked, &sorted).await);
 }
 
+/// The creator's plan declares the index too, so the save builds it.
+#[tokio::test]
+async fn an_instance_can_order_the_list_of_its_creator_in_another_way() {
+    let shares = NOTES
+        .replace(
+            r#"type NoteInput = { title: Default<string, "Note"> };"#,
+            r#"interface Mark { name: string; rank: number }
+type NoteInput = { title: Default<string, "Note">; marks: Mark[] };"#,
+        )
+        .replace(
+            "<p>{s.title}</p>\n",
+            "<p>{s.title}{s.marks.map(mark => <i>{mark.name}</i>)}</p>\n",
+        )
+        .replace("marks: Default<{ name: string }[], []>", "marks: Mark[]")
+        .replace(
+            r#"const make = handler<void, Pick<Board, "topics">>"#,
+            r#"const make = handler<void, Pick<Board, "topics" | "marks">>"#,
+        )
+        .replace(
+            r#"Note({ title: "New" })"#,
+            r#"Note({ title: "New", marks: s.marks })"#,
+        );
+    let sorted = shares.replace(
+        "{s.title}{s.marks.map(",
+        "{s.title}{s.marks.toSorted((a, b) => b.rank - a.rank).slice(0, 5).map(",
+    );
+    let second = create_after_an_edit(&shares, &sorted).await;
+    assert!(matches!(second, Outcome::Committed { .. }), "{second:?}");
+}
+
 #[tokio::test]
 async fn an_instance_can_bring_another_table() {
     let edited = NOTES
@@ -2503,6 +2540,132 @@ export const Note = pattern((s: PatternState<Shared>) => ({
     }
 }
 
+// PLAN-101 and STORE-73. The page and its cards keep their rows in one table.
+// Each finds rows by a field of its own and shows the list in its own order.
+// The list is long, so a view whose index lacked a row would not show it.
+#[tokio::test]
+async fn patterns_that_read_a_shared_list_in_different_ways_both_write_it() {
+    use commonfabric_core_store::schema::Value;
+    let source = notes_with(
+        r#"interface Shown { total: number }
+interface Entry { text: string; kind: string; rank: number }
+type Shared = { title: Default<string, "Note">; entries: Entry[] };
+const append = handler<void, Pick<Shared, "entries">>((_, s) => {
+  if (s.entries.some(entry => entry.rank === 2)) return;
+  s.entries.push({ text: "child", kind: "all", rank: 2 });
+});
+export const Note = pattern((s: PatternState<Shared>) => ({
+  append: append(s),
+  total: s.entries.length,
+  texts: s.entries.filter(entry => entry.kind === "all").toSorted((a, b) => a.rank - b.rank).slice(0, 3).map(entry => ({ text: entry.text })),
+  [UI]: <p>{s.title}</p>
+}));"#,
+        r#"  const piece: InstanceRef<Shown> = Note({ title: "New", entries: s.shared });
+  s.topics.push({ name: "shares", piece });
+"#,
+    )
+    .replace("interface Shown {}\n", "")
+    .replace("  draft: PerSession", "  shared: Entry[];\n  draft: PerSession")
+    .replace(r#""topics" | "marks""#, r#""topics" | "shared""#)
+    .replace(
+        r#""title">>((_, s) => { s.title = "Closed"; });"#,
+        r#""topics">>((_, s) => {
+  const piece: InstanceRef<Shown> = Note({ title: "New", entries: [{ text: "own", kind: "all", rank: 9 }] });
+  s.topics.push({ name: "keeps", piece });
+});"#,
+    )
+    .replace(
+        r#""count" | "topics">>((_, s) => {"#,
+        r#""count" | "shared">>((_, s) => {
+  for (let i = 0; i < 500; i++) {
+    const rank = s.count * 500 + i;
+    s.shared.push({ text: `entry ${rank}.`, kind: "all", rank });
+  }"#,
+    )
+    .replace(
+        r#""count">>((_, s) => { s.count = s.count + 10; });"#,
+        r#""shared">>((_, s) => {
+  for (const entry of s.shared.filter(entry => entry.text === "entry 700.")) entry.rank = 5000;
+});"#,
+    )
+    .replace(
+        "  count: s.count,\n",
+        r#"  last: s.shared.filter(entry => entry.kind === "all").toSorted((a, b) => b.rank - a.rank).slice(0, 3).map(entry => ({ text: entry.text })),
+"#,
+    );
+    let (dir, hash, lock) = seed_pattern(&source);
+    let child = PlanHash(compile_board(&source).links[0].plan_hash);
+    let (addr, stop, task) = installed::serve(dir.path()).await;
+    save(addr, &lock, 1, &source).await;
+    let view = lock.views.active["entry#Topics.[UI]"];
+    let (mut author, _) = socket::connect_view(addr, 7, hash, 1, false, view).await;
+    let presses = ["add", "make", "close", "add", "add", "add", "bump"];
+    for (id, handler) in (1..).zip(presses) {
+        let event = click(&author, hash, &lock, handler, id);
+        let outcome = settle(&mut author, &event).await;
+        assert!(
+            matches!(outcome, Outcome::Committed { .. }),
+            "{handler}: {outcome:?}"
+        );
+    }
+    drop(author);
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+    let (columns, topics) = stored_rows(dir.path(), &lock, "piece");
+    let (name, piece) = (columns["name"], columns["piece"]);
+    let card = |kind: &str| {
+        let topic = topics
+            .iter()
+            .find(|topic| topic.fields[&name] == Value::Text(kind.into()))
+            .unwrap();
+        let Value::Ref(instance) = topic.fields[&piece] else {
+            panic!("{topic:?}")
+        };
+        instance
+    };
+
+    // Each view is read again after a restart, from the stored indexes.
+    let (addr, stop, task) = installed::serve(dir.path()).await;
+    let texts = lock.views.active["entry#Note.texts"];
+    let last = lock.views.active["entry#Topics.last"];
+    let space = installed::id(7);
+    let shown = async |instance: [u8; 32], view: u32| {
+        let (page, _) = socket::open_engine(format!("ws://{addr}/ws"), 1).await;
+        socket::subscription(page, space.to_vec(), instance.to_vec(), false, view).await
+    };
+    let expect = |first: &FirstMessage, expected: &[&str]| {
+        for text in expected {
+            assert!(contains(&first.rows, text), "{text}: {first:?}");
+        }
+        let entry: Vec<_> = "entry ".encode_utf16().flat_map(u16::to_le_bytes).collect();
+        let entries = first
+            .rows
+            .windows(entry.len())
+            .filter(|part| *part == entry);
+        let all = expected.iter().filter(|text| text.starts_with("entry "));
+        assert_eq!(entries.count(), all.count(), "{first:?}");
+    };
+    let (_, first) = shown(card("shares"), texts).await;
+    expect(&first, &["entry 0.", "entry 1.", "entry 2."]);
+    let (_, first) = socket::connect_view(addr, 7, hash, 1, false, last).await;
+    expect(&first, &["entry 700.", "entry 1999.", "entry 1998."]);
+    let (mut page, first) = shown(card("keeps"), texts).await;
+    expect(&first, &["own"]);
+    let mut append = click(&page, child, &lock, "append", 20);
+    append.handler = HandlerId(lock.exports.active["verb:entry#Note.append"]);
+    // The second press finds the row that the first one wrote.
+    for id in [20, 21] {
+        append.id = vec![id; 32];
+        let outcome = settle(&mut page, &append).await;
+        assert!(matches!(outcome, Outcome::Committed { .. }), "{outcome:?}");
+    }
+    let (_, first) = shown(card("keeps"), texts).await;
+    expect(&first, &["child", "own"]);
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+    assert_eq!(stored(dir.path(), &lock, "rank").len(), 2002);
+}
+
 #[tokio::test]
 async fn a_button_starts_an_event_that_a_pattern_sends_once() {
     let source = NOTES
@@ -2567,6 +2730,7 @@ async fn an_event_is_never_earlier_than_the_last_commit() {
         evidence: None,
         admitted_at_ms: ahead * 1000,
         random_seed: [0; 32],
+        provenance: None,
     };
     Sequencer::open(&mut store, BatchLimits::default())
         .unwrap()
@@ -3071,6 +3235,8 @@ fn labeled_shelves() -> String {
         (
             "const tellFirst =",
             r#"const look = handler<void, Pick<Board, "open" | "marks">>((_, s) => {
+  // It can read the instance, and does so only after many presses.
+  if (s.marks.length > 99 && s.open !== undefined) s.marks.push({ mark: s.open.label });
   s.marks.push({ mark: s.open === undefined ? "None" : "Open" });
 });
 const forget = handler<void, Pick<Board, "shelf" | "shelves">>((_, s) => {
@@ -3131,6 +3297,51 @@ async fn a_button_reads_the_instance_that_its_page_holds() {
     assert_eq!(marks, [text.clone(), text]);
 }
 
+/// A tab can also keep a verb that it was given.
+#[tokio::test]
+async fn a_button_acts_beside_a_verb_that_its_page_keeps() {
+    use commonfabric_core_exec::Reference;
+    use commonfabric_core_ir::identity::Id;
+    let mut source = labeled_shelves();
+    for (from, to) in [
+        (
+            "  presses: PerSession<Default<number, 0>>;",
+            "  act?: PerSession<Verb<{ by: number }>>;\n  presses: PerSession<Default<number, 0>>;",
+        ),
+        (
+            "const forget =",
+            r#"const acts = handler<void, Pick<Board, "act" | "marks">>((_, s) => {
+  s.marks.push({ mark: s.act === undefined ? "None" : "Act" });
+});
+const forget ="#,
+        ),
+        (
+            "<button onClick={look(s)}>Look</button>",
+            "<button onClick={look(s)}>Look</button><button onClick={acts(s)}>Act</button>",
+        ),
+    ] {
+        assert_eq!(source.matches(from).count(), 1, "{from}");
+        source = source.replace(from, to);
+    }
+    let shelves = Shelves::new(&source).await;
+    let (addr, stop, task) = installed::serve(shelves.dir.path()).await;
+    let mut page = shelves.page(addr, 1).await;
+    let mut press = shelves.press(&page, "entry#acts", 1);
+    // The server accepts only an identifier that it sent to the page.
+    let act = Value::Reference(Reference::Handle(Id::from_bytes(shelves.shelf)));
+    shelves.with_session(&mut press, 1, "act", act);
+    let outcome = settle(&mut page, &press).await;
+    drop(page);
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+    assert!(matches!(outcome, Outcome::Committed { .. }), "{outcome:?}");
+    let marks = stored(shelves.dir.path(), &shelves.lock, "mark");
+    assert_eq!(
+        marks,
+        [commonfabric_core_store::schema::Value::text(&"Act".into())]
+    );
+}
+
 /// Only a read of the instance is refused, with the same answer whether the
 /// person may not read the instance, it was removed, or it never existed.
 #[tokio::test]
@@ -3145,8 +3356,25 @@ async fn a_button_does_not_read_an_instance_that_is_closed_to_the_person() {
     };
     use commonfabric_core_store::labels::LabelStore;
 
+    let source = labeled_shelves()
+        .replace("type PerUser,", "type PerUser, type Confidential, type CurrentPrincipal,")
+        .replace("type Board = {", r#"type Own = readonly [{ type: "https://commonfabric.org/cfc/atom/User"; subject: CurrentPrincipal }];
+type Board = {
+  secret: PerUser<Confidential<Default<string, "">, Own>>;"#)
+        .replace("const forget =", r#"const read = handler<void, Pick<Board, "open" | "secret">>((_, s) => {
+  const shelf = s.open;
+  if (shelf !== undefined) s.secret = shelf.label;
+});
+const remember = handler<void, Pick<Board, "open" | "shelves">>((_, s) => {
+  const shelf = s.open;
+  if (shelf !== undefined) s.shelves.push({ name: "Again", kept: shelf });
+});
+const forget ="#)
+        .replace("<button onClick={look(s)}>", r#"<button onClick={read(s)}>Read</button>
+      <button onClick={remember(s)}>Remember</button>
+      <button onClick={look(s)}>"#);
     for removed in [false, true] {
-        let shelves = Shelves::new(&labeled_shelves()).await;
+        let shelves = Shelves::new(&source).await;
         let mut store = Store::open(installed::path(shelves.dir.path(), 7)).unwrap();
         let reserved = space_instance(&store).unwrap();
         if !removed {
@@ -3168,8 +3396,8 @@ async fn a_button_does_not_read_an_instance_that_is_closed_to_the_person() {
         let (addr, stop, task) = installed::serve(shelves.dir.path()).await;
         // The page can only name an instance that the server showed to it.
         let mut page = shelves.page(addr, 2).await;
+        let mut owner = shelves.page(addr, 1).await;
         if removed {
-            let mut owner = shelves.page(addr, 1).await;
             let forget = shelves.press(&owner, "entry#forget", 80);
             settle(&mut owner, &forget).await;
             let shelf = call::Value::Bytes(shelves.shelf.to_vec());
@@ -3185,6 +3413,7 @@ async fn a_button_does_not_read_an_instance_that_is_closed_to_the_person() {
                 session_values: vec![],
                 owning_row: None,
                 dependencies: vec![],
+                statement: vec![],
             });
             owner
                 .send(Message::Binary(remove.encode().unwrap().into()))
@@ -3196,11 +3425,31 @@ async fn a_button_does_not_read_an_instance_that_is_closed_to_the_person() {
                 if matches!(frame.outcomes[0].kind, Outcome::Committed { .. })),
                 "{reply:?}"
             );
+        } else {
+            // The owner can read the title into a private field. Even without
+            // reading the title, the reference cannot go into a public list.
+            let read =
+                press_with_open(&shelves, &mut owner, ("entry#read", 82), 1, shelves.shelf).await;
+            assert!(matches!(read, Outcome::Committed { .. }), "{read:?}");
+            let public = press_with_open(
+                &shelves,
+                &mut owner,
+                ("entry#remember", 83),
+                1,
+                shelves.shelf,
+            )
+            .await;
+            assert!(
+                matches!(&public, Outcome::Refused { reason } if reason.class() == ReasonClass::Policy),
+                "{public:?}"
+            );
         }
+        drop(owner);
         let looked =
             press_with_open(&shelves, &mut page, ("entry#look", 1), 2, shelves.shelf).await;
         let closed =
             press_with_open(&shelves, &mut page, ("entry#tellOpen", 2), 2, shelves.shelf).await;
+        // The page never had this identifier.
         let unknown = press_with_open(&shelves, &mut page, ("entry#tellOpen", 3), 2, [9; 32]).await;
         drop(page);
         stop.send(()).unwrap();
@@ -3212,6 +3461,15 @@ async fn a_button_does_not_read_an_instance_that_is_closed_to_the_person() {
             "{closed:?}"
         );
         assert_eq!(closed, unknown);
+        if !removed {
+            let private = stored(shelves.dir.path(), &shelves.lock, "secret");
+            assert_eq!(
+                private,
+                [commonfabric_core_store::schema::Value::text(
+                    &"Empty".into()
+                )]
+            );
+        }
         let marks = stored(shelves.dir.path(), &shelves.lock, "mark");
         let text = commonfabric_core_store::schema::Value::text(&"Open".into());
         assert_eq!(marks, [text]);

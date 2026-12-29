@@ -321,6 +321,28 @@ declares one.
   read the error could store it, and the error would then outlast the
   interval. At a call site whose budget admits no request, a viewer and a
   rule both read the error.
+- **EFFECT-87.** A space also has a number of requests that it sends in a day to
+  services that cost money: the models, a service whose entry says `paid`, and
+  the harness. A day starts at midnight UTC. There are two numbers, and the
+  operator can change both. One covers the requests that count for people, all of
+  them together. The other one is smaller. It covers the requests of chains that
+  nobody started, so that work which runs while nobody acts never uses up what
+  people need. A chain that no known person began (`NOBODY`) belongs to it.
+  At the number, the same happens as at a rate of EFFECT-29, and the interval is
+  the day: a viewer reads an error that states the number and when the day ends,
+  an event is refused with the bound `daily-calls` ([CALL-29](20-invocation-and-outcomes.md)),
+  and what a rule sends waits for the next day. Nothing is stored for a request
+  that waits, so its lifetime has not begun. The space stores the count, one row
+  for each of the two numbers, after the commit that sends the requests. A server
+  that stops between the two forgets the requests of that commit. A page whose
+  request was over the number only when it was sent is evaluated again and shows
+  the error too. Two kinds of work do not wait: an event that a call from another
+  space sent is refused with the same bound, and an event of a person that a
+  later change of somebody else replaces is refused as VIEW-95 says. A call does
+  not say yet that nobody started its chain, so the called space counts its
+  requests as those of a person. The work of a limited session that has closed
+  counts as work that nobody started. The numbers
+  limit requests and not their price, and a repeated attempt is not counted.
 - **EFFECT-53.** A request that demand triggers is sent for the person who
   reads the value, and it needs no other person: a page keeps its services
   after its creator has left. It counts for this person (EFFECT-29). If a rule

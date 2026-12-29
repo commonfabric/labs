@@ -280,7 +280,7 @@ enum Shown<T> { Value(T), Withheld }
 
   | Bound | Reached when |
   | --- | --- |
-  | `event-bytes` | The arguments and evidence of one event are larger than the log holds for an event, or its session-scope values are larger than the server takes (CLIENT-53). The event is `rejected`, because it cannot be recorded whole |
+  | `event-bytes` | The arguments and evidence of one event are larger than the log holds for an event, or its session-scope values are larger than the server takes (CLIENT-53), or the limits that it states (CLIENT-140) take more than 1 MiB when each value has its own copy. The event is `rejected`, because it cannot be recorded whole |
   | `fuel` | A handler or a read used its fuel |
   | `commit-pages` | The commit of one event would change more pages of the store than one commit may. The commit is undone whole and the event is recorded as refused |
   | `elements` | An array value would hold more elements than a value may |
@@ -289,6 +289,7 @@ enum Shown<T> { Value(T), Withheld }
   | `hops` | The hop count of an event produced by a rule or by another space exceeds the hop bound (SERVER-27) |
   | `call-depth` | A run's calls would nest deeper than a run's calls may ([CORE-73](04-core-execution.md#fuel)) |
   | `value-depth` | A value's records and arrays would nest deeper than a value's may (CORE-72) |
+  | `daily-calls` | The space has sent its number of paid requests for the day (EFFECT-87) |
   | `unsealed-chain` | A session's unsealed `micro` chain would exceed `max_unsealed_frames` or `max_unsealed_bytes` ([CLIENT-115](09-client-and-rendering.md)) before a seal arrives |
   | `batch-pair` | An `event` carrying a `sealed_burst` attachment and its burst together exceed what one empty batch of SERVER-22 admits ([CLIENT-115](09-client-and-rendering.md)). The message is `rejected` before admission without consuming either retry key so the caller seals the burst separately first |
 - **CALL-30.** Each bound of CALL-29 is a constant of the deployment, and

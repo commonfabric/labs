@@ -184,12 +184,12 @@ impl Host for Requests {
         asked: Asked,
         _: &World,
         _: &LabelDictionary,
-    ) -> std::result::Result<(), &'static str> {
+    ) -> std::result::Result<(), std::borrow::Cow<'static, str>> {
         if self.closed.contains(&asked.rule) {
-            return Err("Budget");
+            return Err("Budget".into());
         }
         if let Some(&error) = self.refused.get(&asked.key) {
-            return Err(error);
+            return Err(error.into());
         }
         let mut requests = self.asked.borrow_mut();
         if let Some(request) = requests.get_mut(&asked.key) {
@@ -572,6 +572,7 @@ impl Runner<'_> {
                     evidence: None,
                     admitted_at_ms: self.time,
                     random_seed: id,
+                    provenance: None,
                 };
                 if req.binding.owning_row.is_some()
                     && rules::records_firing(&plan, RelationId(effect.0))
