@@ -143,9 +143,9 @@ pub(crate) fn replay_branch_inputs(
         } else if restored.insert(hash) {
             let data = binding::fetch_blob(source.db(), &hash)?.ok_or(missing)?;
             binding::retain_blob(writer.db(), &hash, &data)?;
-            retain_existing(writer.db(), &hash)?;
+            binding::retain_existing(writer.db(), &hash)?;
         } else {
-            retain_existing(writer.db(), &hash)?;
+            binding::retain_existing(writer.db(), &hash)?;
         }
     }
     let Entry::Event { event, .. } = entry else {
@@ -159,20 +159,6 @@ pub(crate) fn replay_branch_inputs(
         }
     }
     Ok(event.ingress)
-}
-
-/// Acquires another reference without copying a known blob into the journal.
-fn retain_existing(db: &binding::Database, hash: &[u8; 32]) -> binding::Result<()> {
-    if db.execute(
-        "UPDATE blobs SET refs = refs + 1 WHERE hash = ? AND refs < 9223372036854775807",
-        [hash],
-    )? != 1
-    {
-        return Err(binding::Error::Format(
-            "Missing branch blob or reference count overflow",
-        ));
-    }
-    Ok(())
 }
 
 // LIFE-21. A tombstone shadows the base even when the main row reappears.
@@ -365,7 +351,7 @@ impl Branch {
                 binding::steps::advance_ingress(writer.db(), event.ingress)?;
             }
             for hash in entry.blob_hashes()?.into_iter().collect::<BTreeSet<_>>() {
-                retain_existing(writer.db(), &hash)?;
+                binding::retain_existing(writer.db(), &hash)?;
             }
             writer.append_branch(self.id, self.next, &bytes)?;
             binding::steps::Step::ReferencedBranch(

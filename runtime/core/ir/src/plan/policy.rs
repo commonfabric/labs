@@ -401,8 +401,7 @@ impl ExecutablePlan {
             .filter(move |atom| atom.binds(handler))
     }
 
-    /// Returns true if the plan lets only a reviewed press of a person send this
-    /// verb. A deployment can require one for further verbs.
+    /// Whether the verb or a field it can write requires a reviewed press.
     pub fn needs_gesture(&self, verb: &ExportVerb) -> bool {
         let caller = verb.caller_requirements;
         self.interface.reviewed_writers.contains(&verb.handler)
@@ -411,8 +410,8 @@ impl ExecutablePlan {
             || self.field_actions(verb.handler).next().is_some()
     }
 
-    /// Adds bound field writers to the routing index. Export-only verbs use
-    /// their deployment's named review route.
+    /// Adds bound field writers to the routing index. An export alone
+    /// supplies no evidence of a press.
     pub fn bound_field_writers(&self) -> impl Iterator<Item = HandlerId> {
         let named = self
             .policies

@@ -9,6 +9,7 @@ import {
   deriveXi,
   didFromDigest,
   didFromPublicKey,
+  didFromSeed,
   didPeer2,
   HYBRID_SIGNATURE_LENGTH,
   isPrincipalDID,
@@ -55,6 +56,31 @@ describe("principal", () => {
         expect(didFromDigest(parseDid(key.did)!)).toBe(key.did);
       });
     }
+  });
+
+  describe("didFromSeed()", () => {
+    it("returns the identifier of the seed's key and overwrites that key", () => {
+      const seed = firstSeed.slice();
+      const { secretKey } = ml_dsa65.keygen(deriveXi(seed));
+      const cleared: Uint8Array[] = [];
+      const fill = Uint8Array.prototype.fill;
+      Uint8Array.prototype.fill = function (...args) {
+        if (this.length === secretKey.length) {
+          expect(this).toEqual(secretKey);
+          cleared.push(this);
+        }
+        return Reflect.apply(fill, this, args);
+      };
+      let did: string;
+      try {
+        did = didFromSeed(seed);
+      } finally {
+        Uint8Array.prototype.fill = fill;
+      }
+      expect(did).toBe(first.mldsa65Did);
+      expect(seed).toEqual(firstSeed);
+      expect(cleared).toEqual([new Uint8Array(secretKey.length)]);
+    });
   });
 
   describe("each vector signature", () => {
