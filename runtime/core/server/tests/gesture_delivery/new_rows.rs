@@ -109,6 +109,52 @@ async fn a_press_on_a_new_row_reaches_no_other_row() {
     }
 }
 
+/// A control in a new row is pressed before the answer to the press that creates
+/// the row. The signed target of an event has no form for such a row.
+#[tokio::test]
+async fn a_control_in_a_new_row_works_before_the_answer() {
+    let add = r#"if (s.open) put("mine"); else put("late");"#;
+    let source = lines("PerSpace", add).replace(
+        "Mark</button>",
+        "Mark</button><button onClick={close(s)}>End</button>",
+    );
+    for button in ["Mark", "End"] {
+        for list in [List::Kept, List::Closed] {
+            let name = format!("{button} {list:?}");
+            let mut app = Harness::install(compile(&source), &[1, 2]).await;
+            let added = app.submit(1, click("Add"));
+            let pressed = app.submit(1, click(button));
+            let event = pressed.event.as_ref().unwrap();
+            assert_eq!(event.owning_row, None, "{name}");
+            assert_eq!(event.dependencies.len(), 1, "{name}");
+            if list == List::Closed {
+                app.fire(0, click("Close")).await;
+            }
+            app.settle(added).await;
+            let answer = app.settle(pressed).await;
+            let shown = texts(app.view(1), "p");
+            match (button, list) {
+                ("Mark", List::Kept) => assert_eq!(shown, ["mine:struck"], "{name}"),
+                // The server created another row than the page showed.
+                ("Mark", List::Closed) => {
+                    refused(&app, &answer, ReasonClass::Evidence, &name);
+                    assert_eq!(shown, ["late:"], "{name}");
+                }
+                // The handler of this control receives no row.
+                _ => {
+                    assert!(
+                        matches!(answer.outcome, Some(Outcome::Committed { .. })),
+                        "{name}: {:?}",
+                        answer.outcome
+                    );
+                    assert_eq!(texts(app.view(1), "i"), ["closed"], "{name}");
+                }
+            }
+            app.shutdown().await;
+        }
+    }
+}
+
 /// The name of a new row does not count the rows before it.
 #[tokio::test]
 async fn a_press_finds_its_row_after_a_skipped_one() {

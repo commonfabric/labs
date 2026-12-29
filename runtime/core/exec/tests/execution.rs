@@ -3379,8 +3379,8 @@ fn predicted_owner_uses_site_and_ordinal_and_only_its_own_answer_refuses_an_even
         let follow = core.submit(click(instance), 2.).unwrap().event.unwrap();
         assert_eq!(follow.dependencies, vec![create.id.clone()]);
         assert_eq!(follow.causes.len(), 1);
-        let (provisional, cause) = follow.causes.iter().next().unwrap();
-        assert_eq!(follow.owning_row, Some(*provisional.as_bytes()));
+        let cause = follow.causes.values().next().unwrap();
+        assert_eq!(follow.owning_row, None);
         assert_eq!(cause.event, create.id);
         let made = &cause.creation;
         assert_eq!((made.site, made.ordinal), (SiteId([3; 32]), 0));
@@ -3449,7 +3449,7 @@ fn a_row_predicted_in_one_second_takes_the_identifier_of_a_commit_in_the_next() 
     let (&predicted, cause) = follow.causes.iter().next().unwrap();
     assert_eq!(cause.event, create.id);
     assert_eq!(predicted.as_bytes()[..5], [0, 0, 0, 0, 1]);
-    assert_eq!(follow.owning_row, Some(*predicted.as_bytes()));
+    assert_eq!(follow.owning_row, None);
 
     let site = SiteId([3; 32]);
     let server = SpaceIdentity::new(&[9; 32]);

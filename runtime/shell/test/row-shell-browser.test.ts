@@ -1649,8 +1649,26 @@ describe("directory instances", { ignore: unavailable }, () => {
     await exerciseInstance(
       new URL("./chosen-row.fixture.tsx", import.meta.url),
       async (page) => {
-        await page.getByRole("button", { name: "Plant" }).click();
+        const plant = page.getByRole("button", { name: "Plant" });
+        await plant.waitFor();
+        let held: (() => void)[] | undefined;
+        await page.routeWebSocket(/\/ws$/, (socket) => {
+          const server = socket.connectToServer();
+          server.onMessage((message) => {
+            const deliver = () => socket.send(message);
+            if (held) held.push(deliver);
+            else deliver();
+          });
+        });
+        await page.reload();
+        await plant.waitFor();
+        // The person chooses the new row before the server answers.
+        held = [];
+        await plant.click();
         await page.getByRole("button", { name: "Choose" }).click();
+        const answers = held;
+        held = undefined;
+        for (const deliver of answers) deliver();
         await page.getByRole("button", { name: "Choose", pressed: true })
           .waitFor();
         await page.getByRole("button", { name: "Water" }).click();

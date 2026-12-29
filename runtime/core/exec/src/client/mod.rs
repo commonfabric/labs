@@ -2391,9 +2391,12 @@ impl BrowserCore {
                         {
                             return verified.templates[&template].view != request.view;
                         }
-                        causes.contains_key(&r.id)
-                            || fields.values().any(|value| names_row(value, r.id))
-                            || world.rows.keys().any(|key| key.id == r.id)
+                        // The signed target holds only identifiers that the
+                        // server created. The arguments and the session values
+                        // name any other row by its cause.
+                        !causes.contains_key(&r.id)
+                            && (fields.values().any(|value| names_row(value, r.id))
+                                || world.rows.keys().any(|key| key.id == r.id))
                     })
                     .map(|r| *r.id.as_bytes())
                 },

@@ -650,6 +650,12 @@ instance of the sub-pattern's template per item.
   entering the window, and through a remount.
 - **CLIENT-39.** An event from an item names the verb and the owning row. Two
   items of one list that bind the same verb send events for different rows.
+  While the owning row has a provisional identifier, an event that needs no
+  review states no owning row, because the signed target holds only
+  identifiers that the server created. The arguments and the session values
+  name the row by its cause (CLIENT-46). If they do not contain the row, the
+  event depends on the event that creates it, and the server does not check
+  that the row exists.
 - **CLIENT-40.** A session draft of an item is a row in the session
   partition, keyed by the site and the owning row. A trusted action's
   bindings in an item belong to that item's row.
