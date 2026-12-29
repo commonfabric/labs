@@ -95,7 +95,11 @@ type ActionView = Pick<
   "send"
 >;
 
-/** Sends actions from the page and its parts through their shared view. */
+/**
+ * Sends actions from the page and its parts through their shared view. Once
+ * the page has `ended`, also because another of its sessions ended, it sends
+ * none, and they wait for the next page.
+ */
 export function sendRowAction(
   bytes: Bytes,
   pattern: ActionView | undefined,
@@ -103,10 +107,11 @@ export function sendRowAction(
     socket: { readyState: number };
     driver: Pick<DeviceConnection["driver"], "invoke">;
   } | undefined,
+  ended: boolean,
 ) {
   // A view that closes hands over its unsent actions. They wait for the next
   // connection.
-  if (connection?.socket.readyState !== WebSocket.OPEN) return false;
+  if (ended || connection?.socket.readyState !== WebSocket.OPEN) return false;
   const event = decodeClientMessage(bytes);
   if (event.kind !== "event") throw new Error("Expected a journaled action");
   return pattern ? pattern.send(bytes) : connection.driver.invoke(event);
@@ -1085,7 +1090,7 @@ async function browserRuntime(
       },
       report,
       send(bytes) {
-        return sendRowAction(bytes, pattern, ending ? undefined : primary);
+        return sendRowAction(bytes, pattern, primary, ending);
       },
       discard() {
         release();

@@ -1350,67 +1350,68 @@ describe("a page without its first content", { ignore: unavailable }, () => {
     });
   }
 
-  for (
-    const [way, leaves] of [
-      ["chooses to go on without them", async (page: Page) => {
-        await page.getByRole("button", { name: "Reload without saving" })
-          .click();
-        return [];
-      }],
-      ["closes the list and presses `Reconnect` again", async (page: Page) => {
+  for (const again of [false, true]) {
+    const way = again
+      ? "stores them when the person closes the list and presses `Reconnect` again"
+      : "loads the page when the person chooses to go on without them";
+    it("names the actions that it cannot store, and " + way, async () => {
+      await exerciseInstance(list, async (page) => {
+        await page.addInitScript(() => {
+          const { put } = IDBObjectStore.prototype;
+          IDBObjectStore.prototype.put = function (value, key) {
+            if (
+              String(key).startsWith("cf.pending.") &&
+              !sessionStorage.getItem("hasSpace")
+            ) throw new DOMException("Full", "QuotaExceededError");
+            return put.call(this, value, key);
+          };
+        });
         const asked: string[] = [];
         page.on("dialog", (dialog) => {
           asked.push(dialog.type());
           return dialog.accept();
         });
-        await page.keyboard.press("Escape");
-        await page.keyboard.press("Escape");
-        await page.getByRole("dialog").waitFor({ state: "hidden" });
-        await page.getByRole("button", {
-          name: "Reconnect",
-          exact: true,
-        }).click();
-        return asked;
-      }],
-    ] as const
-  ) {
-    it(`names the actions that it cannot store, and loads the page when the person ${way}`, async () => {
-      await exerciseInstance(list, async (page) => {
-        await page.addInitScript(() => {
-          const { put } = IDBObjectStore.prototype;
-          IDBObjectStore.prototype.put = function (value, key) {
-            if (String(key).startsWith("cf.pending.")) {
-              throw new DOMException("Full", "QuotaExceededError");
-            }
-            return put.call(this, value, key);
-          };
-        });
         const { found } = await pressWithoutConnection(page, [refused]);
+        asked.length = 0;
         found.resolve();
         await page.getByText("Session ended (authority).").waitFor();
         // These changes did not end the session.
         expect(
           await page.getByText("Reconnect without these changes").count(),
         ).toBe(0);
-        await page.getByRole("button", {
+        const reconnect = page.getByRole("button", {
           name: "Reconnect",
           exact: true,
-        }).click();
+        });
+        await reconnect.click();
         const dialog = page.getByRole("dialog");
         await dialog.getByText("could not be saved").waitFor();
         const instance = new URL(page.url()).pathname.split("cfrow1:")[1];
         expect(await dialog.getByRole("listitem").last().textContent())
           .toContain("Add item");
         expect(await dialog.textContent()).not.toContain(instance);
+        if (again) {
+          for (const hasSpace of [false, true]) {
+            await page.keyboard.press("Escape");
+            await page.keyboard.press("Escape");
+            await dialog.waitFor({ state: "hidden" });
+            if (hasSpace) break;
+            await reconnect.click();
+            await dialog.getByText("could not be saved").waitFor();
+          }
+          await page.evaluate(() => sessionStorage.setItem("hasSpace", "yes"));
+        }
         const loaded = page.waitForEvent("load");
-        const asked = await leaves(page);
+        await (again
+          ? reconnect
+          : page.getByRole("button", { name: "Reload without saving" }))
+          .click();
         await loaded;
-        // The browser asks only where the person did not choose in the list.
-        expect(asked).toEqual(
-          way.startsWith("closes") ? ["beforeunload"] : [],
-        );
+        expect(asked).toEqual([]);
         await page.locator("cf-input input").waitFor();
-        expect(await page.locator('p:text-is("Milk")').count()).toBe(0);
+        const item = page.locator('p:text-is("Milk")');
+        if (again) await item.waitFor();
+        expect(await item.count()).toBe(again ? 1 : 0);
       });
     });
   }

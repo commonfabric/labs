@@ -280,6 +280,7 @@ export class RowSession {
   >();
   #wake?: () => void;
   #paused = false;
+  #closed = false;
   #leaving = false;
   #replacing?: Promise<boolean>;
   #connecting = false;
@@ -471,6 +472,7 @@ export class RowSession {
       this.#report(error);
     }
     this.#paused = true;
+    this.#closed = true;
     this.#store.stopRecovery();
     clearTimeout(this.#retry);
     for (const receipt of this.#receipts.values()) {
@@ -682,15 +684,15 @@ export class RowSession {
    * Stores the unconfirmed actions and loads the newest build in place of the
    * page, which sends them again. Freezes submissions until replacement or a
    * failed verification. `accept` gets the verified build first, and the page
-   * stays if it throws. A call while another one runs, or after the page began
-   * to leave, shares its result. Returns false, and does nothing, if the
-   * session is closed, or if an earlier call left it to the person to go on
-   * without some actions. The session stays frozen then, and a caller that has
-   * to open the page again loads it itself.
+   * stays if it throws. If the actions cannot be stored, the person gets their
+   * list and decides, and a later call tries to store them again. A call while
+   * another one runs, or after the page began to leave, shares its result.
+   * Returns false, and does nothing, if the session is closed.
    */
   reload(accept?: (build: VerifiedBuild) => void): Promise<boolean> {
     if (this.#replacing) return this.#replacing;
-    if (this.#paused) return Promise.resolve(false);
+    if (this.#leaving) return Promise.resolve(true);
+    if (this.#closed) return Promise.resolve(false);
     return this.#replacing = this.#replace(accept);
   }
 
@@ -712,13 +714,13 @@ export class RowSession {
         },
         (actions, proceed) => this.#peer.warn(actions, proceed),
       );
-      if (!this.#leaving) this.#replacing = undefined;
       return true;
     } catch (error) {
-      this.#paused = false;
+      this.#paused = this.#closed;
       this.#leaving = false;
-      this.#replacing = undefined;
       throw error;
+    } finally {
+      this.#replacing = undefined;
     }
   }
 

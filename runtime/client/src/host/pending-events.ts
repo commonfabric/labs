@@ -725,6 +725,8 @@ export class PendingEventsStore {
   readonly #storage?: EventStorage;
   #queue = new PendingEvents();
   #restored = new Set<string>();
+  /** The actions whose removal from storage has begun. */
+  readonly #forgetting = new Set<string>();
   #cancelCheck?: () => void;
   #epoch = 0;
   #loaded = false;
@@ -851,17 +853,28 @@ export class PendingEventsStore {
   }
 
   /**
-   * Gives up the actions `ids`, in storage first. The record keeps the actions
-   * that another page has stored under the same key.
+   * Gives up the actions `ids`, in storage first. No write stores them from
+   * now on, unless the removal fails. The record keeps the actions that
+   * another page has stored under the same key.
    */
   async forget(ids: ReadonlySet<string>) {
     this.stopRecovery();
-    if (this.#saved || this.#restored.size) {
-      await (this.#storage ?? binaryRecords()).update(this.#key, (records) => {
-        if (!Array.isArray(records)) return records;
-        const kept = records.filter((action) => !ids.has(action.clientEventId));
-        return kept.length ? kept : undefined;
-      });
+    for (const id of ids) this.#forgetting.add(id);
+    try {
+      if (this.#saved || this.#restored.size) {
+        await (this.#storage ?? binaryRecords()).update(
+          this.#key,
+          (records) => {
+            if (!Array.isArray(records)) return records;
+            const kept = records.filter((action) =>
+              !ids.has(action.clientEventId)
+            );
+            return kept.length ? kept : undefined;
+          },
+        );
+      }
+    } finally {
+      for (const id of ids) this.#forgetting.delete(id);
     }
     this.#queue.forget(ids);
     for (const id of ids) this.#restored.delete(id);
@@ -1074,7 +1087,8 @@ export class PendingEventsStore {
   #saveQueue() {
     return this.#write(
       this.#queue.snapshot().filter((action) =>
-        this.#saved || this.#restored.has(action.clientEventId)
+        !this.#forgetting.has(action.clientEventId) &&
+        (this.#saved || this.#restored.has(action.clientEventId))
       ),
     );
   }

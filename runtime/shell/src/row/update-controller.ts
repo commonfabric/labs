@@ -57,6 +57,7 @@ export function showUnconfirmed(
     choice("Reload without saving", proceed),
   );
   notice.oncancel = (event) => event.preventDefault();
+  notice.onclose = () => notice.remove();
 }
 
 /** Lists the waiting actions, and returns whether the person gives them up. */

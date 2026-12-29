@@ -2040,8 +2040,10 @@ describe("Compiled-row shell", () => {
           })),
         );
         // The person can close the list and ask for the page again.
-        expect(await test.original.reload()).toBe(false);
-        expect(test.prompts).toHaveLength(1);
+        await test.original.reload();
+        expect(test.prompts).toHaveLength(2);
+        expect(test.prompts[1].actions).toEqual(test.prompts[0].actions);
+        expect(test.snapshots).toEqual([]);
         test.prompts[0].proceed();
         expect(test.original.leaving).toBe(true);
         test.prompts[0].proceed();
@@ -2049,6 +2051,27 @@ describe("Compiled-row shell", () => {
       },
     );
   }
+
+  it("stores the actions on a later reload when the storage works again", async () => {
+    const storage = disk();
+    const { write } = storage;
+    storage.write = () => {
+      throw new Error("quota");
+    };
+    const test = run(storage);
+    await test.original.boot();
+    test.submit();
+    await test.original.reload();
+    expect(test.prompts).toHaveLength(1);
+    expect(() => test.submit()).toThrow("paused");
+    storage.write = write;
+    expect(await test.original.reload()).toBe(true);
+    expect(test.prompts).toHaveLength(1);
+    expect(test.original.leaving).toBe(true);
+    expect(test.snapshots).toHaveLength(1);
+    expect(test.snapshots[0][0].map((r) => r.clientEventId))
+      .toEqual(["e1", "e2", "e3"]);
+  });
 
   it("stores the actions of a session that ended without an update, and loads the page once", async () => {
     const test = run(disk());
@@ -2120,6 +2143,27 @@ describe("Compiled-row shell", () => {
         expect(stored(storage)).toEqual([["e1", "e2"]]);
         expect(test.snapshots).toHaveLength(1);
       }
+    });
+
+    it("does not store again what the person gives up while a reload runs", async () => {
+      const storage = disk();
+      const test = run(storage);
+      test.submit();
+      await test.original.reload();
+      const next = test.open();
+      await next.boot();
+      const removed = Promise.withResolvers<void>();
+      const { update } = storage;
+      storage.update = (key, change) =>
+        removed.promise.then(() => update.call(storage, key, change));
+      const reloading = next.reload();
+      const forgetting = next.forget(new Set(["e1", "e2"]));
+      await reloading;
+      expect(test.snapshots.at(-1)![0].map((r) => r.clientEventId))
+        .toEqual(["e3"]);
+      removed.resolve();
+      await forgetting;
+      expect(stored(storage)).toEqual([["e3"]]);
     });
 
     it("can reload again after the build could not be verified", async () => {

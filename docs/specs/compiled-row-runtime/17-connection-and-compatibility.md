@@ -573,8 +573,10 @@ struct Welcome {
   `NotRecorded` proves non-execution, CONN-15, CONN-16, CLIENT-112).
 
   When the shell stops after an end, it offers to connect again. While events
-  wait, it sends them on the next session, as above. After `protocol`, one of
-  those that it sent on that session, and that the server may not have read,
+  wait, it sends them on the next session, as above. If it cannot store them
+  for that, it lists them, and connects without them only when the person
+  chooses so. Asked again, it tries to store them again. After `protocol`, one
+  of those that it sent on that session, and that the server may not have read,
   can be the message that the server could not read. The shell then also offers
   to connect without these and the later ones that depend on them. It lists
   them, and gives them up only when the person confirms. It removes them from
