@@ -580,6 +580,33 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_refusal_names_only_the_cases_the_reader_knows() {
+        assert_eq!(
+            SessionReason::ALL.map(|reason| ReasonClass::Session(reason).case()),
+            ["ended", "scope"].map(Some)
+        );
+        assert_eq!(
+            Unsupported::ALL.map(|act| ReasonClass::Unsupported(act).case()),
+            [
+                "branch",
+                "call",
+                "argument",
+                "tab-value",
+                "file",
+                "linked",
+                "instance",
+                "tables",
+                "service",
+                "agent-queue",
+                "proposal"
+            ]
+            .map(Some)
+        );
+        assert_eq!(ReasonClass::Session(SessionReason::Other).case(), None);
+        assert_eq!(ReasonClass::Unsupported(Unsupported::Other).case(), None);
+    }
+
+    #[test]
     fn a_refusal_without_detail_keeps_its_wire_code_and_display_name() {
         use ReasonClass::*;
         for (code, (class, name)) in [

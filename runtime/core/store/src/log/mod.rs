@@ -603,7 +603,7 @@ mod outcome_tests {
                 .disposition_label(),
             None
         );
-        let outcome = EventOutcome::Invocation {
+        let mut outcome = EventOutcome::Invocation {
             receipt: Box::new(Outcome {
                 event: None,
                 request: None,
@@ -614,10 +614,15 @@ mod outcome_tests {
                     minted: vec![],
                 },
                 not_kept: vec![],
-                observation: Some(Box::new(held)),
+                observation: None,
             }),
             applied: true,
         };
+        outcome.record_invocation(Some(held.clone()));
+        let EventOutcome::Invocation { receipt, .. } = &outcome else {
+            unreachable!()
+        };
+        assert_eq!(receipt.observation.as_deref(), Some(&held));
         for reason in [RefusalReason::CommitPages, RefusalReason::Fault] {
             let mut retry = EventOutcome::decode(&outcome.encode().unwrap()).unwrap();
             retry.refuse(reason);
@@ -627,6 +632,59 @@ mod outcome_tests {
             let shown = receipt.observation.unwrap();
             assert_eq!(shown.id, 0);
             assert_eq!(shown.label, Label::default());
+        }
+    }
+
+    #[test]
+    fn a_role_refusal_recorded_before_the_observation_keeps_only_the_decision_label() {
+        use crate::schema::{Role, outcome::ObservationLabel};
+        use commonfabric_core_kernel::{Atom, Label};
+
+        let decision = Label {
+            confidentiality: vec![vec![Atom::User("ada".into())]],
+            ..Label::default()
+        };
+        let mut held = ObservationLabel {
+            id: 0,
+            label: decision.clone(),
+        };
+        held.with_result(&Label {
+            confidentiality: vec![vec![Atom::User("bob".into())]],
+            ..Label::default()
+        });
+        let class = ReasonClass::missing_role(Some(Role::Reader), Role::Writer);
+        assert_eq!(class.case(), Some("writer"));
+        for role in [None, Some(Role::Sender)] {
+            assert_eq!(
+                ReasonClass::missing_role(role, Role::Writer),
+                ReasonClass::NotFound
+            );
+        }
+        let mut outcome = EventOutcome::Invocation {
+            receipt: Box::new(Outcome {
+                event: None,
+                request: None,
+                generation: 0,
+                disposition: RefusalReason::class(class).disposition(),
+                not_kept: vec![],
+                observation: None,
+            }),
+            applied: false,
+        };
+        outcome.record_invocation(Some(held));
+        let recorded = outcome.recorded().unwrap();
+        for (entry, expected) in [(outcome, class), (recorded, ReasonClass::Policy)] {
+            let EventOutcome::Invocation { receipt, applied } = entry else {
+                unreachable!()
+            };
+            assert!(!applied);
+            assert_eq!(
+                receipt.disposition,
+                RefusalReason::class(expected).disposition()
+            );
+            let shown = receipt.observation.unwrap();
+            assert_eq!(shown.id, 0);
+            assert_eq!(shown.label, decision);
         }
     }
 

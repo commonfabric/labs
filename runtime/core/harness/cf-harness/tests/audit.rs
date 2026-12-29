@@ -235,6 +235,30 @@ fn audit_checks_loop_notes_for_authority_and_missing_images() {
 }
 
 #[test]
+fn a_failed_export_leaves_the_previous_audit_intact() {
+    let (world, id) = recorded();
+    let path = world.export_directory("original");
+    export(&world, &id, &path);
+    let events = fs::read(path.join("events.jsonl")).unwrap();
+    let missing = world.export_directory("missing");
+    for (session, destination, reason) in [
+        (id.as_str(), &path, "is not empty"),
+        ("unknown", &missing, "the store holds no session unknown"),
+    ] {
+        let result = world.output(
+            "export",
+            &["--session", session, "--to", destination.to_str().unwrap()],
+        );
+        assert!(!result.status.success());
+        let message = String::from_utf8_lossy(&result.stderr);
+        assert!(message.contains(reason), "{message}");
+    }
+    assert_eq!(fs::read(path.join("events.jsonl")).unwrap(), events);
+    harness_audit::audit(&path, None).unwrap();
+    assert_eq!(fs::read_dir(missing).unwrap().count(), 0);
+}
+
+#[test]
 fn audit_rejects_export_directories_readable_outside_the_owner() {
     let (world, id) = recorded();
     let source = world.store().parent().unwrap().join(&id);
