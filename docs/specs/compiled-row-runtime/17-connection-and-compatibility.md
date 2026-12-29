@@ -621,8 +621,11 @@ pattern connects again by itself after a lost connection, `restart` and
 `unavailable`. Its own wait has the bounds above, but after a lost connection
 it makes the first attempt at once. Its random time is at most half of the
 wait, and is not held to a minute. Before it loads a newer build, it writes its
-events to storage, or tells the person which were not confirmed. The rest of
-CONN-27, and CONN-28, are not built.
+events to storage, or tells the person which were not confirmed. The FUSE row
+mount connects again without a wait, when an operation needs the server, after a
+lost connection, `restart`, `expired` and `unavailable`. After any other reason
+it stops, and a person mounts it again. The rest of CONN-27, and CONN-28, are
+not built.
 
 ### Builds and assets
 
