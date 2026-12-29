@@ -22,6 +22,7 @@ import {
   writeObservation,
   writeResponse,
 } from "../src/protocol/outcome.ts";
+import { textLost } from "../src/render/renderer.ts";
 import * as abi from "../../core/abi/browser-codec.ts";
 
 describe("protocol", () => {
@@ -617,6 +618,38 @@ describe("protocol", () => {
 });
 
 describe("CLIENT-7", () => {
+  it("requires the exact page export after the opening choice", () => {
+    const message = {
+      kind: "subscribe" as const,
+      subId: 1,
+      requestId: 2,
+      space: "0100",
+      instance: "0080",
+      view: 0,
+      page: "private" as const,
+      parameters: new Uint8Array(),
+      window: { cursor: new Uint8Array(), count: 10 },
+      heldPlanHashes: [],
+      includeChanges: false,
+    };
+    const bytes = encodeMessage(message);
+    expect(decodeClientMessage(bytes)).toEqual(message);
+    // Keep the field length valid and prepend a UTF-8 byte order mark.
+    const marked = Uint8Array.of(
+      ...bytes.slice(0, -4),
+      0xef,
+      0xbb,
+      0xbf,
+      ...bytes.slice(-4),
+    );
+    const lengths = new DataView(marked.buffer);
+    lengths.setUint32(6, marked.length - 10, true);
+    lengths.setUint32(bytes.length - 9, 8, true);
+    expect(() => decodeClientMessage(marked)).toThrow(
+      "Invalid page subscription",
+    );
+  });
+
   it("subscribes with the values of the tab", () => {
     const message = {
       kind: "subscribe" as const,
@@ -717,6 +750,25 @@ describe("browserCoreCodec.decodeSubmit", () => {
 });
 
 describe("browserCoreCodec.decodeChanges", () => {
+  it("distinguishes lost text from a refusal of one view", () => {
+    const write = new FrameWriter("payload");
+    write.u32(0);
+    write.u32(2);
+    write.u8(15);
+    write.u8(16);
+    write.u32(7);
+    const { changes } = abi.browserCoreCodec.decodeChanges(write.finish());
+    expect(changes).toEqual([
+      { kind: "Refused", event: undefined, reason: textLost },
+      {
+        kind: "Refused",
+        subId: 7,
+        event: undefined,
+        reason: { class: "policy" },
+      },
+    ]);
+  });
+
   it("gives the reason of a list that has no rows", () => {
     // A list that is pending or syncing still loads. The others failed.
     for (

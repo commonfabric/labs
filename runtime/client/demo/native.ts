@@ -13,6 +13,7 @@ import {
   RowClientHost,
   WebSocketRowTransport,
 } from "../src/mod.ts";
+import { pageFeatures } from "../src/trusted/interaction.ts";
 import { browserFixture, openSession } from "./session.ts";
 
 const url = new URL(location.href);
@@ -27,6 +28,7 @@ const { frame, planHash, sub, request, sessionId, socket, viewers, token } =
     viewer,
     { root: editors, index: Number(url.searchParams.get("instance")) },
     signers,
+    pageFeatures,
   );
 const root = document.getElementById("app")!;
 registerComponents();
