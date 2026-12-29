@@ -183,8 +183,11 @@ export function readAiUsage(rows: readonly string[][]): AiUsage {
       if (crossing) {
         const { ceiling, refusing } = crossing;
         Object.assign(total, { ceiling, refusing });
-        if (tokens >= ceiling) total.reached ??= crossing;
-        else if (tokens >= USAGE_NEAR * ceiling) total.near ??= crossing;
+        // Totals so far come up to ten minutes after the ceiling was reached.
+        if (message === REACHED) total.reached ??= crossing;
+        else if (tokens >= USAGE_NEAR * ceiling && tokens < ceiling) {
+          total.near ??= crossing;
+        }
       } else {
         day.final = true;
       }
