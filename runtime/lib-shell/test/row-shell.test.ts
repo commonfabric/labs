@@ -2039,6 +2039,9 @@ describe("Compiled-row shell", () => {
             label: "Action " + i,
           })),
         );
+        // The person can close the list and ask for the page again.
+        expect(await test.original.reload()).toBe(false);
+        expect(test.prompts).toHaveLength(1);
         test.prompts[0].proceed();
         expect(test.original.leaving).toBe(true);
         test.prompts[0].proceed();

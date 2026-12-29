@@ -682,8 +682,9 @@ export class RowSession {
    * Stores the unconfirmed actions and loads the newest build in place of the
    * page, which sends them again. Freezes submissions until replacement or a
    * failed verification. `accept` gets the verified build first, and the page
-   * stays if it throws. A call while another one runs shares its result.
-   * Returns false if the session is closed.
+   * stays if it throws. A call while another one runs, or after the page began
+   * to leave, shares its result. Returns false if the session is closed, or if
+   * an earlier call left it to the person to go on without some actions.
    */
   reload(accept?: (build: VerifiedBuild) => void): Promise<boolean> {
     if (this.#replacing) return this.#replacing;
@@ -709,6 +710,7 @@ export class RowSession {
         },
         (actions, proceed) => this.#peer.warn(actions, proceed),
       );
+      if (!this.#leaving) this.#replacing = undefined;
       return true;
     } catch (error) {
       this.#paused = false;
