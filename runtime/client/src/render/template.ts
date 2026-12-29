@@ -99,7 +99,7 @@ interface Blueprint {
     /** Whether the list is inside a drawing. */
     drawing: boolean;
   }[];
-  readonly slots: readonly Path[];
+  readonly slots: readonly { path: Path; member?: HoleId }[];
   readonly events: readonly EventTarget[];
   readonly forms: readonly Path[];
 
@@ -150,7 +150,7 @@ export function compileTemplate(
   const properties: ConstantTarget[] = [];
   const regions: RegionTarget[] = [];
   const lists: { path: Path; windowId: number; drawing: boolean }[] = [];
-  const slots: Path[] = [];
+  const slots: { path: Path; member?: HoleId }[] = [];
   const events: EventTarget[] = [];
   const forms: Path[] = [];
   const busy: Path[] = [];
@@ -218,7 +218,10 @@ export function compileTemplate(
         break;
       case "Application":
       case "MemberView":
-        slots.push(path);
+        slots.push({
+          path,
+          member: node.kind === "MemberView" ? node.member : undefined,
+        });
         parent.insertBefore(dom.createComment("slot"), null);
         break;
       case "Guest": {

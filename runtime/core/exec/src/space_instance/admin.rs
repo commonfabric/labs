@@ -4,7 +4,7 @@
 
 #![forbid(unsafe_code)]
 
-use std::collections::{BTreeMap, HashMap, btree_map::Entry};
+use std::collections::{BTreeMap, BTreeSet, HashMap, btree_map::Entry};
 
 use commonfabric_core_identity::MlDsa65Did;
 use commonfabric_core_ir::{
@@ -38,7 +38,9 @@ use commonfabric_core_verify::{
     PlanRejection, PlanSchema, VerifiedPlan,
     upgrade::{
         Change as SchemaEdit, ConsumerContract, LabelBasis, LockSnapshot, LockUpgradeInput,
-        RowWork, SchemaChange, UpgradeCheckInput, UpgradePlan, UpgradeRejection, verify_upgrade,
+        RowWork, SchemaChange, UpgradeCheckInput, UpgradePlan, UpgradeRejection,
+        compare::{Difference, Linked, loosened},
+        verify_upgrade,
     },
     verify_plan,
 };
@@ -128,6 +130,18 @@ pub struct SaveRequest<'a> {
     pub now_ms: i64,
 }
 
+/// What this compiler makes of the source that a space has installed (LIFE-96).
+#[derive(Clone, Copy)]
+pub struct Recompiled<'a> {
+    /// The hash of the installed version's bundle.
+    pub bundle: Hash,
+
+    pub plan: &'a VerifiedPlan<'a>,
+
+    /// The plans that it links, in any order.
+    pub imports: &'a [SourcePlan<'a>],
+}
+
 /// Verified compiler output in dependency order, with the root last.
 /// The host decodes the previous lock from the named bundle. A stale
 /// snapshot cannot stand in for the current lock at the writer.
@@ -138,9 +152,7 @@ pub struct CompiledSave<'a> {
     pub lock: &'a LockSnapshot<'a>,
     pub previous_lock: Option<(Option<Hash>, &'a LockSnapshot<'a>)>,
 
-    /// The hash of the installed version's bundle, and the plan that this
-    /// compiler makes of that bundle (LIFE-96).
-    pub recompiled: Option<(Hash, &'a VerifiedPlan<'a>)>,
+    pub recompiled: Option<Recompiled<'a>>,
 
     /// Additional contracts supplied by the host. The writer derives local
     /// contracts directly from the durable bindings in its snapshot.
@@ -159,6 +171,15 @@ pub enum SaveRefusal {
     },
     Upgrade(UpgradeRejection),
     MigrationRequired,
+
+    /// The compiler loosened this and the source did not. An owner, the source, or
+    /// both state that no runtime update may (LIFE-91).
+    HeldBack {
+        difference: Difference,
+        by_owner: bool,
+        by_source: bool,
+    },
+
     /// The installation did not fit in one commit (STORE-83).
     TooLarge,
 }
@@ -213,6 +234,9 @@ pub struct LineageView {
     pub has_bundle: bool,
     pub bundle_id: Option<Hash>,
     pub succession: Vec<Replaced>,
+
+    /// An owner states that no runtime update may loosen it (LIFE-91).
+    pub never_relax: bool,
 }
 
 /// The replacement of one plan of a lineage by the next (LIFE-62).
@@ -278,6 +302,10 @@ pub(super) struct Administration {
     pub(super) instances: BTreeMap<Id, InstanceView>,
     binders: BTreeMap<(Id, InputId), Vec<(u64, PrincipalId)>>,
     removed: HashMap<Id, std::ops::Range<u64>>,
+    // The lineages whose plans no runtime update may loosen, by an owner's
+    // statement. Removing an instance ends none, because anyone who made an
+    // instance can remove it.
+    never_relax: BTreeSet<LineageId>,
     root_made: bool,
     root: Option<Id>,
     branches: BTreeMap<u64, PrincipalId>,
@@ -305,6 +333,7 @@ pub(super) enum Change {
     Bind(Id, InputId),
     Remove(Id),
     Forget(LineageId),
+    RuntimeUpdates(LineageId, bool),
 }
 
 #[derive(Clone, Copy)]
@@ -316,6 +345,10 @@ struct Pending {
 }
 
 impl Administration {
+    pub(super) fn removed_instance(&self, id: Id) -> bool {
+        self.removed.contains_key(&id)
+    }
+
     // Once the first managed update replaces the configured head, neither
     // source history nor the active plan identifies the old head reliably.
     // Keep its exact prefix with that update, including plan-only installs.
@@ -504,6 +537,13 @@ impl Administration {
                     .entry(lineage)
                     .or_default()
                     .push((p.batch, None));
+                self.never_relax.remove(&lineage);
+            }
+            Change::RuntimeUpdates(lineage, true) => {
+                self.never_relax.insert(lineage);
+            }
+            Change::RuntimeUpdates(lineage, false) => {
+                self.never_relax.remove(&lineage);
             }
         }
         Ok(())
@@ -727,6 +767,17 @@ impl Administration {
                 recorded,
             ));
         }
+        for row in projection::load(store, projection::NEVER_RELAX)?.into_values() {
+            if row.position <= head.batch {
+                let pending = Pending {
+                    actor: founder,
+                    batch: row.position,
+                    change: Change::RuntimeUpdates(LineageId(*row.id.as_bytes()), true),
+                    ingress: 0,
+                };
+                changes.push((pending, None));
+            }
+        }
         changes.sort_by_key(|(p, _)| (p.batch, p.ingress));
         for (p, revision) in changes {
             self.apply_at(p, revision)?;
@@ -851,7 +902,7 @@ impl SpaceInstance {
     /// Whether an event removed this top-level instance. An instance that is
     /// neither live nor removed has a record that this space could not adopt.
     pub fn removed_instance(&self, id: Id) -> bool {
-        self.admin.removed.contains_key(&id)
+        self.admin.removed_instance(id)
     }
 
     /// Enumerates the top-level instances that events have removed.
@@ -1139,6 +1190,12 @@ impl SpaceInstance {
         })
     }
 
+    /// An owner states this for the space, including every rehearsal (LIFE-91).
+    pub fn runtime_update_statements(&self, actor: PrincipalId) -> Result<&BTreeSet<LineageId>> {
+        self.require(actor, Role::Reader)?;
+        Ok(&self.admin.never_relax)
+    }
+
     pub fn lineages(&self, actor: PrincipalId) -> Result<Vec<LineageView>> {
         self.owner(actor)?;
         Ok(self
@@ -1173,6 +1230,7 @@ impl SpaceInstance {
                     has_bundle: s.bundle_id.is_some(),
                     bundle_id: s.bundle_id,
                     succession,
+                    never_relax: self.admin.never_relax.contains(&lineage),
                 })
             })
             .collect())
@@ -1643,7 +1701,8 @@ impl SpaceInstance {
         };
         let broken_binding = |plan: &VerifiedPlan<'_>| {
             if branch.is_none() {
-                return crate::upgrade::broken_binding(&self.store, verified, plan);
+                let gone = |id| self.removed_instance(id);
+                return crate::upgrade::broken_binding(&self.store, &gone, verified, plan);
             }
             crate::upgrade::broken_branch_binding(self, base, &removed, verified, plan, |peer| {
                 peers
@@ -1652,16 +1711,22 @@ impl SpaceInstance {
                     .or_else(|| Some((self.admin.version_at(peer, base)?.plan_hash, None)))
             })
         };
+        let update = match (compiled.recompiled, previous) {
+            (Some(update), Some(saved))
+                if host.is_none()
+                    && saved.bundle_id == Some(update.bundle)
+                    && !peers.contains_key(&lineage)
+                    && self.compiled_from_bundle(saved)? =>
+            {
+                Some((saved, update))
+            }
+            _ => None,
+        };
         // A label that only the compiler loosened is no refusal, where the
         // recompiled plan could itself be installed (LIFE-96, §8.15.12.1).
-        let labels = match (compiled.recompiled, previous) {
-            (Some((bundle, plan)), Some(saved))
-                if saved.bundle_id == Some(bundle)
-                    && !peers.contains_key(&lineage)
-                    && self.compiled_from_bundle(saved)?
-                    && broken_binding(plan)?.is_none() =>
-            {
-                LabelBasis::Recompiled(plan)
+        let labels = match update {
+            Some((_, update)) if broken_binding(update.plan)?.is_none() => {
+                LabelBasis::Recompiled(update.plan)
             }
             _ => LabelBasis::Installed,
         };
@@ -1708,6 +1773,34 @@ impl SpaceInstance {
                 (report, Some(SaveRefusal::Upgrade(reason)))
             }
         };
+        // A host installs the result of recompiling the stored source itself.
+        // A save can take back what that compile loosens (LIFE-91).
+        let runtime = if host.is_some() {
+            previous.map(|saved| (saved, root.plan, imports))
+        } else {
+            update.map(|(saved, update)| (saved, update.plan.executable(), update.imports))
+        };
+        if refusal.is_none()
+            && let Some((saved, next, linked)) = runtime
+        {
+            let mut held = self.held_back(saved, verified, next, linked)?;
+            if host.is_none() && !held.is_empty() {
+                let left = self.held_back(saved, verified, root.plan, imports)?;
+                held.retain(|difference| left.contains(difference));
+            }
+            if let Some(first) = held.first() {
+                let by_owner = self.admin.never_relax.contains(&lineage);
+                let by_source = !by_owner
+                    || self
+                        .loosened(saved, verified, (next, linked), false)?
+                        .contains(first);
+                refusal = Some(SaveRefusal::HeldBack {
+                    difference: first.1,
+                    by_owner,
+                    by_source,
+                });
+            }
+        }
         // A source installation can only apply changes that need no
         // per-row migration. Never bypass the migration engine's floors.
         let changes = &comparison.changes;
@@ -2761,6 +2854,84 @@ impl SpaceInstance {
         })
     }
 
+    /// States that no runtime update may loosen the pattern of a lineage, or
+    /// withdraws what an owner stated before (LIFE-91). It leaves a statement in
+    /// the pattern's source as it is.
+    pub fn set_runtime_updates(
+        &mut self,
+        session: Session,
+        lineage: LineageId,
+        never_relax: bool,
+        now_ms: i64,
+    ) -> Result<()> {
+        let actor = session.principal;
+        self.owner(actor)?;
+        self.admin.current(lineage).ok_or(ReasonClass::NotFound)?;
+        let verb = SpaceVerbId::RuntimeUpdates;
+        let call = self.invocation(actor, verb, None, lineage.0, now_ms)?;
+        let pending = Pending {
+            actor: call.entry.principal(),
+            batch: self.next_batch()?,
+            ingress: call.entry.ingress(),
+            change: Change::RuntimeUpdates(lineage, never_relax),
+        };
+        let mut rows = projection::load(&self.store, projection::NEVER_RELAX)?;
+        rows.remove(&lineage.0);
+        if never_relax {
+            let row = projection::row(lineage.0, pending.batch, Value::Ref(lineage.0));
+            rows.insert(lineage.0, row);
+        }
+        call.commit(&mut self.store, |tx| {
+            projection::publish(tx.writer, projection::NEVER_RELAX, rows)?;
+            Ok(Value::Unit)
+        })?;
+        self.admin.apply(pending)?;
+        Ok(())
+    }
+
+    /// Whether an owner, or the source of `plan` or of a plan that it links,
+    /// states that no runtime update may loosen it (LIFE-91).
+    pub fn never_relaxes(&self, plan: &ExecutablePlan) -> binding::Result<bool> {
+        if plan.interface.never_relax || self.admin.never_relax.contains(&plan.header.lineage) {
+            return Ok(true);
+        }
+        let linked = self.referenced_imports(plan, &[])?;
+        Ok(linked.iter().any(|(_, plan)| plan.interface.never_relax))
+    }
+
+    /// Lists what `next` loosens of the version `saved` although its source or an
+    /// owner forbids that to a runtime update. Such an update waits for an owner
+    /// (LIFE-91). `imports` holds the plans that `next` links.
+    pub fn held_back(
+        &self,
+        saved: Saved,
+        installed: &ExecutablePlan,
+        next: &ExecutablePlan,
+        imports: &[SourcePlan<'_>],
+    ) -> Result<BTreeSet<(Option<PlanHash>, Difference)>> {
+        let stated = self.admin.never_relax.contains(&installed.header.lineage);
+        self.loosened(saved, installed, (next, imports), stated)
+    }
+
+    // The same, where `stated` says whether an owner forbids it.
+    fn loosened(
+        &self,
+        saved: Saved,
+        installed: &ExecutablePlan,
+        (next, imports): (&ExecutablePlan, &[SourcePlan<'_>]),
+        stated: bool,
+    ) -> Result<BTreeSet<(Option<PlanHash>, Difference)>> {
+        let linked = |all: Vec<_>| all.into_iter().collect::<BTreeMap<PlanHash, _>>();
+        let before = linked(self.schema_imports(saved, installed).map_err(undecodable)?);
+        let after = linked(
+            self.referenced_imports(next, imports)
+                .map_err(undecodable)?,
+        );
+        let [old, new] =
+            [(installed, &before), (next, &after)].map(|(root, plans)| Linked { root, plans });
+        Ok(loosened(old, new, stated))
+    }
+
     /// Drops the live lineage and source mapping, retaining the revision
     /// high-water mark so a future install cannot satisfy an old guard.
     pub fn forget(&mut self, session: Session, lineage: LineageId, now_ms: i64) -> Result<()> {
@@ -2793,11 +2964,14 @@ impl SpaceInstance {
         }
         let mut recompiles = projection::load(&self.store, RECOMPILES)?;
         recompiles.remove(&lineage.0);
+        let mut statements = projection::load(&self.store, projection::NEVER_RELAX)?;
+        statements.remove(&lineage.0);
         self.write_admin(call, Change::Forget(lineage), |writer| {
             if writer.has_publication(lineage.0)? {
                 return Err(Error::Format("Published lineage"));
             }
             projection::publish(writer, RECOMPILES, recompiles)?;
+            projection::publish(writer, projection::NEVER_RELAX, statements)?;
             projection::publish(writer, projection::SAVES, saves)
         })
     }

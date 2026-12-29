@@ -391,6 +391,7 @@ fn event(hash: PlanHash, ingress: u64) -> QueuedEvent {
         evidence: None,
         admitted_at_ms: 10,
         random_seed: [0; 32],
+        provenance: None,
     }
 }
 fn writes(rows: impl IntoIterator<Item = Row>) -> EventOverlay {
@@ -1566,7 +1567,7 @@ fn repeated_demand_after_restart_writes_and_queues_only_once() {
         demand::Consumer,
         outbox::{
             OutboxCheck, SinkSpec,
-            derived::{Binding, Demand, DerivedRequests, PayerConfig, Site, embedding_parameters},
+            derived::{Asking, Binding, Demand, DerivedRequests, Site, embedding_parameters},
         },
     };
     use commonfabric_core_store::{
@@ -1598,7 +1599,6 @@ fn repeated_demand_after_restart_writes_and_queues_only_once() {
         sink_id,
         parameters: embedding_parameters([7; 32], 256),
         allow_demand: true,
-        payer: PayerConfig::Viewer,
         expires_at_ms: 150,
         debounce_ms: 0,
         max_requests: 10,
@@ -1614,14 +1614,13 @@ fn repeated_demand_after_restart_writes_and_queues_only_once() {
     drop(store);
     let sink = SinkSpec {
         sink_id,
-        ceiling: vec![],
         integrity: vec![],
-        response_confidentiality: vec![],
         repeatable: true,
         idempotent: true,
         max_retries: 0,
+        max_requests: 64,
         max_response_bytes: 1024,
-        recipient: Default::default(),
+        recipient: commonfabric_core_kernel::Recipient::Service,
     };
     let check = OutboxCheck {
         sinks: &[(sink_id, sink)].into(),
@@ -1638,7 +1637,10 @@ fn repeated_demand_after_restart_writes_and_queues_only_once() {
                 consumer: Consumer::Subscription { session: i, id: 1 },
                 row: id(0),
             },
-            WRITER,
+            Asking {
+                person: WRITER,
+                payer: commonfabric_core_exec::roles::Payer::Person(WRITER),
+            },
             0,
             b"unchanged".to_vec(),
             i,

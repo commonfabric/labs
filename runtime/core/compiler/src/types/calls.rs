@@ -149,7 +149,7 @@ impl<'a> Checker<'a, '_> {
     ) -> Result<Ty> {
         let s = call.span;
         let args = self.args(&call.arguments);
-        // Admit only the two complete forms so no clock or host Date
+        // Recognize only complete calls on the global `Date`. No host
         // object enters the value language.
         if call.type_arguments.is_none()
             && !call.optional
@@ -161,6 +161,15 @@ impl<'a> Checker<'a, '_> {
                 m.property.name.as_str(),
                 args.as_slice(),
             ) {
+                (Expression::Identifier(id), "now", [])
+                    if id.name == "Date" && self.symbol(id).is_none() =>
+                {
+                    let key = (self.file.clone(), s.start, s.end);
+                    self.facts
+                        .calls
+                        .insert(key, (call, T::Builtin("Date.now".into()), vec![]));
+                    return Ok(T::Number);
+                }
                 (Expression::Identifier(id), "parse", [iso])
                     if id.name == "Date" && self.symbol(id).is_none() =>
                 {
@@ -261,7 +270,7 @@ impl<'a> Checker<'a, '_> {
         if matches!(&callee, T::Author(n) if n == "pattern") {
             match ts.len() {
                 0 => {
-                    let [cb] = args.as_slice() else {
+                    let ([cb] | [cb, _]) = args.as_slice() else {
                         return Err(self.bad(s, "expected one pattern function"));
                     };
                     let outer = std::mem::take(&mut self.attributes);
@@ -365,7 +374,14 @@ impl<'a> Checker<'a, '_> {
                     _ => Err(self.error(s, "invalid scalar conversion")),
                 }
             }
-            (T::Function(ps, r, effect), _) if ps.len() == args.len() => {
+            (T::Function(ps, r, effect), _)
+                if ps
+                    .get(args.len()..)
+                    .is_some_and(|rest| rest.iter().all(|p| matches!(p, T::Optional(_)))) =>
+            {
+                if args.len() < ps.len() {
+                    self.leaves_out_optional(call, args.len(), s)?;
+                }
                 for (p, x) in ps.iter().zip(args) {
                     self.checked(x, p)?;
                 }
@@ -417,9 +433,107 @@ impl<'a> Checker<'a, '_> {
                 Ok(T::Instance(output))
             }
             (T::Method(obj, n), _) => self.method(&obj, &n, call, args, s, expected),
-            _ => Err(self.error(s, "wrong number of arguments or target is not callable")),
+            (T::Function(ps, ..), _) => {
+                let needed = ps
+                    .iter()
+                    .rposition(|p| !matches!(p, T::Optional(_)))
+                    .map_or(0, |last| last + 1);
+                let takes = match ps.len() {
+                    all if all == needed => format!("{all}"),
+                    all => format!("{needed} to {all}"),
+                };
+                let given = args.len();
+                Err(self.error(
+                    s,
+                    &format!("wrong number of arguments: the function takes {takes}, not {given}"),
+                ))
+            }
+            _ => Err(self.error(s, "the target of the call is not callable")),
         }
     }
+
+    /// Reads the options of a pattern. Their values are part of the plan, so
+    /// they are written out where the pattern is declared.
+    fn pattern_options(&mut self, options: &'a Expression<'a>, pattern: Span) -> Result<()> {
+        let stated = match options.get_inner_expression() {
+            Expression::ObjectExpression(object) => match object.properties.as_slice() {
+                [ObjectPropertyKind::ObjectProperty(option)] => {
+                    !option.computed
+                        && option.key.is_specific_static_name("runtimeUpdates")
+                        && matches!(
+                            option.value.get_inner_expression(),
+                            Expression::StringLiteral(value) if value.value == "never-relax"
+                        )
+                }
+                _ => false,
+            },
+            _ => false,
+        };
+        if !stated {
+            return Err(self.error(
+                options.span(),
+                "the only option of a pattern is `{ runtimeUpdates: \"never-relax\" }`",
+            ));
+        }
+        self.facts
+            .never_relax
+            .insert((self.file.clone(), pattern.start));
+        Ok(())
+    }
+
+    /// Refuses a call that leaves out a parameter without `?` and without a
+    /// default, also if its type admits `undefined`, as TypeScript does.
+    fn leaves_out_optional(
+        &self,
+        call: &'a CallExpression<'a>,
+        given: usize,
+        s: Span,
+    ) -> Result<()> {
+        let unknown = || {
+            self.bad(
+                s,
+                "pass all arguments when the parameter declaration is unknown",
+            )
+        };
+        let Expression::Identifier(id) = call.callee.get_inner_expression() else {
+            return Err(unknown());
+        };
+        let mut origin = self.origin(id);
+        let mut names = 0;
+        let parameters = loop {
+            names += 1;
+            let Some(Origin::Local(file, symbol)) = origin else {
+                return Err(unknown());
+            };
+            let source = &self.sources[file.as_str()];
+            match source.decls.get(&symbol) {
+                Some(AstKind::Function(function)) => break &function.params,
+                // The annotation of a variable declares the parameters instead.
+                Some(AstKind::VariableDeclarator(v)) if v.type_annotation.is_none() => {
+                    match v.init.as_ref().map(Expression::get_inner_expression) {
+                        Some(Expression::ArrowFunctionExpression(function)) => {
+                            break &function.params;
+                        }
+                        Some(Expression::FunctionExpression(function)) => break &function.params,
+                        // Another name of the function.
+                        Some(Expression::Identifier(id)) if names < 32 => {
+                            origin = self.origin_in(&file, id);
+                        }
+                        _ => return Err(unknown()),
+                    }
+                }
+                _ => return Err(unknown()),
+            }
+        };
+        let mut left_out = parameters.items.iter().skip(given);
+        if left_out.all(|p| p.optional || p.initializer.is_some()) {
+            return Ok(());
+        }
+        let message = "the call leaves out an argument whose parameter has no `?` and no default. \
+                       Write `?` after the name of the parameter, or pass `undefined`";
+        Err(self.error(s, message))
+    }
+
     fn pattern_input(&mut self, cb: &'a Expression<'a>) -> Result<Ty> {
         let missing = || {
             self.bad(
@@ -914,7 +1028,10 @@ impl<'a> Checker<'a, '_> {
                     .into(),
                 )
             }
-            ("pattern", [input] | [input, _], [cb]) => {
+            ("pattern", [input] | [input, _], [cb] | [cb, _]) => {
+                if let [_, options] = args {
+                    self.pattern_options(options, s)?;
+                }
                 let ctx = self.named(Origin::Author("PatternContext".into()), &[], s)?;
                 let state = self.state(input, s)?;
                 if let Some(output) = ts.get(1) {
@@ -1012,7 +1129,11 @@ impl<'a> Checker<'a, '_> {
                 if n == "myRole" {
                     role
                 } else {
-                    let mut row = T::record([("role", role), ("subject", T::Principal.optional())]);
+                    let mut row = T::record([
+                        ("role", role),
+                        ("subject", T::Principal.optional()),
+                        ("group", T::String.optional()),
+                    ]);
                     if let T::Record(fields) = &mut row {
                         for field in Rc::make_mut(fields).values_mut() {
                             field.readonly = true;
@@ -1079,7 +1200,7 @@ impl<'a> Checker<'a, '_> {
                 if matches!(ty, T::Optional(_) | T::Undefined) || !json_input(ty) {
                     return Err(self.error(s, &format!("decode {JSON_TYPES}")));
                 }
-                decoded(plain(ty))
+                decoded(plain(ty, &mut |_| ()))
             }
             ("decode", [], [_]) => {
                 return Err(self.error(s, "write the type of the item, as in decode<Order>(item)"));
@@ -2013,22 +2134,36 @@ fn decoded(value: Ty) -> Ty {
     )
 }
 
-/// Returns the type of a decoded value. It holds copies of a row's fields, and
-/// no row.
-fn plain(t: &Ty) -> Ty {
+/// Returns the type of a value that has copies of a row's fields, and no row.
+/// A decoded value is one, and so is a list that another instance offers.
+/// `each` can change a field of a record.
+pub(crate) fn plain(t: &Ty, each: &mut dyn FnMut(&mut Field)) -> Ty {
     match t {
         T::Record(fields) | T::Row(_, fields) => {
             let mut fields = Fields::clone(fields);
             for field in fields.values_mut() {
-                field.ty = plain(&field.ty);
+                field.ty = plain(&field.ty, each);
+                each(field);
             }
             T::Record(fields.into())
         }
-        T::Tuple(items) => T::Tuple(items.iter().map(plain).collect::<Vec<_>>().into()),
-        T::Union(items) => T::Union(items.iter().map(plain).collect::<Vec<_>>().into()),
-        T::Array(t, mode) => T::Array(plain(t).into(), *mode),
-        T::Optional(t) => plain(t).optional(),
-        T::Nullable(t) => T::Nullable(plain(t).into()),
+        T::Tuple(items) => T::Tuple(
+            items
+                .iter()
+                .map(|t| plain(t, each))
+                .collect::<Vec<_>>()
+                .into(),
+        ),
+        T::Union(items) => T::Union(
+            items
+                .iter()
+                .map(|t| plain(t, each))
+                .collect::<Vec<_>>()
+                .into(),
+        ),
+        T::Array(t, mode) => T::Array(plain(t, each).into(), *mode),
+        T::Optional(t) => plain(t, each).optional(),
+        T::Nullable(t) => T::Nullable(plain(t, each).into()),
         t => t.clone(),
     }
 }

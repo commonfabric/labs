@@ -521,11 +521,25 @@ async fn unsubscribe_runs_on_drop_and_close_before_the_next_request() -> Result<
     let (socket, mut peer) = pair().await?;
     let server = SigningKey::from_seed(&[2; 32]);
     let person = Arc::new(credentials(1));
+    let (started, reading) = tokio::sync::oneshot::channel();
     let respond = async {
         let open = challenge(&mut peer, &server, 1, &person, None).await?;
         welcome(&mut peer, &server, open, person.signer.did(), 0, 60000).await?;
-        for seq in 1..=2 {
-            let ClientMessage::Subscribe(sub) = ClientMessage::decode(&binary(&mut peer).await?)?
+        let (ClientMessage::Subscribe(canceled), _) =
+            ClientMessage::decode_read(&binary(&mut peer).await?)?
+        else {
+            panic!()
+        };
+        started.send(()).unwrap();
+        assert_eq!(
+            ClientMessage::decode(&binary(&mut peer).await?)?,
+            ClientMessage::Unsubscribe(UnsubscribeMessage {
+                sub_id: canceled.sub_id
+            })
+        );
+        for seq in 1..=3 {
+            let (ClientMessage::Subscribe(sub), options) =
+                ClientMessage::decode_read(&binary(&mut peer).await?)?
             else {
                 panic!()
             };
@@ -545,6 +559,10 @@ async fn unsubscribe_runs_on_drop_and_close_before_the_next_request() -> Result<
                 .encode()?,
             )
             .await?;
+            assert_eq!(options.once, seq == 1);
+            if options.once {
+                continue;
+            }
             assert_eq!(
                 ClientMessage::decode(&binary(&mut peer).await?)?,
                 ClientMessage::Unsubscribe(UnsubscribeMessage { sub_id: sub.sub_id })
@@ -563,6 +581,16 @@ async fn unsubscribe_runs_on_drop_and_close_before_the_next_request() -> Result<
         )
         .await?;
         let base = client.home_address()?;
+        tokio::select! {
+            _ = client.open_read(&base, [7; 32], 1, Default::default(), true) => panic!("no reply"),
+            result = reading => result?,
+        }
+        // A completed one-time read needs no unsubscribe.
+        drop(
+            client
+                .open_read(&base, [7; 32], 1, Default::default(), true)
+                .await?,
+        );
         for explicit in [true, false] {
             let mut sub = client
                 .open_read(&base, [7; 32], 1, Default::default(), false)
@@ -572,6 +600,66 @@ async fn unsubscribe_runs_on_drop_and_close_before_the_next_request() -> Result<
                 sub.unfollow().await?;
             }
         }
+        Ok::<_, Box<dyn std::error::Error + Send + Sync>>(())
+    };
+    timeout(TIMEOUT, async { tokio::try_join!(respond, receive) }).await??;
+    Ok(())
+}
+
+#[tokio::test]
+async fn canceling_a_description_sends_no_unsubscribe_before_the_next_request() -> Result<()> {
+    use commonfabric_core_ir::plan::{LineageId, PlanHash};
+    use commonfabric_core_protocol::resolve::{Kind, Resolve, Resolved, ResolvedMessage};
+
+    let dir = tempfile::tempdir()?;
+    let (mut client, mut peer) = journal_session(Journal(dir.path().to_owned())).await?;
+    let space = client.principal().digest();
+    let address = crate::at(&client.home_address()?, crate::Entity::Row([6; 32]), vec![])?;
+    let canceled = tokio::select! {
+        _ = client.describe_labeled(&address) => panic!("The peer has not replied"),
+        bytes = binary(&mut peer) => Resolve::decode(&bytes?).unwrap(),
+    };
+    let respond = async {
+        // The next message must be the new resolution, even though the first
+        // request ended without an answer.
+        describe_target(&mut peer, space).await?;
+        let next = Resolve::decode(&binary(&mut peer).await?).unwrap();
+        assert_ne!(next.request_id, canceled.request_id);
+        let reply = |seq, request_id, result| {
+            ResolvedMessage {
+                seq,
+                request_id,
+                result,
+            }
+            .encode()
+            .unwrap()
+        };
+        send(
+            &mut peer,
+            0,
+            reply(3, canceled.request_id, Resolved::NotFound),
+        )
+        .await?;
+        let found = Resolved::Found {
+            kind: Kind::Instance {
+                lineage: LineageId([4; 32]),
+                plan: PlanHash([5; 32]),
+            },
+            space,
+            entity: [6; 32],
+            canonical: next.address,
+        };
+        send(&mut peer, 0, reply(4, next.request_id, found)).await
+    };
+    let receive = async {
+        let described = client.describe(&address).await?;
+        assert_eq!(described["exports"][0]["name"], "items");
+        assert_eq!(described["exports"][1]["name"], "reset");
+        // A late miss for the canceled request leaves the cached description
+        // available after the server confirms the same plan.
+        let cached = client.describe_labeled(&address).await?;
+        assert_eq!(cached.plan_hash, PlanHash([5; 32]));
+        assert_eq!(cached.exports[0].name, "items");
         Ok::<_, Box<dyn std::error::Error + Send + Sync>>(())
     };
     timeout(TIMEOUT, async { tokio::try_join!(respond, receive) }).await??;
@@ -1800,18 +1888,19 @@ async fn waiting_stops_before_it_would_overrun_the_budget() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let (mut client, mut peer) = journal_session(Journal(dir.path().to_owned())).await?;
     let seen = notices(&mut client);
-    // Exponential backoff: 40 ms + 80 ms = 120 ms fit in 160 ms; a third wait
-    // (160 ms) would end at ~280 ms and exceed the budget.
+    // The waits are the requested delay times 1, 2 and 4: 10 ms, 20 ms and
+    // 59,980 ms. The third is within the budget alone, but not after the 30 ms
+    // that the first two take.
     client.set_busy_retry(Some(crate::BusyRetry {
-        max_wait: Duration::from_millis(160),
+        max_wait: Duration::from_secs(60),
         min_delay: Duration::from_millis(10),
+        max_delay: Duration::from_secs(60),
         jitter_pct: 0,
-        ..Default::default()
     }));
     let address = client.home_address()?;
     let respond = async {
-        for seq in 1..=3 {
-            resolution(&mut peer, seq, Some(40)).await?;
+        for (seq, delay) in [(1, 10), (2, 10), (3, 14_995)] {
+            resolution(&mut peer, seq, Some(delay)).await?;
         }
         Ok::<_, Box<dyn std::error::Error + Send + Sync>>(())
     };
@@ -1820,13 +1909,12 @@ async fn waiting_stops_before_it_would_overrun_the_budget() -> Result<()> {
     let (result, ()) = timeout(TIMEOUT, async { tokio::try_join!(resolve, respond) }).await??;
     let error = result.unwrap_err();
     assert!(error.is_busy(), "{error:?}");
-    assert_eq!(error.retry_after_ms(), Some(40));
-    assert!(started.elapsed() >= Duration::from_millis(120));
+    assert_eq!(error.retry_after_ms(), Some(14_995));
+    assert!(started.elapsed() >= Duration::from_millis(30));
     let seen = seen.lock().unwrap();
     assert_eq!(seen.len(), 2);
-    assert_eq!(seen[0].wait, Duration::from_millis(40));
-    assert_eq!(seen[1].wait, Duration::from_millis(80));
-    assert!(seen.iter().map(|n| n.wait).sum::<Duration>() <= Duration::from_millis(160));
+    assert_eq!(seen[0].wait, Duration::from_millis(10));
+    assert_eq!(seen[1].wait, Duration::from_millis(20));
     Ok(())
 }
 

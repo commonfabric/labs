@@ -40,7 +40,7 @@ decision.
 | --- | --- |
 | A verb that runs in another pattern of the same event (`event.rs`, after `verb_access`) | `.map_err(\|_\| Policy)` discards the inner result, so "Enter a title" is lost |
 | A call into another space (`Answer` in `event/calls.rs`, XSPACE-69) | The text is discarded by design, the class stays |
-| The browser core (`exec/src/client/mod.rs`, `Change::Refused { event }`) | It has no reason. `abi/browser-codec.ts` writes `policy` for tag 8. A refused subscription uses the same command without an event, so the page then speaks of an action |
+| The browser core (`exec/src/client/mod.rs`, `Change::Refused { event }`) | It has no reason. `abi/browser-codec.ts` writes `policy` for tag 8. A refused view uses `ViewRefused` (tag 16) with the subscription number, so its place can show the refusal |
 | `refusalMessage` in `runtime/lib-shell/src/row/mount.ts` | Nothing. It shows a handler's text, and one sentence for each other class |
 | Command line (`cf/src/main.rs`), files (`runtime/fuse/row-mount/vfs.ts`), agent harness (`harness/fabric/src/events.rs`) | Nothing. Each has a list of the classes: exit statuses, error numbers; the model gets class and detail. There is no MCP code |
 
@@ -50,7 +50,7 @@ decision.
 | --- | --- | --- |
 | A readable row with one private field | `pack_output` in `exec/src/client/views.rs` | The page. Only links and titles are withheld alone, by `withheld()` |
 | A strict list with a row whose existence is private, or a lookup or total over it | `Read::scan`, `observe` and `query` in `exec/src/eval/query.rs` | The list, then the page, because `views::walk` and `Builder::visit` pass the error on with `?` |
-| An embedded pattern | `exec_core/mounts.rs` | An instance that is shown by a reference: only its place, which says "This item is not available." and no reason. The same holds for a sub-pattern past the limit of XSPACE-59. A lookup or input that only a part declares: that part. Every other failure of a sub-pattern: the page around it |
+| An embedded pattern | `exec_core/mounts.rs` | An instance that is shown by a reference: only its place, which says "This item is not available." and no reason. A lookup or input that only a part declares: that part stays empty. Every other failure of a sub-pattern: only its place, with the same text. A limit that the parts reach together in the browser: the page |
 | A page that opens, or an open page | `Demand::release_with`, `Peer::refuse_bound`; `Reset` in `server/src/exec_core.rs` | The page, or its rows. The answer is `NotFound`; `runtime/client/src/driver/engine.ts` ignores the code and says "Pattern subscription refused" |
 | An event | `Evaluator::invoke` in `exec/src/runtime/invocation.rs` | The event, also when the unreadable input is never used. Plan 5 changes that |
 
@@ -212,8 +212,7 @@ exceptions for 1.5 in `server/tests/places.rs`, and `Stage::late` in
 `exec/src/client/member.rs`). A refused nested query ends one expression,
 through `cfc::withheld`. Lists, regions and embedded patterns draw the mark,
 with no label, count or cause. An embedded instance already loses only its
-place, and its fixed text goes. *Removed:* the option `onUnavailable` in
-`runtime/client/src/render/renderer.ts`, which no host sets, and
+place, as a sub-pattern does, and its fixed text goes. *Removed:*
 `UnavailableProjection` where the cause is a label. *Tests:*
 `exec/tests/execution/row_events.rs`, `runtime/client/test/renderer.test.ts` and
 `server/tests/support/instance_bindings.rs`: a second list stays; adding and

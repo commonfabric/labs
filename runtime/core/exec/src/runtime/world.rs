@@ -3,7 +3,7 @@
 use std::rc::Rc;
 
 use commonfabric_core_ir::{identity::Id, plan::*};
-use commonfabric_core_kernel::{Clearance, LabelDictionary, TimedLabel};
+use commonfabric_core_kernel::{Clearance, LabelDictionary, Recipient, TimedLabel};
 use commonfabric_core_oplib::Fuel;
 
 use super::{Datum, RowKey, RowTable, RunFault};
@@ -378,7 +378,9 @@ impl World {
 pub struct EmbeddingBinding {
     pub model: [u8; 32],
     pub dimension: usize,
-    pub ceiling: TimedLabel,
+    pub recipient: Recipient,
+
+    /// What an answer of the service carries as evidence.
     pub response: TimedLabel,
 }
 
@@ -544,6 +546,9 @@ pub struct World {
     #[cfg(any(feature = "server", not(target_arch = "wasm32")))]
     pub wishes: crate::wish::Sources,
     pub inputs: PlanTable<InputId, (RowKey, FieldId)>,
+    /// The inputs of a part that read as their declared default, because its
+    /// page leaves them out. The elements of a list get their identity from the ID.
+    pub left_out: PlanTable<InputId, Id>,
     #[cfg(any(feature = "server", not(target_arch = "wasm32")))]
     pub embeddings: PlanTable<String, EmbeddingBinding>,
     /// Only the authenticated session for this partition can see non-space rows.
@@ -579,6 +584,9 @@ pub struct World {
     /// this instance says about them, which decides nothing.
     #[cfg(not(target_arch = "wasm32"))]
     pub lent: PlanTable<RelationId, super::Lent>,
+
+    /// Who learns what the service of an effect receives.
+    pub services: PlanTable<EffectId, Recipient>,
     pub integrity: Versioned<PlanTable<PolicyId, Clearance>>,
 }
 

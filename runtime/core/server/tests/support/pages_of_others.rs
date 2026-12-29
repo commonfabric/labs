@@ -6,7 +6,8 @@ use super::{
     instance_bindings::{
         address, alice, field_reference, instance, invoke_when_free, open_view, pattern, text,
     },
-    part_lookups::{paint, paints},
+    part_lookups::paints,
+    socket::paint,
     *,
 };
 use commonfabric_core_abi::Core;

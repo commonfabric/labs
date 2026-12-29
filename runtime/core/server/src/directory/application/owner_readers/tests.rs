@@ -72,9 +72,9 @@ impl Lines {
         versions: &[Option<&ExecutablePlan>],
     ) -> BTreeMap<Option<usize>, Option<Vec<usize>>> {
         let mut search = Search::new(reads, self.list).unwrap();
-        for version in versions {
+        for (index, version) in versions.iter().enumerate() {
             if !search.missing.is_empty() {
-                search.visit(*version);
+                search.visit(PlanHash([index as u8; 32]), *version);
             }
         }
         let place = |field| self.fields.iter().position(|id| *id == field).unwrap();
@@ -84,7 +84,7 @@ impl Lines {
         };
         let rules = search.finish(reads).into_iter();
         let rules = rules.map(|(part, rules)| {
-            let rules = rules.map(|rules| rules.into_iter().map(rule).collect());
+            let rules = rules.map(|rules| rules.into_iter().map(|(_, def)| rule(def)).collect());
             (part.map(place), rules)
         });
         rules.collect()
@@ -144,4 +144,76 @@ fn a_version_that_cannot_be_read_leaves_unknown_only_what_later_ones_lack() {
     let found = lines.found(&public, &[None, Some(&private)]);
     let unknown = [None, Some(0), Some(1)].map(|part| (part, None));
     assert_eq!(found, unknown.into());
+}
+
+/// The version that removed the field has no role. The one that protected
+/// the field supplies the role's declaration when the branch reads it.
+#[test]
+fn a_retained_rule_keeps_the_version_that_declared_its_role() {
+    let source = LINES
+        .replace(
+            "type Confidential",
+            "type UserRole, type Principal, type Confidential",
+        )
+        .replace(
+            "Reader<\"did:key:first\">",
+            "readonly [UserRole<\"readers\">]",
+        )
+        .replace("lines: Line[]", "readers: Principal[]; lines: Line[]");
+    let (_, compiled) = crate::directory::remote::tests::compile(&source);
+    let private = decode_executable(&compiled.plan_bytes).unwrap();
+    assert!(inputs::uses_roles(&private));
+    let (&list, names) = compiled
+        .updated_lock
+        .fields
+        .iter()
+        .find(|(_, names)| names.active.contains_key("kept"))
+        .unwrap();
+    let list = RelationId(list);
+    let text = FieldId(names.active["text"]);
+    let mut public = private.clone();
+    public
+        .relations
+        .get_mut(&list)
+        .unwrap()
+        .fields
+        .get_mut(&text)
+        .unwrap()
+        .floor = None;
+    let mut latest = public.clone();
+    latest
+        .relations
+        .get_mut(&list)
+        .unwrap()
+        .fields
+        .remove(&text);
+    latest.policies.retain(|_, rule| !inputs::names_role(rule));
+    assert!(!inputs::uses_roles(&latest));
+    let mut search = Search::new(&public, list).unwrap();
+    let source = PlanHash([2; 32]);
+    search.visit(PlanHash([3; 32]), Some(&latest));
+    search.visit(source, Some(&private));
+    let rules = search.finish(&public);
+    let kept = rules[&Some(text)].as_ref().unwrap();
+    assert_eq!(kept.len(), 1);
+    assert_eq!(kept[0].0, source);
+
+    // The newer plan can keep the list without using it as a role. Its
+    // own privacy rule then decides whether the old field has any readers.
+    let lock = &compiled.updated_lock;
+    let bindings = BTreeMap::new();
+    let columns = super::super::input_columns(&latest, lock, &bindings).unwrap();
+    let input =
+        commonfabric_core_ir::plan::InputId(lock.exports.active["input:entry#Page.readers"]);
+    let place = &columns[&input];
+    let membership = Some(vec!["did:key:first".to_string()]);
+    let mut roles = inputs::Roles::from([(input, membership.clone())]);
+    inputs::keep_visible_roles(&latest, Some(lock), &bindings, &mut roles);
+    assert_eq!(roles[&input], membership);
+    let note = FieldId(names.active["note"]);
+    let floor = latest.relations[&list].fields[&note].floor.unwrap();
+    let row = latest.relations.get_mut(&place.relation).unwrap();
+    row.fields.get_mut(&place.field).unwrap().floor = Some(floor);
+    inputs::keep_visible_roles(&latest, Some(lock), &bindings, &mut roles);
+    assert_eq!(roles[&input], None);
 }

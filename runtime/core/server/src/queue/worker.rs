@@ -31,8 +31,8 @@ use crate::{
 };
 
 use super::{
-    AdmittedRequest, EventPreparer, Queue, Request, SpaceConfig, Turn, admission::AdmissionState,
-    rejected,
+    AdmittedRequest, BatchEnd, EventPreparer, Queue, Request, SpaceConfig, Turn,
+    admission::AdmissionState, rejected,
 };
 
 /// Read and label state available to a view operation.
@@ -175,6 +175,12 @@ pub trait SpaceCore {
 
     /// Supplies the argument preparation and fuel bound used at admission.
     fn event_preparer(&self) -> EventPreparer;
+
+    /// Decides which events are the last of their batch. The queue asks when it
+    /// takes the batch, so the answer follows every earlier commit.
+    fn batch_end(&self) -> BatchEnd {
+        Box::new(|_| false)
+    }
 
     /// Registers demand after a successful view read at a durable position.
     fn subscribe(
@@ -478,6 +484,7 @@ impl Running {
         queue.state.lock().expect("queue lock").admission = Some(AdmissionState {
             events: admission,
             prepare: core.event_preparer(),
+            ends_batch: core.batch_end(),
             redeliver: C::redeliver,
             last_time,
             lookups: 0,
@@ -568,20 +575,15 @@ impl Running {
         {
             crate::exec_core::diagnostics::subscription(message, "prepare", &*error);
             if replacement.is_some() {
-                request.session.unsubscribed(message.sub_id);
-                let actor = request.session.acting;
-                if let Some((_, active)) = subscribed.sessions.get_mut(&actor.id) {
-                    active.remove(&message.sub_id);
-                }
-                core.unsubscribe(
-                    CoreRead {
-                        worlds,
-                        sequencer: &Sequencer::resume(store, sequencing),
-                        labels,
-                    },
-                    actor,
-                    message.sub_id,
-                );
+                let mut worker = Worker {
+                    core,
+                    worlds,
+                    sequencer: &mut Sequencer::resume(store, sequencing),
+                    labels,
+                    subscribed,
+                };
+                worker.unsubscribe(&request.session, message.sub_id);
+                worker.recheck_editors();
             }
             request.session.send(refusal(
                 message.sub_id,
@@ -675,10 +677,18 @@ impl Running {
 
             Turn::View(request, mode) => worker.view(queue, request, mode)?,
         }
-        worker.refresh_editors(&[], &[]);
         if pattern {
             core.refresh_indexes(store, worlds)?;
         }
+        // The streams are read with the plans that are installed now.
+        Worker {
+            core,
+            worlds,
+            sequencer: &mut Sequencer::resume(store, sequencing),
+            labels,
+            subscribed,
+        }
+        .recheck_editors();
 
         Ok(true)
     }
@@ -816,17 +826,7 @@ impl<C: SpaceCore + 'static> Worker<'_, '_, C> {
                         }
                         ViewReply::Refusal(reason) => {
                             if replacement {
-                                active.remove(&sub_id);
-                                session.unsubscribed(sub_id);
-                                self.core.unsubscribe(
-                                    CoreRead {
-                                        worlds: self.worlds,
-                                        sequencer: self.sequencer,
-                                        labels: self.labels,
-                                    },
-                                    acting,
-                                    sub_id,
-                                );
+                                self.unsubscribe(&session, sub_id);
                             }
                             refusal(sub_id, request_id, reason)
                         }
@@ -864,14 +864,8 @@ impl<C: SpaceCore + 'static> Worker<'_, '_, C> {
                 }
             }
             ClientMessage::Unsubscribe(message) => {
-                if let Some((_, active)) = self.subscribed.sessions.get_mut(&acting.id)
-                    && active.remove(&message.sub_id)
-                {
-                    self.subscribed
-                        .editors
-                        .forget(acting.id, Some(message.sub_id));
-                    session.unsubscribed(message.sub_id);
-                    self.core.unsubscribe(read, acting, message.sub_id);
+                if self.subscribed.is_subscribed(acting.id, message.sub_id) {
+                    self.unsubscribe(&session, message.sub_id);
                 }
                 return Ok(());
             }
@@ -879,6 +873,26 @@ impl<C: SpaceCore + 'static> Worker<'_, '_, C> {
         };
         session.send(reply);
         Ok(())
+    }
+
+    /// An editor can name a different instance, so removing the page's
+    /// projection alone would leave its text and carets streaming.
+    fn unsubscribe(&mut self, session: &Session, sub_id: u32) {
+        let acting = session.acting;
+        if let Some((_, active)) = self.subscribed.sessions.get_mut(&acting.id) {
+            active.remove(&sub_id);
+        }
+        self.subscribed.editors.forget(acting.id, Some(sub_id));
+        session.unsubscribed(sub_id);
+        self.core.unsubscribe(
+            CoreRead {
+                worlds: self.worlds,
+                sequencer: self.sequencer,
+                labels: self.labels,
+            },
+            acting,
+            sub_id,
+        );
     }
 
     /// A successful subscribe has already checked and registered the current
@@ -1004,7 +1018,7 @@ impl<C: SpaceCore + 'static> Worker<'_, '_, C> {
         {
             return Err("The core returned invalid durable outcomes".into());
         }
-        self.refresh_editors(admitted, &delivery.outcomes);
+        self.settle_editors(admitted, &delivery.outcomes);
         for (event, outcome) in admitted.iter().zip(&mut delivery.outcomes) {
             if event.message.handler == commonfabric_core_abi::collaborative::EDIT
                 && let Outcome::Receipt(receipt) = outcome

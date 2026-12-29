@@ -271,8 +271,8 @@ export { browserSupport, type BuildManifest, loadBuild } from "./manifest.ts";
 export {
   DeploymentUnavailable,
   newestBuild,
-  reloadForUpdate,
   type SignedDescription,
+  storeThenReload,
 } from "./reload.ts";
 export {
   PendingEventsStore,

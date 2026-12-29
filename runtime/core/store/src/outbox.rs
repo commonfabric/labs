@@ -1,6 +1,6 @@
 //! Durable effect attempts, create-only egress, and response inputs (EFFECT-11).
 
-use commonfabric_core_kernel::Label;
+use commonfabric_core_kernel::{FactoredLabel, Label};
 use rusqlite::params;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -228,7 +228,13 @@ pub enum OutboxResponse {
 #[serde(into = "StoredBinding")]
 pub struct Binding {
     pub idempotent: bool,
+
+    /// The readers and the evidence of the answer, without a rule of the request
+    /// that releases it. Only the queue of an agent uses these readers, and a
+    /// server loads no value with such a rule for a handler or a page. The answer
+    /// itself gets the label of the request.
     pub response_label: Label,
+
     pub instance: [u8; 32],
     pub handler: u32,
     pub owning_row: Option<[u8; 32]>,
@@ -259,6 +265,20 @@ impl From<Binding> for StoredBinding {
             owning_row: binding.owning_row,
         }
     }
+}
+
+/// An answer keeps the request's release rules, the service's evidence and
+/// every restriction on readers that the binding and the request impose.
+fn answer_label(labels: &LabelStore, request: &Request) -> Option<FactoredLabel> {
+    let asked = labels.label(request.request_label)?;
+    let asked = labels.dictionary().resolve(asked).ok()?;
+    let mut plain = request.binding.response_label.clone();
+    if plain.confidentiality != asked.confidentiality() {
+        plain
+            .confidentiality
+            .extend_from_slice(asked.confidentiality());
+    }
+    FactoredLabel::new(plain, asked.exchange_units().to_vec()).ok()
 }
 
 /// Completes a sequencer entry inside its own batch. Refused overlays have
@@ -853,15 +873,13 @@ impl Outbox {
             (_, State::Sent) => State::Completed,
             _ => return Err(Error::Format("Invalid outbox transition")),
         };
-        let stamp = request.binding.response_label.clone();
-        let shape = commonfabric_core_kernel::FactoredLabel::try_from(stamp.clone())
-            .map_err(|_| Error::Format("Invalid sink label"))?;
         let mut labels = LabelStore::load_for_writer(self.store())
             .map_err(|_| Error::Format("Cannot resolve sink label"))?;
+        let shape = answer_label(&labels, request).ok_or(Error::Format("Invalid sink label"))?;
         let label = match labels.find_class(&shape) {
             Some(id) => id,
             None => labels
-                .write(self.store_mut(), |tx| tx.intern_class(stamp))
+                .write(self.store_mut(), |tx| tx.intern_class_shape(&shape))
                 .map_err(|error| match error {
                     crate::labels::Error::Binding(error) => error,
                     _ => Error::Format("Cannot store sink label"),
@@ -944,6 +962,7 @@ fn a_batch_carries_the_largest_response_and_no_larger_one() -> Result<()> {
             evidence: None,
             admitted_at_ms: 1000,
             random_seed: [5; 32],
+            provenance: None,
         };
         let result = Sequencer::open(&mut store, BatchLimits::default())?.submit(
             vec![event],

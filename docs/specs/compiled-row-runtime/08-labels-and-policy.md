@@ -57,7 +57,9 @@ across viewers is in
   the read's row mode (LABEL-40, VIEW-82), and an aggregate over the rows
   is typed as LABEL-91 says. The outcome carries the confidentiality of
   the value tested, and where it decides which rows appear it goes to
-  their existence (LABEL-36). Nothing gains integrity by being read. This
+  their existence (LABEL-36). Nothing gains integrity by being read. An
+  input that its page leaves out has no value to test. It reads as the
+  default that the reader declares, which carries no integrity. This
   requirement is proposed, and is a row of
   [Rulings needed](#rulings-needed).
 - **LABEL-93.** A handler that requires integrity of an input is not run
@@ -103,9 +105,10 @@ across viewers is in
   another space or server is given the receiver's identifiers through the
   dictionary, field by field, so per-field integrity and provenance survive
   the crossing.
-- **LABEL-8.** The ceiling of a sink is a property of the sink and is
-  checked at the boundary. It is not interned as a class, because classes
-  would otherwise multiply with every combination of viewers.
+- **LABEL-8.** What may go to a sink is checked at the boundary, from the
+  recipient of the sink and the access of the person who asks (EFFECT-2). It is
+  not interned as a class, because classes would otherwise multiply with every
+  combination of viewers.
 - **LABEL-61.** A dictionary entry is immutable. Interning an atom or a
   record whose attributes differ from the stored entry's is a fault, and no
   caller obtains a view of an entry that it can change.
@@ -327,8 +330,7 @@ Checks run in four places:
   does attest that a row represents the principal. What the delegate writes
   to a field that declares authorship carries
   `AuthoredFor { principal, delegate }` (§4.9.6), minted by the server from
-  the authenticated delegation, where the deployment sets
-  `record_delegate_authors`. Without the setting it carries no authorship. The atom states that the
+  the authenticated delegation. The atom states that the
   delegate wrote the value in a session that acts for the principal. It does
   not state that the principal asked for the value or saw it. It belongs to
   one value, as `AuthoredBy` does: a computed or replaced value does not
@@ -562,7 +564,7 @@ timing the engine reports, and an audit record.
 - **LABEL-89.** A verdict given at compile time is the kernel's answer over
   declared labels (CORE-99). A site whose decision depends on a row's
   label, a grant, the acting principal, the label of an argument, a time
-  such as an expiry, or the ceiling of a sink, or whose derivation is
+  such as an expiry, or the recipient of a sink, or whose derivation is
   `Dynamic`, is checked at commit, whatever the compiler reported.
 - **LABEL-98.** A wish adds nothing to a label and takes nothing from
   one. A value read through a wish carries the label of the export, and
@@ -996,11 +998,11 @@ D13 limits input shaping to the input in LABEL-58 that wakes pattern code.
 | A merge, an undo, a recovery, or a change of schema widens or reverts declared policy, with no authorization | LABEL-51, LABEL-53, LABEL-86 | T-LABEL-19 | C-099, A-047, A-054 |
 | What is called a signature is a keyed hash that the verifier can produce, or a string nobody checks | LABEL-79 | T-LABEL-27 | C-102 |
 | Grants, revocations, consumed claims, and retired fields are held in process memory | LABEL-66 | T-LABEL-20 | C-103 |
-| A sink's ceiling is interned with data classes, so classes multiply with the set of viewers | LABEL-8 | T-LABEL-21 | A-019, A-145 |
+| What each viewer may send is interned with data classes, so classes multiply with the set of viewers | LABEL-8 | T-LABEL-21 | A-019, A-145 |
 | The ceiling that decides where a row is stored is copied onto the row as its declared label | LABEL-65 | T-LABEL-12 | A-008 |
 | Identifiers from one space's dictionary are compared with, or looked up in, another's | LABEL-7 | T-LABEL-8 | C-154, B-104, A-017 |
 | A label that packs expiry and per-row provenance into one identifier makes the dictionary grow with the rows | LABEL-1, LABEL-4 | T-LABEL-15 | A-041 |
-| An outbox entry is sent with no check of its label against the sink's ceiling | LABEL-8, and the outbox rules of [Effects and agents](10-effects-and-agents.md) | T-LABEL-21 | C-104 |
+| An outbox entry is sent without checking what its sender may send to the recipient | LABEL-8, and the outbox rules of [Effects and agents](10-effects-and-agents.md) | T-LABEL-21 | C-104 |
 | Nothing shapes or batches delivery, handlers read a millisecond clock, and a document claims timing bounds that no code implements | LABEL-54 to LABEL-60, LABEL-68, LABEL-87 | T-LABEL-16 | C-105, A-427 to A-430 |
 | A refusal says only that a write was refused, so its author cannot find the read that caused it, or it names the cause to a caller who may not read it | LABEL-88, LABEL-33 | T-LABEL-28 | B-172 |
 | An integrity floor is checked once for a write site, and a row whose values came from an unverified source passes with the rest | LABEL-22 | T-LABEL-9 | D-019 |
@@ -1107,10 +1109,10 @@ D13 limits input shaping to the input in LABEL-58 that wakes pattern code.
 - **T-LABEL-20. Policy state after a reopen.** A grant, a revocation, a
   consumed claim, a retired field, and a declared policy each give the same
   decision after the database is closed and reopened.
-- **T-LABEL-21. Many viewers.** With fifty viewers, each with its own sink,
-  the number of confidentiality classes in the dictionary does not grow
-  with the viewers, and the lookups of a commit check stay the same. An
-  outbox entry whose label does not flow to its sink's ceiling is not sent.
+- **T-LABEL-21. Many viewers.** With fifty viewers who send to one sink, the
+  number of confidentiality classes in the dictionary does not grow with the
+  viewers, and the lookups of a commit check stay the same. An outbox entry
+  that its person may not read is not sent.
 - **T-LABEL-22. Missing inputs.** A grant lookup with no resource, a check
   with no time, a comparison of declared labels with no baseline, a reader
   rule with no member set, and a floor check with no evidence context are
@@ -1300,8 +1302,7 @@ D13 limits input shaping to the input in LABEL-58 that wakes pattern code.
 - **T-LABEL-45. What a delegate writes.** A person's session and a session
   that acts for them each write the same words to a field that declares
   `authored-by` and a field that declares `authored-for`, and each uploads a
-  file. With the setting off, only the person's writes hold a claim. With it
-  on, the delegate's writes to the two declaring fields and the file hold
+  file. The delegate's writes to the two declaring fields and the file hold
   `AuthoredFor`, which meets a requirement for `authored-for` and none for
   `authored-by`. Each can replace what the other wrote.
 
@@ -1319,7 +1320,8 @@ D13 limits input shaping to the input in LABEL-58 that wakes pattern code.
   work per label class.
 - [Client and rendering](09-client-and-rendering.md) specifies trusted
   actions and where gesture evidence comes from.
-- [Effects and agents](10-effects-and-agents.md) checks sink ceilings.
+- [Effects and agents](10-effects-and-agents.md) checks what a person may
+  send to a sink.
 - [Releases and following](25-releases-and-following.md) signs release
   statements and submits the upgrade that LABEL-99 gives its acting principal.
 

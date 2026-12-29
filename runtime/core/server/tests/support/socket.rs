@@ -26,6 +26,17 @@ use tokio_tungstenite::{
     tungstenite::{Message, client::IntoClientRequest},
 };
 
+/// Gives a message to a browser and returns what it paints.
+#[allow(dead_code)]
+pub(super) fn paint(browser: &mut Core, message: &[u8]) -> Vec<u8> {
+    let reply = browser.deliver(message);
+    assert!(reply.starts_with(b"CRAB\x01\x00"), "{reply:?}");
+    let clock = [b"CRAB\x01".as_slice(), &0f64.to_le_bytes()].concat();
+    let render = browser.tick(&clock);
+    assert!(render.starts_with(b"CRAB\x01\x00"), "{render:?}");
+    render
+}
+
 pub(super) struct Socket {
     pub(super) inner: WebSocketStream<MaybeTlsStream<TcpStream>>,
     pub instance: [u8; 32],
@@ -321,16 +332,24 @@ pub(super) async fn signed_view(
     signer: u8,
     view: u32,
 ) -> (Socket, commonfabric_core_protocol::interaction::Session) {
-    let (socket, token, session) = open_session(
-        format!("ws://{addr}/ws"),
-        signer,
-        browser(),
-        &[],
-        None,
-        vec!["base".into(), "d52".into(), "d52-compact".into()],
-        None,
-    )
-    .await;
+    let (socket, session, _) = signed_page(addr, n, hash, signer, view).await;
+    (socket, session)
+}
+
+/// Opens a page in a session that signs its events, with the page's first rows.
+#[allow(dead_code)]
+pub(super) async fn signed_page(
+    addr: SocketAddr,
+    n: u8,
+    hash: PlanHash,
+    signer: u8,
+    view: u32,
+) -> (
+    Socket,
+    commonfabric_core_protocol::interaction::Session,
+    FirstMessage,
+) {
+    let (socket, token, session) = signed_session(addr, signer, &[]).await;
     let instance = lookup(
         addr,
         &format!("/spaces/{}", hex(&[n; 32])),
@@ -338,7 +357,7 @@ pub(super) async fn signed_view(
         token,
     )
     .await;
-    let (socket, _) = subscription(
+    let (socket, first) = subscription(
         socket,
         key(n).did().digest().to_vec(),
         instance.to_vec(),
@@ -346,7 +365,25 @@ pub(super) async fn signed_view(
         view,
     )
     .await;
-    (socket, session.unwrap())
+    (socket, session, first)
+}
+
+/// Opens a session that signs its events. Its key acts for the person who
+/// issued the first of the `delegations`, or for itself without any.
+#[allow(dead_code)]
+pub(super) async fn signed_session(
+    addr: SocketAddr,
+    signer: u8,
+    delegations: &[Vec<u8>],
+) -> (
+    Socket,
+    [u8; 32],
+    commonfabric_core_protocol::interaction::Session,
+) {
+    let understands = vec!["base".into(), "d52".into(), "d52-compact".into()];
+    let url = format!("ws://{addr}/ws");
+    let opened = open_session(url, signer, browser(), delegations, None, understands, None).await;
+    (opened.0, opened.1, opened.2.unwrap())
 }
 
 pub(super) async fn connect(
@@ -480,6 +517,7 @@ pub(super) fn browser_event(socket: &Socket, space: u8, hash: PlanHash, id: &[u8
             .unwrap()
             .as_millis() as f64,
         owning_row: None,
+        provenance: Default::default(),
         arguments: [(
             0,
             Datum::new(Value::Int(7), LabelDictionary::new().public()),

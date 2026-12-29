@@ -15,7 +15,7 @@ mod parked;
 mod portions;
 pub(crate) mod probe;
 #[cfg(all(
-    feature = "test-support",
+    any(test, feature = "test-support"),
     any(target_os = "macos", target_os = "linux")
 ))]
 pub use probe::{FullSyncFailure, with_failed_fullfsync};
@@ -42,6 +42,9 @@ mod source_event;
 mod source_stage;
 pub(crate) mod steps;
 mod text;
+mod unwanted;
+pub(crate) use unwanted::check as check_wanted;
+pub use unwanted::{asked, is_unwanted, read_unless, work_to_end};
 
 #[cfg(test)]
 mod event_crash_tests;
@@ -101,12 +104,19 @@ const FORMAT: &[u8] = b"6";
 /// including sector padding. At 4 KiB per page the ceiling is 48 MiB.
 pub const COMMIT_PAGES: i32 = 12_288;
 
-/// A transaction that finds this many pages in the WAL waits until they are
-/// copied. The host starts no large commit above half of it (`log_is_full`), so
-/// that the other half has room for small commits while the WAL is copied.
+/// A transaction that finds this many pages in the WAL empties it. A small one
+/// goes on instead while the WAL is read or copied. The host starts no large
+/// commit above half of it (`log_is_full`), so that the other half has room for
+/// small commits while the WAL is copied.
 const HIGH_WATER_PAGES: u32 = 2 * COMMIT_PAGES as u32;
 
-/// Recovery must accept the largest commit starting just below high water.
+/// From this many pages on, a commit tells long reads to end. They have until
+/// high water to notice before the commit of an event waits for them.
+const END_READS_PAGES: u32 = HIGH_WATER_PAGES / 4 * 3;
+
+/// Recovery must accept the largest commit starting just below high water. A
+/// transaction that could pass this empties the WAL first. Another version of
+/// the server can open the space next, and refuses a longer WAL too.
 pub const WAL_PAGE_BOUND: u64 = HIGH_WATER_PAGES as u64 + COMMIT_PAGES as u64;
 
 /// A bulk transaction asks for a passive checkpoint when it leaves this many
@@ -153,6 +163,10 @@ pub enum Error {
 
     CheckpointBusy,
     CheckpointClosed,
+
+    /// A commit needed the room in the log that this read kept from being
+    /// reused. The same read can start again.
+    ReadEnded,
     ReadersOpen,
 }
 
@@ -188,6 +202,7 @@ impl fmt::Display for Error {
             Self::CheckpointBusy => {
                 formatter.write_str("A read snapshot is holding back the WAL checkpoint")
             }
+            Self::ReadEnded => formatter.write_str("The read ended to make room in the log"),
             Self::CheckpointClosed => formatter.write_str("The checkpoint connection has closed"),
             Self::ReadersOpen => formatter.write_str("Read connections are still open"),
         }
@@ -588,16 +603,26 @@ struct DeclarationCache {
     retained: Arc<RetainedDeclarations>,
 }
 
+/// Decodes a scalar subquery on a little-endian metadata counter. An
+/// absent key starts at zero. A present value must contain all eight bytes.
+pub(crate) fn counter(row: &rusqlite::Row<'_>, column: usize) -> rusqlite::Result<u64> {
+    Ok(crate::log::decode_meta(
+        row.get::<_, Option<[u8; 8]>>(column)?,
+    ))
+}
+
 /// A locked space with one primary connection and a separate checkpointer for writes.
 pub struct Store {
     pub(crate) members: crate::members::Members,
-    db: Database,
+    // A directory evaluation moves the store at each step. Its stack need
+    // not hold a copy of the connection and its caches at every depth.
+    db: Box<Database>,
     checkpointer: Option<Checkpointer>,
     catalog: Catalog,
     path: PathBuf,
     page_size: u64,
     readers: Arc<ReadGate>,
-    idle_reader: RefCell<Option<Reader>>,
+    idle_reader: RefCell<Option<Box<Reader>>>,
     idle_projections: RefCell<Vec<Store>>,
     pub(crate) reference_publisher: Option<Arc<crate::space::follow::ReferencePublisher>>,
     text_merges: TextMerges,
@@ -708,7 +733,7 @@ impl Store {
         let catalog = Catalog::load(&db)?;
         let store = Self {
             members: Default::default(),
-            db,
+            db: Box::new(db),
             catalog,
             path,
             page_size,
@@ -823,7 +848,7 @@ impl Store {
         let text_merges = TextMerges::recover(&db)?;
         let mut store = Self {
             members: Default::default(),
-            db,
+            db: Box::new(db),
             checkpointer,
             catalog,
             path,
@@ -996,11 +1021,16 @@ impl Store {
             synced::prepare(&self.path)?;
             // SQLite shares the WAL index by inode. Release the lease before
             // the first pragma on the replacement attaches a writable index.
-            let mut db = Database::connect(&self.path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+            let mut db = Box::new(Database::connect(
+                &self.path,
+                OpenFlags::SQLITE_OPEN_READ_WRITE,
+            )?);
             db.blob_work = self.db.blob_work.clone();
             db.keep_wal_on_close()?;
             db.include_work(self.db.take_work());
             self.db = db;
+            // SQLite's data version belongs to one connection.
+            self.unlogged = next_unlogged();
             self.db.configure()?;
             let (checkpointer, page_size) = Self::configure_writer(&self.db, &self.path, true)?;
             self.page_size = page_size;
@@ -1067,15 +1097,28 @@ impl Store {
             .pop())
     }
 
-    /// Identifies the durable head and changes from other connections
-    /// within this writer's lifetime.
+    /// Reads the durable head and SQLite's connection-local change counter
+    /// in one statement, including commits from other processes.
     pub fn plan_cache_position(&self) -> Result<(u64, u64, i64)> {
-        let version = self.db.query("PRAGMA data_version", [], |r| r.get(0))?[0];
-        Ok((
-            crate::log::meta(&self.db, "generation")?,
-            crate::log::meta(&self.db, "batch")?,
-            version,
-        ))
+        // Resolve the pragma outside the durable schema. A virtual table
+        // in that schema can have the same name as the pragma.
+        let sql = "SELECT (SELECT v FROM meta WHERE k='generation'),
+                          (SELECT v FROM meta WHERE k='batch'), data_version
+                   FROM temp.pragma_data_version()";
+        let position = self.db.query(sql, [], |row| {
+            Ok((counter(row, 0)?, counter(row, 1)?, row.get(2)?))
+        })?;
+        position
+            .into_iter()
+            .next()
+            .ok_or(Error::Format("Missing plan position"))
+    }
+
+    /// Distinguishes connections and local transactions, including metadata
+    /// writes that have no batch number. A transaction increments the epoch
+    /// once when it begins and once when it ends.
+    pub fn plan_cache_epoch(&self) -> (u64, u64) {
+        (self.unlogged, self.readers.combined.epoch())
     }
 
     /// Shares immutable declarations across branch reads. Active versions,
@@ -1618,11 +1661,18 @@ impl Store {
         &self,
         query: impl FnOnce(&Snapshot<'_>) -> Result<T>,
     ) -> Result<(T, Work)> {
+        self.with_reader(|reader| reader.read(query))
+    }
+
+    pub(crate) fn with_reader<T>(
+        &self,
+        query: impl FnOnce(&mut Reader) -> Result<T>,
+    ) -> Result<(T, Work)> {
         let mut reader = match self.idle_reader.take() {
             Some(reader) => reader,
-            None => self.reader()?,
+            None => Box::new(self.reader()?),
         };
-        let value = reader.read(query)?;
+        let value = query(&mut reader)?;
         // A vector scan can enable mapping on this connection. Release the
         // mapping after the snapshot closes, before caching the reader.
         if self.lock.is_some() {
@@ -1643,6 +1693,7 @@ impl Store {
             self.readers.clone(),
             self.lock.is_none() && !self.projection,
         )?;
+        reader.db.let_reads_end();
         reader.db.blob_work = self.db.blob_work.clone();
         Ok(reader)
     }
@@ -1846,10 +1897,47 @@ impl Store {
         Ok(())
     }
 
-    /// Copies the rest of the log and empties it. Reads wait meanwhile.
+    /// Copies the rest of the log and empties it. New reads wait meanwhile. Fails
+    /// with [`Error::CheckpointBusy`] if one that is running goes on.
     pub fn reset_wal(&self) -> Result<()> {
-        let _pause = self.readers.pause()?;
-        self.checkpointer()?.truncate()
+        let _pause = self.readers.pause_briefly()?;
+        self.checkpointer()?.truncate_at_once()
+    }
+
+    /// Holds `waiting` until the last current interruptible read ends or
+    /// the waiter cancels. Returns whether any such read is running.
+    /// The predicate runs under the read gate and must never block.
+    pub fn after_long_reads(&self, waiting: impl Fn() -> bool + Send + Sync + 'static) -> bool {
+        self.readers.after_long_reads(Arc::new(waiting))
+    }
+
+    /// Whether a read keeps the log from being emptied at this moment.
+    pub fn is_read(&self) -> bool {
+        self.readers.is_read()
+    }
+
+    /// Empties a log that is above high water. A transaction of `frames` that has
+    /// room in it does not wait for that.
+    fn make_room(&self, frames: i32) -> Result<()> {
+        let length = self.wal_bytes()?;
+        if length >= self.wal_length(WAL_PAGE_BOUND as u32 - frames as u32) {
+            let _pause = self.readers.pause()?;
+            return self.checkpointer()?.truncate();
+        }
+        if self.is_copying_log() {
+            return Ok(());
+        }
+        let Some(_pause) = self.readers.pause_if_idle() else {
+            return Ok(());
+        };
+        match self.checkpointer()?.truncate_at_once() {
+            Err(Error::CheckpointBusy) => Ok(()),
+            result => result,
+        }
+    }
+
+    fn wal_length(&self, pages: u32) -> u64 {
+        wal_high_water_bytes(self.page_size, pages)
     }
 
     /// Keeps passive copies of the log from starting until the result drops.
@@ -1861,8 +1949,7 @@ impl Store {
     /// Commits bulk transactions until the WAL has at least `pages`.
     #[cfg(any(test, feature = "test-support"))]
     pub fn fill_wal_for_test(&mut self, pages: u32) -> Result<()> {
-        let bytes = self.page_size * COMMIT_PAGES as u64 * 3 / 4;
-        let full = wal_high_water_bytes(self.page_size, pages);
+        let full = self.wal_length(pages);
         // A snapshot keeps the WAL from restarting between the transactions.
         // SQLite writes no page whose content stays the same.
         self.reader()?.read(|snapshot| {
@@ -1870,10 +1957,23 @@ impl Store {
                 .db
                 .query("SELECT count(*) FROM meta", [], |_| Ok(()))?;
             while self.wal_bytes()? < full {
-                self.transact_bounded(COMMIT_PAGES, |db, _| {
+                // A large transaction would pass `full`, or has no room.
+                let left = full - self.wal_bytes()?;
+                let large = left >= self.wal_length(COMMIT_PAGES as u32)
+                    && self.wal_bytes()? < self.wal_length(HIGH_WATER_PAGES);
+                let frames = if large {
+                    COMMIT_PAGES
+                } else {
+                    WAL_BATCH_FRAMES
+                };
+                let bytes = self.page_size * frames as u64 * 3 / 4;
+                // Each size has its own row, because replacing the pages of a
+                // large one costs more frames than a small transaction has.
+                let key = format!("test/wal/{frames}");
+                self.transact_bounded(frames, |db, _| {
                     db.execute(
-                        "INSERT OR REPLACE INTO meta VALUES ('test/wal', randomblob(?))",
-                        [bytes],
+                        "INSERT OR REPLACE INTO meta VALUES (?, randomblob(?))",
+                        params![key, bytes],
                     )
                 })?;
             }
@@ -1908,8 +2008,12 @@ impl Store {
     ) -> Result<T> {
         self.ensure_writable_connection()?;
         self.check_copies()?;
-        if self.wal_bytes()? >= wal_high_water_bytes(self.page_size, HIGH_WATER_PAGES) {
-            self.reset_wal()?;
+        let length = self.wal_bytes()?;
+        if length >= self.wal_length(END_READS_PAGES) {
+            self.readers.end_long_reads();
+        }
+        if length >= self.wal_length(HIGH_WATER_PAGES) {
+            self.make_room(frames)?;
         }
         probe::take_wal_frames();
         let combined = &self.readers.combined;
@@ -1964,7 +2068,7 @@ impl Store {
             owner: std::marker::PhantomData,
             store: Self {
                 members: self.members.clone(),
-                db,
+                db: Box::new(db),
                 checkpointer: None,
                 catalog: self.catalog.clone(),
                 path: self.path.clone(),
@@ -1972,7 +2076,7 @@ impl Store {
                 readers: self.readers.clone(),
                 // Open both connections before dispatch so reader exhaustion
                 // can fall back to the space thread.
-                idle_reader: RefCell::new(Some(self.reader()?)),
+                idle_reader: RefCell::new(Some(Box::new(self.reader()?))),
                 idle_projections: RefCell::default(),
                 retry_limits: self.retry_limits.clone(),
                 release_jobs: Default::default(),
@@ -2013,6 +2117,22 @@ impl Drop for Store {
     }
 }
 
+/// Whether the writer has a table of published text indexes.
+fn has_text_sites(db: &Database) -> Result<bool> {
+    // SQLite looks up the name directly for `table_info`. Keep it first
+    // with `CROSS JOIN` so a space without text indexes skips the schema
+    // scan. A view can have columns too, so check the object type.
+    Ok(!db
+        .query(
+            "SELECT 1 FROM temp.pragma_table_info('text_sites', 'main') AS c
+             CROSS JOIN main.sqlite_schema AS s
+             WHERE c.cid=0 AND s.name='text_sites' AND s.type='table' LIMIT 1",
+            [],
+            |_| Ok(()),
+        )?
+        .is_empty())
+}
+
 fn has_search_formats(db: &Database) -> Result<bool> {
     Ok(!db
         .query(
@@ -2037,14 +2157,7 @@ enum Unpublish {
 }
 
 fn unpublish_text_site(db: &Database, id: u32, reason: Unpublish) -> Result<()> {
-    if !db
-        .query(
-            "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='text_sites'",
-            [],
-            |_| Ok(()),
-        )?
-        .is_empty()
-    {
+    if has_text_sites(db)? {
         db.execute("DELETE FROM text_sites WHERE idx=?", [id])?;
     }
     if has_search_formats(db)? {
@@ -2368,13 +2481,24 @@ impl Writer<'_> {
     }
 }
 
+/// The first catalog read establishes the schema for this transaction.
+/// A nested pin shares both the expiry time and the SQLite read mark.
+struct Pinned {
+    time: u64,
+    epoch: u64,
+    catalog_ready: bool,
+}
+
 /// A connection that can hold a stable read snapshot for one request.
 pub struct Reader {
     reader_id: u64,
-    pinned: Option<(u64, u64)>,
-    db: Database,
+    pinned: Option<Pinned>,
+    // A request can hold several readers while it follows a binding
+    // into another space. Keep the connection and its caches off its stack.
+    db: Box<Database>,
     catalog: Option<(i64, Catalog)>,
     gate: Arc<ReadGate>,
+    commits_can_end: bool,
 }
 
 impl Drop for Reader {
@@ -2386,18 +2510,29 @@ impl Drop for Reader {
 impl Reader {
     fn open(path: &Path, gate: Arc<ReadGate>, memory: bool) -> Result<Self> {
         Ok(Self {
-            db: if memory {
+            db: Box::new(if memory {
                 let db = Database::memory(path)?;
                 db.batch("PRAGMA query_only = ON")?;
                 db
             } else {
                 Database::open(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?
-            },
+            }),
             catalog: None,
             reader_id: gate.combined.reader(),
             pinned: None,
+            commits_can_end: false,
             gate,
         })
+    }
+
+    /// Whether a commit ends a read of this connection that keeps the log from
+    /// being emptied when it needs the room. The read then returns
+    /// [`Error::ReadEnded`]. Without this the commit waits for the read, so a
+    /// read that can take long needs it, unless it keeps commits from starting.
+    /// If it runs inside of another read, that one takes the error for a gap, so
+    /// the outer read has to allow this too, or to give up when it gets the error.
+    pub fn let_commits_end(&mut self, end: bool) {
+        self.commits_can_end = end;
     }
 
     /// Shares a single read transaction and expiry time across a request's
@@ -2407,9 +2542,13 @@ impl Reader {
             return Ok(f());
         }
         let gate = reader.borrow().gate.clone();
-        let _request = gate.enter()?;
+        let request = gate.enter(reader.borrow().commits_can_end)?;
         reader.borrow().db.batch("BEGIN DEFERRED")?;
-        reader.borrow_mut().pinned = Some((time, gate.combined.epoch()));
+        reader.borrow_mut().pinned = Some(Pinned {
+            time,
+            epoch: gate.combined.epoch(),
+            catalog_ready: false,
+        });
         struct Pin<'a>(&'a RefCell<Reader>);
         impl Drop for Pin<'_> {
             fn drop(&mut self) {
@@ -2421,7 +2560,10 @@ impl Reader {
             }
         }
         let _pin = Pin(reader);
-        let result = f();
+        let result = match &request.ended {
+            Some(ended) => unwanted::read_until(ended, f)?,
+            None => f(),
+        };
         reader.borrow().db.batch("ROLLBACK")?;
         Ok(result)
     }
@@ -2441,16 +2583,52 @@ impl Reader {
 
     /// The time used for expiry throughout the current request.
     pub fn snapshot_time(&self) -> Option<u64> {
-        self.pinned.map(|(time, _)| time)
+        self.pinned.as_ref().map(|pin| pin.time)
+    }
+
+    // The data version pins the read mark even when every lookup
+    // hits. Only a new snapshot can have a different schema.
+    fn prepare_catalog(
+        db: &Database,
+        catalog: &mut Option<(i64, Catalog)>,
+        epoch: u64,
+    ) -> Result<()> {
+        // The read mark and the schema belong to the same snapshot. Resolve
+        // both pragmas outside the durable schema, which can shadow their names.
+        let sql = "SELECT data_version, schema_version
+                   FROM temp.pragma_data_version(), temp.pragma_schema_version()";
+        let versions = db.query(sql, [], |row| Ok((row.get(0)?, row.get(1)?)))?;
+        let &[(data, schema)] = versions.as_slice() else {
+            return Err(Error::Format("Missing SQLite snapshot versions"));
+        };
+        if !db.same_snapshot(data, epoch) {
+            if catalog
+                .as_ref()
+                .is_none_or(|(previous, _)| *previous != schema)
+            {
+                *catalog = Some((schema, Catalog::load(db)?));
+            }
+            db.start_snapshot(data, epoch);
+        }
+        Ok(())
     }
 
     /// Runs one request inside a read transaction.
     pub fn read<T>(&mut self, f: impl FnOnce(&Snapshot<'_>) -> Result<T>) -> Result<T> {
-        let _request = self
-            .pinned
-            .is_none()
-            .then(|| self.gate.enter())
-            .transpose()?;
+        unwanted::check()?;
+        if self.pinned.is_some() {
+            return self.read_admitted(f);
+        }
+        let gate = self.gate.clone();
+        let request = gate.enter(self.commits_can_end)?;
+        match &request.ended {
+            Some(ended) => unwanted::read_until(ended, || self.read_admitted(f))?,
+            None => self.read_admitted(f),
+        }
+    }
+
+    fn read_admitted<T>(&mut self, f: impl FnOnce(&Snapshot<'_>) -> Result<T>) -> Result<T> {
+        unwanted::check()?;
         let tx = self
             .pinned
             .is_none()
@@ -2458,20 +2636,17 @@ impl Reader {
             .transpose()?;
         let epoch = self
             .pinned
-            .map_or_else(|| self.gate.combined.epoch(), |(_, e)| e);
-        let combined = Some((&self.gate.combined, epoch, self.reader_id));
-        let versions = self
-            .db
-            .query("PRAGMA schema_version", [], |row| row.get(0))?;
-        let [version] = versions.as_slice() else {
-            return Err(Error::Format("Missing SQLite schema version"));
-        };
-        if self
-            .catalog
             .as_ref()
-            .is_none_or(|(previous, _)| previous != version)
-        {
-            self.catalog = Some((*version, Catalog::load(&self.db)?));
+            .map_or_else(|| self.gate.combined.epoch(), |pin| pin.epoch);
+        let combined = Some((&self.gate.combined, epoch, self.reader_id));
+        if self.pinned.is_some() && self.db.db.is_autocommit() {
+            return Err(Error::Format("SQLite ended the pinned read transaction"));
+        }
+        if self.pinned.as_ref().is_none_or(|pin| !pin.catalog_ready) {
+            Self::prepare_catalog(&self.db, &mut self.catalog, epoch)?;
+            if let Some(pin) = &mut self.pinned {
+                pin.catalog_ready = true;
+            }
         }
         let (_, catalog) = self.catalog.as_ref().expect("loaded snapshot catalog");
         let result = f(&Snapshot {
@@ -2491,7 +2666,7 @@ impl Reader {
         &self,
         read: impl FnOnce(ReadOnlyDb<'_>) -> Result<T>,
     ) -> Result<T> {
-        let _request = self.gate.enter()?;
+        let _request = self.gate.enter(false)?;
         read(self.db.read_only())
     }
 
@@ -2515,6 +2690,14 @@ pub struct Snapshot<'a> {
 }
 
 impl Snapshot<'_> {
+    /// The identity that the names of this space's rows come from, as in
+    /// [`Store::space_identity`].
+    pub fn space_identity(&self) -> Result<commonfabric_core_ir::identity::SpaceIdentity> {
+        Ok(commonfabric_core_ir::identity::SpaceIdentity::new(
+            &self.db.identity()?.instance_id,
+        ))
+    }
+
     /// Attributes work from an auxiliary read connection to this snapshot's reader.
     pub fn add_work(&self, work: Work) {
         self.db.add_work(work);
@@ -2871,14 +3054,7 @@ impl Writer<'_> {
     /// the installation assigns the same ordinal.
     pub fn retire_text_sites(&self, count: u32) -> Result<()> {
         self.write_op(|db| {
-            if !db
-                .query(
-                    "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='text_sites'",
-                    [],
-                    |_| Ok(()),
-                )?
-                .is_empty()
-            {
+            if has_text_sites(db)? {
                 db.execute(
                     "DELETE FROM text_sites WHERE idx>=? AND idx<2147483648",
                     [count],
@@ -2897,14 +3073,7 @@ impl Writer<'_> {
         mut stale: impl FnMut(&[u8]) -> Result<bool>,
     ) -> Result<()> {
         let sites: Vec<(Vec<u8>, u32)> = self.write_op(|db| {
-            if db
-                .query(
-                    "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='text_sites'",
-                    [],
-                    |_| Ok(()),
-                )?
-                .is_empty()
-            {
+            if !has_text_sites(db)? {
                 return Ok(vec![]);
             }
             db.query(
@@ -3344,7 +3513,7 @@ mod tests {
             let mut reader = store.reader().unwrap();
             // Open another connection through exactly the same path as the worker.
             let checkpoint = Database::open(&path, OpenFlags::SQLITE_OPEN_READ_WRITE).unwrap();
-            for db in [&store.db, &reader.db, &checkpoint] {
+            for db in [&store.db, reader.db.as_ref(), &checkpoint] {
                 let mode = db
                     .query("PRAGMA journal_mode", [], |row| row.get::<_, String>(0))
                     .unwrap();
@@ -3811,6 +3980,9 @@ mod tests {
         );
     }
 
+    /// A log of this length has no room for a small transaction.
+    const NO_ROOM: u32 = WAL_PAGE_BOUND as u32 - WAL_BATCH_FRAMES as u32;
+
     fn write_position(store: &mut Store, position: u64) -> Result<()> {
         store.transact(|db, _| {
             db.execute(
@@ -3933,6 +4105,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut store = Store::open(dir.path().join("drain")).unwrap();
         write_position(&mut store, 0).unwrap();
+        store.fill_wal_for_test(NO_ROOM).unwrap();
+        let before = store.wal_bytes().unwrap();
         let (started, ready) = mpsc::channel();
         thread::scope(|scope| {
             for _ in 0..2 {
@@ -3955,8 +4129,6 @@ mod tests {
             for _ in 0..2 {
                 ready.recv_timeout(Duration::from_secs(5)).unwrap();
             }
-            store.fill_wal_for_test(HIGH_WATER_PAGES).unwrap();
-            let before = store.wal_bytes().unwrap();
             write_position(&mut store, 9000).unwrap();
             assert!(store.wal_bytes().unwrap() < before);
         });
@@ -3974,7 +4146,7 @@ mod tests {
         let mut stuck = store.reader().unwrap();
         stuck
             .read(|snapshot| {
-                store.fill_wal_for_test(HIGH_WATER_PAGES)?;
+                store.fill_wal_for_test(NO_ROOM)?;
                 let start = Instant::now();
                 let result = write_position(&mut store, 9000);
                 assert!(matches!(result, Err(Error::CheckpointBusy)), "{result:?}");
@@ -3986,5 +4158,243 @@ mod tests {
             .unwrap();
         write_position(&mut store, 9001).unwrap();
         assert_eq!(stuck.read(read_position).unwrap(), [9001_u64.to_le_bytes()]);
+    }
+
+    fn write_pages(store: &mut Store, frames: i32, pages: u64) -> Result<()> {
+        let bytes = store.page_size * pages;
+        store.transact_bounded(frames, |db, _| {
+            db.execute(
+                "INSERT OR REPLACE INTO meta VALUES ('test/pages', randomblob(?))",
+                [bytes],
+            )?;
+            Ok(())
+        })
+    }
+
+    /// Prepares a read that a commit can end and that never ends by itself.
+    fn read_forever(store: &Store) -> impl FnOnce(&mpsc::Sender<()>) -> Result<()> + use<> {
+        let mut reader = store.reader().unwrap();
+        reader.let_commits_end(true);
+        move |started| {
+            reader.read(|snapshot| {
+                read_position(snapshot)?;
+                started.send(()).unwrap();
+                let endless = "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n)
+                               SELECT count(*) FROM n";
+                // An evaluation can also take an error of the store for a gap.
+                let _ = snapshot.db.query(endless, [], |_| Ok(()));
+                Ok(())
+            })
+        }
+    }
+
+    #[test]
+    fn t_store_36_a_parked_reader_defers_an_optional_reset_but_allows_a_save() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("space");
+        let mut store = Store::open(&path)?;
+        write_position(&mut store, 0)?;
+        let parked = ParkedRead::open(&path)?;
+        write_position(&mut store, 1)?;
+        assert!(matches!(store.reset_wal(), Err(Error::CheckpointBusy)));
+        write_position(&mut store, 2)?;
+        assert_eq!(read_position(&parked.snapshot())?, [0_u64.to_le_bytes()]);
+        drop(parked);
+        store.reset_wal()?;
+        assert_eq!(store.read(read_position)?, [2_u64.to_le_bytes()]);
+        Ok(())
+    }
+
+    #[test]
+    fn t_store_36_a_small_commit_goes_through_while_reads_keep_a_log_full() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::open(dir.path().join("space")).unwrap();
+        write_position(&mut store, 0).unwrap();
+        let (mut first, mut second) = (store.reader().unwrap(), store.reader().unwrap());
+        first
+            .read(|first| {
+                read_position(first)?;
+                second.read(|second| {
+                    read_position(second)?;
+                    store.fill_wal_for_test(HIGH_WATER_PAGES + 1)?;
+                    assert!(store.wal_bytes()? > store.wal_length(HIGH_WATER_PAGES));
+                    write_position(&mut store, 1)?;
+                    assert!(store.wal_bytes()? <= store.wal_length(WAL_PAGE_BOUND as u32));
+                    assert!(!store.readers.is_paused());
+                    assert_eq!(read_position(first)?, [0_u64.to_le_bytes()]);
+                    assert_eq!(read_position(second)?, [0_u64.to_le_bytes()]);
+                    Ok(())
+                })
+            })
+            .unwrap();
+        // With no read in the way, the next one empties the log.
+        store.take_checkpoint_work().unwrap();
+        write_position(&mut store, 2).unwrap();
+        assert!(store.wal_bytes().unwrap() < store.wal_length(HIGH_WATER_PAGES));
+        assert_eq!(first.read(read_position).unwrap(), [2_u64.to_le_bytes()]);
+    }
+
+    #[cfg(feature = "test-support")]
+    #[test]
+    fn t_store_36_a_commit_ends_a_long_read_before_the_log_is_full() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::open(dir.path().join("space")).unwrap();
+        write_position(&mut store, 0).unwrap();
+        store.fill_wal_for_test(END_READS_PAGES).unwrap();
+        // Each statement is too short to ask while it runs.
+        let mut reader = store.reader().unwrap();
+        reader.let_commits_end(true);
+        reader.set_checkpoint_timeout_for_test(Duration::ZERO);
+        let (started, ready) = mpsc::channel();
+        thread::scope(|scope| {
+            let read = scope.spawn(move || {
+                reader.read(|snapshot| {
+                    read_position(snapshot)?;
+                    started.send(()).unwrap();
+                    while read_position(snapshot).is_ok() {}
+                    Ok(())
+                })
+            });
+            ready.recv().unwrap();
+            write_position(&mut store, 1).unwrap();
+            let ended = read.join().unwrap();
+            assert!(matches!(ended, Err(Error::ReadEnded)), "{ended:?}");
+        });
+        assert!(store.wal_bytes().unwrap() < store.wal_length(HIGH_WATER_PAGES));
+    }
+
+    #[test]
+    fn t_store_36_a_commit_without_room_ends_the_long_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::open(dir.path().join("space")).unwrap();
+        write_position(&mut store, 0).unwrap();
+        for (length, frames, pages) in [
+            (NO_ROOM, WAL_BATCH_FRAMES, 1),
+            (HIGH_WATER_PAGES, COMMIT_PAGES, 1000),
+        ] {
+            store.fill_wal_for_test(length).unwrap();
+            let read = read_forever(&store);
+            let (started, ready) = mpsc::channel();
+            thread::scope(|scope| {
+                let read = scope.spawn(move || read(&started));
+                ready.recv().unwrap();
+                write_pages(&mut store, frames, pages).unwrap();
+                let ended = read.join().unwrap();
+                assert!(matches!(ended, Err(Error::ReadEnded)), "{ended:?}");
+            });
+            assert!(store.wal_bytes().unwrap() < store.wal_length(HIGH_WATER_PAGES));
+        }
+    }
+
+    #[test]
+    fn t_store_36_a_commit_over_its_budget_does_not_pass_the_bound_of_the_log() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::open(dir.path().join("space")).unwrap();
+        write_position(&mut store, 0).unwrap();
+        let mut reader = store.reader().unwrap();
+        let pages = WAL_BATCH_FRAMES as u64 + 100;
+        reader
+            .read(|snapshot| {
+                read_position(snapshot)?;
+                store.fill_wal_for_test(NO_ROOM - WAL_BATCH_FRAMES as u32)?;
+                let refused = write_pages(&mut store, WAL_BATCH_FRAMES, pages);
+                assert!(matches!(refused, Err(Error::WalBudgetExceeded)));
+                assert!(store.wal_bytes()? <= store.wal_bound_bytes());
+                Ok(())
+            })
+            .unwrap();
+        // The second try of such a commit may write more, and finds the log full.
+        write_pages(&mut store, COMMIT_PAGES, pages).unwrap();
+        assert!(store.wal_bytes().unwrap() < store.wal_length(HIGH_WATER_PAGES));
+    }
+
+    #[test]
+    fn t_store_36_an_ended_read_gets_through_beside_commits_that_do_not_stop() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::open(dir.path().join("space")).unwrap();
+        write_position(&mut store, 0).unwrap();
+        let first = read_forever(&store);
+        let mut second = store.reader().unwrap();
+        let gate = second.gate.clone();
+        let commits = std::sync::atomic::AtomicU64::new(0);
+        let (started, ready) = mpsc::channel();
+        thread::scope(|scope| {
+            let read = scope.spawn(|| {
+                assert!(matches!(first(&started), Err(Error::ReadEnded)));
+                second
+                    .read(|snapshot| {
+                        let position = read_position(snapshot)?;
+                        let before = commits.load(Ordering::Relaxed);
+                        while commits.load(Ordering::Relaxed) == before && !gate.is_paused() {
+                            thread::yield_now();
+                        }
+                        assert_eq!(read_position(snapshot)?, position);
+                        Ok(())
+                    })
+                    .unwrap();
+            });
+            ready.recv().unwrap();
+            store.fill_wal_for_test(HIGH_WATER_PAGES).unwrap();
+            while !read.is_finished() {
+                write_pages(&mut store, WAL_BATCH_FRAMES, WAL_BATCH_FRAMES as u64 / 2).unwrap();
+                assert!(store.wal_bytes().unwrap() <= store.wal_bound_bytes());
+                commits.fetch_add(1, Ordering::Relaxed);
+            }
+            read.join().unwrap();
+        });
+    }
+
+    /// The second read would otherwise wait for the commit, and the commit for
+    /// the first.
+    #[test]
+    fn t_store_36_a_read_inside_of_one_that_has_to_end_does_not_wait() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::open(dir.path().join("space")).unwrap();
+        write_position(&mut store, 0).unwrap();
+        let (mut outer, mut inner) = (store.reader().unwrap(), store.reader().unwrap());
+        outer.let_commits_end(true);
+        let gate = outer.gate.clone();
+        let outer = RefCell::new(outer);
+        store.fill_wal_for_test(NO_ROOM).unwrap();
+        let (started, ready) = mpsc::channel();
+        thread::scope(|scope| {
+            let read = scope.spawn(move || {
+                Reader::with_snapshot(&outer, 0, || {
+                    outer.borrow_mut().read(read_position).unwrap();
+                    started.send(()).unwrap();
+                    gate.wait_for_pause();
+                    assert!(inner.read(read_position).is_err());
+                })
+            });
+            ready.recv().unwrap();
+            write_position(&mut store, 1).unwrap();
+            assert!(matches!(read.join().unwrap(), Err(Error::ReadEnded)));
+        });
+    }
+
+    #[test]
+    fn t_store_36_work_that_can_wait_neither_ends_a_long_read_nor_waits_for_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::open(dir.path().join("space")).unwrap();
+        write_position(&mut store, 0).unwrap();
+        let mut reader = store.reader().unwrap();
+        reader.let_commits_end(true);
+        let (sender, ended) = mpsc::channel::<()>();
+        reader
+            .read(|snapshot| {
+                read_position(snapshot)?;
+                assert!(store.is_read());
+                assert!(store.after_long_reads(move || {
+                    let _ = &sender;
+                    true
+                }));
+                assert!(matches!(store.reset_wal(), Err(Error::CheckpointBusy)));
+                assert_eq!(ended.try_recv(), Err(mpsc::TryRecvError::Empty));
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(ended.recv(), Err(mpsc::RecvError));
+        assert!(!store.is_read() && !store.after_long_reads(|| true));
+        store.reset_wal().unwrap();
     }
 }

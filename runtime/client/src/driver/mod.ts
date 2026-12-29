@@ -36,6 +36,7 @@ import {
   encodeSpaceMessage,
   encodeTextEdit,
   type EventMessage,
+  eventProvenance,
   type FrameMessage,
   FrameReader,
   type KnownClientMessage,
@@ -120,7 +121,10 @@ function refusedView(refusal: RefusalMessage) {
 
 function unavailable(message: string, refusal: RefusalMessage) {
   const code = refusal.reason === "refused" ? refusal.code : undefined;
-  return new RowUnavailable(message, code === "not-found" ? undefined : code);
+  return new RowUnavailable(
+    message,
+    code === "unavailable" || code === "budget" ? code : undefined,
+  );
 }
 
 /** Rows that arrived, or the update of one of them. */
@@ -1201,10 +1205,11 @@ export class RowDriver {
         );
       }
       const requestId = this.#nextRequest();
+      const states = this.#welcome?.offers?.includes(eventProvenance);
       return queue.next(
         (sequence) =>
           signInvocation(
-            request,
+            states ? request : { ...request, statement: undefined },
             spaceKey,
             binding,
             this.#key,

@@ -349,20 +349,32 @@ function contentBox(element: Element, plane: Plane): Box {
   };
 }
 
+/** Paint containment clips both axes and implies layout containment. */
+function clipsPaint(style: CSSStyleDeclaration) {
+  return /\b(paint|strict|content)\b/.test(style.contain);
+}
+
+/** A containing block for positioned descendants and a stacking context. */
+function containsLayout(style: CSSStyleDeclaration) {
+  return clipsPaint(style) || /\blayout\b/.test(style.contain);
+}
+
 /** The part of a text that remains after its control has cut it off. */
 function cutBy(control: Element, node: Text, box: Box, plane: Plane): Box {
   for (const at of drawnAncestors(node)) {
-    const { display, overflowX, overflowY } = getComputedStyle(at);
+    const style = getComputedStyle(at);
+    const { display, overflowX, overflowY } = style;
+    const clip = clipsPaint(style);
     if (
       display !== "contents" && display !== "inline" &&
-      (overflowX !== "visible" || overflowY !== "visible")
+      (clip || overflowX !== "visible" || overflowY !== "visible")
     ) {
       const own = planeOf(at);
       const inner = around(corners(contentBox(at, own), own), plane);
-      if (overflowX !== "visible") {
+      if (clip || overflowX !== "visible") {
         box = intersect(box, { ...inner, top: -Infinity, bottom: Infinity });
       }
-      if (overflowY !== "visible") {
+      if (clip || overflowY !== "visible") {
         box = intersect(box, { ...inner, left: -Infinity, right: Infinity });
       }
     }
@@ -387,12 +399,15 @@ function reach({ at, plane, text }: Drawn, box: Box): "seen" | Obstacle {
     if (outer !== at) {
       if (
         position === "absolute" && style.position === "static" &&
-        transformOf(outer) === "none"
+        transformOf(outer) === "none" && !containsLayout(style)
       ) continue;
       position = style.position;
     } else if (!text) continue;
     if (outer === document.documentElement || outer === document.body) continue;
-    if (style.overflowX === "visible" && style.overflowY === "visible") {
+    if (
+      !clipsPaint(style) && style.overflowX === "visible" &&
+      style.overflowY === "visible"
+    ) {
       continue;
     }
     const own = planeOf(outer);
@@ -545,6 +560,7 @@ function partsInFront(
 /** A shadow is not in the lists of `elementsFromPoint`, but can cover text. */
 interface Shadow {
   readonly element: Element;
+  readonly clips: readonly { plane: Plane; box: Box }[];
 
   /** The plane of the element, in which the boxes are. */
   readonly plane: Plane;
@@ -567,6 +583,9 @@ function fadedIn(distance: number, blur: number) {
 /** The opacity of a shadow at a point. */
 function shadowAt(shadow: Shadow, point: Point) {
   const { plane, inside, box, blur, opacity } = shadow;
+  for (const clip of shadow.clips) {
+    if (!contains(clip.box, fromWindow(clip.plane, point))) return 0;
+  }
   const [x, y] = fromWindow(plane, point);
   if (contains(inside, [x, y])) return 0;
   return opacity *
@@ -585,6 +604,16 @@ function shadows(tree: Tree): Shadow[] {
       if (Number(style.zIndex) < 0) return [];
       const plane = planeOf(element);
       const inside = boxOf(element, plane);
+      // An element's paint containment clips descendant shadows, not its own.
+      const clips = [...drawnAncestors(element)].flatMap((ancestor) => {
+        const style = getComputedStyle(ancestor);
+        if (
+          style.display === "contents" || style.display === "inline" ||
+          !clipsPaint(style)
+        ) return [];
+        const plane = planeOf(ancestor);
+        return [{ plane, box: contentBox(ancestor, plane) }];
+      });
       const { left, top, right, bottom } = inside;
       return style.boxShadow.split(/,(?![^(]*\))/).flatMap((shadow) => {
         if (shadow === "none" || shadow.includes("inset")) return [];
@@ -595,6 +624,7 @@ function shadows(tree: Tree): Shadow[] {
           element,
           plane,
           inside,
+          clips,
           blur,
           opacity: opacity(element) * colorOpacity(color),
           box: {
@@ -639,7 +669,8 @@ function steps(element: Element) {
     if (
       !Number.isNaN(level) || /fixed|sticky/.test(style.position) ||
       Number(style.opacity) < 1 || transformOf(at) !== "none" ||
-      style.filter !== "none" || style.isolation === "isolate"
+      style.filter !== "none" || style.isolation === "isolate" ||
+      (style.display !== "inline" && containsLayout(style))
     ) {
       path.length = context;
       path.push({ element: at, level: level || 0 });

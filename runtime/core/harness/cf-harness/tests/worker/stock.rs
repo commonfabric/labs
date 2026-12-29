@@ -172,7 +172,7 @@ enum Scenario {
     Fired,
     PassedOn,
     Delegated,
-    /// As `Delegated`, where the server records who wrote the text.
+    /// The agent writes the text and the owner starts the run later.
     Recorded,
     Canceled,
     /// The profile admits only what everyone can read.
@@ -349,7 +349,6 @@ pub(super) struct Deployment {
 pub(super) async fn serve_work(
     dir: &Path,
     instance: [u8; 32],
-    readers: &[u8],
     policy: commonfabric_core_server::directory::CreationPolicy,
 ) -> Deployment {
     let spec = SinkSpec {
@@ -357,10 +356,6 @@ pub(super) async fn serve_work(
             policy_id: "harness".into(),
             enforcer: None,
         }],
-        ceiling: readers
-            .iter()
-            .map(|&n| vec![Atom::User(key(n).did().to_string())])
-            .collect(),
         ..spec()
     };
     let queue = Harness {
@@ -569,14 +564,11 @@ export const Work=pattern((s:PatternState<State>)=>{
         &key(4),
         &commonfabric_core_server::directory::system::HOME_ROOT.plan,
     );
+    let policy = commonfabric_core_server::directory::CreationPolicy::default();
     let readers: &[u8] = if scenario == Scenario::PrivateKey {
         &[1]
     } else {
         &[]
-    };
-    let mut policy = commonfabric_core_server::directory::CreationPolicy {
-        record_delegate_authors: scenario == Scenario::Recorded,
-        ..Default::default()
     };
     let verb = plan
         .interface
@@ -585,9 +577,8 @@ export const Work=pattern((s:PatternState<State>)=>{
         .find(|(_, v)| String::from_utf16(&v.name.current.to_utf16()).unwrap() == "blocked")
         .unwrap()
         .0;
-    policy
-        .reviewed_actions
-        .push(commonfabric_core_server::directory::Surface {
+    let policy = commonfabric_core_server::directory::CreationPolicy {
+        reviewed_actions: vec![commonfabric_core_server::directory::Surface {
             plan: hex::encode(executable_hash(&plan).unwrap().0),
             kind: commonfabric_core_server::directory::SurfaceKind::Verb,
             verb: verb.0,
@@ -595,8 +586,10 @@ export const Work=pattern((s:PatternState<State>)=>{
             action: "confirm".into(),
             purpose: "Publish".into(),
             inputs: Default::default(),
-        });
-    let Deployment { addr, stop, task } = serve_work(dir, instance, readers, policy).await;
+        }],
+        ..policy
+    };
+    let Deployment { addr, stop, task } = serve_work(dir, instance, policy).await;
 
     let mut owner = connect(dir, addr, 1, 1, readers).await;
     // The space's readers are persons 1 and 4, so its queue is read as one.
@@ -705,7 +698,7 @@ export const Work=pattern((s:PatternState<State>)=>{
     };
     assert_eq!(
         parts[1].1.integrity.contains(&written_for),
-        scenario == Scenario::Recorded,
+        matches!(scenario, Scenario::Recorded | Scenario::Delegated),
         "{parts:?}"
     );
     assert!(
@@ -1618,6 +1611,7 @@ export const Work=pattern((s:PatternState<State>)=>{
         evidence: None,
         admitted_at_ms: now,
         random_seed: [0; 32],
+        provenance: None,
     };
     Sequencer::open(&mut store, Default::default())
         .unwrap()
