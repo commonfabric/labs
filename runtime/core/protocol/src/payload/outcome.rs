@@ -92,7 +92,7 @@ impl Response {
         for _ in 0..r.count(65536, 5).ok()? {
             let tag = r.byte().ok()?;
             let data = blob(&mut r).ok()?;
-            if matches!(tag, 1 | 2) {
+            if matches!(tag, 1 | 2 | 5) {
                 let Self::Settled(receipt) = &mut response else {
                     return None;
                 };
@@ -382,7 +382,10 @@ fn observation_tag(receipt: &Outcome) -> Option<u8> {
             ..
         } => Some(1),
         Disposition::Refused { reason } if reason.detail().is_some() => Some(2),
-        _ => None,
+        Disposition::Undisclosed => None,
+        // A reader that only understands result and detail labels skips
+        // this extension and applies its fallback to the class.
+        _ => Some(5),
     }
 }
 
@@ -403,5 +406,9 @@ pub fn decode_label(bytes: &[u8]) -> Option<ObservationLabel> {
     let id = r.u32().ok()?;
     let label = super::evidence::decode(&mut r).ok()?;
     r.finish().ok()?;
-    (id != 0).then_some(ObservationLabel { id, label })
+    (id != 0).then_some(ObservationLabel {
+        disposition: None,
+        id,
+        label,
+    })
 }

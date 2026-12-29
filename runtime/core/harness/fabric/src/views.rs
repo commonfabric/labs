@@ -235,6 +235,22 @@ fn shortened(value: &Value, most: usize) -> Value {
     }
 }
 
+fn part(out: &mut ToolOutcome, path: String, label: Label) {
+    let index = out
+        .labels
+        .iter()
+        .position(|held| *held == label)
+        .unwrap_or_else(|| {
+            out.labels.push(label);
+            out.labels.len() - 1
+        });
+    out.parts.push(harness_records::OutcomePart {
+        at: harness_records::PartPlace::Field(path),
+        label: index as u32,
+        origin: None,
+    });
+}
+
 fn projection(
     address: &Address,
     pages: Vec<Delivery>,
@@ -274,13 +290,21 @@ fn projection(
                     id, label, fields, ..
                 } => {
                     let row_label = label.clone().ok_or("Missing baseline row label")?;
-                    let label = fields.values().flatten().flat_map(|f| &f.labels).fold(
-                        row_label,
-                        |l, b| if l == *b { l } else { join_labels(&l, b) },
-                    );
-                    let label = Label(label);
-                    // The delegate comparison influences even an empty listing.
-                    labels.push(label.clone());
+                    let label = Label(row_label);
+                    let column = |key| {
+                        fields
+                            .get(&key)
+                            .and_then(Option::as_ref)
+                            .into_iter()
+                            .flat_map(|f| &f.labels)
+                            .map(|l| Label(l.clone()))
+                            .reduce(|a, b| join(&a, &b))
+                    };
+                    // Membership in the delegate listing reveals the comparison,
+                    // including when that comparison leaves a row out.
+                    if delegate.is_some() {
+                        labels.push(column(7).map_or_else(|| label.clone(), |l| join(&label, &l)));
+                    }
                     let item = updates.next().ok_or("Missing update")?;
                     let key = row_key(id.as_bytes());
                     if full || reading.shown.contains(&key) {
@@ -321,7 +345,8 @@ fn projection(
                                         _ => None,
                                     },
                                     field.as_ref(),
-                                    &label,
+                                    &column(*key)
+                                        .map_or_else(|| label.clone(), |l| join(&label, &l)),
                                     &mut out,
                                 )?;
                             }
@@ -334,13 +359,56 @@ fn projection(
                         }
                         row
                     };
-                    let size = |row: &Value, named: usize| {
-                        row.to_string().len() + 1 + HANDLE_BYTES * (out.referents.len() - named)
-                    };
                     let mut shown = row(data);
+                    let mut parts = Vec::new();
+                    for (key, _) in fields {
+                        let name = match (delegate, key) {
+                            (None, _) => key.to_string(),
+                            (Some(_), 2) => "lineage".into(),
+                            (Some(_), 5) => "created_at".into(),
+                            (Some(_), 6) => "root".into(),
+                            _ => continue,
+                        };
+                        let Some(field) = column(*key) else { continue };
+                        for group in ["fields", "unavailable"] {
+                            if shown[group].get(&name).is_some() {
+                                parts.push((format!("/{group}/{name}"), field.clone()));
+                            }
+                        }
+                    }
+                    // The count on a page must not depend on a held value's
+                    // length, or on the number of references inside it. Size
+                    // the visible view, then restore held values uncut.
+                    let mut hidden = Vec::new();
+                    let mut mask = |pointer: &str| {
+                        let slot = shown.pointer_mut(pointer).unwrap();
+                        hidden.push((pointer.to_owned(), slot.take()));
+                        *slot = json!({"withheld":"...................."});
+                    };
+                    if !commonfabric_core_kernel::within_ceiling(&label.0, &ceiling.0) {
+                        mask("");
+                    } else {
+                        for (pointer, field) in &parts {
+                            if !commonfabric_core_kernel::within_ceiling(&field.0, &ceiling.0) {
+                                mask(pointer);
+                            }
+                        }
+                    }
+                    let count = out.view.as_ref().unwrap().field_referents[named..]
+                        .iter()
+                        .filter(|r| {
+                            !hidden.iter().any(|(p, _)| {
+                                r.pointer
+                                    .strip_prefix(&path)
+                                    .and_then(|s| s.strip_prefix(p.as_str()))
+                                    .is_some_and(|s| s.is_empty() || s.starts_with('/'))
+                            })
+                        })
+                        .count();
+                    let size = |row: &Value| row.to_string().len() + 1 + HANDLE_BYTES * count;
                     whole &= item.get("unavailable").is_none();
                     let mut keep = out.referents.len();
-                    if size(&shown, named) > free {
+                    if size(&shown) > free {
                         whole = false;
                         if rows.is_empty() {
                             // A row larger than a whole view begins a page,
@@ -349,7 +417,7 @@ fn projection(
                                 .map(|n| 1 << n)
                                 .into_iter()
                                 .map(|most| shortened(&shown, most))
-                                .find(|cut| size(cut, named) <= free);
+                                .find(|cut| size(cut) <= free);
                             shown = fits.unwrap_or_else(|| {
                                 // The row can still be named.
                                 keep = named + 1;
@@ -360,11 +428,22 @@ fn projection(
                             full = true;
                         }
                     }
-                    free = free.saturating_sub(size(&shown, named));
+                    free = free.saturating_sub(size(&shown));
                     out.referents.truncate(keep);
                     let view = out.view.get_or_insert_default();
                     view.field_referents.truncate(keep);
                     if !full {
+                        part(&mut out, path.clone(), label);
+                        for (pointer, value) in hidden {
+                            if let Some(slot) = shown.pointer_mut(&pointer) {
+                                *slot = value;
+                            }
+                        }
+                        for (pointer, field) in parts {
+                            if shown.pointer(&pointer).is_some() {
+                                part(&mut out, format!("{path}{pointer}"), field);
+                            }
+                        }
                         reading.shown.insert(key);
                         rows.push(shown);
                         kept.push(item.clone());
@@ -382,6 +461,12 @@ fn projection(
             }
             raw.push(page);
         }
+    }
+    // Without a delivered existence label a nonempty baseline still
+    // establishes which rows may be listed. An empty legacy response
+    // supplies no such information.
+    if labels.is_empty() && !rows.is_empty() {
+        labels.push(Label::default());
     }
     out.label = Some(
         labels
@@ -1156,7 +1241,73 @@ mod tests {
     }
 
     #[test]
-    fn t_tool_4_a_read_joins_the_labels_of_both_rows() {
+    fn t_tool_4_a_private_field_has_no_effect_on_the_count_or_the_row_label() {
+        let owner = SigningKey::from_seed(&[3; 32]);
+        let space = parse_lenient(&format!("cf://example.com/{}", owner.did()), None).unwrap();
+        let mut page = labeled(&[Label::default(), Label::default()]);
+        let edit = page.changes.values_mut().flatten().next().unwrap();
+        let Edit::Update { fields, .. } = edit else {
+            unreachable!()
+        };
+        let note = private(2);
+        fields.insert(
+            9,
+            Some(client::Field {
+                wrapped: false,
+                reason: None,
+                value: None,
+                labels: vec![note.0.clone()],
+                references: Default::default(),
+            }),
+        );
+        let text = "a".repeat(VIEW_BYTES as usize * 2);
+        page.json["edits"][0]["fields"]["9"] = json!(text);
+        let out = projection(
+            &space,
+            vec![page],
+            None,
+            None,
+            &Label::default(),
+            Reading::default(),
+        )
+        .unwrap();
+        assert_eq!(out.label, Some(Label::default()));
+        assert_eq!(out.parts.len(), 3);
+        assert_eq!(
+            out.parts[1].at,
+            harness_records::PartPlace::Field("/rows/0/fields/9".into())
+        );
+        assert_eq!(&out.labels[out.parts[1].label as usize], &note);
+        assert_eq!(out.referents[0].label, Some(Label::default()));
+        let fields = out.view.unwrap().fields.unwrap();
+        assert_eq!(fields["rows"].as_array().unwrap().len(), 2);
+        assert_eq!(fields["rows"][0]["fields"]["9"], text);
+    }
+
+    #[test]
+    fn t_tool_4_the_size_of_a_held_row_does_not_change_the_page() {
+        let owner = SigningKey::from_seed(&[3; 32]);
+        let space = parse_lenient(&format!("cf://example.com/{}", owner.did()), None).unwrap();
+        let mut page = labeled(&[Label::default(), private(1), Label::default()]);
+        let note = "a".repeat(VIEW_BYTES as usize * 2);
+        page.json["edits"][1]["fields"]["7"] = json!(note);
+        let out = projection(
+            &space,
+            vec![page],
+            None,
+            None,
+            &Label::default(),
+            Reading::default(),
+        )
+        .unwrap();
+        let fields = out.view.unwrap().fields.unwrap();
+        assert_eq!(fields["rows"].as_array().unwrap().len(), 3);
+        assert_eq!(fields["rows"][1]["fields"]["7"], note);
+        assert!(fields.get("more").is_none());
+    }
+
+    #[test]
+    fn t_tool_4_a_read_labels_each_row_separately() {
         let mut w = Writer::payload();
         for word in [0, 1, 7, 0, 2] {
             w.u32(word).unwrap();
@@ -1192,7 +1343,16 @@ mod tests {
             Reading::default(),
         )
         .unwrap();
-        assert_eq!(out.label, Some(join(&labels[0], &labels[1])));
+        assert_eq!(out.label, Some(Label::default()));
+        assert_eq!(out.labels, labels);
+        assert_eq!(out.parts.len(), 2);
+        for (i, part) in out.parts.iter().enumerate() {
+            assert_eq!(
+                part.at,
+                harness_records::PartPlace::Field(format!("/rows/{i}"))
+            );
+            assert_eq!(part.label, i as u32);
+        }
         assert_eq!(out.referents.len(), 2);
         for (r, label) in out.referents.iter().zip(labels) {
             assert_eq!(r.label, Some(label));

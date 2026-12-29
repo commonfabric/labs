@@ -100,8 +100,20 @@ impl EventOutcome {
     /// Keep the shape across retries. The delivering session assigns the ID.
     pub fn record_observation(&mut self, label: Option<commonfabric_core_kernel::Label>) {
         if let Self::Invocation { receipt, .. } = self {
-            receipt.observation = label
-                .map(|label| Box::new(crate::schema::outcome::ObservationLabel { id: 0, label }));
+            receipt.observation = label.map(|label| {
+                Box::new(crate::schema::outcome::ObservationLabel {
+                    disposition: None,
+                    id: 0,
+                    label,
+                })
+            });
+        }
+    }
+
+    /// Keeps both observations until delivery has checked the current viewer.
+    pub fn record_invocation(&mut self, label: Option<crate::schema::outcome::ObservationLabel>) {
+        if let Self::Invocation { receipt, .. } = self {
+            receipt.observation = label.map(Box::new);
         }
     }
 
@@ -163,7 +175,10 @@ impl EventOutcome {
                         }),
                     };
                 } else {
-                    receipt.observation = None;
+                    // A late refusal still depends on the handler's observations.
+                    if let Some(held) = &mut receipt.observation {
+                        held.disposition = None;
+                    }
                     receipt.disposition = reason.disposition();
                 }
             }

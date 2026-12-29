@@ -686,6 +686,7 @@ impl Worker {
                     system: false,
                     exports: exports(),
                     existence: Some(ObservationLabel {
+                        disposition: None,
                         id: 1,
                         label: if d.instance == SPACE {
                             self.space.clone()

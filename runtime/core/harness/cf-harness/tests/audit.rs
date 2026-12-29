@@ -1624,3 +1624,60 @@ fn audit_accepts_a_replaced_description_only_in_a_run_that_did_not_complete() {
         );
     }
 }
+
+#[test]
+fn audit_replays_withholding_one_field_before_cutting_the_view() {
+    let mut script = bakery();
+    let out = &mut script.calls[0].outcome;
+    out.view =
+        serde_json::from_value(json!({"fields":{"bread":"rye","note":"private".repeat(12000)}}))
+            .unwrap();
+    out.labels =
+        serde_json::from_value(json!([{"confidentiality":[[{"user":"ada"}]],"integrity":[]}]))
+            .unwrap();
+    out.parts = serde_json::from_value(json!([{"at":{"field":"/note"},"label":0}])).unwrap();
+    let world = World::with_endpoint(
+        vec![calls("list_flavors", json!({})), says("Rye.")],
+        script,
+        0,
+    );
+    let mut serving = world.serve();
+    let client = &mut serving.client;
+    let session = client.open(None).unwrap().session;
+    client.say(&session, "List the flavors.").unwrap();
+    client.after_runs(&session, 1);
+    let path = world.export_directory("parts");
+    let files = client.export(&session, &path);
+    let events = event_lines(&files["events.jsonl"]);
+    let call = events
+        .iter()
+        .find(|e| e["kind"] == "tool-call-outcome")
+        .unwrap();
+    let fields = &call["body"]["record"]["outcome"]["view"]["fields"];
+    assert_eq!(fields["bread"], "rye");
+    assert!(fields["note"]["withheld"].is_string());
+    assert!(call["body"]["raw"]["part_view"]["file"].is_object());
+    harness_audit::audit(&path, None).unwrap();
+    assert!(serving.end().success());
+
+    // Change the provider's declaration before the second export. The
+    // signature covers it, but replay must still catch the changed part.
+    let db = Connection::open(world.store()).unwrap();
+    let mut changed = call.clone();
+    changed["body"]["raw"]["outcome"]["labels"][0]["confidentiality"] = json!([]);
+    assert_eq!(
+        db.execute(
+            "UPDATE event SET body = ?1 WHERE kind = 'tool-call-outcome'",
+            [serde_json::to_vec(&changed).unwrap()],
+        )
+        .unwrap(),
+        1
+    );
+    drop(db);
+    let altered = world.export_directory("altered-parts");
+    export(&world, session.as_str(), &altered);
+    assert_eq!(
+        harness_audit::audit(&altered, None).unwrap_err(),
+        "AGENT-27: substituted part"
+    );
+}

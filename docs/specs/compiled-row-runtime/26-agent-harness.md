@@ -375,20 +375,22 @@ word _provider_ alone always means a tool provider.
   within its parent's (AGENT-39). A session whose ceiling is not within
   the label its gateway's entry gives the model service is refused when it
   is opened (AGENT-56).
-- **AGENT-27.** An outcome's model view enters a model request only if the
-  outcome's label is within the ceiling, tested by the kernel. Otherwise the
-  model is shown a _withheld_ outcome: a fixed text, a class, and a handle that
-  names the held value (AGENT-38), with nothing of the content (AH-CFC-6). The
-  handle is derived from the call's identifier and not from the value, so it is
-  the same whatever the value is. An outcome withheld because it has no label is
-  shown with the fixed text and the class and no handle: a value with no label
-  cannot be passed on. The check is the loop's and runs for every tool provider.
+- **AGENT-27.** The loop asks the kernel whether the outer label of an outcome
+  is within the session's ceiling. If it is, the loop checks each labeled part
+  of the view (TOOL-6) within the limits of its enclosing parts. It replaces a
+  part above the ceiling with a withheld marker and a handle for that part
+  before shortening the view. The handle identifies the call and position,
+  independent of the content. Its label covers the entire held part, including
+  any parts inside it. The loop records each decision for replay. If the outer
+  label is above the ceiling, the model sees only fixed text, a class and the
+  handle of the whole outcome (AGENT-38, AH-CFC-6). An outcome without a
+  label is withheld without a handle.
 - **AGENT-28.** The _conversation's label_ is the join of the labels of
   everything that has entered the session's model context: prompt parts, the
   descriptions of the session's tools, and the model views of outcomes. A tool
   whose description is above the ceiling is not offered. It only grows, through
   every turn of the session and through a replacement of context. A withheld
-  outcome adds nothing to it (AH-CFC-7). Its value after each event is recorded.
+  outcome or part adds nothing to it (AH-CFC-7). Its value after each event is recorded.
 - **AGENT-54.** Which inputs a bound prompt shaped is recorded as the
   kernel's `PromptSlotInfluence` atom, apart from the labels a caller
   stated for its inputs. It adds no confidentiality and authorizes nothing
@@ -589,7 +591,6 @@ govern them. The proposed arrangements are subject to the rulings below.
 | What is needed | Where it belongs | Proposed |
 | --- | --- | --- |
 | A bound on what an agent's session writes. IDENT-13 runs an event of such a session as the person. Nothing gives its arguments a confidentiality for what the agent's model had read, and CALL-2 leaves no part of an event to carry one. | [Identity and delegation](22-identity-and-delegation.md), as a row of [Rulings needed](08-labels-and-policy.md#rulings-needed) beside the two rows on an agent's session | The server gives every argument of every event of a session that stated a bound on reads (IDENT-17) a confidentiality of at least that bound. A server that does this lists a feature by name, and the Fabric provider requires the feature when it opens ([CONN-8](17-connection-and-compatibility.md#opening-a-session)). A session that states no bound gets no floor, so under an enforcing mode the provider opens none (TOOL-13). |
-| A label with a verb's result. `Outcome` carries none, and a read's rows do ([CLIENT-20](09-client-and-rendering.md)). | [Invocation and outcomes](20-invocation-and-outcomes.md) | An outcome's result and its reason's detail carry label identifiers as a row does. Until they do, the Fabric provider gives each the engine session's bound on reads as its label, which is sound because the server sends such a session nothing above it (TOOL-18). The cost is that the conversation's label reaches the ceiling at the first result a verb returns. |
 | A label for a description. LABEL-96 gives a bundle no label of its own, and who may read an instance's interface is an open row of module 08. | That row of [Rulings needed](08-labels-and-policy.md#rulings-needed) | Until it is ruled, a description has the label of its instance's existence (TOOL-16). |
 | Labels a client can compute with. A row's label identifiers are local to an engine session, and entries are redacted for the viewer (CLIENT-20). The harness joins and tests labels from several engine sessions, a sandbox, and tool endpoints. | [Client and rendering](09-client-and-rendering.md), and the client library | The client library returns the kernel's `Label` for each row and each result. An entry the viewer may not see whole is an atom that joins and compares by its identity. |
 | Where a proposal is kept, and how a client learns that a verb needs a person's confirmation. EFFECT-45 says a tool call that needs one is stored as a proposal, and no module says where, how the Common Fabric shell finds it, or how the sender learns that the person's own event settled it. | [Effects and agents](10-effects-and-agents.md#tools), [Interface and reads](19-interface-and-reads.md) | `described` says of a verb that it needs a person's evidence. A proposal is a row in the person's home space, written by a verb that a delegation to an agent may cover. The shell lists it there, and the person's event names it. The harness follows the row (TOOL-19). |

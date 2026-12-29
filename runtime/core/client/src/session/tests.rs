@@ -1278,7 +1278,11 @@ async fn describe_space(peer: &mut Socket, space: Id, label: Option<Label>) -> R
         plan_hash: plan,
         system: false,
         exports: vec![],
-        existence: label.map(|label| ObservationLabel { id: 1, label }),
+        existence: label.map(|label| ObservationLabel {
+            disposition: None,
+            id: 1,
+            label,
+        }),
         indexes: vec![],
     };
     send(peer, 0, description.encode().unwrap()).await

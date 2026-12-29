@@ -17,12 +17,15 @@ fn visible(event: &Event) -> Option<(&ToolOutcome, Option<&Label>)> {
     };
     let raw = out.raw.as_ref()?;
     let outcome = raw.outcome.as_ref()?;
-    let withheld = out
-        .record
-        .decisions
-        .iter()
-        .any(|d| d.check == Check::Ceiling && d.verdict == Verdict::Withheld);
-    (outcome.view.is_some() && !withheld).then_some((outcome, raw.label.as_ref()))
+    let withheld = out.record.decisions.iter().any(|d| {
+        matches!(d.subject, Subject::Call(_))
+            && d.check == Check::Ceiling
+            && d.verdict == Verdict::Withheld
+    });
+    // Outcomes with parts are checked below, against the restored, masked
+    // view. A reference entirely inside a withheld part mints no handle.
+    (outcome.parts.is_empty() && outcome.view.is_some() && !withheld)
+        .then_some((outcome, raw.label.as_ref()))
 }
 
 /// A handle's label is the join of every label its referent was returned
@@ -55,6 +58,21 @@ fn bounded(minimum: &Label, label: &Label) -> bool {
             .integrity
             .iter()
             .all(|atom| minimum.0.integrity.contains(atom))
+}
+
+fn ingest(stated: &StatedOrigin, default: Option<&Label>) -> Option<Label> {
+    kernel::external_ingest_label(
+        &stated.origin.clone().into(),
+        &kernel::IngestStamp {
+            authenticated_origin: stated.authenticated.clone().map(Into::into),
+            received_at: stated.received_at.clone(),
+            value_digest: stated.value_digest.to_bytes(),
+            confidentiality: default
+                .map(|v| v.0.confidentiality.clone())
+                .unwrap_or_default(),
+        },
+    )
+    .map(Label)
 }
 
 fn concurrent_read(descriptor: &ToolDescriptor) -> bool {
@@ -277,6 +295,23 @@ impl Records {
                 "AGENT-28: synthetic result label",
             );
         };
+        let loaded;
+        let returned = if let Some(content) = &raw.part_view {
+            require(
+                !returned.parts.is_empty(),
+                "AGENT-27: unexpected external view",
+            )?;
+            let view = serde_json::from_value(self.value(content)?)
+                .map_err(|_| "AGENT-27: invalid external view")?;
+            loaded = ToolOutcome {
+                view: Some(view),
+                ..returned.clone()
+            };
+            &loaded
+        } else {
+            returned
+        };
+        let mut trust = TrustKind::Mediator;
         let mut assumed = false;
         if let Some(provider) = &record.provider {
             let entry = self
@@ -286,6 +321,7 @@ impl Records {
                 .iter()
                 .find(|p| p.name == *provider)
                 .ok_or("AGENT-29: unknown provider")?;
+            trust = entry.trust;
             let selection = matches!(&entry.source,ProviderSource::BuiltIn {provider,..} if provider=="browsing")
                 && record.tool == "browser_passage";
             if selection {
@@ -313,24 +349,13 @@ impl Records {
                 "AUD-21: unmediated change",
             )?;
             if entry.trust == TrustKind::LabeledByOrigin && !selection {
-                let ingested = returned.origin.as_ref().and_then(|stated| {
-                    kernel::external_ingest_label(
-                        &stated.origin.clone().into(),
-                        &kernel::IngestStamp {
-                            authenticated_origin: stated.authenticated.clone().map(Into::into),
-                            received_at: stated.received_at.clone(),
-                            value_digest: stated.value_digest.to_bytes(),
-                            confidentiality: entry
-                                .default_label
-                                .as_ref()
-                                .map(|label| label.0.confidentiality.clone())
-                                .unwrap_or_default(),
-                        },
-                    )
-                });
+                let ingested = returned
+                    .origin
+                    .as_ref()
+                    .and_then(|stated| ingest(stated, entry.default_label.as_ref()));
                 require(
                     match (ingested, &raw.label) {
-                        (Some(minimum), Some(label)) => bounded(&Label(minimum), label),
+                        (Some(minimum), Some(label)) => bounded(&minimum, label),
                         (None, None) => true,
                         _ => false,
                     },
@@ -374,6 +399,16 @@ impl Records {
         if let Some(Content::File(file)) = &returned.raw {
             self.file(&file.digest, file.bytes)?;
         }
+        let public = Label::default();
+        let outer = raw.label.as_ref().unwrap_or(&public);
+        let parts = returned.resolve_parts(outer, |stated, origin| match trust {
+            TrustKind::Mediator => Some(stated.clone()),
+            TrustKind::Unvouched => Some(outer.join(stated)),
+            TrustKind::LabeledByOrigin => ingest(origin?, Some(stated)),
+        })?;
+        let mut checks = decisions
+            .iter()
+            .filter(|d| matches!(d.subject, Subject::OutcomePart { .. }));
         if checked && returned.view.is_some() {
             let d = find(Check::Ceiling).ok_or("AUD-3: missing observation check")?;
             require(
@@ -381,13 +416,23 @@ impl Records {
                 "AUD-21: wrong observation label",
             )?;
             if d.verdict == Verdict::Withheld {
+                require(
+                    checks.next().is_none(),
+                    "AGENT-27: disclosed children of a withheld view",
+                )?;
+                let whole = raw.label.as_ref().map(|outer| {
+                    parts
+                        .iter()
+                        .filter(|p| p.parent.is_none())
+                        .fold(outer.clone(), |label, p| label.join(&p.held))
+                });
                 let held = self
                     .handles
                     .entries
                     .iter()
                     .find(|entry| entry.referent.identity == HeldValue::identity(&record.call));
                 require(
-                    held.map(|e| &e.referent.label) == raw.label.as_ref().map(|_| &raw.label)
+                    held.map(|e| &e.referent.label) == whole.as_ref().map(|_| &whole)
                         && held.is_none_or(|e| e.held.is_some()),
                     "AH-CFC-19: withheld handle",
                 )?;
@@ -417,6 +462,51 @@ impl Records {
                 );
             }
         }
+        let mut observed = raw.label.clone();
+        let mut masked = std::borrow::Cow::Borrowed(returned);
+        let mut hidden = vec![false; parts.len()];
+        for (i, part) in parts.iter().enumerate() {
+            if part.parent.is_some_and(|p| hidden[p]) {
+                hidden[i] = true;
+                continue;
+            }
+            if checked {
+                let d = checks.next().ok_or("AGENT-27: missing part check")?;
+                require(
+                    d.check == Check::Ceiling
+                        && matches!(&d.subject, Subject::OutcomePart { call, index } if call == &record.call && *index == part.index)
+                        && compared(d, LabelRole::Value) == Some(&part.label),
+                    "AGENT-27: substituted part",
+                )?;
+                hidden[i] = d.verdict == Verdict::Withheld;
+            }
+            if hidden[i] {
+                let identity = HeldValue::part_identity(&record.call, part.index);
+                let handle = self
+                    .handles
+                    .entries
+                    .iter()
+                    .find(|h| h.referent.identity == identity)
+                    .ok_or("AGENT-27: missing part handle")?;
+                let value = handle.held.as_ref().ok_or("AGENT-27: missing held part")?;
+                require(
+                    value.label == part.held
+                        && value.label_assumed == assumed
+                        && self.value(&value.content)? == part.at.content(returned),
+                    "AGENT-27: substituted held part",
+                )?;
+                let view = masked
+                    .to_mut()
+                    .view
+                    .as_mut()
+                    .ok_or("AGENT-27: missing view")?;
+                part.at.withhold(view, handle.handle.as_str());
+            } else if let Some(label) = &mut observed {
+                *label = label.join(&part.label);
+            }
+        }
+        require(checks.next().is_none(), "AGENT-27: extra part decision")?;
+        let returned = masked.as_ref();
         require(
             !assumed || event.labels.as_ref().is_some_and(|l| l.label_assumed),
             "AUD-8: missing assumed label",
@@ -424,7 +514,7 @@ impl Records {
         require(
             shown.disposition == returned.disposition
                 && shown.view.is_some() == returned.view.is_some()
-                && event_label == returned.view.as_ref().and(raw.label.as_ref()),
+                && event_label == returned.view.as_ref().and(observed.as_ref()),
             "AGENT-31: outcome projection",
         )?;
         if let Some(view) = &shown.view {
@@ -447,14 +537,48 @@ impl Records {
                     "AUD-20: omission",
                 )?;
             }
-            for referent in &returned.referents {
-                require(
-                    self.handles
-                        .entries
-                        .iter()
-                        .any(|entry| entry.referent.identity == referent.identity),
-                    "AUD-5: missing handle",
-                )?;
+            let visible = returned.view.as_ref().ok_or("AUD-5: missing view")?;
+            for (i, referent) in returned.referents.iter().enumerate() {
+                if !parts.is_empty() && !visible.names(i) {
+                    continue;
+                }
+                let entry = self
+                    .handles
+                    .entries
+                    .iter()
+                    .find(|entry| entry.referent.identity == referent.identity)
+                    .ok_or("AUD-5: missing handle")?;
+                if !parts.is_empty() {
+                    let held = entry.referent.label.as_ref();
+                    if let Some(minimum) = referent.label.as_ref().or(raw.label.as_ref()) {
+                        require(
+                            held.is_some_and(|l| bounded(minimum, l)),
+                            "AUD-24: handle label",
+                        )?;
+                    }
+                    for part in &parts {
+                        if part.at.names(visible, i) {
+                            require(
+                                held.is_some_and(|l| kernel::within_ceiling(&part.label.0, &l.0)),
+                                "AUD-24: missing enclosing label",
+                            )?;
+                        }
+                    }
+                }
+            }
+            if !parts.is_empty() {
+                for entry in &self.handles.entries {
+                    if entry.held.is_none()
+                        && matches!(&entry.source, HandleSource::Outcome(call) if call == &record.call)
+                    {
+                        require(
+                            returned.referents.iter().enumerate().any(|(i, r)| {
+                                r.identity == entry.referent.identity && visible.names(i)
+                            }),
+                            "AUD-5: hidden referent",
+                        )?;
+                    }
+                }
             }
             crate::references::complete(view, returned, &self.handles.entries, &passed)?;
         }
@@ -493,11 +617,15 @@ impl Records {
                         }
                         let withheld =
                             out.record.decisions.iter().any(|d| {
-                                d.check == Check::Ceiling && d.verdict == Verdict::Withheld
+                                matches!(d.subject, Subject::Call(_)) && d.check == Check::Ceiling && d.verdict == Verdict::Withheld
                             });
                         if entry.held.is_some() {
-                            return withheld
-                                && entry.referent.identity == HeldValue::identity(call);
+                            return (withheld && entry.referent.identity == HeldValue::identity(call))
+                                || out.record.decisions.iter().any(|d| {
+                                    matches!(&d.subject, Subject::OutcomePart { call: id, index }
+                                        if id == call && d.verdict == Verdict::Withheld
+                                        && entry.referent.identity == HeldValue::part_identity(call, *index))
+                                });
                         }
                         let Some(value) = out.raw.as_ref().and_then(|r| r.outcome.as_ref()) else {
                             return false;

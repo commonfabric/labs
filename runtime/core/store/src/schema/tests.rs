@@ -388,6 +388,7 @@ fn a_withheld_outcome_tells_only_that_the_event_has_one() {
         disposition: Disposition::PlanChanged,
         not_kept: vec![NotKept::Named("note".into())],
         observation: Some(Box::new(ObservationLabel {
+            disposition: None,
             id: 4,
             label: commonfabric_core_kernel::Label::default(),
         })),

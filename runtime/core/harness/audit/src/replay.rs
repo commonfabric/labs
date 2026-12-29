@@ -174,7 +174,7 @@ impl Records {
         let mut records = Vec::new();
         for (i, event) in self.events.iter().enumerate() {
             require(
-                matches!(event.schema.revision, 3..=7)
+                matches!(event.schema.revision, 3..=8)
                     && event.session == snapshot.session
                     && event.position == i as u64
                     && (i == 0 || self.events[i - 1].time <= event.time)
@@ -435,7 +435,7 @@ impl Records {
                     if let Some(returned) = out.raw.as_ref().and_then(|r| r.outcome.as_ref()) {
                         resources.extend(returned.resources.iter().map(|r| (&record.call, r)));
                     }
-                    sources.add(out);
+                    sources.add(out, event.labels.as_ref().and_then(|l| l.event.as_ref()));
                     disclosed.insert(&record.call);
                     decisions.clear();
                     if let Some(child) = children.get(&record.call)
@@ -763,7 +763,10 @@ impl Records {
                 let ceiling = compared(d, LabelRole::Ceiling).ok_or("AUD-21: missing ceiling")?;
                 if matches!(
                     d.subject,
-                    Subject::Call(_) | Subject::Prompt | Subject::PromptPart(_)
+                    Subject::Call(_)
+                        | Subject::OutcomePart { .. }
+                        | Subject::Prompt
+                        | Subject::PromptPart(_)
                 ) {
                     require(
                         ceiling == &self.snapshot.profile.ceiling,
@@ -777,7 +780,9 @@ impl Records {
             Verdict::Allowed
         } else if !enforcing(mode) {
             Verdict::Gap
-        } else if d.check == Check::Ceiling && matches!(d.subject, Subject::Call(_)) {
+        } else if d.check == Check::Ceiling
+            && matches!(d.subject, Subject::Call(_) | Subject::OutcomePart { .. })
+        {
             Verdict::Withheld
         } else {
             Verdict::Refused

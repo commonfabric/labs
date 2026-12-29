@@ -1400,7 +1400,9 @@ impl Run {
                 receipts = outcome.receipts.clone();
                 let described = outcome.described.clone();
                 let usage = outcome.usage.clone();
-                let mediated = self.mediate(prepared, outcome, assigned, assumed).await?;
+                let mediated = self
+                    .mediate(prepared, outcome, assigned, assumed, entry.trust)
+                    .await?;
                 if let (Some(usage), Some(provider)) = (usage, &provider) {
                     self.push(
                         EventBody::Usage(UsageRecord {
@@ -1417,7 +1419,8 @@ impl Run {
                 mediated
             }
             Performed::Labeled { outcome, label } => {
-                self.mediate(prepared, *outcome, Some(label), false).await?
+                self.mediate(prepared, *outcome, Some(label), false, TrustKind::Mediator)
+                    .await?
             }
         };
 
@@ -1454,9 +1457,22 @@ impl Run {
             // before the process ended is not owed again (AGENT-15).
             receipts,
         };
+        let mut kept = mediated.kept;
+        let mut part_view = None;
+        if let Some(outcome) = &mut kept
+            && !outcome.parts.is_empty()
+            && let Some(view) = &mut outcome.view
+            && let content @ Content::File(_) = self.content(&json!(&*view)).await?
+        {
+            part_view = Some(content);
+            view.text.clear();
+            view.fields = None;
+            view.field_referents.clear();
+        }
         let raw = ToolCallRaw {
+            part_view,
             input,
-            outcome: mediated.kept,
+            outcome: kept,
             label: mediated.label.clone(),
         };
         let shown_label = mediated.raise;
@@ -1532,10 +1548,26 @@ impl Run {
         outcome: ToolOutcome,
         assigned: Option<Label>,
         assumed: bool,
+        trust: TrustKind,
     ) -> Step<Mediated> {
         let mode = self.mode();
         let ceiling = self.live.profile().ceiling.clone();
         let call = prepared.call.call.clone();
+        let public = Label::default();
+        let outer = assigned.as_ref().unwrap_or(&public);
+        let parts = outcome
+            .resolve_parts(outer, |stated, origin| match trust {
+                TrustKind::Mediator => Some(stated.clone()),
+                TrustKind::Unvouched => Some(outer.join(stated)),
+                TrustKind::LabeledByOrigin => labels::ingest(origin?, Some(stated)),
+            })
+            .map_err(|message| {
+                Stop::Fail(failure::failure(
+                    Class::fault(),
+                    harness_records::Boundary::Mediator,
+                    message,
+                ))
+            })?;
         let Some(view) = &outcome.view else {
             return Ok(Mediated {
                 shown: ShownOutcome {
@@ -1579,6 +1611,11 @@ impl Run {
                 // and no handle is minted for it (AGENT-27).
                 let held = match &assigned {
                     Some(label) => {
+                        // A handle for the whole result also carries any private children.
+                        let label = parts
+                            .iter()
+                            .filter(|p| p.parent.is_none())
+                            .fold(label.clone(), |l, part| labels::join(&l, &part.held));
                         let held = json!({ "view": view, "referents": outcome.referents });
                         Some(self.handles.mint(
                             Referent {
@@ -1626,18 +1663,82 @@ impl Run {
             self.live.assume_label();
         }
 
-        // A handle is minted for each referent the outcome lists, and for
-        // nothing else.
+        let mut observed = assigned.clone();
+        let mut masked = std::borrow::Cow::Borrowed(view);
+        let mut hidden = vec![false; parts.len()];
+        for (i, part) in parts.iter().enumerate() {
+            // A hidden parent has one handle. Its children reveal no positions.
+            if part.parent.is_some_and(|parent| hidden[parent]) {
+                hidden[i] = true;
+                continue;
+            }
+            let within = labels::within(&part.label, &ceiling);
+            hidden[i] = !within && enforcing(mode);
+            if mode != EnforcementMode::Disabled {
+                let verdict = if within {
+                    Verdict::Allowed
+                } else if hidden[i] {
+                    Verdict::Withheld
+                } else {
+                    Verdict::Gap
+                };
+                prepared.decisions.push(ceiling_decision(
+                    Subject::OutcomePart {
+                        call: call.clone(),
+                        index: part.index,
+                    },
+                    verdict,
+                    Some(&part.label),
+                    &ceiling,
+                    LoopClass::Ceiling.into(),
+                ));
+            }
+            if hidden[i] {
+                let held = HeldValue {
+                    label_assumed: assumed,
+                    label: part.held.clone(),
+                    content: self.content(&part.at.content(&outcome)).await?,
+                };
+                let handle = self.handles.mint(
+                    Referent {
+                        identity: HeldValue::part_identity(&call, part.index),
+                        kind: HELD_KIND.into(),
+                        space: None,
+                        label: Some(part.held.clone()),
+                        shape: "a withheld part".into(),
+                    },
+                    HandleSource::Outcome(call.clone()),
+                    Some(held),
+                )?;
+                part.at.withhold(masked.to_mut(), handle.as_str());
+            } else if let Some(label) = &mut observed {
+                *label = labels::join(label, &part.label);
+            }
+        }
+        let view = masked.as_ref();
+        // Never disclose even a token for a reference inside a withheld part.
         let mut minted = Vec::with_capacity(outcome.referents.len());
-        for referent in &outcome.referents {
+        for (i, referent) in outcome.referents.iter().enumerate() {
+            if !parts.is_empty() && !view.names(i) {
+                minted.push(None);
+                continue;
+            }
             let mut referent = referent.clone();
             if referent.label.is_none() {
                 referent.label = assigned.clone();
             }
-            minted.push(
-                self.handles
-                    .mint(referent, HandleSource::Outcome(call.clone()), None)?,
-            );
+            if let Some(label) = &mut referent.label {
+                for part in &parts {
+                    if part.at.names(view, i) {
+                        labels::include_inputs(label, &part.label);
+                    }
+                }
+            }
+            minted.push(Some(self.handles.mint(
+                referent,
+                HandleSource::Outcome(call.clone()),
+                None,
+            )?));
         }
         let locators: Vec<&str> = outcome
             .resources
@@ -1661,7 +1762,10 @@ impl Run {
                 echoed.push((space, handles::REMOVED));
             }
         }
-        let shown: Vec<&str> = minted.iter().map(|handle| handle.as_str()).collect();
+        let shown: Vec<&str> = minted
+            .iter()
+            .map(|h| h.as_ref().map_or(handles::REMOVED, |v| v.as_str()))
+            .collect();
         let substituted = handles::substitute(view, &outcome.referents, &shown, &locators, &echoed)
             .map_err(|what| {
                 Stop::Fail(harness_records::Failure {
@@ -1714,7 +1818,7 @@ impl Run {
             },
             // An outcome shown with no label, as observing and disabled
             // modes show one, is recorded with none: it is not public.
-            raise: assigned.clone(),
+            raise: observed,
             label: assigned,
             kept: Some(kept),
         })
@@ -1754,7 +1858,9 @@ impl Run {
             outcome.raw = Some(self.content(value).await?);
         }
         let inline = self.h.setup().options.inline_bytes;
-        if let Some(view) = &outcome.view {
+        if let Some(view) = &outcome.view
+            && outcome.parts.is_empty()
+        {
             // The file digest commits to sorted object keys, including nested records.
             let encoded = serde_json::to_value(view)
                 .and_then(|value| serde_json::to_vec(&value))

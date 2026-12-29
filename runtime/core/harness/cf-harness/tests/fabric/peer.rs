@@ -286,6 +286,7 @@ impl Peer {
                     system: d.instance == INBOX,
                     exports: exports(d.instance, plan),
                     existence: Some(ObservationLabel {
+                        disposition: None,
                         id: 1,
                         label: if case == Case::PrivateRead && d.instance == SECOND {
                             self.private()
@@ -310,6 +311,7 @@ impl Peer {
                                 outcome::Outcome {
                                     not_kept: vec![],
                                     observation: Some(Box::new(ObservationLabel {
+                                        disposition: None,
                                         id: 2,
                                         label: self.private(),
                                     })),
@@ -475,6 +477,7 @@ impl Peer {
                                 disposition: Disposition::Refused { reason },
                                 not_kept: vec![],
                                 observation: Some(Box::new(ObservationLabel {
+                                    disposition: None,
                                     id: 2,
                                     label: self.private(),
                                 })),
@@ -484,6 +487,7 @@ impl Peer {
                             Outcome::Receipt(Box::new(outcome::Outcome {
                                 not_kept: vec![],
                                 observation: Some(Box::new(ObservationLabel {
+                                    disposition: None,
                                     id: 2,
                                     label: self.private(),
                                 })),

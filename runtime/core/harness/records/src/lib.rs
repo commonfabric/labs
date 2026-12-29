@@ -21,6 +21,8 @@ pub mod external;
 pub mod ids;
 pub mod label;
 pub mod loop_tools;
+mod parts;
+pub use parts::ResolvedPart;
 pub mod profile;
 pub mod prompt;
 pub mod raw;
@@ -121,10 +123,10 @@ macro_rules! records {
 
 records!(
     // The control protocol.
-    Message = 9,
+    Message = 10,
     Request = 9,
     Response = 2,
-    EventFrame = 5,
+    EventFrame = 6,
     NoticeFrame = 1,
     ConnectParams = 1,
     ConnectResult = 1,
@@ -139,7 +141,7 @@ records!(
     TurnMessageParams = 5,
     TurnResult = 1,
     EventsReadParams = 1,
-    EventsReadResult = 5,
+    EventsReadResult = 6,
     EventsFollowParams = 1,
     EventsFollowResult = 1,
     EventsStopParams = 1,
@@ -147,8 +149,8 @@ records!(
     ExportParams = 1,
     ExportResult = 1,
     // Events and notices.
-    Event = 7,
-    SentEvent = 5,
+    Event = 8,
+    SentEvent = 6,
     Notice = 1,
     // The records of a session.
     Snapshot = 8,
@@ -165,7 +167,7 @@ records!(
     // Tools and the external tools protocol.
     ToolDescriptor = 2,
     CallContext = 1,
-    ToolOutcome = 6,
+    ToolOutcome = 7,
     Health = 1,
     ToolList = 4,
     CallRequest = 4,

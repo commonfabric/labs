@@ -470,6 +470,13 @@ pub enum Disposition {
 pub struct ObservationLabel {
     pub id: u32,
     pub label: commonfabric_core_kernel::Label,
+    /// Stored only when the result is more restricted than the disposition.
+    /// A delivery chooses one label and never sends the other (CALL-15).
+    #[cfg_attr(
+        feature = "server",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub disposition: Option<commonfabric_core_kernel::Label>,
 }
 
 /// The most names that one reply gives for the fields whose value it lost.
@@ -508,7 +515,7 @@ pub struct Outcome {
     /// unreadable for a server of the release before.
     #[cfg_attr(feature = "server", serde(skip))]
     pub not_kept: Vec<NotKept>,
-    /// The visible committed value or the visible refusal detail (CALL-28).
+    /// The disposition and any value or refusal detail shown with it (CALL-28).
     #[cfg_attr(
         feature = "server",
         serde(default, skip_serializing_if = "Option::is_none")
