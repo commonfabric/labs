@@ -225,7 +225,7 @@
               "secret": {
                 "value": "example-browser-secret-not-a-real-one"
               },
-              "recipient": "deployment"
+              "recipient": "everyone"
             }
           },
           "trust": "unvouched",

@@ -925,14 +925,13 @@ fn weaver_job_reaches_a_named_session_through_the_external_tools_protocol() {
     };
     let runner = |binding: &Value, steps, tools: Value| {
         let address = format!("127.0.0.1:{}", binding["port"]);
-        let world = World::new(
+        World::new(
             steps,
             json!({"ceiling":private(),"providers":[{
                 "name":"weaver", "source":{"tool_endpoint":{ "recipient":"deployment","connect":{"loopback":address},"secret":{"value":binding["secret"]}}},
                 "trust":"mediator","required":true,"tools":tools
             }]}),
-        );
-        world
+        )
     };
     let world = runner(
         &binding(),

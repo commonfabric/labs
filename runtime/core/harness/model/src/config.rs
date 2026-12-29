@@ -1,9 +1,8 @@
 //! The configuration of model gateways (AGENT-6, AGENT-21).
 //!
 //! Every value that belongs to one deployment is stated here: a gateway's
-//! address, its adapter and wire format, its models, the label of the model
-//! service, where its credential comes from, and its price table. The crate
-//! holds a default for none of them.
+//! address, its adapter and wire format, its models, where its credential
+//! comes from, and its price table. The crate holds a default for none of them.
 
 use std::collections::BTreeMap;
 

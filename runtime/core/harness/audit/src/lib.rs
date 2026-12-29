@@ -166,6 +166,36 @@ fn named<'a>(events: &'a [Event], handles: &'a HandleTable) -> BTreeSet<&'a Dige
         .collect()
 }
 
+fn read_snapshot(bytes: &[u8]) -> Result<Snapshot> {
+    files::decode(bytes).or_else(|error| {
+        let mut doc = serde_json::from_slice(bytes).map_err(|_| error)?;
+        if !Snapshot::normalize_endpoints(&mut doc) {
+            return Err(error);
+        }
+        files::decode(&serde_json::to_vec(&doc).map_err(|_| error)?)
+    })
+}
+
+#[test]
+fn historical_exports_normalize_only_the_old_endpoint_fields() {
+    let mut doc: serde_json::Value =
+        serde_json::from_str(include_str!("../../records/examples/Snapshot.session.json")).unwrap();
+    let provider = &mut doc["profile"]["providers"][1];
+    provider.as_object_mut().unwrap().remove("destination");
+    let endpoint = &mut provider["source"]["tool_endpoint"];
+    endpoint.as_object_mut().unwrap().remove("recipient");
+    endpoint["spaces"] = serde_json::json!(["bakery"]);
+    assert!(read_snapshot(&serde_json::to_vec(&doc).unwrap()).is_err());
+    doc["schema"]["revision"] = 8.into();
+    let stored = read_snapshot(&serde_json::to_vec(&doc).unwrap()).unwrap();
+    assert_eq!(
+        stored.profile.providers[1].recipient(),
+        Some(Recipient::Everyone)
+    );
+    doc["unknown"] = true.into();
+    assert!(read_snapshot(&serde_json::to_vec(&doc).unwrap()).is_err());
+}
+
 /// Consume each file exactly once. Child names come from directory entries,
 /// so even a malformed identifier in a record never becomes a path.
 fn session(
@@ -179,7 +209,7 @@ fn session(
             .remove(&format!("{prefix}{name}"))
             .ok_or("AH-ART-1: incomplete export")
     };
-    let snapshot: Snapshot = files::decode(&take("snapshot.json")?)?;
+    let snapshot = read_snapshot(&take("snapshot.json")?)?;
     let handles: HandleTable = files::decode(&take("handles.json")?)?;
     let events = files::lines::<Event>(&take("events.jsonl")?)?;
     let decisions = files::lines::<Event>(&take("decisions.jsonl")?)?;

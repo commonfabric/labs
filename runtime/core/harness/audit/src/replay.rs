@@ -361,7 +361,7 @@ impl Records {
                     }
                 }
                 EventBody::Decision(d) => {
-                    self.decision(d)?;
+                    self.decision(d, event.schema.revision)?;
                     if let Subject::ModelRequest(id) = &d.subject {
                         require(
                             d.check == Check::Destination
@@ -704,7 +704,7 @@ impl Records {
         Ok(known && declared && fits)
     }
 
-    fn decision(&self, d: &Decision) -> Result<()> {
+    fn decision(&self, d: &Decision, revision: u32) -> Result<()> {
         let mode = self.snapshot.profile.enforcement;
         let basis = d.raw.as_ref().ok_or("AH-CFC-16: missing decision basis")?;
         require(
@@ -716,11 +716,15 @@ impl Records {
             "AUD-2: reason of another check",
         )?;
         require(
-            (d.check == Check::Destination) == basis.recipient.is_some(),
+            (d.check == Check::Destination && revision >= 8) == basis.recipient.is_some()
+                && (self.snapshot.schema.revision <= 8 || revision >= 8),
             "AGENT-56: inconsistent recipient",
         )?;
         let roles: &[LabelRole] = match d.check {
             Check::Gate => &[LabelRole::Conversation],
+            Check::Destination if revision <= 7 => {
+                &[LabelRole::Conversation, LabelRole::Destination]
+            }
             Check::Destination => &[LabelRole::Conversation],
             Check::Ceiling => &[LabelRole::Value, LabelRole::Ceiling],
         };
@@ -761,8 +765,12 @@ impl Records {
             Check::Destination => {
                 let sent = compared(d, LabelRole::Conversation)
                     .ok_or("AGENT-56: missing outgoing label")?;
-                let to = basis.recipient.ok_or("AGENT-56: missing recipient")?;
-                kernel::Recipient::from(to).may_send(&sent.0)
+                match basis.recipient {
+                    Some(to) => kernel::Recipient::from(to).may_send(&sent.0),
+                    None => {
+                        compared(d, LabelRole::Destination).is_some_and(|dest| within(sent, dest))
+                    }
+                }
             }
             Check::Ceiling => {
                 let ceiling = compared(d, LabelRole::Ceiling).ok_or("AUD-21: missing ceiling")?;

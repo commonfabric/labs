@@ -286,6 +286,48 @@ pub struct Snapshot {
 }
 
 impl Snapshot {
+    /// Stored snapshots through revision 8 can omit the recipient. They
+    /// grant no private access, including in profiles for future children.
+    /// Normalize only those endpoints, leaving new declarations mandatory.
+    pub fn normalize_endpoints(doc: &mut Value) -> bool {
+        if !matches!(
+            doc.pointer("/schema/revision").and_then(Value::as_u64),
+            Some(1..=8)
+        ) {
+            return false;
+        }
+        let upgrade = |profile: &mut Value| {
+            if let Some(providers) = profile.get_mut("providers").and_then(|p| p.as_array_mut()) {
+                for provider in providers {
+                    if let Some(endpoint) = provider
+                        .pointer_mut("/source/tool_endpoint")
+                        .and_then(|v| v.as_object_mut())
+                    {
+                        if let Some(spaces) = endpoint.get("spaces")
+                            && !spaces
+                                .as_array()
+                                .is_some_and(|v| v.iter().all(Value::is_string))
+                        {
+                            continue;
+                        }
+                        endpoint.remove("spaces");
+                        endpoint.insert("recipient".into(), "everyone".into());
+                    }
+                }
+            }
+        };
+        if let Some(profile) = doc.get_mut("profile") {
+            upgrade(profile);
+        }
+        if let Some(children) = doc
+            .get_mut("child_profiles")
+            .and_then(|v| v.as_object_mut())
+        {
+            children.values_mut().for_each(upgrade);
+        }
+        true
+    }
+
     /// Configured local reads do not contribute a writing sink.
     pub fn loop_read(&self, name: &str) -> bool {
         let offered = &self.profile.loop_tools;

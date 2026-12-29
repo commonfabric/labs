@@ -122,13 +122,15 @@ start otherwise.
 A gateway is a service of the deployment. Each tool endpoint and native model
 tool declares a `recipient`. Use `"deployment"` only when the service alone
 receives the data and a later request cannot retrieve it. Use `"everyone"` when
-others can see or recover the data. The kernel checks sites and the open
-internet as sends to everyone, including values passed by handle.
+others can see or recover the data. A provider's `destination` names a send
+outside the deployment. The kernel checks it as a send to everyone, including
+values passed by handle, even when a deployment service forwards it.
 
 Remove `destinations` and gateway `service` from the configuration. Replace a
 native tool's `destination` and an endpoint's `spaces` with `recipient`. Stored
-endpoints without a recipient count as `everyone`. Audit exports that record
-destination labels with the binary that wrote them.
+endpoints without a recipient count as `everyone`. The auditor checks
+destination labels through event revision 7 and recipients from revision 8 on,
+including when both occur in one resumed session.
 
 A configuration:
 

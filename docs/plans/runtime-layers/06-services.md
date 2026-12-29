@@ -65,7 +65,8 @@ cause its requests and they survive a restart.
 service receives the data and that an answer depends on nothing that another
 request sent. `everyone` means that others can see what arrives or read it back
 later, as with every API that stores under the one account of the deployment. It
-receives only what everyone may read or what a release covers.
+receives only public data. A release that lets one person read a confidential
+value does not make it public.
 
 The harness asks the kernel with `may_send` too. Gateways are deployment
 services. Tool endpoints and native tools declare their recipients. Sites

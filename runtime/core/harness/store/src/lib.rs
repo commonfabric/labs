@@ -1651,31 +1651,8 @@ fn decode_snapshot(bytes: &[u8]) -> serde_json::Result<Snapshot> {
         Err(error) => error,
     };
     let mut doc: serde_json::Value = serde_json::from_slice(bytes)?;
-    if !matches!(
-        doc.pointer("/schema/revision").and_then(|n| n.as_u64()),
-        Some(1..=8)
-    ) {
+    if !Snapshot::normalize_endpoints(&mut doc) {
         return Err(error);
-    }
-    let upgrade = |profile: &mut serde_json::Value| {
-        if let Some(providers) = profile.get_mut("providers").and_then(|p| p.as_array_mut()) {
-            for provider in providers {
-                if let Some(endpoint) = provider
-                    .pointer_mut("/source/tool_endpoint")
-                    .and_then(|v| v.as_object_mut())
-                {
-                    endpoint.remove("spaces");
-                    endpoint.insert("recipient".into(), "everyone".into());
-                }
-            }
-        }
-    };
-    upgrade(&mut doc["profile"]);
-    if let Some(children) = doc
-        .get_mut("child_profiles")
-        .and_then(|v| v.as_object_mut())
-    {
-        children.values_mut().for_each(upgrade);
     }
     serde_json::from_value(doc)
 }
@@ -1684,6 +1661,10 @@ fn decode_snapshot(bytes: &[u8]) -> serde_json::Result<Snapshot> {
 fn stored_endpoints_without_recipients_gain_no_private_access() {
     let mut doc: serde_json::Value =
         serde_json::from_str(include_str!("../../records/examples/Snapshot.session.json")).unwrap();
+    doc["profile"]["providers"][1]
+        .as_object_mut()
+        .unwrap()
+        .remove("destination");
     let endpoint = doc
         .pointer_mut("/profile/providers/1/source/tool_endpoint")
         .unwrap();

@@ -484,15 +484,12 @@ pub struct ProviderEntry<S = SecretValue> {
 }
 
 impl<S> ProviderEntry<S> {
-    /// Returns the recipient of outgoing calls. A site or the open web can
-    /// expose the input even when a deployment service forwards the request.
+    /// A destination outside the deployment can expose the input even
+    /// when a deployment service forwards the request (AGENT-56).
     pub fn recipient(&self) -> Option<Recipient> {
         match (&self.source, &self.destination) {
-            (_, Some(Destination::OpenInternet {} | Destination::Site { .. })) => {
-                Some(Recipient::Everyone)
-            }
-            (ProviderSource::ToolEndpoint(endpoint), _) => Some(endpoint.recipient),
-            (_, Some(Destination::ToolEndpoint {})) => Some(Recipient::Everyone),
+            (_, Some(_)) => Some(Recipient::Everyone),
+            (ProviderSource::ToolEndpoint(endpoint), None) => Some(endpoint.recipient),
             (_, None) => None,
         }
     }

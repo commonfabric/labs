@@ -61,7 +61,7 @@
             "secret": {
               "digest": "5555555555555555555555555555555555555555555555555555555555555555"
             },
-            "recipient": "deployment"
+            "recipient": "everyone"
           }
         },
         "trust": "unvouched",

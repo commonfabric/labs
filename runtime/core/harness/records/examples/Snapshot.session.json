@@ -444,7 +444,7 @@
               "secret": {
                 "digest": "f3789a8ce762e78bfc19412d2136bc007bf48a5cc7576412271d9d411f0a3b9f"
               },
-              "recipient": "deployment"
+              "recipient": "everyone"
             }
           },
           "trust": "unvouched",

@@ -259,7 +259,8 @@ impl Records {
                 })
                 .and_then(|(_, entry)| entry.recipient());
             require(
-                recipient.is_some() && d.raw.as_ref().and_then(|b| b.recipient) == recipient,
+                (event.schema.revision <= 7 && self.snapshot.schema.revision <= 8)
+                    || recipient.is_some() && d.raw.as_ref().and_then(|b| b.recipient) == recipient,
                 "AGENT-56: substituted recipient",
             )?;
             require(
@@ -319,6 +320,9 @@ impl Records {
                 !checked
                     || selection
                     || entry.recipient().is_none()
+                    || (event.schema.revision <= 7
+                        && self.snapshot.schema.revision <= 8
+                        && entry.destination.is_none())
                     || find(Check::Destination).is_some(),
                 "AGENT-56: missing destination check",
             )?;

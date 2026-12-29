@@ -71,7 +71,8 @@ fn audit_replays_a_private_request_to_the_model_and_a_refused_send_to_everyone()
     else {
         unreachable!()
     };
-    endpoint.recipient = harness_records::Recipient::Everyone;
+    assert_eq!(endpoint.recipient, harness_records::Recipient::Deployment);
+    world.profile.providers[0].destination = Some(Destination::ToolEndpoint {});
     world.write_profiles();
     let mut serving = world.serve();
     let client = &mut serving.client;
@@ -100,7 +101,6 @@ fn audit_rejects_two_conversation_labels_in_one_destination_check() {
     let mut world = World::with_bakery(vec![calls("list_flavors", json!({})), says("Rye.")]);
     let secret = json!({"confidentiality":[[{"user":"did:key:z6MkAda"}]],"integrity":[]});
     world.profile.ceiling = serde_json::from_value(secret.clone()).unwrap();
-    world.profile.providers[0].destination = Some(Destination::ToolEndpoint {});
     world.write_profiles();
     let mut serving = world.serve();
     let client = &mut serving.client;
@@ -716,6 +716,11 @@ fn export_and_audit_reopen_the_previous_store_revisions() {
     );
     let mut snapshot = store.session(&id).unwrap().unwrap().snapshot;
     snapshot.schema.revision = 2;
+    snapshot.profile.providers[0].destination = Some(Destination::ToolEndpoint {});
+    let mut snapshot = serde_json::to_value(snapshot).unwrap();
+    let endpoint = &mut snapshot["profile"]["providers"][0]["source"]["tool_endpoint"];
+    endpoint.as_object_mut().unwrap().remove("recipient");
+    endpoint["spaces"] = json!(["bakery"]);
     drop(store);
     let db = Connection::open(world.store()).unwrap();
     db.execute(
@@ -727,6 +732,16 @@ fn export_and_audit_reopen_the_previous_store_revisions() {
     for mut event in events {
         event.schema.revision = 3;
         event.labels.as_mut().unwrap().label_assumed = false;
+        if let harness_records::EventBody::Decision(d) = &mut event.body
+            && d.check == harness_records::Check::Destination
+        {
+            let basis = d.raw.as_mut().unwrap();
+            basis.recipient = None;
+            basis.labels.push(harness_records::ComparedLabel {
+                role: harness_records::LabelRole::Destination,
+                label: Default::default(),
+            });
+        }
         if let harness_records::EventBody::RunCompleted(ended) = &mut event.body {
             ended.report.schema.revision = 2;
             reports += 1;
@@ -744,6 +759,10 @@ fn export_and_audit_reopen_the_previous_store_revisions() {
     let snapshot: Value =
         serde_json::from_slice(&fs::read(path.join("snapshot.json")).unwrap()).unwrap();
     assert_eq!(snapshot["schema"]["revision"], 2);
+    assert_eq!(
+        snapshot["profile"]["providers"][0]["source"]["tool_endpoint"]["recipient"],
+        "everyone"
+    );
     assert!(
         event_lines(&fs::read(path.join("events.jsonl")).unwrap())
             .iter()

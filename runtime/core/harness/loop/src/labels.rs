@@ -30,7 +30,7 @@ pub(crate) fn within(value: &Label, bound: &Label) -> bool {
     kernel::within_ceiling(&value.0, &bound.0)
 }
 
-/// Checks the recipient after the provider has admitted the data to the run.
+/// Checks the recipient before a tool call or model request is sent.
 pub(crate) fn may_send(value: &Label, to: harness_records::Recipient) -> bool {
     kernel::Recipient::from(to).may_send(&value.0)
 }
