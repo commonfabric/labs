@@ -63,14 +63,8 @@ pub fn write_scope(plan: &ExecutablePlan, change: &crate::runtime::Change) -> Op
 }
 
 /// Filters both the described interface and the verbs admitted for execution.
-pub fn admit_sender_verb(
-    role: Role,
-    verb_declared_role: Option<Role>,
-    sender_role_enabled: bool,
-) -> bool {
-    // RULING-PENDING(SHARE-14)
-    (role != Role::Sender || sender_role_enabled)
-        && role >= verb_declared_role.unwrap_or(Role::Reader)
+pub fn admit_sender_verb(role: Role, verb_declared_role: Option<Role>) -> bool {
+    role >= verb_declared_role.unwrap_or(Role::Reader)
 }
 
 /// Authenticated user name and current kernel clearance for a delivery.
@@ -96,29 +90,11 @@ pub fn may_read_outcome(actor: PrincipalId, origin: PrincipalId) -> bool {
     actor == origin
 }
 
-/// Requires a current owner with clearance for the complete proposed label.
-pub fn check_sender_write_owner_readable(
-    role: Role,
-    write_label: &FactoredLabel,
-    space_owners: impl IntoIterator<Item = PrincipalId>,
-    mut evaluator: impl FnMut(PrincipalId, &FactoredLabel) -> bool,
-) -> Result<(), ReasonClass> {
-    // RULING-PENDING(SHARE-16)
-    if role == Role::Sender
-        && !space_owners
-            .into_iter()
-            .any(|owner| evaluator(owner, write_label))
-    {
-        return Err(ReasonClass::Policy);
-    }
-    Ok(())
-}
-
 impl SpaceInstance {
     /// Checks admission against the actor's effective role at this position.
     pub fn admits_verb(&self, actor: PrincipalId, declared: Option<Role>) -> bool {
         self.role(actor)
-            .is_some_and(|role| admit_sender_verb(role, declared, self.sender_role_enabled))
+            .is_some_and(|role| admit_sender_verb(role, declared))
     }
 
     /// Applies the same unreadable-row refusal to a missing row, an unnamed
@@ -137,21 +113,16 @@ impl SpaceInstance {
         }
     }
 
-    /// Rechecks the verb and every write against the live relation at commit.
-    pub fn check_sender_commit<'a>(
+    /// Rechecks the verb against the current membership at commit.
+    pub fn check_sender_commit(
         &self,
         actor: PrincipalId,
         declared: Option<Role>,
-        writes: impl IntoIterator<Item = &'a FactoredLabel>,
-        mut evaluator: impl FnMut(PrincipalId, &FactoredLabel) -> bool,
     ) -> Result<(), ReasonClass> {
         let role = self.require_role(actor)?;
-        if !admit_sender_verb(role, declared, self.sender_role_enabled) {
+        if !admit_sender_verb(role, declared) {
             let required = declared.unwrap_or(Role::Reader);
             return Err(ReasonClass::missing_role(Some(role), required));
-        }
-        for label in writes {
-            check_sender_write_owner_readable(role, label, self.owners(), &mut evaluator)?;
         }
         Ok(())
     }

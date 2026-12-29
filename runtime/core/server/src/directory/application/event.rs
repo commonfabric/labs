@@ -29,8 +29,7 @@ use crate::{
 };
 use commonfabric_core_compiler::PlanLock;
 use commonfabric_core_exec::{
-    Datum, Value,
-    client::{self, BrowserSession},
+    Datum, Value, client,
     eval::{Evaluator, EventOrigin, event_fields},
     outbox::{OutboxCheck, OutboxRequest, OutboxResponse, Recipient, ResponseEvent, page_request},
     roles::{self, SpaceRoles},
@@ -4190,9 +4189,7 @@ impl Execution<'_> {
         let declared = verb_role(plan, handler);
         let access = match self.core {
             Some(core) => core.role(actor),
-            None => {
-                commonfabric_core_exec::space_instance::role(self.store.members(), actor, false)
-            }
+            None => commonfabric_core_exec::space_instance::role(self.store.members(), actor),
         }
         .map(|role| peer.map_or(role, |p| role.min(p.verified.cap())));
         let refuse = |reason: call::Reason| {
@@ -4222,33 +4219,13 @@ impl Execution<'_> {
             };
             return refuse(call::Reason::new(class));
         }
-        let writes = run
-            .changes
-            .iter()
-            .map(|e| labels.resolve(&e.label))
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(|_| ReasonClass::Policy)?;
         // The core merge callback admits only current writers. Senders
         // can enter through the ordinary space writer alone. A page's request
         // writes nothing here, so whoever may read the page can make it.
         if let Some(core) = self.core
             && !matches!(input, Input::Demand(..))
         {
-            core.check_sender_commit(actor, Some(required), writes, |owner, label| {
-                client::BrowserPolicy {
-                    access: Default::default(),
-                    ..policy.clone()
-                }
-                .session(
-                    &BrowserSession {
-                        id: vec![],
-                        principal: did(&owner.0),
-                    },
-                    0,
-                    &labels,
-                )
-                .is_ok_and(|(_, display)| display.allows(label))
-            })?;
+            core.check_sender_commit(actor, Some(required))?;
         }
         // What each request discloses, with its nested values and what decided that
         // it is made.
@@ -6803,7 +6780,7 @@ impl super::Worker {
             return Err(ReasonClass::ENDED.into());
         }
         let needed = required;
-        let person = role(store.members(), actor, false);
+        let person = role(store.members(), actor);
         if person.is_none_or(|role| role < needed) {
             return Err(ReasonClass::missing_role(person, needed).into());
         }

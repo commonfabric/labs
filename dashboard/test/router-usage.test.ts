@@ -270,6 +270,17 @@ describe("router-usage", () => {
       expect(clients(part)).toBe(1);
     });
 
+    it("counts clients that moved no bytes, and no other kind of scope", () => {
+      const idle = [
+        report(A, HOUR, "principal", "sign-ins", { scopes: 2 }),
+        report(A, HOUR, "principal", "spaces-open-at-once", { scopes: 4 }),
+        report(A, HOUR, "address", "sign-ins-failed", { scopes: 9 }),
+        report(A, HOUR, "space", "requests", { scopes: 9 }),
+      ];
+      expect(clients(...idle)).toBe(4);
+      expect(clients(...idle.slice(2))).toBe(0);
+    });
+
     it("gives none without a report", () => {
       expect(clients()).toBeUndefined();
     });

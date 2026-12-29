@@ -121,7 +121,7 @@ impl Server {
         fs::write(root.join("spaces/follow.json"), policy.to_string()).unwrap();
         let creation = json!({
             "creators": { did(1): 5 },
-            "sender_role": true, "invitation_lifetime_ms": 120000, "invitation_by_secret": true
+            "invitation_lifetime_ms": 120000
         });
         fs::write(root.join("creation.json"), creation.to_string()).unwrap();
         let config = json!({
