@@ -825,7 +825,15 @@ CONN-27, and CONN-28, are not built.
   chain. The same device opens a session without that delegation. A service
   that acts for two people keeps its session for the second. After the stated
   time each opens a session again when its program asks, and an event within
-  the retry window settles once. This part of the test is not built.
+  the retry window settles once.
+
+  `cf serve` has no such block, so its tests do not cover this part. The memory
+  router, which serves sessions in front of a deployment's servers, has it. The
+  router's own tests in the infrastructure repository, in
+  `memory-router/tests/crab_router.rs`, `memory-router/tests/clients.rs` and
+  `memory-router/src/crab_link.rs`, cover each case but one. A router offers one
+  session for each connection, so the case of another session on the same
+  connection does not arise there.
 - **T-CONN-14. Several sessions on one connection.** On one connection a
   client opens a session as a person and a second as a profile of that
   person. Each gets its own `welcome` and number. A subscription on one is
