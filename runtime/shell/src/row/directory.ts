@@ -4,6 +4,7 @@ import { isPersonAddress, type PeopleProvider } from "@commonfabric/client";
 import {
   Backoff,
   DirectoryBusy,
+  RowDisconnected,
   spaceDigest,
 } from "@commonfabric/lib-shell/row";
 import {
@@ -369,12 +370,12 @@ export function directoryPeople(
         } catch (error) {
           if (listener.signal.aborted) return;
           listener.abort();
-          changed();
           if (error instanceof DirectoryBusy) {
             backoff.postpone(error.retryAfterMs);
-          }
+          } else if (!(error instanceof RowDisconnected)) return;
           current = new AbortController();
           timer = setTimeout(listen, backoff.next());
+          changed();
         }
       }
       void listen();

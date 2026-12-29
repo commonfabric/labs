@@ -1191,6 +1191,25 @@ describe("RowDriver", () => {
       });
     }
 
+    it("cancels a follow before the baseline without waiting for another message", async () => {
+      const { home, sent } = directoryPair();
+      const controller = new AbortController();
+      const { signal } = controller;
+      const opening = home.follow(instance, 17, { signal }).next();
+      const { subId } = ids(sent[0]);
+      controller.abort();
+      expect((await opening).done).toBe(true);
+      expect(decodeClientMessage(sent[1])).toMatchObject({
+        kind: "unsubscribe",
+        subId,
+      });
+      expect((await home.follow(instance, 17, { signal }).next()).done).toBe(
+        true,
+      );
+      expect(sent.length).toBe(2);
+      await home.close();
+    });
+
     it("follow() throws `DirectoryBusy` when an answered view ends", async () => {
       const { home, sent, deliver } = directoryPair();
       const views = home.follow(instance, 17);

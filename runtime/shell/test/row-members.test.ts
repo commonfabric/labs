@@ -331,6 +331,21 @@ describe("directoryPeople()", () => {
     ).toEqual([{ state: "unknown" }]);
   });
 
+  it("does not request new lookups when Home is missing", async () => {
+    const failed = Promise.withResolvers<never>();
+    const provider = directoryPeople(
+      principal,
+      () => failed.promise,
+      undefined,
+    );
+    let refreshes = 0;
+    const stop = provider.subscribe!([], () => refreshes++);
+    failed.reject(new Error("Personal directory not installed"));
+    await failed.promise.catch(() => {});
+    stop();
+    expect(refreshes).toBe(0);
+  });
+
   it("refreshes after a busy directory and releases the replacement subscription", async () => {
     let opens = 0;
     let changes = 0;
