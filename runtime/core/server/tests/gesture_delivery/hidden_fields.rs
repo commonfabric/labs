@@ -53,7 +53,7 @@ const FIELDS: [(&str, &str, &str); 3] = [
     ),
 ];
 
-const LOST: &str = "This item is not available.";
+const LOST: &str = "This page does not exist, or you cannot open it.";
 
 /// The same page, served by the engine and by the directory.
 fn pages((field, hint, shown): (&str, &str, &str), body: &str) -> [CompiledPlan; 2] {

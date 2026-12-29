@@ -252,6 +252,25 @@ fn record(store: &Store, generation: u64, batch: u64) -> BatchRecord {
 }
 
 #[test]
+fn a_personal_column_of_a_transient_row_publishes_only_the_removal() -> Result<()> {
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = installed(&dir.path().join("source"));
+    let report = Sequencer::open(&mut store, BatchLimits::default())?.submit(
+        vec![event(1)],
+        &mut |_: &QueuedEvent, _: &mut OverlayView<'_>| {
+            let mut overlay = put(row(1, 0, 10));
+            overlay.personal_columns.push(((RELATION, id(1)), 7));
+            overlay.deletes.push((RELATION, id(1)));
+            Ok(overlay)
+        },
+        BatchOptions::default(),
+    )?;
+    assert!(report.changed.is_empty());
+    assert!(report.removed.contains(&id(1)));
+    Ok(())
+}
+
+#[test]
 fn space_replay_restores_each_committed_row_version() -> Result<()> {
     use commonfabric_core_store::{
         events::{

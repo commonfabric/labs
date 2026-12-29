@@ -15,7 +15,7 @@ use commonfabric_core_protocol::argument::Argument;
 /// below it.
 const MOST: usize = 17;
 /// What the place of an instance or a part shows that is not drawn.
-const NOT_DRAWN: &str = "This item is not available.";
+const NOT_DRAWN: &str = "This page does not exist, or you cannot open it.";
 
 /// What a card gives to the one that finds it.
 const CARD: &str = "{title:string;finds:string}";

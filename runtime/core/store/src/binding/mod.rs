@@ -38,7 +38,7 @@ pub mod groups;
 mod retention;
 mod rows;
 pub(crate) mod sender;
-pub use sender::SenderLimits;
+pub use sender::{PERSONAL_BYTES, SenderLimits};
 mod source;
 mod source_event;
 mod source_stage;

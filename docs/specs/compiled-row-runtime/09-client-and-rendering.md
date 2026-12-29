@@ -615,7 +615,8 @@ enum Change {
     ListRemove { list: ListRef, key: Key },
     Rekey { list: ListRef, from: Key, to: Key },
     ListReason { list: ListRef, reason: Option<UnavailableReason> },
-    Refused { event: ClientEventId, reason: Reason },
+    Refused { event: Option<ClientEventId>, reason: Reason },
+    Ended { subscription: u32 },
     ViewRefused { subscription: u32 },
 }
 ```
@@ -627,7 +628,10 @@ enum Change {
   reason that it can be computed again. The host shows a text for a failed
   list and nothing for one that is pending or syncing. `ViewRefused` (browser
   tag 16) withholds one subscription's drawing. Its place shows the refusal
-  until the server gives it a fresh drawing.
+  until the server gives it a fresh drawing. `Ended` (tag 17) names a
+  subscription the server refused. The host shows the reason in the reply.
+  A refused window keeps the confirmed rows. Neither emits `Refused` (tag 8),
+  which carries the reason for an action and its identifier if it was sent.
 
 ### Lists and windows
 
@@ -684,7 +688,7 @@ instance of the sub-pattern's template per item.
   share its session fields.
 
   An applied sub-pattern (LANG-54, LANG-89) that cannot be drawn for this
-  viewer says "This item is not available." at its own place. A page cannot
+  viewer says "This page does not exist, or you cannot open it." at its own place. A page cannot
   draw a sub-pattern with a stored field of its own yet (DATA-36). A session
   field can appear beside the instances the page shows. The server draws its
   declared initial value when the page supplies none. A browser that
@@ -705,7 +709,7 @@ instance of the sub-pattern's template per item.
   and a mark that says whether to open it or ask first. The address carries
   the labels of the reference. A person who may read it gets it even when
   the instance is deleted or they may not read the instance. A place with
-  no readable address shows "This item is not available." An absent optional
+  no readable address shows "This page does not exist, or you cannot open it." An absent optional
   reference leaves its place empty. Sessions without `parts` receive
   same-space mounts in the enclosing view.
   If the instance's pattern shows who is present, opening it tells the readers
@@ -791,8 +795,8 @@ the only source of confirmed state.
   holds for a place that two rows of _e_ share. Every pass of a loop reaches
   the same instructions, so a row that a loop creates has no place. An event
   can name it once the outcome of _e_ has arrived, and is refused before.
-  No outcome that is sent states a place, because a place tells what the
-  handler branched on. The core therefore cannot tell whether a named row
+  No outcome that is sent states the place of a stored row, because a place
+  tells what the handler branched on. The core therefore cannot tell whether a named row
   exists where no site and ordinal match, and keeps the later event pending
   until its own outcome arrives. A row the server created and the client did
   not predict arrives in the frame.
@@ -847,6 +851,15 @@ the only source of confirmed state.
   predicted. Its event is sent, and its outcome arrives in a frame. The
   compiler reports whether a handler can run from the rows on the page.
   A verb input also needs a binding to such a handler in the parent.
+  A scan or lookup by field also needs the complete list. The client
+  can use the rows that replace a finished view (CLIENT-49), including
+  a complete empty list. A window or support rows alone do not suffice.
+  If any list is missing, the client shows none of the handler's writes.
+  When a part repeated in a list receives values from its row and a verb
+  that scans or looks up rows in that list, the server sends the mounted
+  window. It can then reuse the unchanged parts in the next frame. A
+  separate button that receives a verb can still predict the press when
+  the page holds the rows it needs.
   A prediction uses the browser time at the press in whole seconds,
   including on replay. The server uses its own clock (SERVER-16).
   Its confirmed row can have a different time and change places in a
@@ -1111,15 +1124,20 @@ server's durable store (DATA-24).
   follow later because another space is in use. A value carries the
   confidentiality that it has on the server and no integrity, since the
   client cannot vouch for it in a later event. The client's own run stays
-  in force for changes to a session-scope list, and for the fields too where
-  nothing is returned. A client that lacks a stored field which the handler
-  writes runs it only once the event has committed, and drops that run if it
-  read anything that the space stores. Nothing is returned in these cases:
-  - The person may not read one of the values on this page, or a later event
-    could not restore its confidentiality from the declaration of the field.
+  in force where nothing is returned, and for changes to a session-scope list
+  if the session does not name the feature of CLIENT-143. A client that lacks a
+  stored field which the handler writes runs it only once the event has
+  committed, and drops that run if it read anything that the space stores.
+  Nothing is returned in these cases:
+  - The person may not read one of the values on this page.
   - The label of the instance can hide the outcome (CALL-16).
-  - One of the values is a pattern reference or names a row of a session-scope
-    list, whose rows the client's run creates.
+  - A later event could not restore the confidentiality of one of the values
+    from the declaration of its field, or one of the values is a pattern
+    reference, or names a row of a session-scope list whose changes are not
+    returned. To a session that names the feature of CLIENT-143, the outcome
+    returns the other values. It names this field, and the client keeps what its
+    own run left there. Only a session that may read the value gets this
+    outcome.
   - The handler belongs to a parent pattern and an embedded child calls it.
   - The event is on a branch.
   - The outcome reaches the client without the deltas of its frame, or from
@@ -1139,6 +1157,36 @@ server's durable store (DATA-24).
   holds the rows. The server's row at that place can therefore have another
   content, if the handler read a stored row that the client lacks or drew a
   random number.
+- **CLIENT-143.** To a session that names the feature `tab-list-changes`, the
+  committed outcome of CLIENT-54 also states what the server's run changed in
+  the session-scope lists that the handler can write. For each list these are
+  the steps in their order. A step creates a row, sets values of a row, moves it
+  behind another one or removes it. The client applies them in place of what its
+  own run did to this list, so that its rows are the ones that the server knows.
+  If its own run created the same row, the client keeps the identifier that the
+  row has on the page. It is the same row if both runs created it in the same
+  place (CLIENT-46). The outcome states no place for a row that a loop created,
+  nor to a session with limits, because a place tells what the handler branched
+  on. The site, ordinal and returned values have to agree then. If a value
+  is withheld, both runs must also create the same number of rows at that
+  site in this list.
+  A value that a later event could not restore the confidentiality of stays on
+  the server. The step says that there is one, and the client keeps the value
+  that its own run gave the row or that the row has. The value is unavailable
+  if the client has none. If the declaration of the list does not add the
+  confidentiality of what decided a step, the outcome says only that the list
+  has changes which the tab does not learn, and the client keeps what its own
+  run did. The same holds for another list with rows from the same site, because
+  the ordinals count the rows of both. Only a session that may know what decided
+  a change gets such a note, and the note does not state the confidentiality. An
+  outcome whose changes exceed a budget of 262,144 bytes states no lists,
+  and the client keeps what its own run did. The server applies this limit
+  twice. While collecting the changes it counts 36 bytes per step plus the
+  memory allocated for its values. Before returning them it counts the packed
+  lists, including labels, row references and positions, plus the encoded
+  labels of withheld lists and values. For each atom that the server can
+  redact it counts the larger of the stated and redacted sizes (CLIENT-89).
+  If it cannot pack the changes, it states no lists.
 - **CLIENT-55.** The last stage of a view, which reads session-scope rows, is
   evaluated by the core in the browser. A value that stage computes for a
   hole whose sink class is not plain display is checked by the kernel in the
@@ -1837,8 +1885,31 @@ collaboration were compared against the real-time targets:
   key never ran, replaying an unrecorded `burst_id` as a standalone single
   `event` first and asking for a fresh gesture if `client_event_id` never
   ran.
-- **CLIENT-93.** The component library has one control by which a
-  pattern's view asks the person to make a space or to change one,
+- **CLIENT-93.** A view displays a membership change with `cf-access`.
+  Its `value` is one `Access` record. The compiler projects each field into
+  a separate scalar hole. When the record is a union, a field absent in the
+  current case delivers `false`, distinct from every value of that field.
+  The verifier checks the complete set of properties. A reviewed control
+  discloses every field of each act it contains. Each act is shown once in
+  that control. A display outside a control cannot supply evidence for it.
+
+  The host supplies the face and the viewer's name for the principal or a
+  proved profile. For an unknown principal it shows "Not known to you"
+  and the last six characters. The host supplies the viewer's name for the
+  space, then its title. The space identifier goes to the server for that
+  lookup, so it takes public data. Without a name or a title the display
+  is incomplete. Home
+  supplies the viewer's persona labels and the active profiles whose
+  principal the kernel attests. A profile outside the viewer's own names
+  carries the unfamiliar-person warning even when it supplies a name.
+  The display names the role in words and says that access includes what
+  the space already holds. A link shows its use limit and expiration. A
+  removal names the person and space, and deletion names the space and the
+  number of members. The display has its own text and background colors.
+  CLIENT-65 applies to all its words. A change during the press, including
+  a change of a name supplied by the host, cancels the press.
+
+  A pattern's view asks the person to make a space or to change one with
   `cf-space-act`. Its `act` is one of five:
 
   | Act | The view proposes | The shell sends |

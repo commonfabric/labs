@@ -360,8 +360,8 @@ describe("row deliveries from the signed socket", () => {
 
   it("keeps the labels of a review beside the values of a tab", () => {
     const w = new FrameWriter("payload");
-    // The label of one window, then what an event left in its tab.
-    w.u32(2);
+    // The label of one window, then values and list changes in the tab.
+    w.u32(3);
     w.u8(3);
     for (const word of [1, 7, 0, 1]) w.u32(word);
     w.u8(3);
@@ -369,6 +369,8 @@ describe("row deliveries from the signed socket", () => {
     w.blob(Uint8Array.of(5));
     w.u8(4);
     w.blob(Uint8Array.of(1, 2, 3));
+    w.u8(5);
+    w.blob(Uint8Array.of(6, 7));
     const bytes = w.finish();
     for (const mode of ["review", "row"] as const) {
       expect(projectionEdits(bytes, true, mode)).toEqual([{
@@ -381,13 +383,17 @@ describe("row deliveries from the signed socket", () => {
 
   it("reads a delta that brings only what an event left in the tab", () => {
     const { description, frame } = exportedFrame();
-    const w = new FrameWriter("payload");
-    w.u32(1);
-    w.u8(4);
-    w.blob(Uint8Array.of(1, 2, 3));
-    const deltas = [{ ...frame.deltas[0], delta: w.finish() }];
-    expect(decodeRows({ ...frame, deltas }, 1, description).edits)
-      .toEqual([]);
+    for (const tag of [4, 5]) {
+      const w = new FrameWriter("payload");
+      w.u32(1);
+      w.u8(tag);
+      w.blob(Uint8Array.of(1, 2, 3));
+      const delta = w.finish();
+      const deltas = [{ ...frame.deltas[0], delta }];
+      expect(decodeRows({ ...frame, deltas }, 1, description).edits)
+        .toEqual([]);
+      expect(projectionEdits(delta, true, "review")).toEqual([]);
+    }
   });
 
   it("reads why a list of a page has no rows, which a row client never gets", () => {

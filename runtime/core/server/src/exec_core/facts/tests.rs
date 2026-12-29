@@ -155,7 +155,7 @@ fn a_control_belongs_to_the_step_that_its_handler_needs() {
         ),
         (
             "<button onClick={clear(s)}>Clear</button>",
-            Step::WholeList,
+            Step::Predicted,
             Shown::All,
             false,
         ),
@@ -173,7 +173,7 @@ fn a_control_belongs_to_the_step_that_its_handler_needs() {
         ),
         (
             r#"<button onClick={() => find({ title: "Milk" })}>Name</button>"#,
-            Step::Lookup,
+            Step::Predicted,
             Shown::Unread,
             false,
         ),
