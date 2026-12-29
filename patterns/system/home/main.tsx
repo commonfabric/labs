@@ -17,6 +17,7 @@ import {
   dismissAsker,
   homeTitle,
   pendingQuestion,
+  pruneQuestions,
   type Questions,
   questionsView,
   questionTitle,
@@ -85,7 +86,7 @@ export const Home = pattern((state: PatternState<HomeInput>, { viewer }) => {
   const dismissOne = dismiss(state);
   const dismissAll = dismissAsker(state);
   const pending = state.questions.filter((row) =>
-    viewer === state.owner && pendingQuestion(row)
+    viewer === state.owner && pendingQuestion(row, state.withdrawals)
   );
   const newest = pending.slice(-20).toReversed();
   const choose = selectTab(state);
@@ -137,6 +138,7 @@ export const Home = pattern((state: PatternState<HomeInput>, { viewer }) => {
     [TITLE]: viewer === state.owner ? homeTitle(pending) : undefined,
     ask: ask(state),
     withdraw: withdraw(state),
+    pruneQuestions: pruneQuestions(state),
     asks: questionsView(pending),
     profile: viewer === state.owner ? chosen?.target : undefined,
     profiles: state.profiles.filter(() => viewer === state.owner).map((

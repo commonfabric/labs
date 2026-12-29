@@ -66,6 +66,31 @@ export const askers = test("Only the asker can withdraw a question", (t) => {
     ada.sees(home.asks, [{ why: "Bread" }]),
     ada.sends(home.withdraw, ({ read }) => ({ id: read(home.asks)[0].id })),
     ada.sees(home.asks, [{ why: "Bread" }]),
+    ada.sends(card.record, ({ read }) => ({ id: read(home.asks)[0].id })),
+    ben.sends(home.withdraw, ({ read }) => ({ id: read(card.receipt) })),
+    ada.sees(home.asks, []),
+    ada.sends(home.ask, { shows: card, why: "Keep me" }),
+    ada.sends(home.pruneQuestions, undefined),
+    ada.sees(home.asks, [{ why: "Keep me" }]),
+  ];
+});
+
+export const limits = test("Home bounds a question and its withdrawal", (t) => {
+  const ada = t.owner("Ada");
+  const home = Home({ owner: ada });
+  const card = AskedCard({ title: "2 rye loaves" });
+  return [
+    ada.sends(home.ask, {
+      shows: card,
+      why:
+        "abcdeabcdeabcdeabcdeabcdeabcdeabcdeabcdeabcdeabcdeabcdeabcdeabcdeabcdeabcdeabcdeabcdeabcdeabcdeabcdeabcdeabcdeabcdeabcdeabcdeabcdeabcdeabcdeabcdeabcdeabcdeabcdeabcdeabcdeabcdeabcdeabcdeabcdeabcdeabcdeabcdeabcdeabcdeabcdeabcdeabcdeabcdeabcdeabcdeabcdeabcdeabcdeabcdeabcdeabcdeabcdeabcdeabcdeabcdeabcdeabcdeabcdeabcdeabcdeabcdeabcdeabcdeabcdeabcdeabcdeabcdeabcdeabcdeabcdeabcdeabcdeabcdeabcdeabcdeabcdeabcdeabcdeabcdeabcdeabcdeabcdeabcdeabcdeabcdeabcdeabcdeabcdeabcdeabcdeabcdeabcdeabcdeabcdeabcdeabcdef",
+    }).refused(
+      "handler",
+    ),
+    ada.sends(home.withdraw, {
+      id: "abcdeabcdeabcdeabcdeabcdeabcdeabcdeabcdeabcdeabcdeabcdeabcdeabcde",
+    }).refused("handler"),
+    ada.sees(home.asks, []),
   ];
 });
 

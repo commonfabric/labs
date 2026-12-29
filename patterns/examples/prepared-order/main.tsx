@@ -29,11 +29,12 @@ interface Order {
 }
 
 const prepare = handler<{ title: string }, Order>(({ title }, state) => {
-  if (state.ordered === "") state.draft = title;
+  if (state.ordered === "") state.draft = title.trim();
 });
 const order = handler<void, Order>((_, state) => {
-  if (state.draft !== "" && state.ordered === "") {
-    state.ordered = state.draft.trim();
+  const title = state.draft.trim();
+  if (title !== "" && state.ordered === "") {
+    state.ordered = title;
   }
 });
 

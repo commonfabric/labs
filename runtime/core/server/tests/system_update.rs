@@ -212,11 +212,7 @@ fn a_home_in_use_takes_an_update_that_rewrites_its_private_rows() {
             "status: label, space }",
         ),
         ("model.ts", "    run.queue = queue;\n", ""),
-        (
-            "main.tsx",
-            "agentRuns: state.runs.map((r) => ({\n      queue: r.queue,",
-            "agentRuns: state.runs.map((r) => ({\n      queue: \"\",",
-        ),
+        ("model.ts", "queue: r.queue,", "queue: \"\","),
     ] {
         let source = modules.get_mut(file).unwrap();
         assert_eq!(source.matches(from).count(), 1, "{from}");

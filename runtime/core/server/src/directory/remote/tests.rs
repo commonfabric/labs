@@ -1993,6 +1993,7 @@ export default pattern((s:PatternState<State>)=>({
 }));
 "#;
     let mut modules = crate::directory::system::HOME_ROOT.request.modules.clone();
+    modules.remove("asks.tsx");
     modules.remove("saved-pieces.ts");
     let compiled = compile_with(PAGE, modules);
     let mut host = Host::install(compiled, named_profile(None, 1)).await?;

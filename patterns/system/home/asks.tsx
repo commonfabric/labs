@@ -15,6 +15,7 @@ import {
   type MaxConfidentiality,
   type PerSpace,
   type Principal,
+  type RepresentsCurrentUser,
   type RequiresOwner,
   type Verb,
   type WriteAuthorizedBy,
@@ -46,16 +47,23 @@ interface Entry {
   id: string;
   shows: Asked;
   why: AuthoredForCurrentUser<WriteAuthorizedBy<string, typeof ask>>;
-  asker: Principal;
+  asker: RepresentsCurrentUser<Principal>;
+}
+
+interface Withdrawal {
+  id: string;
+  asker: RepresentsCurrentUser<Principal>;
 }
 
 /** The inbox shares the confidentiality ceiling of Home's offers. */
 export interface Questions {
   questions: Private<Default<Entry[], []>>;
+  withdrawals: Private<Default<Withdrawal[], []>>;
 }
 
 export const ask = handler<AdmitsSender<Request>, Questions>(
   (event, state, { issuer, random }) => {
+    if (event.why.length > 500) throw new Error("A reason is too long.");
     // Returning a counter would tell the asker how many other questions arrived.
     const id = `${random()}-${random()}`;
     state.questions.push({
@@ -70,10 +78,9 @@ export const ask = handler<AdmitsSender<Request>, Questions>(
 
 export const withdraw = handler<AdmitsSender<{ id: string }>, Questions>(
   ({ id }, state, { issuer }) => {
-    const row = state.questions.find((row) =>
-      row.id === id && row.asker === issuer
-    );
-    if (row !== undefined) state.questions.remove(row);
+    // As with an offer, a sender can append without reading the owner's inbox.
+    if (id.length > 64) throw new Error("A question identifier is too long.");
+    state.withdrawals.push({ id, asker: issuer });
   },
 );
 
@@ -92,10 +99,25 @@ export const dismissAsker = handler<
 });
 
 /** Keep the link while the page cannot tell us whether the decision was made. */
-export function pendingQuestion(row: Entry) {
+export function pendingQuestion(row: Entry, withdrawals: Withdrawal[]) {
+  const withdrawn = withdrawals.some((w) =>
+    w.id === row.id && w.asker === row.asker
+  );
+  if (withdrawn) return false;
   return isSyncing(row.shows.done) || isUnavailable(row.shows.done) ||
     !row.shows.done;
 }
+
+/** Reclaim closed questions and the notices that removed them in one event. */
+export const pruneQuestions = handler<RequiresOwner<void>, Questions>(
+  (_, state) => {
+    const closed = state.questions.filter((row) =>
+      !pendingQuestion(row, state.withdrawals)
+    );
+    for (const row of closed) state.questions.remove(row);
+    for (const notice of state.withdrawals) state.withdrawals.remove(notice);
+  },
+);
 
 export function questionTitle(row: Entry) {
   if (isSyncing(row.shows.title)) return "Waiting for the server";

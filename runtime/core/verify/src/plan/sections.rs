@@ -1841,6 +1841,12 @@ impl Schema<'_> {
                         Attribute::Hole { hole } | Attribute::Named { hole, .. } => {
                             let id = *hole;
                             let hole = template.holes.get(&id).ok_or(UnknownHole(id))?;
+                            // A hole has one value at every destination. A byline
+                            // replaces its value with the author, so it cannot
+                            // also supply a control that shows the value itself.
+                            if tag.index_key() == b"cf-author" && name.index_key() == b"value" {
+                                require(!scene.shown.contains(&id), InvalidTemplate)?;
+                            }
                             if let Attribute::Named { shape, .. } = attribute {
                                 require(
                                     !native

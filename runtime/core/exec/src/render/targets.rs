@@ -291,7 +291,7 @@ fn target_holes(node: &TemplateNode, targets: &mut PlanTable<HoleId, Target>) {
                     commonfabric_core_verify::viewer_property(text(tag), text(name))
                 };
                 if let Some(target) = targets.get_mut(&hole) {
-                    target.author |= author;
+                    debug_assert_eq!(target.author, author);
                     target.text_value &= text_value;
                     target.native |= native;
                     target.local &= local;

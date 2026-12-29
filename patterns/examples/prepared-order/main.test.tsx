@@ -7,7 +7,10 @@ export const confirm = test("A press places the displayed order", (t) => {
   const ben = t.reader("Ben");
   const order = Order({});
   return [
-    ada.sends(order.prepare, { title: "2 rye loaves" }),
+    ada.sends(order.prepare, { title: "   " }),
+    ada.sees(order.title, ""),
+    ada.sees(order.done, false),
+    ada.sends(order.prepare, { title: " 2 rye loaves " }),
     ada.sees(order.title, "2 rye loaves"),
     ada.sees(order.done, false),
     ben.sees(order.title, ""),

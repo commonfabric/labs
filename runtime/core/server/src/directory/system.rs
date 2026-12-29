@@ -155,6 +155,10 @@ pub static HOME_ROOT: LazyLock<Pattern> = LazyLock::new(|| {
                 include_str!("../../../../../patterns/system/home/main.tsx"),
             ),
             (
+                "asks.tsx",
+                include_str!("../../../../../patterns/system/home/asks.tsx"),
+            ),
+            (
                 "cards.tsx",
                 include_str!("../../../../../patterns/system/home/cards.tsx"),
             ),
