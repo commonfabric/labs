@@ -1,7 +1,6 @@
 /** Checks the manager's authority independently of the shell's creation run. */
 import { test } from "@commonfabric/pattern-language/test";
 import { FabriChatManager } from "./manager.tsx";
-import { Placements } from "./placement.tsx";
 
 /** No callback can invent a room without an outstanding, reviewed proposal. */
 export const start =
@@ -12,16 +11,13 @@ export const start =
       root: "source",
       titleInput: 1,
       directInput: 2,
-      linked: [],
     });
-    const rooms = Placements({ rooms: [] });
     return [
-      ada.sees(rooms.titles, []),
       ada.sees(manager.rooms, []),
       bea.sends(manager.created, {
         root: "cf://localhost/untrusted/~root",
         subjects: [],
-      }).refused("policy"),
+      }).refused("role"),
       ada.sends(manager.created, {
         root: "cf://localhost/untrusted/~root",
         subjects: [],

@@ -12,7 +12,8 @@ name = "cf"
 path = "src/main.rs"
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
-clap = { version = "4", default-features = false, features = ["std", "derive", "env", "help", "usage", "error-context"] }
+clap = { version = "4", default-features = false, features = ["std", "derive", "env", "help", "usage", "error-context", "string"] }
+clap_complete = "4"
 commonfabric-core-client = { path = "../client" }
 commonfabric-core-ir = { path = "../ir" }
 commonfabric-core-compiler = { path = "../compiler" }
@@ -42,7 +43,9 @@ commonfabric-core-abi = { path = "../abi" }
 commonfabric-core-address = { path = "../address" }
 commonfabric-core-exec = { path = "../exec" }
 commonfabric-core-kernel = { path = "../kernel" }
+commonfabric-core-protocol = { path = "../protocol" }
 commonfabric-core-server = { path = "../server", features = ["measure"] }
+commonfabric-core-verify = { path = "../verify", features = ["measure"] }
 harness-fabric = { path = "../harness/fabric" }
 harness-kit = { path = "../harness/kit" }
 harness-loop = { path = "../harness/loop" }

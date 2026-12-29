@@ -71,6 +71,21 @@ impl<'a> Reader<'a> {
         self.finish()
     }
 
+    /// Checks the entire extension list and returns the field `wanted`.
+    pub fn finish_message_with(mut self, wanted: u8) -> Result<Option<&'a [u8]>> {
+        let mut found = None;
+        for _ in 0..self.count(65_536, 5)? {
+            let tag = self.byte()?;
+            let len = self.u32()? as usize;
+            let field = self.take(len)?;
+            if tag == wanted && found.replace(field).is_some() {
+                return Err(Error::Encoding);
+            }
+        }
+        self.finish()?;
+        Ok(found)
+    }
+
     /// Accepts required tags from 1 through N once each in any order.
     #[cfg(feature = "tooling")]
     pub fn fields<const N: usize>(self) -> Result<[&'a [u8]; N]> {
@@ -308,6 +323,15 @@ impl Writer {
     /// Ends a session message with the empty extension list.
     pub fn finish_message(mut self) -> Result<Vec<u8>> {
         self.u32(0)?;
+        Ok(self.finish_fields())
+    }
+
+    /// Ends a session message with one extension field.
+    pub fn finish_message_with(mut self, tag: u8, field: &[u8]) -> Result<Vec<u8>> {
+        self.u32(1)?;
+        self.byte(tag)?;
+        self.len(field.len())?;
+        self.bytes(field)?;
         Ok(self.finish_fields())
     }
 

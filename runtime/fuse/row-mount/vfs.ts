@@ -50,6 +50,9 @@ const errors = {
   evidence: "EACCES",
   budget: "EAGAIN",
   unavailable: "EAGAIN",
+  role: "EACCES",
+  session: "EACCES",
+  unsupported: "ENOTSUP",
 } as const satisfies Record<ReasonClass, MountError["code"]>;
 
 function checkOutcome(result: EventOutcome) {
@@ -661,7 +664,9 @@ export class RowMountVfs {
               subscriptions.add(id);
               if (message.kind === "refusal") {
                 reset();
-                if (message.reason === "refused") {
+                // A page after a row that is gone is refused too. If it was
+                // the access that ended, the first page says so on reloading.
+                if (message.reason === "refused" && !after.length) {
                   this.#deny(did);
                   view.error = new MountError("EACCES");
                 }
@@ -718,8 +723,10 @@ export class RowMountVfs {
         return view;
       };
       ready = load().catch((error) => {
+        // A refusal has an error already, which depends on the page.
+        const cause = view.error ?? error;
         reset();
-        throw error;
+        throw cause;
       });
       this.#views.set(key, ready);
     }

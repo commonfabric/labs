@@ -9,6 +9,7 @@ import {
   type DeviceConnection,
   DeviceHandshakeInterrupted,
   didFromDigest,
+  DirectoryBusy,
   type EarlyStart,
   ensurePersonalRoot,
   invokeSettled,
@@ -22,9 +23,16 @@ import {
   spaceDigest,
   verifiedBuild,
 } from "@commonfabric/lib-shell/row";
-import { newestBuild, type SignedDescription } from "@commonfabric/client";
-import { parseAddressStrict } from "@commonfabric/client/address";
-import { binaryRecords } from "@commonfabric/client/host";
+import {
+  newestBuild,
+  type SignedDescription,
+  type ViewSubscription,
+} from "@commonfabric/client";
+import {
+  formatAddress,
+  parseAddressStrict,
+} from "@commonfabric/client/address";
+import { binaryRecords, holdsWrites } from "@commonfabric/client/host";
 import {
   type Bytes,
   decodeClientMessage,
@@ -41,6 +49,7 @@ import {
 import { buildAssets, importMainModule } from "./build-module.ts";
 import { action, element } from "./controls.ts";
 import { embeddingBuild } from "./embed-bridge.ts";
+import { hasPendingInvitation } from "./join-link.ts";
 import { joinRowSpace } from "./leave.ts";
 import {
   isPersonal,
@@ -51,6 +60,7 @@ import {
 } from "./location.ts";
 import { committed, previewInvitation, reviewRows } from "./members.ts";
 import { membershipTarget } from "./membership.ts";
+import { showMessage } from "./messages.ts";
 import {
   directoryFor,
   displayPanels,
@@ -66,29 +76,25 @@ import {
   type Runtime,
   startSession,
 } from "./update-controller.ts";
+import { askBeforeLeaving, findObstacle, showWaiting } from "./waiting.ts";
 
 // Embedding applications can serve the same verified inventory independently.
 export { embeddingBuild };
 
 type ActionView = Pick<
   NonNullable<Awaited<ReturnType<typeof mountPattern>>>,
-  "send" | "owns" | "matches"
+  "send"
 >;
 
-/** Prefer the issuing view. After a restart only the saved target remains. */
+/** Sends actions from the page and its parts through their shared view. */
 export function sendRowAction(
   bytes: Bytes,
   pattern: ActionView | undefined,
   driver: Pick<DeviceConnection["driver"], "invoke">,
-  inline: Iterable<ActionView> = [],
 ) {
   const event = decodeClientMessage(bytes);
   if (event.kind !== "event") throw new Error("Expected a journaled action");
-  if (pattern?.owns(event.clientEventId)) return pattern.send(bytes);
-  const views = [...inline];
-  const target = views.find((p) => p.owns(event.clientEventId)) ??
-    views.find((p) => p.matches(event.space, event.instance)) ?? pattern;
-  return target ? target.send(bytes) : driver.invoke(event);
+  return pattern ? pattern.send(bytes) : driver.invoke(event);
 }
 
 /** Returns the server identity pinned by the page, when present. */
@@ -102,6 +108,44 @@ function sameStatement(a: Uint8Array, b: Uint8Array) {
   return a.length === b.length && a.every((byte, i) => byte === b[i]);
 }
 
+/**
+ * Sends the delegation that the record at `key` holds, then clears that record.
+ * A second record notes that a page has begun to send it, so `send` learns
+ * whether an earlier page may already have stored it. Returns whether the
+ * records could not be cleared.
+ */
+export async function sendPending(
+  records: Pick<ReturnType<typeof binaryRecords>, "update">,
+  key: string,
+  statement: Uint8Array,
+  send: (bytes: Bytes, repeated: boolean) => Promise<void>,
+) {
+  const sentKey = key + ".sent";
+  const matches = (stored: unknown) =>
+    stored instanceof Uint8Array && sameStatement(stored, statement);
+  let repeated = false;
+  try {
+    await records.update(sentKey, (sent) => {
+      repeated = matches(sent);
+      return statement;
+    });
+  } catch {
+    // Without the note, a later page only sends the delegation again.
+  }
+  await send(statement.slice(), repeated);
+  try {
+    for (const each of [key, sentKey]) {
+      await records.update(
+        each,
+        (current) => matches(current) ? undefined : current,
+      );
+    }
+  } catch {
+    return true;
+  }
+  return false;
+}
+
 /** Home must show the full statement and explicitly rule out revocation. */
 export function matchesDelegation(
   pending: Bytes,
@@ -112,16 +156,35 @@ export function matchesDelegation(
     revoked?.kind === "bool" && !revoked.value;
 }
 
+/** Whether Home lists the same delegation and has not revoked it. */
+async function homeHolds(
+  driver: DeviceConnection["driver"],
+  instance: string,
+  delegation: Bytes,
+) {
+  const api = await describeSettled(driver, instance);
+  for await (const { fields } of reviewRows(driver, api, instance, 14)) {
+    if (
+      matchesDelegation(delegation, fields.get(3)?.value, fields.get(4)?.value)
+    ) return true;
+  }
+  return false;
+}
+
 /**
  * Stores a delegation or its revocation in Home, waiting while Home is moving
- * or waking. Returns also if Home already holds the same delegation.
+ * or waking. Returns also if Home already holds the same delegation. With
+ * `repeated`, which says that an earlier page sent the delegation and may have
+ * lost the answer, it looks for the delegation in Home before it sends it.
  */
 export async function storeStatement(
   driver: DeviceConnection["driver"],
   instance: string,
   verb: Parameters<RecordStatement>[0],
   bytes: Bytes,
+  repeated = false,
 ) {
+  if (repeated && await homeHolds(driver, instance, bytes)) return;
   const outcome = await invokeSettled(
     driver,
     driver.event(
@@ -133,19 +196,13 @@ export async function storeStatement(
       { instance },
     ),
   );
-  // Navigation can lose a receipt after Home commits. The guard only
-  // confirms that the ID is taken, so check what Home actually stored.
+  // Another page can store the delegation first. The guard only confirms that
+  // the ID is taken, so check what Home actually stored.
   if (
-    verb === "record-delegation" && outcome.kind === "refused" &&
-    outcome.reason.class === "guard"
-  ) {
-    const api = await describeSettled(driver, instance);
-    for await (const { fields } of reviewRows(driver, api, instance, 14)) {
-      if (
-        matchesDelegation(bytes, fields.get(3)?.value, fields.get(4)?.value)
-      ) return;
-    }
-  }
+    verb === "record-delegation" && outcome.kind === "rejected" &&
+    outcome.reason.class === "guard" &&
+    await homeHolds(driver, instance, bytes)
+  ) return;
   committed(outcome);
 }
 
@@ -211,6 +268,52 @@ export function identityConnections<
   return { connect, retire };
 }
 
+/** Returns the space that a page's URL names. The personal page names none. */
+export function openingSpace(url: URL) {
+  try {
+    return isPersonal(url) ? undefined : localSpace(readLocation(url).address);
+  } catch {
+    // The page reports an invalid address when it opens it.
+    return undefined;
+  }
+}
+
+type SendProposal = (
+  address: string,
+  instance: string,
+  planHash: string,
+  input: Readonly<Record<string, unknown>>,
+) => Promise<void>;
+
+/** A proposal must resolve to the instance of the subscription that showed it. */
+export function spaceActFor(
+  address: string,
+  page: Pick<ViewSubscription, "instance" | "branch">,
+  send: SendProposal,
+  onError: (error: unknown) => void,
+) {
+  if (!page.instance || page.branch !== undefined) return;
+  return async (
+    input: Readonly<Record<string, unknown>>,
+    planHash: string,
+    view: Pick<ViewSubscription, "subId" | "space" | "instance" | "branch">,
+    pageSubId: number,
+  ) => {
+    if (!view.instance || view.branch !== undefined) return;
+    try {
+      const origin = view.subId === pageSubId ? address : formatAddress({
+        authority: parseAddressStrict(address).authority,
+        space: didFromDigest(Uint8Array.fromHex(view.space)),
+        entity: { kind: "row", id: Uint8Array.fromHex(view.instance) },
+        tokens: [],
+      });
+      await send(origin, view.instance, planHash, input);
+    } catch (error) {
+      onError(error);
+    }
+  };
+}
+
 /** Only a direct pattern route can run ahead of Home on this identity. */
 export function openingAddress(
   route: ReturnType<typeof readLocation> | "personal" | undefined,
@@ -254,9 +357,6 @@ async function browserRuntime(
   let primary: DeviceConnection;
   let title: string | undefined;
   let pattern: Awaited<ReturnType<typeof mountPattern>>;
-  const inlinePatterns = new Set<
-    NonNullable<Awaited<ReturnType<typeof mountPattern>>>
-  >();
   const patternAssets = async (): Promise<PatternAssets> => ({
     ...(assets ?? buildAssets(await verifiedBuild(server, "startup"))),
     guestHolder: "/.guest",
@@ -268,7 +368,6 @@ async function browserRuntime(
     const drawn = panels;
     panels = undefined;
     drawn?.close().catch(report);
-    inlinePatterns.clear();
     closePattern()?.catch(report);
   }
   function closePattern() {
@@ -438,11 +537,8 @@ async function browserRuntime(
         showEnd("Session ended (" + message.reason + ").");
       }
     } catch {
-      document.body.append(
-        element(
-          "p",
-          "Could not verify the replacement build. Your unconfirmed actions are still on this page.",
-        ),
+      showEnd(
+        "Could not verify the replacement build. Your unconfirmed actions are still on this page.",
       );
     }
   }
@@ -450,10 +546,22 @@ async function browserRuntime(
   /** Replaces the page with why it ended and how to open it again. */
   function showEnd(why: string) {
     document.body.replaceChildren(element("p", why));
-    if (current) {
-      action(document.body, "Reconnect", () => {
-        location.reload();
-        return Promise.resolve();
+    // The tab keeps an open invitation, so a join page shows it again.
+    if (current || hasPendingInvitation()) {
+      action(document.body, "Reconnect", async () => {
+        // The next page sends the actions that still wait on this one.
+        if (!current || !session?.pending.length) return location.reload();
+        let replaced;
+        try {
+          replaced = await session.reload();
+        } catch (cause) {
+          throw new Error(
+            (cause instanceof Error ? cause.message : "Action failed") +
+              " To open the page without these changes, reload it in the browser.",
+            { cause },
+          );
+        }
+        if (!replaced) location.reload();
       });
     } else {
       document.body.append(
@@ -543,7 +651,7 @@ async function browserRuntime(
   }
 
   /**
-   * Returns the pattern's frame when its views can move to another connection.
+   * Returns the pattern's frame when the page can move to another connection.
    * A preview of an earlier version ends with the connection that opened it.
    */
   function movable() {
@@ -551,7 +659,7 @@ async function browserRuntime(
   }
 
   /**
-   * Moves every view of the page to a new connection. The page keeps what it
+   * Moves the page and its parts to a new connection. The page keeps what it
    * shows and the values that belong to this tab. Returns false when there is
    * no view to move.
    */
@@ -565,22 +673,7 @@ async function browserRuntime(
       return true;
     }
     try {
-      // A connection restores its subscriptions in the order of their IDs.
-      const views = [pattern!, ...inlinePatterns].sort((a, b) =>
-        a.subId - b.subId
-      );
-      await Promise.all(views.map(async (view) => {
-        try {
-          await view.reconnect(next);
-        } catch (error) {
-          if (
-            view === pattern || next.socket.readyState !== WebSocket.OPEN
-          ) throw error;
-          // An embedded view fails alone and offers to open again.
-          report(error);
-          view.withdraw();
-        }
-      }));
+      await pattern!.reconnect(next);
     } catch (error) {
       // The next attempt has begun when the connection closed again.
       // Otherwise draw the page from the start.
@@ -599,6 +692,7 @@ async function browserRuntime(
     target: typeof rootDevice,
     verb: Parameters<RecordStatement>[0],
     bytes: Bytes,
+    repeated = false,
   ) {
     const conn = target === device
       ? await connect(target.principal)
@@ -612,7 +706,7 @@ async function browserRuntime(
           ? ensurePersonalRoot(server, conn)
           : undefined,
       ]);
-      await storeStatement(driver, instance, verb, bytes);
+      await storeStatement(driver, instance, verb, bytes, repeated);
     } finally {
       if (owned) conn.socket.close();
     }
@@ -620,25 +714,79 @@ async function browserRuntime(
   const record: RecordStatement = (verb, bytes) =>
     recordFor(rootDevice, verb, bytes);
   const registerPending = () =>
-    registrationStatus(statements.read(statementKey).then(register));
+    registrationStatus(
+      statements.read(statementKey).then(register),
+      () => primary,
+    );
 
   /** Persists a pending grant and prepares Home for the sidebar. */
   async function register(statement: unknown) {
-    if (statement instanceof Uint8Array) {
-      await record("record-delegation", statement.slice());
-      try {
-        await statements.update(
-          statementKey,
-          (current) =>
-            current instanceof Uint8Array && sameStatement(current, statement)
-              ? undefined
-              : current,
-        );
-      } catch {
-        return true;
+    return statement instanceof Uint8Array &&
+      await sendPending(
+        statements,
+        statementKey,
+        statement,
+        (bytes, repeated) =>
+          recordFor(rootDevice, "record-delegation", bytes, repeated),
+      );
+  }
+
+  let spaceNames: Promise<Map<string, string>> | undefined;
+
+  /** Reads the names in the person's list of spaces. */
+  async function readSpaceNames() {
+    const names = new Map<string, string>();
+    try {
+      const personal = await directoryFor(connect, principal);
+      for (const space of await personal.spaces()) {
+        names.set(space.did, space.name.trim());
       }
+    } catch {
+      // The list is a help only. The change waits also without a name.
     }
-    return false;
+    // The next question reads the list again.
+    if (!names.size) spaceNames = undefined;
+    return names;
+  }
+
+  /** Names a space by the title of its page, or by its last characters. */
+  function shortSpaceName(did: string) {
+    const here = current && localSpace(current.address) === did;
+    return here && title || "Space · " + did.slice(-6);
+  }
+
+  const isConnected = () => primary?.socket.readyState === WebSocket.OPEN;
+
+  /** What the changes to a space wait for, or nothing without a connection. */
+  async function obstacle(space: string) {
+    if (!isConnected()) return;
+    const { driver, socket } = primary;
+    try {
+      return await findObstacle(
+        didFromDigest(Uint8Array.fromHex(space)),
+        principal,
+        {
+          async name(did) {
+            spaceNames ??= readSpaceNames();
+            return (await spaceNames).get(did);
+          },
+          shortName: shortSpaceName,
+          async closed(did) {
+            const address = `cf://${location.host}/${did}/~space`;
+            try {
+              return (await driver.resolve(address)).kind === "unavailable";
+            } catch (error) {
+              // A server without capacity says nothing about the space.
+              if (error instanceof DirectoryBusy) return false;
+              throw error;
+            }
+          },
+        },
+      );
+    } catch (error) {
+      // The notice asks again on the next connection.
+      if (socket.readyState === WebSocket.OPEN) throw error;
+    }
   }
 
   const origin = document.querySelector<HTMLMetaElement>(
@@ -658,8 +806,22 @@ async function browserRuntime(
       : undefined,
     listen(active) {
       session = active;
+      const stopWaiting = showWaiting(
+        session,
+        obstacle,
+        () => document.querySelector(".row-shell") ?? document.body,
+        report,
+      );
+      const stopAsking = askBeforeLeaving(
+        session,
+        () =>
+          isConnected() && !holdsWrites(primary.socket) &&
+          !primary.driver.holdsWrites,
+      );
       return () => {
         stopped = true;
+        stopWaiting();
+        stopAsking();
         release();
         server.channels?.close();
       };
@@ -670,7 +832,7 @@ async function browserRuntime(
       if (!primary && error instanceof DeviceHandshakeInterrupted) recover();
       return interruptions > 0;
     },
-    views: () => 1 + inlinePatterns.size,
+    subscriptions: () => pattern?.subscriptions ?? 1,
     peer: {
       async connect() {
         if (!current) {
@@ -692,38 +854,16 @@ async function browserRuntime(
         const recording = screen
           ? screen.then(registerPending, registerPending)
           : registerPending();
-        const whenAllSettled = async () => {
-          await pattern?.whenSettled();
-          await Promise.all(
-            [...inlinePatterns.values()].map((p) => p.whenSettled()),
+        const propose: SendProposal = (address, instance, plan, input) =>
+          proposeSpaceAct(
+            device,
+            connect,
+            address,
+            instance,
+            plan,
+            input,
+            server.identity,
           );
-        };
-        const viewCallbacks = (
-          showTitle?: (value: string | undefined) => void,
-        ) => ({
-          onTitleChange(value: string | undefined) {
-            if (!showTitle) return;
-            showTitle(value);
-            title = value;
-            document.title = value || current.address;
-          },
-          onOpenAddress(address: string, newTab: boolean) {
-            const authority = new URL(address).host;
-            const base = authority === location.host
-              ? new URL(location.href)
-              : new URL("https://" + authority);
-            const url = rowLocation(base, {
-              address,
-              embed: current.embed,
-            });
-            if (newTab) {
-              globalThis.open(url, "_blank", "noopener,noreferrer");
-            } else location.assign(url);
-          },
-          onOpenExternalUrl(url: string) {
-            openExternalUrl(url, globalThis);
-          },
-        });
 
         const opening = displayPanels(
           current,
@@ -740,24 +880,9 @@ async function browserRuntime(
               session,
               primary,
               report,
-              current.embed || self !== top || !sub.instance ||
-                sub.branch !== undefined
+              current.embed || self !== top
                 ? undefined
-                : async (input, planHash) => {
-                  try {
-                    await proposeSpaceAct(
-                      device,
-                      connect,
-                      current.address,
-                      sub.instance!,
-                      planHash,
-                      input,
-                      server.identity,
-                    );
-                  } catch (error) {
-                    report(error);
-                  }
-                },
+                : spaceActFor(current.address, sub, propose, report),
               {
                 urlParameters: sub.branch === undefined
                   ? urlParameters
@@ -769,7 +894,27 @@ async function browserRuntime(
                   release();
                   primary.socket.close();
                 },
-                ...viewCallbacks(showTitle),
+                onTitleChange(value: string | undefined) {
+                  showTitle(value);
+                  title = value;
+                  document.title = value || current.address;
+                },
+                onOpenAddress(address: string, newTab: boolean) {
+                  const authority = new URL(address).host;
+                  const base = authority === location.host
+                    ? new URL(location.href)
+                    : new URL("https://" + authority);
+                  const url = rowLocation(base, {
+                    address,
+                    embed: current.embed,
+                  });
+                  if (newTab) {
+                    globalThis.open(url, "_blank", "noopener,noreferrer");
+                  } else location.assign(url);
+                },
+                onOpenExternalUrl(url: string) {
+                  openExternalUrl(url, globalThis);
+                },
               },
             );
             if (stopped || ending || !root.isConnected) {
@@ -779,10 +924,10 @@ async function browserRuntime(
             if (!active) return;
             pattern = active;
             showContent();
-            activeSettled = whenAllSettled;
+            activeSettled = active.whenSettled;
             page.commonfabric = {
               ...page.commonfabric,
-              viewSettled: whenAllSettled,
+              viewSettled: active.whenSettled,
             };
             return {
               whenSettled: active.whenSettled,
@@ -860,52 +1005,6 @@ async function browserRuntime(
               );
             },
           },
-          async (root, sub, address, onWithdrawn) => {
-            const active = await mountPattern(
-              root,
-              sub,
-              await patternAssets(),
-              server,
-              device,
-              session,
-              primary,
-              report,
-              current.embed || self !== top || !sub.instance
-                ? undefined
-                : async (input, planHash) => {
-                  try {
-                    await proposeSpaceAct(
-                      device,
-                      connect,
-                      address,
-                      sub.instance!,
-                      planHash,
-                      input,
-                      server.identity,
-                    );
-                  } catch (error) {
-                    report(error);
-                  }
-                },
-              {
-                ...viewCallbacks(),
-                onWithdrawn() {
-                  if (active) inlinePatterns.delete(active);
-                  onWithdrawn();
-                },
-              },
-            );
-            if (stopped || ending || !root.isConnected) {
-              await active?.close();
-              return undefined;
-            }
-            if (!active) return undefined;
-            inlinePatterns.add(active);
-            return async () => {
-              inlinePatterns.delete(active);
-              await active.close();
-            };
-          },
           recording,
         );
         // The page stays hidden behind the notice until it has content, so
@@ -923,11 +1022,11 @@ async function browserRuntime(
         const connection = await connect(
           didFromDigest(Uint8Array.fromHex(event.space)),
         );
-        return connection.driver.queryOutcome(event);
+        return connection.driver.askOutcome(event);
       },
       report,
       send(bytes) {
-        return sendRowAction(bytes, pattern, primary.driver, inlinePatterns);
+        return sendRowAction(bytes, pattern, primary.driver);
       },
       discard() {
         release();
@@ -961,9 +1060,7 @@ async function browserRuntime(
 
 /** Preserves a pending-action dialog on a refused handshake. */
 function report(error: unknown) {
-  document.body.append(
-    element("p", error instanceof Error ? error.message : "Shell unavailable"),
-  );
+  showMessage(error instanceof Error ? error.message : "Shell unavailable");
 }
 
 /**
@@ -990,14 +1087,22 @@ export async function startRowShell(
   async function invitation(address: string) {
     const did = localSpace(address);
 
-    joining ??= deployment().then((server) => browserRuntime(server, login))
-      .then(
-        async (app) => {
-          await startSession(app.runtime);
-          return app;
-        },
-      );
-    const app = await joining;
+    const starting = joining ??= deployment().then((server) =>
+      browserRuntime(server, login)
+    ).then(
+      async (app) => {
+        await startSession(app.runtime);
+        return app;
+      },
+    );
+    let app;
+    try {
+      app = await starting;
+    } catch (error) {
+      // The person can try again, which needs a session of its own.
+      if (joining === starting) joining = undefined;
+      throw error;
+    }
     const remote = await app.connect(did);
     return { ...app, did, remote };
   }

@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use commonfabric_core_ir::identity::{Cause, SpaceIdentity, mint};
 use commonfabric_core_kernel::{
     Atom, Clearance, IntegrityAtom, IntegrityPattern, Label, LabelDictionary, MemoPosition,
-    TimedLabel, make_principal,
+    Recipient, TimedLabel, make_principal,
 };
 use commonfabric_core_oplib::{Fuel, collections::Family, profile::BootstrapLibraryOp as Profile};
 
@@ -332,12 +332,16 @@ impl Fixture {
             ),
         };
         let world = World {
+            context: BTreeMap::from([(
+                ContextValue::Time,
+                Datum::new(Value::Time(0), public.clone()),
+            )]),
             existence: BTreeMap::from([(RELATION, public.clone())]),
             field_labels: BTreeMap::from([((RELATION, FIELD), public.clone())]),
+            services: BTreeMap::from([(EffectId(0), Recipient::Service)]),
             destinations: [
                 (Destination::Field(RELATION, FIELD), public.clone()),
                 (Destination::Membership(RELATION), public.clone()),
-                (Destination::Effect(EffectId(0)), secret.clone()),
                 (Destination::Handler(HandlerId(0)), secret.clone()),
             ]
             .into_iter()
@@ -896,10 +900,8 @@ fn nested_local_mutation_is_visible_to_aliases_and_staged_values_are_snapshots()
     let mut fixture = Fixture::new();
     fixture
         .world
-        .destinations
-        .get_mut(&Destination::Effect(EffectId(0)))
-        .unwrap()
-        .ceiling = fixture.public.clone();
+        .services
+        .insert(EffectId(0), Recipient::Everyone);
     let mut plan = plan();
     let mut body = Body::new(&[INT, INT, INT]);
     let array = body.add(
@@ -989,6 +991,132 @@ fn a_record_holds_the_value_of_an_optional_field() {
     };
     assert_eq!(fields[&0], fixture.hidden(Value::Int(3)));
     assert_eq!(fields[&1], present);
+}
+
+/// Holding the list before and after an append gives two names to the
+/// same list. The removed element no longer labels either one (LABEL-117).
+#[test]
+fn a_group_keeps_the_live_list_when_a_private_element_is_removed() {
+    let mut fixture = Fixture::new();
+    let mut plan = plan();
+    let mut body = Body::new(&[INT, INT]);
+    let array = |elements| Operation::ArrayNew { elements };
+    let push = |array, value| Operation::ArrayPush { array, value };
+    let list = body.add(array(vec![]), Some(OTHER));
+    let groups = body.add(array(vec![list]), Some(OTHER));
+    body.add(push(list, v(0)), Some(NUMBER));
+    body.add(push(groups, list), Some(NUMBER));
+    body.add(Operation::ArrayPop { array: list }, Some(INT));
+    body.add(push(list, v(1)), Some(NUMBER));
+    let main = handler(&mut plan, body.finish(ret(groups.0)), &[]);
+    let item = fixture.public(Value::Int(4));
+    let args = vec![fixture.hidden(Value::Int(3)), item.clone()];
+    let run = fixture.run(&plan, main, args, 256);
+    let group = fixture.public(Value::Array(vec![item]));
+    let expected = fixture.public(Value::Array(vec![group.clone(), group]));
+    assert_eq!(run.result.unwrap(), expected);
+}
+
+/// The engine's tests compare more cases with this interpreter
+/// (`exec/tests/execution/lookups.rs`).
+#[test]
+fn a_value_that_is_too_deep_fails_with_the_label_of_what_is_nested_in_it() {
+    use commonfabric_core_oplib::collections::MAX_DEPTH;
+
+    let mut fixture = Fixture::new();
+    // Public arrays around a private number.
+    let nested = |fixture: &Fixture, levels| {
+        (0..levels).fold(fixture.hidden(Value::Int(3)), |inner, _| {
+            fixture.public(Value::Array(vec![inner]))
+        })
+    };
+    let array = |elements| Operation::ArrayNew { elements };
+    for push in [false, true] {
+        let mut plan = plan();
+        let mut body = Body::new(&[OTHER]);
+        let held = body.add(array(vec![v(0)]), Some(OTHER));
+        let first = if push { vec![] } else { vec![held] };
+        let outer = body.add(array(first), Some(OTHER));
+        if push {
+            body.add(
+                Operation::ArrayPush {
+                    array: outer,
+                    value: held,
+                },
+                Some(NUMBER),
+            );
+        }
+        let main = handler(&mut plan, body.finish(ret(outer.0)), &[]);
+        let fits = nested(&fixture, MAX_DEPTH - 2);
+        let run = fixture.run(&plan, main, vec![fits.clone()], 1_000);
+        let result = run.result.unwrap();
+        let Value::Array(items) = &*result.value else {
+            panic!("expected an array")
+        };
+        assert_eq!(items[0], fixture.public(Value::Array(vec![fits])), "{push}");
+        let deeper = nested(&fixture, MAX_DEPTH - 1);
+        let run = fixture.run(&plan, main, vec![deeper], 1_000);
+        let expected = FaultObservation {
+            fault: RunFault::ResourceLimit,
+            label: fixture.secret.clone(),
+        };
+        assert_eq!(run.result.unwrap_err(), expected, "{push}");
+    }
+}
+
+#[test]
+fn a_pattern_reference_keeps_each_argument_with_its_label() {
+    let mut fixture = Fixture::new();
+    let mut plan = plan();
+    let used = SubPlanUseId(0);
+    let target = SubPlanTarget::Reference {
+        interface: InterfaceId(0),
+    };
+    plan.sub_plans.insert(
+        used,
+        SubPlanUse {
+            site: SiteId([4; 32]),
+            target,
+            bindings: BTreeMap::new(),
+            mode: SubPlanMode::Once,
+        },
+    );
+    let input = InputId(0);
+    // The number is how often the handler gives the same argument.
+    let mut run = |times| {
+        let mut body = Body::new(&[INT]);
+        let list = body.add(
+            Operation::ArrayNew {
+                elements: vec![v(0)],
+            },
+            Some(OTHER),
+        );
+        let mut reference = body.add(Operation::PatternRef { sub_plan: used }, Some(OTHER));
+        for _ in 0..times {
+            let bindings = [(input, list)].into();
+            reference = body.add(
+                Operation::PatternBind {
+                    reference,
+                    bindings,
+                },
+                Some(OTHER),
+            );
+        }
+        let main = handler(&mut plan, body.finish(ret(reference.0)), &[]);
+        let argument = fixture.hidden(Value::Int(3));
+        fixture.run(&plan, main, vec![argument], 128).result
+    };
+    let bound = run(1).unwrap();
+    let twice = run(2).unwrap_err();
+    let Value::Reference(Reference::Pattern { use_id, bindings }) = &*bound.value else {
+        panic!("expected a pattern reference")
+    };
+    assert_eq!(*use_id, used);
+    let item = fixture.hidden(Value::Int(3));
+    assert_eq!(*bindings[&input].value, Value::Array(vec![item]));
+    assert_eq!(bound.label, fixture.secret);
+    assert_eq!(twice.fault, RunFault::InvalidValue);
+    assert_eq!(twice.label, fixture.secret);
 }
 
 #[test]
@@ -1924,13 +2052,6 @@ fn a_hidden_previous_field_witness_cannot_reveal_write_admission() {
     let mut plan = plan();
     let mut body = Body::new(&[OTHER, INT]);
     body.add(
-        Operation::Enqueue {
-            effect: EffectId(0),
-            request: v(1),
-        },
-        None,
-    );
-    body.add(
         Operation::RowSet {
             row: v(0),
             field: FIELD,
@@ -1955,7 +2076,7 @@ fn a_hidden_previous_field_witness_cannot_reveal_write_admission() {
         let run = fixture.run_in(&plan, write, inputs.clone(), 128, &world, false);
         if admitted {
             assert_eq!(*run.result.as_ref().unwrap().value, Value::Int(17));
-            assert_eq!(run.changes.len(), 2);
+            assert_eq!(run.changes.len(), 1);
         } else {
             let fault = run.result.as_ref().unwrap_err();
             assert!(matches!(fault.fault, RunFault::WriteRefused(_)));
@@ -2293,6 +2414,12 @@ fn collection_append_and_insert_keep_nested_null() {
             assert_eq!((fields.len(), items.len()), (1, 1));
             assert_eq!(*items[0].value, leaf);
         }
+        // The identifier of the new entry begins with the event's time (DATA-17).
+        fixture.world.context.clear();
+        let entry = fixture.public(Value::Int(9));
+        let args = vec![collection.clone(), entry, collection];
+        let run = fixture.run(&plan, handler, args, 256);
+        assert_eq!(run.result.unwrap_err().fault, RunFault::PolicyUnavailable);
     }
 }
 
@@ -2582,7 +2709,7 @@ fn embeddings_check_the_bound_model_dimension_and_request_label() {
             EmbeddingBinding {
                 model,
                 dimension,
-                ceiling: fixture.public.clone(),
+                recipient: Recipient::Everyone,
                 response: fixture.secret.clone(),
             },
         );
@@ -2606,7 +2733,7 @@ fn embeddings_check_the_bound_model_dimension_and_request_label() {
     };
     assert_eq!(
         *fields[&0].value,
-        Value::Text(text("Embedding request exceeds sink ceiling"))
+        Value::Text(text("The service may not receive this text"))
     );
     assert_eq!(*fields[&1].value, Value::Bool(false));
     assert!(!fields.contains_key(&2));

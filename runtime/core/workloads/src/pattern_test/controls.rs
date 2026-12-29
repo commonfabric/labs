@@ -1,7 +1,10 @@
 //! Accessible names and event arguments from the active template projection.
 
 use super::*;
-use commonfabric_core_exec::eval::{OutputRow, constant_datum};
+use commonfabric_core_exec::{
+    availability::Reason,
+    eval::{OutputRow, constant_datum},
+};
 
 /// Submit fields are addressed by name. A message belongs to one mounted input.
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
@@ -53,6 +56,10 @@ struct PressEvent<'a> {
     /// keeps itself.
     kept: Option<(Toggle, bool)>,
 }
+
+/// What a page shows in the place of a list that could not be computed. The
+/// renderer in `runtime/client` uses the same words.
+const FAILED_LIST: &str = "This list is not available.";
 
 /// What a part of the view gives to the element around it.
 #[derive(Default)]
@@ -107,6 +114,8 @@ struct Tree<'a> {
     projection: &'a client::views::Delivered,
     public: TimedLabel,
     controls: Vec<RenderedControl<'a>>,
+    /// The parts that the view shows. Their controls are not in `controls`.
+    parts: Vec<SubPlanUseId>,
     path: Vec<usize>,
 }
 
@@ -265,14 +274,16 @@ impl<'a> Tree<'a> {
     ) -> Result<Self> {
         let t = plan.views[&view].template.ok_or("missing template")?;
         let row = projection[&(plan.views[&view].query, 0)]
-            .rows
-            .first()
+            .iter()
+            .flat_map(|output| &output.rows)
+            .next()
             .ok_or("empty view")?;
         let mut tree = Self {
             plan,
             projection,
             public,
             controls: vec![],
+            parts: vec![],
             path: vec![],
         };
         tree.visit(row, t, &plan.templates[&t].root, None)?;
@@ -335,6 +346,14 @@ impl<'a> Tree<'a> {
                     .projection
                     .get(&(query, slot))
                     .ok_or("missing list projection")?;
+                let output = match output {
+                    Ok(output) => output,
+                    // The page still waits for these (VIEW-79).
+                    Err(failure) if matches!(failure.reason, Reason::Pending | Reason::Syncing) => {
+                        return Ok(Shown::default());
+                    }
+                    Err(_) => return default_text(FAILED_LIST.into()),
+                };
                 let mut content = Shown::default();
                 for item_row in &output.rows {
                     content.push(self.visit(
@@ -346,10 +365,12 @@ impl<'a> Tree<'a> {
                 }
                 return Ok(content);
             }
+            TemplateNode::Application { sub_plan, .. } => {
+                self.parts.push(*sub_plan);
+                return Ok(Shown::default());
+            }
             // A control selector is scoped to the selected instance.
-            TemplateNode::Application { .. }
-            | TemplateNode::MemberView { .. }
-            | TemplateNode::Guest { .. } => {
+            TemplateNode::MemberView { .. } | TemplateNode::Guest { .. } => {
                 return Ok(Shown::default());
             }
         };
@@ -365,9 +386,10 @@ impl<'a> Tree<'a> {
         if attr("aria-hidden")?.as_deref() == Some("true") {
             // Assistive technology finds no control here. The text is still
             // on the screen.
-            let found = self.controls.len();
+            let found = (self.controls.len(), self.parts.len());
             let text = self.children(row, t, children, None)?.text;
-            self.controls.truncate(found);
+            self.controls.truncate(found.0);
+            self.parts.truncate(found.1);
             return Ok(Shown {
                 text,
                 name: String::new(),
@@ -439,18 +461,8 @@ impl<'a> Tree<'a> {
             }
             _ => None,
         };
-        let role = attr("role")?.unwrap_or_else(|| {
-            match tag_name.as_str() {
-                "input" | "textarea" | "cf-principal-input" | "cf-message-input" | "cf-input"
-                | "cf-textarea" | "cf-submit-input" => "textbox",
-                "button" | "cf-button" | "cf-list-item" => "button",
-                "cf-chip" if presses.is_some() => "button",
-                "a" => "link",
-                "select" => "combobox",
-                _ => "",
-            }
-            .into()
-        });
+        let role =
+            attr("role")?.unwrap_or_else(|| default_role(&tag_name, presses.is_some()).into());
         // A blank `aria-label` leaves the name to the content.
         let label = attr("aria-label")?.filter(|l| !l.trim().is_empty());
         // The component shows its label where no child text overrides it.
@@ -574,6 +586,19 @@ impl<'a> Tree<'a> {
     }
 }
 
+/// The role of an element that states none.
+pub(super) fn default_role(tag: &str, interactive: bool) -> &'static str {
+    match tag {
+        "input" | "textarea" | "cf-principal-input" | "cf-message-input" | "cf-input"
+        | "cf-textarea" | "cf-submit-input" => "textbox",
+        "button" | "cf-button" | "cf-list-item" => "button",
+        "cf-chip" if interactive => "button",
+        "a" => "link",
+        "select" => "combobox",
+        _ => "",
+    }
+}
+
 /// Reads author-supplied declarations. No stylesheet or layout participates.
 fn inline_style(css: &str, key: &str) -> Result<String> {
     let mut name = String::new();
@@ -655,10 +680,14 @@ impl Runner<'_> {
         let (view, projection) = self.control_projection(actor, index)?;
         let plan = self.instances[index].plan.verified();
         let tree = Tree::render(&plan, &projection, view, self.labels.public())?;
-        let mut found = tree
+        let found = tree
             .controls
             .iter()
             .filter(|c| c.matches(&query.role, &query.name));
+        let mut found = found.peekable();
+        if (query.all || query.property == "count") && found.peek().is_none() {
+            self.absent(index, &tree.parts, &query.role, &query.name)?;
+        }
         if query.property == "count" {
             return Ok(json!(found.count() as f64));
         }
@@ -668,7 +697,10 @@ impl Runner<'_> {
                 .collect::<Result<Vec<_>>>()
                 .map(Json::Array);
         }
-        let hit = found.next().ok_or("control not found")?;
+        let hit = found.next().ok_or_else(|| {
+            let hint = self.parts_hint(index, &tree.parts, &query.role, &query.name);
+            format!("control not found{hint}")
+        })?;
         if found.next().is_some() {
             return Err("ambiguous control".into());
         }
@@ -690,7 +722,9 @@ impl Runner<'_> {
         };
         let supplier = self.supplier(actor)?;
         let (view, projection) = self.control_projection(actor, index)?;
-        let plan = self.instances[index].plan.verified();
+        // A press can send several events, so the runner stays free for them.
+        let installed = self.instances[index].plan.clone();
+        let plan = installed.verified();
         let tree = Tree::render(&plan, &projection, view, self.labels.public())?;
         let mut found = tree
             .controls
@@ -698,6 +732,7 @@ impl Runner<'_> {
             .filter(|c| c.matches(&target.role, &target.name));
         let hit = found.next();
         if hit.is_none() && matches!(action, Activation::Lacks) {
+            self.absent(index, &tree.parts, &target.role, &target.name)?;
             return Ok(None);
         }
         let visible = || {
@@ -717,15 +752,28 @@ impl Runner<'_> {
             name,
             presses,
             ..
-        } = hit.ok_or_else(|| format!("control not found; received [{}]", visible()))?;
+        } = hit.ok_or_else(|| {
+            let hint = self.parts_hint(index, &tree.parts, &target.role, &target.name);
+            format!("control not found; received [{}]{hint}", visible())
+        })?;
         if matches!(action, Activation::Lacks) || found.next().is_some() {
             return Err(format!(
                 "unexpected or ambiguous control; received [{}]",
                 visible()
             ));
         }
+        // The remove button that a chip draws has no tag.
+        let component = tag.is_empty() || tag.contains('-');
+        if matches!(action, Activation::Press(Some(_))) && component {
+            return Err(format!(
+                "`at` needs a native element, and {} {name:?} belongs to a component, which sends \
+                 no place",
+                target.role
+            ));
+        }
         if let Some(contract) = review {
-            let root = &projection[&(plan.views[&view].query, 0)].rows[0];
+            let output = projection[&(plan.views[&view].query, 0)].as_ref();
+            let root = &output.map_err(|_| "missing view")?.rows[0];
             let declared = events.get(&Text::from("click")).and_then(|event| {
                 let EventBindingTarget::Reviewed { node, .. } = event.target else {
                     return None;
@@ -743,7 +791,7 @@ impl Runner<'_> {
             .values()
             .any(|binding| matches!(binding.target, EventBindingTarget::Reviewed { .. }));
         if reviewed
-            && matches!(action, Activation::Press)
+            && matches!(action, Activation::Press(_))
             && let Some(attr) = attributes.get(&Text::from("disabled"))
         {
             let disabled = match attr {
@@ -756,7 +804,49 @@ impl Runner<'_> {
                 return Ok(Some(execution::refused(ReasonClass::Evidence)));
             }
         }
-        if let (Activation::Press, Some(presses), None) = (action, presses, review) {
+        // A pointer also goes down and up on a native element, at its place. The
+        // element's own click has that place too, and the click then toggles a
+        // collapsible. A reviewed click follows on its own path.
+        let mut presses = presses.clone();
+        let mut then_review = false;
+        let mut place = Map::new();
+        if let Activation::Press(Some([x, y])) = action
+            && !tag.contains('-')
+        {
+            place = Map::from([
+                ("fractionX".to_string(), json!(x)),
+                ("fractionY".to_string(), json!(y)),
+            ]);
+            let own = |event: &str| {
+                let binding = events.get(&Text::from(event))?;
+                let data = place.clone();
+                Some(PressEvent {
+                    binding,
+                    data,
+                    kept: None,
+                })
+            };
+            let mut pointed: Vec<_> = ["pointerdown", "pointerup"]
+                .into_iter()
+                .filter_map(own)
+                .collect();
+            if let Some(clicks) = presses {
+                pointed.extend(clicks.into_iter().map(|mut press| {
+                    if events.values().any(|e| std::ptr::eq(e, press.binding)) {
+                        press.data.clone_from(&place);
+                    }
+                    press
+                }));
+                presses = Some(pointed);
+            } else {
+                then_review = reviewed;
+                if !reviewed {
+                    pointed.extend(own("click"));
+                }
+                presses = (!pointed.is_empty()).then_some(pointed);
+            }
+        }
+        if let (Activation::Press(_), Some(presses), None) = (action, presses, review) {
             // Each event the press sends is its own gesture, as in the
             // browser. They read the row as the press found it, and the
             // first one refused ends the press.
@@ -791,10 +881,12 @@ impl Runner<'_> {
                                 next = json!(*state);
                                 &next
                             } else {
-                                press
-                                    .data
-                                    .get(&name)
-                                    .ok_or_else(|| format!("missing field {name}"))?
+                                match press.data.get(&name) {
+                                    Some(sent) => sent,
+                                    // As in the browser, the event has no such value.
+                                    None if fields[&id].optional => continue,
+                                    None => return Err(format!("missing field {name}")),
+                                }
                             };
                             value::datum(&plan, fields[&id].ty, v, &tree.public)?
                         }
@@ -813,10 +905,12 @@ impl Runner<'_> {
                 let committed = matches!(disposition, Disposition::Committed { .. });
                 outcome = Some(disposition);
                 if !committed {
-                    break;
+                    return Ok(outcome);
                 }
             }
-            return Ok(outcome);
+            if !then_review {
+                return Ok(outcome);
+            }
         }
         let send = tag == "cf-message-input" && events.contains_key(&Text::from("cf-send"));
         let draft = if send {
@@ -884,7 +978,7 @@ impl Runner<'_> {
                     handler,
                     node,
                     discloses,
-                } if matches!(action, Activation::Press) => {
+                } if matches!(action, Activation::Press(_)) => {
                     let definition = &plan.templates[template];
                     let (_, contract) = definition
                         .reviewed_action(*node, &plan.constants)
@@ -927,8 +1021,14 @@ impl Runner<'_> {
                     EventArgument::Column { field } => row.field(*field).map_err(debug)?.clone(),
                     EventArgument::Constant { value } => tree.constant(*value)?,
                     EventArgument::Payload { name } => {
-                        let v = match (&value, payload) {
+                        let sent = match (&value, payload) {
                             (Some(v), _) => Some(v),
+                            (_, [])
+                                if !component
+                                    && matches!(name.index_key(), b"fractionX" | b"fractionY") =>
+                            {
+                                place.get(&text(name))
+                            }
                             (_, []) => self.staged.get(&(actor, index, Draft::Field(text(name)))),
                             (_, fields)
                                 if fields.iter().any(|f| name.index_key() == f.as_bytes()) =>
@@ -936,8 +1036,12 @@ impl Runner<'_> {
                                 self.staged.get(&key)
                             }
                             _ => None,
-                        }
-                        .ok_or_else(|| format!("missing field {}", text(name)))?;
+                        };
+                        let v = match sent {
+                            Some(sent) => sent,
+                            None if fields[&id].optional => continue,
+                            None => return Err(format!("missing field {}", text(name))),
+                        };
                         value::datum(&plan, fields[&id].ty, v, &supplier)?
                     }
                     _ => return Err("unresolved event argument".into()),

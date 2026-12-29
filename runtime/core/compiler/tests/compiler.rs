@@ -855,6 +855,176 @@ fn a_replaced_field_needs_a_rename_or_a_retirement() {
     assert_eq!(diff.retired, [(section, "price".into(), id)]);
 }
 
+/// Declares a contract for each item: the digit that makes its name, its verbs
+/// and its fields with a policy.
+fn contracts(items: &[(char, &[&str], &[&str])]) -> Declarations {
+    let mut decl = order_declarations();
+    for (digit, verbs, fields) in items {
+        let path = contract(*digit);
+        for verb in *verbs {
+            decl.handlers.push(format!("{path}.{verb}"));
+            decl.handlers.push(format!("provide:{path}.{verb}"));
+        }
+        let policies = fields.iter().map(|f| format!("{path}.{f}:Confidential"));
+        decl.policies.extend(policies);
+        decl.exports.push(path);
+    }
+    decl
+}
+
+fn contract(digit: char) -> String {
+    format!("interface:{}", digit.to_string().repeat(64))
+}
+
+#[test]
+fn a_changed_contract_keeps_its_ids_without_a_decision() {
+    let lock = initial(&contracts(&[('a', &["send", "stop"], &["note"])]));
+    let mut next = contracts(&[('b', &["send", "open"], &["note"])]);
+    // Another change in the same section is not about the contract.
+    next.exports.retain(|name| name != "show");
+    let (saved, diff) = reconciled(LockMode::Update, Some(&lock), &next, &[]).unwrap();
+    let (old, new) = (contract('a'), contract('b'));
+    assert_eq!(saved.exports.active[&new], lock.exports.active[&old]);
+    for name in ["{}.send", "provide:{}.send"] {
+        let [old, new] = [&old, &new].map(|path| name.replace("{}", path));
+        assert_eq!(saved.handlers.active[&new], lock.handlers.active[&old]);
+    }
+    let note = |path: &str| format!("{path}.note:Confidential");
+    assert_eq!(
+        saved.policies.active[&note(&new)],
+        lock.policies.active[&note(&old)]
+    );
+    let retired = |name: &str| diff.retired.iter().any(|(_, old, _)| old == name);
+    assert!(
+        retired("show") && retired(&format!("{old}.stop")),
+        "{diff:?}"
+    );
+    assert!(saved.handlers.active.contains_key(&format!("{new}.open")));
+}
+
+#[test]
+fn only_contracts_that_changed_together_need_a_decision() {
+    let lock = initial(&contracts(&[('a', &["send"], &[]), ('b', &["send"], &[])]));
+    let next = contracts(&[('c', &["send"], &[]), ('d', &["send"], &[])]);
+    let names = |digits: [char; 2]| digits.map(contract).to_vec();
+    assert_eq!(
+        reconciled(LockMode::Update, Some(&lock), &next, &[]),
+        Err(LockError::Ambiguous {
+            section: "exports".into(),
+            missing: names(['a', 'b']),
+            added: names(['c', 'd']),
+        })
+    );
+    // One decision leaves one contract on each side.
+    let edits = Edits {
+        renames: vec![(contract('a'), contract('d'))],
+        ..Default::default()
+    };
+    let edits = [("exports".into(), edits)];
+    let (saved, _) = reconciled(LockMode::Update, Some(&lock), &next, &edits).unwrap();
+    for (old, new) in [('a', 'd'), ('b', 'c')] {
+        let [old, new] = [old, new].map(contract);
+        assert_eq!(saved.exports.active[&new], lock.exports.active[&old]);
+        let [old, new] = [old, new].map(|path| format!("{path}.send"));
+        assert_eq!(saved.handlers.active[&new], lock.handlers.active[&old]);
+    }
+
+    let one = initial(&contracts(&[('a', &["send"], &[])]));
+    let edits = Edits {
+        retire: vec![contract('a')],
+        ..Default::default()
+    };
+    let edits = [("exports".into(), edits)];
+    let next = contracts(&[('b', &["send"], &[])]);
+    let (saved, _) = reconciled(LockMode::Update, Some(&one), &next, &edits).unwrap();
+    let id = one.exports.active[&contract('a')];
+    assert_ne!(saved.exports.active[&contract('b')], id);
+    assert_eq!(saved.exports.retired, [id]);
+    assert_eq!(saved.handlers.retired.len(), 2);
+}
+
+/// The author gives a verb a number that the verb with its own name would take.
+#[test]
+fn a_decision_about_a_verb_goes_before_the_name_of_another_one() {
+    let lock = initial(&contracts(&[('a', &["send", "post"], &[])]));
+    let next = contracts(&[('b', &["post"], &[])]);
+    let [send, old, new] = [('a', "send"), ('a', "post"), ('b', "post")]
+        .map(|(digit, verb)| format!("{}.{verb}", contract(digit)));
+    let edits = Edits {
+        renames: vec![(send.clone(), new.clone())],
+        ..Default::default()
+    };
+    let edits = [("handlers".into(), edits)];
+    let (saved, _) = reconciled(LockMode::Update, Some(&lock), &next, &edits).unwrap();
+    assert_eq!(saved.handlers.active[&new], lock.handlers.active[&send]);
+    let retired = &saved.handlers.retired;
+    assert!(retired.contains(&lock.handlers.active[&old]));
+}
+
+/// A contract cannot continue a name that an author wrote, so the question is
+/// only about the author's names.
+#[test]
+fn a_changed_contract_does_not_answer_for_other_names() {
+    let lock = initial(&contracts(&[('a', &[], &[])]));
+    let mut next = contracts(&[('b', &[], &[])]);
+    next.exports[0] = "display".into();
+    assert_eq!(
+        reconciled(LockMode::Update, Some(&lock), &next, &[]),
+        Err(LockError::Ambiguous {
+            section: "exports".into(),
+            missing: vec!["show".into()],
+            added: vec!["display".into()],
+        })
+    );
+}
+
+#[test]
+fn an_author_can_change_the_type_of_an_instance_without_a_decision() {
+    let page = |contract: &str| {
+        let source = r#"
+            import {pattern, type InstanceRef, type PatternState} from "@commonfabric/pattern-language";
+            export const Page = pattern(({card}:PatternState<{card:InstanceRef<CONTRACT>}>)=>({title:card.title}));
+        "#;
+        request(&source.replace("CONTRACT", contract))
+    };
+    let lock = |req: &CompileRequest| match parity(req) {
+        CompileResponse::Analyzed {
+            executable: Some(plan),
+            ..
+        } => plan.updated_lock,
+        other => panic!("{other:?}"),
+    };
+    let numbers = |lock: &PlanLock| {
+        let contracts = lock.exports.active.iter();
+        let contracts = contracts.filter(|(name, _)| name.starts_with("interface:"));
+        contracts.map(|(_, id)| *id).collect::<Vec<_>>()
+    };
+    let nested = "{title:string;author:InstanceRef<{name:string}>}";
+    let [one, two] = [page("{title:string}"), page(nested)].map(|req| lock(&req));
+
+    let mut next = page("{title:string;note:string}");
+    next.lock = Some(one.clone());
+    next.lock_mode = LockMode::Check;
+    let error = rejected(&next);
+    // The addition is the entry of the new field in the input (`member:`).
+    assert_eq!(
+        error.message,
+        "lock differs by 1 additions, 0 retirements and 1 renames"
+    );
+    next.lock_mode = LockMode::Update;
+    assert_eq!(numbers(&lock(&next)), numbers(&one));
+
+    // The name of a type changes with each type inside it.
+    let mut next = page(&nested.replace("name:string", "name:string;note:string"));
+    next.lock = Some(two);
+    next.lock_mode = LockMode::Update;
+    let error = rejected(&next);
+    let expected = "confirm renames or retirements in exports (missing [\"interface:";
+    assert!(error.message.starts_with(expected), "{}", error.message);
+    let explained = "A type has several of them if it contains another such type";
+    assert!(error.message.ends_with(explained), "{}", error.message);
+}
+
 #[test]
 fn site_ids_require_an_active_and_unique_path() {
     let lock = initial(&order_declarations());

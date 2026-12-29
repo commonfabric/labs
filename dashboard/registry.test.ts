@@ -33,6 +33,7 @@ describe("registry", () => {
       "labs coverage debt",
       "cfs coverage debt",
       "model spend",
+      "router usage",
       "onboarding",
       "dau",
       "github users",
@@ -59,7 +60,8 @@ describe("registry", () => {
     }
     expect(ARRANGEMENTS.map(labels).flat(2)).toContain(spare);
     // The page starts four across, in the order it lists the tiles.
-    expect(labels(ARRANGEMENTS[0]).flat()).toEqual(measuring);
+    expect(labels(ARRANGEMENTS[0]).flat().filter((label) => label !== spare))
+      .toEqual(measuring);
   });
 
   it("keeps related tiles in an unbroken line in every arrangement", () => {
@@ -83,7 +85,7 @@ describe("registry", () => {
       ...repositoryLines,
       ["key benchmarks", "all benchmarks"],
       ["github spend", "cloud spend", "model spend"],
-      ["production", "prod errors"],
+      ["production", "prod errors", "router usage"],
       ["onboarding", "dau", "github users", "discord online"],
     ];
     const brokenLines = (arrangement: string[][]) => {

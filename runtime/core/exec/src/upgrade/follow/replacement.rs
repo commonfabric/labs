@@ -27,18 +27,19 @@ pub struct Replacement<'a> {
     actor: PrincipalId,
     target: Target,
     ingress: Digest,
-    evidence: Evidence,
 }
 
 impl Publication {
     /// Resolves both ends of a signed map, including the exact numbered
     /// release in the replacement publication and the latest plan at issue.
+    /// `old` is the plan that runs, and the hash of the release's plan. They
+    /// differ after the server has compiled the release again (LIFE-99).
     pub fn replacement<'a>(
         &'a self,
         follow: Follow,
         at: Occasion,
         apply: Apply<'_>,
-        old: &'a PlanSchema<'_>,
+        (old, released): (&'a PlanSchema<'_>, PlanHash),
         replacement: &Publication,
         next: &'a VerifiedPlan<'_>,
     ) -> Option<Replacement<'a>> {
@@ -63,7 +64,8 @@ impl Publication {
         };
         let to = replacement.live(*number)?;
         if entry.publisher != follow.target.publisher.0
-            || self.release(entry.number)?.plan()? != old.hash().0
+            || follow.installed_number != entry.number
+            || self.release(entry.number)?.plan()? != released.0
             || old.header.lineage.0 != entry.lineage
             || entry.lineage == *lineage
             || next.header.lineage.0 != *lineage
@@ -97,19 +99,6 @@ impl Publication {
             }
             _ => return None,
         };
-        // RULING-PENDING(LABEL-97). The kernel gates use of this link
-        // independently of the paired sink and verb decisions below.
-        let evidence = Evidence::Replacement {
-            link: SuccessionLink {
-                issuer: entry.publisher,
-                lineage: entry.lineage,
-                from_plan: old.hash().0,
-                to_plan: next.hash().0,
-            },
-            source_space: entry.source,
-            installed: Some(installation(follow, at.space)),
-            replacement_lineage: *lineage,
-        };
         Some(Replacement {
             old,
             next,
@@ -117,7 +106,6 @@ impl Publication {
             verbs,
             follow,
             actor,
-            evidence,
             target: Target {
                 lineage: *lineage,
                 source_space: *source,
@@ -148,9 +136,6 @@ impl Replacement<'_> {
     }
     pub fn settings(&self) -> Settings {
         self.follow.settings
-    }
-    pub fn evidence(&self) -> Evidence {
-        self.evidence
     }
 
     /// Returns only the additional bindings. Conflicting concrete sinks

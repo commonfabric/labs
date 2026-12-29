@@ -716,7 +716,7 @@ fn t_client_28_compiled_drag_publishes_only_confirmed_presence() {
                 .any(|c| matches!(c, Change::ListRemove { .. }))
         );
         let event = drop.event.unwrap();
-        assert!(event.session_values.is_empty());
+        assert!(event.session_values.fields.is_empty());
         assert_eq!(core.publications()[0].value.as_ref(), Some(&value));
         core.frame(Frame {
             sequence,
@@ -950,7 +950,7 @@ export const Board = pattern((s:PatternState<State>) => ({
         assert!(
             changes
                 .iter()
-                .any(|c| matches!(c, Change::Refused { event: None })),
+                .any(|c| matches!(c, Change::ViewRefused { .. })),
             "{changes:?}"
         );
         assert!(!changes.iter().any(|c| matches!(c, Change::SetHole { .. })));
