@@ -9405,6 +9405,40 @@ async fn check_own_notes(server: &Server, owner: &mut Socket, app: Space, lock: 
 }
 
 #[tokio::test]
+async fn a_live_page_resolves_a_child_reference_only_on_a_negotiated_delivery() {
+    use commonfabric_core_abi::Core;
+    use commonfabric_core_protocol::Error;
+
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let (mut owner, space) = setup(&server).await;
+    let lock = pattern(&mut owner, space, NOTES, 1).await;
+    let app = instance(&mut owner, space, &lock, 2, &[]).await;
+    invoke_unit(&mut owner, app, "add", 3).await;
+
+    let url = format!("ws://{}/ws", server.addr);
+    let features = vec!["base".into(), "mount-reuse".into()];
+    let (tab, _) = socket::open_with_features(url, 1, socket::browser(), None, features).await;
+    let view = lock.views.active["entry#Page.[UI]"];
+    let (mut tab, first) =
+        socket::subscription(tab, app.0.to_vec(), app.1.to_vec(), false, view).await;
+    let mut core = Core::default();
+    let initial = ServerMessage::First(first).encode().unwrap();
+    assert!(holds(&socket::paint(&mut core, &initial), "pinned"));
+
+    // The second note leaves the first unchanged. A relay receives an ordinary
+    // frame but must tell the core that the session negotiated reuse (CONN-5).
+    invoke_unit(&mut owner, app, "add", 4).await;
+    let frame = timeout(LIMIT, socket::receive(&mut tab)).await.unwrap();
+    let mut bytes = frame.encode().unwrap();
+    assert_eq!(bytes[5], 5);
+    assert_eq!(core.deliver(&bytes), Error::Encoding.reply());
+    bytes[5] = 0x55;
+    assert!(holds(&socket::paint(&mut core, &bytes), "pinned"));
+    server.stop().await;
+}
+
+#[tokio::test]
 async fn a_page_shows_instances_of_its_own_pattern_beside_a_child() {
     let dir = tempfile::tempdir().unwrap();
     let server = Server::start(dir.path(), 99).await;
