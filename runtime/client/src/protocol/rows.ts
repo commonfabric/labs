@@ -153,7 +153,7 @@ export function projectionEdits(
     const tag = r.u8();
     if (tag === 3 && !windows) windows = readWindows(r);
     // Only the browser core reads what an event left in this tab.
-    else if (tag === 4) {
+    else if (tag === 4 || tag === 5) {
       r.blob();
       left = true;
     } else if (mode === "review" && (tag === 0 || tag === 2)) {
