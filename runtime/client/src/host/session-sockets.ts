@@ -1,6 +1,10 @@
 /** Carries independently authenticated browser sessions over shared WebSockets. */
 
-import type { Bytes } from "../protocol/binary.ts";
+import {
+  type Bytes,
+  FrameReader,
+  MAX_FRAME_BYTES,
+} from "../protocol/binary.ts";
 import { hasRoute, routeFrame } from "../protocol/codec.ts";
 import {
   decodeControl,
@@ -10,6 +14,45 @@ import {
 } from "../protocol/session.ts";
 import { decodeFailure, encodeFailure } from "../trusted/interaction.ts";
 import { signingQueue } from "./signing-queue.ts";
+
+const deflateProtocol = "cf-row-v1.deflate";
+
+/** Offers independent compression when the browser can expand a delivery. */
+function connectSocket(url: string) {
+  return new WebSocket(
+    url,
+    typeof DecompressionStream === "undefined"
+      ? "cf-row-v1"
+      : [deflateProtocol, "cf-row-v1"],
+  );
+}
+
+/** Expands one zlib stream into exactly one bounded CRAB delivery. */
+async function expand(bytes: Bytes): Promise<Bytes> {
+  const size = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength)
+    .getUint32(1, true);
+  if (size > MAX_FRAME_BYTES || size <= bytes.length) {
+    throw new RangeError("Invalid delivery size");
+  }
+  const frame = new Uint8Array(size);
+  const chunks = new Blob([bytes.subarray(5)]).stream().pipeThrough(
+    new DecompressionStream("deflate"),
+  );
+  let offset = 0;
+  await chunks.pipeTo(
+    new WritableStream({
+      write(chunk) {
+        frame.set(chunk, offset);
+        offset += chunk.length;
+      },
+    }),
+  );
+  const tag = new FrameReader(frame).u8();
+  if (offset !== size || (tag !== 4 && tag !== 5)) {
+    throw new TypeError("Invalid compressed delivery");
+  }
+  return frame;
+}
 
 /**
  * The deployment's key that a connection's first `welcome` carried, once a
@@ -52,7 +95,7 @@ export function rememberServerKey(
 
 /**
  * Returns when the message that `socket` is delivering arrived, on the page's
- * clock. A prepared connection delivers what it held later than that.
+ * clock. A prepared connection or a compressed reply can delay delivery.
  */
 export function arrivedAt(socket: WebSocket) {
   return socket instanceof Channel && socket.arrived !== undefined
@@ -78,7 +121,7 @@ export class SessionSockets {
   #closed = false;
 
   /** Constructs an instance scoped to one deployment identity. */
-  constructor(connect = (url: string) => new WebSocket(url, "cf-row-v1")) {
+  constructor(connect = connectSocket) {
     this.#connect = connect;
   }
 
@@ -274,10 +317,8 @@ class Channel extends EventTarget implements WebSocket {
       const held = this.#held ?? [];
       this.#held = undefined;
       for (const { bytes, arrived } of held) {
-        this.arrived = arrived;
-        this.receive(bytes);
+        this.receive(bytes, arrived);
       }
-      this.arrived = undefined;
     });
   }
 
@@ -317,9 +358,9 @@ class Channel extends EventTarget implements WebSocket {
   }
 
   /** Delivers a complete binary frame unless the caller has closed this session. */
-  receive(bytes: Bytes) {
+  receive(bytes: Bytes, arrived?: number) {
     if (this.#held) {
-      this.#held.push({ bytes, arrived: performance.now() });
+      this.#held.push({ bytes, arrived: arrived ?? performance.now() });
       return;
     }
     if (this.readyState === WebSocket.CONNECTING) {
@@ -329,7 +370,9 @@ class Channel extends EventTarget implements WebSocket {
       this.onopen?.(event);
     }
     if (this.readyState === WebSocket.OPEN) {
+      this.arrived = arrived;
       this.dispatchEvent(new MessageEvent("message", { data: bytes.buffer }));
+      this.arrived = undefined;
     }
   }
 
@@ -355,6 +398,8 @@ class Wire {
   #draining = false;
   #stopped = false;
   #share = true;
+  readonly #incoming: { bytes: Bytes; arrived: number }[] = [];
+  #incomingBytes = 0;
 
   /** Constructs an instance on a new physical socket. */
   constructor(
@@ -364,14 +409,33 @@ class Wire {
     this.#socket = socket;
     this.#changed = changed;
     socket.binaryType = "arraybuffer";
-    socket.addEventListener("close", () => this.stop(true));
+    socket.addEventListener("close", () => {
+      if (!this.#incoming.length) this.stop(true);
+    });
     socket.addEventListener("message", ({ data }) => {
       if (this.#stopped || this.#draining) return;
       try {
         if (!(data instanceof ArrayBuffer)) {
           throw new TypeError("Expected binary reply");
         }
-        this.#receive(new Uint8Array(data));
+        const bytes = new Uint8Array(data);
+        if (!this.#incoming.length && bytes[0] !== 0) {
+          this.#receive(bytes);
+          return;
+        }
+        // Bound the backlog on the physical socket. Only the first
+        // message can also have an expanded copy.
+        this.#incomingBytes += bytes.length;
+        if (
+          this.#incomingBytes > 2 * MAX_FRAME_BYTES ||
+          this.#incoming.length >= 256
+        ) {
+          this.stop();
+          return;
+        }
+        if (this.#incoming.push({ bytes, arrived: performance.now() }) === 1) {
+          void this.#deliver();
+        }
       } catch {
         this.stop();
       }
@@ -483,6 +547,7 @@ class Wire {
   stop(disconnected = false) {
     if (this.#stopped) return;
     this.#stopped = true;
+    this.#incoming.length = 0;
     this.#socket.close();
     const opening = this.#opening;
     // An idle connection can expire between selecting it and the server
@@ -503,7 +568,34 @@ class Wire {
     this.#changed();
   }
 
-  #receive(bytes: Bytes) {
+  /** Keeps later messages and the close event behind an expansion. */
+  async #deliver() {
+    try {
+      while (this.#incoming.length) {
+        const { bytes, arrived } = this.#incoming[0];
+        let frame = bytes;
+        if (bytes[0] === 0) {
+          if (
+            this.#socket.protocol !== deflateProtocol ||
+            bytes.length > MAX_FRAME_BYTES
+          ) {
+            this.stop();
+            return;
+          }
+          frame = await expand(bytes);
+        }
+        if (this.#stopped || this.#draining) return;
+        this.#incomingBytes -= bytes.length;
+        this.#receive(frame, arrived);
+        this.#incoming.shift();
+      }
+      if (this.#socket.readyState === WebSocket.CLOSED) this.stop(true);
+    } catch {
+      this.stop();
+    }
+  }
+
+  #receive(bytes: Bytes, arrived?: number) {
     const tag = bytes[5];
     if (tag >= 13 && tag <= 19) {
       const message = decodeControl(bytes);
@@ -522,19 +614,19 @@ class Wire {
         const retain = message.kind === "closing" && channel.keepAlive &&
           channel.readyState === WebSocket.CLOSING &&
           message.reason === "restart" && message.retryAfterMs === undefined;
-        channel.receive(bytes);
+        channel.receive(bytes, arrived);
         channel.finish();
         this.#idle(retain);
       } else if (message.kind === "renewed") {
-        this.#sessions.get(slot)?.receive(bytes);
+        this.#sessions.get(slot)?.receive(bytes, arrived);
       } else if (!opening) {
         if (this.#max) throw new Error("Unexpected session control");
       } else if (message.kind === "challenge" && !this.#challenged) {
         this.#challenged = true;
-        opening.receive(bytes);
+        opening.receive(bytes, arrived);
       } else if (message.kind === "refused") {
         this.#opening = undefined;
-        opening.receive(bytes);
+        opening.receive(bytes, arrived);
         opening.finish();
         this.#idle();
       } else if (
@@ -547,7 +639,7 @@ class Wire {
         this.#sessions.set(slot, opening);
         opening.slot = slot;
         if (opening.readyState === WebSocket.CLOSING) this.release(opening);
-        else opening.receive(bytes);
+        else opening.receive(bytes, arrived);
         this.#changed();
       } else throw new Error("Invalid session handshake");
       return;
@@ -555,12 +647,12 @@ class Wire {
     if (tag === 43) {
       const failure = decodeFailure(bytes);
       const { session = 0, ...local } = failure;
-      this.#sessions.get(session)?.receive(encodeFailure(local));
+      this.#sessions.get(session)?.receive(encodeFailure(local), arrived);
       return;
     }
     // Unsupported message kinds have no known field list (CONN-6).
     if (!hasRoute(tag)) return;
     const frame = routeFrame(bytes);
-    this.#sessions.get(frame.session)?.receive(frame.bytes);
+    this.#sessions.get(frame.session)?.receive(frame.bytes, arrived);
   }
 }

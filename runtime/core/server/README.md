@@ -466,6 +466,14 @@ first delivery, updates and resume.
    invited principal can redeem through `~space`. The server checks membership
    and scope for subsequent requests.
 
+A browser can also offer `cf-row-v1.deflate` alongside `cf-row-v1` on `/ws`. If
+the server selects it, a binary WebSocket message from the server is either an
+ordinary CRAB frame or a zero byte, the four-byte little-endian length of the
+frame, and one independent zlib stream containing that frame. The server
+compresses only routed first deliveries and updates of at least 4 KiB, and only
+when the result is smaller. The frame limit applies before compression. Requests
+and handshake messages use plain CRAB frames.
+
 For browser boot, a live unrestricted reader can send its session token as
 `Authorization: Bearer <hex token>` to
 `/spaces/<hex space digest>/api/bootstrap` for that space's visible root. The
