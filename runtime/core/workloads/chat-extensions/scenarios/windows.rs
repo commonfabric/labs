@@ -845,6 +845,49 @@ pub(super) fn mixed_labels() {
                 );
             }
         }
+        // A refusal at the provider and missing evidence at the reader
+        // withhold the same occurrence. A reason that may be shown stays.
+        if index == 23 {
+            let view = ViewId(d.lock.views.active[&format!("{}.[UI]/list/3", d.name)]);
+            let query = d.plan.views[&view].query;
+            let original = projections[&body.id].1.datum.clone();
+            for reason in [
+                UnavailableReason::Refused,
+                UnavailableReason::Error,
+                UnavailableReason::Pending,
+                UnavailableReason::Syncing,
+            ] {
+                projections.get_mut(&body.id).unwrap().1.datum =
+                    Datum::new(Value::Reason(reason), original.label.clone());
+                let mut omitted = false;
+                let mut frame = s.read(&d, &lunch, "Ada");
+                frame
+                    .listing(
+                        &d,
+                        query,
+                        via,
+                        &mut s.labels,
+                        &mut |_, row, _| {
+                            omitted |= row == &key;
+                            Ok(())
+                        },
+                        |id| {
+                            let (provider, value) = &projections[&id];
+                            Ok(Some((*provider, value)))
+                        },
+                    )
+                    .unwrap();
+                assert_eq!(omitted, reason == UnavailableReason::Refused);
+                assert_eq!(
+                    frame
+                        .world
+                        .listing_omissions
+                        .contains_key(&(query, key.clone())),
+                    omitted
+                );
+            }
+            projections.get_mut(&body.id).unwrap().1.datum = original;
+        }
     }
 }
 

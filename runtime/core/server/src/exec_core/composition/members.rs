@@ -1017,18 +1017,19 @@ impl Frame {
                 continue;
             };
             let readable = self.project(reader, &key, via, provider, projected, labels)?;
-            let mut sufficient = true;
-            // A row shows that its value failed. No other value has evidence.
-            let failed = projected.datum.reason().is_some();
-            for policy in policies.iter().filter(|_| !failed) {
+            // A refused field withholds its row. Other reasons stay with the
+            // row and have no value to check for evidence (VIEW-79, VIEW-82).
+            let reason = projected.datum.reason();
+            let mut withheld = !readable || reason == Some(UnavailableReason::Refused);
+            for policy in policies.iter().filter(|_| reason.is_none()) {
                 let floor = self
                     .world
                     .integrity
                     .get(policy)
                     .ok_or("Missing integrity requirement")?;
-                sufficient &= labels.satisfies_integrity_id(floor, &projected.datum.label)?;
+                withheld |= !labels.satisfies_integrity_id(floor, &projected.datum.label)?;
             }
-            if !readable || !sufficient {
+            if withheld {
                 let omission = ListingOmission::authorized(&provider.plan, projected.view)
                     .ok_or("Strict provider")?;
                 audit(query, &key, omission.source())?;
