@@ -22,6 +22,7 @@ impl Refusal {
             Self::Missing => refuse(ReasonClass::NotFound),
             Self::InvalidInput => refuse(ReasonClass::Invalid),
             Self::Limit => refuse(ReasonClass::Budget),
+            Self::Observed(reason) => Disposition::Refused { reason: *reason },
             Self::Denied(denied) => Disposition::Refused {
                 reason: Reason::label(denied, None),
             },
@@ -75,8 +76,16 @@ impl Evaluator<'_> {
         // State arguments are supplied by the installation. A caller cannot
         // invoke a library with another principal's private binding.
         for input in args.iter().skip(1) {
-            cfc::require_read(input, self.session.clearance(), labels)
-                .map_err(Refusal::disposition)?;
+            if let Err(refusal) = cfc::require_read(input, self.session.clearance(), labels) {
+                if let Refusal::Denied(denied) = &refusal
+                    && !labels
+                        .can_access_id(viewer, denied.value())
+                        .map_err(|fault| Refusal::from(fault).disposition())?
+                {
+                    return Err(Disposition::Undisclosed);
+                }
+                return Err(refusal.disposition());
+            }
         }
         let run = self
             .trace_handler(handler, args, ingress, labels, budget)
@@ -106,7 +115,7 @@ impl Evaluator<'_> {
                         reason: Reason::message(message.to_utf16()),
                     },
                     RunFault::MissingRow => refuse(ReasonClass::NotFound),
-                    RunFault::ReadRefused => Refusal::Unsupported.disposition(),
+                    RunFault::ReadRefused => Refusal::Unavailable.disposition(),
                     fault if fault.is_computation() => refuse(ReasonClass::Handler),
                     RunFault::FuelExhausted | RunFault::CallDepth | RunFault::ResourceLimit => {
                         match run.bound {

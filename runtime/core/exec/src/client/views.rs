@@ -1001,16 +1001,12 @@ pub(super) fn support_row(
     let clearances = [evaluator.session.clearance(), display];
     let base = crate::cfc::row_membership(evaluator.world, key, labels)?;
     for c in clearances {
-        if !labels.can_access_id(c, &base)? {
-            return Err(Refusal::Unavailable);
-        }
+        Refusal::checked(labels.check_read(c, &base)?)?;
     }
     let target = evaluator.world.rows.get(key).ok_or(Refusal::Unavailable)?;
     let existence = labels.join_ids(&base, &target.existence)?;
     for c in clearances {
-        if !labels.can_access_id(c, &existence)? {
-            return Err(Refusal::Unavailable);
-        }
+        Refusal::checked(labels.check_read(c, &existence)?)?;
     }
     let mut fields = PlanTable::new();
     // Absence is observable and carries the same declared floor as a value.
@@ -1032,6 +1028,13 @@ pub(super) fn support_row(
             target.fields.get(&field),
             labels,
         ) {
+            Ok(value) if loaded && selected.is_some() => {
+                for c in clearances {
+                    crate::cfc::require_read(&value, c, labels)?;
+                }
+                Some(value)
+            }
+            Err(error) if selected.is_some() => return Err(error),
             Ok(value) if loaded => {
                 let mut admitted = true;
                 for c in clearances {

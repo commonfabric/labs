@@ -561,8 +561,16 @@ fn encode_reply(write: impl FnOnce() -> Result<Writer>) -> std::result::Result<W
 
 fn refusal(refusal: Refusal) -> Error {
     match refusal {
-        Refusal::Unavailable | Refusal::Denied(_) | Refusal::Evidence => Error::Label,
-        Refusal::Fault(_) | Refusal::Handler | Refusal::Unsupported => Error::Encoding,
+        Refusal::Denied(_) | Refusal::Evidence => Error::Label,
+        #[cfg(not(target_arch = "wasm32"))]
+        Refusal::Observed(reason) => match reason.class() {
+            commonfabric_core_store::schema::outcome::ReasonClass::Label => Error::Label,
+            _ => Error::Unsupported,
+        },
+        Refusal::Unavailable => Error::Unavailable,
+        Refusal::Fault(_) => Error::Runtime,
+        Refusal::Handler => Error::Handler,
+        Refusal::Unsupported => Error::Unsupported,
         Refusal::Limit => Error::Limit,
         Refusal::InvalidInput => Error::Arguments,
         Refusal::Missing => Error::Handle,

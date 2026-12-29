@@ -592,7 +592,7 @@ export class RowClientHost {
             if (result && !refusal) return finish({ kind: "committed" });
             finish({
               kind: "refused",
-              class: refusal?.reason.class ?? "unavailable",
+              class: refusal?.reason.class ?? "invalid",
               reason: "Guest call refused",
             });
           }, signal);

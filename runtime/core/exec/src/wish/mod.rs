@@ -617,7 +617,10 @@ impl Evaluator<'_> {
     ) -> Result<QueryOutput, Refusal> {
         let value = self.resolved(id, labels).map_err(|error| {
             self.waits_for(error);
-            Refusal::Unavailable
+            match error {
+                Unavailable::Integrity => Refusal::Evidence,
+                _ => Refusal::Unavailable,
+            }
         })?;
         let wish = self.plan.inputs[&id].wish.as_ref();
         let space = wish.and_then(|wish| self.world.wishes.space(wish, self.session));

@@ -999,7 +999,7 @@ impl Read<'_> {
                     self, &evaluator, demand, snapshot, dictionary,
                 ) {
                     Ok(provider) => provider,
-                    Err(_) => return Ok(Err(Refusal::Unavailable)),
+                    Err(error) => return Ok(Err(error)),
                 };
                 let scoped = provider.scope(evaluator.world);
                 evaluator.world = scoped.as_ref().unwrap_or(evaluator.world);
@@ -1242,13 +1242,13 @@ impl Read<'_> {
                     );
                 }
                 if walk.is_ok() {
-                    let Ok(bindings) = provider.dependencies(&result) else {
-                        return Ok(Err(Refusal::Unavailable));
+                    applied = match provider.dependencies(&result) {
+                        Ok(bindings) => bindings,
+                        Err(error) => return Ok(Ok(Err(error))),
                     };
-                    applied = bindings;
                 }
-                Ok(walk)
-            })?;
+                Ok(Ok(walk))
+            })??;
             if matches!(walk, Err(Refusal::Unavailable | Refusal::Denied(_)))
                 && demand.projected_only
                 && counters.clearance_denied
@@ -1280,7 +1280,10 @@ impl Read<'_> {
             }
             if matches!(
                 walk,
-                Err(Refusal::Unavailable | Refusal::InvalidInput | Refusal::Missing)
+                Err(Refusal::Unavailable
+                    | Refusal::Denied(_)
+                    | Refusal::InvalidInput
+                    | Refusal::Missing)
             ) && ((self.host.has_instances(self.policy.instance) || demand.reads_members)
                 && world.lacks_member()
                 || provider::hides_instance_input(plan, world, session.clearance(), dictionary)?)

@@ -11,6 +11,7 @@ use commonfabric_core_store::{
 #[derive(Debug)]
 pub enum CaptureError {
     Gone,
+    Unavailable,
     Invalid,
     Fault(Box<dyn std::error::Error + Send + Sync>),
 }
@@ -81,8 +82,11 @@ impl Frame {
         let Value::Reference(Reference::Row(owner)) = &*row.value else {
             return Err(CaptureError::fault("Expected statement"));
         };
-        if !self.world.rows.contains_key(owner) || signatures.len() != 1 {
-            return Err(CaptureError::fault("Missing statement"));
+        if !self.world.rows.contains_key(owner) {
+            return Err(CaptureError::Gone);
+        }
+        if signatures.len() != 1 {
+            return Err(CaptureError::Invalid);
         }
         let instance = Instance {
             id: *id,

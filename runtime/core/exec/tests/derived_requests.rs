@@ -642,6 +642,37 @@ fn debounces_ten_changes_and_never_displays_a_superseded_result() {
 }
 
 #[test]
+fn a_missing_policy_record_does_not_settle_a_request_as_denied() {
+    let mut f = Fixture::new();
+
+    let queue = &mut f.outbox;
+    let class = LabelStore::open(queue.store())
+        .unwrap()
+        .write(queue.store_mut(), |tx| {
+            let policy = commonfabric_core_kernel::PolicyRef {
+                module: [1; 32],
+                symbol: "readers".into(),
+                digest: [2; 32],
+                space: [3; 32],
+            };
+            tx.intern_class(Label {
+                confidentiality: vec![vec![Atom::ModulePolicy(Box::new(policy))]],
+                ..Default::default()
+            })
+        })
+        .unwrap();
+    f.ask(1, class, b"x", 0);
+    f.ingress += 1;
+    let event = f.event(0);
+    assert!(
+        f.rule
+            .fire(&mut f.outbox, &OutboxCheck { sinks: &f.sinks }, event)
+            .is_err()
+    );
+    assert!(f.rows().is_empty());
+}
+
+#[test]
 fn refuses_disabled_and_non_repeatable_sinks_and_what_a_person_may_not_send() {
     for case in 0..4 {
         let mut f = Fixture::new();

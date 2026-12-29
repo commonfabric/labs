@@ -183,7 +183,7 @@ impl<'a> Runner<'a> {
         .function(migration.function, args, &mut self.labels, 1_048_576)?;
         let result = run
             .result
-            .map_err(|_| Error::Evaluation(Refusal::Unavailable))?;
+            .map_err(|error| Error::Evaluation(cfc::query_fault(error.fault)))?;
         for label in [&run.branch_label, &result.label] {
             bound = cfc::join(&mut self.labels, &bound, label)?;
         }

@@ -89,6 +89,8 @@ impl Failure {
             }
             Refusal::Evidence => "an input lacks the required evidence",
             Refusal::Unsupported => "the query needs an unsupported operation",
+            #[cfg(not(target_arch = "wasm32"))]
+            Refusal::Observed(_) => "the query was refused",
             Refusal::Denied(_) => "a label does not allow the query",
             Refusal::InvalidInput => "its input does not have the declared type",
             Refusal::Limit => "it reached a limit",

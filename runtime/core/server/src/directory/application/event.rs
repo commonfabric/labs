@@ -67,7 +67,7 @@ use super::{
 /// disposition must survive preparation intact.
 #[derive(Clone, Debug)]
 pub(super) enum Unprepared {
-    Refused(ReasonClass),
+    Refused(call::Reason),
     Answer(Disposition),
 }
 
@@ -79,7 +79,10 @@ impl From<call::Reason> for Unprepared {
 
 impl From<ReasonClass> for Unprepared {
     fn from(class: ReasonClass) -> Self {
-        Self::Refused(class)
+        match call::Reason::from_class(class) {
+            Some(reason) => Self::Refused(reason),
+            None => Self::fault("Missing kernel decision"),
+        }
     }
 }
 
@@ -100,8 +103,9 @@ impl From<super::pattern::CaptureError> for Unprepared {
     fn from(error: super::pattern::CaptureError) -> Self {
         use super::pattern::CaptureError;
         match error {
-            CaptureError::Gone => Self::Refused(ReasonClass::NotFound),
-            CaptureError::Invalid => Self::Refused(ReasonClass::Invalid),
+            CaptureError::Gone => Self::Refused(call::Reason::not_found()),
+            CaptureError::Unavailable => Self::Refused(call::Reason::unavailable()),
+            CaptureError::Invalid => Self::Refused(call::Reason::invalid()),
             CaptureError::Fault(error) => Self::fault(error),
         }
     }
@@ -483,7 +487,7 @@ impl Live {
         if !self.application.busy_sources.borrow().is_empty() {
             return Err(ReasonClass::Unavailable);
         }
-        let (overlay, requests, effects) = prepared?;
+        let (overlay, requests, effects) = prepared.map_err(|reason| reason.class())?;
         let field = setter_field(plan, handler).ok_or(ReasonClass::Invalid)?;
         let [(key, row)] = overlay.upserts.as_slice() else {
             return Err(ReasonClass::Invalid);
@@ -1391,7 +1395,7 @@ impl Live {
                     && settings.requires_review(installed.hash, &installed.plan, handler);
                 let prepared = if missing_evidence || branch.is_some() && message.evidence.is_some()
                 {
-                    Err(ReasonClass::Evidence)
+                    Err(call::Reason::evidence())
                 } else if paired.is_some() {
                     binding::Reader::with_snapshot(&self.reader, time as u64 / 1000, || {
                         execution.prepare(
@@ -1418,7 +1422,7 @@ impl Live {
                 let prepared = prepared.and_then(|writes| {
                     crate::exec_core::columns::fits(&peer.columns, [&writes.2.session_columns])
                         .then_some(writes)
-                        .ok_or(ReasonClass::Budget)
+                        .ok_or_else(call::Reason::budget)
                 });
                 let over_day = execution.over_day.get();
                 // A busy source or conflicting source cuts require a fresh
@@ -1433,24 +1437,27 @@ impl Live {
                     // instance that it sent the event to. A session whose bound hides
                     // the space is not told the reason (IDENT-17): the refusal is
                     // recorded, and its outcome is then undisclosed.
-                    Err(class @ (ReasonClass::Invalid | ReasonClass::NotFound))
-                        if peer.direct_read(&self).is_some() =>
+                    Err(reason)
+                        if matches!(
+                            reason.class(),
+                            ReasonClass::Invalid | ReasonClass::NotFound
+                        ) && peer.direct_read(&self).is_some() =>
                     {
-                        Err(class)
+                        Err(reason.class())
                     }
-                    Err(class) => Ok((
+                    Err(reason) => Ok((
                         EventOverlay::new(invocation(
                             self.generation,
                             message,
                             Disposition::Refused {
-                                reason: budget_reason(class, over_day),
+                                reason: budget_reason(reason, over_day),
                             },
                             false,
                         )),
                         vec![],
                         Effects::default(),
                     )),
-                    ok => ok,
+                    Ok(writes) => Ok(writes),
                 };
                 if prepared.is_ok()
                     && let Some((_, anchor)) = peer.verified.interaction
@@ -2692,7 +2699,7 @@ impl Execution<'_> {
         handler: HandlerId,
         event: &QueuedEvent,
         registry: &Registry,
-    ) -> Result<Prepared, ReasonClass> {
+    ) -> Result<Prepared, call::Reason> {
         let time = event.admitted_at_seconds();
         binding::Reader::with_snapshot(self.reader, time, || {
             let prepare = |execution: &Self, full| {
@@ -2806,12 +2813,12 @@ impl Execution<'_> {
         registry: &Registry,
         full: bool,
         prefix: Option<&Prefix>,
-    ) -> Result<Prepared, ReasonClass> {
+    ) -> Result<Prepared, call::Reason> {
         match self.prepare_event(
             input, installed, instance, handler, event, registry, full, prefix,
         ) {
             Ok(prepared) => Ok(prepared),
-            Err(Unprepared::Refused(class)) => Err(class),
+            Err(Unprepared::Refused(reason)) => Err(reason),
             Err(Unprepared::Answer(disposition)) => Ok(self.declined(input, disposition)),
         }
     }
@@ -5759,7 +5766,7 @@ impl Live {
                 getrandom::fill(&mut seed)?;
                 let queued = entry.queue(row.plan.0, vec![], None, time, seed);
                 let prepared = if reviewed {
-                    Err(ReasonClass::Evidence)
+                    Err(call::Reason::evidence())
                 } else {
                     self.execution().run(
                         Input::Member(rule_id, key),
@@ -5785,11 +5792,11 @@ impl Live {
                         format!(
                             "{name} of plan {} was refused as {}",
                             crate::auth::hex(&installed.hash.0),
-                            reason.name()
+                            reason.class().name()
                         ),
                     );
                     (
-                        EventOverlay::new(EventOutcome::Refused(RefusalReason::from(reason))),
+                        EventOverlay::new(EventOutcome::Refused(RefusalReason::Denied(reason))),
                         vec![],
                         Effects::default(),
                     )
@@ -6046,7 +6053,7 @@ impl Live {
                 Some(installed) if reply.target.owning_row.is_some() => {
                     match reply.finish_agent(&self, installed, lost) {
                         Ok(prepared) => Ok(prepared),
-                        Err(Unprepared::Refused(class)) => Err(class),
+                        Err(Unprepared::Refused(reason)) => Err(reason),
                         Err(Unprepared::Answer(disposition)) => Ok(self
                             .execution()
                             .declined(Input::Response(&reply.result), disposition)),
@@ -6065,11 +6072,11 @@ impl Live {
                         registry,
                     )
                 }
-                None => Err(ReasonClass::NotFound),
+                None => Err(call::Reason::not_found()),
             }
-            .unwrap_or_else(|class| {
+            .unwrap_or_else(|reason| {
                 (
-                    EventOverlay::new(EventOutcome::Refused(RefusalReason::from(class))),
+                    EventOverlay::new(EventOutcome::Refused(RefusalReason::Denied(reason))),
                     vec![],
                     Effects::default(),
                 )
@@ -6149,10 +6156,10 @@ fn review_failure(peer: &Peer, message: &EventMessage) -> ReasonClass {
 
 /// Why a handler was refused. `over_day` is the daily number of the space, if the
 /// handler asked for more paid requests than that (EFFECT-87).
-fn budget_reason(class: ReasonClass, over_day: Option<u32>) -> call::Reason {
-    match over_day.filter(|_| class == ReasonClass::Budget) {
+fn budget_reason(reason: call::Reason, over_day: Option<u32>) -> call::Reason {
+    match over_day.filter(|_| reason.class() == ReasonClass::Budget) {
         Some(limit) => call::Reason::limited(call::Limit::DailyCalls, limit.into()),
-        None => call::Reason::from_class(class).unwrap_or_else(call::Reason::unavailable),
+        None => reason,
     }
 }
 
@@ -6783,7 +6790,7 @@ fn unrecorded(error: &AdminError) -> Option<call::Reason> {
         HistoryError::PolicyUnavailable(_) | HistoryError::UnsupportedOverlay => {
             Some(call::Reason::unsupported(Unsupported::Branch))
         }
-        HistoryError::Label(_, reason) => Some(reason.clone()),
+        HistoryError::Label(_, reason) => Some(reason.as_ref().clone()),
         HistoryError::PolicyLoosening(_) | HistoryError::WriteDenied(_) => {
             Some(call::Reason::unsupported(Unsupported::Branch))
         }
@@ -7016,7 +7023,7 @@ impl super::Worker {
         let needs_review = settings.requires_review(installed.hash, &installed.plan, handler);
         let prepared = (!needs_review)
             .then_some(())
-            .ok_or(ReasonClass::Evidence)
+            .ok_or_else(call::Reason::evidence)
             .and_then(|()| {
                 execution.run(
                     Input::Verb(
@@ -7035,13 +7042,13 @@ impl super::Worker {
                     &self.effects,
                 )
             })
-            .unwrap_or_else(|class| {
+            .unwrap_or_else(|reason| {
                 (
                     EventOverlay::new(invocation(
                         generation,
                         &message,
                         Disposition::Refused {
-                            reason: budget_reason(class, execution.over_day.get()),
+                            reason: budget_reason(reason, execution.over_day.get()),
                         },
                         false,
                     )),

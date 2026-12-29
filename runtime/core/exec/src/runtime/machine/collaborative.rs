@@ -73,7 +73,7 @@ impl Machine<'_, '_, '_> {
                     })
                 )
             {
-                return Err(Failure::read_refused());
+                return Err(crate::Refusal::Unsupported.into());
             }
             self.use_read_label(&value.label)?;
             value.clone()

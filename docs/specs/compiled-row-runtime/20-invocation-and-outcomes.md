@@ -251,10 +251,11 @@ enum Shown<T> { Value(T), Withheld }
   of `role`, `session` and `unsupported` follow from the plan, the session
   and the server's build, so they are delivered without a label. A client
   shows a class it does not know as a refusal with no detail, and `session`
-  or `unsupported` with an entry it does not know as that class. The log keeps
-  `policy` without a detail in place of these three classes, because the
-  release before does not open a space whose log has a class that it does
-  not know. A client reads that record as `label` with no detail. An event that is sent again gets its answer from the log.
+  or `unsupported` with an entry it does not know as that class. The log
+  encodes these three classes as `policy` without detail so that servers that
+  lack these classes can open the space. A client reads that record as
+  `label` with no detail. An event that is sent again gets its answer from
+  the log.
 
   | Entry of `unsupported` | What the runtime cannot do yet |
   | --- | --- |

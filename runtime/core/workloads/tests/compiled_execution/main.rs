@@ -147,10 +147,10 @@ fn counter_writes_render_and_confidential_events_cannot_write_public_state() {
         "{:?}",
         trace.result
     );
-    assert_eq!(
+    assert!(matches!(
         eval.handler(add, args(private), 1, &mut labels, 100000),
-        Err(Refusal::Unavailable)
-    );
+        Err(Refusal::Denied(_))
+    ));
     let changes = eval
         .handler(add, args(public.clone()), 2, &mut labels, 100000)
         .unwrap();
@@ -562,7 +562,13 @@ impl Survey {
             1_000_000,
         ) {
             Ok(changes) => changes,
-            Err(Refusal::Unavailable) => {
+            Err(
+                Refusal::Handler
+                | Refusal::Denied(_)
+                | Refusal::Unavailable
+                | Refusal::Evidence
+                | Refusal::Observed(_),
+            ) => {
                 let trace = eval
                     .trace_handler(handler, args, self.ingress, &mut self.labels, 1_000_000)
                     .unwrap();
@@ -2228,7 +2234,7 @@ fn only_reviewed_writers_can_post_edit_and_obliterate_the_same_body() {
                 }]
             );
         } else {
-            assert_eq!(result, Err(Refusal::Unavailable));
+            assert!(matches!(result, Err(Refusal::Denied(_))));
         }
         stored = world.rows;
     }
@@ -4355,10 +4361,10 @@ fn t_client_25_principal_display_obeys_clearance() {
             integrity: vec![],
         })
         .unwrap();
-    assert_eq!(
+    assert!(matches!(
         app.try_paint(&mut render::Composition::default()).err(),
-        Some(Refusal::Unavailable)
-    );
+        Some(Refusal::Denied(_))
+    ));
 }
 
 #[test]

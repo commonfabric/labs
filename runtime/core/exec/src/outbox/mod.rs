@@ -119,12 +119,17 @@ impl<'a> Senders<'a> {
         person: PrincipalId,
         value: &TimedLabel,
         now_ms: i64,
-    ) -> commonfabric_core_kernel::Checked {
+    ) -> Result<Access> {
         let facts = sender_facts(self.space, &self.roles, person);
         let now = u64::try_from(now_ms / 1000).unwrap_or(0);
         let person = make_principal(now, &facts);
         let asking = Clearance::new(&person, &[], self.labels.position());
-        self.labels.may_send(&asking, value, sink.recipient)
+        self.labels
+            .may_send(&asking, value, sink.recipient)
+            .map_err(|error| {
+                eprintln!("Cannot check the request label: {error}");
+                Error::Format("Request label")
+            })
     }
 }
 
@@ -395,7 +400,7 @@ impl OutboxCheck<'_> {
             return Ok(Err((Failure::Canceled, Reason::guard())));
         }
         if now_ms >= request.expires_at_ms {
-            return Ok(Err((Failure::Expired, Reason::expired())));
+            return Ok(Err((Failure::Expired, Reason::guard())));
         }
         if !request.digest_matches() {
             return Ok(Err((Failure::Digest, Reason::invalid())));
@@ -432,12 +437,7 @@ impl OutboxCheck<'_> {
         if !admitted {
             return Ok(Err((Failure::Canceled, Reason::not_found())));
         }
-        let checked = senders
-            .may_send(sink, request.principal, &value, now_ms)
-            .map_err(|error| {
-                eprintln!("Cannot check the request label: {error}");
-                Error::Format("Request label")
-            })?;
+        let checked = senders.may_send(sink, request.principal, &value, now_ms)?;
         if let Access::Refused(denied) = checked {
             let failure = if of_page {
                 Failure::Canceled

@@ -977,7 +977,7 @@ fn names_refusals_and_nonce_scope_use_the_same_memory_transactions() {
     seq.submit_space(
         &event(&wrong),
         EventOverlay::new(EventOutcome::Refused(RefusalReason::from(
-            ReasonClass::Label,
+            ReasonClass::Role(Role::Writer),
         ))),
         BatchOptions::default(),
         |_| panic!("Refusal ran"),

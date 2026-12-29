@@ -46,6 +46,8 @@ enum FailureKind {
     Denied(RunFault, commonfabric_core_kernel::Denied),
     Evidence(RunFault),
     Handler,
+    #[cfg(not(target_arch = "wasm32"))]
+    Observed(commonfabric_core_store::schema::outcome::Reason),
 }
 
 impl From<crate::Refusal> for Failure {
@@ -61,6 +63,16 @@ impl From<crate::Refusal> for Failure {
             Refusal::InvalidInput => Self::invalid_value(),
             Refusal::Unavailable => Self::unavailable(),
             Refusal::Handler => Self(Box::new(FailureKind::Handler)),
+            #[cfg(not(target_arch = "wasm32"))]
+            Refusal::Observed(reason) => Self(Box::new(FailureKind::Observed(*reason))),
+            #[cfg(not(target_arch = "wasm32"))]
+            Refusal::Unsupported => {
+                use commonfabric_core_store::schema::outcome::{Reason, Unsupported};
+                Self(Box::new(FailureKind::Observed(Reason::unsupported(
+                    Unsupported::Call,
+                ))))
+            }
+            #[cfg(target_arch = "wasm32")]
             Refusal::Unsupported => Self::read_refused(),
         }
     }
@@ -103,6 +115,8 @@ impl Failure {
             FailureKind::Unavailable => crate::Refusal::Unavailable,
             FailureKind::Evidence(_) => crate::Refusal::Evidence,
             FailureKind::Handler => crate::Refusal::Handler,
+            #[cfg(not(target_arch = "wasm32"))]
+            FailureKind::Observed(reason) => crate::Refusal::Observed(Box::new(reason)),
             FailureKind::Run(_) => crate::Refusal::fault("observation"),
         }
     }
@@ -660,6 +674,11 @@ pub(crate) fn execute(
                     }
                     (fault, None)
                 }
+                #[cfg(not(target_arch = "wasm32"))]
+                FailureKind::Observed(observed) => {
+                    reason = Some(observed);
+                    (RunFault::ReadRefused, None)
+                }
                 FailureKind::Handler => {
                     #[cfg(not(target_arch = "wasm32"))]
                     {
@@ -1202,8 +1221,14 @@ impl<'p> Machine<'p, '_, '_> {
                 return Err(RunFault::FailedAssertion(Text::from_utf16(&message)).into());
             }
         }
-        if status.is_none()
-            || status.is_some_and(|s| s.reason() == Some(UnavailableReason::Refused))
+        // The host gives a missing and an unreadable member the same status.
+        if self.handler.is_some()
+            && status.is_none_or(|s| {
+                matches!(
+                    *s.value,
+                    Value::Bool(true) | Value::Reason(UnavailableReason::Refused)
+                )
+            })
         {
             return Err(RunFault::MissingRow.into());
         }

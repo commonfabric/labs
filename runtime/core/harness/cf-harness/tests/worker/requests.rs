@@ -330,7 +330,7 @@ async fn t_effect_26_a_session_sees_and_does_only_what_its_delegation_covers() {
     };
     hides_the_run(asked.seen(&public).await.unwrap());
     let removed = asked.send(&mut public, "remove-request", json!({})).await;
-    assert_eq!(removed, "label");
+    assert_eq!(removed, "not-found");
 
     // The same holds for a session of Ada herself that reads only public
     // values.
@@ -342,7 +342,7 @@ async fn t_effect_26_a_session_sees_and_does_only_what_its_delegation_covers() {
     let mut herself = scoped(dir, addr, 1, 1, Some(&[]), only_public).await;
     hides_the_run(asked.seen(&herself).await.unwrap());
     let removed = asked.send(&mut herself, "remove-request", json!({})).await;
-    assert_eq!(removed, "label");
+    assert_eq!(removed, "not-found");
     drop(herself);
     drop((owner, run, public, reader));
 

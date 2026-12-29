@@ -144,7 +144,8 @@ Changes 1.5, 4.6 and 13.1 edit `state.rs`. Land them in that order.
 | 1.10 | A component says that a value is withheld | 1.5 |  | Until it lands, an input whose value is withheld looks empty, and typing replaces the value |
 | 7.7 | A name beside a text comes from the label | 7.1 |  |  |
 
-One after the other, because they edit the same file: `protocol/src/interaction.rs`: 12.1, 8.2, 10.2.
+The changes to `protocol/src/interaction.rs` run in order, first 12.1, then
+8.2, then 10.2. In `event.rs`, 5.1 comes before 8.2.
 
 ### Step 3
 

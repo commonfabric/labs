@@ -54,6 +54,9 @@ pub enum Internal {
 #[derive(Debug, Eq, PartialEq)]
 pub enum Refusal {
     Denied(commonfabric_core_kernel::Denied),
+    /// A decision the machine already attached to a fault observation.
+    #[cfg(not(target_arch = "wasm32"))]
+    Observed(Box<commonfabric_core_store::schema::outcome::Reason>),
     Fault(Internal),
     InvalidInput,
     Limit,
@@ -76,6 +79,8 @@ impl Refusal {
     pub fn withheld(&self) -> Self {
         match self {
             Self::Denied(_) | Self::Unavailable => Self::Unavailable,
+            #[cfg(not(target_arch = "wasm32"))]
+            Self::Observed(_) => Self::Unavailable,
             Self::Fault(cause) => Self::Fault(*cause),
             Self::Limit => Self::Limit,
             Self::InvalidInput => Self::InvalidInput,

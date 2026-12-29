@@ -54,7 +54,7 @@ export const policy =
       ),
       b.sends(l.join, { name: "Ben" }),
       a.sends(l.setEveryoneIsAdmin, { everyoneIsAdmin: false }).refused(
-        "policy",
+        "evidence",
       ),
       a.sees(l.everyoneIsAdmin, true),
       a.presses(button("Use explicit admins")),

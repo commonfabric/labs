@@ -252,7 +252,7 @@ impl RowProjection<'_> {
             self.labels,
             &selected,
         )
-        .map_err(debug)?;
+        .map_err(|error| refusal_message("field", error))?;
         let mut values = PlanTable::new();
         for (&id, field) in &row.fields {
             let ty = &relation.fields[&FieldId(id)].ty;
@@ -990,6 +990,15 @@ impl Runner<'_> {
                     }
                 }
             } else {
+                if matches!(output, Err(Refusal::Unavailable))
+                    && let Some(failure) = counters.take_failure()
+                    && self
+                        .labels
+                        .can_access_id(snap.session.clearance(), &failure.label)?
+                    && self.labels.can_access_id(&snap.display, &failure.label)?
+                {
+                    return Err(Refusal::Handler);
+                }
                 output?
             };
             for row in &mut output.rows {
@@ -1804,7 +1813,8 @@ impl Runner<'_> {
                 (run.changes, d)
             }
             Err(d) => {
-                if d == Disposition::Fault
+                if (d == Disposition::Fault
+                    || matches!(&d, Disposition::Refused { reason } if reason.class() == ReasonClass::Handler && reason.detail().is_none()))
                     && let Ok(run) =
                         eval.trace_handler(handler, args, ingress, &mut self.labels, fuel)
                     && let Err(error) = run.result
@@ -1846,9 +1856,14 @@ impl Runner<'_> {
                 disposition = refused(ReasonClass::Unsupported(Unsupported::Instance));
                 None
             } else {
-                let (pending, state) =
-                    instance.stage_child(staged, &snap.world, &self.labels, &mut self.store)?;
-                match pending.prepare(&mut self.store, principal).map_err(debug)? {
+                let (pending, state) = instance
+                    .stage_child(staged, &snap.world, &self.labels, &mut self.store)
+                    .inspect_err(|_| self.store.0.admission_mut().release(&admission))?;
+                match pending
+                    .prepare(&mut self.store, principal)
+                    .map_err(debug)
+                    .inspect_err(|_| self.store.0.admission_mut().release(&admission))?
+                {
                     Ok(rows) => {
                         first = rows;
                         Some((pending, state))
@@ -3659,7 +3674,7 @@ export const notes = test("personal notes", t => {
                 field: FieldId(ids[name]),
             };
             assert!(snap.world.scoped_fields.remove(&address));
-            assert_eq!(project(&snap).unwrap_err(), "Refused");
+            assert_eq!(project(&snap).unwrap_err(), "field refused: unavailable");
             snap.world.scoped_fields.insert(address);
         }
     }
@@ -3719,7 +3734,10 @@ export const check = test("read stored check-ins", t => {
     for step in allowed {
         runner.step(&step.action).unwrap();
     }
-    assert_eq!(runner.step(&private_read.action).unwrap_err(), "Refused");
+    assert_eq!(
+        runner.step(&private_read.action).unwrap_err(),
+        "field refused: label"
+    );
 }
 
 #[cfg(test)]

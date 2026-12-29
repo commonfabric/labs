@@ -444,6 +444,16 @@ fn losing_the_writer_role_stops_dispatch() {
 
 #[test]
 fn expiry_stops_dispatch_at_the_deadline() {
+    let (_dir, d, id, _sink) = fixture();
+    let request = d.outbox().request(id).unwrap().unwrap();
+    let sinks = BTreeMap::from([(SINK, spec(true))]);
+    let check = OutboxCheck { sinks: &sinks };
+    let result = check
+        .verify_event(d.outbox().store(), &request, DEADLINE)
+        .unwrap();
+    assert!(
+        matches!(result, Err(reason) if reason.class() == commonfabric_core_store::schema::outcome::ReasonClass::Guard)
+    );
     stopped(|_, _| {}, DEADLINE, Failure::Expired);
 }
 

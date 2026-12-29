@@ -567,9 +567,7 @@ impl Activation {
                     return Err(ReasonClass::Invalid.into());
                 }
                 request.label = record.label.clone();
-                let (mut key, person) = requests
-                    .ask(self.id, &request, &mut viewer.labels)
-                    .map_err(super::event::Unprepared::fault)?;
+                let (mut key, person) = requests.ask(self.id, &request, &mut viewer.labels)?;
                 requests
                     .reserve(&self.limits)
                     .map_err(|_| ReasonClass::Budget)?;
@@ -585,9 +583,16 @@ impl Activation {
                 Ok(argument) => arguments.push(argument),
                 // Only a request over the rate, over the fuel that the ones
                 // before it left, or that reads a space in use can pass later.
-                Err(super::event::Unprepared::Refused(ReasonClass::Budget)) => {
+                Err(super::event::Unprepared::Refused(reason))
+                    if reason.class() == ReasonClass::Budget =>
+                {
                     self.waits.borrow_mut().insert(asked.response);
                 }
+                Err(
+                    fault @ super::event::Unprepared::Answer(
+                        crate::protocol::call::Disposition::Fault,
+                    ),
+                ) => return Err(fault),
                 Err(reason) => refused = reason,
             }
         }
@@ -835,7 +840,7 @@ impl Live {
         let mut changed = false;
         // A later interval has a new rate, and what could not be read can be
         // there by then. No other refusal ends by itself.
-        let all_wait = matches!(prepared, Err(ReasonClass::Budget));
+        let all_wait = matches!(&prepared, Err(reason) if reason.class() == ReasonClass::Budget);
         let mut waits = call.waits.take();
         if let Ok((overlay, requests, effects)) = prepared
             && overlay.commit_decision.applied()
@@ -1242,22 +1247,52 @@ impl Requests {
         rule: RuleId,
         request: &native::Request,
         labels: &mut LabelDictionary,
-    ) -> Result<(DerivedRequestKey, PrincipalId), &'static str> {
-        let route = self.route(rule)?;
+    ) -> Result<(DerivedRequestKey, PrincipalId), AskError> {
+        let route = self.route(rule).map_err(AskError::Route)?;
         // A removed service has no audience. A reader can still see a stored
         // answer, and absent refuses to send a new request.
         let recipient = route
             .sink
             .as_ref()
             .map_or(Recipient::Service, |sink| sink.recipient);
-        let mut may_send =
-            |asking| labels.may_send(asking, &request.label, recipient) == Ok(Access::Allowed);
-        let asker = self.askers.iter().find(|(_, asking)| may_send(asking));
-        let (person, _) = asker.ok_or("Denied")?;
-        let shape = labels.resolve(&request.label).map_err(|_| "Denied")?;
-        let class = self.classes.name(shape).ok_or("Denied")?;
-        let key = request.key(&route.site, route.service_id, class, self.time as u64);
-        Ok((key, *person))
+        let mut denied = None;
+        for (person, asking) in &self.askers {
+            match labels
+                .may_send(asking, &request.label, recipient)
+                .map_err(AskError::Fault)?
+            {
+                Access::Allowed => {
+                    let shape = labels.resolve(&request.label).map_err(AskError::Fault)?;
+                    let class = self.classes.name(shape).ok_or(AskError::Budget)?;
+                    let key = request.key(&route.site, route.service_id, class, self.time as u64);
+                    return Ok((key, *person));
+                }
+                Access::Refused(decision) => {
+                    denied.get_or_insert(decision);
+                }
+            }
+        }
+        Err(denied.map_or(AskError::NoReader, AskError::Denied))
+    }
+}
+
+enum AskError {
+    Route(&'static str),
+    NoReader,
+    Denied(commonfabric_core_kernel::Denied),
+    Fault(commonfabric_core_kernel::KernelFault),
+    Budget,
+}
+
+impl From<AskError> for super::event::Unprepared {
+    fn from(error: AskError) -> Self {
+        match error {
+            AskError::Route(_) => ReasonClass::Unsupported(Unsupported::Service).into(),
+            AskError::NoReader => ReasonClass::NotFound.into(),
+            AskError::Denied(denied) => Refusal::Denied(denied).into(),
+            AskError::Fault(fault) => Self::fault(fault),
+            AskError::Budget => ReasonClass::Budget.into(),
+        }
     }
 }
 
@@ -1270,7 +1305,17 @@ impl Host for Requests {
         request: &native::Request,
         labels: &mut LabelDictionary,
     ) -> Result<DerivedRequestKey, &'static str> {
-        self.ask(rule, request, labels).map(|(key, _)| key)
+        self.ask(rule, request, labels)
+            .map(|(key, _)| key)
+            .map_err(|error| match error {
+                AskError::Route(message) => message,
+                AskError::NoReader | AskError::Denied(_) => "Denied",
+                AskError::Fault(fault) => {
+                    eprintln!("Cannot check the request label: {fault}");
+                    "Unavailable"
+                }
+                AskError::Budget => "Budget",
+            })
     }
 
     fn previous_sink(&self, rule: RuleId) -> Option<[u8; 32]> {

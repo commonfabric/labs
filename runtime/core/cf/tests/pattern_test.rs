@@ -2450,7 +2450,10 @@ export const pick = test("private title", t => {
         "{report}"
     );
     assert!(
-        failure["detail"].as_str().unwrap().contains("Refused"),
+        failure["detail"]
+            .as_str()
+            .unwrap()
+            .contains("field refused: label"),
         "{report}"
     );
 }
@@ -2753,7 +2756,7 @@ export const access = test("field access", t => {
     let report: Value =
         serde_json::from_str(&run(dir.path(), &["--json", "main.test.ts"], 1)).unwrap();
     let failure = &report["tests"][0]["failure"];
-    assert_eq!(failure["detail"], "Refused");
+    assert_eq!(failure["detail"], "field refused: label");
     assert_eq!(failure["step"], "ben.sees(app.items, [])");
 }
 
@@ -2784,7 +2787,7 @@ export const access = test("optional field access", t => {
         let report: Value =
             serde_json::from_str(&run(dir.path(), &["--json", "main.test.ts"], 1)).unwrap();
         let failure = &report["tests"][0]["failure"];
-        assert_eq!(failure["detail"], "Refused", "{report}");
+        assert_eq!(failure["detail"], "field refused: label", "{report}");
         assert_eq!(failure["step"], "ben.sees(app.items, [])");
     }
 }
@@ -3104,7 +3107,7 @@ export const access = test("copied row access", t => {
     let report: Value =
         serde_json::from_str(&run(dir.path(), &["--json", "main.test.ts"], 1)).unwrap();
     let failure = &report["tests"][0]["failure"];
-    assert_eq!(failure["detail"], "Refused", "{report}");
+    assert_eq!(failure["detail"], "field refused: label", "{report}");
     assert_eq!(
         failure["step"],
         "ben.sees(app.copies, [{ note: undefined }])"

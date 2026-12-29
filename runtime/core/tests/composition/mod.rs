@@ -608,10 +608,10 @@ fn t_data_4_21_handler_and_view_recheck_access_and_admit_only_fitting_copies() {
     };
     labels.advance_positions(changed).unwrap();
     let revoked = session(&public, false, changed);
-    assert_eq!(
+    assert!(matches!(
         handler(&plan, &world, &revoked, &mut labels, &link, value),
-        Err(Refusal::Unavailable)
-    );
+        Err(Refusal::Denied(_))
+    ));
     let mut access = Access {
         world: &world,
         session: &revoked,

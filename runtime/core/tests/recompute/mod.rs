@@ -78,7 +78,7 @@ fn compare(actual: Result<QueryOutput, Refusal>, expected: Result<QueryOutput, R
                 assert_eq!(left.record, right.record);
             }
         }
-        (Err(a), Err(b)) => assert_eq!(a, b),
+        (Err(a), Err(b)) => assert_eq!(a, b.withheld()),
         (Err(error), _) => panic!("unexpected refusal {error:?}"),
         (_, Err(error)) => panic!("expected refusal {error:?}"),
     }

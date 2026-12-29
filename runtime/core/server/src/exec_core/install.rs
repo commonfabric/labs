@@ -1500,7 +1500,11 @@ pub fn authorize_pattern_upgrade(
                 release: proof.digest(),
             })
         }
-        _ => Err(RefusalReason::from(ReasonClass::Evidence)),
+        Offer::Direct(_) => Err(RefusalReason::from(ReasonClass::missing_role(
+            role(actor, &space.roles),
+            Role::Owner,
+        ))),
+        Offer::Follow(_) => Err(RefusalReason::from(ReasonClass::Evidence)),
     }
 }
 

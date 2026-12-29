@@ -565,7 +565,7 @@ impl Release<'_> {
         labels.advance_positions(self.policy.position)?;
         let mut classes = PlanTable::new();
         for &id in self.policy.bindings.values().filter(|&&id| id != 0) {
-            let label = class(id).ok_or(Refusal::InvalidInput)?;
+            let label = class(id).ok_or(Refusal::Unavailable)?;
             let label = labels.intern(label)?;
             classes.insert(id, label);
         }

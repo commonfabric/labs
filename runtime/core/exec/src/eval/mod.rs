@@ -440,6 +440,8 @@ impl<'a> Evaluator<'a> {
                             Refusal::Unavailable | Refusal::Evidence | Refusal::Denied(_) => {
                                 Reason::Refused
                             }
+                            #[cfg(not(target_arch = "wasm32"))]
+                            Refusal::Observed(_) => Reason::Refused,
                             Refusal::Missing => Reason::Syncing,
                             Refusal::Handler | Refusal::Unsupported | Refusal::Fault(_) => {
                                 Reason::Error {

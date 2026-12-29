@@ -82,7 +82,7 @@ fn code(reply: &Value) -> u8 {
             Some("expired") => 22,
             Some("dependency") => 23,
             Some("handler") => 24,
-            Some("label") => 25,
+            Some("label" | "policy") => 25,
             Some("guard") => 26,
             Some("evidence") => 27,
             Some("budget") => 28,

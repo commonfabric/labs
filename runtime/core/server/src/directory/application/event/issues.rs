@@ -1951,7 +1951,7 @@ impl Live {
                             );
                             observed = execution.used.refusal(&shape, user.clone())?;
                             over_rate = execution.over_rate.get();
-                            prepared
+                            prepared.map_err(|reason| reason.class())
                         };
                         let busy = self.application.busy_sources.replace(before);
                         // No marker consumes a creator's call while the role for
@@ -2441,7 +2441,7 @@ impl Live {
             &queued,
             &self.application.effects,
         );
-        let prepared = prepared.and_then(|value| {
+        let prepared = prepared.map_err(|reason| reason.class()).and_then(|value| {
             if value.0.commit_decision.applied() {
                 Ok(value)
             } else {

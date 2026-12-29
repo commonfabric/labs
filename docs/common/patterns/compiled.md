@@ -2660,8 +2660,8 @@ export default pattern((s: PatternState<State>) => {
 The person who presses needs their own access to the board. A reader of
 your view's space can call the board from an ordinary handler. Keep the call
 separate from local stored writes. The board's space checks access as for a
-call made there. The person sees the reason for a refusal, including any text of an error
-thrown by the board that they may read.
+call made there. The board's space decides whether the person may see a
+refusal and which details they may read, including any text the board throws.
 
 Data keeps its label when a call takes it to the board. If the handler uses
 data saved beside your view, in the argument or in a condition, that data goes

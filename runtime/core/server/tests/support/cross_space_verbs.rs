@@ -995,8 +995,8 @@ async fn a_reviewed_press_calls_another_space_once() {
     spaces.stop().await;
 }
 
-// LABEL-77. A fault in the board's verb commits nothing, so the same evidence
-// causes the same fault again.
+// LABEL-77. An out-of-range argument to toFixed fails in the handler.
+// It commits nothing, so the same evidence can reach that computation again.
 #[tokio::test]
 async fn a_fault_of_the_board_does_not_use_up_the_review() {
     let view = REVIEWED_VIEW.replacen("board.add({by:1});", "board.add({by:14});", 1);
@@ -1005,10 +1005,7 @@ async fn a_fault_of_the_board_does_not_use_up_the_review() {
     for _ in 0..2 {
         let event = confirmed(&mut spaces, &press);
         let called = reply(&mut spaces.tab, event).await;
-        assert!(
-            matches!(&called, Outcome::Receipt(receipt) if receipt.disposition == Disposition::Fault),
-            "{called:?}"
-        );
+        assert_eq!(refused(&called), Some(ReasonClass::Handler), "{called:?}");
     }
     spaces.count(0.0).await;
     spaces.stop().await;

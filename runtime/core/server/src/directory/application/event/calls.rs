@@ -1517,18 +1517,21 @@ impl Live {
         }
         let (mut overlay, requests, mut effects) = match prepared {
             Ok(prepared) => prepared,
-            Err(
-                class @ (ReasonClass::Invalid | ReasonClass::NotFound | ReasonClass::Unavailable),
-            ) => {
+            Err(reason)
+                if matches!(
+                    reason.class(),
+                    ReasonClass::Invalid | ReasonClass::NotFound | ReasonClass::Unavailable
+                ) =>
+            {
                 self.application.reserved()?.release(&entry);
-                return Ok((self, Delivered::refused(class)));
+                return Ok((self, Delivered::refused(reason.class())));
             }
-            Err(class) => (
+            Err(reason) => (
                 EventOverlay::new(receipt(
                     self.generation,
                     &delivery.key,
                     Disposition::Refused {
-                        reason: budget_reason(class, over_day),
+                        reason: budget_reason(reason, over_day),
                     },
                     false,
                 )),

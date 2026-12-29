@@ -4187,7 +4187,10 @@ export const endless = test("endless", t => {{
     // Halving a negative number never gives 1.
     let report = list_test(app, &tests(-8, "ada.sees(app.halvings, 3)"));
     assert_ne!(report.kind, ResultKind::Passed, "{report}");
-    assert!(report.to_string().contains("Limit"), "{report}");
+    assert!(
+        report.to_string().contains("query refused: budget"),
+        "{report}"
+    );
 }
 
 /// An import stores each page as it arrives and converts it in the event of a

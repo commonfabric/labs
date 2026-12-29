@@ -575,9 +575,9 @@ export default pattern((s:PatternState<State>)=>({
                 expired: &Default::default(),
             };
             for (label, expected) in [
-                (public.clone(), Ok((0, public))),
-                (admitted.clone(), Ok((0, admitted))),
-                (withheld, Err(Refusal::Unavailable)),
+                (public.clone(), Some((0, public))),
+                (admitted.clone(), Some((0, admitted))),
+                (withheld, None),
             ] {
                 world.query_parameters.insert(
                     (id, query.parameters[0].id),
@@ -593,8 +593,13 @@ export default pattern((s:PatternState<State>)=>({
                     eval.query(id, &[], &mut labels, 100_000, &mut Default::default())
                         .map(|out| (out.rows.len(), out.existence))
                 };
-                assert_eq!(read(false), expected);
-                assert_eq!(read(true), expected);
+                for indexed in [false, true] {
+                    let result = read(indexed);
+                    match &expected {
+                        Some(value) => assert_eq!(&result.unwrap(), value),
+                        None => assert!(matches!(result, Err(Refusal::Denied(_)))),
+                    }
+                }
             }
             Ok(())
         })

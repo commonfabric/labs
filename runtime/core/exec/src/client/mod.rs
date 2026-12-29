@@ -4011,6 +4011,7 @@ mod tests {
             let run = Run {
                 branch_label: branch.clone(),
                 result: Err(FaultObservation {
+                    #[cfg(not(target_arch = "wasm32"))]
                     reason: None,
                     fault: RunFault::FailedAssertion("Bob is away".into()),
                     label: fault.clone(),
@@ -4026,13 +4027,14 @@ mod tests {
         let text = "Bob is away".into();
         assert_eq!(shown(&own, &own), Ok(Change::Threw { text }));
         for other in [&unshown, &unread] {
-            assert_eq!(shown(other, &own), Err(Refusal::Unavailable));
-            assert_eq!(shown(&own, other), Err(Refusal::Unavailable));
+            assert!(matches!(shown(other, &own), Err(Refusal::Denied(_))));
+            assert!(matches!(shown(&own, other), Err(Refusal::Denied(_))));
         }
         for work in [&own, &unshown, &unread] {
             let run = Run {
                 branch_label: public.clone(),
                 result: Err(FaultObservation {
+                    #[cfg(not(target_arch = "wasm32"))]
                     reason: None,
                     fault: RunFault::FuelExhausted,
                     label: own.clone(),
@@ -4048,7 +4050,7 @@ mod tests {
                 let text = "The handler reached the fuel limit (5).".into();
                 assert_eq!(result, Ok(Change::Threw { text }));
             } else {
-                assert_eq!(result, Err(Refusal::Unavailable));
+                assert!(matches!(result, Err(Refusal::Denied(_))));
             }
         }
     }

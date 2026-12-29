@@ -298,7 +298,7 @@ pub(super) use crate::exec_core::composition::CaptureError;
 impl Patterns {
     /// A view needs only the presence of the configured pattern (DATA-78).
     pub(super) fn find(&mut self, live: &Live, origin: &Origin) -> Option<Arc<Program>> {
-        self.resolve(live, origin).ok()
+        self.pattern(live, origin).ok()
     }
 
     /// An event also needs to know why a reference cannot be used.
@@ -307,6 +307,14 @@ impl Patterns {
         live: &Live,
         origin: &Origin,
     ) -> Result<Arc<Program>, CaptureError> {
+        let program = self.pattern(live, origin)?;
+        for (&input, value) in &origin.bindings {
+            self.fits(live, &program.declaration(), input, value)?;
+        }
+        Ok(program)
+    }
+
+    fn pattern(&mut self, live: &Live, origin: &Origin) -> Result<Arc<Program>, CaptureError> {
         let program = match self.patterns.entry((origin.lineage, origin.hash)) {
             Entry::Occupied(known) => known.into_mut(),
             Entry::Vacant(entry) => {
@@ -331,11 +339,7 @@ impl Patterns {
                 entry.insert(found.map(Arc::new))
             }
         };
-        let program = program.clone().ok_or(CaptureError::Gone)?;
-        for (&input, value) in &origin.bindings {
-            self.fits(live, &program.declaration(), input, value)?;
-        }
-        Ok(program)
+        program.clone().ok_or(CaptureError::Gone)
     }
 
     pub(super) fn fits(
@@ -396,13 +400,15 @@ fn running(live: &Live, lineage: LineageId) -> Result<Option<Program>, CaptureEr
         .lineage_lock(lineage)
         .map_err(CaptureError::fault)?
     else {
-        return Ok(None);
+        return Err(CaptureError::Unavailable);
     };
     let assets = live
         .application
         .assets(live.core.store(), hash)
         .map_err(CaptureError::fault)?;
-    Ok(Program::installed(assets, hash, &lock))
+    Program::installed(assets, hash, &lock)
+        .map(Some)
+        .ok_or(CaptureError::Unavailable)
 }
 
 impl Loaded {

@@ -667,9 +667,7 @@ impl DerivedRequests {
             .map(|key| key.label_class)
             .collect::<BTreeSet<_>>()
         {
-            let Ok(source) = resolve(&senders.labels, class) else {
-                continue;
-            };
+            let source = resolve(&senders.labels, class)?;
             let Some(reader) = sole_reader(source) else {
                 partitions.insert(class, (0, None));
                 continue;
@@ -689,18 +687,21 @@ impl DerivedRequests {
         }
         // Several people can ask for the same request. Each of them may send it or not.
         for (key, asked) in &mut current {
-            let label = senders.labels.label(key.label_class).cloned();
-            asked.retain(|input| {
-                let allowed = sink.zip(label.as_ref());
-                allowed.is_some_and(|(sink, label)| {
-                    let person = input.asking.person;
-                    senders.admits(person, true)
-                        && matches!(
-                            senders.may_send(sink, person, label, time),
-                            Ok(commonfabric_core_kernel::Access::Allowed)
-                        )
-                })
-            });
+            let label = senders
+                .labels
+                .label(key.label_class)
+                .ok_or_else(invalid_row)?
+                .clone();
+            for input in std::mem::take(asked) {
+                let person = input.asking.person;
+                if let Some(sink) = sink
+                    && senders.admits(person, true)
+                    && senders.may_send(sink, person, &label, time)?
+                        == commonfabric_core_kernel::Access::Allowed
+                {
+                    asked.push(input);
+                }
+            }
         }
         let mut seq = Sequencer::open(outbox.store_mut(), BatchLimits::default())?;
         let coarse_time_ms = time.max(seq.coarse_time_ms());

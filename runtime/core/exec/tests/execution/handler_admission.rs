@@ -247,7 +247,11 @@ const run = handler<void, State>((_, s) => { BODY });"#;
                 assert!(run.changes.is_empty());
             }
             WriteRefused => {
-                assert_eq!(admitted, Err(Refusal::Unavailable), "{input:?}");
+                assert!(
+                    matches!(admitted, Err(Refusal::Observed(reason))
+                    if reason.class() == ReasonClass::Label),
+                    "{input:?}"
+                );
                 let first = &self.flows[0];
                 let site = InstructionSite {
                     function: FunctionId(first.function),

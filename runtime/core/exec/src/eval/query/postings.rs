@@ -495,6 +495,7 @@ impl Read<'_, '_> {
             Err(fts::SearchError::NeedsRebuild) if page.is_some() => return Ok(None),
             Err(fts::SearchError::NeedsRebuild) => return scan(self),
             Err(fts::SearchError::Operation(op)) => return Err(search::fault(op)),
+            Err(fts::SearchError::Kernel(fault)) => return Err(fault.into()),
             Err(_) => return Err(Refusal::Unavailable),
         };
         for key in &failed {
@@ -621,7 +622,7 @@ impl Read<'_, '_> {
                     .world
                     .rows
                     .get(&key)
-                    .ok_or(Refusal::Unavailable)?;
+                    .ok_or(Refusal::Missing)?;
                 self.scan_row(
                     &key,
                     row,

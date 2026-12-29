@@ -25,7 +25,10 @@ pub enum Check {
 /// A decision of the kernel against one value. It has no public constructor and
 /// cannot be copied, so one decision gives one refusal.
 #[derive(Debug, Eq, PartialEq)]
-pub struct Denied {
+pub struct Denied(Box<Decision>);
+
+#[derive(Debug, Eq, PartialEq)]
+struct Decision {
     check: Check,
     value: TimedLabel,
     field: Option<TimedLabel>,
@@ -33,18 +36,18 @@ pub struct Denied {
 
 impl Denied {
     pub fn check(&self) -> Check {
-        self.check
+        self.0.check
     }
 
     /// The label of the value. It can name people, so it goes only to somebody
     /// who may read the value.
     pub fn value(&self) -> &TimedLabel {
-        &self.value
+        &self.0.value
     }
 
     /// The label that the field declares, for a write.
     pub fn field(&self) -> Option<&TimedLabel> {
-        self.field.as_ref()
+        self.0.field.as_ref()
     }
 }
 
@@ -159,11 +162,11 @@ impl LabelDictionary {
 }
 
 fn refused(check: Check, value: &TimedLabel, field: Option<&TimedLabel>) -> Access {
-    Access::Refused(Denied {
+    Access::Refused(Denied(Box::new(Decision {
         check,
         value: value.clone(),
         field: field.cloned(),
-    })
+    })))
 }
 
 #[cfg(test)]

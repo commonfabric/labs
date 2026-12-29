@@ -1546,7 +1546,7 @@ export const Page = pattern((s: PatternState<{card: InstanceRef<Card>}>) => ({
             let failure = match answer {
                 Ok(Answer { value, .. }) => value.reason().map(|_| value.label),
                 Err(failed) => {
-                    assert_eq!(failed.refusal, Refusal::Unavailable);
+                    assert_eq!(failed.refusal, Refusal::Handler);
                     failed.label.unwrap()
                 }
             };

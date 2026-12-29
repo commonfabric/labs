@@ -488,7 +488,7 @@ impl Binding<'_> {
                 policy: &world,
             };
             let (fields, mut meta) = match context.project(self, row, viewer, &facts) {
-                Err(Refusal::Unavailable | Refusal::Denied(_)) if self.shape.allow_skip => continue,
+                Err(Refusal::Denied(_)) if self.shape.allow_skip => continue,
                 other => other?,
             };
             for handle in meta

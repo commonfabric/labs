@@ -803,10 +803,8 @@ impl Turn<'_, '_> {
             && (!external || !sink.repeatable)
             && !sink.integrity.iter().any(IntegrityAtom::is_of_one_value)
             && senders.admits(self.dialog.principal, false)
-            && matches!(
-                senders.may_send(sink, self.dialog.principal, &value, now),
-                Ok(commonfabric_core_kernel::Access::Allowed)
-            ))
+            && senders.may_send(sink, self.dialog.principal, &value, now)?
+                == commonfabric_core_kernel::Access::Allowed)
     }
 
     fn enqueue(&mut self, dest: Destination, row: Id, payload: Vec<u8>, class: LabelClassId) {

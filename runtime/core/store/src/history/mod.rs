@@ -76,7 +76,7 @@ pub enum Error {
     /// This build cannot decode a plan that declares the rows of the lineage.
     Undecoded(LineageId),
     WriteDenied(Location),
-    Label(Location, crate::schema::outcome::Reason),
+    Label(Location, Box<crate::schema::outcome::Reason>),
     /// No version that the space installed declares the column.
     Undeclared(Location),
     Floors(Vec<FloorFailure>),

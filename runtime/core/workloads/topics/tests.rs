@@ -175,7 +175,7 @@ fn assert_equivalent(
                 assert_eq!(cursor.fields, expected.cursors[id].fields);
             }
         }
-        (Err(a), Err(b)) => assert_eq!(a, b),
+        (Err(a), Err(b)) => assert_eq!(a, &b.withheld()),
         _ => panic!(
             "View and recomputation diverged: {:?} vs {:?}",
             actual.as_ref().err(),

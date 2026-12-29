@@ -301,6 +301,15 @@ pub(crate) fn event_admitted(
         Ok(result) => require_read(result, clearance, labels),
         Err(error) => {
             Refusal::checked(labels.check_read(clearance, &error.label)?)?;
+            #[cfg(not(target_arch = "wasm32"))]
+            if let Some(reason) = &error.reason {
+                use commonfabric_core_store::schema::outcome::ReasonClass;
+                return Err(match reason.class() {
+                    ReasonClass::Evidence => Refusal::Evidence,
+                    ReasonClass::Handler => Refusal::Handler,
+                    _ => Refusal::Observed(Box::new(reason.clone())),
+                });
+            }
             Err(query_fault(error.fault.clone()))
         }
     }

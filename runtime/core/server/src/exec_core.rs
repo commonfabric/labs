@@ -1740,12 +1740,13 @@ impl BrowserBindings {
                     return finish(Disposition::Undisclosed);
                 }
                 let mut stopped = finish(failure)?;
-                stopped.commit_decision.record_observation(detail.map(
-                    |detail| match &observation {
-                        Some(outer) => commonfabric_core_kernel::join_labels(outer, &detail),
-                        None => detail,
-                    },
-                ));
+                let observed = match (observation, detail) {
+                    (Some(outer), Some(inner)) => {
+                        Some(commonfabric_core_kernel::join_labels(&outer, &inner))
+                    }
+                    (outer, inner) => outer.or(inner),
+                };
+                stopped.commit_decision.record_observation(observed);
                 return Ok(stopped);
             }
             Err(error) if error.is::<binding::Error>() => return Err(error),

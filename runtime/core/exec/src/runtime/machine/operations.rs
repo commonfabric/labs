@@ -1325,7 +1325,13 @@ impl Machine<'_, '_, '_> {
                         .world
                         .context
                         .get(value)
-                        .ok_or_else(Failure::policy_unavailable)?
+                        .ok_or_else(|| {
+                            if *value == ContextValue::SessionKey {
+                                Failure::evidence()
+                            } else {
+                                Failure::policy_unavailable()
+                            }
+                        })?
                         .clone();
                     if *value == ContextValue::Owner {
                         self.use_read_label(&datum.label)?;

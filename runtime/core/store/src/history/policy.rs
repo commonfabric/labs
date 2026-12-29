@@ -456,7 +456,7 @@ impl Policy {
                 {
                     return Err(Error::Label(
                         location,
-                        crate::schema::outcome::Reason::label(denied, None),
+                        Box::new(crate::schema::outcome::Reason::label(denied, None)),
                     ));
                 }
             }
