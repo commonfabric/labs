@@ -2946,22 +2946,6 @@ impl Bindings for BrowserBindings {
         }
         Ok(delivery)
     }
-    fn may_receive_plan(&self, actor: ActingSession, hash: PlanHash) -> bool {
-        if !self.roots.can_read(actor) {
-            return false;
-        }
-        let Some(peer) = self.peers.get(&actor.id).filter(|peer| peer.actor == actor) else {
-            return false;
-        };
-        let roots = peer.demand.values().flat_map(|d| {
-            std::iter::once(d.subscription.plan)
-                .chain(d.children.iter().chain(d.applied.values()).copied())
-        });
-        self.assets
-            .delivery_hashes(roots)
-            .is_ok_and(|plans| plans.contains(&hash))
-    }
-
     fn preinstall(&mut self, store: &Store) -> HostResult<()> {
         self.preflight(store)
     }
@@ -3903,11 +3887,6 @@ pub trait Bindings {
     fn source_changed(&mut self, _read: CoreRead, _id: SessionId) -> HostResult<BatchDelivery> {
         Ok(Default::default())
     }
-    /// Checks the session's live subscriptions, including cached dependencies.
-    fn may_receive_plan(&self, _actor: ActingSession, _hash: PlanHash) -> bool {
-        false
-    }
-
     fn text_sites(&self) -> text::Sites {
         Default::default()
     }
@@ -4601,10 +4580,6 @@ impl<B: Bindings> SpaceCore for ExecSpaceCore<B> {
         if let Some(image) = &self.image {
             self.bindings.publish(image.sequenced());
         }
-    }
-
-    fn may_receive_plan(&self, actor: ActingSession, hash: PlanHash) -> bool {
-        self.bindings.may_receive_plan(actor, hash)
     }
 
     fn open(&mut self, store: &mut Store) -> HostResult<()> {

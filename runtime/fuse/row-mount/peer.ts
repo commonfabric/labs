@@ -39,14 +39,26 @@ type Code =
   | "EFBIG"
   | "ENOTSUP";
 
-/** POSIX failure with the corresponding wire outcome when one arrived. */
+/**
+ * POSIX failure with the corresponding wire outcome when one arrived. Its
+ * message is the reason the server gave, or the code when there is none.
+ */
 export class MountError extends Error {
   readonly #code: Code;
   readonly #outcome?: EventOutcome;
-  constructor(code: Code, outcome?: EventOutcome) {
-    super(code);
+  readonly #retryAt: number;
+
+  /** `retryAt` is the time before which no new session may be opened. */
+  constructor(
+    code: Code,
+    outcome?: EventOutcome,
+    reason: string = code,
+    retryAt = 0,
+  ) {
+    super(reason);
     this.#code = code;
     this.#outcome = outcome;
+    this.#retryAt = retryAt;
   }
   /** Symbolic errno, independent of the host's numbering. */
   get code() {
@@ -55,6 +67,10 @@ export class MountError extends Error {
   /** The server's disposition or admission response. */
   get outcome() {
     return this.#outcome;
+  }
+  /** When a new session may be opened, in milliseconds since the epoch. */
+  get retryAt() {
+    return this.#retryAt;
   }
 }
 
@@ -92,9 +108,10 @@ export interface RowPeer {
   ): Promise<Bytes>;
 
   send(bytes: Bytes): void;
+  /** `close` receives the reason when the server gave one. */
   listen(
     deliver: (bytes: Bytes) => void,
-    close: () => void,
+    close: (error?: MountError) => void,
     consumed?: (seq: bigint) => void,
   ): void;
   close(): void;
@@ -132,16 +149,24 @@ export class MountSession {
           this.close(new MountError("EIO"));
         }
       },
-      () => this.close(),
+      (error) => this.close(error),
       (seq) => {
         if (seq !== ++this.#seq) this.close(new MountError("EIO"));
       },
     );
   }
 
-  /** Only transport loss permits an automatic reconnect. */
+  /**
+   * Whether the session ended in a way that a new one can repair: a lost
+   * connection, or an end for which the server lets a client connect again.
+   */
   get disconnected() {
     return this.#error?.code === "EAGAIN";
+  }
+
+  /** Whether the server stated a time to wait that has not passed yet. */
+  get early() {
+    return this.#error !== undefined && Date.now() < this.#error.retryAt;
   }
 
   /** Fences all cached views as soon as the session ends. */
@@ -277,6 +302,11 @@ export class MountSession {
     this.#streams.clear();
     this.#lost();
     this.#peer.close();
+  }
+
+  /** Records why the session that was to replace this one was not opened. */
+  refuse(error: MountError) {
+    if (this.disconnected) this.#error = error;
   }
 
   #request(id: number, bytes: Bytes) {

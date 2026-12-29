@@ -59,7 +59,7 @@ source commands and `init`, `serve`, `dev` and `home setup`.
 | Call a verb | CALL-1, CALL-2, CALL-5, CALL-6 | The command reads the verb's types from `described` and sends one `event` with a client event identifier, and a message that fails a check is rejected and leaves no record. |
 | Find an outcome after a lost response | CALL-10, CALL-18, CALL-20 | The command writes the message to a journal before it sends, and sends it again or sends `outcome` from any session of the same principal. |
 | Report every class of result | CALL-14, CALL-16, CALL-17, LIFE-75 | The exit status tells a committed outcome, each class of refusal, an undisclosed outcome, and an unsettled event apart, and a withheld result is printed as withheld. |
-| Check, save, and fetch a pattern's source | LIFE-53, LIFE-54, LIFE-64, LIFE-66, LIFE-67, LIFE-72 | A `save` carries the bundle, a condition on the lineage's revision, and a client event identifier, a `save` with `check` writes nothing, and an owner's `source` request returns the bundle. |
+| Check, save, and fetch a pattern's source | LIFE-53, LIFE-54, LIFE-64, LIFE-66, LIFE-67, LIFE-72 | A `save` carries the bundle, a condition on the lineage's revision, and a client event identifier, a `save` with `check` writes nothing, and `source` returns the bundle under LABEL-96. |
 | Test a pattern | LIFE-78, LIFE-79, LIFE-80, LIFE-81, LIFE-82 | The command compiles a test file written in the pattern language and runs its steps in its own process, as principals it makes, by sends to verbs and by activations of rendered controls, with no server process and no browser. |
 | Make, bind, and remove an instance | LIFE-69, XSPACE-37 | `instantiate`, `bind`, `remove`, and `forget` are verbs of the space instance, and a binding is checked against the export's contract when it is made. |
 | Rehearse a change and read an earlier state | LIFE-16, LIFE-68, LIFE-69, LIFE-70 | An owner reads durable positions from `history`, makes a branch at one, reads or saves on the branch, and merges or discards it. |
@@ -119,7 +119,7 @@ outcome arrives, and a refusal or a fault is a failure of the write
 | Call a verb by writing a file | CALL-1, CALL-2, CALL-8 | The write is one `event` with a client event identifier, and it settles once. |
 | Return from a write only after the outcome | LIFE-73, CALL-9, CALL-14 | The outcome arrives after it is durable, and the mount maps each class of refusal to an error of the write. |
 | Find the outcome of an interrupted write | CALL-10, CALL-18 | The mount keeps the message until it settles and sends it again or sends `outcome`. |
-| Read and replace a pattern's source as files | LIFE-54, LIFE-64, LIFE-72 | An owner's `source` request returns the bundle, and a write is a `save` with a condition on the revision the mount read. |
+| Read and replace a pattern's source as files | LIFE-54, LIFE-64, LIFE-72 | A `source` request returns the bundle under LABEL-96, and a write is a `save` with a condition on the revision the mount read. |
 | Show labels as attributes of files | CLIENT-20, READ-8 | Each row the mount is sent carries its label identifiers and their dictionary, and `described` states each field's declared label derivation. |
 | Bound what the mount is sent | IDENT-17, CONN-8 | The mount states a bound on reads when it opens its session, and the server sends nothing above it. |
 | Give an agent's sandbox a view of a space | IDENT-14, IDENT-17 | A mount opened under a delegation shows what the delegation's scope and bound on reads admit. |

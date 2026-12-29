@@ -158,8 +158,10 @@ export type EndSession =
  * Whether a session ended for a reason that this client does not know, and the
  * server states when to connect again (CONN-27).
  */
-export function invitesBack({ reason, retryAfterMs }: EndSession) {
-  return reason === "unknown" && retryAfterMs !== undefined;
+export function invitesBack(
+  end: EndSession,
+): end is EndSession & { retryAfterMs: number } {
+  return end.reason === "unknown" && end.retryAfterMs !== undefined;
 }
 
 /** Complete set of handshake and session maintenance messages. */

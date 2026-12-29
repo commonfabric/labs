@@ -319,6 +319,7 @@ impl Client {
         }
         let bytes = ClientMessage::Event(event).encode_scoped(self.branch)?;
         let first = Box::pin(self.submit_once(
+            outage,
             id,
             &t.address,
             &t.export.name,

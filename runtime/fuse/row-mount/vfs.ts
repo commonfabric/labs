@@ -460,12 +460,16 @@ export class RowMountVfs {
   }
 
   async #ensureConnected() {
-    if (!this.#session.disconnected || !this.#options.reopen || this.#closed) {
-      return;
-    }
+    if (
+      !this.#session.disconnected || this.#session.early ||
+      !this.#options.reopen || this.#closed
+    ) return;
     this.#opening ??= this.#options.reopen().then((peer) =>
       this.reconnect(peer)
-    ).finally(() => {
+    ).catch((error) => {
+      if (error instanceof MountError) this.#session.refuse(error);
+      throw error;
+    }).finally(() => {
       this.#opening = undefined;
     });
     await this.#opening;

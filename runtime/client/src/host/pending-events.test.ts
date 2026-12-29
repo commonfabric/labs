@@ -164,6 +164,52 @@ describe("pending-events", () => {
     expect(again()).toEqual(events().map((e) => e.clientEventId));
   });
 
+  for (const known of [true, false]) {
+    it(
+      (known ? "gives up" : "leaves to the server") +
+        " a later event whose dependency is refused after an " +
+        (known ? "answer that says busy" : "unknown answer (T-CONN-19)"),
+      () => {
+        const queue = new PendingEvents();
+        const [first] = events();
+        const clientEventId = first.clientEventId;
+        const later = {
+          ...first,
+          clientEventId: "09",
+          dependencies: [clientEventId],
+        };
+        queue.add(1, first);
+        queue.add(1, later);
+        const wire: EventMessage[] = [];
+        const flush = () =>
+          queue.flush(2, new Map(), (bytes) => {
+            const message = decodeClientMessage(bytes);
+            if (message.kind === "event") wire.push(message);
+            return true;
+          });
+        flush();
+        queue.settle([
+          known
+            ? { kind: "busy", clientEventId, retryAfterMs: 0 }
+            : { kind: "unknown", clientEventId },
+        ], 1);
+
+        queue.disconnect([]);
+        queue.nextSession();
+        queue.resend();
+        queue.settle([{
+          kind: "rejected",
+          clientEventId,
+          reason: { class: "unavailable" },
+        }], 1);
+        wire.length = 0;
+        flush();
+        // The server still learns what the event depends on.
+        expect(wire).toEqual(known ? [] : [later]);
+      },
+    );
+  }
+
   it("keeps an event with an unknown answer in the journal (T-CONN-19)", async () => {
     const disk = storage();
     const open = () => new PendingEventsStore("server", "actor", "tab", disk);

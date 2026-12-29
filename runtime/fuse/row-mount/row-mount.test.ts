@@ -204,7 +204,7 @@ function setup(
     return list;
   };
   let seq = 0n;
-  let send: (bytes: Bytes) => void, close: () => void;
+  let send: (bytes: Bytes) => void, close: (error?: MountError) => void;
   const subscriptions = new Map<number, SubscribeMessage>();
   const sent = Promise.withResolvers<EventMessage>();
   const invalidated: string[] = [];
@@ -497,6 +497,7 @@ function setup(
       }));
     },
     invalidated,
+    end: (error: MountError) => close(error),
   };
 }
 const committed: EventOutcome = {
@@ -1017,6 +1018,33 @@ describe("RowMountVfs", () => {
     replacement.settle(committed);
     expect(await write).toBe(input.length);
     expect(mount.unsettled).toEqual([]);
+  });
+
+  it("keeps an unsettled write in its journal for the next mount when the session ends for good", async () => {
+    const journalDirectory = await Deno.makeTempDir();
+    try {
+      let reopened = 0;
+      const { mount, sent, end } = setup("owner", () => {
+        reopened++;
+        return Promise.reject(new MountError("EAGAIN"));
+      }, { journalDirectory });
+      const write = mount.write(verb, '{"title":"kept"}');
+      const { clientEventId } = await sent;
+      end(new MountError("EACCES", undefined, "authority"));
+      await expect(write).rejects.toMatchObject({ code: "EACCES" });
+      await expect(mount.retry(clientEventId)).rejects.toThrow("authority");
+      expect(reopened).toBe(0);
+      expect(mount.unsettled).toEqual([clientEventId]);
+      mount.close();
+
+      const next = setup("owner", undefined, { journalDirectory });
+      expect(next.mount.unsettled).toEqual([clientEventId]);
+      await next.mount.recover();
+      expect(next.queries).toEqual([clientEventId]);
+      expect(next.mount.unsettled).toEqual([]);
+    } finally {
+      await Deno.remove(journalDirectory, { recursive: true });
+    }
   });
 
   it("handles links, refused verbs and chunked source writes through FUSE callbacks", async () => {
