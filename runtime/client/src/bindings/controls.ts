@@ -3,6 +3,11 @@
 import { isPlainObject } from "@commonfabric/js-values/types";
 import { forwardActivation } from "@commonfabric/ui-handles";
 
+import {
+  type AccessFace,
+  accessStyle,
+  drawAccess,
+} from "../../../ui/src/v2/components/access.ts";
 import { parseAddressStrict, readRowPath, rowPath } from "../address/mod.ts";
 import { didFromDigest, parseDid } from "@commonfabric/identity/peer";
 import { bindLinkPress } from "../render/links.ts";
@@ -77,6 +82,7 @@ function linkTarget(value: unknown, spaceName: string, page: URL) {
 
 /** The tags registered here: each has its class in `registerRowControls`. */
 const ROW_CONTROLS = [
+  "cf-access",
   "cf-submit-input",
   "cf-copy-button",
   "cf-profile-badge",
@@ -341,6 +347,127 @@ export function registerRowControls() {
     /** Attributes that change the button or its accessible name. */
     static get observedAttributes() {
       return ["text", "disabled", "label", "icon-only", "icononly", "size"];
+    }
+  }
+
+  /** A disclosure whose names come only from the viewer's host. */
+  class Access extends Control {
+    readonly #fields = new Map<string, unknown>();
+    #space?: string;
+    #face?: AccessFace;
+    #stop?: () => void;
+    #generation = 0;
+
+    constructor() {
+      super(accessStyle);
+    }
+
+    /** The compiler projects each part into a separate reviewed hole. */
+    set accessAct(value: unknown) {
+      this.#set("accessAct", value);
+    }
+    set accessSubject(value: unknown) {
+      this.#set("accessSubject", value);
+    }
+    set accessSpace(value: unknown) {
+      this.#set("accessSpace", value);
+    }
+    set accessRole(value: unknown) {
+      this.#set("accessRole", value);
+    }
+    set accessUntil(value: unknown) {
+      this.#set("accessUntil", value);
+    }
+    set accessLimit(value: unknown) {
+      this.#set("accessLimit", value);
+    }
+    set accessMembers(value: unknown) {
+      this.#set("accessMembers", value);
+    }
+
+    override connectedCallback() {
+      this.#follow();
+    }
+
+    disconnectedCallback() {
+      this.#generation++;
+      this.#stop?.();
+    }
+
+    #set(name: string, value: unknown) {
+      // A union supplies false for the fields its current act lacks.
+      if (value === undefined || value === false) {
+        if (!this.#fields.delete(name)) return;
+      } else {
+        if (this.#fields.get(name) === value) return;
+        this.#fields.set(name, value);
+      }
+      if (!this.isConnected) return;
+      if (name === "accessSubject" || name === "accessSpace") this.#follow();
+      else this.render();
+    }
+
+    /** Discard late answers after the template replaces either reference. */
+    #follow() {
+      this.#stop?.();
+      const generation = ++this.#generation;
+      this.#stop = undefined;
+      this.#face = undefined;
+      this.#space = undefined;
+      const people = peopleFor(this);
+      const subject = this.#fields.get("accessSubject");
+      const space = this.#fields.get("accessSpace");
+      if (typeof subject === "string" && parseDid(subject)) {
+        const reference = { principal: subject };
+        const show = (answer: PersonAnswer) => {
+          if (generation !== this.#generation) return;
+          const known = answer.state === "yours" ||
+            (answer.state === "proved" &&
+              (!answer.principal || answer.principal === subject));
+          const shown = face(
+            reference,
+            known
+              ? {
+                ...answer,
+                name: answer.yourName?.trim() || answer.name,
+              }
+              : notInYourPeople,
+          );
+          this.#face = {
+            ...shown,
+            name: known ? shown.name : "",
+            unfamiliar: known && answer.state === "proved" && !answer.inPeople,
+          };
+          this.render();
+        };
+        if (people) this.#stop = people.watch(reference, show);
+        else show(notInYourPeople);
+      }
+      if (typeof space === "string" && parseDid(space)) {
+        const show = (name?: string) => {
+          if (generation !== this.#generation) return;
+          this.#space = name?.trim();
+          this.render();
+        };
+        if (people) {
+          const stopFace = this.#stop;
+          const stopSpace = people.watchSpace(space, show);
+          this.#stop = () => {
+            stopFace?.();
+            stopSpace();
+          };
+        } else show();
+      }
+      this.render();
+    }
+
+    /** Replacing the display invalidates a press even if a name changes back. */
+    override render() {
+      const next = drawAccess(this.#fields, this.#space, this.#face);
+      const previous = this.shadowRoot!.querySelector("article");
+      if (previous?.isEqualNode(next)) return;
+      previous?.remove();
+      this.shadowRoot!.append(next);
     }
   }
 
@@ -1149,6 +1276,7 @@ export function registerRowControls() {
     typeof ROW_CONTROLS[number],
     CustomElementConstructor
   > = {
+    "cf-access": Access,
     "cf-submit-input": SubmitInput,
     "cf-copy-button": CopyButton,
     "cf-profile-badge": ProfileBadge,

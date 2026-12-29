@@ -1339,12 +1339,23 @@ describe("a press on a reviewed control", () => {
     expect(f.refusals).toEqual([]);
   });
 
-  it("is refused after a first one whose failure has no message", async () => {
+  it("keeps the server fault of the first press", async () => {
     await using f = await page([1]);
     await f.press();
     await f.press();
     f.deliver({ 1: "$20" }, [
       { kind: "fault", clientEventId: eventId(1), generation: 1n },
+    ]);
+    expect(f.sent).toHaveLength(1);
+    expect(f.refusals).toEqual([]);
+  });
+
+  it("is refused when the server did not disclose the first outcome", async () => {
+    await using f = await page([1]);
+    await f.press();
+    await f.press();
+    f.deliver({ 1: "$20" }, [
+      { kind: "undisclosed", clientEventId: eventId(1), generation: 1n },
     ]);
     expect(f.sent).toHaveLength(1);
     expect(f.refusals).toHaveLength(1);

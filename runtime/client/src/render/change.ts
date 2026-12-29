@@ -95,11 +95,13 @@ export type Change =
   }
   | {
     readonly kind: "Refused";
-    /** The affected view when the core withholds its drawing. */
-    readonly subId?: number;
     readonly event: unknown;
     readonly reason: Reason;
   }
+  /** The core withheld the view until it can draw it again. */
+  | { readonly kind: "ViewRefused"; readonly subId: number }
+  /** The subscription ended. The host reports the server's reason. */
+  | { readonly kind: "Ended"; readonly subId: number }
   /** An event was saved, but the page does not know what it changed in the tab. */
   | { readonly kind: "Unreturned"; readonly event: string }
   /** The batch paints the new baseline of a view that the page already showed. */
@@ -116,6 +118,9 @@ export type EventValue =
 
 /** The declared handles and payload of one template event. */
 export interface RenderEvent {
+  /** Name of the control for the local list of unsaved actions. */
+  readonly controlName?: string;
+
   /** The subscription that drew this binding. */
   readonly subId: number;
 

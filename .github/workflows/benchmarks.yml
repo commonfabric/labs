@@ -106,6 +106,18 @@ jobs:
             tasks/add-topics-engine-benchmarks.ts \
             "$RUNNER_TEMP/topics-figures.jsonl" bench-results/results.json
 
+      # How the information-flow check of a write grows with the number of
+      # different labels among the rows that the write reads.
+      - name: 🏋️ Time the information-flow check
+        timeout-minutes: 15
+        run: |
+          cargo run --manifest-path runtime/core/Cargo.toml --release --locked \
+            -p commonfabric-core-workloads --example gate-a -- labels \
+            > "$RUNNER_TEMP/labels.jsonl"
+          deno run --allow-read --allow-write \
+            tasks/add-label-check-benchmarks.ts \
+            "$RUNNER_TEMP/labels.jsonl" bench-results/results.json
+
       # What a pattern's author waits for, with release builds of cf, its server
       # and the compiler. The Topics page below uses the same builds.
       - name: 🏋️ Time compiling and installing patterns
@@ -135,6 +147,15 @@ jobs:
             --shell --history "$RUNNER_TEMP/topics.jsonl"
           deno run --allow-read --allow-write tasks/add-topics-benchmarks.ts \
             "$RUNNER_TEMP/topics.jsonl" bench-results/results.json
+
+      # Opens FabriChat, Lunch Poll and Home in the web shell on the same
+      # connection as the Topics page, with a second page beside each.
+      - name: 🏋️ Time FabriChat, Lunch Poll and Home
+        timeout-minutes: 30
+        run: |
+          deno task bench-apps --iterations 7 --output "$RUNNER_TEMP/apps.json"
+          deno run --allow-read --allow-write tasks/add-app-benchmarks.ts \
+            "$RUNNER_TEMP/apps.json" bench-results/results.json
 
       # Opens pattern pages in the web shell and presses their controls. The times
       # join the report. The counts of rows, bytes and writes are the same on any

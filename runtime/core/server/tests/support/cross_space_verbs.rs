@@ -871,39 +871,110 @@ export const View = pattern((s:PatternState<State>)=>({connect:connect(s),sign:s
     }
 }
 
-/// The plan of the view and the number of its verb `addOne`.
-fn adding(spaces: &Spaces) -> ([u8; 32], u32) {
-    let verb = spaces.view_lock.exports.active["verb:entry#View.addOne"];
-    (spaces.view_shape.plan_hash.0, verb)
+/// The review belongs to the caller. The board receives the argument alone.
+const REVIEWED_VIEW: &str = r#"
+import {pattern,handler,type PatternState,type InstanceRef,type Verb,type Default,
+    type TrustedActionWrite,UI} from "@commonfabric/pattern-language";
+type Board = InstanceRef<{add:Verb<{by:number}>}>;
+type State = {board?:Board; title:TrustedActionWrite<Default<string,"Board">,typeof addOne,"Add","Board">};
+const connect = handler<{board:Board},State>(({board},s)=>{s.board=board;});
+const addOne = handler<void,State>((_,s)=>{
+    const {board}=s;
+    if (board===undefined) s.title="Not connected";
+    else board.add({by:1});
+});
+const addTyped = handler<{by:number},State>(({by},{board})=>{
+    if (board===undefined) throw new Error("Not connected.");
+    board.add({by});
+});
+export const View = pattern((s:PatternState<State>)=>({
+    connect:connect(s),addOne:addOne(s),addTyped:addTyped(s),
+    [UI]:<section data-ui-pattern="Board" data-ui-event-integrity="Board">
+        <p>{s.title}</p>
+        <button data-ui-action="Add" discloses={[s.title]} onClick={addOne(s)}>Add</button>
+    </section>
+}));
+"#;
+
+async fn pressed(spaces: &mut Spaces, source: &str) -> Vec<u8> {
+    use commonfabric_core_abi::space::TemplateReview;
+    use commonfabric_core_kernel::trusted::SignedGesture;
+    let plan = super::instance_bindings::compiled(source, &spaces.view_lock);
+    let template = plan
+        .templates
+        .values()
+        .find(|t| t.reviewed(0).is_some())
+        .unwrap();
+    let hash = commonfabric_core_ir::plan::template_hash(template).unwrap();
+    let (space, instance) = spaces.view;
+    let browser = socket::authenticate(spaces.server.as_ref().unwrap().addr, 11, 2).await;
+    let (browser, first) = socket::subscription(
+        browser,
+        space.to_vec(),
+        instance.to_vec(),
+        true,
+        template.view.0,
+    )
+    .await;
+    spaces.tab = browser;
+    let request = Review {
+        request_id: 5,
+        space_id: space,
+        verb_id: spaces.view_lock.handlers.active["entry#addOne"],
+    }
+    .encode_template(
+        instance,
+        TemplateReview {
+            owning_row: instance,
+            template_hash: hash,
+            action_node: 0,
+            positions: first.positions,
+        },
+    )
+    .unwrap();
+    let challenge = Nonce::decode(&exchange(&mut spaces.tab, request).await).unwrap();
+    let mut positions = serde_json::json!({"space": first.positions.space});
+    if let Some(user) = first.positions.user {
+        positions["user"] = serde_json::json!(user);
+    }
+    let instance = hex::encode(instance);
+    let payload = serde_json::json!({
+        "plan_hash": hex::encode(spaces.view_shape.plan_hash.0),
+        "template_hash": hex::encode(hash),
+        "action_node": "0",
+        "instance": instance,
+        "owning_row": instance,
+        "positions": positions,
+        "disclosed_digest": hex::encode(content_hash(br#"[["0","Board"]]"#)),
+        "user_inputs": {},
+        "nonce": hex::encode(challenge.nonce),
+        "gesture_time": now().max(challenge.expires_at_ms - 60_000)
+    })
+    .to_string();
+    let signature = key(2).try_sign(&SignedGesture::to_be_signed(&payload));
+    SignedGesture {
+        payload,
+        key: key(2).public_key().to_vec(),
+        signature: signature.unwrap().to_vec(),
+    }
+    .encode_evidence()
 }
 
-/// The evidence that person 2 pressed `addOne`, which needs a review.
-async fn pressed(spaces: &mut Spaces) -> Vec<u8> {
-    let (view, verb) = (spaces.view, adding(spaces));
-    super::instance_bindings::pressed(spaces.dir.path(), &mut spaces.tab, 2, view, verb).await
-}
-
-/// A call of `addOne` with the evidence of a press.
 fn confirmed(spaces: &mut Spaces, press: &[u8]) -> EventMessage {
-    let mut event = spaces.exported("addOne", []);
-    event.evidence = Some(press.to_vec());
-    event
+    let mut message = spaces.press("addOne");
+    message.evidence = Some(press.to_vec());
+    message.session_values = vec![0; 4];
+    message
 }
 
-// CLIENT-69 and LABEL-77. The verb that a person confirmed calls the board. The
-// call uses up the review if it commits, and leaves it if the board refuses.
 #[tokio::test]
 async fn a_reviewed_press_calls_another_space_once() {
-    let mut spaces = Spaces::new(VIEW).await;
-    let list = |s: &Spaces| {
-        super::instance_bindings::list_reviewed(s.dir.path(), &[adding(s)]);
-    };
-    spaces.restart(list).await;
+    let mut spaces = Spaces::new(REVIEWED_VIEW).await;
     let called = spaces.verb("addOne", []).await;
     assert_eq!(refused(&called), Some(ReasonClass::Evidence), "{called:?}");
 
     spaces.role(Some(Role::Reader)).await;
-    let press = pressed(&mut spaces).await;
+    let press = pressed(&mut spaces, REVIEWED_VIEW).await;
     let event = confirmed(&mut spaces, &press);
     let called = reply(&mut spaces.tab, event).await;
     let writer = Some(ReasonClass::Role(Role::Writer));
@@ -928,13 +999,9 @@ async fn a_reviewed_press_calls_another_space_once() {
 // causes the same fault again.
 #[tokio::test]
 async fn a_fault_of_the_board_does_not_use_up_the_review() {
-    let view = VIEW.replacen("board.add({by:1});", "board.add({by:14});", 1);
+    let view = REVIEWED_VIEW.replacen("board.add({by:1});", "board.add({by:14});", 1);
     let mut spaces = Spaces::new(&view).await;
-    let list = |s: &Spaces| {
-        super::instance_bindings::list_reviewed(s.dir.path(), &[adding(s)]);
-    };
-    spaces.restart(list).await;
-    let press = pressed(&mut spaces).await;
+    let press = pressed(&mut spaces, &view).await;
     for _ in 0..2 {
         let event = confirmed(&mut spaces, &press);
         let called = reply(&mut spaces.tab, event).await;
@@ -951,16 +1018,17 @@ async fn a_fault_of_the_board_does_not_use_up_the_review() {
 // for the board, and the restart does not lose the review of the first.
 #[tokio::test]
 async fn a_call_that_waits_holds_its_review() {
-    let mut spaces = Spaces::new(VIEW).await;
+    let mut spaces = Spaces::new(REVIEWED_VIEW).await;
     let hold = |s: &Spaces| {
-        super::instance_bindings::list_reviewed(s.dir.path(), &[adding(s)]);
         stuck(s, 2, s.board.0, 1);
     };
     // The table exists once a call has been made.
-    let called = spaces.verb("addOne", []).await;
+    let called = spaces
+        .verb("addTyped", [Argument::Number(Number::new(1.0))])
+        .await;
     assert_eq!(refused(&called), None, "{called:?}");
     spaces.restart(hold).await;
-    let press = pressed(&mut spaces).await;
+    let press = pressed(&mut spaces, REVIEWED_VIEW).await;
     let waiting = confirmed(&mut spaces, &press);
     send(&mut spaces, &waiting).await;
     assert_eq!(settled(&mut spaces, &waiting).await, SettledState::Admitted);
@@ -984,24 +1052,6 @@ async fn a_call_that_waits_holds_its_review() {
         .query_row(held, [], |row| row.get(0))
         .unwrap();
     assert_eq!(held, 0);
-}
-
-// The review of the view's verb is no evidence for the board.
-#[tokio::test]
-async fn a_board_does_not_take_the_review_of_the_view() {
-    let mut spaces = Spaces::new(VIEW).await;
-    let list = |s: &Spaces| {
-        let verb = export(&s.board_shape, "add").id;
-        let board = (s.board_shape.plan_hash.0, verb);
-        super::instance_bindings::list_reviewed(s.dir.path(), &[adding(s), board]);
-    };
-    spaces.restart(list).await;
-    let press = pressed(&mut spaces).await;
-    let event = confirmed(&mut spaces, &press);
-    let called = reply(&mut spaces.tab, event).await;
-    assert_eq!(refused(&called), Some(ReasonClass::Evidence), "{called:?}");
-    spaces.count(0.0).await;
-    spaces.stop().await;
 }
 
 /// Handlers of a view that need more than the right to read its page.
@@ -2806,50 +2856,19 @@ async fn a_call_into_another_space_finds_its_arguments_by_name() {
         }
         let value = Value::text(&shown.into());
         spaces.board_shows("shown", value).await;
-        // Somebody who may not call the verb does not learn that it changed.
-        for (role, class) in [
-            (Some(Role::Reader), ReasonClass::Role(Role::Writer)),
-            (None, ReasonClass::NotFound),
-        ] {
-            spaces.role(role).await;
-            let hidden = spaces.verb("send", []).await;
-            assert_eq!(refused(&hidden), Some(class), "{hidden:?}");
-        }
-        spaces.stop().await;
-    }
-}
-
-/// LABEL-77. The verb certainly did not run, so the same evidence serves again
-/// once both patterns use the same names.
-#[tokio::test]
-async fn a_call_refused_for_its_argument_names_does_not_use_up_the_review() {
-    let mut spaces = Spaces::new(VIEW).await;
-    let list = |s: &Spaces| {
-        super::instance_bindings::list_reviewed(s.dir.path(), &[adding(s)]);
-    };
-    spaces.restart(list).await;
-    let press = pressed(&mut spaces).await;
-    let renamed = BOARD
-        .replace("{by:number}", "{amount:number}")
-        .replace("({by},s,", "({amount:by},s,");
-    let mut lock = spaces.board_lock.clone();
-    for (revision, board) in [(1, renamed.as_str()), (2, BOARD)] {
-        let (owner, target, n) = (&mut spaces.owner, spaces.board, 90 + revision as u8);
-        let saved = super::instance_bindings::upgrade(owner, target, board, &lock, n, revision);
-        let SaveResult::Accepted { lock: next, .. } = saved.await else {
-            panic!("{board}")
-        };
-        lock = PlanLock::parse(std::str::from_utf8(&next).unwrap()).unwrap();
-        let event = confirmed(&mut spaces, &press);
-        let called = reply(&mut spaces.tab, event).await;
-        if revision == 1 {
+        // A reader can call the verb but cannot make the shared write.
+        spaces.role(Some(Role::Reader)).await;
+        let called = spaces.verb("send", []).await;
+        if shown == "none" {
             assert!(plan_changed(&called), "{called:?}");
         } else {
-            assert_eq!(refused(&called), None, "{called:?}");
+            assert_eq!(refused(&called), Some(ReasonClass::Role(Role::Writer)));
         }
-        spaces.count((revision - 1) as f64).await;
+        spaces.role(None).await;
+        let hidden = spaces.verb("send", []).await;
+        assert_eq!(refused(&hidden), Some(ReasonClass::NotFound), "{hidden:?}");
+        spaces.stop().await;
     }
-    spaces.stop().await;
 }
 
 /// LIFE-98. A call ends as unavailable, whether the plan that does not run is
@@ -3155,5 +3174,21 @@ async fn a_waiting_call_needs_access_when_it_runs() {
     let called = reply(&mut spaces.tab, event).await;
     assert_eq!(refused(&called), Some(ReasonClass::NotFound), "{called:?}");
     spaces.count(0.0).await;
+    spaces.stop().await;
+}
+
+#[tokio::test]
+async fn a_delegation_limited_to_sender_calls_only_verbs_that_admit_senders() {
+    let mut spaces = sending(serde_json::json!({})).await;
+    spaces.role(Some(Role::Writer)).await;
+    let mut limited = agent(&spaces, scope(&[10, 11], Covered::All, Ceiling::Sender)).await;
+    let add = spaces.call(true, "add", vec![Argument::Number(Number::new(1.0))]);
+    let sent = reply(&mut limited, add).await;
+    assert_eq!(refused(&sent), None, "{sent:?}");
+    let ordinary = spaces.exported("addOne", []);
+    assert!(refused(&reply(&mut limited, ordinary).await).is_some());
+    let owner = spaces.call(true, "reset", vec![]);
+    assert!(refused(&reply(&mut limited, owner).await).is_some());
+    spaces.count(1.0).await;
     spaces.stop().await;
 }

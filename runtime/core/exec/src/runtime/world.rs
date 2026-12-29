@@ -353,6 +353,15 @@ impl World {
                     .all(|field| crate::cfc::readable(field, display, labels) == Ok(true))
         })
     }
+
+    /// Whether the reader does not get some member of another instance.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn lacks_member(&self) -> bool {
+        let mut members = self.member_unavailable.values();
+        let mut queries = self.member_queries.values().flat_map(PlanTable::values);
+        members.any(|status| !matches!(*status.value, crate::Value::Bool(false)))
+            || queries.any(Result::is_err)
+    }
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -478,6 +487,9 @@ pub enum ArraySource {
 /// Authenticated inputs shared by function calls in one event.
 #[derive(Clone, Default)]
 pub struct World {
+    /// On a page, the stored lists delivered in full for handler predictions.
+    /// The server reads its own snapshot.
+    pub prediction_lists: Option<Rc<PlanKeys<RelationId>>>,
     pub issue_instance: Option<Id>,
     /// Set only on a writer's trigger evaluation. A normal read cannot schedule work.
     pub issues: Option<crate::issues::Candidates>,
@@ -517,10 +529,11 @@ pub struct World {
     /// Labeled absence or refusal decisions, independent of the withheld
     /// payload. A member is readable at `false` and refused at `true`. The
     /// reason `Syncing` marks one whose source is still loading or cannot be
-    /// reached.
+    /// reached, and `Error` one that the source failed to supply.
     pub member_unavailable: PlanTable<(Id, InterfaceId, Option<ExportFieldId>), Datum>,
     /// Reader-scoped targets for parameterized queries. The client receives
-    /// the projected result, never a provider's private execution frame.
+    /// the projected result, never a provider's private execution frame. A query
+    /// that the provider does not have gives the reason instead.
     #[cfg(not(target_arch = "wasm32"))]
     pub member_queries: PlanTable<(Id, InterfaceId), crate::eval::member::QuerySources>,
     /// Bind a list input to the same projected value as a direct field read.

@@ -150,7 +150,85 @@ describe("protocol", () => {
     }]);
   });
 
-  it("keeps the class of a reason whose case it does not know", () => {
+  it("reads that a committed event lost a value, and skips an unknown tag", () => {
+    const frame = messages.find((m) => m.kind === "frame")!;
+    const committed = {
+      clientEventId: "62",
+      kind: "committed" as const,
+      generation: 1n,
+      positions: { space: 3n },
+      result: { kind: "withheld" as const },
+      minted: [],
+    };
+    const lost = { ...committed, notKept: { fields: [], others: true } };
+    const encoded = encodeMessage({ ...frame, outcomes: [lost] });
+    const read = () => {
+      const message = decodeServerMessage(encoded);
+      if (message.kind !== "frame") throw new Error("Missing event frame");
+      return message.outcomes;
+    };
+    expect(read()).toEqual([lost]);
+    // One extension without content, then the frame's own extension count.
+    const notice = encoded.length - (1 + 4 + 4);
+    expect(encoded.slice(notice - 4, notice + 5)).toEqual(
+      new Uint8Array([1, 0, 0, 0, 4, 0, 0, 0, 0]),
+    );
+    encoded[notice] = 200;
+    expect(read()).toEqual([committed]);
+  });
+
+  it("reads the names of the lost fields within their limits", () => {
+    const frame = messages.find((m) => m.kind === "frame")!;
+    const reply = (fields: readonly string[], others = false) => ({
+      clientEventId: "62",
+      kind: "committed" as const,
+      generation: 1n,
+      positions: { space: 3n },
+      result: { kind: "withheld" as const },
+      minted: [],
+      notKept: { fields, others },
+    });
+    const write = (fields: readonly string[], others?: boolean) =>
+      encodeMessage({ ...frame, outcomes: [reply(fields, others)] });
+    const eight = Array.from({ length: 8 }, (_, n) => `${n}`);
+    for (
+      const [fields, others] of [
+        [["note"], false],
+        [["ü".repeat(64)], false],
+        [eight, true],
+      ] as const
+    ) {
+      const message = decodeServerMessage(write(fields, others));
+      expect(message.kind === "frame" && message.outcomes)
+        .toEqual([reply(fields, others)]);
+    }
+    for (const fields of [[...eight, "8"], [""], ["ü".repeat(65)]]) {
+      expect(() => write(fields)).toThrow(RangeError);
+    }
+    // Without a name, the notice itself says that something was lost.
+    expect(() => write([], false)).toThrow(TypeError);
+
+    // The bytes before the content end with its tag and its length.
+    const base = encodeMessage({ ...frame, outcomes: [reply(["a"])] });
+    const tail = [0, 1, 0, 0, 0, 1, 0, 0, 0, 97];
+    const at = base.lastIndexOf(97) - tail.length + 1;
+    expect([...base.slice(at, at + tail.length)]).toEqual(tail);
+    const refused: [number, number][] = [
+      [0, 2], // Not a flag.
+      [1, 0], // No name, and bytes after the list.
+      [1, 9], // More names than the limit.
+      [5, 0], // An empty name.
+      [6, 1], // A name that is longer than the content.
+      [9, 255], // Not UTF-8.
+    ];
+    for (const [offset, byte] of refused) {
+      const broken = base.slice();
+      broken[at + offset] = byte;
+      expect(() => decodeServerMessage(broken)).toThrow();
+    }
+  });
+
+  it("keeps a future session or unsupported case but needs a known role", () => {
     const frame = messages.find((m) => m.kind === "frame")!;
     const encode = (reason: Reason) =>
       encodeMessage({
@@ -173,6 +251,22 @@ describe("protocol", () => {
     if (outcome.kind !== "refused") throw new Error("Missing refusal");
     expect(outcome.reason).toEqual({ class: "session" });
     expect(encode(outcome.reason)).toEqual(encoded);
+    for (
+      const reason of [
+        { class: "role", case: "owner" },
+        { class: "unsupported", case: "branch" },
+      ] as const
+    ) {
+      const frame = encode(reason);
+      frame[offset] = 255;
+      const decoded = decodeServerMessage(frame);
+      if (decoded.kind !== "frame") throw new Error("Missing frame");
+      const [refused] = decoded.outcomes;
+      if (refused.kind !== "refused") throw new Error("Missing refusal");
+      expect(refused.reason).toEqual({
+        class: reason.class === "role" ? "unavailable" : "unsupported",
+      });
+    }
   });
 
   it("round-trips every CALL-29 bound with its value", () => {
@@ -753,18 +847,29 @@ describe("browserCoreCodec.decodeChanges", () => {
   it("distinguishes lost text from a refusal of one view", () => {
     const write = new FrameWriter("payload");
     write.u32(0);
-    write.u32(2);
+    write.u32(5);
     write.u8(15);
     write.u8(16);
     write.u32(7);
+    write.u8(17);
+    write.u32(8);
+    write.u8(18);
+    write.identifier("020703");
+    write.u8(8);
+    write.bool(true);
+    write.identifier("ab");
+    write.u8(12);
+    write.blob(Uint8Array.of(0));
     const { changes } = abi.browserCoreCodec.decodeChanges(write.finish());
     expect(changes).toEqual([
       { kind: "Refused", event: undefined, reason: textLost },
+      { kind: "ViewRefused", subId: 7 },
+      { kind: "Ended", subId: 8 },
+      { kind: "Unreturned", event: "020703" },
       {
         kind: "Refused",
-        subId: 7,
-        event: undefined,
-        reason: { class: "policy" },
+        event: "ab",
+        reason: { class: "session", case: "ended" },
       },
     ]);
   });

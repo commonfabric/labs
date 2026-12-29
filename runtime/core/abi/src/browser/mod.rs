@@ -117,9 +117,14 @@ impl Core {
                     Refusal::Refused | Refusal::Missing => {
                         let mut output = Writer::success();
                         let mut batch = commonfabric_core_exec::render::RenderBatch::default();
-                        batch
-                            .changes
-                            .push(commonfabric_core_exec::render::Change::Refused { event: None });
+                        batch.changes.push(Change::Refused {
+                            event: None,
+                            reason: outcome::Reason::new(if error == Refusal::Missing {
+                                outcome::ReasonClass::NotFound
+                            } else {
+                                outcome::ReasonClass::Policy
+                            }),
+                        });
                         render::plain(&mut output, &batch)?;
                         output.byte(0)?;
                         Ok(output)
@@ -455,7 +460,7 @@ impl Core {
                         Response::decode(Some(id.clone()), blob(read)?).ok_or(Error::Encoding)?;
                     let outcome = match response {
                         Response::Busy { .. } => Outcome::Busy,
-                        Response::Rejected { .. } => Outcome::Refused,
+                        Response::Rejected { reason } => Outcome::Refused(reason),
                         Response::Settled(receipt) => match receipt.disposition {
                             Disposition::Committed { minted, .. } => {
                                 allocations = minted
@@ -468,7 +473,7 @@ impl Core {
                                     .collect();
                                 Outcome::Committed
                             }
-                            Disposition::Refused { .. } => Outcome::Refused,
+                            Disposition::Refused { reason } => Outcome::Refused(reason),
                             Disposition::Fault => Outcome::Fault,
                             Disposition::PlanChanged => Outcome::PlanChanged,
                             Disposition::Undisclosed => Outcome::Undisclosed,
@@ -500,10 +505,17 @@ impl Core {
                 let reason = read.byte()?;
                 // Not-found has distinct codes for directory and subscription requests.
                 let busy = reason == 1;
-                if busy {
-                    read.u32()?;
-                } else if reason != 0 && reason != 2 + u8::from(sub != 0) {
-                    return Err(Error::Encoding);
+                match reason {
+                    0 | 5..=7 => {}
+                    1 => {
+                        read.u32()?;
+                    }
+                    4 => {
+                        read.byte()?;
+                        read.u64()?;
+                    }
+                    code if code == 2 + u8::from(sub != 0) => {}
+                    _ => return Err(Error::Encoding),
                 }
                 read.finish_message()?;
                 self.browser
@@ -2125,8 +2137,62 @@ mod tests {
         );
     }
 
+    fn refused_request(sub: u32, reason: u8, detail: &[u8]) -> Vec<u8> {
+        let mut request = b"CRAB\x01\x06".to_vec();
+        request.extend((21 + detail.len() as u32).to_le_bytes());
+        request.extend(1u64.to_le_bytes());
+        request.extend(sub.to_le_bytes());
+        request.extend(1u32.to_le_bytes());
+        request.push(reason);
+        request.extend(detail);
+        request.extend([0; 4]);
+        request
+    }
+
+    /// A mounted view can be refused at a limit, or for a plan that the server
+    /// cannot run. The host says which.
     #[test]
-    fn accepts_a_row_client_refusal_and_releases_once() {
+    fn accepts_each_refusal_reason() {
+        let limit = [1, 0, 0, 0, 1, 0, 0, 0, 0];
+        let retry = 250u32.to_le_bytes();
+        for (sub, reason, detail) in [
+            (7, 0, &[][..]),
+            (7, 1, &retry),
+            (0, 2, &[]),
+            (7, 3, &[]),
+            (7, 4, &limit),
+            (7, 5, &[]),
+            (7, 6, &[]),
+            (7, 7, &[]),
+        ] {
+            let reply = Core::default().deliver(&refused_request(sub, reason, detail));
+            assert_eq!(reply, b"CRAB\x01\0\x01\0\0\0\0\0\0\0\0\0\0\0");
+        }
+    }
+
+    #[test]
+    fn a_malformed_refusal_leaves_the_delivery_number_free() {
+        let mut core = Core::default();
+        // A busy reply carries its delay. A limit carries its kind and value.
+        // The two missing-target codes belong to different requests.
+        for (sub, code, detail) in [
+            (7, 1, &[0; 3][..]),
+            (7, 2, &[]),
+            (0, 3, &[]),
+            (7, 4, &[0; 8]),
+            (7, 8, &[]),
+        ] {
+            let reply = core.deliver(&refused_request(sub, code, detail));
+            assert_eq!(reply[5], 1, "subscription {sub}, reason {code}");
+        }
+        let mut missing = refused_request(7, 5, &[]);
+        missing[22..26].fill(0);
+        assert_eq!(core.deliver(&missing)[5], 1);
+        assert_eq!(core.deliver(&refused_request(7, 5, &[]))[5], 0);
+    }
+
+    #[test]
+    fn a_refused_subscription_ends_once_with_its_id() {
         let mut core = Core::default();
         let request = [
             0x43, 0x52, 0x41, 0x42, 1, 6, 21, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 7, 0, 0, 0, 1, 0, 0,
@@ -2139,7 +2205,7 @@ mod tests {
         let tick = b"CRAB\x01\0\0\0\0\0\0\0\0";
         assert_eq!(
             core.tick(tick),
-            b"CRAB\x01\0\0\0\0\0\x01\0\0\0\x08\0\xff\xff\xff\xff\xff\xff\xff\xff\0\0\0\0"
+            b"CRAB\x01\0\0\0\0\0\x01\0\0\0\x11\x07\0\0\0\xff\xff\xff\xff\xff\xff\xff\xff\0\0\0\0"
         );
         assert_eq!(core.deliver(&request)[5], 1);
         assert_eq!(

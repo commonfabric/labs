@@ -446,6 +446,7 @@ impl Trees {
                     | Change::ListReason { list, .. }
                     | Change::Rekey { list, .. } => id(explicit(&mut list.instance))?,
                     Change::Refused { .. }
+                    | Change::Ended { .. }
                     | Change::Unreturned { .. }
                     | Change::ViewRefused { .. }
                     | Change::Baseline
@@ -577,7 +578,11 @@ impl<'a> Library<'a> {
             if hash == request.plan {
                 continue;
             }
-            let mut world = World::default();
+            // A member's finished view supplies no complete list.
+            let mut world = World {
+                prediction_lists: Some(Default::default()),
+                ..World::default()
+            };
             let mut evidence = policy.clone();
             evidence
                 .bindings

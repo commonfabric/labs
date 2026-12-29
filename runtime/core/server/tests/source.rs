@@ -388,6 +388,7 @@ fn assert_install_receipt(store: &Store, outcome: &call::Outcome) {
             assert_eq!(
                 *outcome,
                 call::Outcome {
+                    not_kept: vec![],
                     observation: None,
                     event: None,
                     request: None,
@@ -1475,37 +1476,30 @@ async fn survey(survey: Survey) {
         plan_hash: hash.0,
     };
     let mut unsubscribed = authenticate(addr, 7, 2).await;
+    let expected = |seq| SourceMessage::SourceReply {
+        seq,
+        request_id: 27,
+        plan_hash: hash.0,
+        result: SourceResult::Found {
+            bundle_hash: manifest.bundle_hash,
+            bundle: crab::SourceBundle {
+                entry: request.entry.clone(),
+                modules: request.modules.clone(),
+                lock: Some(files.lock.clone()),
+            },
+            compiler_version: manifest.compiler_version.clone(),
+            declaration: Some(crab::Declaration {
+                module: stored.entry.clone(),
+                export: stored.export.clone(),
+            }),
+            debug: Some(compiled.debug_frame.clone()),
+        },
+    };
     assert_eq!(
         exchange(&mut unsubscribed, fetch.clone()).await,
-        SourceMessage::SourceReply {
-            seq: 1,
-            request_id: 27,
-            plan_hash: hash.0,
-            result: SourceResult::Refused,
-        }
+        expected(1)
     );
-    assert_eq!(
-        exchange(&mut viewer, fetch).await,
-        SourceMessage::SourceReply {
-            seq: first.seq + 1,
-            request_id: 27,
-            plan_hash: hash.0,
-            result: SourceResult::Found {
-                bundle_hash: manifest.bundle_hash,
-                bundle: crab::SourceBundle {
-                    entry: request.entry,
-                    modules: request.modules,
-                    lock: Some(files.lock),
-                },
-                compiler_version: manifest.compiler_version,
-                declaration: Some(crab::Declaration {
-                    module: stored.entry.clone(),
-                    export: stored.export.clone()
-                }),
-                debug: Some(compiled.debug_frame.clone()),
-            }
-        }
-    );
+    assert_eq!(exchange(&mut viewer, fetch).await, expected(first.seq + 1));
     // A fresh connection starts the browser delivery sequence at one.
     let (mut session, initial) = connect_view(addr, 7, hash, 1, true, ui).await;
     assert_plan(&initial, &compiled);

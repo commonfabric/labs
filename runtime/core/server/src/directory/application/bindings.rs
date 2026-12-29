@@ -1106,12 +1106,14 @@ impl Destinations {
         Some(addresses)
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn release(
         &mut self,
         live: &Live,
         peer: &Peer,
         installed: &InstancePlan,
         policy: &BrowserPolicy,
+        position: &commonfabric_core_store::image::Positions,
         image: &mut views::Image,
         dependencies: &mut BTreeSet<[u8; 32]>,
     ) -> Option<()> {
@@ -1129,11 +1131,6 @@ impl Destinations {
             live.release_links(peer, plan, image, dependencies);
             return Some(());
         }
-        let position = live
-            .reader
-            .borrow_mut()
-            .read(|s| s.image_positions())
-            .ok()?;
         let authority = Authority {
             peer: peer.id,
             generation: position.generation,
@@ -1564,6 +1561,7 @@ impl Subscription {
                 peer,
                 installed,
                 policy,
+                &projection.head,
                 &mut image,
                 dependencies,
             )?;

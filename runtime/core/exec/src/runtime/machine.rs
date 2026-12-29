@@ -169,6 +169,8 @@ impl Slot {
             datum: datum.clone(),
             index: None,
             capacity: 0,
+            deepest: None,
+            depth: Default::default(),
             rows: Some(rows),
         };
         Self::alias(datum, Rc::new(RefCell::new(local)))
@@ -331,11 +333,12 @@ impl InputFuel {
         paid
     }
 
-    /// The work of reading a text: the walk before the operation, and one unit
-    /// for each UTF-16 code unit.
+    /// The work of reading a text or bytes: the walk before the operation, and
+    /// one unit for each UTF-16 code unit or byte.
     fn reading(value: &Value) -> u64 {
         let (bytes, units) = match value {
             Value::Text(text) => (text.index_key().len(), text.units()),
+            Value::Bytes(bytes) => (bytes.0.len(), bytes.0.len()),
             Value::Opaque(item) => (
                 item.0.len(),
                 std::str::from_utf8(&item.0).map_or(0, |text| text.encode_utf16().count()),
@@ -872,6 +875,41 @@ impl<'p> Machine<'p, '_, '_> {
         try_map(ids, |&id| self.arg(frame, id))
     }
 
+    /// The operand `id` as a new part of a container.
+    fn part(&mut self, frame: &Frame<'_>, id: ValueId) -> Step<Datum> {
+        let value = self.arg(frame, id)?;
+        self.held(value)
+    }
+
+    /// Keep the evidence for the depth check without keeping a second owner of
+    /// the array. A second owner would make the next append copy every entry.
+    /// Reading the array itself goes through the alias.
+    fn held(&mut self, mut value: Datum) -> Step<Datum> {
+        if let Some(cell) = value.alias.as_ref().and_then(std::rc::Weak::upgrade)
+            && matches!(*value.value, Value::Array(_))
+        {
+            // Budget for one array with one element, even when it can share.
+            // How often the deepest element changes must not decide the cost.
+            self.allocate(192)?;
+            let local = cell.borrow();
+            value.value = local
+                .depth
+                .get_or_init(|| {
+                    thread_local!(static EMPTY: Rc<Value> = Rc::new(Value::Array(Vec::new())));
+                    match &local.deepest {
+                        Some(child) => Rc::new(Value::Array(vec![child.clone()])),
+                        None => EMPTY.with(Rc::clone),
+                    }
+                })
+                .clone();
+        }
+        Ok(value)
+    }
+
+    fn parts(&mut self, frame: &Frame<'_>, ids: &[ValueId]) -> Step<Vec<Datum>> {
+        try_map(ids, |&id| self.part(frame, id))
+    }
+
     /// Reads values that the operation only puts into a new container. The label
     /// of each stays on it. It does not say how many there are, or where they
     /// are (LABEL-117).
@@ -966,11 +1004,11 @@ impl<'p> Machine<'p, '_, '_> {
         Ok(())
     }
 
-    /// Lets an event pay for reading the text that it carries. Returns what the
-    /// text could still pay.
-    fn parses(&mut self, text: &Datum) -> u64 {
-        let allowed = self.input.allowed(text);
-        let paid = self.input.spend(text, InputFuel::reading(&text.value));
+    /// Lets an event pay for reading the text or bytes that it carries.
+    /// Returns the unused allowance for that input.
+    fn parses(&mut self, input: &Datum) -> u64 {
+        let allowed = self.input.allowed(input);
+        let paid = self.input.spend(input, InputFuel::reading(&input.value));
         self.fuel = Fuel::new(self.fuel.remaining().saturating_add(paid));
         allowed - paid
     }
@@ -1013,8 +1051,8 @@ impl<'p> Machine<'p, '_, '_> {
     }
 
     /// Refuses to put `child` into another value. What is nested in it decided
-    /// its depth. An element that is gone again can have decided it too, and the
-    /// run need not have read what is nested in that one.
+    /// its depth. Inspect the parts held when the height was recorded. The live
+    /// array may since have lost the element that decided that height.
     #[cold]
     fn too_deep(&mut self, child: &Datum) -> Step<()> {
         if let Some(seen) = self.fuel_label.clone() {
@@ -1033,6 +1071,19 @@ impl<'p> Machine<'p, '_, '_> {
             return Err(Failure::value_bytes());
         }
         self.allocate(value.allocation_bytes())
+    }
+
+    /// Counts the values inside a new one, which `allocate_value` leaves out.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn allocate_children(&mut self, value: &Value) -> Step<()> {
+        let mut parents = vec![value];
+        while let Some(value) = parents.pop() {
+            for child in value.children() {
+                self.allocate(child.value.allocation_bytes())?;
+                parents.push(&child.value);
+            }
+        }
+        Ok(())
     }
 
     #[cfg_attr(target_arch = "wasm32", inline(never))]

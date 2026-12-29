@@ -1055,19 +1055,18 @@ fn a_deleted_row_with_a_retired_column_is_not_restored() {
         }
         change
     });
-    // The history refuses the row before the store checks its columns. The
-    // server would take an error of the store for a fault of the space.
-    let undone = s.undo(session(WRITER), WRITER, &[20; 16], 120, None);
-    let recovered = recover_first_edit(&mut s);
-    for result in [undone.map(|_| ()), recovered] {
-        assert!(
-            matches!(
-                &result,
-                Err(AdminError::History(history::Error::WriteDenied(at))) if at.field == Some(3)
-            ),
-            "{result:?}"
-        );
-    }
+    let report = s
+        .undo(session(WRITER), WRITER, &[20; 16], 120, None)
+        .unwrap();
+    assert!(report.restored.is_empty());
+    assert!(matches!(
+        report.skipped.as_slice(),
+        [(_, history::SkipReason::Policy)]
+    ));
+    assert!(matches!(
+        recover_first_edit(&mut s),
+        Err(AdminError::History(history::Error::WriteDenied(at))) if at.field == Some(3)
+    ));
     let row = s.store().read(|r| r.get(REL, &[10; 32])).unwrap();
     assert!(row.is_none());
 }
@@ -1510,6 +1509,72 @@ fn a_plan_is_a_basis_only_once_it_is_known_to_come_from_its_source() {
 }
 
 #[test]
+fn a_shared_import_comes_from_the_revision_of_a_visible_instance() {
+    let fixture = Fixture::new("shared-import");
+    let mut space = fixture.create();
+    let shared = handler(2);
+    let hash = executable_hash(&shared).unwrap();
+    let save_revision = |space: &mut SpaceInstance, id, n, text: &str| {
+        let SaveResult::Saved(saved, _) = save_with_imports(
+            space,
+            session(OWNER),
+            request(&[id; 16], SaveCondition::None),
+            &handler(n),
+            &[shared.clone(), handler(n + 3)],
+            text,
+            &lock(LINEAGE),
+            || true,
+        )
+        .unwrap() else {
+            panic!()
+        };
+        saved
+    };
+    let first = save_revision(&mut space, 1, 0, "first");
+    let instance = space
+        .instantiate(session(OWNER), LINEAGE, &Default::default(), false, 100)
+        .unwrap();
+    let next = save_revision(&mut space, 2, 1, "next");
+    assert_ne!(first.bundle_id, next.bundle_id);
+    assert_ne!(first.plan_hash, next.plan_hash);
+    for version in [Some(first), Some(next), None] {
+        let found = space
+            .readable_revision(Role::Reader, hash, |id| {
+                assert_eq!(id, instance.instance_id);
+                version.map(|saved| saved.plan_hash)
+            })
+            .unwrap();
+        assert_eq!(found, version);
+    }
+    let child = executable_hash(&handler(3)).unwrap();
+    let later = executable_hash(&handler(4)).unwrap();
+    assert_eq!(
+        space
+            .readable_revision(Role::Reader, hash, |_| Some(child))
+            .unwrap(),
+        Some(first)
+    );
+    assert_eq!(
+        space
+            .readable_revision(Role::Reader, child, |_| Some(hash))
+            .unwrap(),
+        Some(first)
+    );
+    assert_eq!(
+        space
+            .readable_revision(Role::Reader, later, |_| Some(hash))
+            .unwrap(),
+        None
+    );
+    assert_eq!(
+        space
+            .readable_revision(Role::Owner, hash, |_| None)
+            .unwrap(),
+        Some(next)
+    );
+}
+
+#[test]
 fn unused_source_and_recompilation_belong_to_the_lineage_in_one_space() {
     let f = Fixture::new("source");
     let other = Fixture::new("other");
@@ -1522,7 +1587,18 @@ fn unused_source_and_recompilation_belong_to_the_lineage_in_one_space() {
     let view = &s.lineages(OWNER).unwrap()[0];
     assert!(view.has_bundle);
     assert_eq!(view.bundle_id, original.bundle_id);
-    assert!(s.can_read_lineage_source(Role::Owner, LINEAGE));
+    assert_eq!(
+        s.readable_revision(Role::Owner, original.plan_hash, |_| None)
+            .unwrap(),
+        Some(original)
+    );
+    assert_eq!(
+        s.readable_revision(Role::Writer, original.plan_hash, |_| Some(
+            original.plan_hash
+        ))
+        .unwrap(),
+        None
+    );
     assert_eq!(
         s.source(OWNER, LINEAGE).unwrap().1.files.unwrap().modules["main.ts"],
         b"saved"
@@ -1531,8 +1607,31 @@ fn unused_source_and_recompilation_belong_to_the_lineage_in_one_space() {
         s.source(WRITER, LINEAGE),
         Err(AdminError::Refused(ReasonClass::NotFound))
     ));
+    let instance = s
+        .instantiate(session(OWNER), LINEAGE, &Default::default(), false, 100)
+        .unwrap();
+    for visible in [false, true] {
+        let found = s
+            .readable_revision(Role::Reader, original.plan_hash, |id| {
+                assert_eq!(id, instance.instance_id);
+                visible.then_some(original.plan_hash)
+            })
+            .unwrap();
+        assert_eq!(found, visible.then_some(original));
+    }
     let next = install(&mut s, 99, &handler(1), "saved");
     assert_eq!((next.revision, next.bundle_id), (2, original.bundle_id));
+    let earlier = |_| Some(original.plan_hash);
+    assert_eq!(
+        s.readable_revision(Role::Reader, next.plan_hash, earlier)
+            .unwrap(),
+        None
+    );
+    assert_eq!(
+        s.readable_revision(Role::Reader, original.plan_hash, earlier)
+            .unwrap(),
+        Some(original)
+    );
     let link = s.lineages(OWNER).unwrap()[0].succession[0];
     assert!(link.same_bundle && !link.by_host);
     assert_eq!(link.encode()[64], 1);
@@ -1802,6 +1901,12 @@ fn populated(f: &Fixture) -> SpaceInstance {
 }
 
 fn populated_with(f: &Fixture, edit: impl Fn(i64) -> EventOverlay) -> SpaceInstance {
+    let mut store = installed_for_edits(f);
+    submit(&mut store, edit);
+    SpaceInstance::open(store, false).unwrap()
+}
+
+fn installed_for_edits(f: &Fixture) -> Store {
     let mut s = f.create();
     grant(&mut s, WRITER, Role::Writer);
     grant(&mut s, READER, Role::Reader);
@@ -1819,9 +1924,7 @@ fn populated_with(f: &Fixture, edit: impl Fn(i64) -> EventOverlay) -> SpaceInsta
     .unwrap();
     s.instantiate(agent, LINEAGE, &BTreeMap::new(), false, 100)
         .unwrap();
-    let mut store = s.into_store().unwrap();
-    submit(&mut store, edit);
-    SpaceInstance::open(store, false).unwrap()
+    s.into_store().unwrap()
 }
 
 /// Commits the change that `edit` makes for 10, then the one for 20.
@@ -1841,6 +1944,7 @@ fn submit(store: &mut Store, edit: impl Fn(i64) -> EventOverlay) {
                     overlay.commit_decision = EventOutcome::Invocation {
                         applied: true,
                         receipt: Box::new(Outcome {
+                            not_kept: vec![],
                             observation: None,
                             event: Some(vec![n as u8; 16]),
                             request: None,
@@ -1869,6 +1973,68 @@ fn main_value(store: &Store) -> Value {
         .unwrap()
         .read(|s| Ok(s.get(REL, &[10; 32])?.unwrap().fields[&F.0].clone()))
         .unwrap()
+}
+
+#[test]
+fn the_owner_recovers_a_writers_value_without_claiming_it() {
+    use commonfabric_core_kernel::{IntegrityAtom, Label};
+    use commonfabric_core_store::labels::LabelStore;
+
+    for recovery in [false, true] {
+        let f = Fixture::new("author");
+        let mut store = installed_for_edits(&f);
+        let claim = IntegrityAtom::AuthoredBy {
+            sender: "Ben".into(),
+            message_id: Some("message".into()),
+        };
+        let class = LabelStore::open(&store)
+            .unwrap()
+            .write(&mut store, |tx| {
+                tx.intern_class(Label {
+                    integrity: vec![claim.clone()],
+                    ..Default::default()
+                })
+            })
+            .unwrap();
+        submit(&mut store, |n| {
+            let mut change = edit(n);
+            if n == 10 {
+                change.upserts[0].1.field_labels.insert(F.0, class);
+            }
+            change
+        });
+        let mut s = SpaceInstance::open(store, false).unwrap();
+        if recovery {
+            let proof = signed(
+                review(&mut s, OWNER, SpaceVerbId::Recover, recovery_digest(5)),
+                OWNER,
+            );
+            needs(
+                Role::Owner,
+                s.recover(&Crypto, session(WRITER), 5, Some(&proof), 110),
+            );
+            assert_eq!(s.history(OWNER).unwrap().len(), 6);
+            s.recover(&Crypto, session(OWNER), 5, Some(&proof), 110)
+                .unwrap();
+        } else {
+            let report = s
+                .undo(session(OWNER), WRITER, &[20; 16], 120, None)
+                .unwrap();
+            assert_eq!(report.restored.len(), 1);
+        }
+        drop(s);
+        let store = f.store();
+        let row = store.read(|r| r.get(REL, &[10; 32])).unwrap().unwrap();
+        assert_eq!(row.fields[&F.0], Value::Int(10));
+        let labels = LabelStore::open(&store).unwrap();
+        assert_eq!(
+            labels
+                .class_shape(row.field_labels[&F.0])
+                .unwrap()
+                .integrity(),
+            &[claim]
+        );
+    }
 }
 
 #[test]
@@ -1906,6 +2072,11 @@ fn recovery_requires_a_direct_owner_and_a_fresh_gesture_for_that_batch() {
     assert_eq!(s.history(OWNER).unwrap().len(), 8);
     let report = s.recover(&Crypto, owner, 5, Some(&proof), 110).unwrap();
     assert_eq!((report.batch, report.restored), (9, 1));
+    let Value::Record(receipt) = recovery_result(&report) else {
+        panic!()
+    };
+    assert_eq!(receipt[&1], Value::Bytes(9u64.to_le_bytes().to_vec()));
+    assert_eq!(receipt[&5], Value::Bytes(5u64.to_le_bytes().to_vec()));
     drop(s);
     let mut s = f.open();
     assert!(s.recover(&Crypto, owner, 5, Some(&proof), 110).is_err());
@@ -2724,6 +2895,7 @@ fn a_plan_that_the_server_compiled_can_have_other_writers() {
     let link = space.lineages(OWNER).unwrap()[0].succession[0];
     let plans = [first.plan_hash.0, second.plan_hash.0].concat();
     assert_eq!(link.encode(), [plans.as_slice(), &[2]].concat()[..]);
+    assert_eq!(space.compiled_from(second.lineage), Some(first.plan_hash));
 
     // The comparison with the plan that ran refuses a looser floor.
     let mut open = wider.clone();

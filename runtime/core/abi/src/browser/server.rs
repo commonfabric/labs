@@ -520,13 +520,11 @@ fn frame(
             return Err(Error::Arguments);
         }
         identifier(&mut write, &event.id)?;
-        use super::outcome::{
-            self, Disposition, Minted, Positions, Reason, ReasonClass, Response, Shown,
-        };
+        use super::outcome::{self, Disposition, Minted, Positions, Response, Shown};
         let response = if event.outcome == Outcome::Busy {
             Response::Busy { retry_after_ms: 0 }
         } else {
-            let disposition = match event.outcome {
+            let disposition = match &event.outcome {
                 Outcome::Committed => Disposition::Committed {
                     positions: Positions::default(),
                     result: Shown::Value(Value::Unit),
@@ -541,8 +539,8 @@ fn frame(
                         })
                         .collect(),
                 },
-                Outcome::Refused => Disposition::Refused {
-                    reason: Reason::new(ReasonClass::Policy),
+                Outcome::Refused(reason) => Disposition::Refused {
+                    reason: reason.clone(),
                 },
                 Outcome::Fault => Disposition::Fault,
                 Outcome::PlanChanged => Disposition::PlanChanged,
@@ -550,6 +548,7 @@ fn frame(
                 Outcome::Busy => unreachable!(),
             };
             Response::Settled(outcome::Outcome {
+                not_kept: vec![],
                 observation: None,
                 event: Some(event.id.clone()),
                 request: None,

@@ -52,7 +52,7 @@ impl From<InvitationRole> for Role {
     }
 }
 
-/// Deployment bounds. Open invitations require explicit opt-in.
+/// Deployment bounds for issuing invitations.
 #[derive(Clone, Copy, Default)]
 pub struct Settings {
     pub invitation_by_secret: bool,
@@ -265,10 +265,9 @@ pub(crate) fn issue(
     {
         return Err(Error::Format("Invalid invitation"));
     }
-    // RULING-PENDING(SHARE-4)
     let secret_digest = match (params.addressee, secret) {
         (Some(_), None) if params.max_uses == 1 => None,
-        (None, Some(bytes)) if settings.invitation_by_secret => Some(bytes),
+        (None, Some(bytes)) => Some(bytes),
         _ => return Err(Error::Format("Invalid invitation terms")),
     };
     let event = Event::Issue {

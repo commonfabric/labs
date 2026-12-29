@@ -91,6 +91,11 @@ pub enum Change {
     },
     Refused {
         event: Option<Vec<u8>>,
+        reason: commonfabric_core_store::schema::outcome::Reason,
+    },
+    /// The server ended the subscription. Its reply gives the reason.
+    Ended {
+        subscription: u32,
     },
     /// The view is withheld until a fresh delivery permits it again.
     ViewRefused {

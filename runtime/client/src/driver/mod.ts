@@ -46,6 +46,7 @@ import {
   outcomeQuery,
   type Positions,
   type ReadableExport,
+  type Reason,
   type RefusalMessage,
   type Resolve,
   type ResultValue,
@@ -57,6 +58,7 @@ import {
   type SubscribeMessage,
   type TextEdit,
   textHandler,
+  viewRefusalMessage,
   type ViewWindow,
   type Welcome,
 } from "../protocol/mod.ts";
@@ -85,18 +87,52 @@ type Request =
   | Describe
   | Extract<SpaceRequest, { kind: "create" }>;
 
+type SubscriptionOptions = Partial<
+  Pick<
+    SubscribeMessage,
+    | "space"
+    | "instance"
+    | "branch"
+    | "once"
+    | "projection"
+    | "view"
+    | "window"
+    | "parameters"
+    | "includeChanges"
+    | "heldPlanHashes"
+  >
+>;
+
 /** Optional destination and evidence for an invocation. */
 type CallOptions = Pick<EventMessage, "branch" | "planHash" | "evidence"> & {
   instance?: string;
 };
 
+/** The server supplied a reason for an action that did not commit. */
+export class ActionRefused extends Error {
+  readonly #reason: Reason;
+
+  constructor(reason: Reason) {
+    super(reason.class);
+    this.#reason = reason;
+  }
+
+  /** The reason disclosed to this session. */
+  get reason() {
+    return this.#reason;
+  }
+}
+
 /** A directory lookup or view unavailable to this session. */
 export class RowUnavailable extends Error {
   /**
-   * `code` is set for an instance whose plan the server cannot run, and for a
-   * view that passes a limit.
+   * A missing instance or cursor leaves `code` unset so a paged read can
+   * resume from an earlier position.
    */
-  constructor(message: string, readonly code?: "unavailable" | "budget") {
+  constructor(
+    message: string,
+    readonly code?: "unavailable" | "budget" | "no-view" | "not-supported",
+  ) {
     super(message);
   }
 }
@@ -113,17 +149,24 @@ export class DirectoryBusy extends Error {
 }
 
 /** Returns the error for a view that the server refused or cannot serve yet. */
-function refusedView(refusal: RefusalMessage) {
+export function refusedView(refusal: RefusalMessage) {
   return refusal.reason === "busy"
     ? new DirectoryBusy(refusal.retryAfterMs)
-    : unavailable("View unavailable", refusal);
+    : unavailable(viewRefusalMessage(), refusal);
 }
 
 function unavailable(message: string, refusal: RefusalMessage) {
   const code = refusal.reason === "refused" ? refusal.code : undefined;
   return new RowUnavailable(
-    message,
-    code === "unavailable" || code === "budget" ? code : undefined,
+    code
+      ? viewRefusalMessage(
+        refusal.reason === "refused" && refusal.code === "budget"
+          ? refusal.bound
+          : undefined,
+        code,
+      )
+      : message,
+    code === "not-found" ? undefined : code,
   );
 }
 
@@ -459,8 +502,7 @@ export class RowDriver {
         coordinates: !this.#spaceKey,
       },
       (m) => m.kind === "resolved" && m.requestId === requestId ? m : undefined,
-      false,
-      opening,
+      { opening },
     );
     const { result } = reply;
     if (opening) {
@@ -515,8 +557,7 @@ export class RowDriver {
       { kind: "describe", requestId, instance, space, branch },
       (m) =>
         m.kind === "described" && m.requestId === requestId ? m : undefined,
-      false,
-      opening,
+      { opening },
     );
     if (opening) this.#connection.engine?.describedFirst(description);
     // A read in another space leaves this driver's signing target unchanged.
@@ -648,6 +689,7 @@ export class RowDriver {
     );
     if (!result) return false;
     if (result.kind !== "committed") {
+      if ("reason" in result) throw new ActionRefused(result.reason);
       throw new Error("Space recovery " + result.kind);
     }
     return true;
@@ -671,24 +713,13 @@ export class RowDriver {
     });
   }
 
-  /** Subscribes from a baseline or resumes using retained positions. */
-  async subscribe(subId: number, positions?: Positions, options: Partial<
-    Pick<
-      SubscribeMessage,
-      | "space"
-      | "instance"
-      | "branch"
-      | "once"
-      | "projection"
-      | "view"
-      | "window"
-      | "parameters"
-      | "includeChanges"
-      | "heldPlanHashes"
-    >
-  > = {}) {
+  #subscription(
+    subId: number,
+    positions: Positions | undefined,
+    options: SubscriptionOptions,
+  ): SubscribeMessage {
     const space = options.space ?? this.#space;
-    const request: SubscribeMessage = {
+    return {
       kind: "subscribe",
       subId,
       requestId: this.#nextRequest(),
@@ -705,6 +736,15 @@ export class RowDriver {
       instance: options.instance ?? this.#rootFor(space).instanceId,
       view: options.view ?? this.#rootFor(space).rootViewId,
     };
+  }
+
+  /** Subscribes from a baseline or resumes using retained positions. */
+  async subscribe(
+    subId: number,
+    positions?: Positions,
+    options: SubscriptionOptions = {},
+  ) {
+    const request = this.#subscription(subId, positions, options);
     const reply = await this.#view(request);
     const next = reply.kind === "first"
       ? reply.positions
@@ -731,17 +771,40 @@ export class RowDriver {
    * subscription takes its ID from the descending end of the session's
    * request range, leaving low IDs for caller-managed subscriptions.
    */
-  async *follow(instance: string, view: number) {
+  async *follow(
+    instance: string,
+    view: number,
+    options: { signal?: AbortSignal; wholeList?: boolean } = {},
+  ) {
+    const { signal } = options;
+    if (signal?.aborted) return;
     const subId = 0xffff_ffff - this.#transcript.request;
-    const first = await this.subscribe(subId, undefined, { instance, view });
-    if (first.kind === "refusal") throw refusedView(first);
-    if (first.kind !== "first") throw new RowUnavailable("View unavailable");
+    const count = options.wholeList && this.#welcome?.limits.window;
+    // Wake the reader on an idle connection too. Readers of other exports
+    // recheck their own position before taking the next delivery.
+    const wake = () => {
+      this.#transcript.changed.resolve();
+      this.#transcript.changed = Promise.withResolvers<void>();
+    };
+    signal?.addEventListener("abort", wake);
+    let opened = false;
     try {
+      const request = this.#subscription(subId, undefined, {
+        instance,
+        view,
+        ...(count && { window: { count, cursor: new Uint8Array() } }),
+      });
+      const first = await this.#view(request, signal);
+      if (signal?.aborted) return;
+      if (first.kind === "refusal") throw refusedView(first);
+      if (first.kind !== "first") throw new RowUnavailable("View unavailable");
+      opened = true;
       yield { subId, message: first };
       // Renderer-only deliveries do not occupy directory history.
       let index = this.#transcript.messages.lastIndexOf(first) + 1;
-      while (true) {
-        const message = await this.receive(index++);
+      while (!signal?.aborted) {
+        const message = await this.#delivery(index++, signal);
+        if (signal?.aborted) return;
         if (message.kind === "first" && message.subId === subId) {
           yield { subId, message };
         } else if (
@@ -760,8 +823,13 @@ export class RowDriver {
           }
         }
       }
+    } catch (error) {
+      if (!signal?.aborted) throw error;
     } finally {
-      if (!this.#transcript.failure) this.unsubscribe(subId);
+      signal?.removeEventListener("abort", wake);
+      if ((opened || signal?.aborted) && !this.#transcript.failure) {
+        this.unsubscribe(subId);
+      }
     }
   }
 
@@ -1048,7 +1116,13 @@ export class RowDriver {
     if (!Number.isSafeInteger(index) || index < 0) {
       throw new RangeError("Invalid transcript index");
     }
+    return await this.#delivery(index);
+  }
+
+  /** A follow wakes the transcript on cancellation, even before its baseline. */
+  async #delivery(index: number, signal?: AbortSignal): Promise<Delivery> {
     while (index >= this.#transcript.messages.length) {
+      signal?.throwIfAborted();
       if (this.#transcript.failure) throw this.#transcript.failure;
       await this.#transcript.changed.promise;
     }
@@ -1117,10 +1191,8 @@ export class RowDriver {
       evidence,
     });
     if (outcome.kind !== "committed") {
-      throw new Error(
-        "Space action " + outcome.kind +
-          ("reason" in outcome ? " (" + outcome.reason.class + ")" : ""),
-      );
+      if ("reason" in outcome) throw new ActionRefused(outcome.reason);
+      throw new Error("Space action " + outcome.kind);
     }
     if (outcome.result.kind !== "value") {
       throw new Error("Space result withheld");
@@ -1238,27 +1310,32 @@ export class RowDriver {
   /** Matches window and resume deltas by both subscription and request. */
   #view(
     request: Extract<KnownClientMessage, { kind: "subscribe" | "window" }>,
+    signal?: AbortSignal,
   ) {
     const matches = (item: { subId: number; requestId?: number }) =>
       item.subId === request.subId && item.requestId === request.requestId;
-    return this.#exchange(request, (message) => {
-      const end = message.kind === "frame" && message.refusals?.find(matches);
-      if (end) {
-        return {
-          kind: "refusal" as const,
-          reason: "refused" as const,
-          seq: message.seq,
-          ...end,
-        };
-      }
-      if (message.kind === "frame" && message.deltas.some(matches)) {
-        return message;
-      }
-      if (
-        (message.kind === "first" || message.kind === "refusal") &&
-        matches(message)
-      ) return message;
-    });
+    return this.#request(
+      request,
+      (message) => {
+        const end = message.kind === "frame" && message.refusals?.find(matches);
+        if (end) {
+          return {
+            kind: "refusal" as const,
+            reason: "refused" as const,
+            seq: message.seq,
+            ...end,
+          };
+        }
+        if (message.kind === "frame" && message.deltas.some(matches)) {
+          return message;
+        }
+        if (
+          (message.kind === "first" || message.kind === "refusal") &&
+          matches(message)
+        ) return message;
+      },
+      { signal },
+    );
   }
 
   /** A receipt names only the event ID, even on a session spanning spaces. */
@@ -1271,12 +1348,14 @@ export class RowDriver {
       request.kind === "event" || request.kind === "save" && !request.check
         ? request.clientEventId
         : undefined;
-    if (id === undefined) return this.#request(request, select, reviewedSpace);
+    if (id === undefined) {
+      return this.#request(request, select, { reviewedSpace });
+    }
     const pending = this.#transcript.pendingEvents;
     if (pending.has(id)) throw new Error("Event ID already in flight");
     pending.add(id);
     try {
-      return await this.#request(request, select, reviewedSpace);
+      return await this.#request(request, select, { reviewedSpace });
     } finally {
       pending.delete(id);
     }
@@ -1286,8 +1365,11 @@ export class RowDriver {
   async #request<T>(
     request: Request,
     select: (message: Delivery) => T | undefined,
-    reviewedSpace: boolean,
-    opening = false,
+    { reviewedSpace, opening, signal }: {
+      reviewedSpace?: boolean;
+      opening?: boolean;
+      signal?: AbortSignal;
+    },
   ): Promise<T> {
     if (request.kind === "event" || request.kind === "save" && !request.check) {
       this.#preparing++;
@@ -1318,7 +1400,7 @@ export class RowDriver {
       if (sent) await sent;
     }
     while (true) {
-      const message = await this.receive(index++);
+      const message = await this.#delivery(index++, signal);
       if (
         (request.kind === "describe" || request.kind === "resolve" ||
           request.kind === "source") &&

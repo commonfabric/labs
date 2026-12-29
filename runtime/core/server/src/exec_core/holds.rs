@@ -591,7 +591,7 @@ fn collect(
     if let Some(directory) = directory {
         let complete = read.store.read_accounted(|snapshot| {
             let owner = &directory.instance;
-            let count = snapshot.collection_len(key, owner)?;
+            let count = snapshot.collection_len_in(read.root, key, owner)?;
             if count > limit {
                 return Ok(false);
             }

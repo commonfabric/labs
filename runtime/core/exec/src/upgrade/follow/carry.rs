@@ -50,7 +50,7 @@ pub fn unfollow(
     owner: PrincipalId,
     members: &Members,
 ) -> bool {
-    if crate::space_instance::role(members, owner, false) != Some(Role::Owner) {
+    if crate::space_instance::role(members, owner) != Some(Role::Owner) {
         return false;
     }
     for installer in installers.values_mut() {
