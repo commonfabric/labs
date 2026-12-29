@@ -158,7 +158,6 @@ One after the other, because they edit the same file: `event.rs`: 5.1, 1.3 and
 | 1.6 | A withheld list withholds its place | 1.5 | E | Open pages reload (new feature name) |
 | 2.3a | Membership of any space on one server | 2.2 |  |  |
 | 3.11 | A cursor reaches whoever may read it | 3.1, 2.2 |  |  |
-| 5.12 | A reader can upload to their own draft | 5.1 |  | Decide the limit for each person first |
 | 8.12 | An agent finds what its person has | 8.2 |  |  |
 | 5.3 | Events that depend on earlier events | 5.2 |  |  |
 | 5.4a | Calls, on the server | 5.3, [labs#10985](https://github.com/commonfabric/labs/pull/10985) |  |  |
