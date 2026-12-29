@@ -1243,6 +1243,7 @@ pub(crate) fn captured_world(
     relations: &std::collections::BTreeSet<RelationId>,
 ) -> World {
     let mut world = World {
+        prediction_lists: None,
         issue_instance: parent.issue_instance,
         issues: None,
         lent: Default::default(),
