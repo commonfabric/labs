@@ -2,7 +2,7 @@
   "counter": {
     "load": {
       "bytes": 68479,
-      "rows": 126,
+      "rows": 106,
       "syncs": 0,
       "transactions": 0
     },
@@ -26,7 +26,7 @@
   "habit-tracker": {
     "load": {
       "bytes": 108205,
-      "rows": 134,
+      "rows": 114,
       "syncs": 0,
       "transactions": 0
     },
@@ -43,7 +43,7 @@
   "topics": {
     "load": {
       "bytes": 131399,
-      "rows": 142,
+      "rows": 118,
       "syncs": 0,
       "transactions": 0
     },
@@ -81,7 +81,7 @@
   "lunch-poll": {
     "load": {
       "bytes": 146364,
-      "rows": 128,
+      "rows": 108,
       "syncs": 0,
       "transactions": 0
     },
@@ -119,7 +119,7 @@
   "shared-note": {
     "load": {
       "bytes": 157368,
-      "rows": 137,
+      "rows": 117,
       "syncs": 0,
       "transactions": 0
     },
@@ -157,7 +157,7 @@
   "budget-tracker": {
     "load": {
       "bytes": 158354,
-      "rows": 220,
+      "rows": 200,
       "syncs": 0,
       "transactions": 0
     },
@@ -181,7 +181,7 @@
   "project-list": {
     "load": {
       "bytes": 144313,
-      "rows": 126,
+      "rows": 106,
       "syncs": 0,
       "transactions": 0
     },
@@ -205,7 +205,7 @@
   "battleship": {
     "load": {
       "bytes": 288841,
-      "rows": 126,
+      "rows": 106,
       "syncs": 0,
       "transactions": 0
     },
@@ -236,7 +236,7 @@
   "many-spaces": {
     "load": {
       "bytes": 93724,
-      "rows": 150,
+      "rows": 130,
       "syncs": 0,
       "transactions": 0
     },
@@ -274,7 +274,7 @@
   "long-list": {
     "load": {
       "bytes": 79694,
-      "rows": 170,
+      "rows": 129,
       "syncs": 0,
       "transactions": 0
     },
@@ -312,7 +312,7 @@
   "bar-42": {
     "load": {
       "bytes": 556455,
-      "rows": 146,
+      "rows": 126,
       "syncs": 0,
       "transactions": 0
     },
@@ -350,7 +350,7 @@
   "cuttings": {
     "load": {
       "bytes": 460893,
-      "rows": 141,
+      "rows": 121,
       "syncs": 0,
       "transactions": 0
     },
@@ -374,7 +374,7 @@
   "do-you-know-anyone-notebook": {
     "load": {
       "bytes": 115550,
-      "rows": 129,
+      "rows": 109,
       "syncs": 0,
       "transactions": 0
     },
@@ -398,7 +398,7 @@
   "do-you-know-anyone": {
     "load": {
       "bytes": 120637,
-      "rows": 134,
+      "rows": 114,
       "syncs": 0,
       "transactions": 0
     },
@@ -407,7 +407,7 @@
   "laundry-room": {
     "load": {
       "bytes": 430015,
-      "rows": 137,
+      "rows": 117,
       "syncs": 0,
       "transactions": 0
     },
@@ -431,7 +431,7 @@
   "line-4-is-bruno": {
     "load": {
       "bytes": 1092864,
-      "rows": 150,
+      "rows": 130,
       "syncs": 0,
       "transactions": 0
     },
@@ -469,7 +469,7 @@
   "line-4-blank-network": {
     "load": {
       "bytes": 428562,
-      "rows": 149,
+      "rows": 129,
       "syncs": 0,
       "transactions": 0
     },
@@ -493,7 +493,7 @@
   "mikas-shop": {
     "load": {
       "bytes": 786958,
-      "rows": 144,
+      "rows": 124,
       "syncs": 0,
       "transactions": 0
     },
@@ -517,7 +517,7 @@
   "nine-assumptions": {
     "load": {
       "bytes": 240305,
-      "rows": 142,
+      "rows": 120,
       "syncs": 0,
       "transactions": 0
     },
@@ -526,7 +526,7 @@
   "nine-part-machine": {
     "load": {
       "bytes": 154614,
-      "rows": 131,
+      "rows": 111,
       "syncs": 0,
       "transactions": 0
     },
@@ -550,7 +550,7 @@
   "nine-part-machine-box-office": {
     "load": {
       "bytes": 78507,
-      "rows": 128,
+      "rows": 108,
       "syncs": 0,
       "transactions": 0
     },
@@ -559,7 +559,7 @@
   "oat-milk-court": {
     "load": {
       "bytes": 257995,
-      "rows": 137,
+      "rows": 117,
       "syncs": 0,
       "transactions": 0
     },
@@ -568,7 +568,7 @@
   "one-paragraph": {
     "load": {
       "bytes": 182523,
-      "rows": 136,
+      "rows": 116,
       "syncs": 0,
       "transactions": 0
     },
@@ -577,7 +577,7 @@
   "oven-2-is-lying": {
     "load": {
       "bytes": 281301,
-      "rows": 156,
+      "rows": 132,
       "syncs": 0,
       "transactions": 0
     },
@@ -586,7 +586,7 @@
   "shadow-line": {
     "load": {
       "bytes": 163392,
-      "rows": 134,
+      "rows": 114,
       "syncs": 0,
       "transactions": 0
     },
@@ -610,7 +610,7 @@
   "snowed-at-christmas": {
     "load": {
       "bytes": 379956,
-      "rows": 144,
+      "rows": 124,
       "syncs": 0,
       "transactions": 0
     },
@@ -655,7 +655,7 @@
   "two-sleeves": {
     "load": {
       "bytes": 1189002,
-      "rows": 147,
+      "rows": 127,
       "syncs": 0,
       "transactions": 0
     },
