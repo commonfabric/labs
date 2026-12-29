@@ -751,6 +751,7 @@ describe("DeviceIdentity", () => {
     };
     expect(await added(shell)).toContain("mount-reuse");
     expect(await added(shell)).toContain("failed-parts");
+    expect(await added(shell)).not.toContain("parts");
     expect(await added(shell)).toEqual(await added(client));
   });
 
