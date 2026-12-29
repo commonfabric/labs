@@ -424,6 +424,7 @@ fn t_call_23_replay_skips_refused_invocations_and_retains_their_receipts() {
     let mut seq = Sequencer::open(&mut store, BatchLimits::default()).unwrap();
     let invocation = |disposition, applied| EventOutcome::Invocation {
         receipt: Box::new(Outcome {
+            not_kept: vec![],
             observation: None,
             event: Some(vec![1]),
             request: Some(7),
@@ -2270,6 +2271,68 @@ fn a_store_notes_the_rows_that_change_without_a_batch() -> Result<()> {
     store.park()?;
     let reopened = Store::open(&path)?.unlogged_row_writes();
     assert!(![opened, written, deleted].contains(&reopened));
+    Ok(())
+}
+
+#[test]
+fn a_batch_checks_its_prior_rows_once_and_detects_an_intervening_write() -> Result<()> {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("prior-rows");
+    let mut store = installed(&path);
+    let mut seq = Sequencer::open(&mut store, BatchLimits::default())?;
+    let replace = |value| {
+        let mut overlay = accepted();
+        overlay.upserts = (1..=100).map(|n| (RELATION, row(n, 0, value))).collect();
+        overlay
+    };
+    let submit = |seq: &mut Sequencer<'_>, n, value| {
+        seq.submit(
+            vec![event(n)],
+            &mut |_: &QueuedEvent, _: &mut OverlayView<'_>| Ok(replace(value)),
+            BatchOptions::default(),
+        )
+    };
+    submit(&mut seq, 1, 10)?;
+    seq.store().take_work();
+    let report = submit(&mut seq, 2, 20)?;
+    let work = seq.store().take_work();
+    assert_eq!(report.physical_row_writes, 100);
+    assert!(work.rows_read <= 110, "{work:?}");
+    assert!(work.read_steps <= 5400, "{work:?}");
+    assert_eq!(
+        record(seq.store(), seq.durable().generation, 2)
+            .prior_rows
+            .len(),
+        100
+    );
+
+    // A separate connection can change rows without moving the log head.
+    let other = Connection::open(&path)?;
+    let table = relation_table(&other);
+    let result = seq.submit(
+        vec![event(3)],
+        &mut |_: &QueuedEvent, view: &mut OverlayView<'_>| {
+            assert_eq!(view.get(RELATION, &id(1))?.unwrap().labels.existence, 2);
+            assert_eq!(
+                other.execute(&format!("UPDATE {table} SET exist = exist + 1"), [])?,
+                100
+            );
+            Ok(replace(30))
+        },
+        BatchOptions::default(),
+    );
+    assert!(matches!(
+        result,
+        Err(Error::Format("Durable row changed outside the sequencer"))
+    ));
+    assert_eq!(seq.durable().batch, 2);
+    let kept = rows(seq.store());
+    assert_eq!(kept[&RELATION].len(), 100);
+    assert!(
+        kept[&RELATION]
+            .values()
+            .all(|r| r.labels.existence == 3 && r.fields[&1] == Value::Int(20))
+    );
     Ok(())
 }
 

@@ -460,8 +460,8 @@ A view is in one of three states.
   that finds its rows in memory runs to its end. The host never ends a save or
   a rule early, nor the opening of another space that the view reads, and a
   slow evaluation that somebody waits for runs to its end.
-- **VIEW-111.** A view that is read once begins in the turn of its space. If
-  its evaluation takes longer than 25 ms, it ends, and the view is evaluated
+- **VIEW-111.** A one-time read of an application view through the directory
+  on the main line begins in the turn of its space. If its evaluation takes longer than 25 ms, it ends, and the view is evaluated
   outside the turn on a read-only copy of the space at one position. All
   connections of the copy have that position before the turn ends. The answer
   is sent in a later turn, and only if everything still holds that decided what
@@ -1108,15 +1108,15 @@ build, and, where the browser evaluates the view, in the WebAssembly build.
   every row, also of a view over three spaces. A save that waits for the turn
   then commits, and a second session gets the whole view. The rules that wait
   in a space run whole when a view opens it whose session leaves.
-- **T-VIEW-33. A view outside the turn.** The evaluation of a view that is read
-  once is stopped at each question that it asks, one after the other. A save
+- **T-VIEW-33. A view outside the turn.** The evaluation of a view under
+  VIEW-111 is stopped at each question that it asks, one after the other. A save
   that commits there does not wait and does not reach the view. A reader who is
   removed there gets nothing. When the reader's role or the installed plans
   change, the view is evaluated again. A result is dropped for a label that the
   reader may not see, a row with another owner, a time limit that has passed, a
   commit that the log no longer has, and a restored space. With
-  `CF_CHECK_LOADS=1`, each view that is read once in the turn equals the one
-  from a copy.
+  `CF_CHECK_LOADS=1`, a read in the turn and a successful evaluation on
+  a copy within the same second give the same result.
 - **T-VIEW-9. Deltas.** A subscriber that applies every delta holds what a
   fresh read returns, after each event of T-VIEW-1's sequences. Bytes sent
   for a one-row change do not grow with the window's count or the

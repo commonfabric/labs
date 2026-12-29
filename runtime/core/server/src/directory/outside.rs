@@ -368,7 +368,7 @@ impl Outside {
             let directory = live.application.directory.upgrade()?;
             directory.places.try_take(space)
         });
-        let work = match place.map(|place| SpaceCopy::new(live, policy, place)) {
+        let work = match place.map(|place| SpaceCopy::new(live, place)) {
             None => Work::Wait,
             Some(Ok(copy)) => Work::Evaluate(Box::new(copy)),
             Some(Err(error)) => {
@@ -489,15 +489,15 @@ pub(super) struct SpaceCopy {
 
 impl SpaceCopy {
     /// Copies `live`. The caller holds its turn.
-    fn new(live: &Live, policy: &CreationPolicy, place: Place) -> HostResult<Self> {
-        let mut copy = Self::at(live, policy, crate::lifecycle::now() / 1000)?;
+    fn new(live: &Live, place: Place) -> HostResult<Self> {
+        let mut copy = Self::at(live, crate::lifecycle::now() / 1000)?;
         copy._place = Some(place);
         Ok(copy)
     }
 
-    fn at(live: &Live, policy: &CreationPolicy, time: u64) -> HostResult<Self> {
+    fn at(live: &Live, time: u64) -> HostResult<Self> {
         // One for the reader of the space, and one for each thread that loads.
-        let (live, copied) = live.reading_copy(policy, time, 1 + crate::exec_core::loaders())?;
+        let (live, copied) = live.reading_copy(time, 1 + crate::exec_core::loaders())?;
         Ok(Self {
             live,
             copied,
@@ -804,7 +804,6 @@ fn allows(live: &Live, peer: &Peer, time: u64, classes: &BTreeSet<LabelClassId>)
 /// too. This finds an evaluation that reads something which the copy lacks.
 pub(super) fn check_copy(
     live: &Live,
-    policy: &CreationPolicy,
     peer: &Peer,
     m: &SubscribeMessage,
     options: &ReadOptions,
@@ -815,7 +814,7 @@ pub(super) fn check_copy(
         return;
     }
     // A store in memory cannot be copied.
-    let Ok(copy) = SpaceCopy::at(live, policy, time) else {
+    let Ok(copy) = SpaceCopy::at(live, time) else {
         return;
     };
     if let Ok(evaluated) = copy.evaluate(peer, m, options, None) {

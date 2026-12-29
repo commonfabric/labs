@@ -21,7 +21,7 @@ export const EVENT_WINDOW = 16;
 
 /**
  * The larger window of a tab that closes. It leaves two places free, and one
- * more for each view, which then gives up its subscription.
+ * more for each subscription the page then releases.
  */
 const LAST_WINDOW = 30;
 
@@ -911,7 +911,7 @@ export class PendingEventsStore {
 
   /**
    * Sends both restored and new actions when the journal owns transmission.
-   * `closing` is the number of views that a closing tab gives up afterwards.
+   * `closing` is the number of subscriptions a closing tab then releases.
    */
   flush(send: (bytes: Bytes) => boolean, now: number, closing?: number) {
     const limit = closing === undefined ? EVENT_WINDOW : LAST_WINDOW - closing;
