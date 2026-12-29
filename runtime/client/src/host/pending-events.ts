@@ -294,6 +294,20 @@ export class PendingEvents {
     return [...spaces.values()];
   }
 
+  /**
+   * The events that the server may not have read on this connection, and the
+   * later ones that depend on them. If the server ended the session because it
+   * could not read an event, that event is one of these.
+   */
+  get unread(): Set<string> {
+    const unread = new Set(this.#unread.map(({ id }) => id));
+    const ids = new Set<string>();
+    for (const [id, { dependencies }] of this.#events) {
+      if (unread.has(id) || dependencies.some((d) => ids.has(d))) ids.add(id);
+    }
+    return ids;
+  }
+
   /** Whether an action still has to be sent, for the first time or again. */
   get hasUnsent(): boolean {
     for (const { action, transmission } of this.#events.values()) {
@@ -742,6 +756,22 @@ export class PendingEventsStore {
   /** The actions without a final answer, grouped by space, oldest first. */
   get waiting(): WaitingActions[] {
     return this.#queue.waiting;
+  }
+
+  /**
+   * The actions that the server may not have read on this connection, and the
+   * later ones that depend on them.
+   */
+  get unread(): UnconfirmedAction[] {
+    const ids = this.#queue.unread;
+    return this.actions.filter((action) => ids.has(action.clientEventId));
+  }
+
+  /** The actions that no earlier page has stored. */
+  get unsaved(): UnconfirmedAction[] {
+    return this.actions.filter((action) =>
+      !this.#restored.has(action.clientEventId)
+    );
   }
 
   /** Whether an action still has to be sent, for the first time or again. */

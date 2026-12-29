@@ -30,6 +30,7 @@ import {
   instantiate,
 } from "../../client/integration/directory.ts";
 import { RowDriver } from "../../client/src/driver/mod.ts";
+import { hasRoute, routeFrame } from "../../client/src/protocol/codec.ts";
 import { commitGesture } from "../../client/scripts/browser-transfers.ts";
 import { spaceDatabase } from "../../client/scripts/space-path.ts";
 import {
@@ -1897,6 +1898,83 @@ describe("directory instances", { ignore: unavailable }, () => {
         refuse.next(1);
         await page.getByText("No profile yet.").waitFor();
         expect(refuse.refused).toBeGreaterThanOrEqual(before + 2);
+      },
+      false,
+      [],
+      5,
+    );
+  });
+  it("does not offer to give up a persona's changes for a message of another session", async () => {
+    await exerciseInstance(
+      new URL("./optional-draft.fixture.tsx", import.meta.url),
+      async (page, key) => {
+        await page.locator("cf-input input").waitFor();
+        // While `held`, the page gets no answer to what it sends.
+        let held = false;
+        const sent = Promise.withResolvers<void>();
+        let sessions = 0;
+        await page.routeWebSocket(/\/ws$/, (route) => {
+          const server = route.connectToServer();
+          let third: number | undefined;
+          route.onMessage((message) => {
+            const bytes = new Uint8Array(message as Buffer);
+            if (held && bytes[5] === 41) sent.resolve();
+            if (
+              third !== undefined && hasRoute(bytes[5]) &&
+              routeFrame(bytes).session === third
+            ) {
+              const session = third;
+              // The server cannot read this request.
+              sent.promise.then(() =>
+                route.send(Buffer.from(encodeControl({
+                  kind: "closing",
+                  reason: "protocol",
+                  session,
+                })))
+              );
+              return;
+            }
+            server.send(message);
+          });
+          server.onMessage((message) => {
+            const bytes = new Uint8Array(message as Buffer);
+            if (hasRoute(bytes[5])) {
+              if (held) return;
+            } else {
+              const control = decodeControl(bytes);
+              if (control.kind === "welcome" && ++sessions === 3) {
+                third = control.session;
+              }
+            }
+            route.send(message);
+          });
+        });
+        await page.reload();
+        await page.locator("cf-input input").waitFor();
+        page.on("dialog", (dialog) => dialog.accept("Work"));
+        await page.getByRole("button", { name: "My Spaces" }).click();
+        await page.getByRole("button", { name: "New persona profile" }).click();
+        await page.getByLabel("Identity key file").setInputFiles(key);
+        const loaded = page.waitForEvent("load");
+        await page.getByRole("button", { name: "Confirm" }).click();
+        await loaded;
+        await page.getByText("No profile yet.").waitFor();
+
+        // The page opens a session of the person to find the persona, then the
+        // persona's own, and then one of the person to list the personas.
+        sessions = 0;
+        await page.reload();
+        await page.getByText("No profile yet.").waitFor();
+        held = true;
+        await page.getByRole("textbox", { name: "Profile name" })
+          .pressSequentially("Ada");
+        await page.getByRole("button", { name: "Save name" }).click();
+        await page.getByText("Session ended (protocol).").waitFor();
+        await page.getByRole("button", { name: "Reconnect", exact: true })
+          .waitFor();
+        expect(
+          await page.getByText("Reconnect without these changes").count(),
+        ).toBe(0);
       },
       false,
       [],

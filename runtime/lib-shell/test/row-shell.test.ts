@@ -2066,6 +2066,8 @@ describe("Compiled-row shell", () => {
         .toBe(false);
       expect(next.pending).toHaveLength(4);
       expect(stored(storage)).toEqual([["e1", "e2", "e3"]]);
+      expect(next.unsaved.map((action) => action.clientEventId))
+        .toEqual(["e4"]);
 
       let changes = 0;
       next.watch(() => changes++);

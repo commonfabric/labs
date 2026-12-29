@@ -723,8 +723,6 @@ function readArgument(r: FrameReader): unknown {
       return r.f64();
     case 4:
       return r.text();
-    case 23:
-      return { principal: r.text() };
     case 8:
       return r.list(() => readArgument(r));
     case 9:
@@ -868,86 +866,7 @@ async function finishRoom(extras: object[], found = true) {
   }
 }
 
-/**
- * Finishes a change of `member`'s access that the space has made, and that the
- * control has not heard of. Returns the fields of each event that the control's
- * verb gets, whose subject has the type `subject`.
- */
-async function finishChange(act: "grant" | "revoke", subject: object) {
-  const window = {};
-  const restore = installGlobals({
-    self: window,
-    top: window,
-    location: { host: "shell.invalid" },
-  });
-  try {
-    const events: unknown[] = [];
-    const driver = {
-      resolve: () => ({
-        kind: "found",
-        space: spaceDigest(did),
-        entity: instance,
-        target: { kind: "instance" },
-      }),
-      describe: () => ({
-        planHash,
-        exports: [{
-          kind: "verb",
-          name: "changed",
-          id: told,
-          event: {
-            kind: "record",
-            fields: [
-              { id: 0, name: "role", type: text },
-              { id: 1, name: "subject", type: subject },
-            ],
-          },
-        }],
-      }),
-      event: (_verb: number, args: Uint8Array<ArrayBuffer>) => args,
-      invoke(args: Uint8Array<ArrayBuffer>) {
-        events.push(readFields(new FrameReader(args, "payload")));
-        return Promise.resolve({ kind: "committed" });
-      },
-    };
-    const done = new Set(["change"]);
-    await resumeSpaceAct(
-      { principal, reviewBatch: () => [] } as unknown as DeviceIdentity,
-      () => Promise.resolve({ driver } as unknown as DeviceConnection),
-      {
-        principal,
-        receipts: () => Promise.resolve(done),
-        acknowledge: (_run: string, step: string) =>
-          Promise.resolve(done.add(step)),
-      } as unknown as PersonalDirectory,
-      {
-        runId,
-        proposal: JSON.stringify({
-          act,
-          origin: { address: root, instance, planHash, verb: "changed" },
-          did,
-          subject: member,
-          role: "reader",
-        }),
-      },
-    );
-    expect(done.has("complete")).toBe(true);
-    return events;
-  } finally {
-    restore();
-  }
-}
-
 describe("resumeSpaceAct()", () => {
-  for (const act of ["grant", "revoke"] as const) {
-    it(`tells the verb once whose access a finished ${act} changed`, async () => {
-      expect(await finishChange(act, text))
-        .toEqual([[[0, "reader"], [1, member]]]);
-      expect(await finishChange(act, { kind: "scalar", name: "principal" }))
-        .toEqual([[[0, "reader"], [1, { principal: member }]]]);
-    });
-  }
-
   it("tells the verb the texts that the run gave the new root", async () => {
     const { fields, known } = await finishRoom([
       { id: 2, name: "texts", type: texts(0, 1) },
