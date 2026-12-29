@@ -298,6 +298,7 @@ pub fn outcome(reply: &Outcome, address: &Address) -> Result<Json> {
     Ok(match reply {
         Outcome::Receipt(r) => receipt(r, address)?,
         Outcome::Rejected { reason } => refused("rejected", reason),
+        Outcome::Unknown => json!({"status":"uncertain"}),
         Outcome::Busy { retry_after_ms } => {
             json!({"status":"busy","retry_after_ms":retry_after_ms})
         }

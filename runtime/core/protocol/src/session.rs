@@ -165,6 +165,8 @@ pub enum Refused {
     UpdateRequired,
     Authentication,
     Unavailable,
+    /// A reason that this build does not know. It is only read.
+    Unknown,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
@@ -174,6 +176,8 @@ pub enum Closing {
     Expired,
     Authority,
     Features,
+    /// A reason that this build does not know. It is only read.
+    Unknown,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -441,7 +445,7 @@ impl Control {
                     [1] => Refused::UpdateRequired,
                     [2] => Refused::Authentication,
                     [3] => Refused::Unavailable,
-                    _ => return Err(Error::Encoding),
+                    [_] => Refused::Unknown,
                 },
                 features: f.names(2)?,
                 retry_after_ms: f.optional_u32(3)?,
@@ -459,7 +463,7 @@ impl Control {
                     [1] => Closing::Expired,
                     [2] => Closing::Authority,
                     [3] => Closing::Features,
-                    _ => return Err(Error::Encoding),
+                    [_] => Closing::Unknown,
                 },
                 retry_after_ms: f.optional_u32(2)?,
             },
@@ -484,6 +488,14 @@ impl Control {
         let mut fields = Vec::new();
         let mut add = |tag, bytes: &[u8]| fields.push((tag, bytes.to_vec()));
         let tag = match self {
+            Self::Refused {
+                reason: Refused::Unknown,
+                ..
+            }
+            | Self::Closing {
+                reason: Closing::Unknown,
+                ..
+            } => return Err(Error::Encoding),
             Self::Challenge {
                 nonce,
                 identity,

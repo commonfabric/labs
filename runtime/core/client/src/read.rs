@@ -115,6 +115,7 @@ impl Client {
                 }
                 Err(Failure(reply).into())
             }
+            Resolved::Unknown => Err(Failure(json!({"status":"refused","class":"unknown"})).into()),
             Resolved::Unavailable { retry_after_ms } => {
                 Err(Failure(json!({"status":"busy","retry_after_ms":retry_after_ms})).into())
             }

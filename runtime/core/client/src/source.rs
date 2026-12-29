@@ -226,6 +226,12 @@ impl Client {
                 ("refused", vec![])
             }
             SaveResult::Fault => ("fault", vec![]),
+            // A check changes nothing, so its unknown answer is a refusal.
+            SaveResult::Unknown if check => {
+                reply["class"] = json!("unknown");
+                ("refused", vec![])
+            }
+            SaveResult::Unknown => ("uncertain", vec![]),
             _ => return Err("Unexpected install or plan claim".into()),
         };
         reply["status"] = json!(status);
@@ -294,6 +300,7 @@ impl Client {
             }),
             SourceResult::NoSource => json!({"status":"no-source"}),
             SourceResult::Refused => json!({"status":"refused"}),
+            SourceResult::Unknown => json!({"status":"refused","class":"unknown"}),
         };
         reply["revision"] = json!(options.revision);
         reply["plan_hash"] = json!(hex::encode(hash));

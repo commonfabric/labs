@@ -164,7 +164,7 @@ impl Fabric {
             if !engine.client.is_connected() {
                 engine
                     .client
-                    .reconnect()
+                    .connect_again()
                     .await
                     .map_err(|e| failure(e.into()))?;
             }

@@ -160,6 +160,7 @@ fn c1_interactions() {
                         Reason::ExpiredBurst(_) => 1,
                         Reason::StaleRender => 2,
                         Reason::BudgetBatchPair(_) => 3,
+                        Reason::Unknown => panic!("Unknown reason"),
                     }
                 );
                 failure.encode().unwrap()

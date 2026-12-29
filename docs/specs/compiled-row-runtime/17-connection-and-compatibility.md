@@ -186,6 +186,12 @@ named features.
   server offers it. A new reason, class or kind of outcome is such an
   addition: a session that did not list its feature gets the known one that
   asks the same of the client.
+
+  A new reason of a refusal, a failed signed action, a save or a source reply
+  states its data in the message's list of fields, and never before that list.
+  These messages do not state the length of what comes before the list, so a
+  client that does not know the reason finds the list only if the reason brings
+  no data there.
 - **CONN-7.** A client lists the features it understands and the features
   it requires. The server refuses a session that requires a feature the
   server does not offer, and a session that does not list a feature the
@@ -639,8 +645,12 @@ it stops, and a person mounts it again. The native client connects again by
 itself for a write that it sent, unless its program turns that off. It makes one
 attempt at once after a lost connection. After `restart`, `expired` and
 `unavailable` it waits as above, within the limit that its program sets for the
-write. Its own wait starts again with each write. The rest of CONN-27, and
-CONN-28, are not built.
+write. Its own wait starts again with each write. It does the same after a
+reason that it does not know, if a time is stated. `cf session --recover` and
+the harness wait before each connection as CONN-27 says. `cf` goes on for at
+most a minute while its first connection is refused for a reason that can pass.
+The native client does what CONN-28 says. The rest of CONN-27, and CONN-28 in
+the browser, are not built.
 
 ### Builds and assets
 

@@ -122,6 +122,8 @@ pub(super) fn outcome(
             }
             .cloned();
         }
+        // The server's answer is one that this client does not know.
+        Some("uncertain") => out = failed(Class::unknown_effect(), false, bound),
         Some("fault") => out = failed(Class::fault(), false, bound),
         Some("plan-changed") => out = failed(Class::plan_changed(), false, bound),
         _ => return Err("Unrecognized server outcome".into()),
@@ -517,7 +519,7 @@ impl Engine {
                     continue;
                 }
                 Err(e) if lost(&*e) && self.client.journaled(id)?.is_some() => {
-                    self.client.reconnect().await?;
+                    self.client.connect_again().await?;
                     replay = save;
                     if client::now() >= until {
                         return Ok(pending(PendingOn::Provider, &self.governed));
@@ -663,6 +665,21 @@ mod tests {
             ..Default::default()
         };
         outcome(reply, &Label::default(), save, None)
+    }
+
+    #[test]
+    fn t_conn_19_an_unknown_kind_of_outcome_is_an_unknown_effect() {
+        for (status, class) in [
+            ("uncertain", Class::unknown_effect()),
+            ("fault", Class::fault()),
+        ] {
+            let out = answered(json!({"status":status}), false).unwrap();
+            assert!(
+                matches!(&out.disposition, Disposition::Failed { class: found, .. } if *found == class),
+                "{:?}",
+                out.disposition
+            );
+        }
     }
 
     #[test]

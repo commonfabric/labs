@@ -577,11 +577,18 @@ fn lost(error: &(dyn std::error::Error + Send + Sync + 'static)) -> bool {
 /// The wait that the server asks for before a new connection, if `error` is an
 /// end or a refusal after which a client connects again by itself (CONN-11,
 /// CONN-17). A `restart` without a time answers a release and asks for none.
-fn asked_to_return(error: &(dyn std::error::Error + Send + Sync + 'static)) -> Option<u32> {
+/// After a reason that it does not know, a client does so if a time is stated
+/// (CONN-27).
+pub(crate) fn asked_to_return(
+    error: &(dyn std::error::Error + Send + Sync + 'static),
+) -> Option<u32> {
     let reply = &error.downcast_ref::<Failure>()?.0;
     match (reply["status"].as_str()?, reply["reason"].as_str()?) {
         ("closing", "restart") if reply["retry_after_ms"].is_null() => None,
         ("closing", "restart" | "expired") | ("refused", "unavailable") => Some(retry_after(reply)),
+        ("closing" | "refused", "unknown") if !reply["retry_after_ms"].is_null() => {
+            Some(retry_after(reply))
+        }
         _ => None,
     }
 }
@@ -644,7 +651,19 @@ impl Client {
             Ok(entry)
         })
         .await??;
-        Box::pin(self.transmit(outage, entry, false)).await
+        let result = Box::pin(self.transmit(outage, entry, false)).await;
+        self.note_uncertain(id, result)
+    }
+
+    /// Remembers an event that got an unknown answer, so that this session
+    /// does not send it again.
+    fn note_uncertain(&self, id: Id, result: Result<LabeledOutcome>) -> Result<LabeledOutcome> {
+        if let Ok(outcome) = &result
+            && outcome.json["status"] == "uncertain"
+        {
+            self.uncertain.lock().unwrap().insert(id);
+        }
+        result
     }
 
     fn entry(&self, id: Id) -> Result<Entry> {
@@ -813,8 +832,15 @@ impl Client {
         {
             return self.record(entry, result).await;
         }
+        if self.uncertain.lock().unwrap().contains(&id) {
+            return Ok(LabeledOutcome {
+                json: json!({"status":"uncertain","client_event_id":hex::encode(id)}),
+                ..Default::default()
+            });
+        }
         self.resolve_instances(&entry).await?;
-        Box::pin(self.transmit(outage, entry, true)).await
+        let result = Box::pin(self.transmit(outage, entry, true)).await;
+        self.note_uncertain(id, result)
     }
 
     // CALL-10. A missing receipt only licenses replay within retained history.
@@ -993,14 +1019,18 @@ impl Client {
                 Key::Request(request.request_id),
                 request.encode().ok_or("Invalid outcome request")?,
             )
-            .await?;
-        let Some(Settled {
-            seq: _,
-            request_id: _,
-            state,
-        }) = Settled::decode(&bytes)
-        else {
-            return Err("Expected settled".into());
+            .await;
+        let state = match bytes {
+            Ok(bytes) => Settled::decode(&bytes).ok_or("Expected settled")?.state,
+            // The refusal of a question says nothing about the event.
+            Err(error)
+                if error
+                    .downcast_ref::<crate::Failure>()
+                    .is_some_and(|f| f.0["status"] == "refused" && f.0["class"] == "unknown") =>
+            {
+                SettledState::Unknown
+            }
+            Err(error) => return Err(error),
         };
 
         let mut reply = match state {
@@ -1008,6 +1038,10 @@ impl Client {
                 LabeledOutcome::from_receipt(values::receipt(&receipt, address)?, &receipt)
             }
             SettledState::Found(_) => return Err("Unexpected receipt ID".into()),
+            SettledState::Unknown => LabeledOutcome {
+                json: json!({"status":"uncertain"}),
+                ..Default::default()
+            },
             SettledState::Admitted => LabeledOutcome {
                 json: json!({"status":"admitted"}),
                 ..Default::default()
@@ -1080,7 +1114,7 @@ impl Client {
         Self::annotate(entry, result)?;
         if !matches!(
             result["status"].as_str(),
-            Some("busy" | "admitted" | "not-recorded")
+            Some("busy" | "admitted" | "not-recorded" | "uncertain")
         ) {
             let name = hex::encode(entry.client_event_id);
             let lock = journal.lock_entry(&name)?;

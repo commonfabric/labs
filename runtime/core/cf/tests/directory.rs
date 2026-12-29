@@ -3348,6 +3348,8 @@ impl Session {
 struct Relay {
     origin: String,
     open: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// Counts the connections that ended because the relay was not open.
+    refused: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     /// Drops what clients send, so that a request is never delivered.
     discarding: std::sync::Arc<std::sync::atomic::AtomicBool>,
     /// Receives a message for each piece that was dropped.
@@ -3370,17 +3372,20 @@ impl Relay {
             discarded,
             origin: format!("ws://{}", listener.local_addr().unwrap()),
             open: Default::default(),
+            refused: Default::default(),
             discarding: Default::default(),
             streams: Default::default(),
         };
         let target = s.origin.trim_start_matches("ws://").to_owned();
         let (open, streams) = (relay.open.clone(), relay.streams.clone());
+        let refused = relay.refused.clone();
         let discarding = relay.discarding.clone();
         std::thread::spawn(move || {
             for client in listener.incoming() {
                 let client = client.unwrap();
                 let mut kept = streams.lock().unwrap();
                 if !open.load(std::sync::atomic::Ordering::SeqCst) {
+                    refused.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                     continue;
                 }
                 let server = std::net::TcpStream::connect(&target).unwrap();
@@ -3645,7 +3650,7 @@ fn a_recovering_session_replaces_a_lost_connection_and_reopens_its_follows() {
     assert_eq!(lines[1]["reply"]["edits"], first["edits"], "{lines:?}");
     assert_eq!(lines[2]["reply"], connected, "{lines:?}");
 
-    // The connection comes back at once.
+    // The connection comes back without a request.
     relay.cut();
     let line = session.receive();
     assert_eq!(line["id"], 4);
@@ -3654,7 +3659,7 @@ fn a_recovering_session_replaces_a_lost_connection_and_reopens_its_follows() {
     let again = session.receive();
     assert_eq!(again["reply"]["edits"], first["edits"], "{again}");
 
-    // The connection stays away until the host asks for something.
+    // A request that waits for the same attempt fails with it.
     relay.admit(false);
     relay.cut();
     let line = session.receive();
@@ -3669,6 +3674,20 @@ fn a_recovering_session_replaces_a_lost_connection_and_reopens_its_follows() {
     for line in &lines {
         assert_eq!(line["reply"]["edits"], first["edits"], "{line}");
     }
+
+    // The follow alone goes on after an attempt that failed.
+    let refused = relay.refused.load(std::sync::atomic::Ordering::SeqCst);
+    relay.admit(false);
+    relay.cut();
+    let line = session.receive();
+    assert_eq!(line["reply"]["status"], "interrupted", "{line}");
+    while relay.refused.load(std::sync::atomic::Ordering::SeqCst) == refused {
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    relay.admit(true);
+    let line = session.receive();
+    assert_eq!(line["id"], 4);
+    assert_eq!(line["reply"]["edits"], first["edits"], "{line}");
     session.close();
 }
 

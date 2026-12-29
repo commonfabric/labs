@@ -146,7 +146,7 @@ impl Setter {
         );
         let mut result = client.query(address, sha256(&target), sha256(&id)).await?;
         if result["status"] != "not-recorded" {
-            if result["status"] != "admitted" {
+            if !matches!(result["status"].as_str(), Some("admitted" | "uncertain")) {
                 self.settled(id);
             }
             return Ok(Some(result));
