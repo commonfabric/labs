@@ -540,6 +540,12 @@ struct Welcome {
   `NotRecorded` falls before `trimmed_before_ms` or cannot exclude a
   `journal_gap_gen`, and presenting the action for a fresh gesture only when
   `NotRecorded` proves non-execution, CONN-15, CONN-16, CLIENT-112).
+
+  After `protocol` the client gives up the event that the server could not
+  read, and the events that depend on it. It does not store them for a later
+  session, and it lists them to a person who asks to connect again. While more
+  than one event can be the cause, the client gives up none. It keeps them
+  all, and its next session sends them one at a time.
 - **CONN-18.** A session that does not read its messages is not ended for
   that. The server drops its queued deltas and marks its subscriptions
   for resynchronization
