@@ -3719,7 +3719,12 @@ impl BrowserBindings {
                     }
                     client::Outcome::Committed
                 } else {
-                    client::Outcome::Refused
+                    match &stored.disposition {
+                        Disposition::Refused { reason } => client::Outcome::Refused(reason.clone()),
+                        Disposition::Fault => client::Outcome::Fault,
+                        Disposition::Undisclosed => client::Outcome::Undisclosed,
+                        Disposition::PlanChanged | Disposition::Committed { .. } => unreachable!(),
+                    }
                 };
                 replies
                     .entry(request.session.id)

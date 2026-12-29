@@ -15,6 +15,7 @@ import {
   bindBootstrapKey,
   type SessionOptions,
   sessionSocket,
+  socketWelcome,
 } from "../src/host/transport.ts";
 import { browserSupport } from "../src/boot/manifest.ts";
 
@@ -101,6 +102,7 @@ export async function openSession(
       throw new Error("Unknown instance or development signer");
     }
     const root = "hash" in target ? target : target.root;
+    const offers = socketWelcome(socket)?.offers;
     const sub: SubscribeMessage = {
       kind: "subscribe",
       requestId: 1,
@@ -113,7 +115,7 @@ export async function openSession(
       parameters: new Uint8Array(),
       window: { cursor: new Uint8Array(), count: 65536 },
       heldPlanHashes: [],
-      includeChanges: false,
+      includeChanges: offers?.includes("first-drawing") ?? false,
     };
     const next = () =>
       new Promise<MessageEvent>((resolve, reject) => {

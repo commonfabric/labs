@@ -12,7 +12,7 @@ how they were made.
 - [x] Step 1: send the rows of a short list for eligible views of shared data
 - [x] Step 2: draw choices, ticks, new rows and removed rows at once
 - [x] Step 3: time in a new row
-- [ ] Step 4: handlers that read a whole list
+- [x] Step 4: handlers that read a whole list
 - [ ] Step 5: long lists, with a design of its own
 
 ## What a person sees
@@ -294,9 +294,17 @@ on the page. A random draw waits for the server so it shows only one result.
 
 ### 4. Handlers that read a whole list
 
-A handler that scans a list runs in the browser only if the page holds all rows
-of the list by step 1. Otherwise it stops with "a row is missing" and waits for
-the answer. Without this, "Clear completed" could show a wrong count.
+The page can count a shared list, find a row by a field or clear completed
+items when it holds the complete list from step 1. It checks at the scan or
+lookup, including on replay. A complete empty list counts as zero. An empty
+finished view can hide rows, so the page waits for the server and shows none
+of the handler's writes, including those before the read.
+
+A tab has its own lists. When a handler scans one and writes stored rows,
+the server checks the rows that the event can state (CLIENT-53). Personal
+lists arrive as finished views, so a handler that scans one waits for
+the answer. A following press can still
+name a personal row that the first press created and chose (CLIENT-46).
 
 ### 5. Long lists
 
@@ -366,11 +374,12 @@ d446443222 opens it with 300. More were not tried.
 | --- | --- |
 | 0 | 0, and about 2,300 bytes of script before compression |
 | 1 | Below 1 KB |
-| 2 | Measured growth of 7,918 bytes with gzip, to 649,736 bytes |
-| 3 | Close to 0 |
-| 4 | Below 1 KB |
+| 2 | Measured size of 673,498 bytes with gzip at `ad94a243b7` |
+| 3 | Measured growth of 765 bytes with gzip, to 674,263 bytes |
+| 4 | Measured growth of 1,647 bytes with gzip, to 675,910 bytes |
 | 5 | Unknown |
 
+The builds for steps 2 through 4 share the same base, `0a2c166b97`.
 The temporary limit of the module is 1,048,576 compressed bytes
 (`runtime/core/wasm-size-ceiling.txt`), giving ample headroom for steps 1, 2
 and 4 before a later pass shrinks the module back down. The
