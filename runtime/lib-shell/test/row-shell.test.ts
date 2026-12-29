@@ -1,5 +1,6 @@
 import { boundWelcome, savedDevice } from "./device.fixture.ts";
 import {
+  EVENT_WINDOW,
   type PendingEvents,
   PendingEventsStore,
 } from "../../client/src/host/pending-events.ts";
@@ -2201,6 +2202,28 @@ describe("Compiled-row shell", () => {
       expect(test.original.unread).toEqual([]);
       expect(test.original.pending).toHaveLength(3);
       expect(test.commits).toEqual(["e1", "e2", "e3"]);
+    });
+
+    it("sends an action that the page held back, after the others are given up", async () => {
+      const test = run(disk());
+      const { original, commits } = test;
+      await original.boot();
+      const names = Array.from(
+        { length: EVENT_WINDOW + 1 },
+        (_, i) => "f0" + i.toString(16).padStart(2, "0"),
+      );
+      for (const clientEventId of names) {
+        original.submit({ ...test.events[0], clientEventId }, clientEventId);
+      }
+      expect(commits).toEqual(names.slice(0, EVENT_WINDOW));
+
+      const listed = original.unread.map((action) => action.clientEventId);
+      expect(listed).toEqual(names.slice(0, EVENT_WINDOW));
+      await original.forget(new Set(listed));
+      expect(commits).toHaveLength(EVENT_WINDOW);
+      await original.reload();
+      await test.open().boot();
+      expect(commits).toEqual(names);
     });
 
     it("does not need the storage when nothing is stored", async () => {
