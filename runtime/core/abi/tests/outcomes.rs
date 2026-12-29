@@ -115,7 +115,7 @@ fn unknown_class_skips_the_complete_detail() {
     assert_eq!(
         Response::decode(None, &bytes),
         Some(Response::Rejected {
-            reason: Reason::new(ReasonClass::Unavailable)
+            reason: Reason::new(ReasonClass::Unknown)
         })
     );
     bytes[1] = ReasonClass::NotFound.code();
@@ -128,7 +128,7 @@ fn an_unknown_case_keeps_its_class() {
     for (class, shown) in [
         (
             ReasonClass::Role(schema::Role::Sender),
-            ReasonClass::Unavailable,
+            ReasonClass::Unknown,
         ),
         (
             ReasonClass::ENDED,
@@ -167,8 +167,8 @@ fn t_call_18_shared_outcome_envelopes() {
             .map(|p| u8::from_str_radix(std::str::from_utf8(p).unwrap(), 16).unwrap())
             .collect::<Vec<_>>()
     };
-    for group in ["accepted", "skipped", "refused"] {
-        for v in file["outcomes"][group].as_array().unwrap() {
+    for (group, cases) in file["outcomes"].as_object().unwrap() {
+        for v in cases.as_array().unwrap() {
             let bytes = hex(v["hex"].as_str().unwrap());
             let encoded = match bytes[5] {
                 OUTCOME => OutcomeQuery::decode(&bytes).and_then(|m| {
@@ -186,6 +186,7 @@ fn t_call_18_shared_outcome_envelopes() {
                     assert_eq!((m.seq, m.request_id), (3, 9));
                     let expected = &v["value"]["state"];
                     match &m.state {
+                        SettledState::Unknown => return None,
                         SettledState::Found(receipt) => {
                             assert_eq!(receipt.event, Some(vec![0x33; 32]));
                             assert_eq!(receipt.generation, 2);
@@ -249,7 +250,8 @@ fn t_call_18_shared_outcome_envelopes() {
                 }),
                 _ => panic!("Unexpected outcome kind"),
             };
-            if group == "refused" {
+            // An unknown state is read, and has no encoding.
+            if ["refused", "unknown"].contains(&group.as_str()) {
                 assert!(encoded.is_none(), "{v}");
             } else {
                 assert_eq!(

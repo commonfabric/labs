@@ -69,6 +69,8 @@ pub enum SaveResult {
     },
     Refused,
     Fault,
+    /// An answer that this build does not know. The save may have taken effect.
+    Unknown,
 }
 
 /// The declaration can be in a different module from the bundle's root.
@@ -123,6 +125,8 @@ pub enum SourceResult {
     },
     NoSource,
     Refused,
+    /// An answer that this build does not know. It is only read.
+    Unknown,
 }
 
 /// Transport sequence numbers include these replies. Core ordinals exclude them.
@@ -321,6 +325,7 @@ impl SourceMessage {
                     }
                     SourceResult::NoSource => w.byte(1)?,
                     SourceResult::Refused => w.byte(2)?,
+                    SourceResult::Unknown => return Err(Error::Encoding),
                 }
             }
         }
@@ -415,7 +420,7 @@ impl SourceMessage {
                     }
                     1 => SourceResult::NoSource,
                     2 => SourceResult::Refused,
-                    _ => return Err(Error::Encoding),
+                    _ => SourceResult::Unknown,
                 },
             },
             _ => return Err(Error::Encoding),
@@ -569,6 +574,7 @@ impl SaveResult {
             }
             Self::Refused => w.byte(4),
             Self::Fault => w.byte(5),
+            Self::Unknown => Err(Error::Encoding),
         }
     }
 
@@ -593,7 +599,7 @@ impl SaveResult {
             },
             4 => Self::Refused,
             5 => Self::Fault,
-            _ => return Err(Error::Encoding),
+            _ => Self::Unknown,
         };
         result.check()?;
         Ok(result)

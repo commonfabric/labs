@@ -36,6 +36,8 @@ pub enum Resolved {
     Unavailable {
         retry_after_ms: u32,
     },
+    /// An answer that this build does not know. It is only read.
+    Unknown,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -181,6 +183,7 @@ impl ResolvedMessage {
 impl Resolved {
     fn write(&self, w: &mut Writer) -> Result<()> {
         match self {
+            Self::Unknown => Err(Error::Encoding),
             Self::NotFound => w.byte(0),
             Self::Unavailable { retry_after_ms } => {
                 w.byte(1)?;
@@ -278,7 +281,7 @@ impl Resolved {
                     canonical: address(r.rest())?.into(),
                 });
             }
-            _ => return Err(Error::Encoding),
+            _ => return Ok(Self::Unknown),
         };
         r.finish()?;
         Ok(result)
@@ -528,6 +531,7 @@ mod tests {
         let m = ResolvedMessage::decode(&bytes)?;
         let result = match &m.result {
             Resolved::NotFound => json!({"kind":"notFound"}),
+            Resolved::Unknown => return None,
             Resolved::Unavailable { retry_after_ms } => {
                 json!({"kind":"unavailable","retryAfterMs":retry_after_ms})
             }

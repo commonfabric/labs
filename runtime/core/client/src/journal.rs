@@ -561,7 +561,8 @@ pub(crate) fn uncertain_miss(result: &Json, generation: Option<u64>, created: f6
     )
 }
 
-/// Whether the connection ended, rather than the server or a deadline.
+/// Whether the session ended, rather than a request or its deadline, in a way
+/// after which the client connects again by itself.
 fn lost(error: &(dyn std::error::Error + Send + Sync + 'static)) -> bool {
     error
         .downcast_ref::<io::Error>()
@@ -570,6 +571,7 @@ fn lost(error: &(dyn std::error::Error + Send + Sync + 'static)) -> bool {
         || error
             .downcast_ref::<ClientError>()
             .is_some_and(ClientError::is_unreachable)
+        || error.is::<crate::Failure>() && crate::Ended::of(error).by_itself
 }
 
 impl Client {
@@ -626,7 +628,19 @@ impl Client {
             Ok(entry)
         })
         .await??;
-        Box::pin(self.transmit(entry, false)).await
+        let result = Box::pin(self.transmit(entry, false)).await;
+        self.note_uncertain(id, result)
+    }
+
+    /// Remembers an event that got an unknown answer, so that this session
+    /// does not send it again.
+    fn note_uncertain(&self, id: Id, result: Result<LabeledOutcome>) -> Result<LabeledOutcome> {
+        if let Ok(outcome) = &result
+            && outcome.json["status"] == "uncertain"
+        {
+            self.uncertain.lock().unwrap().insert(id);
+        }
+        result
     }
 
     fn entry(&self, id: Id) -> Result<Entry> {
@@ -795,8 +809,15 @@ impl Client {
         {
             return self.record(entry, result).await;
         }
+        if self.uncertain.lock().unwrap().contains(&id) {
+            return Ok(LabeledOutcome {
+                json: json!({"status":"uncertain","client_event_id":hex::encode(id)}),
+                ..Default::default()
+            });
+        }
         self.resolve_instances(&entry).await?;
-        Box::pin(self.transmit(entry, true)).await
+        let result = Box::pin(self.transmit(entry, true)).await;
+        self.note_uncertain(id, result)
     }
 
     // CALL-10. A missing receipt only licenses replay within retained history.
@@ -975,14 +996,18 @@ impl Client {
                 Key::Request(request.request_id),
                 request.encode().ok_or("Invalid outcome request")?,
             )
-            .await?;
-        let Some(Settled {
-            seq: _,
-            request_id: _,
-            state,
-        }) = Settled::decode(&bytes)
-        else {
-            return Err("Expected settled".into());
+            .await;
+        let state = match bytes {
+            Ok(bytes) => Settled::decode(&bytes).ok_or("Expected settled")?.state,
+            // The refusal of a question says nothing about the event.
+            Err(error)
+                if error
+                    .downcast_ref::<crate::Failure>()
+                    .is_some_and(|f| f.0["status"] == "refused" && f.0["class"] == "unknown") =>
+            {
+                SettledState::Unknown
+            }
+            Err(error) => return Err(error),
         };
 
         let mut reply = match state {
@@ -990,6 +1015,10 @@ impl Client {
                 LabeledOutcome::from_receipt(values::receipt(&receipt, address)?, &receipt)
             }
             SettledState::Found(_) => return Err("Unexpected receipt ID".into()),
+            SettledState::Unknown => LabeledOutcome {
+                json: json!({"status":"uncertain"}),
+                ..Default::default()
+            },
             SettledState::Admitted => LabeledOutcome {
                 json: json!({"status":"admitted"}),
                 ..Default::default()
@@ -1062,7 +1091,7 @@ impl Client {
         Self::annotate(entry, result)?;
         if !matches!(
             result["status"].as_str(),
-            Some("busy" | "admitted" | "not-recorded")
+            Some("busy" | "admitted" | "not-recorded" | "uncertain")
         ) {
             let name = hex::encode(entry.client_event_id);
             let lock = journal.lock_entry(&name)?;
@@ -1331,7 +1360,9 @@ impl Client {
         if let Some(writer) = self.writer.as_mut() {
             let sent = match Box::pin(writer.transmit(entry.clone(), replay)).await {
                 Err(e) if self.auto_reconnect && lost(&*e) => {
-                    let mut next = Box::pin(self.reopened()).await?;
+                    let Some(mut next) = Box::pin(self.reopened(&*e)).await? else {
+                        return Err(e);
+                    };
                     if (entry.verb == "save" && self.lock_edits && !next.lock_edits)
                         || !next.may_resend(self, &entry)
                     {
@@ -1439,7 +1470,9 @@ impl Client {
         let reply = match self.exchange(key, bytes).await {
             Ok(reply) => reply,
             Err(e) if self.auto_reconnect && lost(&*e) => {
-                let mut next = Box::pin(self.reopened()).await?;
+                let Some(mut next) = Box::pin(self.reopened(&*e)).await? else {
+                    return Err(e);
+                };
                 if (needs_edits && !next.lock_edits) || !next.may_resend(self, &entry) {
                     return Err(e);
                 }

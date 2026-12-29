@@ -43,7 +43,10 @@ use tokio_tungstenite::{
 };
 
 mod routes;
-use crate::{ClientError, ClientResult, Failure, Id, Journal, Json, Result, json, random, usage};
+use crate::{
+    ClientError, ClientResult, Ended, Failure, Id, Journal, Json, Result, Waits, json, random,
+    usage,
+};
 use routes::Routes;
 pub(crate) use routes::{Inbox, Key};
 
@@ -130,6 +133,10 @@ pub struct Client {
     /// Sends this client's writes, where another session has to.
     pub(crate) writer: Option<Box<Client>>,
     pub(crate) auto_reconnect: bool,
+    /// The waits before the connections that replace this session.
+    waits: Waits,
+    /// Events that this session got an answer about that it does not know.
+    pub(crate) uncertain: Arc<std::sync::Mutex<BTreeSet<Id>>>,
     pub(crate) lock_edits: bool,
     /// Whether the server reads what this client states with an event.
     pub(crate) statements: bool,
@@ -568,14 +575,80 @@ impl Client {
         Ok(())
     }
 
-    /// Replaces this lease only after authenticating the same deployment.
-    /// Handles and subscriptions on the prior lease remain bound to it.
+    /// Replaces this lease at once, as a person asks for it, and only after
+    /// authenticating the same deployment. Handles and subscriptions on the
+    /// prior lease remain bound to it.
     pub async fn reconnect(&mut self) -> ClientResult<()> {
-        *self = self.reopened().await.map_err(ClientError::classify)?;
+        self.note_end(None);
+        *self = self.attempt().await.map_err(ClientError::classify)?;
         Ok(())
     }
 
-    pub(crate) async fn reopened(&self) -> Result<Self> {
+    /// Replaces this lease as [`Client::reconnect`] does, for a program that
+    /// asks without a person. It waits before each attempt, and goes on after
+    /// a failure that can pass by itself. It stops when the next attempt would
+    /// start later than the connection deadline of its configuration.
+    pub async fn connect_again(&mut self) -> ClientResult<()> {
+        self.note_end(None);
+        *self = match self.replaced().await.map_err(ClientError::classify)? {
+            Some(next) => next,
+            None => return Err(ClientError::Unreachable("Session ended".into())),
+        };
+        Ok(())
+    }
+
+    /// The session that replaces this one after `error` ended it, or `None`
+    /// when the first attempt would start too late.
+    pub(crate) async fn reopened(
+        &mut self,
+        error: &(dyn std::error::Error + Send + Sync + 'static),
+    ) -> Result<Option<Self>> {
+        self.note_end(Some(Ended::of(error)));
+        self.replaced().await
+    }
+
+    /// Starts the wait for the next session, once for each that ended.
+    fn note_end(&mut self, end: Option<Ended>) {
+        if self.waits.is_open() {
+            let stated = |end: &Ended| !end.stated.is_zero();
+            let end = end.filter(stated).or_else(|| self.ended());
+            self.waits.ended(end.unwrap_or(Ended::LOST));
+        }
+    }
+
+    async fn replaced(&mut self) -> Result<Option<Self>> {
+        let deadline = Instant::now() + self.config.connect_timeout;
+        let mut last = None;
+        loop {
+            if self.waits.ready().is_some_and(|ready| ready >= deadline) {
+                return last.map_or(Ok(None), Err);
+            }
+            self.waits.pause().await;
+            let error = match self.attempt().await {
+                Ok(next) => {
+                    // A caller that drops the new session still waits after it.
+                    self.waits.clone_from(&next.waits);
+                    return Ok(Some(next));
+                }
+                Err(error) => error,
+            };
+            if !Ended::of(&*error).by_itself {
+                return Err(error);
+            }
+            last = Some(error);
+        }
+    }
+
+    /// Makes one attempt, and starts the next wait if it fails.
+    async fn attempt(&mut self) -> Result<Self> {
+        let result = self.opened_again().await;
+        if let Err(error) = &result {
+            self.waits.ended(Ended::of(&**error));
+        }
+        result
+    }
+
+    async fn opened_again(&self) -> Result<Self> {
         let mut next = Self::connect_inner(
             &self.endpoint,
             self.credentials.clone(),
@@ -588,6 +661,8 @@ impl Client {
         .await?;
         next.journal_root = self.journal_root.clone();
         next.auto_reconnect = self.auto_reconnect;
+        next.waits = self.waits.clone();
+        next.waits.opened();
         next.busy_retry = self.busy_retry;
         next.busy_hook.clone_from(&self.busy_hook);
         if let Some(writer) = &self.writer {
@@ -695,6 +770,8 @@ impl Client {
         } else {
             Journal(journal_root.0.join(hex::encode(ready.principal.digest())))
         };
+        let mut waits = Waits::default();
+        waits.opened();
         Self {
             commands,
             credentials,
@@ -722,6 +799,8 @@ impl Client {
             max_sessions: ready.max_sessions,
             writer: None,
             auto_reconnect: true,
+            waits,
+            uncertain: Default::default(),
             lock_edits: ready.lock_edits,
             statements: ready.statements,
             system_patterns: None,
@@ -810,6 +889,11 @@ impl Client {
 
     pub fn principal(&self) -> &MlDsa65Did {
         &self.principal
+    }
+
+    /// The delegations that the session presented.
+    pub fn chain(&self) -> &[Delegation] {
+        &self.credentials.chain
     }
 
     /// The identity of the server the session is on.

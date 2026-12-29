@@ -101,6 +101,7 @@ impl Client {
             }
             CreateResult::Created { .. } => return Err("Created space mismatch".into()),
             CreateResult::Refused => json!({"status":"refused"}),
+            CreateResult::Unknown => json!({"status":"uncertain"}),
             CreateResult::Busy { retry_after_ms } => {
                 json!({"status":"busy","retry_after_ms":retry_after_ms})
             }

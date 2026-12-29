@@ -1,6 +1,6 @@
 //! Classifies service failures while preserving the CLI's structured replies.
 
-use crate::Failure;
+use crate::{Ended, Failure};
 use commonfabric_core_ir::plan::UnavailableReason;
 use std::io;
 
@@ -71,13 +71,9 @@ impl ClientError {
                 .map(str::to_owned)
                 .unwrap_or_else(|| reply.to_string());
             return match reply["status"].as_str() {
-                Some("closing") => Self::Unreachable(
-                    reply["reason"]
-                        .as_str()
-                        .map(str::to_owned)
-                        .or(class)
-                        .unwrap_or(message),
-                ),
+                Some("closing") if Ended::of(&*error).by_itself => {
+                    Self::Unreachable(class.unwrap_or(message))
+                }
                 Some("usage") => Self::Usage(message),
                 Some("busy") => Self::Busy {
                     retry_after_ms: reply["retry_after_ms"]
@@ -238,14 +234,17 @@ mod tests {
 
     #[test]
     fn closing_reports_the_lease_failure_reason() {
-        for (field, expected) in [
-            ("reason", "restart"),
-            ("reason", "expired"),
-            ("class", "shutdown"),
-        ] {
-            let reply = json!({"status":"closing", (field):expected});
+        for expected in ["restart", "expired"] {
+            let reply = json!({"status":"closing","reason":expected});
             let error = ClientError::classify(Failure(reply).into());
             assert!(matches!(error, ClientError::Unreachable(reason) if reason == expected));
+        }
+        for expected in ["authority", "features", "protocol", "unknown"] {
+            let reply = json!({"status":"closing","reason":expected});
+            let error = ClientError::classify(Failure(reply).into());
+            assert!(
+                matches!(error, ClientError::Refused { class: Some(reason), .. } if reason == expected)
+            );
         }
     }
 }

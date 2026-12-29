@@ -713,6 +713,7 @@ impl Stage {
                             ReasonClass::Unavailable
                         }
                         Refusal::Limit { .. } => ReasonClass::Budget,
+                        Refusal::Unknown => ReasonClass::Unknown,
                     });
                     let again =
                         refused == Refused(ReasonClass::NotFound) && self.place == TwoServers;

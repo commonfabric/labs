@@ -85,7 +85,13 @@ deployment closed the session, for the `reason` the result names, and gives
 `retry_after_ms` for a restart. `unreachable` means that no connection to the
 deployment carried the request to an answer: it was refused, reset or timed
 out. When a call ends with either status, whether its event committed is
-unknown, and `cf outcome ID` finds out. `error` covers failures without a status of their
+unknown, and `cf outcome ID` finds out. If the deployment closes the session
+with `restart` or `expired`, or the connection is lost, a write connects again
+and asks for the outcome before it sends the event again. It gives up after a
+minute. The status `uncertain` (exit 16) means that the deployment answered
+something that this `cf` does not know, so the event may have taken effect.
+`cf` does not send it again. A refusal for a reason that this `cf` does not
+know has the `class` `unknown`. `error` covers failures without a status of their
 own.
 
 ### Configure services
@@ -835,10 +841,17 @@ can be sent back unchanged. The Rust client returns such text as
     that the session has, and opens one only if there is none. Use it to learn
     whom the session acts as. Each connection reads the key and delegation files
     again.
-    After a loss, the session makes one attempt to connect if there is a follow
-    to reopen or a request to run again. If that fails, or nothing needs the
-    connection, it waits for the next request or `connect`. It does not retry on
-    a timer.
+    After a loss, the session connects again by itself while a follow needs the
+    connection, and once for a request that it runs again. It waits before each
+    attempt: at first for 250 ms, then for twice as long each time, up to 10 s,
+    or for the time that the server asks for if that is longer. A random time of
+    at most the same length, and at most a minute, is added. The waits start
+    again at 250 ms after a connection has stayed open for more than 30 s.
+    If the server ends the session for a reason that does not pass by itself,
+    such as `authority` or `protocol`, the session waits for the next request or
+    `connect`. After `authority` it goes on if the delegation files have changed.
+    A request also waits for the next attempt, and requests that wait together
+    get the same failure. `connect` makes its attempt at once.
     A read that was cut off runs once more, and so does a write that was not
     journaled. `call_reviewed`, `read_row` and `replay` do not. A follow sends the status
     `interrupted`, then a new first window when the connection is back. The same

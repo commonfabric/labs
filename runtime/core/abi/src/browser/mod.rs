@@ -451,6 +451,8 @@ impl Core {
                     let outcome = match response {
                         Response::Busy { .. } => Outcome::Busy,
                         Response::Rejected { .. } => Outcome::Refused,
+                        // The event may have taken effect, so it refuses no other.
+                        Response::Unknown => Outcome::Undisclosed,
                         Response::Settled(receipt) => match receipt.disposition {
                             Disposition::Committed { minted, .. } => {
                                 allocations = minted
@@ -494,10 +496,16 @@ impl Core {
                 let reason = read.byte()?;
                 // Not-found has distinct codes for directory and subscription requests.
                 let busy = reason == 1;
-                if busy {
-                    read.u32()?;
-                } else if reason != 0 && reason != 2 + u8::from(sub != 0) {
-                    return Err(Error::Encoding);
+                match reason {
+                    1 => {
+                        read.u32()?;
+                    }
+                    2 | 3 if reason != 2 + u8::from(sub != 0) => return Err(Error::Encoding),
+                    // A bound and its value.
+                    4 => {
+                        read.take(9)?;
+                    }
+                    _ => {}
                 }
                 read.finish_message()?;
                 self.browser

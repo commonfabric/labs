@@ -17,9 +17,18 @@ use crate::{
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Response {
     Settled(Outcome),
-    Busy { retry_after_ms: u32 },
-    Rejected { reason: Reason },
+    Busy {
+        retry_after_ms: u32,
+    },
+    Rejected {
+        reason: Reason,
+    },
+    /// A kind that this build does not know. It is only read.
+    Unknown,
 }
+
+/// The highest number of a kind that [`Response`] has.
+const LAST_KIND: u8 = 6;
 
 impl Response {
     /// Encodes one bounded reply. The enclosing frame carries the retry key.
@@ -35,6 +44,10 @@ impl Response {
 
     /// Decodes a frame reply with its retry key or an installation without one.
     pub fn decode(event: Option<Vec<u8>>, bytes: &[u8]) -> Option<Self> {
+        // Only the build that defines a kind can tell what follows it.
+        if *bytes.first()? > LAST_KIND {
+            return Some(Self::Unknown);
+        }
         let mut r = Reader::payload(bytes);
         let mut skipped_detail = false;
         let mut response = Self::read(event, &mut r, &mut skipped_detail).ok()?;
@@ -100,8 +113,9 @@ impl Response {
                 w.byte(3)?;
                 w.u32(*retry_after_ms)?;
             }
+            Self::Unknown => return Err(Error::Encoding),
             Self::Rejected { reason } => {
-                w.byte(6)?;
+                w.byte(LAST_KIND)?;
                 write_reason(w, reason)?;
             }
         }
@@ -129,7 +143,7 @@ impl Response {
                     retry_after_ms: r.u32()?,
                 });
             }
-            6 => {
+            LAST_KIND => {
                 return Ok(Self::Rejected {
                     reason: read_reason(r)?.0,
                 });
@@ -234,7 +248,7 @@ fn read_reason(r: &mut Reader) -> Result<(Reason, bool)> {
     .get(code as usize)
     .copied() else {
         // A future class has no interpretable detail in this client.
-        return Ok((Reason::new(Unavailable), !bytes.is_empty()));
+        return Ok((Reason::new(Unknown), !bytes.is_empty()));
     };
     if bytes.is_empty() {
         return Ok((Reason::new(class), false));
@@ -266,7 +280,7 @@ fn read_reason(r: &mut Reader) -> Result<(Reason, bool)> {
                 true,
             ));
         }
-        NotFound | Unavailable | StaleRender | Role(_) | Session(_) | Unsupported(_) => {
+        NotFound | Unavailable | StaleRender | Role(_) | Session(_) | Unsupported(_) | Unknown => {
             return Err(Error::Encoding);
         }
     };

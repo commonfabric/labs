@@ -104,6 +104,7 @@ fn code(reply: &Value) -> u8 {
         Some("unknowable") => 13,
         Some("fresh-gesture-required") => 14,
         Some("incomplete") => 15,
+        Some("uncertain") => 16,
         _ => 1,
     }
 }
@@ -486,6 +487,7 @@ mod tests {
             "not-found",
             "no-source",
             "incomplete",
+            "uncertain",
         ] {
             assert!(codes.insert(code(&json!({"status":status}))));
         }

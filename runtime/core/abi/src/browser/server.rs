@@ -866,4 +866,34 @@ mod tests {
         );
         assert_eq!(core.deliver(&bytes)[5], 1);
     }
+
+    #[test]
+    fn t_conn_18_a_frame_with_an_unknown_kind_of_outcome_is_applied() {
+        let settle = |outcome| {
+            let message = Frame {
+                sequence: 1,
+                plans: vec![],
+                deltas: vec![],
+                settlements: vec![Settlement {
+                    id: vec![0xaa],
+                    outcome,
+                    allocations: vec![],
+                }],
+            };
+            frame(&message, &[], &Default::default(), &Label::clone).unwrap()
+        };
+        let deliver = |kind: u8| {
+            use super::super::outcome::Response;
+            let mut bytes = settle(Outcome::Busy);
+            let known = Response::Busy { retry_after_ms: 0 }.encode().unwrap();
+            let sized = [&(known.len() as u32).to_le_bytes(), &known[..]].concat();
+            let at = bytes.windows(sized.len()).position(|part| part == sized);
+            bytes[at.unwrap() + 4] = kind;
+            crate::Core::default().deliver(&bytes)
+        };
+        let applied = crate::Core::default().deliver(&settle(Outcome::Undisclosed));
+        assert_eq!(deliver(200), applied);
+        // A kind that this build knows has to be whole.
+        assert_ne!(deliver(0), applied);
+    }
 }

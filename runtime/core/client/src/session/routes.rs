@@ -103,6 +103,7 @@ impl Routes {
                 "detail":commonfabric_core_protocol::outcome::Detail::Limit { limit, value },
             }),
             Refusal::Refused => json!({"status":"refused"}),
+            Refusal::Unknown => json!({"status":"refused","class":"unknown"}),
         };
         self.deliver(Key::Request(m.request_id), Err(Failure(detail).into()));
     }
@@ -119,10 +120,14 @@ impl Routes {
                 let failure = commonfabric_core_protocol::interaction::Failure::decode(&bytes)
                     .map_err(|_| "Invalid interaction failure")?;
                 if let Some(key) = Key::event(&failure.client_event_id) {
-                    self.deliver(
-                        key,
-                        Err(crate::ClientError::Protocol(format!("{:?}", failure.reason)).into()),
-                    );
+                    use commonfabric_core_protocol::interaction::Reason;
+                    let error = match failure.reason {
+                        Reason::Unknown => {
+                            Failure(json!({"status":"refused","class":"unknown"})).into()
+                        }
+                        reason => crate::ClientError::Protocol(format!("{reason:?}")).into(),
+                    };
+                    self.deliver(key, Err(error));
                 }
                 return Ok(());
             }
@@ -229,6 +234,15 @@ impl Client {
     /// Reports the observed state of both the socket task and this lease.
     pub fn is_connected(&self) -> bool {
         !self.commands.is_closed() && !self.routes.state.lock().unwrap().closed
+    }
+
+    /// How this session ended, or `None` while it is open.
+    pub fn ended(&self) -> Option<Ended> {
+        if self.is_connected() {
+            return None;
+        }
+        let state = self.routes.state.lock().unwrap();
+        Some(state.failure.as_ref().map_or(Ended::LOST, |f| Ended::of(f)))
     }
 
     pub(crate) fn request_id(&self) -> Result<u32> {
