@@ -343,7 +343,8 @@ impl SessionIds {
     /// Provisional owners are validated against predecessor receipts by the
     /// executor. A literal identifier always needs a prior delivery.
     /// The name of a row that an earlier event creates is no identifier yet. It
-    /// passes here, and no decoder accepts it before its row is looked up.
+    /// passes here with an identifier that no stored row has. To run the event,
+    /// the server must look up the row first.
     pub fn permits(&self, event: &EventMessage) -> bool {
         self.permits_naming(event, false, &NewRows::waiting(&event.dependencies))
     }
