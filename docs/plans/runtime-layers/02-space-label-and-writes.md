@@ -30,7 +30,7 @@ is class 0, in memory `LabelDictionary::public()`.
 | --- | --- |
 | `cfc::resolve` (`exec/src/cfc/mod.rs`): `None => public` for a relation, field or existence without a declaration | constants of the plan, the clock |
 | `World::my_role`, local case (`exec/src/runtime/membership.rs`) | a declared empty list, such as `MaxConfidentiality<T, readonly []>` |
-| New instances: `first_rows` (`server/src/exec_core/composition/mod.rs`) and its copy in `directory/application/compose.rs` refuse any other label; `roles_with_references` (`application/inputs.rs`), through `LabelStore::is_public` | HTTP requests: `Request::public` (`exec/src/outbox/native.rs`), `exec/src/runtime/machine/operations.rs`, `server/src/exec_core/outbox.rs`, `server/src/directory/application/demand.rs` |
+| New instances: `first_rows` (`server/src/exec_core/composition/mod.rs`) and its copy in `directory/application/compose.rs` refuse any other label; `roles_with_references` (`application/inputs.rs`), through `LabelStore::is_public` | HTTP requests to an `everyone` service. `Request::of_page` and `Request::of_handler` (`exec/src/outbox/native.rs`) encode the payload. `LabelDictionary::may_send` (`kernel/src/denied.rs`) checks the request label for the person and the service |
 | `target.existence != Default::default()` in `compose.rs` and `visible` in `directory/remote.rs` | `links::may_follow` (`kernel/src/links.rs`), which refuses every composed web address; component properties (`exec/src/cfc/sinks.rs`, `check_public` in `compiler/src/flow.rs`) |
 
 **A value that leaves its space gets a list of people.** `members_label`
@@ -130,9 +130,10 @@ limit until change 3 of plan 14.
 role cannot read the space. Until
 change 4, the callers of `members_label` replace `Space(here)` by the list of
 people, also inside a clause with alternatives: `User(Ana) or Space(here)`
-becomes Ana or one of the list. Whichever of this change and plan 6, change 2a
-lands second removes the condition of plan 6, change 1, that an `everyone`
-service takes requests only from a space that everybody may read.
+becomes Ana or one of the list. This change also removes the condition of
+EFFECT-2 that an `everyone` service takes requests only from a space that
+everybody may read (`SinkSpec::serves`). `may_send` still compares the label of
+the value with everyone.
 
 _Exported policies:_ `resolve` takes the space of the instance as an argument
 that cannot be missing. `Space(here)` and the `PolicyRef.space` of an exported
@@ -206,21 +207,8 @@ copy; Dana leaves and does not. A page in Dana's Home that shows a note of
 Family which only Dana may read, and stores a copy of it without a call, still
 has the copy after that, and no longer the note. Copied back, the value is
 ordinary. The same with Ana's agent, and with a Family that everyone may read
-until that role is removed (`Request::public`). _Person:_ the first sentence of
+until that role is removed (`SinkSpec::serves` and `LabelDictionary::may_send`). _Person:_ the first sentence of
 this plan. +250 −350. Depends on 3a.
-
-**5a. The store takes a copy of any size.** `commit_batch`
-(`server/src/directory/application/event.rs`) has no byte bound of its own, but
-the store undoes a commit of more than 48 MiB of changed pages (`COMMIT_PAGES`,
-`store/src/binding/mod.rs`), and the event is refused. A value over 512 bytes
-lies once in `blobs` under its hash, so a copy adds 512 bytes and the hash. Two
-things still grow with the text. The reference count lies in the row of the
-bytes, and going from 1 to 2 writes them again (`store/src/log/arguments.rs`):
-give it a table of its own. The text index is written in the same commit: repeat
-a commit that passes the bound without it, and fill it in parts, as after an
-upgrade (SEARCH-17). _Tests:_ `store/tests/sequencer.rs`: an event that copies
-100 texts of 1 MiB, all of them stored before, into a searched field is stored,
-and the search finds them. +250 −50. Depends on nothing.
 
 **5b. A replaced value does not limit the other writes.** A handler that sets
 the title and the private price of an existing item is refused with `policy`,
@@ -306,7 +294,7 @@ besides the owner can, a press that changes a row from before change 1 of plan
 way to give those rows the name of whoever they belong to.
 
 _Person:_ the private price. +500 −250. Depends on 2,
-3a, 5a, 5b, change 5 of plan 1 and change 1 of plan 4. Merge on the same day as
+3a, 5b, change 5 of plan 1 and change 1 of plan 4. Merge on the same day as
 plan 3, change 5: until then a button stores a private value that it passes on
 without its limits. Change 3 of plan 4 follows.
 
@@ -320,13 +308,13 @@ constant or a stored value. Otherwise an amount can depend on the condition.
 
 ## Stored data and running clients
 
-Class 0 means the label of the place, so stored rows need nothing. Opening a
-store moves the reference counts once (5a). A copy of a store under another
-space identifier (clone, branch, restore) changes who may read: whoever copies
-accepts that, or writes `Space(S)` into every such row. The update gate treats a
-pattern update that removes the space from a field's declared label as a release
-of all its values. Copies that list people keep it. Open pages need a reload
-after changes 2 and 4, and two servers that exchange data both need 3b.
+Class 0 means the label of the place, so stored rows need nothing. A copy of a
+store under another space identifier (clone, branch, restore) changes who may
+read: whoever copies accepts that, or writes `Space(S)` into every such row. The
+update gate treats a pattern update that removes the space from a field's
+declared label as a release of all its values. Copies that list people keep it.
+Open pages need a reload after changes 2 and 4, and two servers that exchange
+data both need 3b.
 
 ## Risks
 
@@ -350,8 +338,7 @@ after changes 2 and 4, and two servers that exchange data both need 3b.
 
 In XSPACE-65, an answer holds for the stated time, and only an act needs a fresh
 one. XSPACE-68 names the clause and not a list. PLAN-76, PLAN-80 and PLAN-87
-change with change 5, and CORE-73 (fuel) with its constant charge. STORE-76 and
-STORE-83 change with 5a. D12, LABEL-31 and PLAN-40 stay.
+change with change 5, and CORE-73 (fuel) with its constant charge. D12, LABEL-31 and PLAN-40 stay.
 
 CFC §8.12.5 gets the two labels of a write from
 [specs#173](https://github.com/commonfabric/specs/pull/173), which is open.

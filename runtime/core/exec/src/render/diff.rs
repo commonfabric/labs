@@ -67,6 +67,7 @@ pub(crate) struct Mounted {
     reasons: Vec<Option<UnavailableReason>>,
     slots: Vec<Slot>,
     condition: Option<TimedLabel>,
+    retained: Box<[TimedLabel]>,
     given: Vec<Given>,
 }
 
@@ -147,7 +148,7 @@ impl Mounted {
     /// which the page shows the template.
     pub fn presence(&self) -> impl Iterator<Item = &TimedLabel> {
         let row = self.row.as_ref().map(|row| &row.record.label);
-        self.condition.iter().chain(row)
+        self.condition.iter().chain(row).chain(&self.retained)
     }
 
     pub fn shown(&self, hole: HoleId) -> Option<&Datum> {
@@ -366,6 +367,7 @@ impl Renderer {
             reasons: node.reasons,
             slots: node.slots,
             condition: node.condition,
+            retained: node.retained,
             given,
         })
     }

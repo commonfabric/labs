@@ -345,6 +345,10 @@ struct Pending {
 }
 
 impl Administration {
+    pub(super) fn removed_instance(&self, id: Id) -> bool {
+        self.removed.contains_key(&id)
+    }
+
     // Once the first managed update replaces the configured head, neither
     // source history nor the active plan identifies the old head reliably.
     // Keep its exact prefix with that update, including plan-only installs.
@@ -393,12 +397,16 @@ impl Administration {
     /// Whether an editor who read `revision` knows the source that runs. What
     /// the host has installed since then has the same source (LIFE-90).
     fn holds_revision(&self, lineage: LineageId, revision: u64) -> bool {
-        let versions = self.versions.get(&lineage).into_iter().flatten();
-        // An entry without a version is a removal, which ends the search.
-        let mut newest_first = versions.rev().map_while(|(_, saved)| *saved);
-        newest_first
+        self.newest_first(lineage)
             .find(|saved| saved.actor != HOST || saved.revision <= revision)
             .is_some_and(|saved| saved.revision == revision)
+    }
+
+    /// The versions of `lineage` since it was last installed, newest first.
+    pub(super) fn newest_first(&self, lineage: LineageId) -> impl Iterator<Item = Saved> + '_ {
+        let versions = self.versions.get(&lineage).into_iter().flatten();
+        // An entry without a version is a removal.
+        versions.rev().map_while(|(_, saved)| *saved)
     }
 
     pub(super) fn running(&self) -> impl Iterator<Item = Saved> + '_ {
@@ -898,7 +906,7 @@ impl SpaceInstance {
     /// Whether an event removed this top-level instance. An instance that is
     /// neither live nor removed has a record that this space could not adopt.
     pub fn removed_instance(&self, id: Id) -> bool {
-        self.admin.removed.contains_key(&id)
+        self.admin.removed_instance(id)
     }
 
     /// Enumerates the top-level instances that events have removed.
@@ -1697,7 +1705,8 @@ impl SpaceInstance {
         };
         let broken_binding = |plan: &VerifiedPlan<'_>| {
             if branch.is_none() {
-                return crate::upgrade::broken_binding(&self.store, verified, plan);
+                let gone = |id| self.removed_instance(id);
+                return crate::upgrade::broken_binding(&self.store, &gone, verified, plan);
             }
             crate::upgrade::broken_branch_binding(self, base, &removed, verified, plan, |peer| {
                 peers

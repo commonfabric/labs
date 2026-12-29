@@ -14,7 +14,7 @@ import type {
   SubmitResult,
 } from "../../client/src/host/core-codec.ts";
 import type { ValueShape } from "../../client/src/render/ir.ts";
-import { changedReview } from "../../client/src/render/renderer.ts";
+import { changedReview, textLost } from "../../client/src/render/renderer.ts";
 import { TrustedValue } from "../../client/src/render/sinks.ts";
 import type {
   Attribute,
@@ -324,6 +324,15 @@ function change(read: FrameReader): Change {
           : "failed",
       };
     }
+    case 15:
+      return { kind: "Refused", event: undefined, reason: textLost };
+    case 16:
+      return {
+        kind: "Refused",
+        subId: read.u32(),
+        event: undefined,
+        reason: { class: "policy" },
+      };
     default:
       throw new TypeError("Invalid render command tag");
   }

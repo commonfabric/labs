@@ -307,6 +307,7 @@ const Maker = pattern((s:PatternState<{title:string}>)=>({[UI]:<button onClick={
 const Page = pattern((s:PatternState<State>)=>({MAKE[UI]:<div>OUTER{s.notes.map(({note})=><section>{note}</section>)}</div>}));
 export default Page;
 "#;
+    let part = ("OUTER", "<Maker title={s.title}/>");
     let composed = |parts: &[(&str, &str)]| {
         let mut source = PAGE.to_owned();
         for name in ["OUTER", "INNER", "WISH", "MAKE", "COPY"] {
@@ -321,6 +322,19 @@ export default Page;
         let page = decode_executable(&compiled.plan_bytes).unwrap();
         let hash = write(dir.path(), &page);
         let assets = PlanAssets::catalog(dir.path(), hash, &[]).unwrap();
+        if parts == [part] {
+            // The mounted Maker can draw without the plan of the Note it makes.
+            let mut drawn = assets.part_hashes([hash]).unwrap();
+            drawn.remove(&hash);
+            let maker = drawn.pop_first().unwrap();
+            assert!(drawn.is_empty());
+            let maker = assets.entries[&maker].installed.verified();
+            assert!(!demand::needs_mounted_window(
+                &PlanAssets::default(),
+                &page,
+                &maker,
+            ));
+        }
         let subscription = BrowserSubscription {
             id: 1,
             space: vec![1; 32],
@@ -339,7 +353,6 @@ export default Page;
     // The handler that makes them is in the page, in a part of the page, or in
     // an instance that the page shows.
     let page = ("MAKE", "make:make(s),");
-    let part = ("OUTER", "<Maker title={s.title}/>");
     let shown = ("COPY", "copy:copy(s),");
     for parts in [&[page][..], &[part], &[shown], &[page, part, shown]] {
         assert_eq!(composed(parts), (true, 0), "{parts:?}");
@@ -1056,6 +1069,17 @@ fn a_page_takes_a_loaded_list_only_when_it_reads_it() -> HostResult<()> {
 /// time has no position for that, so its page loads its rows at each change.
 #[test]
 fn a_page_loads_nothing_for_a_change_that_it_does_not_show() -> HostResult<()> {
+    counts_loads(false)
+}
+
+/// The same holds for a page with a place for another instance, as long as none
+/// is there.
+#[test]
+fn a_page_with_an_empty_place_loads_nothing_for_a_change_that_it_does_not_show() -> HostResult<()> {
+    counts_loads(true)
+}
+
+fn counts_loads(place: bool) -> HostResult<()> {
     #[derive(Clone, Copy, Debug)]
     enum Change {
         None,
@@ -1118,6 +1142,10 @@ fn a_page_loads_nothing_for_a_change_that_it_does_not_show() -> HostResult<()> {
         panic!("Missing delivery")
     };
     drop(sequencer);
+    let peer = core.bindings.peers.get_mut(&actor.id).unwrap();
+    let demand = peer.demand.get_mut(&1).unwrap();
+    demand.shows_exports = place;
+    demand.reads_members = place;
 
     let mut revision = 0;
     // The change, the seconds since the start, and what they cost and show. The
@@ -1970,12 +1998,16 @@ export const Page = pattern((s: PatternState<State>) => ({
     let seed = tempfile::tempdir()?;
     let database = seed.path().join("db");
     Store::open(&database)?.park()?;
+    enum Page {
+        Added(bool),
+        Configured(bool),
+    }
     let subscribe =
         |hidden: Option<&str>,
          hidden_rows: u8,
          count: u8,
          added: u8,
-         siblings: bool|
+         page: Page|
          -> HostResult<_> {
             let dir = tempfile::tempdir()?;
             std::fs::copy(&database, dir.path().join("db"))?;
@@ -1988,6 +2020,18 @@ export const Page = pattern((s: PatternState<State>) => ({
             Arc::make_mut(&mut state.selection).directory = Some(
                 install::DirectoryInputs::unbound(instance, actor.principal, hash),
             );
+            let siblings = match page {
+                Page::Added(with_rows) => with_rows,
+                Page::Configured(with_rows) => {
+                    core.bindings.directory_instances = Some(BTreeSet::new());
+                    let selection = Arc::make_mut(&mut state.selection);
+                    selection.directory = None;
+                    if with_rows {
+                        selection.excluded.insert([3; 32]);
+                    }
+                    with_rows
+                }
+            };
             let private = labels.intern_labels(&mut store, &[private(&did(&[2; 32]))])?[0];
             let indexes = store.indexes(list)?;
             let write = |store: &mut Store, id, hidden: Option<&str>, withhold| {
@@ -2018,10 +2062,12 @@ export const Page = pattern((s: PatternState<State>) => ({
                 // Force the in-memory path with more than a page of rows
                 // from a sibling instance in the same relation.
                 store.write(|w| {
-                    for id in 150..210 {
-                        let mut row = empty([id; 32], [3; 32], 0, &indexes);
+                    for id in 0..300u16 {
+                        let mut key = [150; 32];
+                        key[..2].copy_from_slice(&id.to_be_bytes());
+                        let mut row = empty(key, [3; 32], 0, &indexes);
                         row.version = 1;
-                        row.occurrence = Some(vec![id]);
+                        row.occurrence = Some(id.to_be_bytes().to_vec());
                         row.fields
                             .insert(fields.active["title"], Stored::text(&"Other".into()));
                         w.upsert(list, &row)?;
@@ -2169,9 +2215,17 @@ export const Page = pattern((s: PatternState<State>) => ({
             ))
         };
     let open = |hidden: Option<&str>, hidden_rows, count, added| {
-        subscribe(hidden, hidden_rows, count, added, false)
+        subscribe(hidden, hidden_rows, count, added, Page::Added(false))
     };
-    assert_eq!(open(None, 0, 2, 0)?, subscribe(None, 0, 2, 0, true)?);
+    assert_eq!(
+        open(None, 0, 2, 0)?,
+        subscribe(None, 0, 2, 0, Page::Added(true))?
+    );
+    // Sibling owners must not affect a configured root's choice of hold.
+    assert_eq!(
+        subscribe(None, 0, 2, 0, Page::Configured(false))?,
+        subscribe(None, 0, 2, 0, Page::Configured(true))?
+    );
     let hidden = open(Some("x"), 0, 2, 0)?;
     assert_eq!(hidden, open(Some("a longer secret"), 0, 2, 0)?);
     assert_eq!(hidden, open(Some(""), 0, 2, 0)?);

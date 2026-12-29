@@ -48,7 +48,8 @@ import {
   type DeviceConnection,
   DeviceHandshakeInterrupted,
 } from "./connection.ts";
-import type { DeviceIdentity } from "./device-identity.ts";
+import { type DeviceIdentity, spaceDigest } from "./device-identity.ts";
+import { pageNotice } from "./notice.ts";
 import { unsavedNotices } from "./notices.ts";
 import {
   type Deployment,
@@ -91,8 +92,10 @@ const sessions = {
 
 /**
  * Says why an action was refused. From the server, only the public text of a
- * handler and the name of a limit are shown. A value that a person could not
- * see comes from their own page, which already holds it.
+ * handler and the name of a limit are shown. The message is drawn outside the
+ * pattern's box, so it says that the handler's text comes from the pattern. A
+ * value that a person could not see comes from their own page, which already
+ * holds it.
  */
 export function refusalMessage(reason: Reason): string {
   if (reason === changedReview) {
@@ -107,7 +110,9 @@ export function refusalMessage(reason: Reason): string {
   }
   switch (reason.class) {
     case "handler":
-      return reason.detail || "The pattern refused this action.";
+      return reason.detail
+        ? "The pattern says: " + reason.detail
+        : "The pattern refused this action.";
     case "policy":
       return "This action is not allowed by the space’s policy.";
     case "role":
@@ -136,6 +141,10 @@ export function refusalMessage(reason: Reason): string {
       return "The page changed before this action arrived. Check the page and " +
         "try again.";
     case "budget":
+      if (reason.detail?.limit === "daily-calls") {
+        return `This space has used the ${reason.detail.value} paid requests ` +
+          "that people can cause in a day. More are possible from 00:00 UTC.";
+      }
       return reason.detail
         ? `This action reached the limit “${reason.detail.limit}” ` +
           `(${reason.detail.value}).`
@@ -286,15 +295,17 @@ export async function mountPattern(
       view.close();
       return;
     }
+    connection.keepPlans(sub.space, screen.plans);
     registerComponents();
     live.connect(socket, view);
     worker ??= startWorker();
-    const notice = new RefusalNotice(root, document.createElement("p"));
-    const refused = (reason: Reason) => notice.show(refusalMessage(reason));
+    const notice = new RefusalNotice(pageNotice(root));
+    const refused = (reason: Reason) => {
+      if (!closed && root.isConnected) notice.show(refusalMessage(reason));
+    };
     const unsaved = callbacks.unsaved ?? unsavedNotices(root);
     const guests = guestSession(
       server.base,
-      sub.space,
       device.principal,
       () => current.welcome,
       report,
@@ -323,6 +334,7 @@ export async function mountPattern(
       root: provider,
       sessionId,
       nextRequestId: () => view.nextRequest(),
+      nextPartId: () => view.nextPart(),
       core: worker.core,
       releaseCore: worker.close,
       codec: browserCoreCodec,
@@ -354,6 +366,7 @@ export async function mountPattern(
             }
           },
         },
+        onPress: () => notice.hide(),
         components: componentBindings,
         guests,
 
@@ -391,7 +404,7 @@ export async function mountPattern(
             issued.add(message.clientEventId);
             callbacks.onSubmit?.();
             session.submit(
-              sub.branch === undefined
+              sub.branch === undefined || message.space !== sub.space
                 ? message
                 : { ...message, branch: sub.branch },
               "Pattern action",
@@ -472,7 +485,7 @@ export async function mountPattern(
         session.releaseBaseline(sub.space, sub.subId);
         session.releaseRecovered(forwardRecovered);
         detach();
-        notice.remove();
+        notice.hide();
         if (!callbacks.unsaved) unsaved.close();
         provider.remove();
         return closing;
@@ -641,8 +654,9 @@ export interface Mount {
  * interface it designates in `element`. An address that names only a space
  * opens the space's root. The mount leaves the page's location, history and
  * title alone. Beyond `element`, it defines the custom elements patterns
- * draw with, unless the page has, and shows a pattern's review in a dialog
- * on the page. Several mounts can share a page.
+ * draw with, unless the page has, shows a pattern's review in a dialog on
+ * the page, and shows why an action was refused at the top of the window.
+ * Several mounts can share a page.
  *
  * A renewed delegation, a lost connection, a session the server did not
  * renew, and a server restart each move the view onto a new session. The view
@@ -904,7 +918,10 @@ export async function mountAddress(
           if (result.kind === "unavailable") {
             throw new Error("Server unavailable");
           }
-          if (result.kind === "notFound") throw new Error("Address not found");
+          if (result.kind === "notFound") {
+            connection.forgetPlans(spaceDigest(space));
+            throw new Error("Address not found");
+          }
           const sub = interfaceView(
             result,
             await describeSettled(

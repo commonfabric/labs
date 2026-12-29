@@ -13,7 +13,7 @@
 use super::*;
 use crate::runtime::Reference;
 use std::{
-    cell::Cell,
+    cell::{Cell, OnceCell},
     collections::HashSet,
     hash::{DefaultHasher, Hash, Hasher},
 };
@@ -543,13 +543,26 @@ impl Copies {
             datum: Datum::new(Value::Undefined, local.datum.label.clone()),
             index: local.index.clone(),
             capacity: local.capacity,
+            deepest: None,
+            depth: OnceCell::new(),
             rows: None,
         }));
         self.cells.push((source.clone(), copy.clone()));
         let content = self.value(&local.datum.value, true)?;
         let mut datum = local.datum.clone();
         datum.value = content;
-        copy.borrow_mut().datum = datum;
+        // What explains the depth can hold the content of a nested collection.
+        let deepest = match &local.deepest {
+            Some(child) => Some(self.datum(child)?),
+            None => None,
+        };
+        let depth = match local.depth.get() {
+            Some(value) => OnceCell::from(self.value(value, false)?),
+            None => OnceCell::new(),
+        };
+        let mut new = copy.borrow_mut();
+        (new.datum, new.deepest, new.depth) = (datum, deepest, depth);
+        drop(new);
         Some(copy)
     }
 
@@ -703,6 +716,12 @@ impl Aligned {
             && a.datum == b.datum
             && Rc::strong_count(&a.datum.value) == Rc::strong_count(&b.datum.value)
             && self.values(&a.datum, &b.datum)
+            // A refusal for the depth takes the labels in this element.
+            && match (&a.deepest, &b.deepest) {
+                (None, None) => true,
+                (Some(a), Some(b)) => a == b && self.values(a, b),
+                _ => false,
+            }
     }
 }
 

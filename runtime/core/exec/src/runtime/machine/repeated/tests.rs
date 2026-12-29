@@ -237,6 +237,46 @@ fn a_repeated_result_keeps_which_of_its_parts_are_the_same_list() {
     assert_eq!(counts.repeated, 1);
 }
 
+/// An array holds a list by reference, also one that a `Map` held before. Each
+/// use of a kept result has lists of its own.
+#[test]
+fn a_repeated_list_of_lists_has_its_own_lists() {
+    let whole = r#"
+    const grouped = (text: string): string[][] => {
+        const groups = new Map<string, string[]>();
+        for (const word of words(text, 20)) {
+            const key = word.length > 4 ? "long" : "short";
+            const group = groups.get(key) ?? [];
+            group.push(word);
+            groups.set(key, group);
+        }
+        return [...groups.values()];
+    };
+    const listed = (text: string): string[][] => {
+        const list = words(text, 20);
+        const lists = [list, list];
+        list.push("last");
+        return lists;
+    };
+    const whole = (text: string): number => {
+        let sum = 0;
+        for (let i = 0; i < 2; i++) {
+            const groups = grouped(text);
+            for (const group of groups) group.push("more");
+            sum = sum * 100 + (groups[0] ?? []).length;
+            const lists = listed(text);
+            for (const list of lists) list.push("more");
+            sum = sum * 100 + (lists[0] ?? []).length;
+        }
+        return sum;
+    };"#;
+    let (result, counts) = once(whole, "abcdef");
+    assert_eq!(result, number(15_231_523.));
+    // The second round repeats `grouped` and `listed`. In the first one, `words`
+    // runs for each of them, since the control label differs.
+    assert_eq!((counts.computed, counts.repeated), (5, 2));
+}
+
 #[test]
 fn calls_that_differ_only_in_a_label_are_computed_separately() {
     let plan = compiled(
@@ -430,6 +470,47 @@ fn a_collection_that_something_else_holds_is_not_copied() {
     let (copy, cells) = Copies::of(&result, 8).unwrap();
     assert_eq!(cells.len(), 1);
     assert!(Aligned::default().values(&copy, &result));
+}
+
+/// The deepest element of a list can be gone from it. A copy still has it, with
+/// the copies of the collections that it is an alias of.
+#[test]
+fn a_copy_keeps_what_explains_the_depth_of_a_list() {
+    let public = LabelDictionary::new().public();
+    let datum = |value| Datum::new(value, public.clone());
+    let cell = |value| Rc::new(RefCell::new(LocalCollection::new(datum(value))));
+    let alias = |cell: &Collection| {
+        let mut datum = cell.borrow().datum.clone();
+        datum.alias = Some(Rc::downgrade(cell));
+        datum
+    };
+    let map: Collection = cell(Value::Map(vec![]));
+    let list: Collection = cell(Value::Array(vec![alias(&map)]));
+    let evidence = list.borrow().deepest.clone().unwrap();
+    let evidence = Rc::new(Value::Array(vec![evidence]));
+    assert!(list.borrow().depth.set(evidence).is_ok());
+    list.borrow_mut().datum.value = Rc::new(Value::Array(vec![]));
+    let result = alias(&list);
+    let (copy, cells) = Copies::of(&result, 16).unwrap();
+    assert!(Aligned::default().values(&copy, &result));
+    let [copied, inner] = &cells[..] else {
+        panic!("{} collections", cells.len())
+    };
+    let deepest = copied.borrow().deepest.clone().unwrap();
+    assert!(Rc::ptr_eq(
+        &deepest.alias.unwrap().upgrade().unwrap(),
+        inner
+    ));
+    assert!(!Rc::ptr_eq(inner, &map));
+    assert!(copied.borrow().depth.get().is_some());
+    // The map, the deepest element and the evidence hold the content. A write
+    // to the map costs the same in the copy.
+    assert_eq!(Rc::strong_count(&map.borrow().datum.value), 3);
+    drop(deepest.value);
+    assert_eq!(Rc::strong_count(&inner.borrow().datum.value), 3);
+    // Another element of the same depth is another explanation.
+    copied.borrow_mut().deepest = Some(datum(Value::Array(vec![])));
+    assert!(!Aligned::default().values(&copy, &result));
 }
 
 /// A page can make another long text for each row, which only the kept calls

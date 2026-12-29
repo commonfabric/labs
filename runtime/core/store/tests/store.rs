@@ -289,6 +289,136 @@ fn window(index: Index) -> Window<'static> {
     }
 }
 
+#[test]
+fn repeated_collection_reads_seek_once_per_snapshot() -> binding::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let mut store = Store::open(dir.path().join("pages"))?;
+    store.install_plan(&plan())?;
+    store.write(|writer| {
+        for n in 1..=100 {
+            writer.upsert(RELATION, &row(n, GRANTED))?;
+        }
+        writer.upsert(RELATION, &row(101, WITHHELD))?;
+        writer.upsert(
+            RELATION,
+            &Row {
+                owner: id(98),
+                ..row(102, GRANTED)
+            },
+        )
+    })?;
+
+    let owner = id(99);
+    let read = |s: &binding::Snapshot<'_>| {
+        Ok((
+            s.collection_len(RELATION, &owner)?,
+            s.scoped_window_ids(RELATION, window(ORDERED), 12, Some(&owner))?,
+        ))
+    };
+    let expected = (101, (1..=50).map(|n| (id(n), 0)).collect::<Vec<_>>());
+    let mut readers = (0..10)
+        .map(|_| store.reader())
+        .collect::<binding::Result<Vec<_>>>()?;
+    for reader in &mut readers {
+        reader.read(|_| Ok(()))?;
+        reader.take_work();
+    }
+    thread::scope(|scope| {
+        for reader in &mut readers {
+            scope.spawn(|| assert_eq!(reader.read(read).unwrap(), expected));
+        }
+    });
+    let mut work = binding::Work::default();
+    for reader in &readers {
+        work += reader.take_work();
+    }
+    // Ten snapshot versions, one count and fifty IDs.
+    assert_eq!(work.rows_read, 61, "{work:?}");
+    assert!(work.read_steps < 1_300, "{work:?}");
+
+    let mut reader = readers.pop().unwrap();
+    readers[0].read(|pinned| {
+        assert_eq!(read(pinned)?, expected);
+        store.write(|writer| {
+            writer.delete(RELATION, &id(1))?;
+            writer.upsert(
+                RELATION,
+                &Row {
+                    expiry: Some(commonfabric_core_store::TimestampSecs(12)),
+                    ..row(2, GRANTED)
+                },
+            )
+        })?;
+        let (count, ids) = reader.read(read)?;
+        assert_eq!(count, 100);
+        assert_eq!(ids[0], (id(2), 0));
+        assert_eq!(read(pinned)?, expected);
+        Ok(())
+    })?;
+    let (count, ids) = reader.read(read)?;
+    assert_eq!(count, 100);
+    assert_eq!(ids[0], (id(2), 0));
+    reader.read(|s| {
+        let page =
+            |window: Window<'_>, now, who| s.scoped_window_ids(RELATION, window, now, Some(&who));
+        assert_eq!(page(window(ORDERED), 13, owner)?[0], (id(3), 0));
+        assert_eq!(page(window(ORDERED), 12, owner)?, ids);
+        let filtered = Window {
+            prefix: &[Some(Value::number(72.0))],
+            ..window(ORDERED)
+        };
+        assert_eq!(page(filtered, 12, owner)?, [(id(72), 0)]);
+        let one = Window {
+            limit: 1,
+            ..window(ORDERED)
+        };
+        assert_eq!(page(one, 12, owner)?, [(id(2), 0)]);
+        let reverse = Window {
+            limit: 1,
+            reverse: true,
+            ..window(ORDERED)
+        };
+        assert_eq!(page(reverse, 12, owner)?, [(id(100), 0)]);
+        let private = Window {
+            class: WITHHELD,
+            ..window(ORDERED)
+        };
+        assert_eq!(page(private, 12, owner)?, [(id(101), 0)]);
+        assert_eq!(page(window(ORDERED), 12, owner)?, ids);
+        assert_eq!(s.collection_len(RELATION, &id(98))?, 1);
+        assert_eq!(page(window(ORDERED), 12, id(98))?, [(id(102), 0)]);
+        Ok(())
+    })
+}
+
+#[test]
+fn a_deferred_read_cannot_reuse_the_previous_writer_collection() -> binding::Result<()> {
+    use std::cell::RefCell;
+
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("deferred");
+    let mut store = Store::open(&path)?;
+    store.install_plan(&plan())?;
+    store.write(|writer| writer.upsert(RELATION, &row(1, GRANTED)))?;
+    let reader = RefCell::new(store.reader()?);
+    let read = || {
+        reader.borrow_mut().read(|s| {
+            Ok((
+                s.collection_len(RELATION, &id(99))?,
+                s.scoped_window_ids(RELATION, window(ORDERED), 12, Some(&id(99)))?,
+            ))
+        })
+    };
+    assert_eq!(read()?, (1, vec![(id(1), 0)]));
+    Reader::with_snapshot(&reader, 12, || {
+        drop(store);
+        let mut next = Store::open(&path)?;
+        next.write(|writer| writer.delete(RELATION, &id(1)))?;
+        assert_eq!(read()?, (0, vec![]));
+        Ok(())
+    })?
+}
+
 fn measure_windows(store: &Store, indexes: &[Index], checksum: u64) {
     for &index in indexes {
         // Each access path starts with its own cold SQLite pager.
@@ -1304,10 +1434,11 @@ fn t_store_23_repeated_edits_do_not_rewrite_large_payloads() {
         let inspect = Connection::open(&path).unwrap();
         assert_eq!(
             inspect
-                .query_row("SELECT refs, length(bytes) FROM blobs", [], |r| Ok((
-                    r.get::<_, u32>(0)?,
-                    r.get::<_, u32>(1)?
-                )))
+                .query_row(
+                    "SELECT refs % (1 << 60), length(bytes) FROM blobs",
+                    [],
+                    |r| Ok((r.get::<_, u32>(0)?, r.get::<_, u32>(1)?))
+                )
                 .unwrap(),
             (2, 16 * 1024)
         );
@@ -1630,9 +1761,11 @@ fn handled_row_failures_roll_back_the_batch_and_blob_references() {
     );
     let inspect = Connection::open(&path).unwrap();
     let (count, references): (u64, u64) = inspect
-        .query_row("SELECT count(*), sum(refs) FROM blobs", [], |row| {
-            Ok((row.get(0)?, row.get(1)?))
-        })
+        .query_row(
+            "SELECT count(*), sum(refs % (1 << 60)) FROM blobs",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
         .unwrap();
     assert_eq!((count, references), (2, 2));
     inspect.execute_batch("DROP TRIGGER fail_release").unwrap();
@@ -2138,7 +2271,7 @@ fn t_store_23_external_columns_preserve_full_order_and_release_their_blobs() {
     assert_eq!(blob_count(&inspect), 7);
     assert_eq!(
         inspect
-            .query_row("SELECT sum(refs) FROM blobs", [], |row| row
+            .query_row("SELECT sum(refs % (1 << 60)) FROM blobs", [], |row| row
                 .get::<_, u64>(0))
             .unwrap(),
         13
