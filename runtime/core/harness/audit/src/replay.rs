@@ -174,7 +174,7 @@ impl Records {
         let mut records = Vec::new();
         for (i, event) in self.events.iter().enumerate() {
             require(
-                matches!(event.schema.revision, 3..=8)
+                matches!(event.schema.revision, 3..=9)
                     && event.session == snapshot.session
                     && event.position == i as u64
                     && (i == 0 || self.events[i - 1].time <= event.time)
@@ -361,7 +361,7 @@ impl Records {
                     }
                 }
                 EventBody::Decision(d) => {
-                    self.decision(d)?;
+                    self.decision(d, event.schema.revision)?;
                     if let Subject::ModelRequest(id) = &d.subject {
                         require(
                             d.check == Check::Destination
@@ -704,7 +704,7 @@ impl Records {
         Ok(known && declared && fits)
     }
 
-    fn decision(&self, d: &Decision) -> Result<()> {
+    fn decision(&self, d: &Decision, revision: u32) -> Result<()> {
         let mode = self.snapshot.profile.enforcement;
         let basis = d.raw.as_ref().ok_or("AH-CFC-16: missing decision basis")?;
         require(
@@ -715,9 +715,17 @@ impl Records {
             d.check == Check::Gate || d.reason.is_none() && d.warning.is_none(),
             "AUD-2: reason of another check",
         )?;
+        require(
+            (d.check == Check::Destination && revision >= 8) == basis.recipient.is_some()
+                && (self.snapshot.schema.revision <= 8 || revision >= 8),
+            "AGENT-56: inconsistent recipient",
+        )?;
         let roles: &[LabelRole] = match d.check {
             Check::Gate => &[LabelRole::Conversation],
-            Check::Destination => &[LabelRole::Conversation, LabelRole::Destination],
+            Check::Destination if revision <= 7 => {
+                &[LabelRole::Conversation, LabelRole::Destination]
+            }
+            Check::Destination => &[LabelRole::Conversation],
             Check::Ceiling => &[LabelRole::Value, LabelRole::Ceiling],
         };
         for (i, label) in basis.labels.iter().enumerate() {
@@ -757,7 +765,12 @@ impl Records {
             Check::Destination => {
                 let sent = compared(d, LabelRole::Conversation)
                     .ok_or("AGENT-56: missing outgoing label")?;
-                compared(d, LabelRole::Destination).is_some_and(|dest| within(sent, dest))
+                match basis.recipient {
+                    Some(to) => kernel::Recipient::from(to).may_send(&sent.0),
+                    None => {
+                        compared(d, LabelRole::Destination).is_some_and(|dest| within(sent, dest))
+                    }
+                }
             }
             Check::Ceiling => {
                 let ceiling = compared(d, LabelRole::Ceiling).ok_or("AUD-21: missing ceiling")?;
@@ -940,7 +953,7 @@ mod tests {
             unreachable!()
         };
         for d in decisions {
-            records.decision(d)?;
+            records.decision(d, event.schema.revision)?;
         }
         let input = Content::Inline(json!({}));
         assert!(records.described_call(call, event, &input, 0, true)?);
@@ -1020,6 +1033,72 @@ mod tests {
         assert_eq!(
             records.handles(None, &BTreeSet::new()),
             Err("AUD-5: duplicate handle")
+        );
+    }
+
+    #[test]
+    fn replay_distinguishes_recipient_decisions_from_earlier_label_comparisons() {
+        let mut records = Records {
+            passages: Default::default(),
+            grant: None,
+            snapshot: serde_json::from_str(include_str!(
+                "../../records/examples/Snapshot.session.json"
+            ))
+            .unwrap(),
+            events: vec![],
+            handles: serde_json::from_str(include_str!(
+                "../../records/examples/HandleTable.session.json"
+            ))
+            .unwrap(),
+            outputs: Default::default(),
+        };
+        let private = Label(kernel::Label {
+            confidentiality: vec![vec![kernel::Atom::User("reader".into())]],
+            ..Default::default()
+        });
+        let mut decision = Decision {
+            check: Check::Destination,
+            subject: Subject::Call("order".into()),
+            reason: None,
+            warning: None,
+            verdict: Verdict::Allowed,
+            class: None,
+            raw: Some(DecisionBasis {
+                recipient: Some(Recipient::Deployment),
+                labels: vec![ComparedLabel {
+                    role: LabelRole::Conversation,
+                    label: private.clone(),
+                }],
+                ..Default::default()
+            }),
+        };
+        records.decision(&decision, 8).unwrap();
+        decision.raw.as_mut().unwrap().recipient = Some(Recipient::Everyone);
+        assert_eq!(
+            records.decision(&decision, 8),
+            Err("AUD-21: verdict disagrees with basis")
+        );
+        decision.verdict = Verdict::Refused;
+        decision.class = Some(Class::new("destination").unwrap());
+        records.decision(&decision, 8).unwrap();
+
+        decision.raw.as_mut().unwrap().recipient = None;
+        decision.raw.as_mut().unwrap().labels.push(ComparedLabel {
+            role: LabelRole::Destination,
+            label: Label::default(),
+        });
+        for revision in [7, 8, 9] {
+            assert_eq!(
+                records.decision(&decision, revision),
+                Err("AGENT-56: inconsistent recipient")
+            );
+        }
+        records.snapshot.schema.revision = 8;
+        records.decision(&decision, 7).unwrap();
+        decision.raw.as_mut().unwrap().labels[1].label = private;
+        assert_eq!(
+            records.decision(&decision, 7),
+            Err("AUD-21: verdict disagrees with basis")
         );
     }
 }

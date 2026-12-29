@@ -62,16 +62,46 @@ fn json_lines(events: &[Value]) -> String {
 }
 
 #[test]
+fn audit_replays_a_private_request_to_the_model_and_a_refused_send_to_everyone() {
+    let mut world = World::with_bakery(vec![calls("list_flavors", json!({})), says("Stopped.")]);
+    let secret = json!({"confidentiality":[[{"user":"ada"}]],"integrity":[]});
+    world.profile.ceiling = serde_json::from_value(secret.clone()).unwrap();
+    let harness_records::ProviderSource::ToolEndpoint(endpoint) =
+        &mut world.profile.providers[0].source
+    else {
+        unreachable!()
+    };
+    assert_eq!(endpoint.recipient, harness_records::Recipient::Deployment);
+    world.profile.providers[0].destination = Some(Destination::ToolEndpoint {});
+    world.write_profiles();
+    let mut serving = world.serve();
+    let client = &mut serving.client;
+    let session = client.open(None).unwrap().session;
+    client
+        .start(
+            &session,
+            json!({"role":"context","text":"Ada's private note","label":secret}),
+            None,
+        )
+        .unwrap();
+    client.after_runs(&session, 1);
+    assert!(serving.end().success());
+    assert!(
+        String::from_utf8_lossy(&world.gateway.recorded()[0].body).contains("Ada's private note")
+    );
+    world.refused(1, "this conversation may not be sent there");
+    assert_eq!(world.endpoint.as_ref().unwrap().effects("list_flavors"), 0);
+    let path = world.export_directory("everyone");
+    export(&world, session.as_str(), &path);
+    harness_audit::audit(&path, None).unwrap();
+}
+
+#[test]
 fn audit_rejects_two_conversation_labels_in_one_destination_check() {
     let mut world = World::with_bakery(vec![calls("list_flavors", json!({})), says("Rye.")]);
     let secret = json!({"confidentiality":[[{"user":"did:key:z6MkAda"}]],"integrity":[]});
     world.profile.ceiling = serde_json::from_value(secret.clone()).unwrap();
-    world.profile.providers[0].destination = Some(Destination::ToolEndpoint {});
     world.write_profiles();
-    world.configure(&json!({
-        "gateways":{"kit":{"service":secret}},
-        "destinations":{"tool_endpoint":secret}
-    }));
     let mut serving = world.serve();
     let client = &mut serving.client;
     let session = client.open(None).unwrap().session;
@@ -100,8 +130,7 @@ fn audit_rejects_two_conversation_labels_in_one_destination_check() {
     let public = json!({"confidentiality":[],"integrity":[]});
     event["body"]["raw"]["labels"] = json!([
         {"role":"conversation","label":public},
-        {"role":"conversation","label":secret},
-        {"role":"destination","label":public}
+        {"role":"conversation","label":secret}
     ]);
     db.execute(
         "UPDATE event SET body = ?1 WHERE key = ?2",
@@ -352,7 +381,7 @@ fn t_run_9_audit_checks_each_projection_and_proof_without_a_home() {
             .entry("labels")
             .or_insert(json!([]));
         labels.as_array_mut().unwrap().push(json!({
-            "role":"destination", "label":{"confidentiality":[],"integrity":[]}
+            "role":if check == "gate" { "value" } else { "conversation" }, "label":{"confidentiality":[],"integrity":[]}
         }));
         reject(
             "events.jsonl",
@@ -711,6 +740,11 @@ fn export_and_audit_reopen_the_previous_store_revisions() {
     );
     let mut snapshot = store.session(&id).unwrap().unwrap().snapshot;
     snapshot.schema.revision = 2;
+    snapshot.profile.providers[0].destination = Some(Destination::ToolEndpoint {});
+    let mut snapshot = serde_json::to_value(snapshot).unwrap();
+    let endpoint = &mut snapshot["profile"]["providers"][0]["source"]["tool_endpoint"];
+    endpoint.as_object_mut().unwrap().remove("recipient");
+    endpoint["spaces"] = json!(["bakery"]);
     drop(store);
     let db = Connection::open(world.store()).unwrap();
     db.execute(
@@ -722,6 +756,16 @@ fn export_and_audit_reopen_the_previous_store_revisions() {
     for mut event in events {
         event.schema.revision = 3;
         event.labels.as_mut().unwrap().label_assumed = false;
+        if let harness_records::EventBody::Decision(d) = &mut event.body
+            && d.check == harness_records::Check::Destination
+        {
+            let basis = d.raw.as_mut().unwrap();
+            basis.recipient = None;
+            basis.labels.push(harness_records::ComparedLabel {
+                role: harness_records::LabelRole::Destination,
+                label: Default::default(),
+            });
+        }
         if let harness_records::EventBody::RunCompleted(ended) = &mut event.body {
             ended.report.schema.revision = 2;
             reports += 1;
@@ -739,6 +783,10 @@ fn export_and_audit_reopen_the_previous_store_revisions() {
     let snapshot: Value =
         serde_json::from_slice(&fs::read(path.join("snapshot.json")).unwrap()).unwrap();
     assert_eq!(snapshot["schema"]["revision"], 2);
+    assert_eq!(
+        snapshot["profile"]["providers"][0]["source"]["tool_endpoint"]["recipient"],
+        "everyone"
+    );
     assert!(
         event_lines(&fs::read(path.join("events.jsonl")).unwrap())
             .iter()
@@ -1039,7 +1087,6 @@ fn a_declared_prompt_and_a_later_read_both_constrain_the_sink() {
     );
     world.profile.enforcement = harness_records::EnforcementMode::EnforceExplicit;
     world.profile.ceiling = serde_json::from_value(secret.clone()).unwrap();
-    world.configure(&json!({"gateways":{"kit":{"service":secret}}}));
     world.write_profiles();
     let mut serving = world.serve();
     let client = &mut serving.client;
@@ -1294,7 +1341,6 @@ fn audit_checks_a_handles_label_and_its_delegation_to_a_child() {
         0,
     );
     world.profile.ceiling = serde_json::from_value(baker.clone()).unwrap();
-    world.configure(&json!({"gateways":{"kit":{"service":baker}}}));
     let helper = world.profile.clone();
     world.profile.loop_tools = vec![harness_records::LoopTool::Delegate];
     world.profile.child_profiles = vec!["helper".into()];

@@ -9,6 +9,7 @@ use std::{
     io::{self, Write},
     path::{Path, PathBuf},
     sync::{Arc, mpsc::SyncSender},
+    time::{Duration, Instant},
 };
 
 use commonfabric_core_store::{
@@ -21,7 +22,7 @@ use commonfabric_core_store::{
 
 use crate::{
     HostResult,
-    exec_core::ExecSpaceCore,
+    exec_core::{ExecSpaceCore, refused},
     protocol::{
         ClientMessage, Dictionaries, EventMessage, EventOutcome, FirstMessage, FrameMessage,
         Outcome, ReasonClass, Refusal, RefusalMessage, ServerMessage, StreamMessage,
@@ -72,6 +73,17 @@ pub struct FrameDelivery {
     pub deltas: Vec<SubscriptionDelta>,
 }
 
+/// A view that the client subscribes to again (CLIENT-25).
+#[derive(Debug, Eq, PartialEq)]
+pub struct Reopen {
+    pub session: SessionId,
+    pub sub_id: u32,
+    /// The last request of the view.
+    pub request_id: u32,
+    /// The time after which the client subscribes.
+    pub wait: Duration,
+}
+
 /// Durable outcomes in input order, with already filtered session deliveries.
 #[derive(Default)]
 pub struct BatchDelivery {
@@ -79,6 +91,9 @@ pub struct BatchDelivery {
     pub disconnect: Vec<SessionId>,
     /// Checked empty replacements for refused subscriptions, keyed by the last request.
     pub refusals: Vec<(SessionId, FirstMessage)>,
+    /// Views to subscribe to again, with their last request: open ones that
+    /// reached a limit, and refused ones that may be below it now (CLIENT-25).
+    pub reopens: Vec<Reopen>,
     pub outcomes: Vec<Outcome>,
     pub frames: BTreeMap<SessionId, FrameDelivery>,
     pub streams: Vec<(SessionId, StreamMessage)>,
@@ -139,19 +154,49 @@ pub trait SpaceCore {
         Ok(())
     }
 
-    /// Grants source access only for plans this session may receive (LABEL-96).
-    fn may_receive_plan(
-        &self,
-        _actor: ActingSession,
-        _hash: commonfabric_core_ir::plan::PlanHash,
-    ) -> bool {
-        false
-    }
-
     /// Installs verified executables and initializes the core's durable state.
     fn open(&mut self, _store: &mut Store) -> HostResult<()> {
         Ok(())
     }
+
+    /// Makes room for a new view if another space holds the last place
+    /// for a retry. Returns false when that space is busy.
+    fn make_room_elsewhere(&self, _id: SessionId, _sub: u32) -> bool {
+        true
+    }
+
+    /// The subscriptions of a session that were refused at a limit and that a
+    /// commit can bring back.
+    fn refused_views(&self, _id: SessionId) -> Vec<u32> {
+        vec![]
+    }
+
+    /// Stops waiting for a commit that can bring back a refused subscription.
+    fn forget_refused(&mut self, _id: SessionId, _sub: u32) {}
+
+    /// How long the session has to wait, from `now`, before a page that reached
+    /// a limit is evaluated for it again.
+    fn wait_left(
+        &self,
+        _id: SessionId,
+        _request: &SubscribeMessage,
+        _now: Instant,
+    ) -> Option<Duration> {
+        None
+    }
+
+    /// Records a `subscribe` that reached a limit after it took `took`.
+    fn begin_wait(
+        &mut self,
+        _id: SessionId,
+        _request: &SubscribeMessage,
+        _now: Instant,
+        _took: Duration,
+    ) {
+    }
+
+    /// Forgets the waits of a session that has ended.
+    fn end_waits(&mut self, _id: SessionId) {}
 
     /// The checked empty window for a live subscription awaiting restoration.
     fn resync_withdrawn(
@@ -532,6 +577,7 @@ impl Running {
             sequencing,
             subscribed,
         } = self;
+        let started = Instant::now();
         if reserve {
             let block = ingress.take_block(store)?;
             #[cfg(feature = "measure")]
@@ -547,6 +593,25 @@ impl Running {
                 .expect("active admission")
                 .events
                 .supply_ingress(block);
+        }
+
+        // A page that reached a limit is neither loaded nor evaluated before
+        // its time, also if the client does not wait for it (CLIENT-25).
+        if let Turn::View(request, mode) = &turn
+            && *mode != super::ViewMode::Once
+            && let ClientMessage::Subscribe(message) = &request.message
+            && message.space == queue.id
+            && !request.session.closed.is_cancelled()
+            && let Some(wait) = core.wait_left(request.session.acting.id, message, started)
+        {
+            // This answer already makes the client ask again.
+            core.forget_refused(request.session.acting.id, message.sub_id);
+            request.session.send(refusal(
+                message.sub_id,
+                message.request_id,
+                refused::busy(wait),
+            ));
+            return Ok(true);
         }
 
         // Reuse the normal durable subscribe path. A source-change turn
@@ -581,6 +646,7 @@ impl Running {
                     sequencer: &mut Sequencer::resume(store, sequencing),
                     labels,
                     subscribed,
+                    started,
                 };
                 worker.unsubscribe(&request.session, message.sub_id);
                 worker.recheck_editors();
@@ -641,6 +707,7 @@ impl Running {
             labels,
             subscribed,
             worlds,
+            started,
         };
         let pattern = matches!(turn, Turn::Pattern(_));
         match turn {
@@ -687,6 +754,7 @@ impl Running {
             sequencer: &mut Sequencer::resume(store, sequencing),
             labels,
             subscribed,
+            started,
         }
         .recheck_editors();
 
@@ -704,6 +772,7 @@ impl Running {
             sequencer: &mut Sequencer::resume(&mut self.store, &mut self.sequencing),
             labels: &mut self.labels,
             subscribed: &mut self.subscribed,
+            started: Instant::now(),
         }
         .release_all();
     }
@@ -738,6 +807,8 @@ struct Worker<'a, 'store, C> {
     sequencer: &'a mut Sequencer<'store>,
     labels: &'a mut LabelStore,
     subscribed: &'a mut Subscriptions,
+    /// When the turn began, to tell how long an evaluation took.
+    started: Instant,
 }
 
 impl<C: SpaceCore + 'static> Worker<'_, '_, C> {
@@ -767,7 +838,9 @@ impl<C: SpaceCore + 'static> Worker<'_, '_, C> {
                     .entry(acting.id)
                     .or_insert_with(|| (acting, HashSet::new()));
                 if message.space != queue.id
-                    || mode == super::ViewMode::Once && active.contains(&sub_id)
+                    || mode == super::ViewMode::Once
+                        && (active.contains(&sub_id)
+                            || self.core.refused_views(acting.id).contains(&sub_id))
                 {
                     refusal(sub_id, request_id, Refusal::Refused)
                 } else if !active.contains(&sub_id)
@@ -783,6 +856,46 @@ impl<C: SpaceCore + 'static> Worker<'_, '_, C> {
                     )
                 } else {
                     let reply = self.core.subscribe(read, acting, message.clone())?;
+                    // A failed request needs no place unless the core keeps
+                    // the refused page to tell it when to try again.
+                    if mode != super::ViewMode::Once && !active.contains(&sub_id) {
+                        let mut refused = self.core.refused_views(acting.id);
+                        if matches!(reply, ViewReply::Delivery(_)) || refused.contains(&sub_id) {
+                            if mode == super::ViewMode::Live
+                                && !self.core.make_room_elsewhere(acting.id, sub_id)
+                            {
+                                if matches!(reply, ViewReply::Refusal(Refusal::Limit { .. })) {
+                                    let now = Instant::now();
+                                    let took = now.duration_since(self.started);
+                                    self.core.begin_wait(acting.id, &message, now, took);
+                                }
+                                self.core.unsubscribe(
+                                    CoreRead {
+                                        worlds: self.worlds,
+                                        sequencer: self.sequencer,
+                                        labels: self.labels,
+                                    },
+                                    acting,
+                                    sub_id,
+                                );
+                                session.send(refusal(
+                                    sub_id,
+                                    request_id,
+                                    Refusal::Busy {
+                                        retry_after_ms: queue.limits.retry_after_ms,
+                                    },
+                                ));
+                                return Ok(());
+                            }
+                            refused.retain(|&sub| sub != sub_id);
+                            let places = queue.limits.max_subscriptions_per_session;
+                            let spare = places.saturating_sub(active.len() + 1);
+                            let extra = refused.len().saturating_sub(spare);
+                            for sub in refused.into_iter().take(extra) {
+                                self.core.forget_refused(acting.id, sub);
+                            }
+                        }
+                    }
                     match reply {
                         ViewReply::Delivery(mut first) if mode == super::ViewMode::Once => {
                             self.core.unsubscribe(
@@ -825,8 +938,39 @@ impl<C: SpaceCore + 'static> Worker<'_, '_, C> {
                             }
                         }
                         ViewReply::Refusal(reason) => {
-                            if replacement {
-                                self.unsubscribe(&session, sub_id);
+                            let limited = matches!(reason, Refusal::Limit { .. });
+                            let now = Instant::now();
+                            if limited && mode != super::ViewMode::Once {
+                                let took = now.duration_since(self.started);
+                                self.core.begin_wait(acting.id, &message, now, took);
+                            }
+                            if replacement || limited {
+                                active.remove(&sub_id);
+                                self.subscribed.editors.forget(acting.id, Some(sub_id));
+                            }
+                            if replacement || mode == super::ViewMode::Once {
+                                self.core.unsubscribe(
+                                    CoreRead {
+                                        worlds: self.worlds,
+                                        sequencer: self.sequencer,
+                                        labels: self.labels,
+                                    },
+                                    acting,
+                                    sub_id,
+                                );
+                            }
+                            if replacement && limited {
+                                // The client did not ask, and knows only the
+                                // request that opened the view.
+                                let wait = self
+                                    .core
+                                    .wait_left(acting.id, &message, now)
+                                    .unwrap_or(refused::MIN_WAIT);
+                                session.reopen(sub_id, request_id, wait);
+                                return Ok(());
+                            }
+                            if replacement || limited {
+                                session.unsubscribed(sub_id);
                             }
                             refusal(sub_id, request_id, reason)
                         }
@@ -864,7 +1008,9 @@ impl<C: SpaceCore + 'static> Worker<'_, '_, C> {
                 }
             }
             ClientMessage::Unsubscribe(message) => {
-                if self.subscribed.is_subscribed(acting.id, message.sub_id) {
+                if self.subscribed.is_subscribed(acting.id, message.sub_id)
+                    || self.core.refused_views(acting.id).contains(&message.sub_id)
+                {
                     self.unsubscribe(&session, message.sub_id);
                 }
                 return Ok(());
@@ -965,7 +1111,8 @@ impl<C: SpaceCore + 'static> Worker<'_, '_, C> {
     fn release(&mut self, id: SessionId) {
         self.subscribed.editors.forget(id, None);
         if let Some((acting, active)) = self.subscribed.sessions.remove(&id) {
-            for sub_id in active {
+            let refused = self.core.refused_views(id);
+            for sub_id in active.into_iter().chain(refused) {
                 self.core.unsubscribe(
                     CoreRead {
                         worlds: self.worlds,
@@ -977,6 +1124,7 @@ impl<C: SpaceCore + 'static> Worker<'_, '_, C> {
                 );
             }
         }
+        self.core.end_waits(id);
     }
 
     fn release_all(&mut self) {
@@ -1065,6 +1213,7 @@ impl Subscriptions {
         let BatchDelivery {
             disconnect,
             refusals,
+            reopens,
             outcomes,
             frames,
             streams,
@@ -1187,6 +1336,18 @@ impl Subscriptions {
                 }
             }
         }
+        for reopen in reopens {
+            let (id, sub) = (reopen.session, reopen.sub_id);
+            if let Some((_, subscriptions)) = self.sessions.get_mut(&id)
+                && subscriptions.remove(&sub)
+            {
+                self.editors.forget(id, Some(sub));
+            }
+            if let Some(session) = active.get(&id) {
+                session.expect_reply();
+                session.reopen(sub, reopen.request_id, reopen.wait);
+            }
+        }
         for (event, outcome) in events.iter().zip(&outcomes) {
             queue.complete(event, outcome);
         }
@@ -1287,6 +1448,7 @@ impl SpaceConfig {
             sequencer: resources.sequencer,
             labels: resources.labels,
             subscribed: &mut subscribed,
+            started: Instant::now(),
         };
         loop {
             while let Ok(wake) = output.try_recv() {

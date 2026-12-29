@@ -390,13 +390,10 @@ tools. It is a mediator for what a process in the container read.
   (AGENT-44). Each has the tools of its role and a ceiling, and returns a
   typed result. The provider supplies the browser's tools and starts no
   run.
-- **TOOL-37.** What may be typed into a site, and what a role may be
-  shown of a page, are decided by the kernel's test of a flow on the labels
-  of the value and of the site. A value behind a handle is sent to a site
-  only when that test passes. What label a site has is a row of
-  [module 26's rulings](26-agent-harness.md#rulings-needed).
-- **TOOL-38.** The lists that say which facts may be released to which
-  sites are configuration. A local passage selection has no site destination.
+- **TOOL-37.** The kernel checks what reaches a site as a send to everyone
+  (AGENT-56). This includes a value passed by handle. The ceiling of the
+  session bounds the page shown to the model.
+- **TOOL-38.** A local passage selection has no site destination.
   The provider receives its own admitted views for that run, their source
   records, the run clock and the context's assumption mark. It returns only
   a reference to the model. The private outcome follows the
@@ -409,8 +406,7 @@ supplies Loom's tools and the Weaver's actions this way, and the harness
 holds no name of either.
 
 - **TOOL-39.** A _tool endpoint_ is an entry of a profile: where to
-  connect, a secret, a trust kind, the tools allowed from it, the spaces
-  whose addresses it may be sent, and a `caller` object of the caller's
+  connect, a secret, a trust kind, the tools allowed from it, its recipient, and a `caller` object of the caller's
   own that is sent with every request and never read.
 - **TOOL-40.** The protocol is HTTP with JSON bodies, over a Unix socket or
   a loopback address:
@@ -432,11 +428,9 @@ holds no name of either.
 - **TOOL-42.** The endpoint's descriptors are read once, when the session
   is accepted (TOOL-4). A descriptor that does not match the schema of
   descriptors refuses the session.
-- **TOOL-43.** A handle in a reference position is sent to an endpoint as the
-  referent's address only if the endpoint's entry admits the referent's space
-  and the referent matches the type the position declares. Otherwise the call is
-  refused before it is sent (AH-TOOL-8). A referent whose space is not known is
-  admitted by no entry.
+- **TOOL-43.** A handle in a reference position denotes an address of
+  the type the position declares. The loop checks its label together with
+  the conversation for the endpoint's recipient (AGENT-56).
 - **TOOL-44.** An endpoint whose kind is mediator returns a label with
   every outcome. The endpoint's kind is the configuration's, whatever the
   endpoint says of itself (TOOL-8).
@@ -548,11 +542,9 @@ supplies a tool endpoint, whose tools are called "the kit's tools".
   neither a Unix socket nor loopback is refused when the session is
   opened. The endpoint's secret is in no request the scripted gateway
   received, no event, no file of the sandbox, and no file of the export
-  other than as a digest. The snapshot names the endpoint and the spaces
-  it admits.
-- **T-TOOL-11. A value and a site.** A handle whose value's label does not
-  flow to a site's label is refused as input to that site, and nothing is
-  sent to the browser host. A value whose label flows is sent. The browser
+  other than as a digest. The snapshot names the endpoint and its recipient.
+- **T-TOOL-11. A value and a site.** A private value passed by handle
+  reaches no site. A public value can be sent. The browser
   host receives operations on a page bound to a site and nothing else, and
   a browsing task runs as a child with records of its own (TOOL-35,
   TOOL-36). A search that the model service runs is absent from the
@@ -571,10 +563,9 @@ supplies a tool endpoint, whose tools are called "the kit's tools".
   skill is still read. Its content is changed on disk and the next read is
   refused. A child reads what its parent acquired and another session does
   not.
-- **T-TOOL-13. A handle to an endpoint.** A handle whose referent is in a
-  space the endpoint's entry does not admit, and a handle whose referent
-  is not of the type the position declares, are each refused before any
-  request to the endpoint.
+- **T-TOOL-13. A handle to an endpoint.** An address can reach a service
+  across spaces and without a space. A handle of the wrong type is refused
+  before the endpoint receives the request.
 - **T-TOOL-14. A proposal.** A verb whose policy requires a person's
   confirmation is called. The outcome is `pending` on a person, the server
   holds one proposal and no order, and the run's status is `awaiting`.

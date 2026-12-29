@@ -27,9 +27,9 @@ export function showUnconfirmed(
   const heading = document.createElement("h2");
   heading.textContent = "These unconfirmed actions could not be saved.";
   const list = document.createElement("ol");
-  for (const { label, space, instance, clientEventId } of actions) {
+  for (const { label } of actions) {
     const item = document.createElement("li");
-    item.textContent = [label, space, instance, clientEventId].join(" · ");
+    item.textContent = label;
     list.append(item);
   }
   const reload = document.createElement("button");

@@ -372,9 +372,7 @@ word _provider_ alone always means a tool provider.
 
 - **AGENT-26.** A session has a _ceiling_: a bound on the label of anything
   its model may be shown. It is in the snapshot. A child's ceiling is
-  within its parent's (AGENT-39). A session whose ceiling is not within
-  the label its gateway's entry gives the model service is refused when it
-  is opened (AGENT-56).
+  within its parent's (AGENT-39).
 - **AGENT-27.** The loop asks the kernel whether the outer label of an outcome
   is within the session's ceiling. If it is, the loop checks each labeled part
   of the view (TOOL-6) within the limits of its enclosing parts. It replaces a
@@ -410,15 +408,12 @@ word _provider_ alone always means a tool provider.
   of its input schema or of the schema of a result it declares (AGENT-15). The
   snapshot names each tool that the profile allows and the model is not
   offered, with the reason.
-- **AGENT-56.** A provider's entry in the profile says whether a tool's input
-  leaves the deployment, and to which destination: the open internet, a tool
-  endpoint, a site. Such a call is sent only when the kernel finds that the
-  conversation's label, joined with the label of every value the call passes by
-  handle (AGENT-38), flows to the label the configuration gives that
-  destination. The model service is such a destination for every model request,
-  and a search the model service runs itself is one for the requests of a
-  profile that turns it on. What label each kind of destination has is a row of
-  [Rulings needed](#rulings-needed).
+- **AGENT-56.** The kernel checks who can receive the conversation and
+  the values passed by handle (AGENT-38). The gateway is a service of the
+  deployment. Each native tool enabled for the model and each tool endpoint
+  states its recipient. Sites and the open internet count as everyone
+  ([specs#166](https://github.com/commonfabric/specs/pull/166), question 3).
+  Each destination decision records the recipient and the outgoing label.
 - **AGENT-30.** A call whose effect class is not `read` passes the gate
   only when the turn holds accepted evidence of a direct command
   (AGENT-50, AH-TOOL-4, AH-CFC-3). Context, quoted material, a skill, a
@@ -813,7 +808,6 @@ for itself (IDENT-17). It adds these:
 | What confidentiality do the arguments of an event carry when the session acts for a person and an agent's model composed them? | At least the bound on reads the session stated, applied by the server, as the first row of [What this asks of the engine](#what-this-asks-of-the-engine) says. | It is a rule about what CFC decides. |
 | May a deployment name a harness's key as a mediator, so that the server takes the conversation's label the harness holds in place of that bound? | No, until the first question is ruled. An event would also need a part to carry it. | The same. |
 | Which surfaces may issue a `PromptSlotBound` record for a prompt that arrives over the control protocol or on a command line? | A surface the session's configuration names, checked by the kernel (AGENT-50, RUN-26). | AH-CFC-3 requires the record. What makes a surface trusted is CFC's. |
-| What label does a destination outside the deployment have: the open internet, a model service, a search a model service runs, a tool endpoint, a site? May a list release a fact to a site? | The configuration gives each destination a label, the open internet has no confidentiality, and the kernel tests the flow (AGENT-56). The browsing policy defines sites and their lists (G-057, TOOL-37, TOOL-38). | The same. |
 | May a request from a pattern carry a direct command, and may a child act on its parent's? | A request carries none, whoever wrote its text (RUN-15). A person's command comes in through a surface the harness's configuration names (AGENT-50, RUN-26). A child acts under its parent turn's evidence within what its profile grants (AGENT-55). | AH-CFC-12 calls delegation a policy transition. What the transition grants is CFC's. |
 
 See the [conformance statement](conformance-statement.md) for implementation

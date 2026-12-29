@@ -758,7 +758,7 @@
         },
         {
           "const": "destination",
-          "description": "Whether the conversation's label flows to the label of a destination outside the deployment (AGENT-56).",
+          "description": "Whether the recipient may receive the outgoing content (AGENT-56).",
           "type": "string"
         }
       ]
@@ -1371,6 +1371,17 @@
             "$ref": "#/$defs/ComparedLabel"
           },
           "type": "array"
+        },
+        "recipient": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Recipient"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Who receives the outgoing content, for a destination decision."
         }
       },
       "type": "object"
@@ -3550,7 +3561,7 @@
         },
         {
           "const": "destination",
-          "description": "The label of a destination.",
+          "description": "The destination label in events through revision 7.",
           "type": "string"
         }
       ]
@@ -5344,6 +5355,21 @@
             "reason"
           ],
           "type": "object"
+        }
+      ]
+    },
+    "Recipient": {
+      "description": "Who can read what a tool receives (AGENT-56).",
+      "oneOf": [
+        {
+          "const": "deployment",
+          "description": "Only the configured service. Later requests cannot recover the input.",
+          "type": "string"
+        },
+        {
+          "const": "everyone",
+          "description": "Anyone who may see the input or retrieve it later.",
+          "type": "string"
         }
       ]
     },
@@ -8155,6 +8181,10 @@
           "$ref": "#/$defs/EndpointAddress",
           "description": "Where to connect."
         },
+        "recipient": {
+          "$ref": "#/$defs/Recipient",
+          "description": "Who learns the input, including values passed by handle."
+        },
         "secret": {
           "additionalProperties": false,
           "description": "The secret every request to the endpoint carries (TOOL-41).",
@@ -8167,18 +8197,12 @@
             "digest"
           ],
           "type": "object"
-        },
-        "spaces": {
-          "description": "The spaces whose addresses the endpoint may be sent (TOOL-43).",
-          "items": {
-            "type": "string"
-          },
-          "type": "array"
         }
       },
       "required": [
         "connect",
-        "secret"
+        "secret",
+        "recipient"
       ],
       "type": "object"
     },
@@ -9092,6 +9116,10 @@
           "$ref": "#/$defs/EndpointAddress",
           "description": "Where to connect."
         },
+        "recipient": {
+          "$ref": "#/$defs/Recipient",
+          "description": "Who learns the input, including values passed by handle."
+        },
         "secret": {
           "additionalProperties": false,
           "description": "The secret every request to the endpoint carries (TOOL-41).",
@@ -9105,18 +9133,12 @@
             "value"
           ],
           "type": "object"
-        },
-        "spaces": {
-          "description": "The spaces whose addresses the endpoint may be sent (TOOL-43).",
-          "items": {
-            "type": "string"
-          },
-          "type": "array"
         }
       },
       "required": [
         "connect",
-        "secret"
+        "secret",
+        "recipient"
       ],
       "type": "object"
     },

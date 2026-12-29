@@ -1384,17 +1384,16 @@ impl Run {
         let conversation = self.conversation();
         let support = &self.live.support;
         let native = &self.live.profile().model.native_tools;
-        let blocked = std::iter::once(&support.service)
+        let blocked = std::iter::once(harness_records::Recipient::Deployment)
             .chain(
                 support
                     .native_tools
                     .iter()
                     .filter(|tool| native.contains(&tool.name))
-                    .map(|tool| &tool.destination),
+                    .map(|tool| tool.recipient),
             )
-            .find(|destination| !labels::flows(&conversation, destination))
-            .cloned();
-        let Some(destination) = blocked else {
+            .find(|recipient| !labels::may_send(&conversation, *recipient));
+        let Some(recipient) = blocked else {
             return Ok(());
         };
         // A run resumed after the decision was recorded and before the
@@ -1414,16 +1413,11 @@ impl Run {
                     },
                     class: Some(LoopClass::Destination.into()),
                     raw: Some(DecisionBasis {
-                        labels: vec![
-                            ComparedLabel {
-                                role: LabelRole::Conversation,
-                                label: conversation,
-                            },
-                            ComparedLabel {
-                                role: LabelRole::Destination,
-                                label: destination,
-                            },
-                        ],
+                        recipient: Some(recipient),
+                        labels: vec![ComparedLabel {
+                            role: LabelRole::Conversation,
+                            label: conversation,
+                        }],
                         evidence: Vec::new(),
                     }),
                 }),
@@ -1435,7 +1429,7 @@ impl Run {
             return Err(Stop::Fail(failure::failure(
                 LoopClass::Destination.into(),
                 harness_records::Boundary::Gateway,
-                "The conversation's label does not flow to the model service.",
+                "The model request would share private data through a native tool.",
             )));
         }
         Ok(())

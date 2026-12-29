@@ -263,13 +263,31 @@ impl Records {
             }
         }
         if let Some(d) = find(Check::Destination) {
+            // A refusal before dispatch names the tool but has no provider.
+            let recipient = self
+                .snapshot
+                .providers
+                .iter()
+                .zip(&self.snapshot.profile.providers)
+                .find(|(p, entry)| {
+                    record.provider.as_ref().is_none_or(|name| name == &p.name)
+                        && p.tools.iter().any(|t| {
+                            t.name.as_str() == record.tool && entry.tools.contains(&t.name)
+                        })
+                })
+                .and_then(|(_, entry)| entry.recipient());
+            require(
+                (event.schema.revision <= 7 && self.snapshot.schema.revision <= 8)
+                    || recipient.is_some() && d.raw.as_ref().and_then(|b| b.recipient) == recipient,
+                "AGENT-56: substituted recipient",
+            )?;
             require(
                 compared(d, LabelRole::Conversation).is_some_and(|sent| {
                     kernel::within_ceiling(&conversation.0, &sent.0)
                         && passed
                             .iter()
-                            .filter_map(|e| e.held.as_ref())
-                            .all(|v| kernel::within_ceiling(&v.label.0, &sent.0))
+                            .filter_map(|e| e.held.as_ref().map(|v| &v.label))
+                            .all(|v| kernel::within_ceiling(&v.0, &sent.0))
                 }),
                 "AGENT-56: outgoing label",
             )?;
@@ -344,7 +362,10 @@ impl Records {
             require(
                 !checked
                     || selection
-                    || entry.destination.is_none()
+                    || entry.recipient().is_none()
+                    || (event.schema.revision <= 7
+                        && self.snapshot.schema.revision <= 8
+                        && entry.destination.is_none())
                     || find(Check::Destination).is_some(),
                 "AGENT-56: missing destination check",
             )?;

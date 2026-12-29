@@ -23,25 +23,16 @@ pub fn same_prompt(
     a.as_ref().map(ordered) == b.as_ref().map(ordered)
 }
 
-/// The clearance test: whether a reader whose bound is `bound` may hold
-/// something with the label `value`. Every test of a label against a
-/// ceiling or a destination in the harness is a call of this function, and
-/// it is the kernel's `within_ceiling`.
-fn clears(value: &Label, bound: &Label) -> bool {
-    kernel::within_ceiling(&value.0, &bound.0)
-}
-
 /// Whether something with the label `value` may be shown to a reader whose
 /// bound is `bound`: a model under its session's ceiling (AGENT-27), or a
 /// child under its parent's (AGENT-39).
 pub(crate) fn within(value: &Label, bound: &Label) -> bool {
-    clears(value, bound)
+    kernel::within_ceiling(&value.0, &bound.0)
 }
 
-/// Whether content with the label `value` may be sent to a destination with
-/// the label `destination` (AGENT-56).
-pub(crate) fn flows(value: &Label, destination: &Label) -> bool {
-    clears(value, destination)
+/// Checks the recipient before a tool call or model request is sent.
+pub(crate) fn may_send(value: &Label, to: harness_records::Recipient) -> bool {
+    kernel::Recipient::from(to).may_send(&value.0)
 }
 
 pub(crate) fn join(a: &Label, b: &Label) -> Label {
@@ -163,7 +154,7 @@ pub(crate) fn batch<'a>(
             return SinkVerdict::None;
         };
         writes = true;
-        fits &= flows(
+        fits &= within(
             &input.label,
             &Label(kernel::Label {
                 confidentiality: sink.confidentiality.0.clone(),

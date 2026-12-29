@@ -140,8 +140,7 @@ pub enum Check {
     /// Whether a label is within a ceiling (AGENT-27, AGENT-39, AGENT-40,
     /// AGENT-50).
     Ceiling,
-    /// Whether the conversation's label flows to the label of a destination
-    /// outside the deployment (AGENT-56).
+    /// Whether the recipient may receive the outgoing content (AGENT-56).
     Destination,
 }
 
@@ -196,7 +195,7 @@ pub enum LabelRole {
     Ceiling,
     /// The conversation's label.
     Conversation,
-    /// The label of a destination.
+    /// The destination label in events through revision 7.
     Destination,
 }
 
@@ -213,6 +212,9 @@ pub struct ComparedLabel {
 /// AH-CFC-16).
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct DecisionBasis {
+    /// Who receives the outgoing content, for a destination decision.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recipient: Option<crate::Recipient>,
     /// The labels compared.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub labels: Vec<ComparedLabel>,
