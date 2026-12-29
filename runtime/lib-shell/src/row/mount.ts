@@ -48,7 +48,7 @@ import {
   type DeviceConnection,
   DeviceHandshakeInterrupted,
 } from "./connection.ts";
-import type { DeviceIdentity } from "./device-identity.ts";
+import { type DeviceIdentity, spaceDigest } from "./device-identity.ts";
 import { pageNotice } from "./notice.ts";
 import { LimitNotice, unsavedNotices } from "./notices.ts";
 import {
@@ -141,6 +141,10 @@ export function refusalMessage(reason: Reason): string {
       return "The page changed before this action arrived. Check the page and " +
         "try again.";
     case "budget":
+      if (reason.detail?.limit === "daily-calls") {
+        return `This space has used the ${reason.detail.value} paid requests ` +
+          "that people can cause in a day. More are possible from 00:00 UTC.";
+      }
       return reason.detail
         ? `This action reached the limit “${reason.detail.limit}” ` +
           `(${reason.detail.value}).`
@@ -291,6 +295,7 @@ export async function mountPattern(
       view.close();
       return;
     }
+    connection.keepPlans(sub.space, screen.plans);
     registerComponents();
     live.connect(socket, view);
     worker ??= startWorker();
@@ -302,7 +307,6 @@ export async function mountPattern(
     const unsaved = callbacks.unsaved ?? unsavedNotices(root);
     const guests = guestSession(
       server.base,
-      sub.space,
       device.principal,
       () => current.welcome,
       report,
@@ -331,6 +335,7 @@ export async function mountPattern(
       root: provider,
       sessionId,
       nextRequestId: () => view.nextRequest(),
+      nextPartId: () => view.nextPart(),
       core: worker.core,
       releaseCore: worker.close,
       codec: browserCoreCodec,
@@ -401,7 +406,7 @@ export async function mountPattern(
             issued.add(message.clientEventId);
             callbacks.onSubmit?.();
             session.submit(
-              sub.branch === undefined
+              sub.branch === undefined || message.space !== sub.space
                 ? message
                 : { ...message, branch: sub.branch },
               "Pattern action",
@@ -460,7 +465,9 @@ export async function mountPattern(
         report(new Error(viewRefusalMessage(bound)));
         if (ended) withdraw();
       },
-      onLoadingChange: (_, loading) => limit.update(loading),
+      onLoadingChange(id, loading) {
+        if (id === sub.subId) limit.update(loading);
+      },
     });
     // The person may no longer read what the view shows.
     const withdraw = () => {
@@ -924,7 +931,10 @@ export async function mountAddress(
           if (result.kind === "unavailable") {
             throw new Error("Server unavailable");
           }
-          if (result.kind === "notFound") throw new Error("Address not found");
+          if (result.kind === "notFound") {
+            connection.forgetPlans(spaceDigest(space));
+            throw new Error("Address not found");
+          }
           const sub = interfaceView(
             result,
             await describeSettled(

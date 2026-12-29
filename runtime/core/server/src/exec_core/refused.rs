@@ -112,6 +112,7 @@ pub(super) struct RefusedView {
     pub page: Page,
     pub instance: [u8; 32],
     pub plan: PlanHash,
+    join_responses: bool,
     /// The collections that the page reads.
     pub relations: BTreeSet<RelationId>,
 }
@@ -163,6 +164,7 @@ impl BrowserBindings {
             page: Page::requested(request),
             instance,
             plan: hash,
+            join_responses: demand.join_responses,
             relations,
         };
         self.refused.insert((actor.id, request.sub_id), view);
@@ -315,7 +317,14 @@ impl BrowserBindings {
         let (viewer, display) = checked(policy.session(&session, 0, labels.dictionary()))?;
         let class = |id| portable_class(labels, id).ok();
         let mut admission = checked(release.admission([viewer.clearance(), &display], class))?;
-        let reader = self.reader(view.actor.principal, view.instance);
+        let mut reader = self.reader(view.actor.principal, view.instance);
+        if view.join_responses {
+            reader.answers = Some(AnswerReaders::for_page(
+                view.instance,
+                view.actor,
+                &self.roots,
+            ));
+        }
         Ok(changed.any(|(relation, changed)| {
             rows(changed).any(|row| {
                 reader.visible(plan, relation, &row)
@@ -375,6 +384,54 @@ mod tests {
             cursor: vec![],
             count: Some(count),
         }
+    }
+
+    /// A reply can bring back a refused page only for the reader who
+    /// asked. A matching partition alone cannot identify that reader.
+    #[test]
+    fn a_refused_page_can_see_its_own_private_answer() -> HostResult<()> {
+        use crate::exec_core::tests::{compile, prepared_view};
+
+        let compiled = compile(
+            r#"
+import {generateText, pattern, type Default, type PatternState, UI} from "@commonfabric/pattern-language";
+interface State { note: Default<string, "note"> }
+export const Page = pattern((s: PatternState<State>) => {
+  const answer = generateText({prompt: s.note});
+  return {[UI]: <p>{answer.result ?? "waiting"}</p>};
+});
+"#,
+        );
+        let plan = decode_executable(&compiled.plan_bytes)?;
+        let view = compiled.updated_lock.views.active["entry#Page.[UI]"];
+        let relation = window::response_relations(&plan, ViewId(view))
+            .next()
+            .unwrap();
+        let dir = tempfile::tempdir()?;
+        let (mut core, mut store, mut labels, actor, request) =
+            prepared_view(dir.path(), &plan, view);
+        let sequencer = Sequencer::open(&mut store, Default::default())?;
+        let read = CoreRead {
+            worlds: &mut Worlds::default(),
+            sequencer: &sequencer,
+            labels: &mut labels,
+        };
+        let bindings = &mut core.bindings;
+        bindings.keep_refused(core.image.as_mut().unwrap(), &read, actor, &request)?;
+        let kept = &bindings.refused[&(actor.id, request.sub_id)];
+        let id = [7; 32];
+        let changed = [(key(&plan, relation), id)];
+        let time = policy_time(&sequencer)?;
+        let shows = |owner, issuer| {
+            let mut row = empty(id, owner, partition(actor.principal), &[]);
+            row.issuer = Some(issuer);
+            let rows = |_: &RowKey| std::iter::once(image::Row::from(row.clone()));
+            bindings.shows_change(kept, &labels, rows, &changed, time)
+        };
+        assert!(!shows(kept.instance, [2; 32])?);
+        assert!(!shows([3; 32], actor.principal.0)?);
+        assert!(shows(kept.instance, actor.principal.0)?);
+        Ok(())
     }
 
     /// The wait grows with the time that an evaluation took, between two bounds.

@@ -5,7 +5,7 @@
 use std::{
     borrow::Cow,
     collections::{BTreeMap, BTreeSet, HashMap, VecDeque},
-    sync::Arc,
+    sync::{Arc, MutexGuard},
 };
 
 use rusqlite::{Params, Row as SqlRow, params, params_from_iter, types::Value as Sql};
@@ -134,6 +134,47 @@ pub struct Window<'a> {
     pub prefix: &'a [Option<Value>],
     pub reverse: bool,
     pub limit: u32,
+}
+
+/// Readers of one store can share physical results within a stable writer
+/// epoch. Keep only one count and one short page, independent of fan-out.
+#[derive(Default)]
+pub(super) struct CollectionReads {
+    epoch: u64,
+    length: Option<(RelationKey, [u8; 32], usize)>,
+    page: Option<CollectionPage>,
+}
+
+impl Snapshot<'_> {
+    fn collection_reads(&self) -> Option<MutexGuard<'_, CollectionReads>> {
+        let (shared, _, _) = self.combined?;
+        let mut reads = shared.collections.lock().expect("collection reads");
+        // A pinned reader can outlive a commit. Check after taking the lock
+        // so an old snapshot cannot replace a newer result.
+        let epoch = self.stable_epoch()?;
+        if reads.epoch != epoch {
+            *reads = CollectionReads {
+                epoch,
+                ..Default::default()
+            };
+        }
+        Some(reads)
+    }
+}
+
+#[derive(PartialEq)]
+struct PageKey {
+    relation: RelationKey,
+    owner: [u8; 32],
+    index: Index,
+    class: LabelClassId,
+    reverse: bool,
+    limit: u32,
+}
+
+struct CollectionPage {
+    key: PageKey,
+    ids: Vec<([u8; 32], u32)>,
 }
 
 /// Input for a second representation of a relation. Headers precede all
@@ -361,13 +402,36 @@ impl Snapshot<'_> {
         // Most scoped indexes omit expiry. An empty range on this same
         // snapshot lets SQLite answer from the index without fetching each
         // payload. Any expired row keeps the predicate ahead of LIMIT.
-        let query = if owner.is_some() {
+        let mut page = None;
+        let query = if let Some(owner) = owner {
             let table = schema.table(relation);
             let probe = format!(
                 "SELECT 1 FROM {table} INDEXED BY {table}_exp
                  WHERE expiry IS NOT NULL AND expiry < ? LIMIT 1"
             );
             if self.db.query(&probe, [now], |_| Ok(()))?.is_empty() {
+                // No row has expired, so the IDs are independent of the
+                // reader's time. Bound retention to one unfiltered page.
+                if window.prefix.is_empty()
+                    && window.limit <= 64
+                    && let Some(reads) = self.collection_reads()
+                {
+                    super::unwanted::check()?;
+                    let key = PageKey {
+                        relation,
+                        owner: *owner,
+                        index: window.index,
+                        class: window.class,
+                        reverse: window.reverse,
+                        limit: window.limit,
+                    };
+                    if let Some(saved) = &reads.page
+                        && saved.key == key
+                    {
+                        return Ok(saved.ids.clone());
+                    }
+                    page = Some((reads, key));
+                }
                 query
             } else {
                 query.live(now)
@@ -376,11 +440,18 @@ impl Snapshot<'_> {
             query.live(now)
         };
         let order = schema.order(access, window.reverse, window.prefix.len());
-        self.db.query(
+        let ids = self.db.query(
             &query.select("id, part", &order),
             query.params(window.limit as usize),
             |r| Ok((r.get(0)?, r.get(1)?)),
-        )
+        )?;
+        if let Some((mut reads, key)) = page {
+            reads.page = Some(CollectionPage {
+                key,
+                ids: ids.clone(),
+            });
+        }
+        Ok(ids)
     }
 
     /// Loads every row in an installed relation inside the snapshot.
@@ -479,11 +550,23 @@ impl Snapshot<'_> {
 
     /// An upper bound on the number of live rows for omitted scan work.
     pub fn collection_len(&self, relation: RelationKey, owner: &[u8; 32]) -> Result<usize> {
+        let mut reads = self.collection_reads();
+        if let Some((key, instance, count)) = reads.as_ref().and_then(|r| r.length)
+            && key == relation
+            && instance == *owner
+        {
+            super::unwanted::check()?;
+            return Ok(count);
+        }
         let table = self.catalog.schema(relation)?.table(relation);
         let sql = format!(
             "SELECT count(*) FROM {table} INDEXED BY {table}_admit_exist WHERE part=0 AND owner=?"
         );
-        Ok(self.db.query(&sql, params![owner], |r| r.get(0))?[0])
+        let count = self.db.query(&sql, params![owner], |r| r.get(0))?[0];
+        if let Some(reads) = &mut reads {
+            reads.length = Some((relation, *owner, count));
+        }
+        Ok(count)
     }
 
     /// Register visible targets before decoding any reference fields.
@@ -1760,13 +1843,112 @@ fn verified_blob<T: for<'a> From<&'a [u8]>>(db: &Database, hash: &[u8; 32]) -> R
     Ok(value)
 }
 
+/// What `refs` is for a value that nothing refers to (STORE-76). SQLite writes a
+/// whole value again if its count takes another number of bytes, as 1 and 2 do.
+/// From this number on a count keeps its width, so a change writes one page. An
+/// older server counts from zero, and keeps a value that it finds with this number.
+const UNHELD: i64 = 1 << 60;
+
+/// Establish the count format before a writer can interpret any count as
+/// biased. An older server can still add a plain count after this point.
+/// Even one byte per reference would exceed SQLite's database size at 2^60.
+pub(super) fn prepare_blob_counts(db: &Database) -> Result<()> {
+    let marker = db.query(
+        "SELECT v = X'01' FROM meta WHERE k='wide_blob_counts'",
+        [],
+        |row| row.get::<_, bool>(0),
+    )?;
+    match marker.as_slice() {
+        [true] => return Ok(()),
+        [] => (),
+        _ => return Err(Error::Format("Unknown blob count format")),
+    }
+    if !db
+        .query(
+            "SELECT 1 FROM blobs WHERE refs >= ? LIMIT 1",
+            [UNHELD],
+            |_| Ok(()),
+        )?
+        .is_empty()
+    {
+        return Err(Error::Format("Ambiguous blob reference count"));
+    }
+    db.execute(
+        "INSERT INTO meta (k, v) VALUES ('wide_blob_counts', X'01')",
+        [],
+    )?;
+    Ok(())
+}
+
+impl super::Store {
+    /// Widen old counts before a large copy. This changes no ownership, so
+    /// each group can commit independently even if the event later fails.
+    pub(crate) fn widen_counts<'a>(
+        &mut self,
+        fields: impl Iterator<Item = &'a Value>,
+        verify: impl Fn(&Database) -> Result<()>,
+    ) -> Result<()> {
+        let old = self.read(|snapshot| {
+            let mut old = BTreeMap::new();
+            for value in fields {
+                let compound;
+                let bytes = match value {
+                    Value::Bytes(bytes) | Value::Text(bytes) | Value::Opaque(bytes) => bytes,
+                    Value::Record(_)
+                    | Value::Array(_)
+                    | Value::Union(..)
+                    | Value::Vector(_)
+                    | Value::Blob(_) => {
+                        compound = key::Kind::Compound.store(value)?;
+                        &compound
+                    }
+                    _ => continue,
+                };
+                if let Some(hash) = external_hash(bytes)
+                    && !snapshot
+                        .db
+                        .query(
+                            "SELECT 1 FROM blobs WHERE hash=? AND refs < ?",
+                            params![hash, UNHELD],
+                            |_| Ok(()),
+                        )?
+                        .is_empty()
+                {
+                    old.insert(hash, bytes.len());
+                }
+            }
+            Ok(old)
+        })?;
+        let mut pending = old.into_iter().peekable();
+        while pending.peek().is_some() {
+            self.write_batch(|writer| {
+                verify(writer.db())?;
+                let mut total = 0;
+                while let Some(&(hash, size)) = pending.peek() {
+                    if total > 0 && total + size > 8 << 20 {
+                        break;
+                    }
+                    writer.db().execute(
+                        "UPDATE blobs SET refs = refs + ?2 WHERE hash = ?1 AND refs < ?2",
+                        params![hash, UNHELD],
+                    )?;
+                    total += size;
+                    pending.next();
+                }
+                Ok(())
+            })?;
+        }
+        Ok(())
+    }
+}
+
 /// Adds a durable reference to a blob, checking its identity and reference count.
 pub(crate) fn retain_blob(db: &Database, hash: &[u8; 32], bytes: &[u8]) -> Result<()> {
     if db.execute(
-        "INSERT INTO blobs (hash, refs, bytes) VALUES (?, 1, ?)
-         ON CONFLICT(hash) DO UPDATE SET refs = refs + 1
-         WHERE bytes = excluded.bytes AND refs < 9223372036854775807",
-        params![hash, bytes],
+        "INSERT INTO blobs (hash, refs, bytes) VALUES (?1, ?3 + 1, ?2)
+         ON CONFLICT(hash) DO UPDATE SET refs = refs + 1 + iif(refs < ?3, ?3, 0)
+         WHERE bytes = excluded.bytes AND refs < 2 * ?3 - 1 AND refs != ?3 - 1",
+        params![hash, bytes, UNHELD],
     )? != 1
     {
         return Err(Error::Format(
@@ -1776,6 +1958,33 @@ pub(crate) fn retain_blob(db: &Database, hash: &[u8; 32], bytes: &[u8]) -> Resul
     Ok(())
 }
 
+/// Adds a durable reference to a blob that the store has.
+pub(crate) fn retain_existing(db: &Database, hash: &[u8; 32]) -> Result<()> {
+    if db.execute(
+        "UPDATE blobs SET refs = refs + 1 + iif(refs < ?2, ?2, 0)
+         WHERE hash = ?1 AND refs < 2 * ?2 - 1 AND refs != ?2 - 1",
+        params![hash, UNHELD],
+    )? != 1
+    {
+        return Err(Error::Format("Missing blob or reference count overflow"));
+    }
+    Ok(())
+}
+
+/// Removes a value that an older server left without a reference. Returns
+/// whether there was one.
+pub(super) fn remove_unheld(db: &Database) -> Result<bool> {
+    // The index `blobs_unheld` has the same condition, with the number in it.
+    let removed = db.execute(
+        &format!(
+            "DELETE FROM blobs WHERE hash =
+             (SELECT hash FROM blobs WHERE refs = {UNHELD} LIMIT 1)"
+        ),
+        [],
+    )?;
+    Ok(removed != 0)
+}
+
 /// Releases one durable blob reference and removes the blob when it is unheld.
 pub(crate) fn release_blob(db: &Database, hash: &[u8; 32]) -> Result<()> {
     release_references(db, hash, 1)
@@ -1783,12 +1992,14 @@ pub(crate) fn release_blob(db: &Database, hash: &[u8; 32]) -> Result<()> {
 
 pub(super) fn release_references(db: &Database, hash: &[u8; 32], refs: u64) -> Result<()> {
     if db.execute(
-        "DELETE FROM blobs WHERE hash = ? AND refs = ?",
-        params![hash, refs],
+        "DELETE FROM blobs WHERE hash = ?1 AND ?2 < ?3 AND refs IN (?2, ?3 + ?2)",
+        params![hash, refs, UNHELD],
     )? == 0
         && db.execute(
-            "UPDATE blobs SET refs = refs - ?1 WHERE hash = ?2 AND refs > ?1",
-            params![refs, hash],
+            "UPDATE blobs SET refs = refs - ?2 + iif(refs < ?3, ?3, 0)
+             WHERE hash = ?1 AND ?2 < ?3 AND
+             (refs BETWEEN ?2 + 1 AND ?3 - 1 OR refs BETWEEN ?3 + ?2 + 1 AND 2 * ?3 - 1)",
+            params![hash, refs, UNHELD],
         )? == 0
     {
         return Err(Error::Format("A row references an unknown large value"));

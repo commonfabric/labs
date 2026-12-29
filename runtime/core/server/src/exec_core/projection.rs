@@ -670,14 +670,22 @@ impl Read<'_> {
         if demand.remote.is_empty() {
             return Ok(Default::default());
         }
+        let mut viewer = self.host.viewer(
+            self.actor,
+            self.policy.instance,
+            columns::Source::Store(self.store),
+        );
+        if demand.join_responses {
+            viewer.reader.answers = Some(AnswerReaders::for_page(
+                self.policy.instance,
+                self.actor,
+                self.roots,
+            ));
+        }
         let mut projection = worlds.project_without(
             &demand.optional,
             verified,
-            self.host.viewer(
-                self.actor,
-                self.policy.instance,
-                columns::Source::Store(self.store),
-            ),
+            viewer,
             self.policy,
             self.labels,
             self.root,
@@ -847,11 +855,11 @@ impl Read<'_> {
                     &self.host.effects,
                     self.host.installations[&self.policy.instance]
                         .creator
-                        .map(|creator| (self.roots.space, self.roots.roles.clone(), creator)),
+                        .map(|_| self.roots.askers(self.actor)),
                 ))
             });
             if let Some(requests) = &requests {
-                demand.expiry.include(requests.expiry(world));
+                demand.expiry.include(requests.expiry());
             }
             world.requests = requests
                 .clone()

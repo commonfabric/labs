@@ -286,7 +286,7 @@ that a reader can skip
 | `event` | Client to server | A client event identifier, the instance and the handler, which is an exported verb or a bound handler, or the instance and an input that holds a verb reference (CORE-108), the owning row where the handler belongs to a sub-pattern applied per row, the arguments, the session-scope values the handler reads, the client event identifiers it depends on, an optional `sealed_burst` descriptor when sealing or replaying an open micro-frame burst (CLIENT-115, CALL-2), the session's `session_slot` and per-space `event_seq`, and the event's inline ML-DSA-65 signature (or signed gesture evidence where the action is trusted, CLIENT-65, CLIENT-112) |
 | `micro` | Client to server | A 16-bit `session_slot`, a 16-bit session-local `burst_slot` (bound on the burst's opening frame to the 32-byte `space_digest` of SPACE-1, the 32-byte `plan_hash`, a single target's `DATA-17` identifiers and handler, a 16-byte `burst_id` retry key, optional `after_burst_id`, and opening `created_at_ms`), a consecutive per-burst `burst_seq` (`1..=max_unsealed_frames`), the canonical `abi`-encoded argument or durable-anchored text delta of a `speculative-coalescing` edit, and a 16-byte session keyed hash, with no request identifier (CLIENT-113, SERVER-8) |
 | `seal` | Client to server | The 32-byte `space_digest` (SPACE-1), `session_slot`, `burst_slot`, `burst_id`, optional `after_burst_id`, `plan_hash`, opening `created_at_ms`, `to_seq`, the burst's chain head digest $H_{\text{to\_seq}}$, `sealed_at_ms`, and one ML-DSA-65 batch signature (CLIENT-115) |
-| `first` | Server to client | The response to a `subscribe` (and a slow-session resync, CONN-18): the plans the client lacks, the confirmed window rows and support rows at the durable positions, a filled change list, and for a maintained subscription (without `once`) an optional `provisional_snapshot` with its `provisional_rev` when speculative overlays touch the window (VIEW-93) |
+| `first` | Server to client | The response to a `subscribe` (and a slow-session resync, CONN-18): the plans the client lacks, and the hashes alone of those that its `open` named (CONN-8), the confirmed window rows and support rows at the durable positions, a filled change list, and for a maintained subscription (without `once`) an optional `provisional_snapshot` with its `provisional_rev` when speculative overlays touch the window (VIEW-93) |
 | `frame` | Server to client | A session sequence number, positions, the confirmed deltas of every subscription that changed, any provisional live deltas, byte-equivalent seal promotions, provisional reverts, or `burst_expired(burst_id)` writer notices (VIEW-93, CLIENT-114 to CLIENT-116), the plans the client lacks for rows those deltas add, and the outcomes of this session's events that those positions include |
 | `released` | Server to client | A subscription number and the positions the client holds for it. The server no longer keeps the subscription current, and the client keeps its rows ([REPLICA-28](30-client-replica.md#holding-more-than-is-shown)) |
 | `refusal` | Server to client | A subscription number and the uniform refusal of LABEL-33, or the bound a read reached and its value (READ-20), or that the server cannot run the plan of an instance the session may see (LIFE-98) |
@@ -637,6 +637,7 @@ enum Change {
     Rekey { list: ListRef, from: Key, to: Key },
     ListReason { list: ListRef, reason: Option<UnavailableReason> },
     Refused { event: ClientEventId, reason: Reason },
+    ViewRefused { subscription: u32 },
 }
 ```
 
@@ -645,7 +646,9 @@ enum Change {
   so focus, selection, scroll position, and text being composed stay with the
   item. `ListReason` says why a list has no rows (VIEW-79), and without a
   reason that it can be computed again. The host shows a text for a failed
-  list and nothing for one that is pending or syncing.
+  list and nothing for one that is pending or syncing. `ViewRefused` (browser
+  tag 16) withholds one subscription's drawing. Its place shows the refusal
+  until the server gives it a fresh drawing.
 
 ### Lists and windows
 
@@ -679,21 +682,30 @@ instance of the sub-pattern's template per item.
 - **CLIENT-40.** A session draft of an item is a row in the session
   partition, keyed by the site and the owning row. A trusted action's
   bindings in an item belong to that item's row.
-- **CLIENT-41.** In a collection that holds instances of different patterns,
-  each item mounts its own plan's template. The plans the client lacks arrive
-  in the same response as the rows, whether that is a `first` or a `frame`
-  that adds a member of a plan the client does not hold. An item whose
-  plan does not export the view the reader asks for is drawn from the
-  reader's minimum interface of DATA-45. A linked web member selects
-  `[UI.web]` when present. Its private adapter supplies the row declared
-  by the member contract and mounts the presentation with its own fields.
-  The adapter is not a public `[UI]` export. Where the browser lacks the
-  instance, it can still draw a view that needs none of its fields, even if
-  another view of the plan uses them.
-  An instance or a sub-pattern (LANG-54, LANG-89) that cannot be drawn for this
-  viewer affects only its own place. The rest of the page is drawn, and the
-  place shows a short text. The text is the same whether an instance is missing,
-  refused or failed, and the surrounding pattern cannot read it. A page cannot
+- **CLIENT-41.** The page subscribes to each instance it shows over its one
+  session with its own server (CONN-7, `parts`). The page's delivery holds
+  the reference. Each subscription asks for the page of the instance and
+  draws its own plan's template at that place. A part in the page's space
+  shares its branch. Other spaces show their present state. The server
+  answers that opening an instance on another server is not supported yet.
+
+  A place is a block (`cf-part`) named by the part's title, with role
+  `group`. It starts four rem tall, named "Not loaded" and in the tab order.
+  It opens within one screen height of the visible area or on focus and
+  stays open until removed. After 300 ms it says "Loading…" until it gets
+  an answer. Focus stays on the place as it opens. The next Tab enters the
+  part. When a focused part disappears, focus returns to its place.
+
+  A missing or refused instance and one that cannot run affect only their
+  place. The surrounding pattern cannot read the message or the contents.
+  A reference that needs the person's permission and a subscription over
+  the limit of 256 show an "Open" link. A missing view, a cycle on the path
+  to that place or a depth past 16 (including applied sub-patterns) shows a
+  link with the title when known. Two places showing the same instance
+  share its session fields.
+
+  An applied sub-pattern (LANG-54, LANG-89) that cannot be drawn for this
+  viewer says "This item is not available." at its own place. A page cannot
   draw a sub-pattern with a stored field of its own yet (DATA-36). A session
   field can appear beside the instances the page shows. The server draws its
   declared initial value when the page supplies none. A browser that
@@ -705,26 +717,18 @@ instance of the sub-pattern's template per item.
   only that field is withheld. A sub-pattern that does not read the field is drawn.
   The browser gets no value and no reference of the field. It learns that the field
   is unavailable, so that an optional one does not read as absent.
-  In the browser all parts share the page's budget, so reaching a
-  limit there refuses the page. The server gives each part a limit of its own,
-  and a part that reaches it loses only its place. The server's log names the
-  plan and view that contain a sub-pattern it could not draw. A stored reference to a
-  pattern that its space no longer has shows nothing (DATA-78). The server also
-  draws no instance inside itself, at any depth, and no chain of instances and
-  sub-patterns past the limit of XSPACE-59. The place where such a chain
-  ends shows the same text.
-  In a session with the feature `parts` (CONN-5), the server draws none of
-  these instances. In the place of each reference it sends the canonical
-  address of the instance, with its server, its space and the instance, and a
-  mark: the page opens the instance, or it asks the person first. The
-  page opens the instance with a subscription at that address, and the server
-  that stores the instance decides there what the person receives. The address
-  carries the labels of the reference, so a person who may not read the
-  reference gets no address. A person who may read it gets the address also when
-  the instance is deleted, or is one that they may not read.
-  The delivery does not list these places. A place whose reference has no
-  address shows the same text, except for an optional reference that is absent,
-  whose place stays empty.
+  Applied sub-patterns share the browser's budget. The server gives each
+  a limit of its own and logs the plan and view that contain a sub-pattern
+  it could not draw. A stored reference to a pattern that its space no longer
+  has shows nothing (DATA-78).
+
+  The server sends the canonical address with the server, space and instance
+  and a mark that says whether to open it or ask first. The address carries
+  the labels of the reference. A person who may read it gets it even when
+  the instance is deleted or they may not read the instance. A place with
+  no readable address shows "This item is not available." An absent optional
+  reference leaves its place empty. Sessions without `parts` receive
+  same-space mounts in the enclosing view.
   If the instance's pattern shows who is present, opening it tells the readers
   of its space that the page has the reference. The page then opens it without
   asking only if those readers may read everything that selected the place: the
@@ -792,8 +796,12 @@ the only source of confirmed state.
   stay on the page. When another person signs in, the page starts with new
   identifiers. The outcome of the client event _e_ that created a row lists
   the identifiers the server minted, each with its allocation site and the
-  ordinal at that site (DATA-17), and the core rekeys the rows whose sites
-  and ordinals match. The server's run can allocate differently from the
+  ordinal at that site (DATA-17). The core keeps elements at a site only
+  when both runs created the same number of rows there, the confirmed
+  values at each ordinal match the predicted values, and all those rows
+  have distinct values. Otherwise it removes the predicted elements at
+  that site and creates elements for the confirmed rows. The server's
+  run can allocate differently from the
   prediction, because another commit changed what the handler read. A later
   event therefore names a predicted row by its cause within _e_: the
   allocation site and the _place_ of the creation. The place is a digest of
@@ -819,7 +827,10 @@ the only source of confirmed state.
   change with the reason, so the view or the shell can show it. A handler
   that ends with a `throw`, or with a library call that refuses its
   argument, when the client runs it refuses the gesture there, and nothing
-  is sent. The change has the class `handler` and carries the message if
+  is sent. If the prediction read the event time before failing, the
+  client sends the event and waits for the server without showing the
+  failure or applying any writes. The server time can decide the result.
+  A local refusal has the class `handler` and carries the message if
   the clearances of the session and of the display both admit the label of
   the failure and that of the branch it is in. Otherwise it has the class
   `policy`.
@@ -851,10 +862,18 @@ the only source of confirmed state.
     arrives.
 - **CLIENT-50.** A handler that needs a row the client does not hold is not
   predicted. Its event is sent, and its outcome arrives in a frame. The
-  compiler reports, for each event binding, whether its handler can be
-  predicted and which holes of the template the prediction covers.
+  compiler reports whether a handler can run from the rows on the page.
+  A verb input also needs a binding to such a handler in the parent.
+  A prediction uses the browser time at the press in whole seconds,
+  including on replay. The server uses its own clock (SERVER-16).
+  Its confirmed row can have a different time and change places in a
+  sorted list. A handler that draws a random number waits for the server.
+  The client draws the affected lists, summaries and embedded patterns
+  from the same copy of the rows with pending writes applied in order.
 - **CLIENT-51.** A view inside a trusted surface is drawn from confirmed rows
-  only.
+  only. This includes the selection of its rows and branches. A prediction
+  supplies no evidence of authorship to `principalOf`, even where the
+  handler copied a value from a confirmed row.
 
 ### The sign on a pressed control
 
@@ -2764,15 +2783,12 @@ run in a native application in place of a browser.
   sets an unlisted attribute from a constant or a hole, and accepts a stored
   one. The renderer refuses the same write in both. Both checks hold the
   same list.
-- **T-CLIENT-40. A place that stays empty.** A page draws a list of instances
-  and a text of its own. One instance is removed, one belongs to another space
-  on this server, and one to a space on another server. The page arrives with
-  its text and every other instance. The slot of each of the three shows the
-  text of CLIENT-41, and shows the instance once it can be drawn. An instance
-  inside a drawn instance fails the same way. Two instances that show each
-  other, and one that shows itself, are drawn once on each way down. All of
-  this holds for a page with a text editor too. Text typed into the editor of
-  a shown instance is never saved in the instance around it.
+- **T-CLIENT-40. Opening a part.** A page opens an instance in its space and
+  one in another space on its server. A refusal and an unsupported server
+  affect only their places. Self references and a pair of instances showing
+  each other end in links. Only the near places of 200 open. Tab opens a
+  distant place and the next Tab enters it. An arriving part preserves a
+  draft and its caret. A shown editor writes to its own instance.
 - **T-CLIENT-41. Drawings.** The verifier and the renderer accept and refuse the
   same literals, and the renderer the same computed values. A refused value
   removes its attribute, and the other attributes and shapes keep theirs. A

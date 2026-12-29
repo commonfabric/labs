@@ -224,6 +224,7 @@ impl Snapshot for Library {
         &self,
         key: &ChildKey,
         inputs: &PlanTable<InputId, Datum>,
+        _: &mut commonfabric_core_kernel::LabelDictionary,
     ) -> Result<ChildSnapshot<'_>, Refusal> {
         let instance = match key {
             ChildKey::Member {
@@ -245,6 +246,7 @@ impl Snapshot for Library {
         };
         let (installed, provider) = &self.entries[&instance];
         Ok(ChildSnapshot {
+            confirmed: None,
             installed,
             provider: Some(provider),
             instance: instance.as_bytes().to_vec(),
