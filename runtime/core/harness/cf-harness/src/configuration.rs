@@ -1,12 +1,12 @@
 //! The harness's configuration: the gateways, the surfaces that can give a
-//! command authority, the labels of destinations, and what a connection may
+//! command authority, and what a connection may
 //! do. A value that belongs to one deployment is stated here, and the binary
 //! holds a default for none of them (AGENT-6).
 
 use std::{collections::BTreeMap, path::PathBuf};
 
 use harness_model::GatewayEntry;
-use harness_records::{Destination, Label};
+use harness_records::Label;
 use serde::Deserialize;
 
 /// The commands something may give: for each surface, by its name, the
@@ -44,31 +44,6 @@ pub struct CommandLine {
     pub surface: String,
     /// The person whose command a prompt of the command line is.
     pub subject: String,
-}
-
-/// The labels of the destinations a tool's input may leave the deployment
-/// for (AGENT-56). A call to a destination with no label is refused under an
-/// enforcing mode.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
-#[serde(default, deny_unknown_fields)]
-pub struct DestinationLabels {
-    /// The open internet.
-    pub open_internet: Option<Label>,
-    /// A tool endpoint.
-    pub tool_endpoint: Option<Label>,
-    /// Each site, by its name.
-    pub sites: BTreeMap<String, Label>,
-}
-
-impl DestinationLabels {
-    /// The label of `destination`, where the configuration states one.
-    pub fn label(&self, destination: &Destination) -> Option<Label> {
-        match destination {
-            Destination::OpenInternet {} => self.open_internet.clone(),
-            Destination::ToolEndpoint {} => self.tool_endpoint.clone(),
-            Destination::Site { site } => self.sites.get(site).cloned(),
-        }
-    }
 }
 
 /// What the connection on standard input and output may do, beside giving
@@ -193,8 +168,6 @@ pub struct Configuration {
     /// Whose command a prompt of `cf-harness run` is. Absent, it is context
     /// and authorizes nothing.
     pub command_line: Option<CommandLine>,
-    /// The labels of destinations.
-    pub destinations: DestinationLabels,
     /// What a connection may do.
     pub connections: Connections,
     /// The work root, which holds the store. Absent, it is the directory
@@ -290,16 +263,17 @@ mod tests {
     }
 
     #[test]
-    fn a_destination_has_the_label_the_configuration_states_and_no_other() {
-        let labels: DestinationLabels = serde_json::from_value(json!({
-            "open_internet": { "confidentiality": [], "integrity": [] },
-            "sites": { "shop.example": { "confidentiality": [], "integrity": [] } },
-        }))
-        .unwrap();
-        let site = |site: &str| Destination::Site { site: site.into() };
-        assert!(labels.label(&Destination::OpenInternet {}).is_some());
-        assert!(labels.label(&site("shop.example")).is_some());
-        assert!(labels.label(&site("other.example")).is_none());
-        assert!(labels.label(&Destination::ToolEndpoint {}).is_none());
+    fn configuration_names_obsolete_destination_settings() {
+        for (settings, field) in [
+            (json!({"destinations":{}}), "destinations"),
+            (json!({"gateways":{"example":{"service":{}}}}), "service"),
+        ] {
+            assert!(
+                serde_json::from_value::<Configuration>(settings)
+                    .unwrap_err()
+                    .to_string()
+                    .contains(field)
+            );
+        }
     }
 }

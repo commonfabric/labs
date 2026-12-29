@@ -107,8 +107,8 @@ const PREFIX: &str = "cf-request:";
 /// Said to the requester where the run may not see what the space governs.
 const PRIVATE_QUEUE: &str = "Your agent did not run. Not everyone can read this space, and your \
     agent's settings admit only what everyone can read. To let it work here, name yourself in \
-    the profile's `ceiling` and in the gateway's `service` label. The command `cf-harness config \
-    person` does both.";
+    the profile's `ceiling`. The command `cf-harness config \
+    person` names you.";
 
 // A request that states a limit of its own holds nothing above that limit
 // (`stock`). So only the profile can be the reason for these two.
@@ -1789,8 +1789,7 @@ pub(crate) fn serve(
                 eprintln!(
                     "cf-harness: the profile `{name}` admits only what everyone can read, so a \
                      request in a space that not everyone can read ends without a run. This \
-                     command names {} in the profile's `ceiling` and the gateway's `service` \
-                     label, so what they can read may go to the model provider:\n  cf-harness \
+                     command names {} in the profile's `ceiling`, so what they can read may go to the model provider:\n  cf-harness \
                      config person --profile {name}",
                     identity.1
                 );
@@ -1866,6 +1865,49 @@ mod tests {
                 "{invalid}"
             );
         }
+    }
+
+    #[test]
+    fn passing_an_input_reference_keeps_the_response_label_and_its_space() {
+        let identity = crate::export::signing_key(&[9; 32]).did().to_string();
+        let space = identity.as_str();
+        let target = client::parse_lenient(&format!("cf://example.com/{space}"), None).unwrap();
+        let label = Label(commonfabric_core_kernel::Label {
+            confidentiality: vec![vec![commonfabric_core_kernel::Atom::User(space.into())]],
+            ..Default::default()
+        });
+        let id = "01".repeat(32);
+        let row = json!({"row":id,"relation":4,"space":space});
+        let collection = json!({"collection":4,"path":"orders","instance":id});
+        for (value, kind, shape, path) in [
+            (row.clone(), "row", "relation/4", vec![]),
+            (
+                collection.clone(),
+                "collection",
+                "relation/4",
+                vec!["orders".to_string()],
+            ),
+            (json!({"instance":id}), "instance", "instance", vec![]),
+        ] {
+            let input = input_handle(&target, &value, &label).unwrap();
+            assert_eq!(input.label.as_ref(), Some(&label));
+            assert_eq!(input.space.as_deref(), Some(space));
+            assert_eq!(input.kind, kind);
+            assert_eq!(input.shape, shape);
+            let address = client::at(
+                &target,
+                client::Entity::Row(client::fixed(&id).unwrap()),
+                path,
+            )
+            .unwrap();
+            assert_eq!(input.identity, address.to_string());
+        }
+        let mut wrong_space = row;
+        wrong_space["space"] = json!("another");
+        assert!(input_handle(&target, &wrong_space, &label).is_err());
+        let mut missing_path = collection;
+        missing_path["path"] = json!("");
+        assert!(input_handle(&target, &missing_path, &label).is_err());
     }
 
     #[test]

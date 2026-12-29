@@ -908,10 +908,6 @@ fn low_frames(secret: &str) -> Vec<Vec<u8>> {
     let mut world = World::with_changed_bakery(steps, json!({"ceiling":label}));
     world.profile.providers[0].destination = Some(harness_records::Destination::ToolEndpoint {});
     world.write_profiles();
-    world.configure(&json!({
-        "gateways":{"kit":{"service":label}},
-        "destinations":{"tool_endpoint":label}
-    }));
     let mut serving = world.serve();
     let client = &mut serving.client;
     let id = client.open(None).unwrap().session;

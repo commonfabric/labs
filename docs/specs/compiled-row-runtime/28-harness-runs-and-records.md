@@ -433,8 +433,7 @@ and this section is built on its proposal.
 
   An export also cannot show the comparison that allowed a model request:
   the request's decision is recorded only where the request was refused or
-  is a gap, and the snapshot does not hold the label of the gateway's
-  service.
+  is a gap, and the snapshot lists native tools without their recipients.
 
   _Open question._ A direct command passes the gate on its authority alone
   (AGENT-30), whatever labels the call's input has, and AUD-21 then shows
