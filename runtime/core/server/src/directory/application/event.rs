@@ -1729,13 +1729,13 @@ impl Live {
                                     .install(&peer.columns, flags);
                                 session_changed = true;
                             }
-                            if let Some(values) = ui.and_then(|ui| ui.returned.take())
+                            if let Some(changes) = ui.and_then(|ui| ui.returned.take())
                                 && self.application.receipts.always_shown(&store, message)?
                             {
                                 returned = Some(commonfabric_core_exec::client::SessionResult {
                                     event: message.client_event_id.clone(),
                                     plan: installed.hash,
-                                    values,
+                                    changes,
                                 });
                             }
                             if let Some(engine) = &mut self.engine
@@ -3893,14 +3893,17 @@ impl Execution<'_> {
             let disclosed = matches!(disposition, Disposition::Committed { .. });
             *ui.returned.borrow_mut() = disclosed
                 .then(|| {
-                    client::session_values(
+                    client::tab_changes(
                         plan,
                         handler,
                         &world,
                         &run,
-                        policy.instance,
-                        policy.partition,
-                        &labels,
+                        (policy.instance, policy.partition),
+                        &mut labels,
+                        client::ListDelivery {
+                            told: peer.map_or(client::Told::Nothing, |peer| peer.verified.told()),
+                            bytes: commonfabric_core_abi::list_change_bytes,
+                        },
                     )
                 })
                 .flatten();
@@ -5747,10 +5750,11 @@ impl Live {
         self.application.sweep_journal(&dispatcher, settings);
         let publications = dispatcher.take_publications();
         let only_sends = self.application.response_turns.only_sends(unsent);
-        // A failed final attempt can leave a retry ready with no active
-        // channel. Start it on the next tick through the same handoff.
+        // Unsent requests need another turn even when this one gives
+        // responses a chance. A final attempt can also leave a retry
+        // ready with no active channel.
         self.application.pending = !self.application.refresh_demand.is_empty()
-            || only_sends
+            || unsent
             || deadline.is_none() && !dispatcher.waiting_for_workers(&registry, worker_deadline)?;
         let store = if deadline.is_some() {
             // The dispatcher's channels and cancellation tokens stay

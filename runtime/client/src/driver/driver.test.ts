@@ -971,7 +971,11 @@ describe("RowDriver", () => {
 
       it("separates simultaneous follows and ignores unrelated baselines", async () => {
         const { home, target, sent, deliver } = directoryPair();
-        const one = home.follow("11".repeat(32), 17);
+        const stop = new AbortController();
+        const one = home.follow("11".repeat(32), 17, {
+          signal: stop.signal,
+          wholeList: true,
+        });
         const two = target.follow("22".repeat(32), 17);
         const a = one.next();
         const b = two.next();
@@ -1002,7 +1006,9 @@ describe("RowDriver", () => {
         baseline(3n, 7, 8);
         baseline(4n, right.subId, right.requestId);
         expect((await next).value).toMatchObject({ message: { seq: 4n } });
-        await one.return();
+        const idle = one.next();
+        stop.abort();
+        expect((await idle).done).toBe(true);
         await two.return();
         expect(sent.slice(2).map((bytes) => decodeClientMessage(bytes)))
           .toMatchObject([
@@ -1191,6 +1197,25 @@ describe("RowDriver", () => {
         await home.close();
       });
     }
+
+    it("cancels a follow before the baseline without waiting for another message", async () => {
+      const { home, sent } = directoryPair();
+      const controller = new AbortController();
+      const { signal } = controller;
+      const opening = home.follow(instance, 17, { signal }).next();
+      const { subId } = ids(sent[0]);
+      controller.abort();
+      expect((await opening).done).toBe(true);
+      expect(decodeClientMessage(sent[1])).toMatchObject({
+        kind: "unsubscribe",
+        subId,
+      });
+      expect((await home.follow(instance, 17, { signal }).next()).done).toBe(
+        true,
+      );
+      expect(sent.length).toBe(2);
+      await home.close();
+    });
 
     it("follow() throws `DirectoryBusy` when an answered view ends", async () => {
       const { home, sent, deliver } = directoryPair();

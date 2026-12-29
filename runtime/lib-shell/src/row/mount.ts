@@ -43,7 +43,7 @@ import { guestSession } from "../../../client/src/guest/compiled.ts";
 import type { UnconfirmedAction } from "../../../client/src/host/pending-events.ts";
 import { closeInOrder } from "../../../client/src/host/signing-queue.ts";
 import type { HostTheme } from "../../../ui/src/v2/components/cf-theme/row.ts";
-import { Backoff } from "./backoff.ts";
+import { Backoff, ServerUnavailable } from "./backoff.ts";
 import {
   connectDevice,
   type DeviceConnection,
@@ -575,8 +575,8 @@ export type MountEnd =
   /**
    * The server ended the session and the mount opens no other: an
    * `authority` closing when the device's delegation expired or was revoked,
-   * or a refusal: `authentication` for a chain that does not hold,
-   * `unavailable`, or `features`.
+   * or a refusal: `authentication` for a chain that does not hold, or
+   * `features`.
    */
   | { kind: "ended"; message: EndSession }
   /**
@@ -616,8 +616,9 @@ export interface MountOptions extends MountCallbacks {
 
   /**
    * Says that the view has lost its connection (`false`), and that it has one
-   * again (`true`). In between, the view shows what it last received, and its
-   * actions wait in the journal. The mount says nothing of its first
+   * again (`true`). In between, the view shows what it last received, or
+   * nothing after the server refused the view, and its actions wait in the
+   * journal. The mount says nothing of its first
    * connection, of a renewed delegation, or after it has ended.
    */
   onConnectionChange?: (connected: boolean) => void;
@@ -664,8 +665,11 @@ export interface Mount {
  * renew, and a server restart each move the view onto a new session. The view
  * keeps what it has drawn, focus, text not yet committed, and the values that
  * belong to this tab. While the server cannot be reached, the mount keeps the
- * view, tries again, and says so with `onConnectionChange`. When the server refuses the view, the mount opens the
- * address again and draws it from the start. Either way the journal checks
+ * view, tries again, and says so with `onConnectionChange`. While the server
+ * says that it is unavailable, the first session waits too. If the element
+ * leaves the page meanwhile, the mount fails when that wait is over. When the
+ * server refuses the view, the mount opens the address again and draws it from
+ * the start. Either way the journal checks
  * unconfirmed actions and retries eligible ordinary writes under their
  * original identifiers. Reviewed actions require a fresh gesture after a
  * conclusive miss. Any other end of a session ends the mount, and `ended`
@@ -749,11 +753,6 @@ export async function mountAddress(
         message.reason === "expired" ||
         message.reason === "authority" && chain !== renewals
       ) return Promise.resolve();
-    } else if (moving && message.reason === "unavailable") {
-      restartDelay = message.retryAfterMs;
-      return Promise.reject(
-        new DeviceHandshakeInterrupted("Server unavailable"),
-      );
     }
     ending = true;
     // An action made from now on could not be saved for the next build.
@@ -793,11 +792,16 @@ export async function mountAddress(
     return connection;
   };
 
-  /** Boots the session, again after each restart the server announces. */
-  async function open() {
+  /**
+   * Boots the session, again after each restart the server announces. With
+   * `again`, the host had a view, and hears that it has no connection when the
+   * server is unavailable.
+   */
+  async function open(again = false) {
     while (!done && !ending) {
-      await restarted();
+      await waited(restartDelay !== undefined);
       if (done || ending) return;
+      if (!element.isConnected) throw new Error("The element left the page");
       try {
         await session.boot();
         return;
@@ -808,6 +812,10 @@ export async function mountAddress(
           pattern &&
           (moving === pattern || pattern.socket.readyState !== WebSocket.OPEN)
         ) return;
+        if (error instanceof ServerUnavailable) {
+          restartDelay = error.retryAfterMs ?? 0;
+          if (again && !done && !ending) sayConnected(false);
+        }
         if (restartDelay === undefined) throw error;
       }
     }
@@ -815,7 +823,7 @@ export async function mountAddress(
 
   function reopen() {
     release();
-    open().catch((error) => finish({ kind: "failed", error }));
+    open(true).catch((error) => finish({ kind: "failed", error }));
   }
 
   /** Moves the view to a new session when the socket it is on closes. */
@@ -840,10 +848,14 @@ export async function mountAddress(
     if (renewal !== renewals) move(active);
   }
 
-  /** Waits as long as the server asked before a restart, if it did. */
-  async function restarted() {
-    const delay = restartDelay;
+  /**
+   * Waits before an attempt, if there is a reason to, and forgets the wait that
+   * the server asked for.
+   */
+  async function waited(needed = true) {
+    backoff.postpone(restartDelay);
     restartDelay = undefined;
+    const delay = needed ? backoff.next() : 0;
     if (delay) await new Promise((resolve) => setTimeout(resolve, delay));
   }
 
@@ -854,15 +866,17 @@ export async function mountAddress(
   async function reach(active: Mounted) {
     const wanted = () => pattern === active;
     while (true) {
-      const wait = backoff.next();
-      if (wait) await new Promise((resolve) => setTimeout(resolve, wait));
-      await restarted();
+      await waited();
       if (!wanted() || done || ending) throw new Error("Row session closed");
       try {
         return await connect(wanted);
       } catch (error) {
+        if (error instanceof ServerUnavailable) {
+          restartDelay = error.retryAfterMs;
+        }
         if (
           restartDelay === undefined &&
+          !(error instanceof ServerUnavailable) &&
           !(error instanceof DeviceHandshakeInterrupted) &&
           !(error instanceof DeploymentUnavailable)
         ) throw error;
