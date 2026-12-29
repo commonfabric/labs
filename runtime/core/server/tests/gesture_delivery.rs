@@ -4056,6 +4056,16 @@ async fn exercise_long_request(source: &str, compiled: &CompiledPlan) {
 
 /// Runs a verb from a connection that has ended its only subscription.
 async fn run_verb(addr: std::net::SocketAddr, compiled: &CompiledPlan, name: &str, nonce: u8) {
+    run_verb_as(addr, compiled, name, nonce, 1).await;
+}
+
+async fn run_verb_as(
+    addr: std::net::SocketAddr,
+    compiled: &CompiledPlan,
+    name: &str,
+    nonce: u8,
+    signer: u8,
+) {
     use commonfabric_core_abi::Core;
     use commonfabric_core_ir::plan::{HandlerId, PlanHash};
     use commonfabric_core_server::protocol::{ClientMessage, ServerMessage, UnsubscribeMessage};
@@ -4065,7 +4075,7 @@ async fn run_verb(addr: std::net::SocketAddr, compiled: &CompiledPlan, name: &st
     let hash = PlanHash(compiled.plan_hash);
     let lock = &compiled.updated_lock;
     let ui = lock.views.active[&format!("{}.[UI]", compiled.root)];
-    let (mut browser, first) = socket::connect_view(addr, 7, hash, 1, false, ui).await;
+    let (mut browser, first) = socket::connect_view(addr, 7, hash, signer, false, ui).await;
     let end = ClientMessage::Unsubscribe(UnsubscribeMessage {
         sub_id: first.sub_id,
     });
@@ -4386,6 +4396,8 @@ async fn a_private_answer_stays_private_in_the_table_of_an_earlier_public_reques
         CompileRequest, CompileResponse, LockMode, PlanLock, compile_in_process,
     };
 
+    use commonfabric_core_server::protocol::{Refusal, ServerMessage};
+
     let source = |request: &str| {
         format!(
             r#"import {{generateText,handler,pattern,UI,type Confidential,type CurrentPrincipal,type Default,type PatternState}} from "@commonfabric/pattern-language";
@@ -4446,12 +4458,20 @@ export default pattern((s:PatternState<State>)=>{{
     let server = serve_requests(dir.path(), &second, "model").await;
     run_verb(server.ready.address, &second, "hide", 9).await;
     answer_prompt(&server, view, 1, "private", "a hidden answer").await;
-    // The constant that the handler stored has no readers of its own. The page of
-    // the other person asks with that person's access and gets its own answer.
-    answer_prompt(&server, view, 2, "private", "another answer").await;
+    // Only the writer can ask with the stored prompt. The other person
+    // gets neither the private answer nor the earlier public answer.
     let (_reader, after) = read_answer(&server, view, 2).await;
-    assert!(shows(&after, "another answer"), "{after:?}");
-    assert!(!shows(&after, "a hidden answer"), "{after:?}");
+    assert!(
+        matches!(&after, ServerMessage::Refusal(r) if matches!(r.reason, Refusal::NotFound)),
+        "{after:?}"
+    );
+    // Storing the very same words as the other writer gives that writer
+    // a request of their own. It cannot revive the first writer's answer.
+    run_verb_as(server.ready.address, &second, "hide", 10, 2).await;
+    answer_prompt(&server, view, 2, "private", "another answer").await;
+    let (_reader, own) = read_answer(&server, view, 2).await;
+    assert!(shows(&own, "another answer"), "{own:?}");
+    assert!(!shows(&own, "a hidden answer"), "{own:?}");
     server.ready.stop.send(()).unwrap();
     server.task.await.unwrap().unwrap();
 }

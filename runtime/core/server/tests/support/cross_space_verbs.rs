@@ -1915,12 +1915,13 @@ async fn an_event_stores_a_value_whose_label_is_new_to_its_space() {
             let kept = spaces.verb(name, []).await;
             assert_eq!(refused(&kept), None, "{name}: {kept:?}");
         }
-        for reader in [&mut spaces.tab, &mut spaces.owner] {
-            let shown = read_rows(reader, spaces.view, field).await;
-            assert_value(&shown, Value::Number(1f64.to_bits()));
+        // Person 2 stored the value. Person 1 can read the board too, but
+        // the field names only the writer. Person 3 can read only the view.
+        let shown = read_rows(&mut spaces.tab, spaces.view, field).await;
+        assert_value(&shown, Value::Number(1f64.to_bits()));
+        for reader in [&mut spaces.owner, &mut other] {
+            assert_hidden(reader, spaces.view, field).await;
         }
-        let hidden = answered(&mut other, spaces.view, field).await;
-        assert!(matches!(hidden, ServerMessage::Refusal(_)), "{hidden:?}");
     }
     // `checked` and `signed` accept only a value with the certificate of `approved`,
     // and a copy keeps it. The space has stored that label, but not the one with
