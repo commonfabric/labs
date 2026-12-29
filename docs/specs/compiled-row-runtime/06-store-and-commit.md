@@ -297,7 +297,7 @@ runs.
   and no allocation of DATA-17 repeats.
 - **STORE-14.** The acting principal of an event is the session's
   (LABEL-24). The target is an instance and a handler, and for a sub-pattern
-  also the owning row (DATA-38).
+  also the owning row (DATA-38), except as CLIENT-39 says.
 - **STORE-15.** A client may attach a _retry key_ to an event. A retry key
   is compared only with keys of the same principal and the same target. An
   event whose principal, target, and retry key match a recorded event is a

@@ -283,7 +283,7 @@ that a reader can skip
 | `subscribe` | Client to server | A subscription number, the instance and the exported view, the view's parameters, a window (a cursor and a count), and the hashes of the plans the client already holds (for a view that continues, SERVER-18); from a view that continues on a new session, also the tab's session-scope values (CLIENT-7) |
 | `window` | Client to server | A subscription number and a new cursor and count |
 | `unsubscribe` | Client to server | A subscription number. A client that stops waiting for a read of one answer sends it too (VIEW-41) |
-| `event` | Client to server | A client event identifier, the instance and the handler, which is an exported verb or a bound handler, or the instance and an input that holds a verb reference (CORE-108), the owning row where the handler belongs to a sub-pattern applied per row, the arguments, the session-scope values the handler reads, the client event identifiers it depends on, an optional `sealed_burst` descriptor when sealing or replaying an open micro-frame burst (CLIENT-115, CALL-2), the session's `session_slot` and per-space `event_seq`, and the event's inline ML-DSA-65 signature (or signed gesture evidence where the action is trusted, CLIENT-65, CLIENT-112) |
+| `event` | Client to server | A client event identifier, the instance and the handler, which is an exported verb or a bound handler, or the instance and an input that holds a verb reference (CORE-108), the owning row where the handler belongs to a sub-pattern applied per row (except as CLIENT-39 says), the arguments, the session-scope values the handler reads, the client event identifiers it depends on, an optional `sealed_burst` descriptor when sealing or replaying an open micro-frame burst (CLIENT-115, CALL-2), the session's `session_slot` and per-space `event_seq`, and the event's inline ML-DSA-65 signature (or signed gesture evidence where the action is trusted, CLIENT-65, CLIENT-112) |
 | `micro` | Client to server | A 16-bit `session_slot`, a 16-bit session-local `burst_slot` (bound on the burst's opening frame to the 32-byte `space_digest` of SPACE-1, the 32-byte `plan_hash`, a single target's `DATA-17` identifiers and handler, a 16-byte `burst_id` retry key, optional `after_burst_id`, and opening `created_at_ms`), a consecutive per-burst `burst_seq` (`1..=max_unsealed_frames`), the canonical `abi`-encoded argument or durable-anchored text delta of a `speculative-coalescing` edit, and a 16-byte session keyed hash, with no request identifier (CLIENT-113, SERVER-8) |
 | `seal` | Client to server | The 32-byte `space_digest` (SPACE-1), `session_slot`, `burst_slot`, `burst_id`, optional `after_burst_id`, `plan_hash`, opening `created_at_ms`, `to_seq`, the burst's chain head digest $H_{\text{to\_seq}}$, `sealed_at_ms`, and one ML-DSA-65 batch signature (CLIENT-115) |
 | `first` | Server to client | The response to a `subscribe` (and a slow-session resync, CONN-18): the plans the client lacks, and the hashes alone of those that its `open` named (CONN-8), the confirmed window rows and support rows at the durable positions, a filled change list, and for a maintained subscription (without `once`) an optional `provisional_snapshot` with its `provisional_rev` when speculative overlays touch the window (VIEW-93) |
@@ -653,12 +653,13 @@ instance of the sub-pattern's template per item.
   entering the window, and through a remount.
 - **CLIENT-39.** An event from an item names the verb and the owning row. Two
   items of one list that bind the same verb send events for different rows.
-  While the owning row has a provisional identifier, an event that needs no
-  review states no owning row, because the signed target holds only
-  identifiers that the server created. The arguments and the session values
-  name the row by its cause (CLIENT-46). If they do not contain the row, the
-  event depends on the event that creates it, and the server does not check
-  that the row exists.
+  There is one exception. The owning row can be a row that an earlier client
+  event creates, with no outcome of that event yet. An event that needs no
+  review then states no owning row, because the signed target holds only
+  identifiers that the server created. It depends on the earlier event. Its
+  arguments and session values name the row by its cause (CLIENT-46). If
+  they do not contain the row, the server does not check that the row
+  exists.
 - **CLIENT-40.** A session draft of an item is a row in the session
   partition, keyed by the site and the owning row. A trusted action's
   bindings in an item belong to that item's row.

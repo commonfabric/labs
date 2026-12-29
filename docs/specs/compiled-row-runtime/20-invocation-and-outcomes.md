@@ -38,7 +38,7 @@ success the sender may not observe, and retrieval.
   | Part | Set by | Meaning |
   | --- | --- | --- |
   | Client event identifier | The client | The retry key of STORE-15. At least 16 bytes that the client chose so that no other action of its principal on the same target has them. |
-  | Target | The client | An instance and a handler, which is an exported verb or a bound handler ([CORE-108](04-core-execution.md)), and the owning row where the handler belongs to a sub-pattern applied per row (STORE-14). The handler is named by its permanent identifier (PLAN-8). An address designates an exported verb and no bound handler, so a client that holds no template calls exported verbs. |
+  | Target | The client | An instance and a handler, which is an exported verb or a bound handler ([CORE-108](04-core-execution.md)), and the owning row where the handler belongs to a sub-pattern applied per row (STORE-14), except as CLIENT-39 says for a row whose creation has no outcome yet. The handler is named by its permanent identifier (PLAN-8). An address designates an exported verb and no bound handler, so a client that holds no template calls exported verbs. |
   | Arguments | The client | One value of the verb's event type (PLAN-51), in the encoding of the `abi` crate |
   | Created time | The client | Used as STORE-17 says and for nothing else |
 | Plan | The client | The hash of the plan the client formed the event against. Used to decide `plan-changed` (CALL-8) and for nothing else |

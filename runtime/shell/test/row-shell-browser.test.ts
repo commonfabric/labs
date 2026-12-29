@@ -1652,12 +1652,18 @@ describe("directory instances", { ignore: unavailable }, () => {
         const plant = page.getByRole("button", { name: "Plant" });
         await plant.waitFor();
         let held: (() => void)[] | undefined;
+        const holdsAnswer = Promise.withResolvers<void>();
         await page.routeWebSocket(/\/ws$/, (socket) => {
           const server = socket.connectToServer();
-          server.onMessage((message) => {
-            const deliver = () => socket.send(message);
-            if (held) held.push(deliver);
-            else deliver();
+          server.onMessage((data) => {
+            const deliver = () => socket.send(data);
+            if (!held) return deliver();
+            held.push(deliver);
+            if (typeof data === "string") return;
+            const message = decodeServerMessage(new Uint8Array(data));
+            if (message.kind === "frame" && message.outcomes.length) {
+              holdsAnswer.resolve();
+            }
           });
         });
         await page.reload();
@@ -1666,6 +1672,7 @@ describe("directory instances", { ignore: unavailable }, () => {
         held = [];
         await plant.click();
         await page.getByRole("button", { name: "Choose" }).click();
+        await holdsAnswer.promise;
         const answers = held;
         held = undefined;
         for (const deliver of answers) deliver();
