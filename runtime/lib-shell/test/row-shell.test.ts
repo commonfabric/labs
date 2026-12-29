@@ -7,6 +7,7 @@ import { changedReview, type UnseenReview } from "@commonfabric/client";
 import {
   filesForView,
   holderLocation,
+  mountPattern,
   refusalMessage,
 } from "../src/row/mount.ts";
 import { binaryRecords } from "@commonfabric/client/host";
@@ -28,6 +29,7 @@ import {
   type EventMessage,
   type EventOutcome,
   type FirstMessage,
+  FrameWriter,
   joseToBeSigned,
   jws,
   readCoseSign1,
@@ -863,6 +865,80 @@ describe("Compiled-row shell", () => {
     expect(await renewed).toBe(device.did);
     socket.close();
   });
+
+  for (const removed of [true, false]) {
+    const name = removed
+      ? "unsubscribes a view that left before its first screen arrived"
+      : "unsubscribes a view whose first screen names another instance";
+    it(name, async () => {
+      const { server, device, socket, listening, welcome } = await handshake();
+      const pending = connectDevice(
+        server,
+        device,
+        device.principal,
+        () => Promise.resolve(),
+      );
+      await listening;
+      welcome();
+      const connection = await pending;
+      const { original } = run(disk());
+      try {
+        using sent = stub(socket, "send", () => {});
+        const root = { isConnected: true };
+        const opening = mountPattern(
+          root as HTMLElement,
+          {
+            space: "aa".repeat(32),
+            instance: "bb".repeat(32),
+            view: 1,
+            subId: 1,
+            includeChanges: false,
+            parameters: new Uint8Array(),
+            window: { cursor: new Uint8Array(), count: 10 },
+          },
+          { worker: "/worker.js", wasm: "/core.wasm" },
+          server,
+          device,
+          original,
+          connection,
+          reportError,
+        );
+        const request = decodeClientMessage(sent.calls[0].args[0]);
+        if (request.kind !== "subscribe" || !request.instance) {
+          throw new Error("Expected a view of an instance");
+        }
+        root.isConnected = !removed;
+        const ids = new FrameWriter("payload");
+        ids.identifier("cc");
+        ids.text(device.principal);
+        ids.identifier(request.space);
+        ids.identifier(removed ? request.instance : "dd".repeat(32));
+        const screen = {
+          ...first(1n, request.subId),
+          requestId: request.requestId,
+          identifiers: ids.finish(),
+        };
+        connection.engine.receive(screen, encodeMessage(screen));
+
+        if (removed) {
+          expect(await opening).toBeUndefined();
+        } else {
+          await expect(opening).rejects.toThrow(
+            "Unexpected pattern subscription target",
+          );
+        }
+        expect(sent.calls).toHaveLength(2);
+        expect(decodeClientMessage(sent.calls[1].args[0])).toEqual({
+          kind: "unsubscribe",
+          subId: request.subId,
+        });
+        expect(socket.readyState).toBe(WebSocket.OPEN);
+      } finally {
+        original.close();
+        socket.close();
+      }
+    });
+  }
 
   it("rejects a mount that cannot open, and does not call that a lost connection", async () => {
     const { server, device, socket, listening } = await handshake();
