@@ -125,7 +125,9 @@ impl Review {
         out.extend(self.snapshot_digest);
         out.extend(self.discloses_digest);
         out.extend(self.inputs_digest);
-        out.extend((self.acts.len() as u32).to_le_bytes());
+        if !self.acts.is_empty() {
+            out.extend((self.acts.len() as u32).to_le_bytes());
+        }
         for act in &self.acts {
             act.append(&mut out);
         }
@@ -191,6 +193,24 @@ impl Stamp<'_> {
         blob(out, self.client_event_id);
         out.extend(self.event_seq.to_be_bytes());
         out.extend(self.created_at_ms.to_be_bytes());
+    }
+
+    /// Signs a space verb for a session without the signed-acts feature.
+    pub fn space_confirmation(
+        &self,
+        verb: u32,
+        args_digest: Digest,
+        surface: u8,
+    ) -> Option<Vec<u8>> {
+        if !(1..=3).contains(&surface) {
+            return None;
+        }
+        let mut out = self.start(b"cf-space-gesture-v2\0");
+        out.extend(verb.to_le_bytes());
+        out.extend(args_digest);
+        self.append(&mut out);
+        out.push(surface);
+        Some(out)
     }
 
     pub fn space_gesture(&self, signed: &SignedAct, args_digest: Digest) -> Option<Vec<u8>> {
@@ -281,6 +301,7 @@ impl Verifier {
             b"cf-event-v2"
                 | b"cf-guest-event-v2"
                 | b"cf-gesture-v2"
+                | b"cf-space-gesture-v2"
                 | b"cf-space-gesture-v3"
                 | b"cf-save-v2"
                 | b"cf-batch-sig-v2"

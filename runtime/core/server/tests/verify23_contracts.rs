@@ -220,7 +220,8 @@ fn signed_open(addr: SocketAddr, challenge: &[u8], chain: Vec<Vec<u8>>) -> Open 
             "first-view",
             "held-plans",
             "editor-occurrence",
-            "event-provenance"
+            "event-provenance",
+            "signed-acts"
         ]
     );
     assert_eq!(requires, ["base"]);
@@ -273,7 +274,8 @@ async fn t_conn_1_13_signed_description_extensions_and_feature_negotiation() {
             "first-view",
             "held-plans",
             "editor-occurrence",
-            "event-provenance"
+            "event-provenance",
+            "signed-acts"
         ])
     );
     assert_eq!(body["requires"], json!(["base"]));

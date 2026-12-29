@@ -847,7 +847,8 @@ async fn t_conn_12_description_is_signed_and_independent_of_spaces() {
                 "first-view",
                 "held-plans",
                 "editor-occurrence",
-                "event-provenance"
+                "event-provenance",
+                "signed-acts"
             ])
         );
         let (mut socket, welcome) = server.connect().await;

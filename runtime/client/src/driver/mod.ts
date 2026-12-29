@@ -659,17 +659,22 @@ export class RowDriver {
     });
   }
 
-  /** Confirms the chosen history position before sending an ordinary event. */
+  /** Confirms the chosen history position before sending the recovery. */
   async recover(position: bigint, confirm: ConfirmRecovery) {
     if (!this.#reserved) await this.spaceInstance();
     const { instance, planHash } = this.#reserved!;
     if (!await confirm(this.#space, position)) return false;
-    const result = await this.invoke(
-      this.event(spaceVerbs.recover, spacePosition(position), undefined, {
+    const event = this.event(
+      spaceVerbs.recover,
+      spacePosition(position),
+      undefined,
+      {
         instance,
         planHash,
-      }),
+      },
     );
+    const binding = this.#connection.interaction(this.session);
+    const result = await this.#invoke(event, binding?.signedActs === false);
     if (result.kind !== "committed") {
       throw new Error("Space recovery " + result.kind);
     }
@@ -880,6 +885,10 @@ export class RowDriver {
 
   /** Returns the full receipt or admission response for this event. */
   invoke(event: EventMessage) {
+    return this.#invoke(event, false);
+  }
+
+  #invoke(event: EventMessage, reviewedSpace: boolean) {
     return this.#exchange(
       event,
       (message) =>
@@ -888,6 +897,7 @@ export class RowDriver {
             item.clientEventId === event.clientEventId
           )
           : undefined,
+      reviewedSpace,
     );
   }
 
@@ -914,16 +924,7 @@ export class RowDriver {
       instance,
       planHash,
     });
-    return this.#exchange(
-      event,
-      (message) =>
-        message.kind === "frame"
-          ? message.outcomes.find((item) =>
-            item.clientEventId === event.clientEventId
-          )
-          : undefined,
-      true,
-    );
+    return this.#invoke(event, true);
   }
 
   /** Signs the terms confirmed by the trusted shell against this space. */
@@ -945,14 +946,7 @@ export class RowDriver {
         ...this.event(handler, args, clientEventId, { instance }),
         createdAtMs,
       };
-      return await this.#exchange(
-        event,
-        (m) =>
-          m.kind === "frame"
-            ? m.outcomes.find((o) => o.clientEventId === event.clientEventId)
-            : undefined,
-        true,
-      );
+      return await this.#invoke(event, true);
     } finally {
       args?.fill(0);
       action.dispose();

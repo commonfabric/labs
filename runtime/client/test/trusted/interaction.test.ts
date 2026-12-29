@@ -230,6 +230,15 @@ describe("Session interactions", () => {
           target,
         ),
       ).toBe(false);
+      if (msg.kind === "event" && msg.authority.kind === "spaceConfirmation") {
+        expect(msg.target.handler).toBe(6);
+        const grant = codec.sign(
+          { ...msg, target: { ...msg.target, handler: 1 } },
+          anchor,
+          new SigningKey(hex(vectors.seed)),
+        );
+        expect(codec.verify(grant, session, key, space)).toBe(false);
+      }
       if (msg.kind === "event" && msg.authority.kind === "space") {
         const destination = msg.authority.act.space.slice();
         destination[0] ^= 1;
@@ -283,10 +292,14 @@ describe("Session interactions", () => {
             threshold: enc("changed"),
           }]),
         ).toEqual("invalid");
-        const shown = msg.authority.acts[0];
-        shown.terms[0] ^= 1;
-        expect(codec.verify(msg, session, key, space)).toBe(false);
-        shown.terms[0] ^= 1;
+        if (v.name === "review-without-acts") {
+          expect(msg.authority.acts).toEqual([]);
+        } else {
+          const shown = msg.authority.acts[0];
+          shown.terms[0] ^= 1;
+          expect(codec.verify(msg, session, key, space)).toBe(false);
+          shown.terms[0] ^= 1;
+        }
         msg.authority.renderSeq++;
         expect(codec.verify(msg, session, key, space)).toBe(false);
       }

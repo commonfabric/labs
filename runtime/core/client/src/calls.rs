@@ -255,7 +255,12 @@ impl Client {
     ) -> Result<LabeledOutcome> {
         let address = &t.address;
         let reserved = t.description.lineage.0 == *b"commonfabric-space-instance-v001";
-        let reviewed = reviewed_verb(t.export.id).filter(|_| reserved);
+        let reviewed =
+            if reserved && !self.signed_acts && t.export.id == SpaceVerbId::Recover as u32 {
+                Some(SpaceVerbId::Recover)
+            } else {
+                reviewed_verb(t.export.id).filter(|_| reserved)
+            };
         if gesture != Gesture::AsNeeded(None) && reviewed.is_none() {
             return Err(usage("Expected a reviewed space verb").into());
         }
@@ -414,15 +419,20 @@ impl Client {
         // The person has the render interval to decide. The act can then
         // wait in a queue until its own deadline (SPACE-25).
         let created_at_ms = now();
-        let expires_at_ms = created_at_ms
-            .checked_add(ACT_LIFETIME_MS)
-            .ok_or("Invalid action time")?;
         let validity = binding
             .welcome
             .as_ref()
             .ok_or("Missing signing limits")?
             .render_validity_ms;
+        let deadline = created_at_ms
+            .checked_add(ACT_LIFETIME_MS)
+            .ok_or("Invalid action time")?;
         let confirm_by_ms = created_at_ms + validity.min(ACT_LIFETIME_MS);
+        let expires_at_ms = if self.signed_acts {
+            deadline
+        } else {
+            confirm_by_ms
+        };
         let terms = json!({
             "created_at_ms": created_at_ms,
             "confirm_by_ms": confirm_by_ms,
@@ -454,15 +464,19 @@ impl Client {
                     },
                     plan_hash: t.description.plan_hash.0,
                     arguments: arguments.to_vec(),
-                    authority: Authority::Space(Box::new(SignedAct {
-                        act: Act {
-                            space: space_id,
-                            verb: verb as u32,
-                            terms: shown,
-                        },
-                        surface: surface as u8,
-                        until_ms: expires_at_ms,
-                    })),
+                    authority: if self.signed_acts {
+                        Authority::Space(Box::new(SignedAct {
+                            act: Act {
+                                space: space_id,
+                                verb: verb as u32,
+                                terms: shown,
+                            },
+                            surface: surface as u8,
+                            until_ms: expires_at_ms,
+                        }))
+                    } else {
+                        Authority::SpaceConfirmation(surface as u8)
+                    },
                     session_scope_values: vec![],
                     dependencies: vec![],
                     after_burst_id: None,
@@ -487,7 +501,18 @@ impl Client {
 /// Derives the display and signature from the same canonical argument bytes.
 /// Numeric aliases from a generic call receive the same review as named fields.
 fn review_terms(verb: SpaceVerbId, bytes: &[u8]) -> Result<(Vec<u8>, Json)> {
+    use commonfabric_core_protocol::{outcome::Value, space::read_arguments};
     use space_instance::Subject;
+    if verb == SpaceVerbId::Recover {
+        let fields = read_arguments(bytes).ok_or("Invalid position")?;
+        let Some(Value::Bytes(position)) = fields.get(&1) else {
+            return Err("Missing position".into());
+        };
+        return Ok((
+            bytes.to_vec(),
+            json!({"position":u64::from_le_bytes(position.as_slice().try_into()?)}),
+        ));
+    }
     let subject = |s| -> Result<String> {
         match s {
             Subject::Group(_) => Err(usage("Invalid reviewed subject").into()),
@@ -522,6 +547,12 @@ mod tests {
 
     #[test]
     fn reviewed_terms_match_the_signed_arguments_for_each_space_verb() {
+        use commonfabric_core_protocol::{outcome::Value, space::arguments};
+        let record = arguments(&[(1, Value::Bytes(42u64.to_le_bytes().to_vec()))].into()).unwrap();
+        assert_eq!(
+            review_terms(SpaceVerbId::Recover, &record).unwrap(),
+            (record, json!({"position":42}))
+        );
         let member = PrincipalId([2; 32]);
         let subject = Subject::Principal(member);
         let did = MlDsa65Did::from_digest(member.0).to_string();

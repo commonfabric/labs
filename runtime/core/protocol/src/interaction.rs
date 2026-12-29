@@ -307,6 +307,8 @@ pub enum Authority {
     /// A verb selected by export ID even when the caller mounted the instance.
     Export,
     Reviewed(Box<Review>),
+    /// A confirmed verb without a membership act. Only recovery can use it here.
+    SpaceConfirmation(u8),
     Space(Box<SignedAct>),
     Guest(Vec<u8>),
 }
@@ -327,6 +329,16 @@ pub struct Event {
 }
 
 impl Event {
+    /// A space verb has no branch, row, burst, or extra inputs.
+    fn space_target(&self) -> bool {
+        self.sealed_burst.is_none()
+            && self.after_burst_id.is_none()
+            && self.target.owning_row.is_none()
+            && self.dependencies.is_empty()
+            && self.session_scope_values.is_empty()
+            && self.statement.is_empty()
+    }
+
     fn ordering(&self, id: &[u8]) -> Result<Vec<u8>> {
         let mut w = Writer::payload();
         check(
@@ -402,7 +414,7 @@ impl Event {
         let session_scope_values = read_blob(r)?;
         let authority = match r.byte()? {
             0 => Authority::Ordinary,
-            1 => Authority::Reviewed(Box::new(Review {
+            tag @ (1 | 5) => Authority::Reviewed(Box::new(Review {
                 template_hash: r.fixed()?,
                 action_node: r.u32()?,
                 path: read_blob(r)?,
@@ -413,11 +425,16 @@ impl Event {
                 snapshot_digest: r.fixed()?,
                 discloses_digest: r.fixed()?,
                 inputs_digest: r.fixed()?,
-                acts: (0..r.count(65536, 40)?)
-                    .map(|_| read_act(r))
-                    .collect::<Result<_>>()?,
+                acts: if tag == 5 {
+                    let count = r.count(65536, 40)?;
+                    check(count > 0)?;
+                    (0..count).map(|_| read_act(r)).collect::<Result<_>>()?
+                } else {
+                    Vec::new()
+                },
             })),
-            2 => Authority::Space(Box::new(SignedAct {
+            2 => Authority::SpaceConfirmation(r.byte()?),
+            6 => Authority::Space(Box::new(SignedAct {
                 surface: r.byte()?,
                 until_ms: r.u64()?,
                 act: read_act(r)?,
@@ -550,7 +567,7 @@ impl Signed {
                                 w.byte(4)?;
                             }
                             Authority::Reviewed(r) => {
-                                w.byte(1)?;
+                                w.byte(if r.acts.is_empty() { 1 } else { 5 })?;
                                 w.bytes(&r.template_hash)?;
                                 w.u32(r.action_node)?;
                                 for x in [
@@ -565,27 +582,34 @@ impl Signed {
                                 w.bytes(&r.snapshot_digest)?;
                                 w.bytes(&r.discloses_digest)?;
                                 w.bytes(&r.inputs_digest)?;
-                                w.len(r.acts.len())?;
+                                if !r.acts.is_empty() {
+                                    check(r.acts.len() <= 65536)?;
+                                    w.len(r.acts.len())?;
+                                }
                                 for act in &r.acts {
                                     write_act(&mut w, act)?;
                                 }
                             }
-                            Authority::Space(signed) => {
+                            Authority::SpaceConfirmation(surface) => {
                                 check(
-                                    (1..=3).contains(&signed.surface)
-                                        && signed.act.verb == e.target.handler
+                                    e.space_target()
                                         && i.branch.is_none()
-                                        && e.sealed_burst.is_none()
-                                        && e.after_burst_id.is_none()
-                                        && e.target.owning_row.is_none()
-                                        && e.dependencies.is_empty()
-                                        && e.session_scope_values.is_empty()
-                                        && e.statement.is_empty(),
+                                        && (1..=3).contains(surface),
                                 )?;
                                 w.byte(2)?;
+                                w.byte(*surface)?;
+                            }
+                            Authority::Space(signed) => {
+                                check(
+                                    e.space_target()
+                                        && i.branch.is_none()
+                                        && (1..=3).contains(&signed.surface)
+                                        && signed.act.verb == e.target.handler,
+                                )?;
+                                w.byte(6)?;
                                 w.byte(signed.surface)?;
                                 w.u64(signed.until_ms)?;
-                                write_act(&mut w, &signed.act)?
+                                write_act(&mut w, &signed.act)?;
                             }
                             Authority::Guest(label) => {
                                 w.byte(3)?;
@@ -719,6 +743,15 @@ impl Signed {
                             Authority::Ordinary | Authority::Export => Evidence::Ordinary,
                             Authority::Reviewed(r) => Evidence::Reviewed(r),
                             Authority::Guest(label) => Evidence::Guest(label),
+                            Authority::SpaceConfirmation(surface) => {
+                                return stamp
+                                    .space_confirmation(
+                                        e.target.handler,
+                                        hash(&e.arguments),
+                                        *surface,
+                                    )
+                                    .ok_or(Error::Encoding);
+                            }
                             Authority::Space(signed) => {
                                 return stamp
                                     .space_gesture(signed, hash(&e.arguments))
@@ -768,6 +801,13 @@ impl Signed {
         {
             let reserved = e.target.instance == space_instance;
             check(!reserved || e.sealed_burst.is_none())?;
+            if matches!(e.authority, Authority::SpaceConfirmation(_)) {
+                check(
+                    reserved
+                        && e.plan_hash == space_plan
+                        && e.target.handler == crate::admin::SpaceVerbId::Recover as u32,
+                )?;
+            }
             if let Authority::Space(signed) = &e.authority {
                 let id = self
                     .space

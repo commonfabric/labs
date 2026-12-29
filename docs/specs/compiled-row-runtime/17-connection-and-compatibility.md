@@ -123,6 +123,15 @@ named features.
   `d52-compact` in `welcome`. A client listing only `d52` for signed
   interactions receives `update-required` naming `d52-compact`. A server
   without the required feature refuses the open with `features` (CONN-7).
+  With `signed-acts`, a session signs the terms of a membership act
+  ([SPACE-25](21-spaces-and-membership.md)). A review without acts ends
+  at the input digest (tag 1). A review with acts uses tag 5 and appends
+  the count and the acts to both the message and the signed bytes. A
+  signed space act uses tag 6. Recovery needs only the role. A client
+  talking to a server without this feature signs a space confirmation
+  (tag 2) for reviewed verbs, including recovery. A server that requires
+  signed acts accepts such a confirmation only for recovery on the
+  reserved instance. A page must reload to sign a membership act.
   With `mount-reuse`, a single-subscription browser delta can omit an
   unchanged policy or reference unchanged child windows in the preceding
   confirmed policy on that socket. A parent ordinal of `0xffffffff` followed
