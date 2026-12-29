@@ -683,8 +683,10 @@ export class RowSession {
    * page, which sends them again. Freezes submissions until replacement or a
    * failed verification. `accept` gets the verified build first, and the page
    * stays if it throws. A call while another one runs, or after the page began
-   * to leave, shares its result. Returns false if the session is closed, or if
-   * an earlier call left it to the person to go on without some actions.
+   * to leave, shares its result. Returns false, and does nothing, if the
+   * session is closed, or if an earlier call left it to the person to go on
+   * without some actions. The session stays frozen then, and a caller that has
+   * to open the page again loads it itself.
    */
   reload(accept?: (build: VerifiedBuild) => void): Promise<boolean> {
     if (this.#replacing) return this.#replacing;
