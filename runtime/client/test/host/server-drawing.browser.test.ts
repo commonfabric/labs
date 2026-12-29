@@ -25,7 +25,7 @@ function state() {
 }
 
 /** Loads a server drawing and leaves the core's paint under test control. */
-async function drawing(visit: (page: Page) => Promise<void>) {
+async function drawing(visit: (page: Page) => Promise<void>, style = "") {
   const { js } = await buildShell("test/host/server-drawing.fixture.ts");
   const body = new TextDecoder().decode(js);
   await chrome(async (page) => {
@@ -37,7 +37,7 @@ async function drawing(visit: (page: Page) => Promise<void>) {
           : route.fulfill({
             contentType: "text/html",
             body:
-              '<!doctype html><main></main><script type=module>import * as module from "/main.js";globalThis.fixture = module</script>',
+              `<!doctype html><main style="${style}"></main><script type=module>import * as module from "/main.js";globalThis.fixture = module</script>`,
           }),
     );
     await visit(page);
@@ -45,6 +45,50 @@ async function drawing(visit: (page: Page) => Promise<void>) {
 }
 
 describe("the server's drawing", { ignore: unitOnly }, () => {
+  for (const clipped of [false, true]) {
+    it(
+      clipped
+        ? "leaves a clipped part for the observer"
+        : "asks for a visible part before the first intersection report",
+      () =>
+        drawing(async (page) => {
+          await page.addInitScript(() => {
+            globalThis.IntersectionObserver = class
+              extends IntersectionObserver {
+              constructor() {
+                super(() => {});
+              }
+            };
+          });
+          await page.goto("https://shop.example/part");
+          const result = await page.evaluate(() => {
+            const f: typeof fixture = Reflect.get(globalThis, "fixture");
+            return {
+              places: document.querySelectorAll("cf-part").length,
+              opened: f.waits(),
+              reports: f.reports,
+            };
+          });
+          expect(result).toEqual({ places: 1, opened: !clipped, reports: [] });
+        }, clipped ? "height:0;overflow:hidden" : ""),
+    );
+  }
+
+  it("requests the visible part while the worker starts", () =>
+    drawing(async (page) => {
+      await page.goto("https://shop.example/starting");
+      expect(
+        await page.evaluate(() => {
+          const f: typeof fixture = Reflect.get(globalThis, "fixture");
+          return f.startWorker();
+        }),
+      ).toBe(true);
+      await page.waitForFunction(() => {
+        const f: typeof fixture = Reflect.get(globalThis, "fixture");
+        return f.waits();
+      });
+    }));
+
   it("keeps a plan limit in the place that reached it", () =>
     drawing(async (page) => {
       await page.goto("https://shop.example/limit");

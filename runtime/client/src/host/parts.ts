@@ -41,6 +41,7 @@ export class Parts {
   readonly #session: Session;
   readonly #places = new WeakSet<EventTarget>();
   readonly #waiting = new Map<Element, Place>();
+  #added: Place[] = [];
   readonly #opened = new Map<number, Place>();
   // One paint can remove the enclosing item before mounting its part.
   // Keep that mount off the page until the core retires it.
@@ -90,6 +91,8 @@ export class Parts {
       this.#link(place, value[0] === 0 ? "Open" : ancestor?.title ?? "Open");
     } else {
       this.#waiting.set(element, place);
+      if (!this.#added.length) queueMicrotask(() => this.#openVisible());
+      this.#added.push(place);
       element.addEventListener("focus", () => this.#load(place), {
         once: true,
       });
@@ -238,6 +241,27 @@ export class Parts {
     place.cancel = bindLinkPress(link, (newTab) => {
       this.#session.open?.(place.address, newTab);
     });
+  }
+
+  /** Starts visible parts after the render batch, before the next frame. */
+  #openVisible() {
+    const added = this.#added;
+    this.#added = [];
+    // Read layout together before a subscription can change it. A hit proves
+    // the place is on screen even inside a clipped or scrolling container.
+    // The observer covers the margin and places a hit test cannot reach.
+    const visible = added.filter(({ element }) => {
+      if (!this.#waiting.has(element) || !element.isConnected) return false;
+      const { left, top, right, bottom } = element.getBoundingClientRect();
+      const x = Math.max(0, left), y = Math.max(0, top);
+      const endX = Math.min(innerWidth, right);
+      const endY = Math.min(innerHeight, bottom);
+      if (x >= endX || y >= endY) return false;
+      const root = element.getRootNode();
+      return (root instanceof Document || root instanceof ShadowRoot) &&
+        root.elementFromPoint((x + endX) / 2, (y + endY) / 2) === element;
+    });
+    for (const place of visible) this.#load(place);
   }
 
   #observe = () => {
