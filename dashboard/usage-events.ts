@@ -90,8 +90,12 @@ const CONNECTIONS: Record<string, string> = {
   open: "open connections of a key",
 };
 
-/** What the lines say of the difference between two settings. */
-function changes(before: SettingsRead, now: SettingsRead): string {
+/**
+ * What the lines say of the difference between two settings. The first line
+ * that is kept of a router has none before it.
+ */
+function changes(before: SettingsRead | undefined, now: SettingsRead): string {
+  if (!before) return "";
   const said = Object.entries(CONNECTIONS).flatMap(([field, name]) => {
     const [old, next] = [before.connections[field], now.connections[field]];
     if (old === next) return [];

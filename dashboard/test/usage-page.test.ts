@@ -199,6 +199,9 @@ describe("usageEvents()", () => {
       { blocks_held: 3, blocks_until: [] },
     )).toContain("The blocks in force went from 1 to 3.");
     expect(text({}, {})).toBe("The router took new settings.");
+    // The lines before are no longer kept.
+    expect(eventsOf(read(HOUR, "b", {})).map((event) => event.text))
+      .toEqual(["The router took new settings."]);
   });
 
   it("says what an AI ceiling does to further calls", () => {
