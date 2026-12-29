@@ -160,9 +160,11 @@ export interface RowClientHostOptions {
   readonly onRenderIssues?: (issues: readonly RenderIssue[]) => void;
   readonly onLoadingChange?: (subId: number, loading: boolean) => void;
   /**
-   * The server refused a request of a subscription. After a refused
-   * `subscribe` it sends nothing more for it. `bound` is the limit that the
-   * read reached, where the server names one.
+   * The server refused a request of a subscription. `bound` is the limit that
+   * the read reached, where the server names one. A `subscribe` refused with a
+   * bound leaves the view empty and mounted, and the host subscribes again
+   * when the server says so. After any other refused `subscribe` the server
+   * sends nothing more for the subscription.
    */
   readonly onSubscriptionRefused?: (
     subId: number,
@@ -323,7 +325,10 @@ interface Subscription {
    */
   heldPlanHashes?: readonly string[];
 
-  /** The answered request that a server names when it ends the open view. */
+  /**
+   * The answered request that a server names when it ends the open view, or
+   * when a view that it refused at a limit may be within the limit again.
+   */
   opened?: number;
   render?: { seq: bigint; labels: ReviewLabels };
   /** The number of the last delivery of this view that the core has. */
@@ -1835,6 +1840,8 @@ export class RowClientHost {
             for (const [subId, sub] of this.#subscriptions) {
               // The last session may have ended before it corrected a view.
               const tab = values.get(subId);
+              // A refusal at a limit left no view to ask on this connection.
+              if (!tab && !sub.confirmedWindow && sub.sessionValues) continue;
               sub.sessionValues = tab?.values ??
                 (sub.sessionValues && new Uint8Array());
               sub.provenance = tab?.provenance;
@@ -2225,14 +2232,25 @@ export class RowClientHost {
           if (sub?.view.page !== undefined) {
             if (sub.request?.kind === "window") {
               this.#refusal(response);
-            } else {
-              this.#parts.refused(
-                response.subId,
-                response.code,
-                response.code === "budget"
-                  ? viewRefusalMessage(response.bound)
-                  : undefined,
+            } else if (response.code === "budget") {
+              // Remove the drawing locally. The server keeps the subscription
+              // number and tells this part when it can ask again.
+              const { core, codec } = this.#options;
+              const { subId, bound } = response;
+              this.#refusal(response);
+              return this.#enter(
+                "unsubscribe",
+                () => core.unsubscribe({ kind: "subscription", subId }),
+                (payload) => {
+                  this.#apply(codec.decodeChanges(payload));
+                  this.#parts.destination(subId);
+                  this.#parts.windowNotice(subId, viewRefusalMessage(bound));
+                  this.#dirty = true;
+                  return this.#resumeAfterBaseline(epoch);
+                },
               );
+            } else {
+              this.#parts.refused(response.subId, response.code);
             }
             return;
           }
@@ -3006,6 +3024,9 @@ export class RowClientHost {
     const { subId } = sub.view;
     if (
       request.kind !== "subscribe" ||
+      // After a limit the view is gone. The last subscribe carries the
+      // values it could send before the refusal.
+      !sub.confirmedWindow ||
       !request.positions && !request.sessionValues ||
       this.#restoringConnection || this.#recoveringSubs.has(subId)
     ) {
@@ -3048,15 +3069,27 @@ export class RowClientHost {
       const bound = message.code === "budget" ? message.bound : undefined;
       const text = viewRefusalMessage(bound, message.code);
       if (request.kind === "subscribe") {
+        // The core has removed the view. If the server named a limit, it sends
+        // `busy` for this request when the data may be within it again
+        // (CLIENT-25), and the next `first` draws the view anew.
         sub.refusal = text;
+        if (bound) sub.opened = request.requestId;
+        this.#presence?.remove(message.subId);
+        sub.positions = undefined;
+        sub.heldPlanHashes = undefined;
         sub.confirmedWindow = undefined;
         this.#journalUnsent();
         this.#pending.retire(message.subId);
         this.#renderer.sentTexts.retire(message.subId);
         this.#clearInactiveDisplays();
         this.#finishBaseline(sub);
+        if (bound) {
+          sub.sessionValues = request.sessionValues;
+          sub.provenance = request.provenance;
+        }
       }
       this.#setLoading(sub, false);
+      if (request.kind === "subscribe" && sub.view.page !== undefined) return;
       if (
         request.kind !== "window" || !this.#parts.windowNotice(
           message.subId,

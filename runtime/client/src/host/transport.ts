@@ -1176,9 +1176,8 @@ export class WebSocketRowTransport implements RowTransport {
       for (const [index, { invocation, createdAtMs }] of writes.entries()) {
         const ready = index === 0 ? first : signer.prepare(invocation);
         if (ready) await ready;
-        if (socket !== this.#socket || socket.readyState !== WebSocket.OPEN) {
-          return;
-        }
+        // A closed view can leave its connection open for the session.
+        if (socket.readyState !== WebSocket.OPEN) return;
         const signed = signer.sign(
           invocation,
           (bytes) => this.#sendSigned(socket, bytes),

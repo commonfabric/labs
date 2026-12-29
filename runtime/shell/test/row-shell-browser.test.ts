@@ -446,6 +446,8 @@ async function exerciseInstance(
     page: Page,
     key: string,
     update: (edit: (text: string) => string) => Promise<void>,
+    call: (verb: string) => Promise<void>,
+    disconnects: () => number,
   ) => Promise<void>,
   standalone = false,
   imports: readonly string[] = [],
@@ -456,7 +458,7 @@ async function exerciseInstance(
     owner.key,
     owner.key.did,
     async (deployment, _, assets) => {
-      const { route, file, update } = await placeInstance(
+      const { route, file, space, instance, update } = await placeInstance(
         source,
         deployment,
         dirname(assets),
@@ -467,7 +469,9 @@ async function exerciseInstance(
       await chrome(async (page) => {
         const closed: number[] = [];
         let admitted = false;
+        let disconnects = 0;
         page.on("websocket", (socket) => {
+          socket.on("close", () => disconnects++);
           socket.on("framereceived", ({ payload }) => {
             if (typeof payload === "string") return;
             const message = decodeServerMessage(new Uint8Array(payload));
@@ -484,7 +488,25 @@ async function exerciseInstance(
         });
         await page.goto(route.href);
         await page.getByLabel("Identity key file").setInputFiles(file);
-        await visit(page, file, update);
+        await visit(page, file, update, async (verb) => {
+          const driver = await RowDriver.connectDirectory(
+            deployment.url,
+            owner.key,
+            deployment.identity,
+            space,
+          );
+          try {
+            const target = await driver.describe(instance);
+            const { id } = target.exports.find((e) => e.name === verb)!;
+            const outcome = await driver.call(id, spaceArguments(new Map()), {
+              instance,
+              planHash: target.planHash,
+            });
+            expect(outcome.kind).toBe("committed");
+          } finally {
+            await driver.close();
+          }
+        }, () => disconnects);
         expect(closed).toEqual([]);
         if (await page.locator("cf-code-editor").count()) {
           expect(admitted).toBe(true);
@@ -550,7 +572,8 @@ function withoutDrawing(bytes: string | Buffer) {
 async function cutConnections(
   page: Page,
   cuts: Iterable<Cut> = [],
-  edit = (bytes: string | Buffer) => bytes,
+  edit: (bytes: string | Buffer) => string | Buffer | undefined = (bytes) =>
+    bytes,
 ) {
   const next = cuts[Symbol.iterator]();
   const opened: number[] = [];
@@ -581,7 +604,9 @@ async function cutConnections(
         ? undefined
         : decodeControl(new Uint8Array(bytes));
       if (!cut || reply?.kind !== "welcome") {
-        return socket.send(edit(bytes));
+        const edited = edit(bytes);
+        if (edited !== undefined) socket.send(edited);
+        return;
       }
       ended = true;
       if ("after" in cut) socket.send(bytes);
@@ -1088,39 +1113,120 @@ describe("a page without its first content", { ignore: unavailable }, () => {
 
   for (const when of ["opens", "subscribes again"] as const) {
     it(`says that the server refused a view for an unknown reason when it ${when} (T-CONN-19)`, async () => {
-      await exerciseInstance(draft, async (page) => {
+      await exerciseInstance(list, async (page) => {
         const input = page.locator("cf-input input");
         await input.waitFor();
         let refusing = when === "opens";
-        const { opened, sockets } = await cutConnections(page, [], (bytes) => {
-          if (typeof bytes === "string" || bytes[5] !== 4 || !refusing) {
-            return bytes;
+        // Whether the answers of the server are lost.
+        let losing = false;
+        let asked = 0;
+        // The answer about the earlier action, which comes before the view. It
+        // changes places with the refusal, and their numbers do too.
+        let answer: ReturnType<typeof decodeSettled> | undefined;
+        // What the server sends after the refusal waits with it.
+        const held: (string | Buffer)[] = [];
+        const refusal = Promise.withResolvers<Buffer>();
+        let withheld = false;
+        let refused = false;
+        const connection = await cutConnections(page, [], (bytes) => {
+          if (losing) return;
+          if (bytes[5] === 25) asked++;
+          if (typeof bytes === "string" || !refusing || refused) return bytes;
+          if (withheld) {
+            held.push(bytes);
+            return;
           }
+          if (bytes[5] === 25) {
+            answer = decodeSettled(new Uint8Array(bytes));
+            return;
+          }
+          if (bytes[5] !== 4) return bytes;
           const first = decodeServerMessage(new Uint8Array(bytes));
           if (first.kind !== "first") return bytes;
-          const { seq, subId, requestId } = first;
-          return Buffer.from(encodeMessage({
+          const { subId, requestId } = first;
+          const seq = answer?.seq ?? first.seq;
+          if (answer) {
+            held.push(
+              Buffer.from(encodeSettled({ ...answer, seq: first.seq })),
+            );
+          }
+          withheld = true;
+          refusal.resolve(Buffer.from(encodeMessage({
             kind: "refusal",
             seq,
             subId,
             requestId,
             reason: "refused",
             code: "unknown",
-          }));
+          })));
         });
+        const { actions, opened, sockets } = connection;
+        const add = async (title: string) => {
+          await input.fill(title);
+          await page.locator(`span:text-is("${title}")`).waitFor();
+          await page.getByRole("button", { name: "Add item" }).click();
+        };
+        await page.clock.install();
         await page.reload();
         const message = page.getByText(
           viewRefusalMessage(undefined, "unknown"),
         );
+        const sessions = when === "opens" ? 1 : 2;
         if (when === "subscribes again") {
-          await input.waitFor();
-          expect(await message.count()).toBe(0);
+          await input.fill("Milk");
+          await page.locator('span:text-is("Milk")').waitFor();
+          await page.evaluate(() =>
+            (globalThis as typeof globalThis & {
+              commonfabric: { viewSettled(): Promise<void> };
+            }).commonfabric.viewSettled()
+          );
+          // The server gets this action, and its answer is lost.
+          const sent = Promise.withResolvers<void>();
+          const push = actions.push.bind(actions);
+          actions.push = (action) => {
+            sent.resolve();
+            return push(action);
+          };
+          losing = true;
+          await page.getByRole("button", { name: "Add item" }).click();
+          await sent.promise;
           refusing = true;
           await sockets[0].close();
+          losing = false;
+          // The page keeps this action until it has a view again.
+          await refusal.promise;
+          await add("Bread");
+          expect(await message.count()).toBe(0);
         }
+        const bytes = await refusal.promise;
+        refused = true;
+        sockets[sessions - 1].send(bytes);
         await message.waitFor();
+        // The page learns about the first action, and can go on with the second
+        // one, when the view is gone.
+        for (const next of held) sockets[sessions - 1].send(next);
+        // Longer than the longest wait between two attempts.
+        for (let i = 0; i < 12; i++) {
+          await page.clock.runFor(5_000);
+          await page.evaluate(() => fetch("/.well-known/cf-server"));
+        }
         expect(await page.getByText("Session ended").count()).toBe(0);
-        expect(opened).toHaveLength(when === "opens" ? 1 : 2);
+        expect(await input.count()).toBe(0);
+        expect(opened).toHaveLength(sessions);
+
+        // The next session opens the address again. It does not ask about the
+        // first action, whose answer came on the session that the page kept.
+        const before = asked;
+        if (when === "subscribes again") expect(before).toBeGreaterThan(0);
+        await sockets[sessions - 1].close();
+        await input.waitFor();
+        expect(opened).toHaveLength(sessions + 1);
+        if (when === "subscribes again") {
+          await page.locator('p:text-is("Bread")').waitFor();
+          expect(await page.locator("section > p").allTextContents())
+            .toEqual(["Milk", "Bread"]);
+        }
+        expect(asked).toBe(before);
       });
     });
   }
@@ -1575,6 +1681,25 @@ describe("directory instances", { ignore: unavailable }, () => {
     });
   });
 
+  it("shows a page that reached a limit again without a reload", async () => {
+    await exerciseInstance(
+      new URL("./large-page.fixture.tsx", import.meta.url),
+      async (page, _key, _update, call, disconnects) => {
+        await page.locator('p:text-is("size 3")').waitFor();
+        const initial = disconnects();
+        const limit = page.getByText("because it reached the limit");
+        for (let round = 0; round < 2; round++) {
+          await call("grow");
+          await limit.waitFor();
+          expect(await page.getByText("size").count()).toBe(0);
+          await call("shrink");
+          await page.locator('p:text-is("size 4")').waitFor();
+          expect(await limit.count()).toBe(0);
+        }
+        expect(disconnects()).toBe(initial);
+      },
+    );
+  });
   it("keeps a change while its space cannot be opened, and asks before it is lost", async () => {
     const owner = ownerWithSeed();
     await chrome((page) =>

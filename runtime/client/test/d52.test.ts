@@ -3,6 +3,7 @@ import { expect } from "@std/expect";
 import { describe, it } from "@commonfabric/test-support/test";
 
 import { PendingEventsStore } from "../src/host/pending-events.ts";
+import { EngineSession } from "../src/driver/engine.ts";
 import {
   DeviceKey,
   parseDid,
@@ -879,6 +880,111 @@ describe("D52 session-bound interactions", () => {
     };
   }
 
+  for (
+    const { connection, open, answered, asked } of [
+      {
+        connection: "that is open and answers it",
+        open: true,
+        answered: true,
+        asked: 0,
+      },
+      {
+        connection: "that is open and ends before the answer",
+        open: true,
+        answered: false,
+        asked: 1,
+      },
+      {
+        connection: "that is closed",
+        open: false,
+        answered: false,
+        asked: 1,
+      },
+    ]
+  ) {
+    it(`sends an action once that waited for the key of its space when its view closed, on a connection ${connection}`, async () => {
+      const peer = sharedSocket();
+      const event = decodeClientMessage(peer.event);
+      if (event.kind !== "event") throw new Error("Expected event");
+      const committed: EventOutcome = {
+        kind: "committed",
+        clientEventId: event.clientEventId,
+        generation: 0n,
+        positions: { space: 1n },
+        result: { kind: "value", value: { kind: "unit" } },
+        minted: [],
+      };
+      const store = new PendingEventsStore("server", "actor", "tab");
+      const engine = new EngineSession(peer.socket);
+      const live = new WebSocketRowTransport();
+      live.connect(
+        peer.socket,
+        engine.mount(undefined, (outcome) => {
+          store.settle(outcome);
+        }),
+      );
+      store.track(event, "Press");
+      store.flush((wire) => live.send(wire), 0);
+      const request = decodeResolution(peer.sent[0]);
+      if (request.kind !== "resolve") throw new Error("Expected lookup");
+
+      live.close();
+      if (!open) Object.assign(peer.socket, { readyState: WebSocket.CLOSED });
+      resolved(peer, request.requestId, peer.space, 1n);
+      await new Promise((resolve) => setTimeout(resolve));
+
+      const sent = peer.sent.filter((wire) => wire[5] === 41)
+        .map((wire) => {
+          const event = decodeSigned(wire);
+          return event.kind === "event" && event.clientEventId.toHex();
+        });
+      expect(sent).toEqual(open ? [event.clientEventId] : []);
+      if (answered) {
+        engine.receive({
+          kind: "frame",
+          seq: 2n,
+          plans: bytes(0),
+          identifiers: bytes(0),
+          labels: bytes(0),
+          deltas: [],
+          outcomes: [committed],
+        }, bytes(0));
+      }
+      expect(store.actions).toHaveLength(answered ? 0 : 1);
+
+      // The next session.
+      let queries = 0;
+      const again: Bytes[] = [];
+      const flush = () => {
+        store.flush((wire) => {
+          again.push(wire);
+          return true;
+        }, 0);
+      };
+      store.nextSession();
+      await store.resume(
+        () => {
+          queries++;
+          return Promise.resolve(
+            open
+              ? { kind: "found" as const, outcome: committed }
+              : { kind: "not-recorded" as const, trimmedBeforeMs: 0n },
+          );
+        },
+        () => {},
+        flush,
+        (error) => {
+          throw error;
+        },
+      );
+      flush();
+      expect(queries).toBe(asked);
+      expect(again).toHaveLength(open ? 0 : 1);
+      expect(store.actions).toHaveLength(open ? 0 : 1);
+      peer.transport.close();
+    });
+  }
+
   it("releases a shared signing lookup on cancellation and starts a fresh one", async () => {
     const peer = sharedSocket();
     const event = decodeClientMessage(peer.event);
@@ -920,10 +1026,11 @@ describe("D52 session-bound interactions", () => {
     peer: ReturnType<typeof sharedSocket>,
     requestId: number,
     space = peer.space,
+    seq = 2n,
   ) {
     peer.deliver(encodeResolution({
       kind: "resolved",
-      seq: 2n,
+      seq,
       requestId,
       spaceKey: peer.publicKey,
       result: {
