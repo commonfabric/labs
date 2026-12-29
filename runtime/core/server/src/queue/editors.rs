@@ -620,6 +620,7 @@ impl Running {
             sequencer: &mut Sequencer::resume(&mut self.store, &mut self.sequencing),
             labels: &mut self.labels,
             subscribed: &mut self.subscribed,
+            started: Instant::now(),
         }
         .settle_editors(&[], &[]);
     }
