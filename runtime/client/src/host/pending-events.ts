@@ -517,14 +517,19 @@ export class PendingEvents {
     return { ids, unsent };
   }
 
+  /** Forgets which events the lost connection carried. */
+  disconnected(): void {
+    this.#unread = [];
+    this.#answered.clear();
+  }
+
   /**
    * Marks all outstanding events for retransmission on a new connection. The
    * delays that the server stated on the last one end with it, because the
    * server can have been restarted to repair what they waited for.
    */
   resend(): void {
-    this.#unread = [];
-    this.#answered.clear();
+    this.disconnected();
     for (const { transmission } of this.#events.values()) {
       if (!transmission) continue;
       transmission.sent = false;
@@ -933,6 +938,11 @@ export class PendingEventsStore {
       only: this.#restored,
       limit: Infinity,
     });
+  }
+
+  /** Forgets which events the lost connection carried. */
+  disconnected(): void {
+    this.#queue.disconnected();
   }
 
   /** Makes unsettled retries ready on the next authenticated connection. */

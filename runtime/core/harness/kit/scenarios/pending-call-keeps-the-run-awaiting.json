@@ -36,7 +36,8 @@
               },
               "caller": {
                 "shop": "north"
-              }
+              },
+              "recipient": "deployment"
             }
           },
           "trust": "mediator",

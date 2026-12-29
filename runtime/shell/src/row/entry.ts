@@ -96,11 +96,17 @@ type ActionView = Pick<
 export function sendRowAction(
   bytes: Bytes,
   pattern: ActionView | undefined,
-  driver: Pick<DeviceConnection["driver"], "invoke">,
+  connection: {
+    socket: { readyState: number };
+    driver: Pick<DeviceConnection["driver"], "invoke">;
+  } | undefined,
 ) {
+  // A view that closes hands over its unsent actions. They wait for the next
+  // connection.
+  if (connection?.socket.readyState !== WebSocket.OPEN) return false;
   const event = decodeClientMessage(bytes);
   if (event.kind !== "event") throw new Error("Expected a journaled action");
-  return pattern ? pattern.send(bytes) : driver.invoke(event);
+  return pattern ? pattern.send(bytes) : connection.driver.invoke(event);
 }
 
 /** Returns the server identity pinned by the page, when present. */
@@ -418,13 +424,12 @@ async function browserRuntime(
   // The root session can be needed to select a separate persona.
   const firstView = (active: { principal: string }) =>
     openingAddress(route, active.principal);
-  let enrolledSocket: WebSocket | undefined;
   const { device: rootDevice, connection: enrolled } = await login.authenticate(
     server,
     async (_verb, bytes) => {
       await statements.write(statementKey, bytes);
     },
-    (message) => end(message, enrolledSocket),
+    end,
     requestedPersona ? undefined : firstView,
   );
   const wanted = () => !stopped && !ending;
@@ -440,22 +445,10 @@ async function browserRuntime(
     did: string,
     address?: string,
   ): Promise<DeviceConnection> => {
-    const connect = async () => {
-      let socket: WebSocket | undefined;
-      const connection = await connectDevice(
-        server,
-        as,
-        did,
-        (message) => end(message, socket),
-        address,
-      );
-      socket = connection.socket;
-      return connection;
-    };
+    const connect = () => connectDevice(server, as, did, end, address);
     return route ? connect() : opened(connect);
   };
   let initial = enrolled;
-  enrolledSocket = enrolled?.socket;
   const connectRoot = (did: string, address?: string) => {
     const linked = initial;
     initial = undefined;
@@ -540,7 +533,7 @@ async function browserRuntime(
     });
   }
   /** Handles the end of the session that `socket` carried. */
-  async function end(message: EndSession, socket?: WebSocket) {
+  async function end(message: EndSession, socket: WebSocket) {
     if (ending || stopped) return;
     if (
       route && message.kind === "closing" &&
@@ -620,6 +613,7 @@ async function browserRuntime(
   function recover() {
     const previous = primary;
     const turn = ++interruptions;
+    session.disconnected();
     const kept = movable();
     if (kept) kept.interrupted();
     else {
@@ -1085,7 +1079,7 @@ async function browserRuntime(
       },
       report,
       send(bytes) {
-        return sendRowAction(bytes, pattern, primary.driver);
+        return sendRowAction(bytes, pattern, ending ? undefined : primary);
       },
       discard() {
         release();

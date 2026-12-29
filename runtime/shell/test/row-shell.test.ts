@@ -1,4 +1,10 @@
 import {
+  committed as requireCommit,
+  creationError,
+  installed,
+} from "../src/row/members.ts";
+import { ActionRefused } from "../../client/src/driver/mod.ts";
+import {
   deviceKeys,
   savedDevice,
 } from "../../lib-shell/test/device.fixture.ts";
@@ -679,6 +685,49 @@ describe("resumeRun()", () => {
   });
 });
 
+describe("Space operations", () => {
+  it("tells an unanswered operation from a refusal and a server fault", () => {
+    expect(() => requireCommit({ kind: "fault", generation: 1n })).toThrow(
+      "wrong on this server",
+    );
+    expect(() => requireCommit({ kind: "plan-changed", generation: 1n }))
+      .toThrow("changed at the same time");
+    expect(() =>
+      requireCommit({ kind: "busy", clientEventId: "ab", retryAfterMs: 10 })
+    ).toThrow("cannot be reached");
+    expect(() =>
+      requireCommit({
+        kind: "refused",
+        generation: 1n,
+        reason: { class: "handler", detail: "Enter a title" },
+      })
+    ).toThrow("Enter a title");
+    expect(creationError("busy").message).toContain("cannot be reached");
+    expect(creationError("refused").message).toContain("declined to create");
+  });
+
+  it("reports what prevented a pattern update", () => {
+    expect(() => installed({ kind: "rejected", diagnostics: [] })).toThrow(
+      "compiled",
+    );
+    expect(() =>
+      installed({
+        kind: "mismatch",
+        expectedPlanHash: "a",
+        planHash: "b",
+        compilerVersion: "test",
+      })
+    ).toThrow("differs");
+    expect(() => installed({ kind: "busy", retryAfterMs: 5 })).toThrow(
+      "cannot be reached",
+    );
+    expect(() => installed({ kind: "fault" })).toThrow("wrong on this server");
+    expect(() => installed({ kind: "refused" })).toThrow(
+      "declined this pattern update",
+    );
+  });
+});
+
 describe("joinRowSpace()", () => {
   const principal = "guest";
   const instance = "12".repeat(32);
@@ -1007,7 +1056,10 @@ describe("empty()", () => {
     Object.assign(page.location, { reload: () => opened++ });
     const lineage = { kind: "bytes", value: new Uint8Array(32).fill(7) };
     const calls: { verb: number; fields: Map<number, unknown> }[] = [];
-    const outcomes = ["refused", "committed"];
+    const outcomes = [{
+      kind: "refused",
+      reason: { class: "role", case: "owner" },
+    }, { kind: "committed" }];
     const driver = {
       describe: () => Promise.resolve({ exports: [{ name: "lineages" }] }),
       read: (view: number) =>
@@ -1019,7 +1071,7 @@ describe("empty()", () => {
         }),
       call: (verb: number, args: Bytes) => {
         calls.push({ verb, fields: readSpaceArguments(args) });
-        return Promise.resolve({ kind: outcomes.shift() });
+        return Promise.resolve(outcomes.shift());
       },
     };
     const panel = new Control();
@@ -1030,7 +1082,7 @@ describe("empty()", () => {
     );
     const [button, status] = panel.children.slice(-2);
     await button.onclick!({ isTrusted: true });
-    expect(status.textContent).toBe("Space action refused");
+    expect(status.textContent).toBe("Only an owner of this space can do this.");
     expect(opened).toBe(0);
     await button.onclick!({ isTrusted: true });
     expect(status.textContent).toBe("");
@@ -2057,9 +2109,64 @@ describe("Row shell browser", () => {
         return true;
       },
     };
-    expect(sendRowAction(bytes, page, lease.driver)).toBe(true);
+    const { driver } = lease;
+    const socket = { readyState: WebSocket.OPEN };
+    expect(sendRowAction(bytes, page, { driver, socket })).toBe(true);
     expect(sent).toEqual([bytes]);
   });
+
+  for (const reason of ["authority", "protocol"] as const) {
+    it(`keeps the action that a view hands over after \`${reason}\`, and sends it on the next connection`, async () => {
+      const identity = await linked();
+      const lease = directory(identity);
+      const { driver } = lease;
+      const socket = { readyState: WebSocket.OPEN as number };
+      const connection = { driver, socket };
+      let current: typeof connection | undefined = connection;
+      const reported: unknown[] = [];
+      const session = new RowSession(
+        { base: new URL(origin), identity: space },
+        identity.device.principal,
+        "tab",
+        {
+          connect: () => Promise.resolve(),
+          subscribeFresh: () => Promise.resolve(),
+          discard() {},
+          replace() {},
+          warn() {},
+          report: (error) => reported.push(error),
+          send: (bytes) => sendRowAction(bytes, undefined, current),
+        },
+        { read: () => undefined, write() {}, update() {} },
+      );
+      await session.boot();
+      // One is for a space that this connection has no key for.
+      const own = driver.event(7, Uint8Array.of(3), undefined, lease);
+      const other = {
+        ...own,
+        clientEventId: "ab".repeat(16),
+        space: "cd".repeat(32),
+      };
+      for (const stopped of [undefined, connection]) {
+        current = stopped;
+        socket.readyState = WebSocket.CLOSING;
+        for (const event of stopped ? [other] : [own]) {
+          session.submit(event, "Edit");
+        }
+        await session.end({ kind: "closing", reason });
+      }
+      expect(session.pending.map((action) => action.clientEventId))
+        .toEqual([own.clientEventId, other.clientEventId]);
+      expect(session.unread).toEqual([]);
+      expect(reported).toEqual([]);
+
+      await session.forget(new Set([other.clientEventId]));
+      socket.readyState = WebSocket.OPEN;
+      session.flush();
+      expect((await lease.signed()).target.handler).toBe(7);
+      session.close();
+    });
+  }
 
   it("submits and settles a signed projected action without a mounted pattern", async () => {
     const identity = await linked();
@@ -2074,7 +2181,11 @@ describe("Row shell browser", () => {
         discard() {},
         replace() {},
         warn() {},
-        send: (bytes) => sendRowAction(bytes, undefined, lease.driver),
+        send: (bytes) =>
+          sendRowAction(bytes, undefined, {
+            driver: lease.driver,
+            socket: { readyState: WebSocket.OPEN },
+          }),
       },
       { read: () => undefined, write() {}, update() {} },
     );
@@ -2085,6 +2196,7 @@ describe("Row shell browser", () => {
       kind: "undisclosed",
       clientEventId: event.clientEventId,
     });
+    expect(() => requireCommit(receipt)).toThrow("did not disclose");
     expect(session.pending).toEqual([]);
     expect((await lease.signed()).target.handler).toBe(7);
     session.close();
@@ -2216,6 +2328,24 @@ describe("Row shell browser", () => {
     expect(buffers[0]).toEqual(new Uint8Array(secret.length));
     await expect(join.join()).rejects.toThrow("Invitation unavailable");
     expect(page.logs).toEqual([]);
+  });
+
+  it("explains a signed-out join without losing the invitation", async () => {
+    using page = browser(link + "#" + fragment);
+    const { client } = invitations();
+    await bootRowShell({
+      ...client,
+      join: () =>
+        Promise.reject(new ActionRefused({ class: "session", case: "ended" })),
+    }, () => {
+      throw new Error("Unexpected runtime startup");
+    });
+    await joinButton(page.body, "Join")!.onclick!({ isTrusted: true });
+    expect(page.body.children.map((item) => item.textContent)).toContain(
+      "You were signed out. Sign in to continue.",
+    );
+    expect(hasPendingInvitation()).toBe(true);
+    await joinButton(page.body, "Cancel")!.onclick!({ isTrusted: true });
   });
 
   it("keeps the invitation when a preview or a join fails (SHARE-27)", async () => {
@@ -2655,7 +2785,7 @@ describe("Row shell browser", () => {
     showUnconfirmed(actions, () => reloads++);
     const dialog = page.body.children[0];
     expect(dialog.children[1].children.map((item) => item.textContent)).toEqual(
-      actions.map(({ clientEventId }) => "Save · aa · bb · " + clientEventId),
+      actions.map(({ label }) => label),
     );
     dialog.children[2].onclick!({ isTrusted: false });
     expect(reloads).toBe(0);
@@ -2671,9 +2801,7 @@ describe("Row shell browser", () => {
       space: "aa",
       instance: "bb",
     }));
-    const lines = actions.map(({ clientEventId }) =>
-      "Save · aa · bb · " + clientEventId
-    );
+    const lines = actions.map(({ label }) => label);
     const open = () => {
       const chosen = choosesToForget(actions);
       const dialog = page.body.children[0];

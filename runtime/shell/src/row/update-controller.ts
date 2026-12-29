@@ -28,11 +28,7 @@ function listActions(
   const notice = document.createElement("dialog");
   const heading = element("h2", title);
   const list = document.createElement("ol");
-  for (const { label, space, instance, clientEventId } of actions) {
-    list.append(
-      element("li", [label, space, instance, clientEventId].join(" · ")),
-    );
-  }
+  for (const { label } of actions) list.append(element("li", label));
   notice.append(heading, list, ...controls);
   document.body.append(notice);
   notice.showModal();

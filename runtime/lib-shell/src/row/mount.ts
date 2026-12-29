@@ -298,6 +298,8 @@ export async function mountPattern(
     live.connect(socket, view);
     worker ??= startWorker();
     const notice = new RefusalNotice(pageNotice(root));
+    const names = new Map<string, string>();
+    let pageName: string | undefined;
     const refused = (reason: Reason) => {
       if (!closed && root.isConnected) notice.show(refusalMessage(reason));
     };
@@ -354,6 +356,7 @@ export async function mountPattern(
           }
         },
         onTitleChange(title) {
+          pageName = title?.trim();
           if (!closed && root.isConnected) callbacks.onTitleChange?.(title);
         },
         urlParameters: callbacks.urlParameters && {
@@ -409,9 +412,10 @@ export async function mountPattern(
               sub.branch === undefined || message.space !== sub.space
                 ? message
                 : { ...message, branch: sub.branch },
-              "Pattern action",
+              names.get(message.clientEventId) ?? "Pattern action",
               independentOf,
             );
+            names.delete(message.clientEventId);
           }
           return true;
         },
@@ -426,9 +430,16 @@ export async function mountPattern(
         });
       },
       hasPendingReplay: (wake) => session.hasPendingReplay(wake),
-      onInvocation: notice.made.bind(notice),
+      onInvocation(id, time, controlName) {
+        notice.made(id, time);
+        const name = [pageName, controlName].flatMap((part) =>
+          part ? [excerpt(part)] : []
+        ).join(" · ");
+        if (name) names.set(id, name);
+      },
       onOutcome(outcome) {
         if (closed) return;
+        names.delete(outcome.clientEventId);
         view.acknowledge(outcome.clientEventId, outcome.kind);
         notice.settle(
           outcome,
@@ -578,6 +589,10 @@ export type MountEnd =
    * a `protocol` closing when the server could not read a message, or a
    * refusal: `authentication` for a chain that does not hold, or `features`.
    * `unconfirmed` lists actions that are lost unless the server has run them.
+   * Actions restored from `journal` are not in it, because they are still
+   * saved there, and a mount with the same `journal` sends them again. After
+   * `protocol`, one of them can be the message that the server could not read.
+   * If the next mount ends in the same way, mount with a new `journal`.
    */
   | {
     kind: "ended";

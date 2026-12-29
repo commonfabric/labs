@@ -281,18 +281,6 @@ attribute that nobody sees, such as a class, stays at its default. _Tests:_
 withheld one. _A person notices:_ that a field is not empty. +250 −20. Depends
 on 5.
 
-**11. Files and the shell say what happened.** _Files_ (`runtime/fuse/`): one
-refused view closes the whole space until the mount connects again (`#deny` in
-`row-mount/vfs.ts`), and `row-mount/peer.ts` ignores the reason. Only the
-directory of that view gives an error, the one that belongs to the reason, and
-it opens when the view does. The test in `row-mount.test.ts` that expects the
-closed space changes. _Shell_ (`runtime/shell/src/row/`): "History unavailable",
-"Upgrade refused", "Creation refused" and "Invitation unavailable" stand for
-every cause (`history-scrubber.ts`, `panels.ts`, `join-link.ts`). They use the
-sentences of `refusalMessage`. The dialog for an update names patterns and
-fields, and not identifiers (`update-controller.ts`). _A person notices:_ the
-other files of a space stay. +250 −150.
-
 Plan 2 needs 5 before it stores a private field in a shared row.
 
 ## Stored data and running clients

@@ -960,6 +960,24 @@ describe("Compiled-row shell", () => {
     expect(connections).toEqual([]);
   });
 
+  it("says which socket ended when no connection is ready", async () => {
+    const { server, device, socket, listening, deliver } = await handshake();
+    const ended: unknown[] = [];
+    const pending = connectDevice(
+      server,
+      device,
+      device.principal,
+      (message, of) => {
+        ended.push(message.reason, of === socket);
+        return Promise.resolve();
+      },
+    );
+    await listening;
+    deliver({ kind: "closing", reason: "protocol" });
+    await expect(pending).rejects.toThrow("Session ended (protocol)");
+    expect(ended).toEqual(["protocol", true]);
+  });
+
   it("rejects a device welcome that arrives before the challenge", async () => {
     const { server, device, socket, listening, deliver } = await handshake();
     const pending = connectDevice(
@@ -2040,8 +2058,8 @@ describe("Compiled-row shell", () => {
     expect(test.snapshots[0][0].map((r) => r.bytes)).toEqual(
       test.events.map(encodeMessage),
     );
-    // The session takes no more actions, so that nothing is left to store.
-    expect(await test.original.reload()).toBe(false);
+    // The page is being replaced already, with everything stored.
+    expect(await test.original.reload()).toBe(true);
     expect(test.snapshots).toHaveLength(1);
   });
 
@@ -2079,6 +2097,37 @@ describe("Compiled-row shell", () => {
       next.close();
       await test.open().boot();
       expect(test.sent).toHaveLength(length);
+    });
+
+    it("stores what is left before either of two reloads replaces the page", async () => {
+      for (const forgetFirst of [true, false]) {
+        const storage = disk();
+        const test = run(storage);
+        await test.original.boot();
+        test.submit();
+        const reload = () => test.original.reload();
+        const forget = () => test.original.forget(new Set(["e3"]));
+        const calls = forgetFirst
+          ? [forget().then(reload), reload()]
+          : [reload(), forget().then(reload)];
+        expect(await Promise.all(calls)).toEqual([true, true]);
+        expect(stored(storage)).toEqual([["e1", "e2"]]);
+        expect(test.snapshots).toHaveLength(1);
+      }
+    });
+
+    it("can reload again after the build could not be verified", async () => {
+      const storage = disk();
+      const test = run(storage, true);
+      test.submit();
+      const calls = [test.original.reload(), test.original.reload()];
+      for (const { status } of await Promise.allSettled(calls)) {
+        expect(status).toBe("rejected");
+      }
+      expect(test.original.pending).toHaveLength(3);
+      await expect(test.original.reload()).rejects.toThrow();
+      test.original.close();
+      expect(await test.original.reload()).toBe(false);
     });
 
     it("keeps what another page has stored under the same name", async () => {
@@ -2139,6 +2188,17 @@ describe("Compiled-row shell", () => {
       expect(stored(storage)).toEqual([]);
       await next.reload();
       expect(stored(storage)).toEqual([["e4"]]);
+    });
+
+    it("lists no action once the connection that carried it is lost", async () => {
+      const test = run(disk());
+      await test.original.boot();
+      test.submit();
+      expect(test.original.unread).toHaveLength(3);
+      test.original.disconnected();
+      expect(test.original.unread).toEqual([]);
+      expect(test.original.pending).toHaveLength(3);
+      expect(test.commits).toEqual(["e1", "e2", "e3"]);
     });
 
     it("does not need the storage when nothing is stored", async () => {
@@ -2594,7 +2654,7 @@ describe("T-SHARE-14 room creation", () => {
           requestId: 0xffff_ffff,
           genesis: signGenesis(owner, owner.did),
         }),
-      ).rejects.toThrow("Space operation refused");
+      ).rejects.toThrow("declined to create this space");
       expect(attempts).toBe(1);
     }
 
@@ -2741,7 +2801,7 @@ describe("T-SHARE-14 room creation", () => {
           requestId: 0xffff_ffff,
           genesis: signGenesis(owner, owner.did),
         }),
-      ).rejects.toThrow("Space operation refused");
+      ).rejects.toThrow("declined to create this space");
       expect(attempts).toBe(1);
     }
 
@@ -2769,7 +2829,7 @@ describe("T-SHARE-14 room creation", () => {
           undefined,
           { maxWaitMs: 25 },
         ),
-      ).rejects.toThrow("Space operation refused");
+      ).rejects.toThrow("did not answer the space creation request");
     }
 
     // 4. Ignores unrelated replies, aborts retry backoff on socket close or
@@ -2838,7 +2898,7 @@ describe("T-SHARE-14 room creation", () => {
           undefined,
           { maxWaitMs: 0 },
         ),
-      ).rejects.toThrow("Space operation refused");
+      ).rejects.toThrow("did not answer the space creation request");
     }
     {
       // Already-closing socket aborts retry backoff immediately.

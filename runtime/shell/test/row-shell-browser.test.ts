@@ -502,7 +502,7 @@ async function exerciseInstance(
 /** Where a test ends or stalls a connection, and the message that ends it. */
 type Cut =
   /** The transport closes before the server has answered the device. */
-  | { before: "welcome"; message?: Extract<EndSession, { kind: "refused" }> }
+  | { before: "welcome"; message?: EndSession }
   /**
    * The server ends the session that it has just opened. Without a message it
    * keeps the connection and sends nothing more.
@@ -1022,12 +1022,35 @@ describe("a page without its first content", { ignore: unavailable }, () => {
       }
       expect(connections.flat()).toEqual([]);
       found.resolve();
-      return { connections };
+
+      /** The names of the actions in the page's storage, oldest first. */
+      const saved = async () => {
+        const ids = await page.evaluate(() =>
+          new Promise<string[]>((resolve, reject) => {
+            const open = indexedDB.open("cf.row");
+            open.onerror = () => reject(open.error);
+            open.onsuccess = () => {
+              const store = open.result.transaction("records")
+                .objectStore("records");
+              const all = store.getAll(
+                IDBKeyRange.bound("cf.pending.", "cf.pending/"),
+              );
+              all.onerror = () => reject(all.error);
+              all.onsuccess = () => {
+                open.result.close();
+                resolve(all.result.flat().map((a) => a.clientEventId));
+              };
+            };
+          })
+        );
+        return ids.map((id) => ["milk", "bread", "eggs"][known.indexOf(id)]);
+      };
+      return { connections, saved };
     }
 
     it("keeps all of them until the person gives them up, and does not send them again", async () => {
       await exerciseInstance(source, async (page) => {
-        const { connections } = await press(page);
+        const { connections, saved } = await press(page);
         const asked: string[] = [];
         page.on("dialog", (dialog) => {
           asked.push(dialog.type());
@@ -1058,8 +1081,23 @@ describe("a page without its first content", { ignore: unavailable }, () => {
 
         await without.click();
         expect(await list.getByRole("listitem").count()).toBe(listed);
+        const before = await saved();
+        expect(before.slice(-2)).toEqual(["bread", "eggs"]);
+        // The next page cannot connect yet, so it sends and settles nothing.
+        const find = Promise.withResolvers<void>();
+        await page.route("**/.well-known/cf-server", async (route) => {
+          await find.promise;
+          await route.continue();
+        });
+        const reopened = page.waitForEvent("load");
         await list.getByRole("button", { name: "Give up these changes" })
           .click();
+        await reopened;
+        const kept = await saved();
+        expect(kept).not.toContain("bread");
+        expect(kept).not.toContain("eggs");
+        expect(listed).toBe(before.length - kept.length);
+        find.resolve();
         await page.locator('p:text-is("Milk")').waitFor();
         await page.reload();
         await page.locator('p:text-is("Milk")').waitFor();
@@ -1157,7 +1195,11 @@ describe("a page without its first content", { ignore: unavailable }, () => {
     await exerciseInstance(list, async (page) => {
       const { later, found } = await pressWithoutConnection(page, [
         refused,
-        refused,
+        // This one ends the loaded page's session before it is open.
+        {
+          before: "welcome",
+          message: { kind: "closing", reason: "protocol" },
+        },
       ]);
       found.resolve();
       const asked: string[] = [];
@@ -1166,8 +1208,17 @@ describe("a page without its first content", { ignore: unavailable }, () => {
         return dialog.accept();
       });
       // A second click while the first one stores the actions does nothing.
-      for (const clickCount of [2, 1]) {
-        await page.getByText("Session ended (authority).").waitFor();
+      for (
+        const [reason, clickCount] of [["authority", 2], [
+          "protocol",
+          1,
+        ]] as const
+      ) {
+        await page.getByText(`Session ended (${reason}).`).waitFor();
+        // The session that ended did not carry the action.
+        expect(
+          await page.getByText("Reconnect without these changes").count(),
+        ).toBe(0);
         // The person is on a history entry that does not name the tab.
         await page.evaluate(() => history.pushState(null, "", location.href));
         const loaded = page.waitForEvent("load");
@@ -1280,7 +1331,8 @@ describe("a page without its first content", { ignore: unavailable }, () => {
         await dialog.getByText("could not be saved").waitFor();
         const instance = new URL(page.url()).pathname.split("cfrow1:")[1];
         expect(await dialog.getByRole("listitem").last().textContent())
-          .toContain(instance);
+          .toContain("Add item");
+        expect(await dialog.textContent()).not.toContain(instance);
         const loaded = page.waitForEvent("load");
         const asked = await leaves(page);
         await loaded;

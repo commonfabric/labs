@@ -237,6 +237,7 @@ export class RowSession {
   #wake?: () => void;
   #paused = false;
   #leaving = false;
+  #replacing?: Promise<boolean>;
   #connecting = false;
   #retry?: ReturnType<typeof setTimeout>;
 
@@ -339,6 +340,11 @@ export class RowSession {
   async forget(ids: ReadonlySet<string>) {
     await this.#store.forget(ids);
     this.#changed();
+  }
+
+  /** Records that the connection of the view is lost, and its sends with it. */
+  disconnected() {
+    this.#store.disconnected();
   }
 
   /** Whether the person discarded the action, so that no reason is shown. */
@@ -640,11 +646,16 @@ export class RowSession {
   /**
    * Stores the unconfirmed actions and loads the newest build in place of the
    * page, which sends them again. Freezes submissions until replacement or a
-   * failed verification. Returns false if the session has stopped taking
-   * actions.
+   * failed verification. A call while another one runs shares its result.
+   * Returns false if the session is closed.
    */
-  async reload() {
-    if (this.#paused) return false;
+  reload(): Promise<boolean> {
+    if (this.#replacing) return this.#replacing;
+    if (this.#paused) return Promise.resolve(false);
+    return this.#replacing = this.#replace();
+  }
+
+  async #replace() {
     this.#paused = true;
     this.#store.stopRecovery();
     clearTimeout(this.#retry);
@@ -665,6 +676,7 @@ export class RowSession {
     } catch (error) {
       this.#paused = false;
       this.#leaving = false;
+      this.#replacing = undefined;
       throw error;
     }
   }

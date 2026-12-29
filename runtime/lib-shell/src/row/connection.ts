@@ -58,7 +58,7 @@ export async function connectDevice(
   deployment: Deployment,
   device: DeviceIdentity,
   did: string,
-  end: (message: EndSession) => Promise<void>,
+  end: (message: EndSession, socket: WebSocket) => Promise<void>,
   firstView?: string,
 ) {
   const { identity, base } = deployment;
@@ -78,7 +78,7 @@ export async function connectDevice(
   function finish(message: EndSession) {
     ending = true;
     socket.close();
-    return end(message);
+    return end(message, socket);
   }
   let proof: Awaited<ReturnType<DeviceIdentity["open"]>> | undefined;
   let challenged = false;
@@ -291,7 +291,9 @@ export async function exchangeGenesis(
 ) {
   const maxWaitMs = options?.maxWaitMs ?? SETTLE_BUDGET_MS;
   let deadline = performance.now() + maxWaitMs;
-  let late: Error = new Error("Space operation refused");
+  let late: Error = new Error(
+    "The server did not answer the space creation request.",
+  );
   let current = request;
   let fallbackId = request.requestId;
   while (true) {
@@ -313,14 +315,14 @@ export async function exchangeGenesis(
           retryAfterMs = reply.result.retryAfterMs;
           break;
         }
-        throw new Error("Space operation refused");
+        throw new Error("The server declined to create this space.");
       }
       if (reply.kind === "refusal") {
         if (reply.reason === "busy") {
           retryAfterMs = reply.retryAfterMs;
           break;
         }
-        throw new Error("Space operation refused");
+        throw new Error("The server declined to create this space.");
       }
     }
     if (!(late instanceof DirectoryBusy)) {

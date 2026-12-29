@@ -116,6 +116,9 @@ export type EventValue =
 
 /** The declared handles and payload of one template event. */
 export interface RenderEvent {
+  /** Name of the control for the local list of unsaved actions. */
+  readonly controlName?: string;
+
   /** The subscription that drew this binding. */
   readonly subId: number;
 
