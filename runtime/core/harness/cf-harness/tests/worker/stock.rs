@@ -468,7 +468,7 @@ async fn run_stock(scenario: Scenario) {
     let composed = matches!(scenario, Scenario::Composed | Scenario::Observed);
     // A text that is passed on unchanged keeps its author (LABEL-116), and a
     // text that the pattern composes has none.
-    let source = r#"import { pattern, agent, once, handler, type Confidential,type CurrentPrincipal,type PerUser,type AuthoredByCurrentUser, type WriteAuthorizedBy, type Default, type PatternState } from "@commonfabric/pattern-language";
+    let source = r#"import { pattern, agent, once, handler, type Confidential,type CurrentPrincipal,type PerUser,type AuthoredByCurrentUser, type WriteAuthorizedBy, type Default, type PatternState, type TrustedActionUiContract } from "@commonfabric/pattern-language";
 interface Note { text: Confidential<string,readonly [{type:"https://commonfabric.org/cfc/atom/User";subject:CurrentPrincipal}]> }
 interface State {
  notes:PerUser<Default<Note[],[]>>;
@@ -476,7 +476,7 @@ interface State {
  tasks:Default<{text:AuthoredByCurrentUser<string>}[],[]>;
  command:AuthoredByCurrentUser<WriteAuthorizedBy<Default<string,"">,typeof add>>;
 }
-const block=handler<{text:string},State>(({text},s)=>{s.blocked=text;});
+const block=handler<TrustedActionUiContract<{text:string},"Publish","Board">,State>(({text},s)=>{s.blocked=text;});
 const add=handler<{text:string},State>(({text},s)=>{s.tasks.push({text});s.command=text;s.notes.push({text:"private pepper"});});
 const set=handler<{text:string},State>(({text},s)=>{s.topic=text;});
 const save=handler<{text:string},State>(({text},s)=>{s.saved=text;});
@@ -569,25 +569,6 @@ export const Work=pattern((s:PatternState<State>)=>{
         &[1]
     } else {
         &[]
-    };
-    let verb = plan
-        .interface
-        .verbs
-        .iter()
-        .find(|(_, v)| String::from_utf16(&v.name.current.to_utf16()).unwrap() == "blocked")
-        .unwrap()
-        .0;
-    let policy = commonfabric_core_server::directory::CreationPolicy {
-        reviewed_actions: vec![commonfabric_core_server::directory::Surface {
-            plan: hex::encode(executable_hash(&plan).unwrap().0),
-            kind: commonfabric_core_server::directory::SurfaceKind::Verb,
-            verb: verb.0,
-            template: hex::encode([7; 32]),
-            action: "confirm".into(),
-            purpose: "Publish".into(),
-            inputs: Default::default(),
-        }],
-        ..policy
     };
     let Deployment { addr, stop, task } = serve_work(dir, instance, policy).await;
 

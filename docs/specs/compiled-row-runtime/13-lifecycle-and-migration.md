@@ -459,17 +459,8 @@ source with the plan.
   this build, an unfixed plan of a followed lineage stays, and the next
   release brings the fix.
 
-  Until LABEL-126 is built, what names the old plan by its hash does not
-  cover the plan that the server made from the same source. The server
-  therefore keeps a plan of any of the three kinds in these cases. Its log
-  names the plan and the reason, except for an unfixed plan, which can stay
-  for good:
-
-  - A setting of the operator names plans by their hashes: `reviewed_actions`
-    or `require_plan_endorsement` (CLIENT-70). The server then replaces no plan
-    that such a setting could name.
-  - The plan is a release of the Proposals pattern, to which the server applies
-    rules of its own (EFFECT-54).
+  The server keeps a release of the Proposals pattern, to which it applies
+  rules of its own by plan hash (EFFECT-54).
 
   A person who may only read a published pattern can create a room from it
   while the publisher's space runs the plan of a release. The server
@@ -481,9 +472,11 @@ source with the plan.
 
   The first two cases end with changes 7.3 and 11.6a of [this
   plan](../../plans/runtime-layers/README.md), which remove the settings and
-  the rules. One loss is left. The replacement map of a deprecated lineage
-  names the release's plan (FOLLOW-57), so a space whose plan the server has
-  replaced does not take the lineage that the map names.
+  the rules.
+
+  The replacement map of a deprecated lineage names the release's plan
+  (FOLLOW-57). It also takes effect where the server has compiled that release
+  again.
 
   In this build, writer lists and stored values lose nothing. A writer list
   names only handlers of its own plan, by numbers that the lock keeps, and the
@@ -529,8 +522,8 @@ source with the plan.
   installed and the upgrade record of
   [FOLLOW-29](25-releases-and-following.md#which-principal-an-upgrade-under-a-follow-acts-as).
   The `bundle` message does not carry yet what admitted an upgrade.
-  The record says which plan replaced which. A source edit that changes
-  the plan hash needs its own endorsement where CLIENT-70 requires one.
+  The record says which plan replaced which. A signed gesture for one plan
+  cannot confirm an action on its replacement (CLIENT-70).
   LABEL-126 specifies a separate rule for recompiling the same bundle
   that the runtime does not yet implement.
 
@@ -604,8 +597,9 @@ that space's queue.
   and each read adds the readers that the plan declares for the field. An event
   that would add a row without a value for a required field is refused with
   `unsupported`. A field that the save removed has the default of the earlier
-  plan in every row. What the instance writes there is dropped, and the
-  server's log names the field. A removed field without such a default is
+  plan in every row. What the instance writes there is dropped. The reply
+  to the event says that a value is not kept (CALL-31), and the server's log
+  names the field. A removed field without such a default is
   unavailable. A view then shows the rest of the row (VIEW-79), and an event
   whose handler takes the row whole is refused. Where a table lacks an index
   that the earlier plan declares, the instance reads the rows without it. The
@@ -1391,9 +1385,8 @@ an outcome, a retry key, and a place in the batch log
   the compile stays, and a save on the revision before the server's version
   is accepted. A page that reads a response through an input opens before and
   after its plan is replaced, and an owner who goes back to the old plan
-  keeps it. A server whose settings name plans by their hashes replaces none,
-  and the next server without them does. A server also keeps a plan of the
-  Proposals pattern and an outdated or unfixed plan of which the space
+  keeps it. The server keeps the plans it recognizes as supplied releases of
+  the Proposals pattern and an outdated or unfixed plan of which the space
   offers a release. A plan from before a fix for installed patterns is
   compiled once when a page uses it, and runs until then. If the result is
   the same plan, or one that the space refuses, the plan goes on running,

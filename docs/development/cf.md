@@ -86,7 +86,12 @@ deployment closed the session, for the `reason` the result names, and gives
 deployment carried the request to an answer: it was refused, reset or timed
 out. When a call ends with either status, whether its event committed is
 unknown, and `cf outcome ID` finds out. `error` covers failures without a status of their
-own.
+own. A committed call has `not_kept` in its result if the instance runs an
+earlier version of its pattern and wrote a value for a field that the installed
+version no longer has. That value is lost, and the rest is saved. A value that
+the caller may not read, or that equals the field's default, is not reported.
+The result does not name the field. Only a page that shows the instance gets the name,
+because the names are in the pattern's source, and `cf call` has no page open.
 
 ### Configure services
 
@@ -911,6 +916,30 @@ requester can cancel or remove: another member and an owner of the space are
 refused. The person's own devices can use these commands. A session with an
 acts-for delegation cannot use any of them (exit 2).
 
+## Complete commands in a shell
+
+`cf completion SHELL` prints a script that completes cf's commands and flags,
+values from a fixed list such as roles, and file paths. `SHELL` is `bash`,
+`zsh`, `fish`, `elvish` or `powershell`. The command needs no key or server.
+For zsh, add this line to `~/.zshrc` after the line that runs `compinit`:
+
+```sh
+eval "$(cf completion zsh)"
+```
+
+For bash, add `eval "$(cf completion bash)"` to `~/.bashrc`. For fish, add
+`cf completion fish | source` to `~/.config/fish/config.fish`.
+
+The script lists the commands of the `cf` that printed it. Start a new shell
+to pick up later changes. The script does not look up values that a
+deployment holds, such as spaces, instances and lineages.
+
+The `bin/cf` wrapper never builds for this command, so that a new shell does
+not wait for Cargo. It uses the binary that is already built in the nearest
+checkout, even a stale one. If there is none, the installed wrapper uses the
+one in its default checkout. If neither checkout has a binary, the command
+prints a message to stderr and exits with status 1.
+
 ## Recover a lost reply
 
 `--event-id HEX` selects a fresh 32-byte ID for a write. By default the
@@ -958,50 +987,26 @@ the server to confirm the view before accepting a new activation. A fresh
 press then works directly. A separate shell decision, such as granting
 space access, still requires its own confirmation.
 
-The [temporary default](EXPERIMENTAL_OPTIONS.md#trusted-action-endorsement)
-allows any pattern to declare these controls in its own verified templates,
-even if `endorsed_plans` has entries. It grants no space permissions or authority to release private data.
+The verified template declares the control and binds its inputs. A signed
+gesture gives no space permissions or authority to release private data.
 
 For example, a reviewer can approve a private order for the same team.
 Copying it to a public field also requires authority to widen its audience.
 See [Review a saved copy](../common/patterns/compiled.md#review-a-saved-copy)
 for the authoring limits and the checks to run.
 
-For independent approval, set `require_plan_endorsement` to `true` in
-`creation.json` and restart the server. List each approved plan's lowercase
-hex hash in `endorsed_plans` or approve individual bindings below. A server
-with this flag set and neither kind of approval refuses the action.
+Calling an exported verb with `cf call` cannot supply a mounted control's
+gesture. Calls from other instances and rules that run when a member joins
+also carry no gesture. The installed plan must admit the caller and the
+handler for that event. The runtime checks each write against the field's
+policy. A call can take a branch that leaves a protected field alone, but it
+cannot supply the press needed to write that field. If a rule for new members
+fails, the person still joins and the space records the refused event.
 
-A server with `require_plan_endorsement` or `reviewed_actions` never compiles an
-installed pattern again by itself, because the new plan has another hash. A plan
-that this server refuses stays unavailable until an owner saves the pattern
-again. The settings then have to list the new plan's hash.
-
-To endorse a single binding, add a `reviewed_actions` entry with
-`"kind": "template"`. Set `verb` to the handler ID and name the exact plan
-hash, template hash, and action node. An omitted `kind` or `"kind": "verb"`
-selects an exported verb by ID and requires review even when the browser
-addresses its handler directly. Its `action` is the text that the review
-shows as its title and that the gesture signs. An explicit template
-binding takes precedence in both modes. If its inputs differ from the
-mounted control's inputs, the directory refuses the action. Calling the
-exported verb with `cf call` cannot supply a mounted control's gesture. When
-another instance calls a listed verb, in the same space or from another one, the
-directory refuses the call, because a call does not carry the evidence of a
-press yet. No press causes the run of a rule either, so a rule cannot run a
-listed verb or write a reviewed field. A `once` call returns the error. If the
-rule is for new members, the person joins, the space records the refused event,
-and the server logs it. A rule that has to run without a review needs a handler
-that is not a listed verb and writes no reviewed field.
-
-Each plan can have one entry per exported verb ID and one per distinct
-combination of handler ID, template hash, and action node. The directory
-rejects duplicate entries at startup. It has a rule of its own for the
-decisions of the `Proposals` pattern. It rejects an entry for one of them if
-the entry names the plan that this server compiles. An entry for a decision of
-an earlier release that it published has no effect. A handler and an exported
-verb can share a number. A review nonce is valid only for the kind that issued
-it.
+The shell asks for a signed decision on a proposal in Home. The server
+recognizes those decisions in each supplied release of the `Proposals`
+pattern. A handler and an exported verb can share a number. A review nonce
+is valid only for the kind that issued it.
 
 ### Surveying trust decisions
 
@@ -1009,7 +1014,7 @@ Start with the controls under `patterns/` that implement a protected
 write. Each row below describes a question for an independent reviewer.
 The names are author-chosen and can recur in unrelated plans. Review the
 plan hash, template hash, action node, handler and disclosure bindings
-together before endorsing a particular use.
+together when checking a particular use.
 
 | Controls | Actions | What would an independent verifier need to establish? |
 | --- | --- | --- |
@@ -1025,7 +1030,7 @@ For a new survey, follow each `data-ui-action` to its writer contract.
 A name on its own can also be ordinary metadata. Home's `SetDefaultProfile`
 uses an owner check and has no trusted-action write. Conversely, Authorized
 Save's host shortcut binds the protected handler without a declaration.
-It cannot supply evidence. Neither control belongs in the endorsement set.
+It cannot supply evidence.
 
 ## Membership and sharing
 

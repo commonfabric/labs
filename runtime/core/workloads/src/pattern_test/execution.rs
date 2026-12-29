@@ -2081,7 +2081,7 @@ impl Runner<'_> {
                         let created = changes
                             .iter()
                             .any(|e| matches!(&e.change, Change::Create(row, _) if row == &key));
-                        if set || created && value != default {
+                        if set || created && (value != default || v.label != row.existence) {
                             scoped = true;
                             if *scope == Scope::PerSession {
                                 columns.push(((actor, key.clone(), k), v.clone()));
@@ -2251,6 +2251,7 @@ impl Runner<'_> {
             });
         }
         let receipt = Receipt {
+            not_kept: vec![],
             observation: None,
             event: None,
             request: None,

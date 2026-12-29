@@ -79,12 +79,12 @@ can join existing spaces but cannot create one.
 The optional booleans `sender_role` and `invitation_by_secret` default to false.
 Set `invitation_lifetime_ms` to a positive bound for invitations.
 
-The temporary `require_plan_endorsement` flag in `creation.json` defaults to
-false. Any pattern can declare a trusted action in its verified template. To
-restrict these actions to approved plans or bindings, set the flag to true and
-configure
-[reviewed pattern actions](../../../docs/development/cf.md#reviewed-pattern-actions).
-Both modes require the person's signed confirmation.
+A pattern declares
+[reviewed actions](../../../docs/development/cf.md#reviewed-pattern-actions) in
+its verified template. Each action requires the person's signed confirmation.
+Before deploying, remove `require_plan_endorsement`, `endorsed_plans` and
+`reviewed_actions` from `data/creation.json`. The server cannot start with
+unknown keys in that file.
 
 On a field that declares authorship, a direct write from a person's session
 carries that person's `AuthoredBy` claim. A write from an agent's session
@@ -311,10 +311,11 @@ space. The server appends one JSON line for each request: its kind (`subscribe`,
 `window`, `event` or `other`), its time in `micros` from acquiring the worker
 with the space turn held to its outcome (including wake and any wait for an
 engine worker, excluding waits for the turn and the lookup queue), the
-`rows_read`, `rows_decoded` and `pages_read` that the store binding counted on
-the space's projection reader while the request was served, and under `writer`
-the `rows_read`, `pages_read`, `bytes_read`, `bytes_written`, `syncs` and
-`transactions` it counted on the space's writer connection and auxiliary
+`rows_read`, `rows_decoded`, `pages_read` and `read_steps` (SQLite virtual
+machine instructions in read statements) that the store binding counted on the
+space's projection reader while the request was served, and under `writer` the
+`rows_read`, `read_steps`, `pages_read`, `bytes_read`, `bytes_written`, `syncs`
+and `transactions` it counted on the space's writer connection and auxiliary
 projection readers. `projections` is how often the server collected the rows of
 an instance of the space with `project_with()`. It includes the instances that a
 page refers to. It does not grow with the pages that other people have open. A

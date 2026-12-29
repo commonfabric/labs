@@ -1,6 +1,7 @@
 import { expect } from "@std/expect";
 import { FakeTime } from "@std/testing/time";
 
+import type { NotKept } from "@commonfabric/client/protocol";
 import { describe, it } from "@commonfabric/test-support/test";
 
 import { RefusalNotice } from "../src/row/refusal.ts";
@@ -54,6 +55,68 @@ describe("RefusalNotice", () => {
       notice.show("The page changed");
       notice.settle({ clientEventId: "between", kind: "committed" });
       expect(shown).toEqual(["The page changed"]);
+    });
+
+    it("keeps a newer notice when an earlier edit lost a value", () => {
+      using _time = new FakeTime(1_000);
+      const { notice, shown } = page();
+      notice.made("earlier", 999);
+      notice.show("The page changed");
+      const notKept = { fields: ["note"], others: false };
+      notice.settle({ clientEventId: "earlier", kind: "committed", notKept });
+      expect(shown).toEqual(["The page changed"]);
+      notice.settle({ clientEventId: "unknown", kind: "committed", notKept });
+      expect(shown[0]).toContain('"note" is not kept');
+    });
+
+    it("names the later lost edit in either order of the replies", () => {
+      using _time = new FakeTime(1_020);
+      for (const later of [1_000, 1_010]) {
+        for (const order of [["note", "title"], ["title", "note"]]) {
+          const { notice, shown } = page();
+          notice.made("note", 1_000);
+          notice.made("title", later);
+          for (const field of order) {
+            notice.settle({
+              clientEventId: field,
+              kind: "committed",
+              notKept: { fields: [field], others: false },
+            });
+          }
+          expect(shown[0]).toContain('"title" is not kept');
+        }
+      }
+    });
+
+    it("says for each event which of its values are not kept", () => {
+      using time = new FakeTime(1_000);
+      const { notice, shown } = page();
+      const settle = (clientEventId: string, notKept?: NotKept) => {
+        time.tick(10);
+        notice.made(clientEventId, Date.now());
+        notice.settle({
+          clientEventId,
+          kind: "committed",
+          ...(notKept && { notKept }),
+        });
+      };
+      const says = (what: string) =>
+        expect(shown).toEqual([
+          `${what} not kept. The card you used runs an earlier version of its pattern.`,
+        ]);
+      const unnamed = "Something you entered or changed here is";
+      settle("first", { fields: [], others: true });
+      says(unnamed);
+      settle("second", { fields: ["note"], others: false });
+      says('"note" is');
+      settle("kept");
+      expect(shown).toEqual([]);
+      settle("third", { fields: ["note", "<b>mood</b>"], others: false });
+      says('"note" and "<b>mood</b>" are');
+      settle("fourth", { fields: ["a", "b"], others: true });
+      says('"a", "b" and something else you entered or changed here are');
+      settle("fifth", { fields: [], others: true });
+      says(unnamed);
     });
 
     it("waits for the outcome of an event that is sent again", () => {

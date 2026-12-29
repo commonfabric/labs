@@ -82,8 +82,7 @@ pub use commonfabric_core_protocol::MAX_FRAME_BYTES;
 #[cfg(feature = "tooling")]
 pub const SCALAR_PROFILE: ProfileHash = ProfileHash(*b"commonfabric-m1-scalar-profile-1");
 
-const MAX_PLANS: usize = 32;
-const MAX_INSTALLED_BYTES: usize = 32 * 1024 * 1024;
+use commonfabric_core_exec::client::{MAX_INSTALLED_BYTES, MAX_PLANS};
 #[cfg(feature = "tooling")]
 const MAX_FUEL: u64 = 32 * 1024 * 1024;
 

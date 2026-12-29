@@ -394,8 +394,10 @@ instances. If you then add, change or remove a field in the created pattern, an
 event that creates an instance is refused with `unsupported`. The instances that
 exist keep their version of the pattern and go on working. A row that one of
 them adds has the default of each field that its version lacks. What a person
-enters there for a field that you removed is not kept. Two things can fail in
-them. They cannot add a row if a field that their version lacks has no default.
+enters there for a field that you removed is not kept. The page says so to that
+person above the instance's view, if they may read the value and its row. It
+names the field if they may also fetch the pattern's source. Two things can
+fail in them. They cannot add a row if a field that their version lacks has no default.
 A value that they show from a field that you removed is not available if that
 field had no default. Creation is also refused when its view starts to need
 another index, for example for the first five rows of a list in another order.
@@ -825,22 +827,23 @@ The instance can use any pattern that exports the declared fields. Its controls
 work as on its own page, with limits on `PerSession` fields and shared editors
 ([when a page shows another instance](#choose-the-lifetime-and-the-readers)).
 
-If the instance was removed, its pattern has no `[UI]`, the reader has no access
-to it, or its view fails, its place shows "This item is not available." and the
-rest of the page stays.
-The pattern cannot tell that this happened. An instance is never drawn inside
-itself, so two boards that show each other end in the same text.
+The page opens a card in this space or another space on this server when
+it comes within one screen of the visible area or gets focus. Tab can open
+a card further down. The next Tab goes into it. An open card stays open
+until the page removes it. To keep the drawing within its section, give the
+section the style `contain: paint`.
 
-A page that shows or reads an instance can have up to 16 instances and
-sub-patterns inside each other, in all spaces and on all servers together. The
-place of a deeper one shows that text too. The same limit applies to a value that
-one instance reads from another, which reads it from a third, and so on. Past the
-limit, the value is unavailable.
+If opening a card needs the person's permission or the session has reached
+its subscription limit, its place shows an "Open" link. If the server refuses
+the card or it was removed, its place says so. Opening
+a card on another server is not supported yet. The rest of the page works
+and the board cannot tell what happened. A card with no view shows a link.
+Two boards that show each other end with a link back to the first board.
 
-An instance of another space, on this server or on another one, shows that text
-too, because only instances of the page's own space are drawn. Its exported
-fields can still be read, as
-[Read another instance's rows](#read-another-instances-rows) describes.
+A page can show up to 16 instances and sub-patterns inside each other. A
+deeper one shows a link. The same limit applies to a value that one instance
+reads from another, which reads it from a third, and so on. Past the limit,
+the value is unavailable. See [Read another instance's rows](#read-another-instances-rows).
 
 ## Read another instance's query
 
@@ -1183,12 +1186,14 @@ const load = handler<{ lines: string[] }, State>(({ lines }, state) => {
   if (next !== undefined) state.next = next;
   state.waiting = queue;
 
-  const counts = new Map<string, number>();
+  const groups = new Map<string, string[]>();
   for (const line of lines) {
     const [name = "none", ...items] = line.split(",");
-    counts.set(name, (counts.get(name) ?? 0) + items.length);
+    const group = groups.get(name) ?? [];
+    group.push(...items);
+    groups.set(name, group);
   }
-  state.totals = [...counts].map(([name, count]) => `${name}: ${count}`);
+  state.totals = [...groups].map(([name, items]) => `${name}: ${items.length}`);
 });
 
 export default pattern((state: PatternState<State>) => ({
@@ -1205,8 +1210,16 @@ does not ask for it. `list[i]!` is refused, because nothing checks it.
 
 As in JavaScript, two names can hold the same array, and a change through one
 shows in the other. A function can change an array that its caller made and
-passed. `[...list]` and `list.slice()` make a copy. An assignment to the state
-stores what the array holds at that moment.
+passed. A `Map`, a record and an array hold an array without a copy, so a loop
+can sort entries into groups. Appending to a group takes constant time on
+average. When the array runs out of room, growing it costs as much as copying
+its entries. `[...list]` and `list.slice()` make a copy. An assignment to the
+state stores what the array holds at that moment.
+
+An array holds at most 4,096 elements, and so does a group. One more ends the
+event with the limit `elements`, and the event stores nothing. If a group can
+grow larger, as the mails of one sender can, insert each entry as a row and form
+the groups in the view, with `mails.filter((mail) => mail.sender === sender)`.
 
 `pop` takes one element and leaves the rest where it is. `shift` moves the rest
 by one place, which costs a sixty-fourth of its length: taking all of 4,096
@@ -2464,11 +2477,10 @@ template. Bind reviewed clicks to the control itself. A click on a `<label>`
 can also activate its associated control, so the verifier rejects reviewed
 clicks on labels.
 
-Patterns choose their own names. By default, a trusted click or keyboard
+Patterns choose their own names. A trusted click or keyboard
 activation signs the matching control directly. A control without
 `data-ui-action` supplies no gesture proof, even when it forwards a key
-press. A deployment can require independent
-[endorsement](../../development/cf.md#reviewed-pattern-actions).
+press. See [reviewed pattern actions](../../development/cf.md#reviewed-pattern-actions).
 
 A press counts only if the person could see the text of the control and every
 value in `discloses`. The page ignores a press on something covered,
