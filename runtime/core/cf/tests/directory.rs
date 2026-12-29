@@ -1349,7 +1349,9 @@ fn signed_directory_lifecycle() {
     s.ok(&["grant", space, &did(2), "reader", "--confirm-stdin"]);
     s.run(2, &["read", &view], 0);
     s.run(2, &["source", space, hash], 3);
-    s.run(2, &["call", &verb, &args], 4);
+    let refused = s.run(2, &["call", &verb, &args], 30);
+    assert_eq!(refused["class"], "role");
+    assert_eq!(scalar(&s.run(2, &["read", &view], 0)), &json!(0.0));
     s.ok(&["revoke", space, &did(2), "--confirm-stdin"]);
     s.run(2, &["resolve", space], 11);
     let invite = s.ok(&[
