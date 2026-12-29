@@ -145,6 +145,10 @@ export function refusalMessage(reason: Reason): string {
       return "The page changed before this action arrived. Check the page and " +
         "try again.";
     case "budget":
+      if (reason.detail?.limit === "daily-calls") {
+        return `This space has used the ${reason.detail.value} paid requests ` +
+          "that people can cause in a day. More are possible from 00:00 UTC.";
+      }
       return reason.detail
         ? `This action reached the limit “${reason.detail.limit}” ` +
           `(${reason.detail.value}).`
@@ -306,7 +310,6 @@ export async function mountPattern(
     const unsaved = callbacks.unsaved ?? unsavedNotices(root);
     const guests = guestSession(
       server.base,
-      sub.space,
       device.principal,
       () => current.welcome,
       report,
@@ -335,6 +338,7 @@ export async function mountPattern(
       root: provider,
       sessionId,
       nextRequestId: () => view.nextRequest(),
+      nextPartId: () => view.nextPart(),
       core: worker.core,
       releaseCore: worker.close,
       codec: browserCoreCodec,
@@ -405,7 +409,7 @@ export async function mountPattern(
             issued.add(message.clientEventId);
             callbacks.onSubmit?.();
             session.submit(
-              sub.branch === undefined
+              sub.branch === undefined || message.space !== sub.space
                 ? message
                 : { ...message, branch: sub.branch },
               "Pattern action",

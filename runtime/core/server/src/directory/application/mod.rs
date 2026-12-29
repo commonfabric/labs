@@ -12,7 +12,7 @@ pub(crate) use compose::{
 pub use inputs::attach;
 mod context;
 mod demand;
-pub(crate) use demand::{Missing, Requests};
+pub(crate) use demand::{Askers, Missing, Requests};
 pub(crate) mod inputs;
 mod layout;
 mod pattern;
@@ -97,6 +97,8 @@ pub(super) type RuleRun = (
 type Unmet = (super::SpaceId, RelationId, Option<FieldId>, event::Lack);
 
 pub(super) struct Worker {
+    /// The revision of each lineage whose source was last looked at.
+    pub compared: BTreeMap<LineageId, u64>,
     pub(super) space_id: super::SpaceId,
     // The queue takes ownership of this core when its first session joins.
     pub(super) journal: Option<super::restore::Journal>,
@@ -725,6 +727,7 @@ impl Worker {
         Ok(Self {
             journal: None,
             next_sweep: None,
+            compared: Default::default(),
             space_id: Default::default(),
             pages: RefCell::new(core.pages()),
             space: RefCell::new(Some(core)),
@@ -958,6 +961,21 @@ struct Execution<'a> {
     render_slice: std::cell::Cell<Option<Vec<u8>>>,
     /// What the handler of a rule's event used, for the label of its refusal.
     used: commonfabric_core_exec::firing::Used,
+
+    /// The person whose event began the chain in which a rule sends this one.
+    /// The requests of the event count for this person.
+    began: Option<commonfabric_core_store::events::PrincipalId>,
+
+    /// Whether nobody started the chain, or too many answers in a row lie between
+    /// the person and this event (EFFECT-87).
+    unattended: bool,
+
+    /// When a rule's event can be tried again, if it asks for more requests than
+    /// its person has left in this interval.
+    over_rate: std::cell::Cell<Option<u64>>,
+
+    /// The daily number of the space, if the event would exceed it.
+    over_day: std::cell::Cell<Option<u32>>,
     render_positions: Option<Positions>,
     member_asset: Option<&'a Arc<PlanAsset>>,
     windows: Option<&'a std::collections::BTreeSet<RelationId>>,
@@ -1208,6 +1226,10 @@ impl Live {
             applied: None,
             render_slice: Default::default(),
             used: Default::default(),
+            began: None,
+            unattended: false,
+            over_rate: Default::default(),
+            over_day: Default::default(),
             render_positions: None,
             member_asset: None,
             windows: None,
@@ -1236,8 +1258,10 @@ impl Live {
         windows: &std::collections::BTreeSet<RelationId>,
         capture: Option<Capture>,
         wishes: bool,
+        began: Option<commonfabric_core_store::events::PrincipalId>,
     ) -> Option<Projection> {
         let mut execution = self.execution();
+        execution.began = began;
         execution.capture = capture;
         execution.windows = Some(windows);
         let mut current = execution.project_with(
@@ -1467,8 +1491,11 @@ impl Execution<'_> {
         let scanned = std::cell::OnceCell::<std::collections::BTreeSet<RelationId>>::new();
         let selected = Selected {
             plan,
-            instance,
-            principal,
+            answers: crate::exec_core::AnswerReaders {
+                instance,
+                actor,
+                delegated,
+            },
             partition,
         };
         let belongs = |key: RelationKey,
@@ -2777,16 +2804,18 @@ impl Execution<'_> {
                     &store,
                     &caller,
                     &self.application.effects,
-                    self.core.and_then(|core| {
-                        let creator = core.instance_creator(Id::from_bytes(policy.instance))?;
-                        Some((
-                            core.space_id(),
-                            SpaceRoles::new(core.store().members()),
-                            creator,
-                        ))
+                    self.core.map(|core| {
+                        let roles = SpaceRoles::new(core.store().members());
+                        let session = peer
+                            .filter(|peer| peer.session.principal == actor)
+                            .map(|peer| &peer.verified);
+                        let mut askers =
+                            Askers::of(actor, session, core.space_id(), roles, self.began);
+                        askers.payer.unattended = self.unattended;
+                        askers
                     }),
                 ));
-                provider_expiry.include(host.expiry(&world));
+                provider_expiry.include(host.expiry());
                 world.requests = Some(host.clone());
                 // A branch sends no request (LIFE-21), so a view waits for a
                 // response that the branch does not have.

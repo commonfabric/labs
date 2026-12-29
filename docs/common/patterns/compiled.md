@@ -825,22 +825,23 @@ The instance can use any pattern that exports the declared fields. Its controls
 work as on its own page, with limits on `PerSession` fields and shared editors
 ([when a page shows another instance](#choose-the-lifetime-and-the-readers)).
 
-If the instance was removed, its pattern has no `[UI]`, the reader has no access
-to it, or its view fails, its place shows "This item is not available." and the
-rest of the page stays.
-The pattern cannot tell that this happened. An instance is never drawn inside
-itself, so two boards that show each other end in the same text.
+The page opens a card in this space or another space on this server when
+it comes within one screen of the visible area or gets focus. Tab can open
+a card further down. The next Tab goes into it. An open card stays open
+until the page removes it. To keep the drawing within its section, give the
+section the style `contain: paint`.
 
-A page that shows or reads an instance can have up to 16 instances and
-sub-patterns inside each other, in all spaces and on all servers together. The
-place of a deeper one shows that text too. The same limit applies to a value that
-one instance reads from another, which reads it from a third, and so on. Past the
-limit, the value is unavailable.
+If opening a card needs the person's permission or the session has reached
+its subscription limit, its place shows an "Open" link. If the server refuses
+the card or it was removed, its place says so. Opening
+a card on another server is not supported yet. The rest of the page works
+and the board cannot tell what happened. A card with no view shows a link.
+Two boards that show each other end with a link back to the first board.
 
-An instance of another space, on this server or on another one, shows that text
-too, because only instances of the page's own space are drawn. Its exported
-fields can still be read, as
-[Read another instance's rows](#read-another-instances-rows) describes.
+A page can show up to 16 instances and sub-patterns inside each other. A
+deeper one shows a link. The same limit applies to a value that one instance
+reads from another, which reads it from a third, and so on. Past the limit,
+the value is unavailable. See [Read another instance's rows](#read-another-instances-rows).
 
 ## Read another instance's query
 
@@ -1334,9 +1335,15 @@ A request goes to a _service_ that the operator of the server
 requests use the name `http`, and model calls use the name `model`. Choose
 another one with `sink`, as in `fetch({ sink: "maps", url: "/tiles/7" })`. The
 same name works in every space of the server. If the server has no service with
-this name, or if a value in the request has declared readers, nothing is sent
-and `error` is set. A service whose answers or requests everybody can read, such
-as a public web API, takes requests only from a space that everybody may read.
+this name, nothing is sent and `error` is set.
+
+A request of a page is sent for the person who opened the page, and one of a
+handler for the person of the event. It may contain what this person may read,
+such as their private note, and only the people who may read the whole request
+read its answer. This holds for a service that keeps its requests to itself,
+such as most models. A service whose answers or requests everybody can read,
+such as a public web API, takes only values without declared readers, and only
+from a space that everybody may read.
 
 Each server offers its own models, and it chooses one for a call that names
 none. State `model` only if the pattern needs that model.
@@ -1347,10 +1354,10 @@ none. State `model` only if the pattern needs that model.
 | --- | --- |
 | `MissingService` | The server has no service with this name. If the operator adds it, the request is sent |
 | `Destination` | The service cannot do what the call asks for. It does not offer the model, the method or the response header, the model does not accept the `schema` of a `generateObject`, or a filter for content stopped the answer. The server's log names the reason. Also a second attempt at a request that `Unsupported` would now refuse |
-| `Denied` | A value in the request has declared readers |
+| `Denied` | The person may not read a value in the request, or everybody can read what this service receives and a value has declared readers |
 | `Unsupported` | Everybody can read what this service receives, and not everybody may read the space. Or the request uses a `PerSession` value |
-| `Canceled` | The server asks for the person who made the instance, or for an owner of the space. This person may not write in the space any more |
-| `Budget` | The call site has used its requests of this second. The request is sent later |
+| `Canceled` | Before the request of a handler was sent, its person lost the right to write in the space, or the server lost the service |
+| `Budget` | The person has used the requests that this call or this service allows them in a second. A page sends the request later. An event from a press is refused, and an event of `once` is tried again later. If the space has used its paid requests of the day, a sentence follows the name. It states the number and when more are possible |
 | `Unsent` | The rule could not store the request. A request of 1,000,000 bytes or more uses more than the rule’s fuel and always gets this error if no answer is stored. The server remembers up to 256 other failures per instance for one hour. Beyond that limit, a request can stay pending. The page tries again when its inputs change |
 | `Expired` | The server did not send the request in time |
 | `Timeout` | The service did not answer in time |
@@ -1645,10 +1652,11 @@ export default pattern((s: PatternState<State>) => {
   if the server did not send the request in time, for example because many others
   waited in front of it, or if an update of the pattern replaced the request
   before its answer was stored.
-- Each call site sends at most 64 requests per second for rows with the same
-  readers, or `maxRequests` if you set it. The rest follow in the next
-  seconds. Nothing limits the number of requests per day, so importing 5,000
-  reviews sends 5,000 requests.
+- Each call site sends at most 64 requests per second for one person, or
+  `maxRequests` if you set it. The rest follow in the next seconds. The server
+  can also have a limit for all requests of a person to a service. Visitors who
+  are not in the member list of the space share one limit. Nothing limits the
+  number of requests per day, so importing 5,000 reviews sends 5,000 requests.
 - Keep such a list to about 100 rows for now. The server goes through the whole
   list again for each answer that it stores. Storing 100 answers took 3 seconds
   of processor time, 250 took 12, and 1,000 took 105. Other events of the space

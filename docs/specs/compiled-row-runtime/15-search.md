@@ -407,10 +407,10 @@ CREATE VIRTUAL TABLE vectors_2b81 USING vec0(
   (EFFECT-26), are within the call site's budget (EFFECT-29), and are
   charged to the payer of EFFECT-53. Until a row's response is `ok`, the
   row is left out of the search (SEARCH-2).
-- **SEARCH-32.** The label of the text has to flow to the sink's ceiling
-  (EFFECT-23). A row whose text does not is never sent, its embedding reads
-  as an error that says so, and the row is left out. A vector carries the
-  label of its request and the sink's response label
+- **SEARCH-32.** Whoever reads the embedding of a text has to be allowed to
+  send the text to the sink (EFFECT-23). Otherwise the text is not sent, its
+  embedding reads as an error that says so, and the row is left out. A vector
+  carries the label of its request and the sink's evidence
   ([sinks](10-effects-and-agents.md#sinks)). The query's embedding is a
   request in the viewer's label class, and a query typed in a
   `PerSession` field is kept in that person's partition (EFFECT-22).
@@ -678,8 +678,8 @@ design is known to risk, and the evidence column is empty.
 - **T-SEARCH-9. Embeddings when rows are written.** Writing a batch of rows
   enqueues their requests in one firing and within the budget, with no
   viewer present. Changing a row's text requests again, and opening a view
-  requests nothing. A row whose text is above the sink's ceiling reads as
-  an error, is left out, and the connector records nothing for it.
+  requests nothing. A row whose text the reader may not send to the sink reads
+  as an error, is left out, and the connector records nothing for it.
 - **T-SEARCH-10. Counts of work.** The entries read by a text search are
   the same when the withheld classes hold no rows and when they hold
   100,000. The vectors read by a nearest search are those of the readable

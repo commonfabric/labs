@@ -373,6 +373,9 @@ export function deliveryFragment(
 /** Explains a limit of the browser core, given as its name and value. */
 function pageLimit(detail: string): string | undefined {
   const [, name, value] = /^([a-z-]+) (\d{1,20})$/.exec(detail) ?? [];
+  if (name === "plan-bytes") {
+    return `The compiled patterns on this page exceed the limit of ${value} bytes.`;
+  }
   if (name === "plans") {
     return `This page loaded more than ${value} compiled patterns, the most ` +
       "that one page can hold.";

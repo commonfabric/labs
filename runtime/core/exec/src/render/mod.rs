@@ -92,6 +92,10 @@ pub enum Change {
     Refused {
         event: Option<Vec<u8>>,
     },
+    /// The view is withheld until a fresh delivery permits it again.
+    ViewRefused {
+        subscription: u32,
+    },
     /// An event was saved, but its answer lacks what it changed in the tab, and
     /// this browser cannot tell.
     Unreturned {
@@ -563,8 +567,12 @@ impl Builder<'_, '_, '_> {
         if node.regions.is_empty() && node.lists.is_empty() && node.slots.is_empty() {
             node.leaf_cost = start - self.budget;
         }
-        Rc::make_mut(&mut node.holes).retain(|hole, _| {
-            definition.holes[hole].sink == SinkClass::Title || self.targets[&id].contains_key(hole)
+        Rc::make_mut(&mut node.holes).retain(|hole, value| {
+            let sink = &definition.holes[hole].sink;
+            *sink == SinkClass::Title
+                || self.targets[&id].contains_key(hole)
+                || (matches!(&*value.value, Value::Opaque(_))
+                    && targets::names_instance(definition, *hole))
         });
         for (id, datum) in Rc::make_mut(&mut node.holes).iter_mut() {
             let target = self.targets[&node.template].get(id).copied();

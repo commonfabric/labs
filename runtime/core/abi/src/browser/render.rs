@@ -90,7 +90,8 @@ enum Tag {
     Baseline = 13,
     ListReason = 14,
     TextLost = 15,
-    Unreturned = 16,
+    ViewRefused = 16,
+    Unreturned = 17,
 }
 
 pub(super) fn commands(
@@ -246,6 +247,10 @@ fn change(write: &mut Writer, change: &Change) -> Result<()> {
         Change::Outdated => write.byte(Tag::Outdated as u8),
         Change::Baseline => write.byte(Tag::Baseline as u8),
         Change::TextLost => write.byte(Tag::TextLost as u8),
+        Change::ViewRefused { subscription } => {
+            write.byte(Tag::ViewRefused as u8)?;
+            write.u32(*subscription)
+        }
     }
 }
 
@@ -569,7 +574,7 @@ mod tests {
         change(&mut output, &Change::Unreturned { event }).unwrap();
 
         let mut expected = Writer::payload();
-        expected.byte(16).unwrap();
+        expected.byte(17).unwrap();
         expected.u32(3).unwrap();
         expected.bytes(&[2, 7, 3]).unwrap();
         assert_eq!(output.finish(), expected.finish());
