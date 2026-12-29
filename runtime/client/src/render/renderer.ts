@@ -271,6 +271,15 @@ function ownsClick(element: DomElement, event: Event) {
   return ownsActivationPath(element, event);
 }
 
+function controlName(element: DomElement) {
+  const controlName = (element.getAttribute("aria-label") ??
+    element.getAttribute("label") ?? element.getAttribute("placeholder") ??
+    (element.localName === "button" || element.localName === "cf-button"
+      ? element.textContent
+      : undefined))?.trim();
+  return controlName ? { controlName } : {};
+}
+
 /** Returns a local mount check only for an original browser activation. */
 export function activation(event: RenderEvent) {
   return activations.get(event);
@@ -1118,6 +1127,7 @@ export class Renderer {
         cleanups.push(bindPicker(element, files, (files) => {
           if (this.#disposed || !this.#root.contains(element)) return;
           const gesture: RenderEvent = {
+            ...controlName(element),
             subId,
             instance,
             bindingIndex,
@@ -1803,6 +1813,7 @@ export class Renderer {
     const origin = this.#instance(instance);
     if (!origin) return;
     const gesture: RenderEvent = {
+      ...controlName(element),
       subId: origin.subId,
       instance,
       bindingIndex,

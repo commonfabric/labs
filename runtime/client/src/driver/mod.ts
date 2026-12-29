@@ -46,6 +46,7 @@ import {
   outcomeQuery,
   type Positions,
   type ReadableExport,
+  type Reason,
   type RefusalMessage,
   type Resolve,
   type ResultValue,
@@ -91,13 +92,31 @@ type CallOptions = Pick<EventMessage, "branch" | "planHash" | "evidence"> & {
   instance?: string;
 };
 
+/** The server supplied a reason for an action that did not commit. */
+export class ActionRefused extends Error {
+  readonly #reason: Reason;
+
+  constructor(reason: Reason) {
+    super(reason.class);
+    this.#reason = reason;
+  }
+
+  /** The reason disclosed to this session. */
+  get reason() {
+    return this.#reason;
+  }
+}
+
 /** A directory lookup or view unavailable to this session. */
 export class RowUnavailable extends Error {
   /**
-   * `code` is set for an instance whose plan the server cannot run, and for a
-   * view that passes a limit.
+   * A missing instance or cursor leaves `code` unset so a paged read can
+   * resume from an earlier position.
    */
-  constructor(message: string, readonly code?: "unavailable" | "budget") {
+  constructor(
+    message: string,
+    readonly code?: "unavailable" | "budget" | "no-view" | "not-supported",
+  ) {
     super(message);
   }
 }
@@ -114,7 +133,7 @@ export class DirectoryBusy extends Error {
 }
 
 /** Returns the error for a view that the server refused or cannot serve yet. */
-function refusedView(refusal: RefusalMessage) {
+export function refusedView(refusal: RefusalMessage) {
   return refusal.reason === "busy"
     ? new DirectoryBusy(refusal.retryAfterMs)
     : unavailable(viewRefusalMessage(), refusal);
@@ -131,7 +150,7 @@ function unavailable(message: string, refusal: RefusalMessage) {
         code,
       )
       : message,
-    code === "unavailable" || code === "budget" ? code : undefined,
+    code === "not-found" ? undefined : code,
   );
 }
 
@@ -656,6 +675,7 @@ export class RowDriver {
     );
     if (!result) return false;
     if (result.kind !== "committed") {
+      if ("reason" in result) throw new ActionRefused(result.reason);
       throw new Error("Space recovery " + result.kind);
     }
     return true;
@@ -1125,10 +1145,8 @@ export class RowDriver {
       evidence,
     });
     if (outcome.kind !== "committed") {
-      throw new Error(
-        "Space action " + outcome.kind +
-          ("reason" in outcome ? " (" + outcome.reason.class + ")" : ""),
-      );
+      if ("reason" in outcome) throw new ActionRefused(outcome.reason);
+      throw new Error("Space action " + outcome.kind);
     }
     if (outcome.result.kind !== "value") {
       throw new Error("Space result withheld");

@@ -159,6 +159,8 @@ function setup(
     pages?: boolean;
     /** Refuses the page that is read as this one, counted from zero. */
     refusedPage?: number;
+    refusedView?: number;
+    code?: "not-found" | "no-view" | "unavailable" | "not-supported";
     links?: boolean;
     source?: boolean;
   } = {},
@@ -325,7 +327,10 @@ function setup(
       else if (m.kind === "subscribe") {
         subscriptions.set(m.view, m);
         if (options.pages) pages.push(m.window.cursor);
-        if (options.refusedPage === pages.length - 1) {
+        if (
+          options.refusedPage === pages.length - 1 ||
+          options.refusedView === m.view
+        ) {
           const { subId, requestId } = m;
           const reason = "refused";
           send(encodeMessage({
@@ -334,6 +339,7 @@ function setup(
             subId,
             requestId,
             reason,
+            code: options.code,
           }));
           return;
         }
@@ -493,7 +499,7 @@ describe("RowMountVfs", () => {
     expect((await mount.readdir(view)).length).toBe(65537);
   });
 
-  it("refuses the space if the first page of a list is refused", async () => {
+  it("reports a refusal without a code on the first page", async () => {
     const { mount } = setup("owner", undefined, {
       pages: true,
       refusedPage: 0,
@@ -734,15 +740,50 @@ describe("RowMountVfs", () => {
     });
   });
 
-  it("withholds even a cached row and its label after access is lost", async () => {
-    const { mount, revoke } = setup();
+  it("drops a refused view and reads it again without closing other files", async () => {
+    const options: { refusedView?: number } = {};
+    const { mount, update, revoke, invalidated } = setup(
+      "owner",
+      undefined,
+      options,
+    );
     await mount.read(row);
+    update();
+    options.refusedView = 2;
     revoke();
+    expect(invalidated).toContain(view);
     await expect(mount.read(row)).rejects.toThrow("EACCES");
     await expect(mount.getxattr(row, "user.cf.label")).rejects.toThrow(
       "EACCES",
     );
-    await expect(mount.write(verb, '{"title":"no"}')).rejects.toThrow("EACCES");
+    expect(await mount.read(base + "/total")).toBe('{"value":"2"}');
+    options.refusedView = undefined;
+    expect(await mount.read(row)).toBe('{"title":"one"}');
+  });
+
+  it("keeps the reserved paths when the list of names is refused", async () => {
+    const options: { refusedView?: number } = { refusedView: 1 };
+    const { mount } = setup("owner", undefined, options);
+    expect(await mount.readdir(prefix)).toEqual(["~root", "~space"]);
+    await expect(mount.readdir(prefix + "/~space/names")).rejects.toThrow(
+      "EACCES",
+    );
+    options.refusedView = undefined;
+    expect(await mount.readdir(prefix)).toContain("orders");
+  });
+
+  it("reports the cause of a refused subscription at its directory", async () => {
+    for (
+      const [code, errno] of [
+        ["not-found", "ENOENT"],
+        ["no-view", "ENOENT"],
+        ["unavailable", "EAGAIN"],
+        ["not-supported", "ENOTSUP"],
+      ] as const
+    ) {
+      const { mount } = setup("owner", undefined, { refusedView: 2, code });
+      await expect(mount.readdir(view)).rejects.toThrow(errno);
+    }
   });
 
   it("returns a byte count only after the correlated durable receipt", async () => {

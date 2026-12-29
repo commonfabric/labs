@@ -58,6 +58,26 @@ export class MountError extends Error {
   }
 }
 
+/** A subscription ended with a reason from the server. */
+export class ViewRefused extends MountError {}
+
+/** Maps a subscription failure to the error of the affected path. */
+export function viewError(message: RefusalMessage) {
+  if (message.reason === "busy") return new ViewRefused("EAGAIN");
+  switch (message.code) {
+    case "not-found":
+    case "no-view":
+      return new ViewRefused("ENOENT");
+    case "unavailable":
+    case "budget":
+      return new ViewRefused("EAGAIN");
+    case "not-supported":
+      return new ViewRefused("ENOTSUP");
+    default:
+      return new ViewRefused("EACCES");
+  }
+}
+
 /** One authenticated protocol peer. The binding includes the principal and read scope. */
 export interface RowPeer {
   readonly binding: string;
@@ -331,10 +351,7 @@ export class MountSession {
       case "refusal": {
         const stream = this.#streams.get(m.subId);
         if (m.kind === "refusal") {
-          const error = new MountError(
-            m.reason === "busy" ? "EAGAIN" : "EACCES",
-          );
-          this.#requests.get(m.requestId)?.reject(error);
+          this.#requests.get(m.requestId)?.reject(viewError(m));
           this.#streams.delete(m.subId);
           stream?.(m);
           return;

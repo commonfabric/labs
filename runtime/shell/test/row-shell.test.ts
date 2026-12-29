@@ -1,3 +1,4 @@
+import { ActionRefused } from "../../client/src/driver/mod.ts";
 import {
   deviceKeys,
   savedDevice,
@@ -1004,7 +1005,10 @@ describe("empty()", () => {
     Object.assign(page.location, { reload: () => opened++ });
     const lineage = { kind: "bytes", value: new Uint8Array(32).fill(7) };
     const calls: { verb: number; fields: Map<number, unknown> }[] = [];
-    const outcomes = ["refused", "committed"];
+    const outcomes = [{
+      kind: "refused",
+      reason: { class: "role", case: "owner" },
+    }, { kind: "committed" }];
     const driver = {
       describe: () => Promise.resolve({ exports: [{ name: "lineages" }] }),
       read: (view: number) =>
@@ -1016,7 +1020,7 @@ describe("empty()", () => {
         }),
       call: (verb: number, args: Bytes) => {
         calls.push({ verb, fields: readSpaceArguments(args) });
-        return Promise.resolve({ kind: outcomes.shift() });
+        return Promise.resolve(outcomes.shift());
       },
     };
     const panel = new Control();
@@ -1027,7 +1031,7 @@ describe("empty()", () => {
     );
     const [button, status] = panel.children.slice(-2);
     await button.onclick!({ isTrusted: true });
-    expect(status.textContent).toBe("Space action refused");
+    expect(status.textContent).toBe("Only an owner of this space can do this.");
     expect(opened).toBe(0);
     await button.onclick!({ isTrusted: true });
     expect(status.textContent).toBe("");
@@ -2215,6 +2219,24 @@ describe("Row shell browser", () => {
     expect(page.logs).toEqual([]);
   });
 
+  it("explains a signed-out join without losing the invitation", async () => {
+    using page = browser(link + "#" + fragment);
+    const { client } = invitations();
+    await bootRowShell({
+      ...client,
+      join: () =>
+        Promise.reject(new ActionRefused({ class: "session", case: "ended" })),
+    }, () => {
+      throw new Error("Unexpected runtime startup");
+    });
+    await joinButton(page.body, "Join")!.onclick!({ isTrusted: true });
+    expect(page.body.children.map((item) => item.textContent)).toContain(
+      "You were signed out. Sign in to continue.",
+    );
+    expect(hasPendingInvitation()).toBe(true);
+    await joinButton(page.body, "Cancel")!.onclick!({ isTrusted: true });
+  });
+
   it("keeps the invitation when a preview or a join fails (SHARE-27)", async () => {
     using page = browser(link + "#" + fragment);
     const { client, wire } = invitations();
@@ -2652,7 +2674,7 @@ describe("Row shell browser", () => {
     showUnconfirmed(actions, () => reloads++);
     const dialog = page.body.children[0];
     expect(dialog.children[1].children.map((item) => item.textContent)).toEqual(
-      actions.map(({ clientEventId }) => "Save · aa · bb · " + clientEventId),
+      actions.map(({ label }) => label),
     );
     dialog.children[2].onclick!({ isTrusted: false });
     expect(reloads).toBe(0);

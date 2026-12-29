@@ -10,6 +10,7 @@ import {
   type ResultValue,
 } from "@commonfabric/client/protocol";
 
+import { ActionRefused } from "../../../client/src/driver/mod.ts";
 import type { Membership } from "./leave.ts";
 
 /** Owner-visible run projection. Only the initial event allocates a row. */
@@ -116,10 +117,8 @@ export function personalDirectory(port: DirectoryPort) {
   async function write(name: string, args: Bytes, id?: string) {
     const result = await port.invoke(name, args, id);
     if (result.kind !== "committed") {
-      throw new Error(
-        name + " " + result.kind +
-          ("reason" in result ? " " + result.reason.class : ""),
-      );
+      if ("reason" in result) throw new ActionRefused(result.reason);
+      throw new Error(name + " " + result.kind);
     }
     return result;
   }

@@ -1103,7 +1103,8 @@ describe("a page without its first content", { ignore: unavailable }, () => {
         await dialog.getByText("could not be saved").waitFor();
         const instance = new URL(page.url()).pathname.split("cfrow1:")[1];
         expect(await dialog.getByRole("listitem").last().textContent())
-          .toContain(instance);
+          .toContain("Add item");
+        expect(await dialog.textContent()).not.toContain(instance);
         const loaded = page.waitForEvent("load");
         const asked = await leaves(page);
         await loaded;
