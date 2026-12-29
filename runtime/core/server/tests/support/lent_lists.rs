@@ -711,3 +711,60 @@ async fn a_card_writes_to_the_list_that_it_got_and_to_no_other() {
     let others = rows(&mut desk.owner, page, others, None).await;
     assert_eq!(times(&others, "Milk"), 0);
 }
+
+/// A page whose lines name notes. A card gets the lines.
+const NOTES: &str = r#"
+import {handler,pattern,UI,type Default,type InstanceRef,type JSX,type PatternState} from "@commonfabric/pattern-language";
+interface Note {title:string}
+interface Line {text:string;note?:Note}
+type Lines = {GOT};
+interface Shown {[UI]:JSX.Element}
+const Card = pattern((s:PatternState<Lines>)=>{
+    const texts = s.lines.map(l=>({text:SAID}));
+    return {texts,[UI]:<ul>{s.lines.map(l=><li>{SAID}</li>)}</ul>};
+});
+type State = {lines:Line[];notes:Note[];cards:Default<{card:InstanceRef<Shown>}[],[]>};
+const own = handler<{text:string},State>(({text},s)=>{
+    s.notes.push({title:text});
+    s.lines.push({text,note:s.notes.at(-1)});
+});
+const drop = handler<{text:string},State>(({text},s)=>{
+    for (const note of s.notes) if (note.title===text) s.notes.remove(note);
+});
+const make = handler<void,State>((_,s)=>{
+    const card:InstanceRef<Shown> = Card({GIVEN});
+    s.cards.push({card});
+});
+export const Page = pattern((s:PatternState<State>)=>({own:own(s),drop:drop(s),make:make(s),
+    texts:s.lines.map(l=>({text:SAID})),
+    [UI]:<main>{s.lines.map(l=><p>{SAID}</p>)}{s.cards.map(c=><div>{c.card}</div>)}</main>}));
+"#;
+
+fn notes(got: &str, given: &str) -> String {
+    let said = "`${l.text} ${l.note===undefined?\"alone\":\"noted\"}`";
+    let source = NOTES.replace("{GOT}", got).replace("{GIVEN}", given);
+    source.replace("SAID", said)
+}
+
+/// A card that cannot read a line, because the line names a note that the card was not
+/// given, has its own press refused. Another person's connection goes on.
+#[tokio::test]
+async fn a_card_without_a_row_that_it_needs_refuses_only_its_own_press() {
+    let say = "const say = handler<{text:string},Lines>(({text},s)=>{s.lines.push({text});});";
+    let source = notes("{lines:Line[]}", "{lines:s.lines}")
+        .replace("const Card = ", &format!("{say}\nconst Card = "))
+        .replace("return {texts,", "return {texts,say:say(s),");
+    let mut desk = Desk::install(&source).await;
+    let page = desk.page;
+    let card = desk.make(page, "make").await;
+    assert_eq!(desk.press(1, card, "say", "One").await, None);
+    let mut other = desk.server.connect(2).await;
+    assert_eq!(desk.press(1, page, "own", "Milk").await, None);
+    let refused = Some(ReasonClass::NotFound);
+    assert_eq!(desk.press(1, card, "say", "Two").await, refused);
+    let view = desk.lock.views.active["entry#Page.texts"];
+    let lines = rows(&mut other, page, view, None).await;
+    let shown = ["One alone", "Milk noted", "Two alone"].map(|text| times(&lines, text));
+    assert_eq!(shown, [1, 1, 0]);
+    assert_eq!(desk.press(2, page, "own", "Tea").await, None);
+}

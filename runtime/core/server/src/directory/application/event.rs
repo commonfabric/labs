@@ -4660,9 +4660,7 @@ impl Execution<'_> {
             if world.positions.get(&address(&anchor.holder)) != Some(&source)
                 || external_fields.contains(&column)
                 || borrowed.contains_key(&column.relation)
-                || world.borrowed_text.contains_key(&source)
-                || plan.interface.field_scopes.contains_key(&column)
-                || plan.relations[&column.relation].scope == Scope::PerSession
+                || !crate::exec_core::collaborative::has_history(plan, &world, &source)
             {
                 return false;
             }

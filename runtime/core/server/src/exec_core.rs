@@ -749,8 +749,11 @@ impl BrowserBindings {
         actor: ActingSession,
         time: i64,
     ) -> HostResult<BrowserPolicy> {
+        // The person may not read an input, or its source is not there.
         self.reader_policy(instance, plan, labels, actor, time)?
-            .ok_or_else(|| "Instance input unavailable".into())
+            .ok_or_else(|| {
+                Failure::new("instance_input", commonfabric_core_exec::Refusal::Missing).into()
+            })
     }
 
     fn base_policy(
@@ -3680,12 +3683,27 @@ impl Bindings for BrowserBindings {
         *self.unread.lock().unwrap() = None;
         let result = self
             .evaluate(verified, request, overlay, labels, worlds)
-            .map_err(|error| {
+            .or_else(|error| {
                 self.report_event(hash, request, &*error);
-                error
+                // A refusal comes from the event or from its session, and it
+                // would come again. It ends this event. Any other error can
+                // come from the store or the engine, and ends the batch.
+                if error.is::<Failure>()
+                    && let Some(root) = &self.root
+                {
+                    // The run can have changed the rows that it read.
+                    worlds.invalidate_instance(request.target.instance);
+                    let generation = root.positions().generation;
+                    let refused = refused(ReasonClass::Policy);
+                    return Ok(EventOverlay::new(EventOutcome::Invocation {
+                        applied: false,
+                        receipt: Box::new(receipt(request, generation, refused)),
+                    }));
+                }
+                Err(error
                     .downcast::<binding::Error>()
                     .map(|e| *e)
-                    .unwrap_or(binding::Error::Format("Event preparation failed"))
+                    .unwrap_or(binding::Error::Format("Event preparation failed")))
             })?;
         // An error ends the batch before it writes anything.
         if self.unread.lock().unwrap().is_some() {
@@ -4869,7 +4887,14 @@ impl<B: Bindings> SpaceCore for ExecSpaceCore<B> {
                     labels: resources.labels,
                     worlds: resources.worlds,
                 };
-                if let Some(reason) = self.bindings.rejection(image, read, event)? {
+                let rejection = self.bindings.rejection(image, read, event);
+                let rejection = rejection.or_else(|error| {
+                    // The same rule as for the run of the event.
+                    let refused = error.is::<Failure>();
+                    let reason = refused.then(|| Some(Reason::new(ReasonClass::Policy)));
+                    reason.ok_or(error)
+                });
+                if let Some(reason) = rejection? {
                     rejected.insert(event.ingress(), Outcome::Rejected { reason });
                 }
             }

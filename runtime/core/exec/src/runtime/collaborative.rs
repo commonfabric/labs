@@ -75,6 +75,18 @@ pub enum TextWrite {
     Created(Vec<(FieldId, Address, u64)>),
 }
 
+impl TextWrite {
+    /// Keeps only the positions in a text that `kept` accepts. Another position is
+    /// stored as plain numbers, which later edits of its text do not move.
+    pub fn retain_positions(&mut self, kept: impl Fn(&Address) -> bool) {
+        match self {
+            Self::Position { source, .. } if !kept(source) => *self = Self::Clear,
+            Self::Created(created) => created.retain(|(_, source, _)| kept(source)),
+            _ => {}
+        }
+    }
+}
+
 /// RULING-PENDING(LABEL-95) Call on room admission and before every
 /// delivery, with the current session clearance and effective field label.
 /// An expired grant or an unresolved class closes the gate.

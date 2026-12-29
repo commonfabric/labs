@@ -326,7 +326,7 @@ pub(super) fn promote_with(
             let mut relations = Vec::with_capacity(batch.len());
             for &r in batch {
                 let relation = key(plan, r);
-                let mut columns = checked(client::storage_columns(plan, r))?;
+                let mut columns = diagnostics::from_store(client::storage_columns(plan, r))?;
                 columns.indexes = store.image_indexes(relation)?;
                 let refs = std::sync::Mutex::new(Vec::new());
                 #[cfg(test)]
@@ -379,7 +379,7 @@ pub(super) fn promote_with(
                 let (tx, rx) = std::sync::mpsc::sync_channel(width);
                 for &r in batch {
                     let relation = key(plan, r);
-                    let mut columns = checked(client::storage_columns(plan, r))?;
+                    let mut columns = diagnostics::from_store(client::storage_columns(plan, r))?;
                     columns.indexes = store.image_indexes(relation)?;
                     let mut reader = store.relation_reader()?;
                     let tx = tx.clone();
@@ -1421,7 +1421,7 @@ impl Worlds {
                 && (entry.time != policy.time || position != Some(policy.position))
             {
                 // Write destinations also hold a copy of each resolved floor.
-                checked(commonfabric_core_exec::cfc::resolve(
+                diagnostics::from_store(commonfabric_core_exec::cfc::resolve(
                     plan,
                     policy,
                     &entry.classes,
@@ -1727,7 +1727,7 @@ impl Projection {
             }
         }
         if !incremental {
-            self.world = checked(client::materialize(
+            self.world = diagnostics::from_store(client::materialize(
                 policy,
                 plan,
                 changed,
@@ -1735,7 +1735,7 @@ impl Projection {
                 &self.classes,
             ))?;
         } else {
-            checked(client::update_rows(
+            diagnostics::from_store(client::update_rows(
                 &mut self.world,
                 policy,
                 plan,
