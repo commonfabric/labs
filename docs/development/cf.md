@@ -950,8 +950,8 @@ A receipt is stored separately. On a transport error the client can reconnect
 and retry once within the server's retry window. It does so too when the server
 announces a restart and states a time to wait, when the session expires, and
 when the server refuses the new connection as `unavailable`. It then waits at
-least as long as the server asks, but gives up and returns the error 30 seconds
-after the write began.
+least as long as the server asks. It returns the error at once if that wait
+would end more than 30 seconds after the write began.
 
 - `journal [--pending]` lists local events and any receipts. Network commands
   warn about entries without receipts.
