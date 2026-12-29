@@ -147,9 +147,21 @@ impl PreparedBatch {
         self.write_partitions(writer)?;
         let mut partition_positions = self.positions.partition_positions.clone();
         partition_positions.insert(0, self.positions.space_position);
+        // Only row writes change search postings. Personal columns follow
+        // them in the publication list.
+        let row_count = self.rows.changes.len();
         let mut report = BatchReport {
             events_processed: self.events.len(),
-            changed: self.rows.changes.keys().copied().collect(),
+            changed: self
+                .rows
+                .changes
+                .keys()
+                .chain(self.rows.personal_columns.iter().filter(|key| {
+                    !self.rows.changes.contains_key(*key)
+                        && !self.rows.transient_deletes.contains(*key)
+                }))
+                .copied()
+                .collect(),
             removed: self
                 .rows
                 .changes
@@ -255,7 +267,10 @@ impl PreparedBatch {
             writer.posting_budget.set(None);
         } else {
             // No hook wrote the postings of the changed rows.
-            unpublish_searches(writer, report.changed.iter().map(|&(key, _)| key))?;
+            unpublish_searches(
+                writer,
+                report.changed[..row_count].iter().map(|&(key, _)| key),
+            )?;
         }
         writer.space_changes.replace(settlement);
         write_without_postings(writer, || match plane {

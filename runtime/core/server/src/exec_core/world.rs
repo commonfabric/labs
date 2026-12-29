@@ -749,7 +749,7 @@ impl Projected<'_> {
                     classes.borrow_mut().insert(id);
                     true
                 })?;
-                counts.insert(r, s.collection_len(k, &owner)?);
+                counts.insert(r, s.collection_len_in(query.root, k, &owner)?);
                 // A candidate-only page can hide a dangling reference on a
                 // rejected row. Check every required link before narrowing.
                 for (&id, field) in &self.plan.relations[&r].fields {

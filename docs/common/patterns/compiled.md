@@ -623,31 +623,31 @@ exported value and none for the fields inside it, so `--rename` cannot name
 such a field. `cf check` and `cf save` refuse such an update when a reader in
 the same space was bound with `instantiate` or `cf bind`. They do not see a
 reader in another space, or one whose reference a handler stored. Once the
-field is gone, that reader gets none of the provider's fields and queries until
-the provider has the field again. What shows them stays empty, and the rest of
-the page stays. A list whose filter, order or number of rows needs one of them
-shows "This list is not available." Use `isUnavailable` to show something else
-in either place. A handler that reads one of them is refused, and the
-message names the field or query. When the reader declares the exported value as
-optional, it reads `undefined` instead.
-Tuples and the members of a tagged union are matched whole, so adding a field to
-one member stops its readers in the same way. A wish for a single record also
+field is gone, it is unavailable to that reader until the provider has it
+again. What shows it stays empty, and the rest of the page stays, with the
+other fields and queries of the provider and the provider's own view. A list
+whose filter, order or number of rows needs the field shows "This list is not
+available." Use `isUnavailable` to show something else in either place. A
+handler that reads the field is refused, and the message names it. A query that
+is gone acts in the same way. If the reader declares the field as optional and
+the provider has none of that name, it reads `undefined` instead.
+Tuples and the members of a tagged union are matched whole, so adding a field
+to one member stops its readers in the same way. A wish for a single record also
 matches it whole, and a wish for a list matches its records by name. The records
 of a wished list cannot have a field that requires integrity. Keep the order and
-the tags of a union's members when you change it: a reader tells the members
-apart by their order. No check finds a new tag, or a swap of members whose
-fields have the same types. When a field of an exported record cannot be
-computed, a reader on the same server still gets the other fields. A reader on
-another server gets no part of the record.
+the tags of a union's members when you change it. A reader tells the members
+apart by their order. No check finds a new tag, or a
+swap of members whose fields have the same types. When a field of an exported
+record cannot be computed, a reader on the same server still gets the other
+fields. A reader on another server gets no part of the record.
 
 To publish records from a stored collection, select their fields, for example
 with `items: state.items.map(item => ({ title: item.title }))`. Do not publish
 the collection itself with `items: state.items`: its rows are references and no
 records, so neither a wish nor an `InstanceRef` for `{ title: string }[]`
 matches it. The reader then shows nothing in its place, or what it gives for
-`isUnavailable`. For an `InstanceRef`, `cf test` reports this as `Unfit`. A wish
-has no provider in `cf test`, so a test cannot find this. Recompile the provider
-to publish names and keyed result shapes.
+`isUnavailable`. A wish has no provider in `cf test`, so a test cannot find
+this. Recompile the provider to publish names and keyed result shapes.
 
 A list, an argument or a result of a query in such an interface has one record
 type. For notes with a text or an image, declare
@@ -1556,6 +1556,11 @@ cannot add such a row to a public list. Assign the value in another handler, in
 a later event. A field whose type is `Confidential` hides its own value, but not
 that the row exists.
 
+An output can show a `Confidential` value and needs no declaration for this. It
+keeps the readers of the value, and nobody else gets it. If the type of the
+output declares readers with `Confidential`, the compiler refuses a value that
+some of them may not read.
+
 An optional wish reads as `undefined` if the home or the space offers nothing
 under that name. A required wish refuses the whole page then. In a view or
 query, an optional wish also reads as `undefined` if the offer lacks the
@@ -1928,54 +1933,25 @@ creation. A role that a handler can edit contains the people who have it in
 both instances. A branch shows its rows to the current members of the role in
 the live space.
 
-When a pattern has one editing tier, editors hold `writer` or `owner` and
-read-only viewers hold `reader`. Use `handler<Event, State>` even when only one
-named person edits or runs the board. The handler already refuses `reader`.
-Adding `RequiresOwner<Event>` would also refuse `writer` callers. Checking only
-`myRole() === "owner"` would hide their editing controls.
+Use an ordinary `handler<Event, State>` for filters, selections and shared
+edits. A reader can run it, read a stored list, change the tab's `PerSession`
+values and write their own `PerUser` values. In each instance, a person below
+`writer` has 1 MiB of personal storage. Personal rows, saved rule results and
+`PerUser` fields on shared rows count toward that limit. A reader's act starts
+no paid request. Test the control with a second person and a second tab.
 
-Reserve both for a second editing tier where regular writers make ordinary edits
-and owners alone can take privileged actions such as locking, finalizing, or
-canceling.
+By default, writing shared state or creating an instance needs a writer. If a reader
+presses "Save" and the handler attempts a shared write, the whole event is
+refused, even if the new value equals the old one. A path that makes no such
+write can succeed. A called instance checks the person's role in its own space,
+so a reader can add to a [board in another space](#call-an-instance-in-another-space)
+where they are a writer.
 
-`AdmitsSender<Event>` sets the minimum role to `sender`. All four roles
-(`sender`, `reader`, `writer` and `owner`) qualify, subject to deployment
-configuration and policy. If only one designated principal may send the verb,
-take `context` as the handler's third argument and check `context.issuer`
-against that principal before writing.
-
-In `cf test`, ordinary handlers require `writer` even for view-only actions. For
-a `reader` to filter, search, or select an item to inspect, wrap the event in
-`AdmitsSender<Event>` and write only `PerSession` state. Reserve shared
-`PerSpace` writes for `writer` or `owner`, unless everyone who can read the page
-may make that change, as in a guest book or a poll.
-
-A reader can press a button in the browser in three cases:
-
-- The handler writes only `PerSession` state and stays local to the tab. For
-  example, pass the recipe name from a dinner button and store it in a
-  `PerSession` field. Look up the selected recipe in the view among the recipes
-  the reader can see. Show no details if the recipe is no longer available.
-- The pattern returns the handler as a verb, and its event type is wrapped in
-  `AdmitsSender<Event>`. The button then admits the people that the verb admits.
-  For example, a reader can sign a guest book or vote in a poll. Bind the same
-  application to the button and to the export: `const vote = add(s)`, then
-  `add: vote` and `onClick={vote}`. The button can also be in a row of a list.
-- The handler can only call verbs of other instances and change fields of the
-  pattern's own `PerSession` state, and does not require the owner. The called
-  instance checks whether the person may send its verb, in its own space. For
-  example, a reader of your page can add to a
-  [board in another space](#call-an-instance-in-another-space) where they are a
-  writer. A handler that writes anything else on some path needs a writer on
-  every path. `cf test` still requires a writer for these handlers.
-
-Reading a shared collection inside the handler can send the bound action
-to the server, even if the handler writes only a selection. The server
-requires at least `writer` for any other handler that the pattern does not
-return, also if its event type is wrapped in `AdmitsSender<Event>`. If an
-exported verb must reject unknown recipes, keep its validation and use a
-separate handler for the button. Test the button in a browser as a reader and
-check that a second tab keeps its own selection.
+`RequiresOwner<Event>` reserves the whole handler for owners. Use it for
+actions such as locking a board. `AdmitsSender<Event>` allows all four roles to
+make the handler's writes, subject to deployment settings and policy. Use it
+for a guest book or a poll where readers may add shared rows. A sender needs
+an exported verb and cannot open a page.
 
 To choose which controls to show, get `viewer` from the pattern body's second
 argument with `(state: PatternState<State>, { viewer })`. Import `myRole` from
@@ -2270,32 +2246,36 @@ It reads what the creator may read, and its result has the readers of what it
 read. It is not a gesture of the creator, so it cannot call a verb that needs
 one.
 
-No server can run an agent for a pattern yet. On a server, an `agent` call gets
-the `error` `unsupported` at once. In `cf test`, a mock answers it.
-
 An `agent` call works for the person whose change made it due, with that
-person's access, and storing its result needs somebody who may write. If the
-person may only send events, the call therefore waits. The next change by
-somebody who may write starts it, and it works for whoever made that change.
+person's access. A reader's change starts no request. The call gets the error
+`budget`, and the reader's own change stays saved. If the person may only send
+events, the call waits for the next change by a writer and runs for that
+writer. A deployment without an agent queue returns `unsupported` for a run.
+With a queue, the run stays pending until a harness with the requester's chain
+takes it. In `cf test`, a mock answers it.
 
-Write `once<PerUser<Result>>(send, event)` for a call that each person makes for
-themselves, such as filling in a page that they open for the first time. It is
-sent the first time that the person opens a page that reads the call, or changes
-something themselves, while `event` has a value. It runs as that person, and the
-event may read fields in `PerUser`. Nothing is sent for a person who may only
-read the space. Opening a page sends the calls of the page's own pattern. The
-calls of an instance that is embedded in the page are sent when the person opens
-that instance's own page or changes something in it.
+Write `once<PerUser<Result>>(send, event)` for a call that each person makes
+for themselves. The call runs as that person when their own change commits
+and `event` has a value for them. For example, a reader can select an item
+and have the call save a note in their own `PerUser` list. Each write needs
+the role for its scope or the role the handler declares. An ordinary handler
+needs a writer to change the shared list.
 
-A creator who can no longer write to the space, or read the instance, stops, for
-everyone, the calls that run as the creator. An event that becomes due then is
-not sent. If it is still due at the next change by somebody who may write, its
-call gets the `error` `creator-lost-access`. It keeps the error, because an
-event that was refused is not tried again. Other events are sent once the
-creator has access. A creator who can no longer write to the space also stops
-the `agent` calls of the instance and the calls in the scope of a person, with
-the error `role`. To go on without the creator, another person makes a new
-instance.
+Opening a page can also send the call if the person may write to the space
+and the page reads the call. Opening it as a reader leaves the call pending.
+A page sends the calls of its own pattern. For an embedded instance, open
+that instance's own page or change something in it.
+
+A call that runs as the creator stays pending if the creator belongs to the
+space and can read the instance but lacks the role for a write. A grant of
+a higher role makes the server try again. For example, a creator promoted
+from sender to reader can save a personal copy. A shared edit by an ordinary
+handler waits until the creator becomes a writer.
+
+If the creator loses membership or access to the instance, the next person
+who can read the instance and makes a change can see a due call fail with
+`creator-lost-access`. That key keeps the error. Other keys can run once
+the creator has access again.
 
 An order can be private to some members, so that the creator may not read it.
 Write the callback so that this does not stop the other rows:
@@ -2665,10 +2645,10 @@ export default pattern((s: PatternState<State>) => {
 });
 ```
 
-The person who presses needs their own access to the board. They need only to
-read your view's space if the handler can write nothing there except
-`PerSession` state. The board's space checks the access as for a call made
-there. If it refuses, the person sees the kind of refusal. The text of an error
+The person who presses needs their own access to the board. A reader of
+your view's space can call the board from an ordinary handler. Keep the call
+separate from local stored writes. The board's space checks access as for a
+call made there. If it refuses, the person sees the kind of refusal. The text of an error
 thrown by the board stays in its space, so check what you can in your own view.
 
 Data keeps its label when a call takes it to the board. If the handler uses
@@ -3073,12 +3053,8 @@ Repeat the same flags with `cf save` after reviewing the changes. Only a
 successful save updates the lock. See [Spaces and source](../../development/cf.md#spaces-and-source)
 for revision guards and examples.
 
-An entry with `interface:` in its name is what the pattern declares of another
-one, such as the type in `InstanceRef<Board>`. The rest of the name changes with
-that type. If an update changes one such entry, it keeps its ID and there is
-nothing to confirm. If it changes several at once, confirm which new entry
-continues which earlier one with `--rename exports:OLD=NEW`. That can happen with
-one type too, because the entry of a type also changes with each such type inside
-it. The entries of the type's verbs and policies follow by their names, so a verb
-with a new name gets a new ID. An existing connection has the ID of the type, so
-after `--retire` the save is refused while an instance is connected.
+You can change what the source asks of the instances that its rows refer to, as
+the `Shown` in `InstanceRef<Shown>`. If a stored instance does not give one of
+these fields, the field is unavailable to the source, as described in
+[Read another instance's rows](#read-another-instances-rows). An instance that is
+bound to an input still has to give all fields, or the save is refused.

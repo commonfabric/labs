@@ -650,6 +650,19 @@ export class RowClientHost {
     if (this.#recoveringSubs.size) {
       this.#recoveringSubs.set(view.subId, view.space);
     }
+    // A new part needs no state from the worker. Ask for it while the
+    // worker checks the page's drawing. Its reply still queues behind the page.
+    if (
+      view.page && this.#page !== undefined &&
+      this.#awaitsCore(this.#subscriptions.get(this.#page))
+    ) {
+      try {
+        this.#request(sub, "subscribe");
+      } catch (error) {
+        this.#fail(error);
+      }
+      return;
+    }
     this.#enqueue(() => {
       if (
         this.#subscriptions.has(view.subId) && !this.#restoringConnection &&
