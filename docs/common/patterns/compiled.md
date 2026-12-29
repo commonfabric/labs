@@ -1556,6 +1556,11 @@ cannot add such a row to a public list. Assign the value in another handler, in
 a later event. A field whose type is `Confidential` hides its own value, but not
 that the row exists.
 
+An output can show a `Confidential` value and needs no declaration for this. It
+keeps the readers of the value, and nobody else gets it. If the type of the
+output declares readers with `Confidential`, the compiler refuses a value that
+some of them may not read.
+
 An optional wish reads as `undefined` if the home or the space offers nothing
 under that name. A required wish refuses the whole page then. In a view or
 query, an optional wish also reads as `undefined` if the offer lacks the
