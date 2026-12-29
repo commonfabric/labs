@@ -10,6 +10,7 @@ type State = {{ text: Default<string, "">; size: Default<number, 0>; texts: Defa
 type Event = {{ xs: string[]; ns: number[]; os: {{ k: string; v?: number }}[]; ls: string[][]; i: number; o?: string; t: string }};
 const drop = (list: number[]): number => list.pop() ?? 0;
 const load = handler<Event, State>(({{ xs, ns, os, ls, i, o, t }}, s) => {{ {body} }});
+interface Group {{ n: number; l: number[] }}
 export default pattern((s: PatternState<State>) => ({{ text: s.text, size: s.size, texts: s.texts, nums: s.nums, load: load(s) }}));"#
     ))
 }
@@ -57,6 +58,7 @@ fn local_arrays_and_records_compile_as_typescript_writes_them() {
         "const a = ns.slice(); a.forEach((x) => { if (x === i) a.splice(0, 0, 9); }); s.nums = a;",
         "const m = new Map<string, number[]>(); const g = m.get(t) || []; g.push(i); s.nums = g;",
         "const m = new Map<string, { n: number; l: number[] }>(); const g = m.get(t) ?? { n: 0, l: [] }; g.l.push(i); s.nums = g.l;",
+        "const m = new Map<string, Group>(); const g = m.get(t) ?? { n: 0, l: [] }; g.l.push(i); m.set(t, g); s.nums = g.l;",
         "const m = new Map<string, number[][]>(); const g = m.get(t) ?? [[]]; g.push(ns); s.nums = g[0] ?? [];",
         // The other side of `??` types no list that has a type of its own.
         "const m = new Map<string, { l: number[] }>(); const g = m.get(t) ?? { l: [] as number[], fresh: true }; s.nums = g.l;",

@@ -1208,8 +1208,9 @@ does not ask for it. `list[i]!` is refused, because nothing checks it.
 As in JavaScript, two names can hold the same array, and a change through one
 shows in the other. A function can change an array that its caller made and
 passed. A `Map`, a record and an array hold an array without a copy, so a loop
-can sort entries into groups, and the length of a group does not make the next
-entry slower. `[...list]` and `list.slice()` make a copy. An assignment to the
+can sort entries into groups. Appending to a group takes constant time on
+average. When the array runs out of room, growing it costs as much as copying
+its entries. `[...list]` and `list.slice()` make a copy. An assignment to the
 state stores what the array holds at that moment.
 
 An array holds at most 4,096 elements, and so does a group. One more ends the

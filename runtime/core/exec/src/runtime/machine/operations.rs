@@ -231,7 +231,8 @@ impl Machine<'_, '_, '_> {
         self.members(|vm| {
             for entry in entries {
                 // A failed property leaves the others available (VIEW-79).
-                let value = vm.datum(frame.slot(entry.value)?)?.held();
+                let value = vm.datum(frame.slot(entry.value)?)?;
+                let value = vm.held(value)?;
                 fields.push((entry.field, vm.record_field(ty, entry.field, value)?));
             }
             Ok(())

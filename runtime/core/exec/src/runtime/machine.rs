@@ -169,6 +169,8 @@ impl Slot {
             datum: datum.clone(),
             index: None,
             capacity: 0,
+            deepest: None,
+            depth: Default::default(),
             rows: Some(rows),
         };
         Self::alias(datum, Rc::new(RefCell::new(local)))
@@ -874,7 +876,33 @@ impl<'p> Machine<'p, '_, '_> {
 
     /// The operand `id` as a new part of a container.
     fn part(&mut self, frame: &Frame<'_>, id: ValueId) -> Step<Datum> {
-        Ok(self.arg(frame, id)?.held())
+        let value = self.arg(frame, id)?;
+        self.held(value)
+    }
+
+    /// Keep the evidence for the depth check without keeping a second owner of
+    /// the array. A second owner would make the next append copy every entry.
+    /// Reading the array itself goes through the alias.
+    fn held(&mut self, mut value: Datum) -> Step<Datum> {
+        if let Some(cell) = value.alias.as_ref().and_then(std::rc::Weak::upgrade)
+            && matches!(*value.value, Value::Array(_))
+        {
+            // Budget for one array with one element, even when it can share.
+            // How often the deepest element changes must not decide the cost.
+            self.allocate(192)?;
+            let local = cell.borrow();
+            value.value = local
+                .depth
+                .get_or_init(|| {
+                    thread_local!(static EMPTY: Rc<Value> = Rc::new(Value::Array(Vec::new())));
+                    match &local.deepest {
+                        Some(child) => Rc::new(Value::Array(vec![child.clone()])),
+                        None => EMPTY.with(Rc::clone),
+                    }
+                })
+                .clone();
+        }
+        Ok(value)
     }
 
     fn parts(&mut self, frame: &Frame<'_>, ids: &[ValueId]) -> Step<Vec<Datum>> {
@@ -1022,8 +1050,8 @@ impl<'p> Machine<'p, '_, '_> {
     }
 
     /// Refuses to put `child` into another value. What is nested in it decided
-    /// its depth. An element that is gone again can have decided it too, and the
-    /// run need not have read what is nested in that one.
+    /// its depth. Inspect the parts held when the height was recorded. The live
+    /// array may since have lost the element that decided that height.
     #[cold]
     fn too_deep(&mut self, child: &Datum) -> Step<()> {
         if let Some(seen) = self.fuel_label.clone() {

@@ -784,12 +784,17 @@ fn a_private_list_decides_whether_a_value_is_too_deep() {
             nested("key.list", 31)
         ),
         format!(
+            "const own = [key.list]; const kept = [own]; own.pop();
+            {} const all = [a29]; all.push(a29); return all.length;",
+            nested("kept", 29)
+        ),
+        format!(
             "const none: string[] = []; const own = [none, key.list]; own.pop();
             {} const all = [a30]; all.push(a30); return all.length;",
             nested("own", 30)
         ),
     ];
-    for body in bodies {
+    for (body, private_list) in bodies.into_iter().zip([false, false, true]) {
         let handler = format!("({{ key }}, s) => {{ {body} }}");
         let mut lookup = Lookup::new("{ list: string[] }", &handler, 0);
         let label = Label {
@@ -800,7 +805,12 @@ fn a_private_list_decides_whether_a_value_is_too_deep() {
         for (texts, fits) in [(vec![], true), (vec![text("t", 0)], false)] {
             let list = texts.into_iter();
             let list = list.map(|text| Datum::new(text, secret.clone())).collect();
-            let list = Datum::new(Value::Array(list), secret.clone());
+            let label = if private_list {
+                secret.clone()
+            } else {
+                lookup.labels.public()
+            };
+            let list = Datum::new(Value::Array(list), label);
             let sent = Value::Record([(0, list)].into());
             let run = lookup.run(sent.clone());
             let expected = lookup.expected(sent);

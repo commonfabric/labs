@@ -226,8 +226,7 @@ impl Machine<'_, '_, '_> {
                         let cell = slot.mutable.as_ref().ok_or(RunFault::InvalidValue)?;
                         let mut local = cell.borrow_mut();
                         self.reserve_update(&mut local, length, &value)?;
-                        // The depth can still count an element that is gone.
-                        local.datum.append_child(&value);
+                        local.append_child(&value);
                         let Value::Array(items) = Rc::make_mut(&mut local.datum.value) else {
                             unreachable!()
                         };

@@ -1902,7 +1902,7 @@ fn types_a_list(e: &Expression, ty: &T) -> bool {
                     .filter_map(ArrayExpressionElement::as_expression)
                     .any(|e| types_a_list(e, &element))
         }
-        (Expression::ObjectExpression(record), T::Record(fields)) => {
+        (Expression::ObjectExpression(record), T::Record(fields) | T::Row(_, fields)) => {
             let field = |property: &ObjectPropertyKind| match property {
                 ObjectPropertyKind::ObjectProperty(p) => {
                     let field = fields.get(p.key.static_name()?.as_ref())?;

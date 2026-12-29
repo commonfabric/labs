@@ -995,6 +995,30 @@ fn a_record_holds_the_value_of_an_optional_field() {
     assert_eq!(fields[&1], present);
 }
 
+/// Holding the list before and after an append gives two names to the
+/// same list. The removed element no longer labels either one (LABEL-117).
+#[test]
+fn a_group_keeps_the_live_list_when_a_private_element_is_removed() {
+    let mut fixture = Fixture::new();
+    let mut plan = plan();
+    let mut body = Body::new(&[INT, INT]);
+    let array = |elements| Operation::ArrayNew { elements };
+    let push = |array, value| Operation::ArrayPush { array, value };
+    let list = body.add(array(vec![]), Some(OTHER));
+    let groups = body.add(array(vec![list]), Some(OTHER));
+    body.add(push(list, v(0)), Some(NUMBER));
+    body.add(push(groups, list), Some(NUMBER));
+    body.add(Operation::ArrayPop { array: list }, Some(INT));
+    body.add(push(list, v(1)), Some(NUMBER));
+    let main = handler(&mut plan, body.finish(ret(groups.0)), &[]);
+    let item = fixture.public(Value::Int(4));
+    let args = vec![fixture.hidden(Value::Int(3)), item.clone()];
+    let run = fixture.run(&plan, main, args, 256);
+    let group = fixture.public(Value::Array(vec![item]));
+    let expected = fixture.public(Value::Array(vec![group.clone(), group]));
+    assert_eq!(run.result.unwrap(), expected);
+}
+
 /// The engine's tests compare more cases with this interpreter
 /// (`exec/tests/execution/lookups.rs`).
 #[test]
@@ -1012,26 +1036,27 @@ fn a_value_that_is_too_deep_fails_with_the_label_of_what_is_nested_in_it() {
     for push in [false, true] {
         let mut plan = plan();
         let mut body = Body::new(&[OTHER]);
-        let first = if push { vec![] } else { vec![v(0)] };
+        let held = body.add(array(vec![v(0)]), Some(OTHER));
+        let first = if push { vec![] } else { vec![held] };
         let outer = body.add(array(first), Some(OTHER));
         if push {
             body.add(
                 Operation::ArrayPush {
                     array: outer,
-                    value: v(0),
+                    value: held,
                 },
                 Some(NUMBER),
             );
         }
         let main = handler(&mut plan, body.finish(ret(outer.0)), &[]);
-        let fits = nested(&fixture, MAX_DEPTH - 1);
+        let fits = nested(&fixture, MAX_DEPTH - 2);
         let run = fixture.run(&plan, main, vec![fits.clone()], 1_000);
         let result = run.result.unwrap();
         let Value::Array(items) = &*result.value else {
             panic!("expected an array")
         };
-        assert_eq!(items[0], fits, "{push}");
-        let deeper = nested(&fixture, MAX_DEPTH);
+        assert_eq!(items[0], fixture.public(Value::Array(vec![fits])), "{push}");
+        let deeper = nested(&fixture, MAX_DEPTH - 1);
         let run = fixture.run(&plan, main, vec![deeper], 1_000);
         let expected = FaultObservation {
             fault: RunFault::ResourceLimit,
@@ -1062,9 +1087,15 @@ fn a_pattern_reference_keeps_each_argument_with_its_label() {
     // The number is how often the handler gives the same argument.
     let mut run = |times| {
         let mut body = Body::new(&[INT]);
+        let list = body.add(
+            Operation::ArrayNew {
+                elements: vec![v(0)],
+            },
+            Some(OTHER),
+        );
         let mut reference = body.add(Operation::PatternRef { sub_plan: used }, Some(OTHER));
         for _ in 0..times {
-            let bindings = [(input, v(0))].into();
+            let bindings = [(input, list)].into();
             reference = body.add(
                 Operation::PatternBind {
                     reference,
@@ -1083,7 +1114,8 @@ fn a_pattern_reference_keeps_each_argument_with_its_label() {
         panic!("expected a pattern reference")
     };
     assert_eq!(*use_id, used);
-    assert_eq!(bindings[&input], fixture.hidden(Value::Int(3)));
+    let item = fixture.hidden(Value::Int(3));
+    assert_eq!(*bindings[&input].value, Value::Array(vec![item]));
     assert_eq!(bound.label, fixture.secret);
     assert_eq!(twice.fault, RunFault::InvalidValue);
     assert_eq!(twice.label, fixture.secret);
