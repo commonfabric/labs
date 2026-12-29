@@ -1,6 +1,8 @@
 //! Executes one authenticated step against the preceding committed snapshot.
 
 use super::*;
+#[cfg(test)]
+use commonfabric_core_exec::runtime::{Destination, WritePolicy};
 use commonfabric_core_exec::{
     Refusal,
     cfc::{self, Session, resolve_readers},
@@ -9,7 +11,7 @@ use commonfabric_core_exec::{
     eval::{self, EventOrigin, OutputRow, QueryBindings},
     firing::Outcome,
     runtime::{
-        Change, Destination, WritePolicy, apply_rows,
+        Change, apply_rows,
         collaborative::{Address, TextWrite, durable},
     },
 };
@@ -457,7 +459,6 @@ impl Runner<'_> {
             self.actors[self.session_principals[actor]]
                 .session
                 .principal,
-            true,
         )
     }
 
@@ -620,7 +621,12 @@ impl Runner<'_> {
                         } else {
                             row.owner == owner(instance.id, who, def.scope)
                         };
-                        if belongs && row.partition == partition(def.scope, partition_id) {
+                        // An answer that one person may read is in the
+                        // partition of that person, whatever its scope.
+                        let answers = plan.reply(RuleId(relation.0)).is_some();
+                        let of_reader = answers && row.partition == partition_id;
+                        let loaded = row.partition == partition(def.scope, partition_id);
+                        if belongs && (loaded || of_reader) {
                             rows.push(client::ConfirmedRow {
                                 relation,
                                 row: row.into(),
@@ -851,7 +857,7 @@ impl Runner<'_> {
     }
 
     fn check_readable(&self, actor: usize) -> Result<()> {
-        if !space::admits_message(self.role(actor), space::SpaceMessageKind::Read, true) {
+        if !space::admits_message(self.role(actor), space::SpaceMessageKind::Read) {
             return Err("read refused: not-found".into());
         }
         Ok(())
@@ -1497,7 +1503,7 @@ impl Runner<'_> {
                 .contains(&handler)
                 .then_some(space::Role::Sender)
         };
-        if !space::admit_sender_verb(role, declared, true) {
+        if !space::admit_sender_verb(role, declared) {
             let required = declared.unwrap_or(space::Role::Writer);
             return Ok(refused(ReasonClass::missing_role(Some(role), required)));
         }
@@ -1555,13 +1561,9 @@ impl Runner<'_> {
         let plan = instance.plan.verified();
         Frame::prepare_creations(&plan, &mut snap.world, &mut self.labels).map_err(debug)?;
         for id in plan.effects.keys() {
-            snap.world.destinations.insert(
-                Destination::Effect(*id),
-                WritePolicy {
-                    ceiling: self.labels.public(),
-                    integrity: None,
-                },
-            );
+            snap.world
+                .services
+                .insert(*id, commonfabric_core_kernel::Recipient::Service);
         }
         let principal = self.actors[self.session_principals[actor]]
             .session
@@ -1793,41 +1795,6 @@ impl Runner<'_> {
                 (vec![], d)
             }
         };
-        if role == space::Role::Sender {
-            let owners = self.actors.iter().filter(|a| {
-                space::role(self.store.members(), a.session.principal, true)
-                    == Some(space::Role::Owner)
-            });
-            let mut owners_clearance = std::collections::HashMap::new();
-            for a in owners {
-                let browser = client::BrowserSession {
-                    id: vec![],
-                    principal: a.key.did().to_string(),
-                };
-                owners_clearance.insert(
-                    a.session.principal,
-                    client::BrowserPolicy::default()
-                        .session(&browser, self.time / 1000, &self.labels)
-                        .map_err(debug)?
-                        .0,
-                );
-            }
-            for change in &changes {
-                let label = self.labels.resolve(&change.label).map_err(debug)?;
-                if space::check_sender_write_owner_readable(
-                    role,
-                    label,
-                    owners_clearance.keys().copied(),
-                    |id, l| owners_clearance[&id].clearance().allows(l),
-                )
-                .is_err()
-                {
-                    disposition = refused(ReasonClass::Policy);
-                    changes.clear();
-                    break;
-                }
-            }
-        }
         let mut creations = changes
             .iter()
             .filter(|e| matches!(e.change, Change::CreateInstance { .. }));
@@ -1917,7 +1884,8 @@ impl Runner<'_> {
                             return Ok(refused(reason));
                         }
                     };
-                    sends.push((*id, bytes, label, staged.label.clone()));
+                    let label = self.labels.join_ids(&label, &staged.label).map_err(debug)?;
+                    sends.push((*id, bytes, label));
                     continue;
                 }
                 Change::Enqueue(id, payload) => {
@@ -1926,7 +1894,11 @@ impl Runner<'_> {
                         &mut self.labels,
                     )
                     .ok_or("invalid fetch payload")?;
-                    sends.push((*id, req.bytes, req.label, staged.label.clone()));
+                    let label = self
+                        .labels
+                        .join_ids(&req.label, &staged.label)
+                        .map_err(debug)?;
+                    sends.push((*id, req.bytes, label));
                     continue;
                 }
                 _ => return Err("unsupported non-row handler effect".into()),
@@ -1961,16 +1933,16 @@ impl Runner<'_> {
                 .map_err(debug)
         };
         let mut requests = vec![];
-        for (id, bytes, label, branch) in sends {
+        for (id, bytes, label) in sends {
             let effect = &plan.effects[&id];
             let sink_id = content_hash(text(&effect.sink).as_bytes());
             requests.push(commonfabric_core_exec::outbox::OutboxRequest {
                 sink_id,
+                person: principal,
                 site: commonfabric_core_ir::identity::SiteId(content_hash(&id.0.to_le_bytes())),
                 ordinal: requests.len() as u64,
                 payload_bytes: bytes,
                 request_label: class(&label)?,
-                branch_label: class(&branch)?,
                 expires_at_ms: i64::MAX,
                 response_target: EventTarget {
                     instance: instance.id,
@@ -2116,6 +2088,7 @@ impl Runner<'_> {
             });
         }
         let receipt = Receipt {
+            not_kept: vec![],
             observation: None,
             event: None,
             request: None,

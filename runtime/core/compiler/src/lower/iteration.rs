@@ -1700,6 +1700,21 @@ impl<'a> Lower<'a, '_> {
         if let Some(value) = self.date_call(f, c.span)? {
             return Ok(value);
         }
+        if matches!(&target, Ty::Builtin(n) if n == "Date.now") {
+            if f.pure {
+                return Err(self.graph.error(&f.file, c.span, "LANG-47", TIME));
+            }
+            let trace = Trace::from([self.influence(f, "time", c.span, None, true)]);
+            let seconds = self.event_seconds(f, trace);
+            let scale = self.literal(
+                f,
+                TypeDef::Number,
+                Literal::Number {
+                    value: Number::new(1000.),
+                },
+            );
+            return self.binary(f, seconds, "*", scale);
+        }
         if matches!(&target,Ty::Builtin(n) if n=="Number") {
             let value = self.expr(f, args[0])?;
             return Ok(self.library(f, Op::NumberConvert, TypeDef::Number, vec![value]));

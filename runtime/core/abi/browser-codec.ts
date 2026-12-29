@@ -326,6 +326,13 @@ function change(read: FrameReader): Change {
     }
     case 15:
       return { kind: "Refused", event: undefined, reason: textLost };
+    case 16:
+      return {
+        kind: "Refused",
+        subId: read.u32(),
+        event: undefined,
+        reason: { class: "policy" },
+      };
     default:
       throw new TypeError("Invalid render command tag");
   }

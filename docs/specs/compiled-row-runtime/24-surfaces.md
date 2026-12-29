@@ -234,7 +234,7 @@ The profile's `ceiling` is the read ceiling stated at session open (IDENT-17).
 | Hold an action for a person's review | EFFECT-45, IDENT-15, CLIENT-65 | The tool call is stored as a proposal, the session carries no evidence, and a person's gesture in the shell commits it. |
 | Make, name, and revise an instance | LIFE-54, LIFE-59, IDENT-15, LIFE-69, ADDR-17 | A session whose scope holds the `owner` role saves a bundle, a `writer` sends `instantiate`, and `name` is refused where the name is bound. |
 | List and remove what the agent made | LIFE-68, LIFE-69 | A session whose scope holds the `owner` role reads `instances`, which states the principal that made each one, and that principal or an owner sends `remove`. |
-| Start a task from a pattern | EFFECT-48, EFFECT-8, EFFECT-9, EFFECT-10 | A handler enqueues one request to the harness's sink, checked against the sink's ceiling, with a key that an event delivered again reproduces. |
+| Start a task from a pattern | EFFECT-48, EFFECT-8, EFFECT-9, EFFECT-10 | A handler enqueues one request to the harness's sink, if the person may send it to that sink, with a key that an event delivered again reproduces. |
 | Learn of new requests without polling | READ-14 | A worker subscribes to the view that lists requests and is told when the subscription is lost. |
 | Claim a request, renew a lease, and report progress | STORE-22, SHARE-2 | Claims, leases, and progress are rows of a pattern, and a verb with a guard on the row version admits one claimant. |
 | List a person's requests across spaces | XSPACE-9, XSPACE-10 | The commit that records a request causes an event in the person's home space, delivered with a retry key. |
@@ -262,7 +262,7 @@ engine holds no relation, verb, or route for it (SHARE-2).
 | Withdraw an invitation and keep its members | SHARE-7, SHARE-12 | `withdraw` stops later redemptions and removes no entry, and an issuer's invitations end when the issuer stops being an owner. |
 | Tell "joined" from "ready to show" | SHARE-9, SHARE-18 | A committed `redeem` returns the role and the root's address, and opening the root is a separate step that redeems nothing. |
 | Keep the list of a person's spaces | SPACE-24, SHARE-18, SHARE-2 | The list is rows in the home space, written after `create` and after `redeem` with client event identifiers derived from the space or the invitation. |
-| Offer a space to a person who shares none | SHARE-14, SHARE-15, SHARE-16, SHARE-17 | The sender grants or invites, then sends an event to a verb of the person's home pattern that admits the `sender` role, and reads only its own outcome. |
+| Offer a space to a person who shares none | SHARE-14, SHARE-15, SHARE-17 | The sender grants or invites, then sends an event to a verb of the person's home pattern that admits the `sender` role, and reads only its own outcome. |
 | Accept offers with no client connected | SHARE-19, VIEW-63 | A rule of the home pattern lists a new offer on the server. |
 | Show a roster in a room | SPACE-21, LANG-129 | The room's pattern reads the list of members as its viewer, and keeps rows of its own for what it adds about each member. |
 | Give every guest of one meeting the same room | SHARE-2 | A pattern's verb records the first space registered for a key and returns it, as the product protocols table states. |

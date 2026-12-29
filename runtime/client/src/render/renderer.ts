@@ -27,6 +27,7 @@ import type {
   RenderEvent,
   RenderIssue,
 } from "./change.ts";
+import type { Parts } from "../host/parts.ts";
 import type { PatternStep } from "../protocol/collaborative.ts";
 import type { Reason } from "../protocol/outcome.ts";
 import { observeTransitions } from "./css.ts";
@@ -297,6 +298,7 @@ interface Prepared {
 }
 
 interface Destination {
+  readonly place?: DomNode;
   readonly subId: number;
   readonly step?: PatternStep;
   readonly owner?: Mounted;
@@ -404,6 +406,10 @@ export interface RendererOptions {
     target: ReviewTarget,
   ) => ((event: RenderEvent) => void) | undefined;
   readonly guests?: GuestSession;
+
+  /** Space that holds the guest files for this subscription. */
+  readonly guestSpace?: (subId: number) => string | undefined;
+
   readonly onGuest?: SubmitGuest;
 
   /**
@@ -420,6 +426,9 @@ export interface RendererOptions {
 
   /** Uploads selections and reads files for the mounted session. */
   readonly files?: FileSession | ((subId: number) => FileSession | undefined);
+
+  /** Opens and closes instance references at their template slots. */
+  readonly parts?: Parts;
 
   /** Identifies the page even when a part draws its root first. */
   readonly isPage?: (subId: number) => boolean;
@@ -670,6 +679,10 @@ export class Renderer {
         return;
       }
       case "Refused":
+        if (
+          change.subId !== undefined &&
+          this.#options.parts?.withheld(change.subId)
+        ) return;
         this.#options.onRefused?.(change);
         return;
       case "Baseline":
@@ -724,7 +737,12 @@ export class Renderer {
   }
 
   #destination(parent: MountParent): Destination | undefined {
-    if (parent.kind === "root") return { subId: parent.subId };
+    if (parent.kind === "root") {
+      return {
+        subId: parent.subId,
+        place: this.#options.parts?.destination(parent.subId),
+      };
+    }
     if (parent.kind === "list-item") {
       const owner = this.#instance(parent.list.instance);
       const list = owner?.lists[parent.list.list];
@@ -1007,9 +1025,10 @@ export class Renderer {
     for (const { path, node, index } of blueprint.guests) {
       const element = atPath(fragment, path);
       const { guests, onGuest } = this.#options;
+      const space = this.#options.guestSpace?.(subId);
       // The first paint has no authenticated transport. Keep the frame
       // inert until the live renderer takes ownership.
-      if (!guests || !onGuest || !(element instanceof HTMLElement)) {
+      if (!guests || !space || !onGuest || !(element instanceof HTMLElement)) {
         for (const { hole } of node.bindings) {
           if (hole !== undefined) holes.set(hole, []);
         }
@@ -1017,6 +1036,7 @@ export class Renderer {
       }
       const guest = bindGuest(
         guests,
+        space,
         element,
         node,
         templateKey.planHash,
@@ -1052,11 +1072,30 @@ export class Renderer {
       items: new Map<ListKey, Mounted>(),
     }));
     const describe: (() => void)[] = [];
-    const slots = blueprint.slots.map((path): Slot => ({
-      kind: "slot",
-      anchor: atPath(fragment, path),
-      drawing: false,
-    }));
+    const slots = blueprint.slots.map(({ path, member }): Slot => {
+      const anchor = atPath(fragment, path);
+      const parts = this.#options.parts;
+      if (member !== undefined && parts) {
+        let remove: (() => boolean) | undefined;
+        cleanups.push(() => remove?.());
+        holes.set(member, [{
+          node: anchor,
+          editingValue: false,
+          write(value) {
+            const focused = remove?.();
+            remove = parts.show(
+              anchor,
+              subId,
+              mounted.path.length,
+              value,
+              focused,
+            );
+            return true;
+          },
+        }]);
+      }
+      return { kind: "slot", anchor, drawing: false };
+    });
     for (
       const [bindingIndex, { path, eventType, handles, payload, review, guest }]
         of blueprint
@@ -1292,11 +1331,9 @@ export class Renderer {
         node: first,
         editingValue: false,
         write: (value: unknown): boolean => {
-          if (this.#page(mounted)) {
-            this.#options.onTitleChange?.(
-              typeof value === "string" && value ? value : undefined,
-            );
-          }
+          const title = typeof value === "string" && value ? value : undefined;
+          if (this.#page(mounted)) this.#options.onTitleChange?.(title);
+          else if (!mounted.owner) this.#options.parts?.title(subId, title);
           return true;
         },
       }]);
@@ -1326,12 +1363,12 @@ export class Renderer {
 
   #attach(
     { mounted, fragment }: Prepared,
-    { owner, slot, list }: Destination,
+    { owner, slot, list, place }: Destination,
     report: Report,
   ): boolean {
     if (!list) {
       const anchor = slot?.anchor ?? null;
-      const parent = anchor ? anchor.parentNode! : this.#root;
+      const parent = anchor ? anchor.parentNode! : place ?? this.#root;
       const nodes = Array.from(fragment.childNodes);
       try {
         parent.insertBefore(fragment, anchor);
@@ -1370,6 +1407,7 @@ export class Renderer {
       this.#instances.delete(mounted.instance);
     }
     if (this.#page(mounted)) this.#options.onTitleChange?.(undefined);
+    else if (!mounted.owner) this.#options.parts?.removing(mounted.subId);
     (mounted.owner?.children ?? this.#roots).delete(mounted);
     if (mounted.slot) {
       mounted.slot.child = undefined;
@@ -1676,6 +1714,10 @@ export class Renderer {
     if (this.#disposed || this.#applying || !this.#root.contains(element)) {
       return;
     }
+    // A surrounding element can run its own click handler. It cannot
+    // collect the part's key strokes or use a click inside as a press.
+    const insidePart = this.#options.parts?.crosses(event, element);
+    if (insidePart && (event.type !== "click" || reviewed)) return;
     if (event.type === "click") {
       const owns = ownsClick(element, event);
       if (reviewed && (!owns || element.localName === "label")) return;
@@ -1768,7 +1810,7 @@ export class Renderer {
     this.#pendingEdits.capture(gesture, element);
     this.#sentTexts.capture(gesture, event);
     if (
-      reviewed ? takeActivation(event) : event.isTrusted &&
+      reviewed ? takeActivation(event) : !insidePart && event.isTrusted &&
         ["click", "keydown", "keyup", "submit"].includes(event.type)
     ) {
       if (reviewed) this.#presses?.activated();

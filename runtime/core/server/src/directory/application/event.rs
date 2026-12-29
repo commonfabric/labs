@@ -8,24 +8,31 @@ use crate::session::DeliveryOrigin;
 use crate::{
     HostResult,
     auth::did,
-    connectors::{AGENTS, OutboxDispatcher, Registry, Service, note, note_refusal},
+    connectors::{
+        AGENTS, Charge, Counted, OutboxDispatcher, Rates, Registry, Service, note, note_refusal,
+    },
     describe::verb_role,
     directory::{
         CreationPolicy, SpaceId,
+        plan_files::may_fetch_source,
         routing::{NOBODY, Publication, RuleWriter},
         views::InstancePlan,
     },
     exec_core::{ExecSpaceCore, Retry},
     lifecycle::{now, statement},
     plans::verified::{SpacePlans, declared},
-    protocol::{Disposition, EventMessage, Outcome, ReasonClass, SettledState, Unsupported, call},
+    protocol::{
+        Disposition, EventMessage, Outcome, ReasonClass, SettledState, Unsupported,
+        call::{self, NotKept},
+    },
     queue::rejected,
 };
+use commonfabric_core_compiler::PlanLock;
 use commonfabric_core_exec::{
     Datum, Value,
-    client::{self, BrowserSession},
+    client,
     eval::{Evaluator, EventOrigin, event_fields},
-    outbox::{OutboxCheck, OutboxRequest, OutboxResponse, ResponseEvent},
+    outbox::{OutboxCheck, OutboxRequest, OutboxResponse, Recipient, ResponseEvent, page_request},
     roles::{self, SpaceRoles},
     runtime::{Change, Destination, Run, WritePolicy, apply_rows, setter_field},
     space_instance::{AdminError, PrincipalId, Role, SpaceInstance, following},
@@ -98,6 +105,48 @@ pub(super) enum Input<'a> {
 }
 
 type Prefix = BTreeMap<(RelationKey, [u8; 32]), Row>;
+
+/// A stored index lacks writes from this batch. An edit can also change
+/// which rows a filter selects by changing one of its inputs.
+fn edited_index(
+    mut edits: impl Iterator<Item = RelationId> + Clone,
+    seeks: &BTreeMap<(RelationId, SearchIndexId), Vec<u32>>,
+    mut filters: impl Iterator<Item = RelationId>,
+) -> bool {
+    filters.any(|input| edits.clone().any(|relation| relation == input))
+        || edits.any(|relation| seeks.keys().any(|&(r, _)| r == relation))
+}
+
+#[test]
+fn an_edit_of_a_looked_up_list_or_a_window_input_needs_a_full_read() {
+    let state = RelationId(1);
+    let notes = RelationId(2);
+    let people = RelationId(3);
+    let seeks = BTreeMap::from([
+        ((notes, SearchIndexId(1)), vec![0]),
+        ((people, SearchIndexId(1)), vec![1]),
+    ]);
+    assert!(!edited_index(
+        [state].into_iter(),
+        &seeks,
+        [notes].into_iter()
+    ));
+    assert!(edited_index(
+        [state].into_iter(),
+        &seeks,
+        [state].into_iter()
+    ));
+    assert!(edited_index(
+        [state, people].into_iter(),
+        &seeks,
+        std::iter::empty()
+    ));
+    assert!(!edited_index(
+        [notes].into_iter(),
+        &BTreeMap::new(),
+        std::iter::empty()
+    ));
+}
 
 pub(in crate::directory) struct Setter {
     pub(in crate::directory) relation: RelationId,
@@ -743,6 +792,7 @@ impl Live {
         for ((peer, message), reply) in calls.iter().zip(&mut replies) {
             self.application
                 .filter_receipt(self.core.store(), peer, message, reply)?;
+            self.name_lost_fields(peer, reply)?;
         }
         Ok((self, replies, changed))
     }
@@ -888,6 +938,7 @@ impl Live {
             };
             controls.lock().expect("branch controls").write(edits, None);
             let outcome = Outcome::Receipt(Box::new(call::Outcome {
+                not_kept: vec![],
                 observation: peer.verified.entry(Default::default()).map(Box::new),
                 generation: self.generation,
                 event: Some(message.client_event_id.clone()),
@@ -1327,6 +1378,7 @@ impl Live {
                         .then_some(writes)
                         .ok_or(ReasonClass::Budget)
                 });
+                let over_day = execution.over_day.get();
                 // A busy source or conflicting source cuts require a fresh
                 // evaluation. Leave the event ID available for retry.
                 let mut prepared = match prepared {
@@ -1349,7 +1401,7 @@ impl Live {
                             self.generation,
                             message,
                             Disposition::Refused {
-                                reason: call::Reason::new(class),
+                                reason: budget_reason(class, over_day),
                             },
                             false,
                         )),
@@ -1639,8 +1691,9 @@ impl Live {
                                 report.durable.batch,
                             )?;
                         }
-                        let Some((_, EventOutcome::Invocation { receipt, .. })) =
-                            std::mem::take(&mut report.outcomes).into_iter().last()
+                        let mut outcomes = std::mem::take(&mut report.outcomes);
+                        let Some((_, EventOutcome::Invocation { mut receipt, .. })) =
+                            outcomes.pop()
                         else {
                             return Err("Missing application receipt".into());
                         };
@@ -1653,6 +1706,13 @@ impl Live {
                         self.application.pending |= changed && queue.is_some();
                         let applied = matches!(receipt.disposition, Disposition::Committed { .. });
                         if applied {
+                            // The answer to a paired edit is read from the log,
+                            // which does not keep this notice (CALL-31).
+                            for (_, outcome) in &outcomes {
+                                if let EventOutcome::Invocation { receipt: edit, .. } = outcome {
+                                    receipt.not_kept.extend_from_slice(&edit.not_kept);
+                                }
+                            }
                             if let Some(flags) = session_columns
                                 && !flags.is_empty()
                             {
@@ -1756,6 +1816,7 @@ impl Live {
         }
         self.application
             .filter_receipt(self.core.store(), peer, message, &mut outcome)?;
+        self.name_lost_fields(peer, &mut outcome)?;
         if opened {
             self.open_reply(peer, &mut outcome);
         }
@@ -1839,6 +1900,47 @@ impl Live {
             client_event_id: edit.client_event_id,
             kind,
         }))
+    }
+
+    /// Names the fields whose value the event lost, for a session that may
+    /// fetch the source with these names now (LABEL-96). Any other session
+    /// learns only that a value is not kept (CALL-31).
+    fn name_lost_fields(&self, peer: &Peer, outcome: &mut Outcome) -> HostResult<()> {
+        let Outcome::Receipt(receipt) = outcome else {
+            return Ok(());
+        };
+        let mut locks = BTreeMap::new();
+        for lost in &mut receipt.not_kept {
+            let NotKept::Field {
+                plan,
+                relation,
+                field,
+                ..
+            } = *lost
+            else {
+                continue;
+            };
+            let lock =
+                match locks.entry(plan) {
+                    std::collections::btree_map::Entry::Occupied(e) => e.into_mut(),
+                    std::collections::btree_map::Entry::Vacant(e) => {
+                        let hash = PlanHash(plan);
+                        let bytes = if may_fetch_source(self, peer, hash) {
+                            self.core.store().read(|s| s.source_lock(hash))?
+                        } else {
+                            None
+                        };
+                        e.insert(bytes.and_then(|bytes| {
+                            PlanLock::parse(std::str::from_utf8(&bytes).ok()?).ok()
+                        }))
+                    }
+                };
+            let name = lock
+                .as_ref()
+                .and_then(|lock| layout::own_name(lock, RelationId(relation), FieldId(field)));
+            *lost = name.map_or(NotKept::Unnamed, |name| NotKept::Named(name.into()));
+        }
+        Ok(())
     }
 
     fn open_reply(&self, peer: &Peer, outcome: &mut Outcome) {
@@ -2628,6 +2730,8 @@ impl Execution<'_> {
             // Only the selected read supplies the gesture evidence and the
             // label of a rule's refusal, even when we cannot compare the two.
             let reference = Self {
+                over_rate: Default::default(),
+                over_day: Default::default(),
                 // Rebuild the same application for the independent full read.
                 applied: self.applied.as_ref().map(|_| Box::default()),
                 render_slice: Default::default(),
@@ -2750,9 +2854,8 @@ impl Execution<'_> {
         // the display admission checks even when the writer can share them.
         let reviewed =
             matches!(input, Input::Verb(..)) && plan.interface.reviewed_writers.contains(&handler);
-        // A template writer needs an admitted mount. A scalar contract
-        // can also have a separately approved named export. The admission
-        // route chooses the namespace even when the numeric IDs collide.
+        // A template writer needs an admitted mount. An exported verb with
+        // the same number cannot supply the control's evidence.
         if reviewed && installed.ui.is_none() && plan.template_actions(handler).next().is_some() {
             return Err(ReasonClass::Evidence);
         }
@@ -2811,6 +2914,21 @@ impl Execution<'_> {
                 super::cursor::handler(plan, handler, rows, unresolved)
             })
         };
+        // A review shares the handler's projection. A stored window can miss
+        // an edited row or use an old filter from a different relation.
+        let mut review_inputs = Vec::new();
+        let named = named.filter(|named| {
+            if share && let Some(edits) = prefix {
+                if named
+                    .window_relations()
+                    .any(|relation| edits.keys().any(|(key, _)| key.relation == relation))
+                {
+                    return false;
+                }
+                review_inputs.extend(named.window_inputs());
+            }
+            true
+        });
         let mut applied_action = None;
         let mut projection = if let Some(applied) = applied {
             let Input::Verb(peer, message, ..) = input else {
@@ -2830,19 +2948,31 @@ impl Execution<'_> {
                         .flat_map(super::cursor::Named::window_relations)
                         .collect();
                     live.projection_of(
-                        peer, instance, installed, share, named, &windows, None, false,
+                        peer, instance, installed, share, named, &windows, None, false, self.began,
                     )
                 }
                 None => {
                     let labels = &mut commonfabric_core_kernel::LabelDictionary::new();
-                    self.project_with(actor, peer, instance, installed, false, labels, named)
+                    let reader = match input {
+                        Input::Demand(reader, _) => reader.peer,
+                        _ => peer,
+                    };
+                    self.project_with(actor, reader, instance, installed, false, labels, named)
                 }
             }
             .ok_or(ReasonClass::NotFound)?
         };
         if let Some(rows) = prefix {
-            // An index does not have the rows that the edit writes.
-            if !full && !projection.seeks.is_empty() {
+            // Only the projection knows which stored fields supply the inputs.
+            let edited = rows.keys().map(|(key, _)| key.relation);
+            let filters = review_inputs.iter().filter_map(|input| {
+                projection
+                    .policy
+                    .inputs
+                    .get(input)
+                    .map(|field| field.relation)
+            });
+            if !full && edited_index(edited, &projection.seeks, filters) {
                 return self.prepare(
                     input, installed, instance, handler, event, registry, true, prefix,
                 );
@@ -2921,7 +3051,7 @@ impl Execution<'_> {
             mut borrowed,
             mut labels,
             positions,
-            mut classes,
+            classes,
             mut contextual,
             ..
         } = projection;
@@ -2941,20 +3071,8 @@ impl Execution<'_> {
             // `Self::service` gives the reason for a missing service, if the
             // handler makes the request at all.
             let service = registry.service(&effect.sink);
-            let confidentiality = service.map_or_else(Vec::new, |s| s.spec.ceiling.clone());
-            let ceiling = labels
-                .intern(commonfabric_core_kernel::Label {
-                    confidentiality,
-                    ..Default::default()
-                })
-                .map_err(|_| ReasonClass::Policy)?;
-            world.destinations.insert(
-                Destination::Effect(id),
-                WritePolicy {
-                    ceiling,
-                    integrity: None,
-                },
-            );
+            let recipient = service.map_or(Recipient::Service, |s| s.spec.recipient);
+            world.services.insert(id, recipient);
         }
         let (mut caller, display) = policy.session(&session, 0, &labels)?;
         if let Some(creator) = self.core.and_then(|core| {
@@ -4034,10 +4152,8 @@ impl Execution<'_> {
             {
                 return Err(ReasonClass::Unsupported(Unsupported::Call));
             }
-            // The call does not carry the evidence of the press that caused it.
-            if self.application.reviewed.contains(&(forwarded.hash, verb)) {
-                return Err(ReasonClass::Evidence);
-            }
+            // The receiver has no gesture. Its field policies apply to the
+            // writes it makes, including when the same verb can do nothing.
             lenders = self.lend(
                 actor,
                 (&forwarded.plan, handler),
@@ -4134,30 +4250,25 @@ impl Execution<'_> {
         }
         effects.basis = basis.into_values().collect();
         let plan = &installed.plan;
-        let writes = run
-            .changes
-            .iter()
-            .map(|e| labels.resolve(&e.label))
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(|_| ReasonClass::Policy)?;
         // The core merge callback admits only current writers. Senders
-        // can enter through the ordinary space writer alone.
-        if let Some(core) = self.core {
-            core.check_sender_commit(actor, Some(required), writes, |owner, label| {
-                client::BrowserPolicy {
-                    access: Default::default(),
-                    ..policy.clone()
-                }
-                .session(
-                    &BrowserSession {
-                        id: vec![],
-                        principal: did(&owner.0),
-                    },
-                    0,
-                    &labels,
-                )
-                .is_ok_and(|(_, display)| display.allows(label))
-            })?;
+        // can enter through the ordinary space writer alone. A page's request
+        // writes nothing here, so whoever may read the page can make it.
+        if let Some(core) = self.core
+            && !matches!(input, Input::Demand(..))
+        {
+            core.check_sender_commit(actor, Some(required))?;
+        }
+        // What each request discloses, with its nested values and what decided that
+        // it is made.
+        let mut disclosed = BTreeMap::new();
+        for (index, entry) in run.changes.iter().enumerate() {
+            if let Change::Enqueue(_, payload) = &entry.change {
+                let label =
+                    commonfabric_core_exec::outbox::native::disclosure(payload, &mut labels)
+                        .and_then(|label| labels.join_ids(&label, &entry.label).ok())
+                        .ok_or(ReasonClass::Policy)?;
+                disclosed.insert(index, label);
+            }
         }
         let staged_labels = std::cell::RefCell::new(Vec::new());
         // Numbers a label, also one that the space has not stored before, for
@@ -4184,10 +4295,11 @@ impl Execution<'_> {
             stage(labels.resolve(label).map_err(|_| ReasonClass::Policy)?)
         };
         let mut ordinals = BTreeMap::<EffectId, u64>::new();
+        let mut asked = BTreeMap::<Counted, u32>::new();
         let mut requests = Vec::new();
         let mut changed = std::collections::BTreeSet::new();
         let mut first_rows = false;
-        for entry in &run.changes {
+        for (index, entry) in run.changes.iter().enumerate() {
             match &entry.change {
                 Change::Create(key, _)
                 | Change::Remove(key)
@@ -4237,9 +4349,52 @@ impl Execution<'_> {
                     let effect = &plan.effects[id];
                     let service = self.service(registry, &effect.sink)?;
                     let sink = service.spec;
+                    // `Requests::reserve` counts the requests of a page.
+                    if !matches!(input, Input::Demand(..)) {
+                        // A replay has the store and the space, but no live core.
+                        let roles = SpaceRoles::new(self.store.members());
+                        let space = self.application.space_id;
+                        let payer = Charge {
+                            person: roles.payer(space, self.began.unwrap_or(actor)),
+                            space,
+                            unattended: self.unattended,
+                        };
+                        let now = event.admitted_at_ms as u64;
+                        let second = Counted::Service(sink.sink_id);
+                        let second = (second, sink.max_requests, Rates::service_end(now));
+                        let unattended = payer.unattended;
+                        let day = registry.daily(&sink.sink_id, unattended).map(|requests| {
+                            let day = Counted::Day { unattended };
+                            (day, requests, Rates::day_end(now))
+                        });
+                        // A rule waits until both limits admit it. No interval
+                        // can fit a single event larger than either limit.
+                        let mut exhausted = None;
+                        let mut fits = true;
+                        for (what, limit, end) in day.into_iter().chain([second]) {
+                            let asked = asked.entry(what).or_insert(0);
+                            *asked += 1;
+                            let sent = registry.rates().sent(what, payer.of(what), now);
+                            if sent.saturating_add(*asked) > limit {
+                                if let Counted::Day { .. } = what {
+                                    self.over_day.set(Some(limit));
+                                }
+                                exhausted = exhausted.max(Some(end));
+                                fits &= *asked <= limit;
+                            }
+                            effects.asked.insert((what, payer.of(what)), *asked);
+                        }
+                        if let Some(at) = exhausted {
+                            if fits {
+                                self.over_rate.set(Some(at));
+                            }
+                            return Err(ReasonClass::Budget);
+                        }
+                    }
                     let ordinal = ordinals.entry(*id).or_default();
                     requests.push(OutboxRequest {
                         sink_id: sink.sink_id,
+                        person: actor,
                         site: handler_site(instance, *id),
                         ordinal: *ordinal,
                         payload_bytes: if registry.is_harness(&sink.sink_id) {
@@ -4287,10 +4442,10 @@ impl Execution<'_> {
                                             Input::Verb(..) | Input::Issue(..) | Input::Call(_)
                                         ) =>
                                 {
-                                    commonfabric_core_exec::outbox::native::Request::public(
-                                        payload, &labels, false,
+                                    commonfabric_core_exec::outbox::native::Request::of_handler(
+                                        payload,
                                     )
-                                    .ok_or(ReasonClass::Policy)?
+                                    .ok_or(ReasonClass::Invalid)?
                                 }
                                 Value::Record(_) => {
                                     let Input::Demand(_, activation) = input else {
@@ -4331,16 +4486,19 @@ impl Execution<'_> {
                                     .ok_or(ReasonClass::Policy)
                             };
                             if !commonfabric_core_kernel::can_write(
-                                &portable(&payload.label)?,
+                                &portable(&disclosed[&index])?,
                                 &portable(bound)?,
                             ) {
                                 return Err(ReasonClass::Policy);
                             }
                             class(bound)?
                         } else {
-                            class(&payload.label)?
+                            // The label of a request says who may read it, and
+                            // the pattern stores nothing with it.
+                            let shape = labels.resolve(&disclosed[&index]);
+                            let shape = shape.map_err(|_| ReasonClass::Policy)?;
+                            stage(shape)?
                         },
-                        branch_label: class(&entry.label)?,
                         // Connectors compare this with the clock.
                         expires_at_ms: event
                             .admitted_at_ms
@@ -4563,6 +4721,7 @@ impl Execution<'_> {
             let what = lent::Lack::Own(missing);
             self.report_refused((instance, installed), (relation, field), what);
         };
+        let mut not_kept = vec![];
         for k in changed {
             let lender = match lenders.get(&k.relation) {
                 Some(Ok(lender)) => Some(lender),
@@ -4884,6 +5043,39 @@ impl Execution<'_> {
                     )?)
                 }
             };
+            // A caller learns of a dropped value only if this event wrote it
+            // and the caller may read it (CALL-31). The delivery of the outcome
+            // checks the row and adds the name. It does not have the label, so a
+            // value with a time limit is not reported: the time can pass before.
+            if let Input::Verb(peer, ..) = input {
+                let wrote = |field| {
+                    run.changes.iter().any(|entry| match &entry.change {
+                        Change::Set(row, f, _) => *row == k && *f == field,
+                        Change::Create(row, _) => *row == k,
+                        _ => false,
+                    })
+                };
+                let lost = layout.dropped(&stored).filter(|field| {
+                    if !wrote(*field) {
+                        return false;
+                    }
+                    let time = event.admitted_at_seconds();
+                    let clearance = crate::describe::clearance_at(actor, &classes, time);
+                    may_report_loss(
+                        world.field_labels.get(&(k.relation, *field)),
+                        row.fields.get(field),
+                        &labels,
+                        &clearance,
+                        |label| peer.verified.admits_label(label),
+                    )
+                });
+                not_kept.extend(lost.map(|field| NotKept::Field {
+                    plan: installed.hash.0,
+                    relation: k.relation.0,
+                    field: field.0,
+                    row: id,
+                }));
+            }
             let def = layout.fit(
                 known,
                 &mut stored,
@@ -4944,25 +5136,15 @@ impl Execution<'_> {
             }
             overlay.commit_decision = invocation(self.generation, m, disposition, true);
             overlay.commit_decision.record_observation(observation);
+            if let EventOutcome::Invocation { receipt, .. } = &mut overlay.commit_decision {
+                receipt.not_kept = not_kept;
+            }
         } else if let Input::Call(call) = input {
             overlay.commit_decision = calls::receipt(self.generation, call.key, disposition, true);
             overlay.commit_decision.record_observation(observation);
         }
         if installed.branch.is_some() {
             for request in requests.drain(..) {
-                let denied = |_| ReasonClass::Policy;
-                let left = classes
-                    .label(request.request_label)
-                    .ok_or(ReasonClass::Policy)?
-                    .clone();
-                let right = classes
-                    .label(request.branch_label)
-                    .ok_or(ReasonClass::Policy)?
-                    .clone();
-                let joined = classes.join(&left, &right).map_err(denied)?;
-                let label = classes
-                    .class_id(joined.class_id())
-                    .ok_or(ReasonClass::Policy)?;
                 overlay
                     .outbox
                     .push(commonfabric_core_store::sequencer::OutboxEntry {
@@ -4974,8 +5156,8 @@ impl Execution<'_> {
                         ),
                         sink: request.sink_id.to_vec(),
                         payload: request.payload_bytes,
-                        label,
-                        principal: actor.0,
+                        label: request.request_label,
+                        principal: request.person.0,
                         expires_at_ms: request.expires_at_ms,
                     });
             }
@@ -5045,8 +5227,11 @@ impl Response {
                     let [source] = origin.events.as_slice() else {
                         return Err("Ambiguous effect batch".into());
                     };
+                    // One firing can ask for several readers. Each response
+                    // belongs to the person on its request (EFFECT-23, EFFECT-28).
+                    let page = page_request(request.repeatable, target.owning_row.as_ref());
                     if !source.outcome.applied()
-                        || source.principal != request.principal.0
+                        || (!page && source.principal != request.principal.0)
                         || !source.target.starts_with(&target.instance)
                     {
                         return Err("Invalid effect origin".into());
@@ -5216,6 +5401,62 @@ impl Live {
     }
 }
 
+/// A public value can be written to a private field, or carry a label of
+/// its own. The caller must be able to read both to learn of the loss.
+fn may_report_loss(
+    declared: Option<&commonfabric_core_kernel::TimedLabel>,
+    value: Option<&Datum>,
+    labels: &commonfabric_core_kernel::LabelDictionary,
+    clearance: &commonfabric_core_kernel::Clearance,
+    admits: impl Fn(&commonfabric_core_kernel::Label) -> bool,
+) -> bool {
+    use commonfabric_core_kernel::{Atom, Label};
+    let (Some(declared), Some(value)) = (declared, value) else {
+        return false;
+    };
+    [declared, &value.label].into_iter().all(|label| {
+        labels.resolve(label).is_ok_and(|shape| {
+            let mut atoms = shape.confidentiality().iter().flatten();
+            shape.exchange_units().is_empty()
+                && !atoms.any(|atom| matches!(atom, Atom::Expires(_) | Atom::Ttl(_)))
+                && clearance.allows(shape)
+                && admits(&Label {
+                    confidentiality: shape.confidentiality().to_vec(),
+                    integrity: shape.integrity().to_vec(),
+                })
+        })
+    })
+}
+
+#[test]
+fn a_notice_of_a_dropped_value_checks_the_field_and_the_value() {
+    use commonfabric_core_kernel::{Atom, Clearance, Label, LabelDictionary, make_principal};
+    let mut labels = LabelDictionary::new();
+    let owner = Atom::User(did(&[1; 32]));
+    let private = labels
+        .intern(Label {
+            confidentiality: vec![vec![owner.clone()]],
+            ..Default::default()
+        })
+        .unwrap();
+    let public = labels.public();
+    let reports =
+        |facts: &[Atom], field, label: &commonfabric_core_kernel::TimedLabel, limited: bool| {
+            let clearance = Clearance::new(&make_principal(0, facts), &[], Default::default());
+            let text = Datum::new(Value::Text("typed".into()), label.clone());
+            may_report_loss(Some(field), Some(&text), &labels, &clearance, |shape| {
+                !limited || shape.confidentiality.is_empty()
+            })
+        };
+    let writer = [Atom::User(did(&[2; 32]))];
+    assert!(reports(&writer, &public, &public, false));
+    assert!(!reports(&writer, &private, &public, false));
+    assert!(!reports(&writer, &public, &private, false));
+    let owner = [owner];
+    assert!(reports(&owner, &private, &public, false));
+    assert!(!reports(&owner, &private, &public, true));
+}
+
 /// Resolves delayed inputs against the current instance, plan and clearance.
 fn delayed(
     reader: &mut binding::Reader,
@@ -5350,7 +5591,7 @@ impl Live {
                 };
                 let prepared = prepared.unwrap_or_else(|reason| {
                     // Nobody is shown this refusal, so the log has it. The
-                    // configuration names an exported verb by its own number.
+                    // log uses the verb number for an exported handler.
                     let name = match handler.exported_verb {
                         Some(verb) => format!("Verb {}", verb.0),
                         None => format!("Handler {}", rule.handler.0),
@@ -5624,14 +5865,19 @@ impl Live {
                 Some(installed) if reply.target.owning_row.is_some() => {
                     reply.finish_agent(&self, installed, lost)
                 }
-                Some(installed) => self.execution().run(
-                    Input::Response(&reply.result),
-                    installed,
-                    reply.target.instance,
-                    HandlerId(reply.target.handler),
-                    &reply.queued,
-                    registry,
-                ),
+                Some(installed) => {
+                    let mut execution = self.execution();
+                    execution.began = Some(person);
+                    execution.unattended = nobody;
+                    execution.run(
+                        Input::Response(&reply.result),
+                        installed,
+                        reply.target.instance,
+                        HandlerId(reply.target.handler),
+                        &reply.queued,
+                        registry,
+                    )
+                }
                 None => Err(ReasonClass::Policy),
             }
             .unwrap_or_else(|class| {
@@ -5712,6 +5958,18 @@ impl Live {
 fn review_failure(peer: &Peer, message: &EventMessage) -> ReasonClass {
     let deadline = crate::directory::gesture::deadline(peer, message);
     writer_refusal(true, deadline, now()).unwrap_or(ReasonClass::Evidence)
+}
+
+/// Why a handler was refused. `over_day` is the daily number of the space, if the
+/// handler asked for more paid requests than that (EFFECT-87).
+fn budget_reason(class: ReasonClass, over_day: Option<u32>) -> call::Reason {
+    match over_day.filter(|_| class == ReasonClass::Budget) {
+        Some(limit) => call::Reason::detailed(call::Detail::Limit {
+            limit: call::Limit::DailyCalls,
+            value: limit.into(),
+        }),
+        None => call::Reason::new(class),
+    }
 }
 
 fn invocation(
@@ -6301,6 +6559,20 @@ fn commit_batch(
     {
         reviews.remove(&crate::auth::hex(&id));
     }
+    if let Ok(batch) = &report
+        && !batch.outbox.is_empty()
+    {
+        let now = time as u64;
+        for (&(what, payer), &requests) in &effects.asked {
+            let end = match what {
+                Counted::Day { .. } => Rates::day_end(now),
+                Counted::Service(_) | Counted::Call(..) => Rates::service_end(now),
+            };
+            registry
+                .rates()
+                .add_stored(store, (what, payer), (now, end), requests);
+        }
+    }
     sequencing.finish_positions(&report, &written, &effects.positions);
     // Only the WAL guard confirms rollback. Retire the projections so a
     // retried event can commit before the next demand rebuilds them.
@@ -6469,7 +6741,7 @@ impl super::Worker {
             return Err(ReasonClass::ENDED.into());
         }
         let needed = required.max(Role::Writer);
-        let person = role(store.members(), actor, false);
+        let person = role(store.members(), actor);
         if person.is_none_or(|role| role < needed) {
             return Err(ReasonClass::missing_role(person, needed).into());
         }
@@ -6539,6 +6811,10 @@ impl super::Worker {
             applied: None,
             render_slice: Default::default(),
             used: Default::default(),
+            began: None,
+            unattended: false,
+            over_rate: Default::default(),
+            over_day: Default::default(),
             render_positions: None,
             member_asset: None,
             windows: None,
@@ -6580,7 +6856,7 @@ impl super::Worker {
                         generation,
                         &message,
                         Disposition::Refused {
-                            reason: call::Reason::new(class),
+                            reason: budget_reason(class, execution.over_day.get()),
                         },
                         false,
                     )),

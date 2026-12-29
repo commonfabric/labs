@@ -17,6 +17,8 @@ describe("add-topics-benchmarks", () => {
     mbps: 15,
     snapshot: { generated: "board-a" },
     browser: {
+      [key + "shellFirst"]: timing,
+      [key + "shellOpen"]: timing,
       [key + "cold"]: timing,
       [key + "openWarm"]: timing,
       [key + "reload"]: timing,
@@ -47,7 +49,7 @@ describe("add-topics-benchmarks", () => {
   describe("topicsBenches()", () => {
     it("throws when the record lacks a timing", () => {
       expect(() => topicsBenches({ ...record, browser: {} }, 4800))
-        .toThrow("Missing timing " + key + "cold");
+        .toThrow("Missing timing " + key + "shellFirst");
     });
   });
 
@@ -58,12 +60,12 @@ describe("add-topics-benchmarks", () => {
       const { metrics } = parseBenchmarkReport(
         addTopicsBenches(history.join(""), report(readable), 4800),
       );
-      expect(metrics.size).toBe(readable.length + 6);
+      expect(metrics.size).toBe(readable.length + 8);
       expect(
         metrics.get(
           "runtime/client/scripts/bench-demos.ts > " +
-            "topics page, board-a, 4800 topics, 28 ms, 15 Mbps/" +
-            "open the largest topic in the list",
+            "topics page/open the largest topic in the list " +
+            "(4800 topics like board-a, 28 ms round trip, 15 Mbit/s)",
         ),
       ).toEqual({
         min: 1e6,

@@ -384,11 +384,11 @@ export class RowSession {
   /**
    * Stops retry scheduling when the tab releases its connection. The server
    * still runs the events it was sent, so waiting events are sent first, as
-   * many as fit beside the last messages of `views` views. The rest is lost.
+   * many as fit beside the unsubscribe messages. The rest is lost.
    */
-  close(views = 1) {
+  close(subscriptions = 1) {
     try {
-      this.#flush(views);
+      this.#flush(subscriptions);
     } catch (error) {
       this.#report(error);
     }

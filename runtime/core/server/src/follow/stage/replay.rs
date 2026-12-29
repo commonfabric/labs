@@ -365,6 +365,8 @@ pub(super) fn restore(dir: &Shared, live: &mut Live, key: Key) -> HostResult<()>
             .reader()?
             .read(|s| Ok(s.image_positions()?.space_position + 1))?;
         live.publication_changed(true)?;
+        #[cfg(test)]
+        dir.following.compiler_changed.notify_waiters();
     }
     Ok(())
 }

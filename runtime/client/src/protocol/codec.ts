@@ -279,6 +279,13 @@ export function encodeMessage(message: RowMessage): Bytes {
         writer.u8(5);
         break;
       }
+      if (
+        message.reason === "refused" &&
+        (message.code === "not-supported" || message.code === "no-view")
+      ) {
+        writer.u8(message.code === "not-supported" ? 6 : 7);
+        break;
+      }
       if (message.reason === "refused" && message.code === "budget") {
         writer.u8(4);
         writer.u8(limits.indexOf(message.bound.limit));
@@ -330,6 +337,15 @@ export function encodeMessage(message: RowMessage): Bytes {
     extensions.push([2, field.finish()]);
   }
   if (message.kind === "subscribe") {
+    if (message.page) {
+      if (message.view !== 0) throw new TypeError("Page with a view number");
+      extensions.push([
+        11,
+        new TextEncoder().encode(
+          (message.page === "public" ? "\x00" : "\x01") + "[UI]",
+        ),
+      ]);
+    }
     if (message.once) extensions.push([3, Uint8Array.of(1)]);
     if (message.projection !== undefined) {
       const field = new FrameWriter("payload");
@@ -451,6 +467,7 @@ export function decodeMessage(bytes: Bytes): RowMessage | UnknownMessage {
     const refusals: { subId: number; requestId: number; code: "not-found" }[] =
       [];
     let generation: bigint | undefined;
+    let page: "public" | "private" | undefined;
     let once: boolean | undefined;
     let rows: boolean | undefined;
     let projection: number[] | undefined;
@@ -459,6 +476,17 @@ export function decodeMessage(bytes: Bytes): RowMessage | UnknownMessage {
     const route = reader.endMessage((tag, value) => {
       if (message.kind === "subscribe" && tag === 6) {
         branch = readBranch(value, branch);
+      }
+      if (message.kind === "subscribe" && tag === 11) {
+        if (
+          page || message.view !== 0 || value[0] > 1 ||
+          value.length !== 5 ||
+          value[1] !== 0x5b || value[2] !== 0x55 || value[3] !== 0x49 ||
+          value[4] !== 0x5d
+        ) {
+          throw new TypeError("Invalid page subscription");
+        }
+        page = value[0] === 0 ? "public" : "private";
       }
       if (message.kind === "subscribe" && tag === 9) {
         if (rows || value.length !== 1 || value[0] !== 1) {
@@ -527,6 +555,7 @@ export function decodeMessage(bytes: Bytes): RowMessage | UnknownMessage {
           ? { positions: { ...message.positions, generation } }
           : {}),
         ...(branch !== undefined && { branch }),
+        ...(page && { page }),
         ...(once ? { once } : {}),
         ...(rows ? { rows } : {}),
         ...(projection ? { projection } : {}),
@@ -782,14 +811,18 @@ function readMessage(
             bound: { limit, value },
           };
       }
-      if (reason === 5) {
+      if (reason === 5 || reason === 6 || reason === 7) {
         return {
           kind: "refusal",
           seq,
           subId,
           requestId,
           reason: "refused",
-          code: "unavailable",
+          code: reason === 5
+            ? "unavailable"
+            : reason === 6
+            ? "not-supported"
+            : "no-view",
         };
       }
       if (reason > 1) throw new TypeError("Invalid refusal reason");

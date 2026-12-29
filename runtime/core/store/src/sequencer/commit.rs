@@ -50,6 +50,35 @@ pub(super) enum PlaneApplication<'a, 'slot> {
 }
 
 impl PreparedBatch {
+    const LARGE: usize = 16 * 1024 * 1024;
+
+    fn changed_fields(&self) -> impl Iterator<Item = &crate::schema::Value> {
+        self.rows
+            .changes
+            .values()
+            .flat_map(|row| row.before.iter().chain(&row.after))
+            .flat_map(|row| row.fields.values())
+    }
+
+    fn large(&self) -> bool {
+        self.changed_fields()
+            .map(crate::schema::Value::decoded_bytes)
+            .fold(0usize, usize::saturating_add)
+            >= Self::LARGE
+    }
+
+    pub(super) fn prepare_counts(
+        &self,
+        store: &mut Store,
+        epoch: u64,
+        head: &SpacePositions,
+    ) -> Result<()> {
+        if self.large() {
+            store.widen_counts(self.changed_fields(), |db| verify_head(db, epoch, head))?;
+        }
+        Ok(())
+    }
+
     pub(super) fn text_records(&self) -> Result<Vec<PlaneRecord>> {
         self.text
             .iter()
@@ -148,12 +177,14 @@ impl PreparedBatch {
         }
         let mut inserts = BTreeMap::new();
         let read = change_index::NamedIndexes::load(writer.db())?;
+        let large = derive.is_some() && self.large();
         let mut prior_rows = Vec::with_capacity(self.rows.changes.len());
         for ((relation, id), RowChange { before, after }) in std::mem::take(&mut self.rows.changes)
         {
-            if before.is_some() && writer.get(relation, &id)? != before {
-                return Err(Error::Format("Durable row changed outside the sequencer"));
-            }
+            let checked = before
+                .as_ref()
+                .map(|row| writer.check_row(relation, &id, row))
+                .transpose()?;
             let schema = match self.rows.schemas.entry(relation) {
                 Entry::Occupied(entry) => entry.into_mut(),
                 Entry::Vacant(entry) => entry.insert(load_schema(writer.db(), relation)?),
@@ -171,14 +202,12 @@ impl PreparedBatch {
                 &self.rows.sender_origins,
             )?;
             prior_rows.push(prior);
-            match after {
-                Some(row) if new => {
-                    writer.insert_new(relation, &row, inserts.entry(relation).or_default())?
-                }
-                Some(row) => writer.upsert(relation, &row)?,
-                None => {
-                    writer.delete(relation, &id)?;
-                }
+            if let Some(checked) = checked {
+                checked.apply(after.as_ref())?;
+            } else if let Some(row) = after {
+                writer.insert_new(relation, &row, inserts.entry(relation).or_default())?;
+            } else {
+                writer.delete(relation, &id)?;
             }
             report.change_index_writes +=
                 change_index::write(writer, relation, &id, &old_keys, &new_keys, &self.positions)?;
@@ -214,7 +243,16 @@ impl PreparedBatch {
             return Err(Error::WalBudgetExceeded);
         }
         if let Some(derive) = derive {
+            // The WAL guard runs after a one-shot plane hook. Leave room
+            // for it even when many search sites index the same text.
+            // Distinct short words have both a posting and a statistics
+            // record each, so their projection gets a smaller budget.
+            const PROJECTED: usize = 4 * 1024 * 1024;
+            writer
+                .posting_budget
+                .set(Some(if large { 0 } else { PROJECTED }));
             derive.write_indexes(writer)?;
+            writer.posting_budget.set(None);
         } else {
             // No hook wrote the postings of the changed rows.
             unpublish_searches(writer, report.changed.iter().map(|&(key, _)| key))?;
