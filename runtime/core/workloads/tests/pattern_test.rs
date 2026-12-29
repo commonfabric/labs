@@ -1187,6 +1187,47 @@ export const loops = test("loops", t => {
 }
 
 #[test]
+fn a_handler_reads_a_mail_message_and_stores_its_parts() {
+    let main = r##"import {decode, type Default, handler, parseMail, pattern, type PatternState} from "@commonfabric/pattern-language";
+interface Letter { from: string; subject: string; text: string; sent?: Temporal.Instant; file?: Uint8Array; name: string }
+type State = { letters: Default<Letter[], []>; problems: Default<string, ""> };
+const receive = handler<{ raw: string }, State>(({ raw }, s) => {
+  const mail = parseMail(new TextEncoder().encode(raw));
+  const file = mail.attachments[0];
+  const sent = decode<Temporal.Instant>(mail.date ?? "");
+  s.letters.push({
+    from: mail.from[0]?.address ?? "",
+    subject: mail.subject ?? "",
+    text: mail.text ?? "",
+    sent: sent.status === "fulfilled" ? sent.value : undefined,
+    file: file?.content,
+    name: file?.filename ?? "",
+  });
+  s.problems = mail.problems.join(" ");
+});
+export const App = pattern((s: PatternState<State>) => ({
+  shown: s.letters.map((l) => `${l.from}|${l.subject}|${l.text}|${l.sent?.epochMilliseconds ?? 0}|${l.name}|${l.file?.length ?? 0}`).join(";"),
+  problems: s.problems,
+  receive: receive(s),
+}));"##;
+    let tests = r##"import {test} from "@commonfabric/pattern-language/test";
+import {App} from "./main.tsx";
+export const reads = test("reads", t => {
+  const ada = t.owner("Ada");
+  const app = App({});
+  return [
+    ada.sends(app.receive, { raw: "From: Ann <ann@example.com>\nSubject: =?utf-8?Q?Gr=C3=BC=C3=9Fe?=\nDate: 1 Jan 1970 00:00:01 +0000\nContent-Type: multipart/mixed; boundary=b\n\n--b\n\nHello\n--b\nContent-Type: application/pdf; name=a.pdf\nContent-Transfer-Encoding: base64\n\nJVBERg==\n--b--\n" }),
+    ada.sees(app.shown, "ann@example.com|Gr\u00fc\u00dfe|Hello|1000|a.pdf|4"),
+    ada.sees(app.problems, ""),
+    ada.sends(app.receive, { raw: "Subject\n\n" }),
+    ada.sees(app.problems, "A line among the headers is not a header."),
+  ];
+});"##;
+    let report = list_test(main, tests);
+    assert_eq!(report.kind, ResultKind::Passed, "{report}");
+}
+
+#[test]
 fn a_view_calls_a_generic_function_with_several_type_arguments() {
     let main = r##"import {type Default, handler, pattern, type PatternState, UI} from "@commonfabric/pattern-language";
 type State = { items: Default<{ name: string | null; count: number }[], []> };
