@@ -362,8 +362,10 @@ event. The workload does so once. The label records are already in memory, as on
 a server that has handled an earlier event of the space. The timing leaves out
 reading the rows from the store and writing the result to the disk.
 
-A run of 2026-12-29 on an Intel Xeon Platinum 8573C had these lowest times of
-300 samples:
+[A run of the workflow](https://github.com/commonfabric/labs/actions/runs/52429945123)
+on 2026-12-29 had these lowest times of 300 samples. It measured commit
+`b1859d9c88`, in a release build with Rust 1.100.1, on `ubuntu-32-core` with an
+Intel Xeon Platinum 8573C:
 
 | Different labels | Lowest time |
 | ---------------- | ----------- |
