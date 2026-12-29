@@ -67,7 +67,9 @@ request sent. `everyone` means that others can see what arrives or read it back
 later, as with every API that stores under the one account of the deployment. It
 receives only what everyone may read or what a release covers.
 
-The harness asks the kernel with `may_send` too. Plan 2 adds `Unknown` to its
+The harness asks the kernel with `may_send` too. Gateways are deployment
+services. Tool endpoints and native tools declare their recipients. Sites
+and the open web count as everyone. Plan 2 adds `Unknown` to its
 answers. With `Unknown`, nothing is sent until that space has answered.
 
 **The agent queue is the outbox** of the service `harness` of kind `agent`,
@@ -102,14 +104,6 @@ every host by then. _Tests:_ `workloads/search/`, and in `cf/tests/services.rs`
 a page that finds a row by its meaning; a private row is found by its reader
 alone. _A person notices:_ the search by meaning in Topics works.
 
-**5. The harness states services, not labels.** In `harness/`, the label
-`GatewayEntry::service` goes: a gateway is a `Service`. `destinations` in
-`cf-harness/src/configuration.rs` goes: the open web and sites are `Everyone`. A
-tool endpoint states its `recipient` and no `spaces`. `model_destination` in
-`loop/src/run.rs` and the test in `loop/src/calls.rs` call `may_send`. _Tests:_
-`loop/tests/`, `cf-harness/tests/audit.rs`: private notes reach the model and no
-web address, with the reason. +200 −500.
-
 **6. The caller limits the result, or does not.** Remove `ceiling` and
 `prompt_confidentiality` of a profile (`records/src/profile.rs`) and the
 narrowing in `worker.rs`. `session.open` and a request may state a limit; a
@@ -123,7 +117,7 @@ fits the target space (plan 2, change 2). _Tests:_ `cf-harness/tests/worker/`:
 only its person reads a summary of a private note in a shared list; with the
 limit "members of this space" the note is withheld and all members read the
 summary; the two-person test of plan 7, change 2. _A person notices:_ an agent
-can use private notes with no setup. +400 −900. Depends on 5, labs#11075, plan
+can use private notes with no setup. +400 −900. Depends on labs#11075, plan
 2, change 2, and plan 3, change 5, which puts the limit on what is stored.
 
 **7. The agent queue is the outbox.** Five steps:
@@ -186,7 +180,7 @@ and tool endpoints too.
   identifiers of its bindings so that pages keep their stored answers when
   `commonfabric/infra` switches the hosts to `services`. Only `services` supplies
   connectors. The field `sinks` goes with change 2c.
-- For 5 to 7, whoever runs a harness changes `configuration.json` and
+- For 6 and 7, whoever runs a harness changes `configuration.json` and
   `profiles.json`. Startup names the fields. A stored request with a grant can
   still be read. No deployed `HarnessRequests` instance should have requests;
   look before 7.

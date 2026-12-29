@@ -42,9 +42,7 @@ use crate::{
     inline::{Sent, SentProfiles},
     private,
     surfaces::HeldCaptures,
-    wiring::{
-        ConfiguredProviders, LabeledDestinations, NamedProfiles, SystemClock, order_providers,
-    },
+    wiring::{ConfiguredProviders, NamedProfiles, SystemClock, order_providers},
     worker::Lease,
 };
 
@@ -361,12 +359,10 @@ impl Service {
                 work: work.clone(),
                 home: kept.clone(),
                 scripts: home.skill_scripts()?,
-                destinations: configuration.destinations.clone(),
             }),
             gateways: gateways.clone(),
             profiles: profiles.clone(),
             surfaces: surfaces.clone(),
-            destinations: Arc::new(LabeledDestinations(configuration.destinations.clone())),
             notices: hub.clone(),
             clock: Arc::new(SystemClock),
             options,

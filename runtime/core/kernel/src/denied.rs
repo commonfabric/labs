@@ -56,6 +56,20 @@ pub enum Recipient {
     Everyone,
 }
 
+impl Recipient {
+    // SPEC-PENDING https://github.com/commonfabric/specs/pull/166
+    fn accepts(self, public: bool) -> bool {
+        self == Self::Service || public
+    }
+
+    /// Checks the recipient of data already delivered to the acting person.
+    /// A run can hold a value by handle outside the model's observation ceiling.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn may_send(self, delivered: &crate::Label) -> bool {
+        self.accepts(delivered.confidentiality.is_empty())
+    }
+}
+
 /// The answer of a check.
 #[derive(Debug, Eq, PartialEq)]
 #[must_use]
@@ -89,10 +103,9 @@ impl LabelDictionary {
     /// Decides whether a request of the person `asking` may carry the value to a
     /// service. The person must be allowed to read it. A service that others
     /// can read takes only labels without confidentiality restrictions.
-    // SPEC-PENDING https://github.com/commonfabric/specs/pull/166
     pub fn may_send(&mut self, asking: &Clearance, value: &TimedLabel, to: Recipient) -> Checked {
         let read = self.check_read(asking, value)?;
-        if to == Recipient::Everyone && read == Access::Allowed && !self.is_public(value) {
+        if read == Access::Allowed && !to.accepts(self.is_public(value)) {
             return Ok(refused(Check::Readers, value, None));
         }
         Ok(read)

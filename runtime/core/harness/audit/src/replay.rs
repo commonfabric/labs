@@ -174,7 +174,7 @@ impl Records {
         let mut records = Vec::new();
         for (i, event) in self.events.iter().enumerate() {
             require(
-                matches!(event.schema.revision, 3..=7)
+                matches!(event.schema.revision, 3..=8)
                     && event.session == snapshot.session
                     && event.position == i as u64
                     && (i == 0 || self.events[i - 1].time <= event.time)
@@ -715,9 +715,13 @@ impl Records {
             d.check == Check::Gate || d.reason.is_none() && d.warning.is_none(),
             "AUD-2: reason of another check",
         )?;
+        require(
+            (d.check == Check::Destination) == basis.recipient.is_some(),
+            "AGENT-56: inconsistent recipient",
+        )?;
         let roles: &[LabelRole] = match d.check {
             Check::Gate => &[LabelRole::Conversation],
-            Check::Destination => &[LabelRole::Conversation, LabelRole::Destination],
+            Check::Destination => &[LabelRole::Conversation],
             Check::Ceiling => &[LabelRole::Value, LabelRole::Ceiling],
         };
         for (i, label) in basis.labels.iter().enumerate() {
@@ -757,7 +761,8 @@ impl Records {
             Check::Destination => {
                 let sent = compared(d, LabelRole::Conversation)
                     .ok_or("AGENT-56: missing outgoing label")?;
-                compared(d, LabelRole::Destination).is_some_and(|dest| within(sent, dest))
+                let to = basis.recipient.ok_or("AGENT-56: missing recipient")?;
+                kernel::Recipient::from(to).may_send(&sent.0)
             }
             Check::Ceiling => {
                 let ceiling = compared(d, LabelRole::Ceiling).ok_or("AUD-21: missing ceiling")?;

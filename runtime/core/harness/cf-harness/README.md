@@ -27,7 +27,7 @@ providers
 | The profiles that callers sent (RUN-13)                       | `src/inline.rs`            |
 | The model sign-in and API keys                                | `src/sign_in.rs`           |
 | Notices on their way to follows (RUN-8)                       | `src/hub.rs`               |
-| Profiles, destinations, providers, and the clock              | `src/wiring.rs`            |
+| Profiles, providers, and the clock                            | `src/wiring.rs`            |
 | Defects and faults, with the feature `faults` alone           | `src/faults.rs`            |
 
 `cf-harness help` prints the commands.
@@ -75,7 +75,7 @@ The profile starts with these restrictions. Edit `profiles.json` to change them.
 
 | Field         | Starts as                                                                                      |
 | ------------- | ---------------------------------------------------------------------------------------------- |
-| `ceiling`     | The person of the `--fabric` entry, or public without one. The gateway's `service` is the same |
+| `ceiling`     | The person of the `--fabric` entry, or public without one.                                     |
 | `enforcement` | `enforce-strict`                                                                               |
 | `limits`      | 20 model requests, 40 tool calls, ten minutes, 1 MiB of output, three attempts at each request |
 | `loop_tools`  | `finish`                                                                                       |
@@ -87,17 +87,16 @@ The profile starts with these restrictions. Edit `profiles.json` to change them.
 The file holds that one object, as a profile's `providers` lists it. The command
 refuses an entry of any other kind, because the entry of a tool endpoint holds a
 secret. The issuer of the entry's first delegation link is the person the agent
-acts for. The command names them in the profile's `ceiling` and in the gateway's
-`service` label. The agent then works with what that person can read, and **what
-it reads goes to the gateway's model provider**. A label in the data that
-excludes the provider still holds.
+acts for. The command names them in the profile's `ceiling`. The agent then
+works with what that person can read, and **what it reads goes to the gateway's
+model provider**. A label in the data that excludes the provider still holds.
 
 A session under a public ceiling is shown nothing of a space that not everyone
 can read, and the provider refuses to open there. `cf-harness config person`
-names the person in both labels of files that exist, for the profile `main` or
-the one of `--profile`. It takes the person from the profile's Fabric entry and
-from the request queues that list the profile. `serve --requests` prints this
-command for each listed profile with a public ceiling.
+names the person in the ceiling of an existing profile, for the profile `main`
+or the one of `--profile`. It takes the person from the profile's Fabric entry
+and from the request queues that list the profile. `serve --requests` prints
+this command for each listed profile with a public ceiling.
 
 ## The harness's home
 
@@ -120,6 +119,17 @@ start otherwise.
 | `serve.sock.secret`         | The secret of the command `run`, made in the same way                              |
 | `serve.sock.lock`           | Which socket the last `serve` bound. The process that listens holds its lock       |
 
+A gateway is a service of the deployment. Each tool endpoint and native model
+tool declares a `recipient`. Use `"deployment"` only when the service alone
+receives the data and a later request cannot retrieve it. Use `"everyone"` when
+others can see or recover the data. The kernel checks sites and the open
+internet as sends to everyone, including values passed by handle.
+
+Remove `destinations` and gateway `service` from the configuration. Replace a
+native tool's `destination` and an endpoint's `spaces` with `recipient`. Stored
+endpoints without a recipient count as `everyone`. Audit exports that record
+destination labels with the binary that wrote them.
+
 A configuration:
 
 ```json
@@ -127,9 +137,6 @@ A configuration:
   "gateways": {},
   "surfaces": { "desktop": ["did:key:z6MkAda"] },
   "command_line": { "surface": "desktop", "subject": "did:key:z6MkAda" },
-  "destinations": {
-    "open_internet": { "confidentiality": [], "integrity": [] }
-  },
   "connections": {
     "standard_io": { "inline_profiles": true },
     "socket": {
@@ -585,10 +592,9 @@ files of at most 1 MiB each. The first component of each result path numbers the
 root from one.
 
 The index uses the agent's 32-byte seed file (raw or hex) outside the corpus.
-Configure the destination's label in the harness home. Use HTTPS with a DNS
-hostname or IPv4 address. An `open-internet` index requires every resolved
-address to be public. A `tool-endpoint` index also allows HTTP on `127.0.0.1`
-and `[::1]`. The index client refuses redirects.
+Use HTTPS with a DNS hostname or IPv4 address. An `open-internet` index requires
+every resolved address to be public. A `tool-endpoint` index also allows HTTP on
+`127.0.0.1` and `[::1]`. The index client refuses redirects.
 
 Source and feedback take a pattern handle from a search. To allow
 `record_pattern_feedback`, an external effect, add it to the index entry's tools
@@ -654,10 +660,9 @@ A profile with a sandbox also needs the store's content in `mounts`:
 }
 ```
 
-Give `configuration.json` a label for `destinations.open_internet`. A search
-sends its query to the registry, and an acquisition tells GitHub which skill it
-wants, so a session that has read anything above that label can do neither. It
-can still read the skills it has.
+A search sends its query to the registry, and an acquisition tells GitHub which
+skill it wants, so a session that has read private data can do neither. It can
+still read the skills it has.
 
 `acquired` names a store in the harness's home. Both entries and the mount carry
 the store's label, which the first use fixes. A sandbox sees the content of the

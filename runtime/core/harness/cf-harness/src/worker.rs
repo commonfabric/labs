@@ -106,8 +106,8 @@ const PREFIX: &str = "cf-request:";
 /// Said to the requester where the run may not see what the space governs.
 const PRIVATE_QUEUE: &str = "Your agent did not run. Not everyone can read this space, and your \
     agent's settings admit only what everyone can read. To let it work here, name yourself in \
-    the profile's `ceiling` and in the gateway's `service` label. The command `cf-harness config \
-    person` does both.";
+    the profile's `ceiling`. The command `cf-harness config \
+    person` names you.";
 
 // A request that states a limit of its own holds nothing above that limit
 // (`stock`). So only the profile can be the reason for these two.
@@ -1704,8 +1704,7 @@ pub(crate) fn serve(
                 eprintln!(
                     "cf-harness: the profile `{name}` admits only what everyone can read, so a \
                      request in a space that not everyone can read ends without a run. This \
-                     command names {} in the profile's `ceiling` and the gateway's `service` \
-                     label, so what they can read may go to the model provider:\n  cf-harness \
+                     command names {} in the profile's `ceiling`, so what they can read may go to the model provider:\n  cf-harness \
                      config person --profile {name}",
                     identity.1
                 );

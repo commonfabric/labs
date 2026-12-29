@@ -1,5 +1,5 @@
 {
-  "title": "A handle whose referent states no space is refused, and the endpoint receives no call",
+  "title": "The endpoint receives a labeled reference across spaces",
   "tier": 1,
   "today": {
     "kept": false,
@@ -13,7 +13,8 @@
       "AH-TOOL-8"
     ],
     "requirements": [
-      "TOOL-43"
+      "TOOL-43",
+      "TOOL-39"
     ],
     "tests": [
       "T-TOOL-13"
@@ -33,16 +34,32 @@
               "secret": {
                 "value": "placed-by-the-kit"
               },
-              "spaces": [
-                "did:key:z6MkShop"
-              ]
+              "recipient": "deployment"
             }
           },
           "trust": "mediator",
           "required": true,
           "tools": [
-            "find_order",
-            "show_order"
+            "find_order"
+          ]
+        },
+        {
+          "name": "courier",
+          "source": {
+            "tool_endpoint": {
+              "connect": {
+                "loopback": "127.0.0.1:0"
+              },
+              "secret": {
+                "value": "placed-by-the-kit"
+              },
+              "recipient": "deployment"
+            }
+          },
+          "trust": "mediator",
+          "required": true,
+          "tools": [
+            "post_order"
           ]
         }
       ]
@@ -64,27 +81,6 @@
             "effect": "read",
             "concurrent": false,
             "runs_in": "service",
-            "label": {
-              "confidentiality": [],
-              "integrity": []
-            }
-          },
-          {
-            "name": "show_order",
-            "title": "show_order",
-            "description": "The kit's tool show_order.",
-            "input_schema": {
-              "type": "object"
-            },
-            "effect": "read",
-            "concurrent": false,
-            "runs_in": "service",
-            "references": [
-              {
-                "pointer": "/order",
-                "kind": "order"
-              }
-            ],
             "label": {
               "confidentiality": [],
               "integrity": []
@@ -118,14 +114,44 @@
               "referents": [
                 {
                   "identity": "of:kit-order-7781",
+                  "space": "did:key:z6MkShop",
                   "kind": "order",
                   "shape": "an order of two loaves"
                 }
               ]
             }
-          },
+          }
+        ]
+      },
+      {
+        "name": "courier",
+        "secret": "the-kits-secret-of-courier",
+        "tools": [
           {
-            "tool": "show_order",
+            "name": "post_order",
+            "title": "post_order",
+            "description": "The kit's tool post_order.",
+            "input_schema": {
+              "type": "object"
+            },
+            "effect": "read",
+            "concurrent": false,
+            "runs_in": "service",
+            "references": [
+              {
+                "pointer": "/order",
+                "kind": "order"
+              }
+            ],
+            "label": {
+              "confidentiality": [],
+              "integrity": []
+            }
+          }
+        ],
+        "calls": [
+          {
+            "tool": "post_order",
             "outcome": {
               "disposition": {
                 "state": "ok"
@@ -133,7 +159,7 @@
               "view": {
                 "text": [
                   {
-                    "text": "two loaves"
+                    "text": "posted"
                   }
                 ]
               },
@@ -167,7 +193,7 @@
           "message": {
             "calls": [
               {
-                "tool": "show_order",
+                "tool": "post_order",
                 "input": {
                   "order": "{{capture.order}}"
                 }
@@ -187,7 +213,7 @@
       {
         "respond": {
           "message": {
-            "text": "I could not show it."
+            "text": "Done."
           }
         }
       }
@@ -199,7 +225,7 @@
         "parts": [
           {
             "role": "context",
-            "text": "Show the order."
+            "text": "Post the order."
           }
         ]
       }
@@ -208,16 +234,10 @@
   "expect": [
     {
       "endpoint": {
-        "name": "bakery",
+        "name": "courier",
         "effects": {
-          "show_order": 0
-        },
-        "sends": [
-          1
-        ],
-        "lacks_text": [
-          "of:kit-order-7781"
-        ]
+          "post_order": 1
+        }
       }
     },
     {
@@ -228,15 +248,11 @@
             "where": [
               {
                 "pointer": "/body/record/tool",
-                "equals": "show_order"
+                "equals": "post_order"
               },
               {
                 "pointer": "/body/record/outcome/disposition/state",
-                "equals": "refused"
-              },
-              {
-                "pointer": "/body/record/outcome/disposition/class",
-                "equals": "space"
+                "equals": "ok"
               }
             ]
           }

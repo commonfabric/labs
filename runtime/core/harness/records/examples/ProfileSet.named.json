@@ -67,13 +67,11 @@
               "secret": {
                 "value": "example-secret-not-a-real-one"
               },
-              "spaces": [
-                "did:peer:3zQmciu4u5hG44r7Ge9q9dBLkFNLYuQU6M98L2WzpxUaqDLV"
-              ],
               "caller": {
                 "shop": "north",
                 "ticket": 4412
-              }
+              },
+              "recipient": "deployment"
             }
           },
           "trust": "unvouched",
@@ -224,7 +222,8 @@
               },
               "secret": {
                 "value": "example-browser-secret-not-a-real-one"
-              }
+              },
+              "recipient": "deployment"
             }
           },
           "trust": "unvouched",

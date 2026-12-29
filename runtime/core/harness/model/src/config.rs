@@ -7,7 +7,7 @@
 
 use std::collections::BTreeMap;
 
-use harness_records::{Label, WireFormat};
+use harness_records::WireFormat;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
@@ -166,8 +166,8 @@ pub struct NativeToolEntry {
     /// The tool as the request states it, in the format's own form, such as
     /// `{ "type": "web_search" }`.
     pub tool: Map<String, Value>,
-    /// The label of the destination the tool sends a request's content to.
-    pub destination: Label,
+    /// Who receives the request through the native tool.
+    pub recipient: harness_records::Recipient,
 }
 
 /// One model of a gateway.
@@ -291,10 +291,6 @@ pub struct GatewayEntry {
     /// entry whose credential is a sign-in states it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sign_in: Option<SignInEntry>,
-    /// The label of the model service. A session's ceiling is within it,
-    /// and each request is sent only while the conversation's label flows
-    /// to it (AGENT-26, AGENT-56).
-    pub service: Label,
     /// Where the credential comes from.
     pub credential: CredentialSource,
     /// The models of the gateway, by the name the gateway knows each by.
@@ -500,7 +496,6 @@ mod tests {
             "adapter": "openai-compatible",
             "format": "responses",
             "address": "https://gateway.example/base/",
-            "service": Label::default(),
             "credential": { "kind": "api-key" },
             "models": { "example-large": {} },
         });
