@@ -54,7 +54,7 @@ const host = new RowClientHost({
   core: bindWasmCore(wasm.instance.exports),
   codec: browserCoreCodec,
   // The transport below does not expose the welcome of its session.
-  mountReuse: true,
+  mountReuse: transport.welcome?.offers?.includes("mount-reuse"),
   transport: {
     listen: (listener) => transport.listen(listener),
     close: () => transport.close(),

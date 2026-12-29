@@ -1326,7 +1326,7 @@ impl Live {
 
         // From here on the event passes the checks of a direct call.
         let handler = receiver.export.handler;
-        let required = verb_role(provider.plan.executable(), handler);
+        let required = verb_role(provider.plan.executable(), handler).unwrap_or(Role::Reader);
         let maker = delivery.maker();
         let session = maker.as_deref().filter(|_| call.limited);
         if call.limited && session.is_none() {
@@ -1536,8 +1536,8 @@ impl Live {
             others.extend(self.stage_notice(&queued, target, id, &mut overlay, &mut effects)?);
         }
         let person = (actor, maker.as_deref());
-        let mut issues =
-            self.stage_issues(&queued, person, call.instance, &installed, &mut overlay)?;
+        let mut issues = causes_rules(&overlay, &requests, &effects)
+            && self.stage_issues(&queued, person, call.instance, &installed, &mut overlay)?;
         for (target, plan) in effects.others() {
             if *target != call.instance {
                 issues |= self.stage_issues(&queued, person, *target, plan, &mut overlay)?;

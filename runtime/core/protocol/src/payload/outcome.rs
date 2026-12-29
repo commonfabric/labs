@@ -265,7 +265,8 @@ impl Response {
     }
 }
 
-fn write_reason(w: &mut Writer, reason: &Reason) -> Result<()> {
+/// Writes the reason carried by a reply or a browser render command.
+pub fn write_reason(w: &mut Writer, reason: &Reason) -> Result<()> {
     w.byte(reason.class().code())?;
     let mut d = Writer::payload();
     match reason.class() {

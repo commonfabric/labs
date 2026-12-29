@@ -748,7 +748,12 @@ impl Verified {
     }
 
     pub(crate) fn permits(&self, lineage: LineageId, verb: &str) -> bool {
-        self.cap().can_write()
+        self.permits_role(lineage, verb, Role::Writer)
+    }
+
+    /// Checks the verb and its minimum role against this delegation.
+    pub(crate) fn permits_role(&self, lineage: LineageId, verb: &str, required: Role) -> bool {
+        self.cap() >= required
             && self
                 .authority
                 .scope
@@ -919,7 +924,7 @@ impl Verified {
             return Err(ReasonClass::Evidence);
         }
         let access = self.role(space, members).ok_or(ReasonClass::NotFound)?;
-        let required = event.requires.max(Role::Writer);
+        let required = event.requires;
         let person = role(self.access_principal(), members);
         if person.is_none_or(|role| role < required) {
             return Err(ReasonClass::missing_role(person, required));
