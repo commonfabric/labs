@@ -143,10 +143,13 @@ impl Page {
                 session: vec![SessionResult {
                     event: event.id,
                     plan: event.plan,
-                    values: vec![(
-                        slot,
-                        views::Field::pack(&plan, ty, &empty, &labels).unwrap(),
-                    )],
+                    changes: commonfabric_core_exec::client::TabChanges {
+                        fields: Some(vec![(
+                            slot,
+                            views::Field::pack(&plan, ty, &empty, &labels).unwrap(),
+                        )]),
+                        ..Default::default()
+                    },
                 }],
                 window: None,
                 subscription: 1,

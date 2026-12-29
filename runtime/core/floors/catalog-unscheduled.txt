@@ -155,3 +155,8 @@ T-TOOL-18
 
 # Who has a value that somebody stored in a private place.
 T-LABEL-46
+
+# Connection and compatibility: connecting again, and answers the client does
+# not know (CONN-27, CONN-28).
+T-CONN-18
+T-CONN-19
