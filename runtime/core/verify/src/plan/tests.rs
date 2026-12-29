@@ -7511,12 +7511,8 @@ fn a_stored_plan_verifies_with_attributes_that_a_new_plan_may_not_set() {
     for (tag, bound, new) in [
         ("cf-link-preview", &["url"][..], false),
         ("cf-link-preview", &[][..], false),
-        (
-            "cf-cfc-authorship",
-            &["value", "author", "avatar"][..],
-            false,
-        ),
-        ("cf-cfc-authorship", &["value", "author"][..], true),
+        ("cf-author", &["value", "author"][..], false),
+        ("cf-author", &["value"][..], true),
     ] {
         let mut plan = plan_with_constants(&[], |_| TemplateNode::Component {
             component: tag.into(),
@@ -7543,6 +7539,10 @@ fn a_stored_plan_verifies_with_attributes_that_a_new_plan_may_not_set() {
                     sink,
                 },
             );
+        }
+        if tag == "cf-author" && bound.contains(&"author") {
+            assert!(verify_plan(&plan).is_err());
+            continue;
         }
         let stored = verify_plan(&plan).unwrap();
         assert_eq!(stored.admit_new().is_ok(), new, "{tag} {bound:?}");

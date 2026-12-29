@@ -4359,8 +4359,15 @@ mod tests {
 
     /// The delivery of a part that shows one row with the number `shown`.
     fn part(shown: i64, end: u64) -> std::sync::Arc<views::Changes> {
-        use crate::browser_fixture as fixture;
+        attributed_part(shown, end, vec![])
+    }
 
+    fn attributed_part(
+        shown: i64,
+        end: u64,
+        integrity: Vec<commonfabric_core_kernel::IntegrityAtom>,
+    ) -> std::sync::Arc<views::Changes> {
+        use crate::browser_fixture as fixture;
         let mut output = views::Output::default();
         output.rows.push(views::Row {
             id: Id::from_bytes([3; 32]),
@@ -4374,7 +4381,10 @@ mod tests {
                     wrapped: false,
                     reason: None,
                     value: Some(commonfabric_core_store::schema::Value::Int(shown)),
-                    labels: vec![Default::default()],
+                    labels: vec![commonfabric_core_kernel::Label {
+                        integrity,
+                        ..Default::default()
+                    }],
                     references: Default::default(),
                 },
             )]
@@ -4412,6 +4422,58 @@ mod tests {
         let drawn = core.trees.windows_of(1).drawn();
         let computed = drawn.filter(|part| !before.iter().any(|old| Rc::ptr_eq(old, part)));
         (batch.children, computed.count())
+    }
+
+    #[test]
+    fn the_browser_draws_only_the_author_of_the_confirmed_value() {
+        use crate::browser_fixture as fixture;
+        use commonfabric_core_kernel::IntegrityAtom;
+        let mut child = part_plan(7);
+        let template = child.templates.get_mut(&TemplateId(0)).unwrap();
+        let hole = HoleId(0);
+        template.holes.get_mut(&hole).unwrap().sink = SinkClass::ComponentProperty {
+            property: "value".into(),
+        };
+        let TemplateNode::Element { children, .. } = &mut template.root else {
+            unreachable!()
+        };
+        children[0] = TemplateNode::Component {
+            component: "cf-author".into(),
+            properties: [("value".into(), Attribute::Hole { hole })].into(),
+            events: Default::default(),
+            children: vec![],
+        };
+        commonfabric_core_verify::verify_plan(&child).unwrap();
+        let mut page = fixture::fixture();
+        fixture::scan_template(&mut page, fixture::REL, fixture::ROW);
+        embed(&mut page, &child, 1);
+        let (mut core, mut policy) = page_with(&page, &[&child], vec![mount(&child, 1000)]);
+        core.tick_composed(1000.).unwrap();
+        let direct = IntegrityAtom::AuthoredBy {
+            sender: "reader".into(),
+            message_id: None,
+        };
+        let agent = |name: &str| IntegrityAtom::AuthoredFor {
+            principal: name.into(),
+            delegate: "delegate".into(),
+        };
+        for (claim, expected) in [
+            (agent("reader"), "Your agent"),
+            (direct, "You"),
+            (agent("Ben"), "Ben's agent"),
+        ] {
+            policy.mounts.as_mut().unwrap()[0].changes = attributed_part(10, 1000, vec![claim]);
+            let (commands, _) = paint(&mut core, &policy, 2000.);
+            let byline = commands.iter().any(|command| {
+                let render::Command::Render(Change::SetHole { value, .. }) = command else {
+                    return false;
+                };
+                matches!(&*value.value, Value::Text(name) if name.index_key() == expected.as_bytes())
+            });
+            assert!(byline, "{commands:?}");
+            let (again, _) = paint(&mut core, &policy, 2000.);
+            assert!(again.is_empty(), "{again:?}");
+        }
     }
 
     #[test]

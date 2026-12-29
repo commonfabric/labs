@@ -20,6 +20,10 @@ impl<'a> Lower<'a, '_> {
             matches!(shape.kind.index_key(), b"record" | b"literal" | b"union")
                 || shape.fields.iter().any(named)
         }
+        // This property receives the author's name, even for a record binding.
+        if (component, property) == ("cf-author", "value") {
+            return Ok(None);
+        }
         let shape = self.value_shape(f, ty, "".into(), false)?;
         // The engine's release check reads the text of Markdown, so the engine
         // itself delivers an enum there as the name of its case.

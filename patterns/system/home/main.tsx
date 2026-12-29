@@ -7,9 +7,21 @@ import {
   isUnavailable,
   pattern,
   type PatternState,
+  TITLE,
   UI,
 } from "@commonfabric/pattern-language";
 
+import {
+  ask,
+  dismiss,
+  dismissAsker,
+  homeTitle,
+  pendingQuestion,
+  type Questions,
+  questionsView,
+  questionTitle,
+  withdraw,
+} from "./asks.tsx";
 import { forgetPiece, savePiece, selectPiece } from "./saved-pieces.ts";
 import { InboxNotice, NoteCard, SpaceDetails, TaskCard } from "./cards.tsx";
 import {
@@ -20,6 +32,7 @@ import {
   addProfile,
   addSpace,
   adoptSpace,
+  agentRuns,
   announceAgent,
   changeMembership,
   chooseProfile,
@@ -32,7 +45,7 @@ import {
   editTitle,
   filterKind,
   filterMembership,
-  type HomeInput,
+  type HomeInput as DirectoryInput,
   join,
   leave,
   matches,
@@ -65,8 +78,16 @@ import {
   unblockSender,
 } from "./inbox.ts";
 
+interface HomeInput extends DirectoryInput, Questions {}
+
 /** The owner sees the manager. Other viewers receive only an unavailable message. */
 export const Home = pattern((state: PatternState<HomeInput>, { viewer }) => {
+  const dismissOne = dismiss(state);
+  const dismissAll = dismissAsker(state);
+  const pending = state.questions.filter((row) =>
+    viewer === state.owner && pendingQuestion(row)
+  );
+  const newest = pending.slice(-20).toReversed();
   const choose = selectTab(state);
   const add = addSpace(state);
   const open = openSpace(state);
@@ -113,6 +134,10 @@ export const Home = pattern((state: PatternState<HomeInput>, { viewer }) => {
     ? state.defaultProfile
     : state.profiles.find((row) => !row.retired);
   return {
+    [TITLE]: viewer === state.owner ? homeTitle(pending) : undefined,
+    ask: ask(state),
+    withdraw: withdraw(state),
+    asks: questionsView(pending),
     profile: viewer === state.owner ? chosen?.target : undefined,
     profiles: state.profiles.filter(() => viewer === state.owner).map((
       row,
@@ -155,18 +180,7 @@ export const Home = pattern((state: PatternState<HomeInput>, { viewer }) => {
       (r) => ({ queue: r.queue, requestId: r.requestId, space: r.space }),
     ),
     // Ended requests stay here until their requester removes them.
-    agentRuns: state.runs.map((r) => ({
-      queue: r.queue,
-      requestId: r.title,
-      space: r.space,
-      status: r.status === "Completed"
-        ? "completed"
-        : r.status === "Canceled"
-        ? "canceled"
-        : r.status === "In progress"
-        ? "claimed"
-        : "pending",
-    })),
+    agentRuns: agentRuns(state.runs),
     startSpaceAct: startSpaceAct(state),
     acknowledgeSpaceAct: acknowledgeSpaceAct(state),
     pendingSpaceActs: state.spaceActs.filter((row) =>
@@ -243,6 +257,55 @@ export const Home = pattern((state: PatternState<HomeInput>, { viewer }) => {
                 ))}
               </cf-badge>
             </header>
+            {pending.length > 0 && (
+              <section aria-label="Questions" style="padding:0 24px 18px">
+                <h2 aria-label="Pending questions" role="heading">
+                  Questions ({pending.length})
+                </h2>
+                {newest.map((row) => {
+                  const title = questionTitle(row);
+                  const first = newest.find((other) =>
+                    other.asker === row.asker
+                  ) === row;
+                  return (
+                    <article style="padding:14px 0;border-top:1px solid #dae6e4">
+                      <cf-author
+                        role="note"
+                        aria-label="Asked by"
+                        $value={row.why}
+                      />{" "}
+                      asks
+                      <p
+                        role="note"
+                        aria-label="Reason"
+                        style="white-space:pre-wrap"
+                      >
+                        {row.why}
+                      </p>
+                      <cf-hstack gap="3" wrap>
+                        <strong>{title}</strong>
+                        <a href={row.shows}>Open to decide</a>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            dismissOne({ question: row })}
+                        >
+                          Dismiss
+                        </button>
+                        {first && (
+                          <button
+                            type="button"
+                            onClick={() => dismissAll({ question: row })}
+                          >
+                            Dismiss all from this asker
+                          </button>
+                        )}
+                      </cf-hstack>
+                    </article>
+                  );
+                })}
+              </section>
+            )}
             {state.refusals.map((entry) => <InboxNotice entry={entry} />)}
             <cf-tabs value="spaces" style="display:block">
               <cf-tab-list

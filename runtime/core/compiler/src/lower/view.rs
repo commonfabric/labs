@@ -763,6 +763,7 @@ impl<'a> Lower<'a, '_> {
                 .or_else(|| row_column(frame?, value))
         };
         let same = |a, b| a == b || column(a).is_some_and(|v| column(b) == Some(v));
+        let shown = (!p.disclosures.is_empty()).then(|| root.shown_holes());
         let members: Set<_> = root
             .sites()
             .into_iter()
@@ -791,13 +792,16 @@ impl<'a> Lower<'a, '_> {
                             let (&id, hole) = p
                                 .holes
                                 .iter()
-                                .filter(|(_, hole)| {
-                                    !matches!(
-                                        hole.sink,
-                                        SinkClass::InsideLink
-                                            | SinkClass::OutsideLink
-                                            | SinkClass::Title
-                                    ) && same(p.values[hole.field.0 as usize].1.id, *value)
+                                .filter(|(id, hole)| {
+                                    (members.contains(*id)
+                                        || shown.as_ref().is_some_and(|set| set.contains(*id)))
+                                        && !matches!(
+                                            hole.sink,
+                                            SinkClass::InsideLink
+                                                | SinkClass::OutsideLink
+                                                | SinkClass::Title
+                                        )
+                                        && same(p.values[hole.field.0 as usize].1.id, *value)
                                 })
                                 .min_by_key(|(id, _)| members.contains(id))
                                 .ok_or_else(|| {
@@ -1833,8 +1837,13 @@ impl<'a> Lower<'a, '_> {
             };
             let key = id.name.as_str();
             let key = match key {
-                "$value" if tag == "cf-code-editor" || tag.starts_with("cf-cfc-") => "value",
-                "$author" | "$terms" | "$policy" | "$output" => &key[1..],
+                "$value"
+                    if matches!(tag, "cf-author" | "cf-code-editor")
+                        || tag.starts_with("cf-cfc-") =>
+                {
+                    "value"
+                }
+                "$terms" | "$policy" | "$output" => &key[1..],
                 "$cell" | "$profile" | "$messages" | "$previewMessage" => &key[1..],
                 "className" => "class",
                 "strokeWidth" => "stroke-width",

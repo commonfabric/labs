@@ -3318,6 +3318,44 @@ export const Page = pattern((s:PatternState<State>)=>({
 }));
 "#;
 
+#[tokio::test]
+async fn a_question_reference_requires_both_title_and_done_at_the_call() {
+    use commonfabric_core_protocol::argument::Argument;
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let mut owner = server.connect(1).await;
+    let space = space_for_root(&mut owner).await;
+    let questions = OFFERS_A_CARD.replace(
+        "type Card = {title:string}",
+        "type Card = {title:string;done:boolean}",
+    );
+    let lock = save_as(&mut owner, space, &questions, 11, true).await;
+    let target = instance(&mut owner, space, &lock, 12, &[]).await;
+    let card = save_as(&mut owner, space, CARD, 13, false).await;
+    let card = instance(&mut owner, space, &card, 14, &[("title", text("A card"))]).await;
+    let args = vec![("card", Argument::Handle(card.1))];
+    let reply = super::part_lookups::verb_reply(&mut owner, target, "add", 15, args).await;
+    assert!(
+        matches!(
+            reply.outcomes[0].kind,
+            Outcome::Refused { .. } | Outcome::Rejected { .. }
+        ),
+        "{reply:?}"
+    );
+    let complete = CARD.replace("title:s.title,", "title:s.title, done:false,");
+    let card = save_as(&mut owner, space, &complete, 16, false).await;
+    let card = instance(&mut owner, space, &card, 17, &[("title", text("A card"))]).await;
+    super::part_lookups::call(
+        &mut owner,
+        target,
+        "add",
+        18,
+        vec![("card", Argument::Handle(card.1))],
+    )
+    .await;
+    server.stop().await;
+}
+
 /// A session finds an instance through the main page as it finds a text there.
 #[tokio::test]
 async fn a_program_reads_an_instance_that_the_main_page_offers() {

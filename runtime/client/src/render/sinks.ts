@@ -192,11 +192,7 @@ const componentProperties = new Map<string, readonly string[]>([
   ["cf-button", "color disabled name outline size type variant".split(" ")],
   ["cf-card", "clickable".split(" ")],
   ["cf-cell-link", "cell label link spaceName static".split(" ")],
-  [
-    "cf-cfc-authorship",
-    "allowLiteralText author authorName badgePlacement requiredTextIntegrity value verifyTextIntegrity"
-      .split(" "),
-  ],
+  ["cf-author", ["value"]],
   ["cf-cfc-label", "atom kind text value variant".split(" ")],
   ["cf-cfc-render-boundary", "maxConfidentiality value".split(" ")],
   ["cf-checkbox", "checked disabled indeterminate".split(" ")],

@@ -130,7 +130,7 @@ function declarations(ts: typeof TS) {
     "cf-tab-list",
     "cf-tab",
     "cf-tab-panel",
-    "cf-cfc-authorship",
+    "cf-author",
     "cf-cfc-label",
     "cf-custody-answer",
     "cf-empty-state",
@@ -340,20 +340,9 @@ describe("T-LANG-20", () => {
           "data-authorship-card": "?string",
         },
       },
-      "cf-cfc-authorship": {
-        "element": "CFCFCAuthorship",
-        "attributes": {
-          "$author": "?CfcBinding",
-          "$value": "CfcBinding",
-          "data-authorship-surface": "?string",
-          "data-badge-placement": '?"start" | "end"',
-          "allowLiteralText": "?boolean",
-          "author": "?CfcBinding",
-          "authorName": "?string",
-          "badgePlacement": '?"start" | "end"',
-          "requiredTextIntegrity": "?AuthorshipClaim",
-          "verifyTextIntegrity": "?boolean",
-        },
+      "cf-author": {
+        "element": "CFAuthor",
+        "attributes": { "$value": "CfcBinding" },
       },
       "cf-cfc-label": {
         "element": "CFCFCLabel",
@@ -481,7 +470,7 @@ describe("T-LANG-20", () => {
       "cf-avatar": "CFAvatar",
       "cf-badge": "CFBadge",
       "cf-card": "CFCard",
-      "cf-cfc-authorship": "CFCFCAuthorship",
+      "cf-author": "CFAuthor",
       "cf-cfc-label": "CFCFCLabel",
       "cf-code-editor": "CFCodeEditor",
       "cf-custody-answer": "CFCustodyAnswer",
@@ -522,7 +511,6 @@ const boundAlone = ["cf-code-editor"];
  * verifier no longer admits it.
  */
 const undrawn = [
-  "cf-cfc-authorship",
   "cf-cfc-label",
   "cf-cfc-render-boundary",
   "cf-custody-answer",

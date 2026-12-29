@@ -1364,11 +1364,7 @@ impl Schema<'_> {
             b"cf-custody-answer" => {
                 ["terms", "policy", "output"].into_iter().all(bound) && children.is_empty()
             }
-            b"cf-cfc-authorship" => {
-                bound("value")
-                    && bound("author")
-                    && (attr("requiredTextIntegrity").is_none() || bound("requiredTextIntegrity"))
-            }
+            b"cf-author" => bound("value") && children.is_empty(),
             b"cf-cfc-render-boundary" => {
                 self.public_children(template, children)?;
                 matches!(attr("maxConfidentiality").and_then(constant), Some(Constant::Value{value:Literal::Array{elements},..}) if elements.is_empty())
@@ -1388,19 +1384,7 @@ impl Schema<'_> {
                     b"value" | b"kind" | b"atom" | b"variant" | b"text" | b"data-cfc-label-surface",
                 ) | (b"cf-custody-answer", b"terms" | b"policy" | b"output")
                     | (b"cf-cfc-render-boundary", b"maxConfidentiality" | b"value")
-                    | (
-                        b"cf-cfc-authorship",
-                        b"value"
-                            | b"author"
-                            | b"avatar"
-                            | b"authorName"
-                            | b"badgePlacement"
-                            | b"data-badge-placement"
-                            | b"data-authorship-surface"
-                            | b"verifyTextIntegrity"
-                            | b"allowLiteralText"
-                            | b"requiredTextIntegrity",
-                    )
+                    | (b"cf-author", b"value")
             );
             require(allowed, InvalidTemplate)?;
         }
@@ -1804,7 +1788,7 @@ impl Schema<'_> {
                 let editor = self.editor(node);
                 let cfc = [
                     b"cf-cfc-label".as_slice(),
-                    b"cf-cfc-authorship",
+                    b"cf-author",
                     b"cf-cfc-render-boundary",
                     b"cf-custody-answer",
                 ]
@@ -2961,7 +2945,7 @@ fn allowed_tag(tag: &Text, native: bool) -> bool {
         track u ul var video wbr
     ";
     const COMPONENTS: &str = "
-        cf-avatar cf-badge cf-button cf-card cf-cell-link cf-cfc-authorship cf-cfc-label
+        cf-avatar cf-badge cf-button cf-card cf-cell-link cf-author cf-cfc-label
         cf-cfc-render-boundary cf-checkbox cf-chip cf-code-editor cf-collapsible cf-copy-button
         cf-custody-answer cf-drag-source cf-drop-zone cf-empty-state cf-fab cf-file cf-heading
         cf-hstack cf-image-input cf-input cf-keybind cf-link-preview cf-list-item
@@ -3192,10 +3176,6 @@ fn listed_attribute(tag: &Text, name: &Text, sink: Option<&SinkClass>, native: b
     // an address.
     if key == b"src" {
         return sink == Some(&SinkClass::BlobSource);
-    }
-    // The address of a face, which nothing draws.
-    if tag.index_key() == b"cf-cfc-authorship" && key == b"avatar" {
-        return false;
     }
     if common_attribute(&key) || matches!(sink, Some(SinkClass::ComponentProperty { .. })) {
         return true;

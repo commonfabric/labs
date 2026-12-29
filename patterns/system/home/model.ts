@@ -807,3 +807,19 @@ export {
   toggleTask,
   updatePersonaReadsFor,
 };
+
+/** Names each run and its current status for the harness. */
+export function agentRuns(runs: Run[]) {
+  return runs.map((r) => ({
+    queue: r.queue,
+    requestId: r.title,
+    space: r.space,
+    status: r.status === "Completed"
+      ? "completed"
+      : r.status === "Canceled"
+      ? "canceled"
+      : r.status === "In progress"
+      ? "claimed"
+      : "pending",
+  }));
+}

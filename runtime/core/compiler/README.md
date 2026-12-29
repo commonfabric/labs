@@ -275,13 +275,12 @@ compiler leaves a case to the server when it cannot be sure, such as:
 Component registration does not add a browser control implementation or extend
 the event payload types the verifier accepts.
 
-The CFC components accept public bindings. `cf-cfc-label` observes `$value`.
-`cf-cfc-authorship` takes `$value`, one of `author` or `$author` and an optional
-`requiredTextIntegrity` claim. A claim requests a check. Only the runtime
-supplies integrity evidence. `cf-cfc-render-boundary` takes a static
-`maxConfidentiality={[]}` and allows static markup and public text holes.
-`cf-custody-answer` accepts `$terms`, `$policy` and `$output`. These bindings
-confer no authority to release a value or publish an answer.
+`cf-cfc-label` observes a public `$value`. `cf-author` displays who wrote a
+bound `$value` from its integrity label. Only the runtime supplies this
+information. `cf-cfc-render-boundary` takes a static `maxConfidentiality={[]}`
+and allows static markup and public text holes. `cf-custody-answer` accepts
+`$terms`, `$policy` and `$output`. These bindings confer no authority to release
+a value or publish an answer.
 
 ## Files in a compiled view
 

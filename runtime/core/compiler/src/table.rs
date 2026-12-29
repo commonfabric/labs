@@ -1080,22 +1080,7 @@ pub fn language() -> Table {
                 ("maxConfidentiality", "PublicCeiling"),
             ],
         ),
-        (
-            "cf-cfc-authorship",
-            "CFCFCAuthorship",
-            vec![
-                ("$value", "CfcBinding"),
-                ("author", "?CfcBinding"),
-                ("$author", "?CfcBinding"),
-                ("authorName", "?string"),
-                ("badgePlacement", r#"?"start" | "end""#),
-                ("data-badge-placement", r#"?"start" | "end""#),
-                ("data-authorship-surface", "?string"),
-                ("verifyTextIntegrity", "?boolean"),
-                ("allowLiteralText", "?boolean"),
-                ("requiredTextIntegrity", "?AuthorshipClaim"),
-            ],
-        ),
+        ("cf-author", "CFAuthor", vec![("$value", "CfcBinding")]),
         (
             "cf-custody-answer",
             "CFCustodyAnswer",

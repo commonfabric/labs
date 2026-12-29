@@ -14,6 +14,7 @@
 #[rustfmt::skip]
 const DRAWN: &[(&str, &[&str])] = &[
     ("*", &["title"]),
+    ("cf-author", &["value"]),
     ("cf-avatar", &["alt", "name", "size"]),
     ("cf-badge", &["color", "size", "variant"]),
     ("cf-button", &["color", "disabled", "size", "variant"]),
@@ -109,6 +110,7 @@ mod tests {
             assert!(!viewer_property(tag, name), "{tag} {name}");
         }
         for (tag, name) in [
+            ("cf-author", "value"),
             ("cf-avatar", "name"),
             ("cf-checkbox", "title"),
             ("cf-markdown", "content"),
