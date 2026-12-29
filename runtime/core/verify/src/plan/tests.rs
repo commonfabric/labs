@@ -3554,6 +3554,145 @@ fn bootstrap_profile_admits_and_executes_structured_library_calls() {
     );
 }
 
+/// A field that a mail can lack is an optional field of the plan's type. The
+/// first field of what `pop` gives is always there and can hold `undefined`.
+/// Taking a key out of a header leaves both fields of the rest optional.
+#[test]
+fn a_library_result_has_its_optional_fields_where_the_operation_leaves_them_out() {
+    let mut plan = fixture();
+    let first = plan.types.len() as u32;
+    let [
+        bytes,
+        strings,
+        address,
+        addresses,
+        file,
+        files,
+        header,
+        headers,
+        mail,
+    ] = std::array::from_fn(|at| TypeId(first + at as u32));
+    let [maybe, popped, rest, pair] = std::array::from_fn(|at| TypeId(mail.0 + 1 + at as u32));
+    let absent = |ty| FieldType {
+        optional: true,
+        ..field(ty)
+    };
+    let record = |fields: Vec<FieldType>| TypeDef::Record {
+        fields: (0..).zip(fields).collect(),
+    };
+    let array = |element| TypeDef::Array { element };
+    let text = || absent(STRING);
+    plan.types.extend([
+        TypeDef::Bytes,
+        array(STRING),
+        record(vec![field(STRING), text()]),
+        array(address),
+        record(vec![field(bytes), text(), text(), field(STRING)]),
+        array(file),
+        record(vec![field(STRING), field(STRING)]),
+        array(header),
+        record(vec![
+            field(files),
+            field(addresses),
+            field(addresses),
+            text(),
+            field(addresses),
+            field(headers),
+            text(),
+            field(strings),
+            text(),
+            field(strings),
+            field(strings),
+            field(addresses),
+            text(),
+            text(),
+            field(addresses),
+        ]),
+        TypeDef::Optional { value: STRING },
+        record(vec![field(maybe), field(strings)]),
+        record(vec![text(), text()]),
+        record(vec![field(maybe), field(rest)]),
+    ]);
+    let zero = ConstantId(plan.constants.len() as u32);
+    plan.constants.push(Constant::Value {
+        ty: INT,
+        value: Literal::Int { value: 0 },
+    });
+    let key = ConstantId(plan.constants.len() as u32);
+    plan.constants.push(Constant::Value {
+        ty: STRING,
+        value: Literal::String { value: "0".into() },
+    });
+    let source = ConstantId(plan.constants.len() as u32);
+    plan.constants.push(Constant::Value {
+        ty: STRING,
+        value: Literal::String {
+            value: "Subject: a".into(),
+        },
+    });
+    let library = |op: BootstrapLibraryOp, argument| Operation::Library {
+        op: LibraryOpId(op as u32),
+        arguments: vec![ValueId(argument)],
+        regex: None,
+    };
+    plan.functions[2].body.instructions = vec![
+        instruction(Some(STRING), Operation::Constant { constant: source }),
+        instruction(Some(bytes), library(BootstrapLibraryOp::BytesFromText, 0)),
+        instruction(Some(mail), library(BootstrapLibraryOp::ParseMail, 1)),
+        instruction(
+            Some(strings),
+            Operation::ArrayNew {
+                elements: vec![ValueId(0)],
+            },
+        ),
+        instruction(Some(popped), library(BootstrapLibraryOp::ArrayPop, 3)),
+        instruction(
+            Some(headers),
+            Operation::RecordGet {
+                record: ValueId(2),
+                field: 5,
+            },
+        ),
+        instruction(Some(INT), Operation::Constant { constant: zero }),
+        instruction(
+            Some(header),
+            Operation::ArrayGet {
+                array: ValueId(5),
+                index: ValueId(6),
+                out_of_range: OutOfRange::Fault,
+            },
+        ),
+        instruction(Some(STRING), Operation::Constant { constant: key }),
+        instruction(
+            Some(pair),
+            Operation::Library {
+                op: LibraryOpId(BootstrapLibraryOp::RecordDestructure as u32),
+                arguments: vec![ValueId(7), ValueId(8)],
+                regex: None,
+            },
+        ),
+    ];
+    install(&plan, &[]).unwrap();
+    for (ty, at, changed) in [
+        (mail, 12, field(STRING)),
+        (mail, 13, field(maybe)),
+        (mail, 3, absent(NUMBER)),
+        (mail, 7, absent(strings)),
+        (file, 2, field(STRING)),
+        (popped, 0, absent(STRING)),
+        (rest, 1, field(STRING)),
+        (rest, 1, absent(NUMBER)),
+        (mail, 15, text()),
+    ] {
+        mutation(&plan, ResultType, |plan| {
+            let TypeDef::Record { fields } = &mut plan.types[ty.0 as usize] else {
+                unreachable!()
+            };
+            fields.insert(at, changed);
+        });
+    }
+}
+
 #[test]
 fn bootstrap_profile_admits_and_executes_entries_with_typed_key_and_value_fields() {
     use commonfabric_core_oplib::{Fuel, collections::Data, profile};
