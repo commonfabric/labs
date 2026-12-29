@@ -94,6 +94,8 @@ impl Routes {
             Refusal::Busy { retry_after_ms } => {
                 json!({"status":"busy","retry_after_ms":retry_after_ms})
             }
+            Refusal::NotSupported => json!({"status":"refused","class":"not-supported"}),
+            Refusal::NoView => json!({"status":"refused","class":"no-view"}),
             Refusal::NotFound => json!({"status":"refused","class":"not-found"}),
             Refusal::Unavailable => json!({"status":"refused","class":"unavailable"}),
             Refusal::Limit { limit, value } => json!({

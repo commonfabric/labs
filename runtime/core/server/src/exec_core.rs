@@ -872,9 +872,48 @@ fn encode_first(
     Ok(reply)
 }
 
+/// The partitions in which a page can find a private answer. The labels
+/// still have to admit the reader within the bounds of the session.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct AnswerReaders {
+    pub instance: [u8; 32],
+    pub actor: PrincipalId,
+    pub delegated: Option<PrincipalId>,
+}
+
+impl AnswerReaders {
+    /// A private demand row names its instance and its full issuer. The short
+    /// partition number alone does not identify a reader.
+    pub(crate) fn includes(
+        &self,
+        plan: &ExecutablePlan,
+        relation: RelationId,
+        row: &image::Row,
+    ) -> Option<bool> {
+        if row.partition == 0
+            || !commonfabric_core_verify::upgrade::fixed_response(plan, relation)
+            || !plan
+                .rules
+                .get(&RuleId(relation.0))
+                .is_some_and(|rule| matches!(rule.trigger, RuleTrigger::Demand { .. }))
+        {
+            return None;
+        }
+        Some(
+            row.owner == self.instance
+                && std::iter::once(self.actor)
+                    .chain(self.delegated)
+                    .any(|reader| {
+                        row.partition == partition(reader) && row.issuer == Some(reader.0)
+                    }),
+        )
+    }
+}
+
 #[derive(Clone)]
 struct Reader {
     principal: PrincipalId,
+    answers: Option<AnswerReaders>,
     selection: Arc<install::Selection>,
 }
 
@@ -882,6 +921,7 @@ impl From<PrincipalId> for Reader {
     fn from(principal: PrincipalId) -> Self {
         Self {
             principal,
+            answers: None,
             selection: Default::default(),
         }
     }
@@ -889,6 +929,12 @@ impl From<PrincipalId> for Reader {
 
 impl Reader {
     fn visible(&self, plan: &ExecutablePlan, r: RelationId, row: &image::Row) -> bool {
+        if let Some(visible) = self
+            .answers
+            .and_then(|readers| readers.includes(plan, r, row))
+        {
+            return visible;
+        }
         self.selection.visible(
             r,
             plan.relations[&r].scope,
@@ -903,6 +949,7 @@ impl BrowserBindings {
     fn reader(&self, principal: PrincipalId, instance: [u8; 32]) -> Reader {
         Reader {
             principal,
+            answers: None,
             selection: self.installations[&instance].selection.clone(),
         }
     }
