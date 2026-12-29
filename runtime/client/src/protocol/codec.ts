@@ -829,6 +829,10 @@ function readMessage(
             : "no-view",
         };
       }
+      // Each of these belongs to the other kind of request.
+      if (reason === 2 || reason === 3) {
+        throw new TypeError("Invalid refusal reason");
+      }
       if (reason > 1) {
         return {
           kind: "refusal",

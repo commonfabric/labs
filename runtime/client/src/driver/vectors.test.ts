@@ -91,6 +91,10 @@ describe("T-CONN-1", () => {
     for (const vector of vectors.accepted) check(vector);
   });
 
+  it("reads a reason and an outcome that no version defines as unknown (T-CONN-17, T-CONN-18)", () => {
+    for (const vector of vectors.unknown) check(vector);
+  });
+
   it("reads the next envelope after skipping an unknown kind or field", () => {
     for (const vector of vectors.skipped) {
       check(vector);
