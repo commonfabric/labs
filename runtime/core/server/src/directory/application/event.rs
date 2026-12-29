@@ -4606,7 +4606,7 @@ impl Execution<'_> {
         }
         let mut overlay = EventOverlay::new(EventOutcome::Accepted(vec![]));
         let mut space = first_rows;
-        let mut user = false;
+        let mut personal = BTreeMap::new();
         let relation_key = |relation| RelationKey {
             lineage: plan.header.lineage,
             relation,
@@ -4760,7 +4760,7 @@ impl Execution<'_> {
                     0
                 }
                 Scope::PerUser => {
-                    user = true;
+                    personal.insert(instance, (holder, configured));
                     policy.partition
                 }
                 Scope::PerSession => {
@@ -4932,11 +4932,15 @@ impl Execution<'_> {
                         match scope {
                             _ if unchanged && value.label == stored.labels.existence => {}
                             Scope::PerUser if installed.branch.is_none() => {
-                                user = true;
+                                let destination = lender.map_or(instance, |l| l.instance);
+                                personal.insert(
+                                    destination,
+                                    (holder, lender.map_or(configured, |l| l.configured)),
+                                );
                                 overlay
                                     .personal_columns
                                     .push(((relation, id), policy.partition));
-                                effects.flag(holder, &k, &column, value)
+                                effects.flag(destination, holder, &k, &column, value)
                             }
                             // The merge of a branch has no live space.
                             Scope::PerSession
@@ -5137,35 +5141,39 @@ impl Execution<'_> {
         let with_marker = matches!(input, Input::Issue(_, rule, ..)
             if origin.0 == instance
                 && commonfabric_core_exec::firing::personal(&origin.1.plan.rules[&rule].principal));
-        if !access.is_some_and(Role::can_write)
-            && user
-            && !with_marker
-            && !self
-                .reader
-                .borrow_mut()
-                .read(|snapshot| {
-                    crate::exec_core::columns::fits_personal(
-                        snapshot,
-                        plan,
-                        (instance, configured, actor),
-                        &overlay.upserts,
-                        &overlay.deletes,
-                        effects.personal_columns(),
-                    )
-                })
-                .map_err(|_| ReasonClass::Unavailable)?
-        {
-            return refuse(call::Reason::detailed(call::Detail::Limit {
-                limit: call::Limit::ValueBytes,
-                value: binding::PERSONAL_BYTES,
-            }));
+        if !access.is_some_and(Role::can_write) {
+            for (&destination, &(holder, configured)) in &personal {
+                if with_marker && destination == instance {
+                    continue;
+                }
+                if !self
+                    .reader
+                    .borrow_mut()
+                    .read(|snapshot| {
+                        crate::exec_core::columns::fits_personal(
+                            snapshot,
+                            holder,
+                            (destination, configured, actor),
+                            &overlay.upserts,
+                            &overlay.deletes,
+                            effects.personal_columns(destination),
+                        )
+                    })
+                    .map_err(|_| ReasonClass::Unavailable)?
+                {
+                    return refuse(call::Reason::detailed(call::Detail::Limit {
+                        limit: call::Limit::ValueBytes,
+                        value: binding::PERSONAL_BYTES,
+                    }));
+                }
+            }
         }
         if let Disposition::Committed {
             positions: next, ..
         } = &mut disposition
         {
             next.space = positions.space + u64::from(space || installed.branch.is_some());
-            next.user = user.then(|| positions.user.unwrap_or_default() + 1);
+            next.user = (!personal.is_empty()).then(|| positions.user.unwrap_or_default() + 1);
         }
         if let Input::Verb(_, m, ..) = input {
             if let Some(claim) = claim {

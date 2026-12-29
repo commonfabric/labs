@@ -1931,8 +1931,8 @@ the live space.
 Use an ordinary `handler<Event, State>` for filters, selections and shared
 edits. A reader can run it, read a stored list, change the tab's `PerSession`
 values and write their own `PerUser` values. The server allows up to 1 MiB of
-personal rows per reader in each instance. A reader's act starts no paid
-request. Test the control with a second person and a second tab.
+personal rows per person below `writer` in each instance. A reader's act starts
+no paid request. Test the control with a second person and a second tab.
 
 By default, writing shared state or creating an instance needs a writer. If a reader
 presses "Save" and the handler attempts a shared write, the whole event is
@@ -2244,8 +2244,9 @@ An `agent` call works for the person whose change made it due, with that
 person's access. A reader's change starts no request. The call gets the error
 `budget`, and the reader's own change stays saved. If the person may only send
 events, the call waits for the next change by a writer and runs for that
-writer. A server without a harness returns `unsupported` for a run. In
-`cf test`, a mock answers it.
+writer. A deployment without an agent queue returns `unsupported` for a run.
+With a queue, the run stays pending until a harness with the requester's chain
+takes it. In `cf test`, a mock answers it.
 
 Write `once<PerUser<Result>>(send, event)` for a call that each person makes
 for themselves. The call runs as that person when their own change commits

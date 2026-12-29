@@ -156,12 +156,10 @@ impl PreparedBatch {
                 .rows
                 .changes
                 .keys()
-                .chain(
-                    self.rows
-                        .personal_columns
-                        .iter()
-                        .filter(|key| !self.rows.changes.contains_key(*key)),
-                )
+                .chain(self.rows.personal_columns.iter().filter(|key| {
+                    !self.rows.changes.contains_key(*key)
+                        && !self.rows.transient_deletes.contains(*key)
+                }))
                 .copied()
                 .collect(),
             removed: self

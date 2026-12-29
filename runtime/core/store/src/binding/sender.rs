@@ -129,7 +129,9 @@ impl Snapshot<'_> {
 
     /// Counts personal fields stored separately from the shared rows they
     /// belong to. A configured collection includes author-owned rows but
-    /// excludes the rows of sibling instances in the same lineage.
+    /// excludes the rows of sibling instances in the same lineage. The event
+    /// groups `writes` by the instance that owns the row, including new rows
+    /// that are not in the snapshot yet.
     pub fn personal_column_bytes(
         &self,
         relation: RelationKey,

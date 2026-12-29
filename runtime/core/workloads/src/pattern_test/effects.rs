@@ -382,9 +382,7 @@ impl Runner<'_> {
         let now = self.time as u64;
         let asked = projected.asked.take();
         let mut asked = Vec::from_iter(asked.iter().filter(|(_, request)| request.unsettled));
-        if cause.is_some_and(|person| self.role(person) == Some(space::Role::Reader)) {
-            return Ok(asked.into_iter().map(|(key, _)| (*key, "Budget")).collect());
-        }
+        let reader = cause.is_some_and(|person| self.role(person) == Some(space::Role::Reader));
         // Replies are given in this order.
         let order = row_order(&snap.world);
         let place = |row: &Option<_>| row.map(|row| order.get(&row).copied());
@@ -397,6 +395,12 @@ impl Runner<'_> {
         });
         let mut keys = vec![];
         for (key, request) in &asked {
+            // A reader can keep an existing request but starts none, so
+            // there is no new label to install.
+            if reader {
+                keys.push(**key);
+                continue;
+            }
             let mut classes = LabelStore::open(&self.store).map_err(debug)?;
             let class = match classes.find_class(&request.label) {
                 Some(class) => class,
@@ -417,7 +421,7 @@ impl Runner<'_> {
         for (&id, (site, sink_id)) in &projected.sites {
             let sent = Vec::from_iter(asked.iter().filter(|(_, r)| r.rule == id));
             let requests = self.effects.requests.entry((index, id));
-            if sent.is_empty() && matches!(requests, Entry::Vacant(_)) {
+            if (reader || sent.is_empty()) && matches!(requests, Entry::Vacant(_)) {
                 continue;
             }
             let requests = requests.or_insert_with(|| {
@@ -438,7 +442,7 @@ impl Runner<'_> {
             });
             let rows = sent.iter().map(|(key, _)| demand(key).row).collect();
             let released = requests.retain(consumer, &rows);
-            for (key, request) in sent {
+            for (key, request) in sent.into_iter().filter(|_| !reader) {
                 if request.absent {
                     // An earlier projection can have left it over the rate.
                     requests.release(demand(key));
@@ -451,6 +455,9 @@ impl Runner<'_> {
                 self.effects
                     .fire(&mut self.store, self.time, plan.hash().0, (index, id), site)?;
             }
+        }
+        if reader {
+            return Ok(asked.into_iter().map(|(key, _)| (key, "Budget")).collect());
         }
         // The outbox orders the requests of one batch by their keys, so each
         // is a batch of its own.

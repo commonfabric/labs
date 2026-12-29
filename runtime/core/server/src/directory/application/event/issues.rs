@@ -2073,7 +2073,7 @@ impl Live {
                                     (instance, configured, actor),
                                     &prepared.0.upserts,
                                     &prepared.0.deletes,
-                                    prepared.2.personal_columns(),
+                                    prepared.2.personal_columns(instance),
                                 )
                             })? {
                                 // A refusal marker would spend the same allowance.
