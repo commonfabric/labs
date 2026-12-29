@@ -822,7 +822,11 @@ async function drive(page: Page) {
         );
 
         // The host hears that a view is gone when the server refuses it and
-        // is then unavailable. The connection was not lost before.
+        // is then unavailable. The connection was not lost before. A new mount
+        // starts with short intervals between attempts.
+        await page.evaluate(() => host.close("first"));
+        await mount("first");
+        await counter("first", 7).waitFor();
         await page.evaluate(() => {
           host.connections.length = 0;
         });
