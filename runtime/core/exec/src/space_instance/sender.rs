@@ -8,14 +8,63 @@ use std::{
     },
 };
 
+use commonfabric_core_ir::plan::{ExecutablePlan, FieldUse, HandlerId, Scope};
 use commonfabric_core_kernel::{Atom, Clearance, FactoredLabel};
 use commonfabric_core_store::schema::outcome::ReasonClass;
 
 use super::{PrincipalId, Role, SpaceInstance};
 
+/// Returns the role declared by the author for the handler.
+pub fn declared_role(plan: &ExecutablePlan, handler: HandlerId) -> Option<Role> {
+    if plan.interface.owner_handlers.contains(&handler) {
+        Some(Role::Owner)
+    } else if plan.interface.sender_handlers.contains(&handler) {
+        Some(Role::Sender)
+    } else {
+        None
+    }
+}
+
+/// Returns the role needed to store one write. A handler's declaration
+/// authorizes its writes in place of the default for their scope (SHARE-22).
+pub fn needed_role(scope: Scope, declared: Option<Role>) -> Option<Role> {
+    match scope {
+        Scope::PerSession => None,
+        Scope::PerUser => Some(declared.unwrap_or(Role::Reader)),
+        Scope::PerSpace => Some(declared.unwrap_or(Role::Writer)),
+    }
+}
+
+/// Returns the scope of a write, including an override on a shared row.
+pub fn write_scope(plan: &ExecutablePlan, change: &crate::runtime::Change) -> Option<Scope> {
+    use crate::runtime::Change;
+    match change {
+        Change::Set(key, field, _) => {
+            let column = FieldUse {
+                relation: key.relation,
+                field: *field,
+            };
+            Some(
+                plan.interface
+                    .field_scopes
+                    .get(&column)
+                    .copied()
+                    .unwrap_or(plan.relations[&key.relation].scope),
+            )
+        }
+        Change::Create(key, _) | Change::Remove(key) | Change::MoveAfter(key, _) => {
+            Some(plan.relations[&key.relation].scope)
+        }
+        Change::CreateInstance { .. } | Change::Collection(_) => Some(Scope::PerSpace),
+        Change::Send(..) | Change::SendMember(..) | Change::SendVerb(..) | Change::Enqueue(..) => {
+            None
+        }
+    }
+}
+
 /// Filters both the described interface and the verbs admitted for execution.
 pub fn admit_sender_verb(role: Role, verb_declared_role: Option<Role>) -> bool {
-    role >= verb_declared_role.unwrap_or(Role::Writer)
+    role >= verb_declared_role.unwrap_or(Role::Reader)
 }
 
 /// Authenticated user name and current kernel clearance for a delivery.
@@ -72,7 +121,7 @@ impl SpaceInstance {
     ) -> Result<(), ReasonClass> {
         let role = self.require_role(actor)?;
         if !admit_sender_verb(role, declared) {
-            let required = declared.unwrap_or(Role::Writer);
+            let required = declared.unwrap_or(Role::Reader);
             return Err(ReasonClass::missing_role(Some(role), required));
         }
         Ok(())
