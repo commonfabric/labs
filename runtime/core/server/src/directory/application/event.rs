@@ -1925,7 +1925,7 @@ impl Live {
                         let hash = PlanHash(plan);
                         let bytes = match self.source_revision(peer, hash)? {
                             Some(saved) if saved.bundle_id.is_some() => {
-                                self.core.instance_lock(saved.lineage, hash)?
+                                self.core.instance_lock(saved.lineage, saved.plan_hash)?
                             }
                             _ => None,
                         };

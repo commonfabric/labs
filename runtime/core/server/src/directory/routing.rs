@@ -14293,6 +14293,7 @@ export const Consumer = pattern((s: PatternState<ConsumerState>) => {
         };
         for (case, principal) in [
             (AuthorityCase::UnboundedDelegate, 5),
+            (AuthorityCase::UnboundedDelegate, 2),
             (AuthorityCase::Bound(&[2]), 2),
             (AuthorityCase::Direct, 6),
         ] {

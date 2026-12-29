@@ -1253,50 +1253,67 @@ impl SpaceInstance {
         if self.fenced || self.deleted() || !role.can_read() {
             return Ok(None);
         }
-        let (saved, current) =
-            if let Some(saved) = self.admin.running().find(|s| s.plan_hash == plan) {
-                (saved, true)
-            } else {
-                let Some(bytes) = self.executable_bytes(plan)? else {
-                    return Ok(None);
-                };
-                if content_hash(&bytes) != plan.0 {
-                    return Err(INVALID);
-                }
-                let lineage = executable_lineage(&bytes)?;
-                let Some(head) = self.admin.current(lineage) else {
-                    return Ok(None);
-                };
-                // A handler-created instance keeps its plan across a save (LIFE-15).
-                // A linked declaration has its own hash in the root's installation.
-                let versions = || self.admin.newest_first(lineage);
-                let mut version = versions().find(|s| s.plan_hash == plan);
-                if version.is_none() {
-                    for candidate in versions() {
-                        let linked = if candidate.position == 0 {
-                            candidate.bundle_id.is_some()
-                                && candidate.bundle_id == self.store.source_bundle_hash(plan)?
-                        } else {
-                            self.lineage_imports(candidate)?.contains(&plan.0)
-                        };
-                        if linked {
-                            version = Some(candidate);
-                            break;
-                        }
-                    }
-                }
-                let Some(saved) = version else {
-                    return Ok(None);
-                };
-                (saved, saved == head)
+        let head = self.admin.running().find(|s| s.plan_hash == plan);
+        let head = if let Some(saved) = head {
+            saved
+        } else {
+            let Some(bytes) = self.executable_bytes(plan)? else {
+                return Ok(None);
             };
-        let readable = current && role.is_owner()
-            || self.admin.instances.values().any(|instance| {
-                instance.lineage == saved.lineage
-                    && visible(instance.instance_id)
-                        .is_some_and(|hash| hash == saved.plan_hash || hash == plan)
-            });
-        Ok(readable.then_some(saved))
+            if content_hash(&bytes) != plan.0 {
+                return Err(INVALID);
+            }
+            let Some(saved) = self.admin.current(executable_lineage(&bytes)?) else {
+                return Ok(None);
+            };
+            saved
+        };
+        let versions = || self.admin.newest_first(head.lineage);
+        let mut instances = self
+            .admin
+            .instances
+            .values()
+            .filter(|i| i.lineage == head.lineage)
+            .filter_map(|i| visible(i.instance_id).map(|hash| (hash, i.created_at_position)));
+        if let Some(saved) = versions().find(|s| s.plan_hash == plan) {
+            let readable =
+                role.is_owner() && saved == head || instances.any(|(hash, _)| hash == plan);
+            return Ok(readable.then_some(saved));
+        }
+        // Several revisions may import the same declaration. Check visibility
+        // once per instance and return the newest readable installation.
+        let mut visible_plans = None;
+        for saved in versions() {
+            let imports = self.lineage_imports(saved)?;
+            let linked = if saved.position == 0 {
+                saved.bundle_id.is_some()
+                    && saved.bundle_id == self.store.source_bundle_hash(plan)?
+            } else {
+                imports.contains(&plan.0)
+            };
+            if !linked {
+                continue;
+            }
+            if role.is_owner() && saved == head {
+                return Ok(Some(saved));
+            }
+            let plans = visible_plans.get_or_insert_with(|| instances.by_ref().collect::<Vec<_>>());
+            for &(hash, position) in plans.iter() {
+                if hash == saved.plan_hash {
+                    return Ok(Some(saved));
+                }
+                // A handler-created instance keeps its plan across a save
+                // (LIFE-15). Its dependencies come from the same installation.
+                if self.admin.version_at(saved.lineage, position) == Some(saved)
+                    && (imports.contains(&hash.0)
+                        || (saved.position == 0
+                            && self.store.source_bundle_hash(hash)? == saved.bundle_id))
+                {
+                    return Ok(Some(saved));
+                }
+            }
+        }
+        Ok(None)
     }
 
     /// Reads the current bundle for an administrative operation on the lineage.

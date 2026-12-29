@@ -1510,6 +1510,72 @@ fn a_plan_is_a_basis_only_once_it_is_known_to_come_from_its_source() {
 }
 
 #[test]
+fn a_shared_import_comes_from_the_revision_of_a_visible_instance() {
+    let fixture = Fixture::new("shared-import");
+    let mut space = fixture.create();
+    let shared = handler(2);
+    let hash = executable_hash(&shared).unwrap();
+    let save_revision = |space: &mut SpaceInstance, id, n, text: &str| {
+        let SaveResult::Saved(saved, _) = save_with_imports(
+            space,
+            session(OWNER),
+            request(&[id; 16], SaveCondition::None),
+            &handler(n),
+            &[shared.clone(), handler(n + 3)],
+            text,
+            &lock(LINEAGE),
+            || true,
+        )
+        .unwrap() else {
+            panic!()
+        };
+        saved
+    };
+    let first = save_revision(&mut space, 1, 0, "first");
+    let instance = space
+        .instantiate(session(OWNER), LINEAGE, &Default::default(), false, 100)
+        .unwrap();
+    let next = save_revision(&mut space, 2, 1, "next");
+    assert_ne!(first.bundle_id, next.bundle_id);
+    assert_ne!(first.plan_hash, next.plan_hash);
+    for version in [Some(first), Some(next), None] {
+        let found = space
+            .readable_revision(Role::Reader, hash, |id| {
+                assert_eq!(id, instance.instance_id);
+                version.map(|saved| saved.plan_hash)
+            })
+            .unwrap();
+        assert_eq!(found, version);
+    }
+    let child = executable_hash(&handler(3)).unwrap();
+    let later = executable_hash(&handler(4)).unwrap();
+    assert_eq!(
+        space
+            .readable_revision(Role::Reader, hash, |_| Some(child))
+            .unwrap(),
+        Some(first)
+    );
+    assert_eq!(
+        space
+            .readable_revision(Role::Reader, child, |_| Some(hash))
+            .unwrap(),
+        Some(first)
+    );
+    assert_eq!(
+        space
+            .readable_revision(Role::Reader, later, |_| Some(hash))
+            .unwrap(),
+        None
+    );
+    assert_eq!(
+        space
+            .readable_revision(Role::Owner, hash, |_| None)
+            .unwrap(),
+        Some(next)
+    );
+}
+
+#[test]
 fn unused_source_and_recompilation_belong_to_the_lineage_in_one_space() {
     let f = Fixture::new("source");
     let other = Fixture::new("other");

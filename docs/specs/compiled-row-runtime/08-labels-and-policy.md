@@ -535,7 +535,8 @@ timing the engine reports, and an audit record.
   The server checks at each request, independently of subscriptions and of
   the plans the client holds. The rule covers the bundle, lock, guest files,
   source record and debug section, including linked declarations in the
-  bundle. A revision has no recorded label, so a session with a read bound
+  bundle. An agent acting for a member, including an owner, cannot read
+  source. A revision has no recorded label, so a session with a read bound
   cannot read it. A request outside this rule gets the uniform refusal of
   LABEL-33, whether or not the space holds the plan. A bundle gives its plan
   no integrity. A gesture on the template names the plan by hash (CLIENT-70).

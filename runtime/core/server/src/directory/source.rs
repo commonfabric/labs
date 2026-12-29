@@ -1060,7 +1060,7 @@ impl Live {
     /// Source revisions have no recorded label. A read bound needs a known
     /// label. A member reads through a visible instance in their own session.
     pub(super) fn source_revision(&self, peer: &Peer, hash: PlanHash) -> HostResult<Option<Saved>> {
-        if peer.verified.bounded() || peer.closed.is_cancelled() {
+        if peer.session.acts_for || peer.verified.bounded() || peer.closed.is_cancelled() {
             return Ok(None);
         }
         let Some(role) = peer.direct_read(self) else {
@@ -1097,7 +1097,8 @@ impl Live {
             };
             let result = if let Some(bundle) = saved.bundle_id {
                 let store = self.core.store();
-                let source = if store.source_bundle_hash(hash)? == Some(bundle) {
+                let exact = store.source_bundle_hash(hash)? == Some(bundle);
+                let source = if exact {
                     Fetched::read(store, hash)
                 } else {
                     let record = self
@@ -1110,7 +1111,7 @@ impl Live {
                     })
                 };
                 source
-                    .and_then(fetched)
+                    .and_then(|source| fetched(source, exact || hash == saved.plan_hash))
                     .map_err(|_| "Invalid source record")?
             } else {
                 wire::SourceResult::NoSource
