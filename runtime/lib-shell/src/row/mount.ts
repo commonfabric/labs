@@ -251,13 +251,10 @@ export async function mountPattern(
     unsaved?: ReturnType<typeof unsavedNotices>;
   } = {},
 ) {
-  // The events that this view has issued, on any of its connections.
-  const issued = new Set<string>();
   let host: RowClientHost | undefined;
   // An outcome can arrive on a connection just before the view leaves it.
   const settleDetached = (outcome: EventOutcome) => {
     if (outcome.kind !== "busy") {
-      issued.delete(outcome.clientEventId);
       host?.settle(outcome);
     }
     session.settle(outcome).catch(report);
@@ -401,7 +398,6 @@ export async function mountPattern(
             if (session.paused) return false;
             // The core supplies the binding. This mount owns its branch.
             view.track(message.clientEventId);
-            issued.add(message.clientEventId);
             callbacks.onSubmit?.();
             session.submit(
               sub.branch === undefined || message.space !== sub.space
@@ -428,7 +424,6 @@ export async function mountPattern(
       onOutcome(outcome) {
         if (closed) return;
         view.acknowledge(outcome.clientEventId, outcome.kind);
-        if (outcome.kind !== "busy") issued.delete(outcome.clientEventId);
         notice.settle(outcome);
         session.settle(outcome).catch((error) =>
           console.error("Cannot update saved actions", error)
@@ -471,8 +466,11 @@ export async function mountPattern(
       get socket() {
         return current.socket;
       },
-      /** A connection restores its views in the order of these identifiers. */
-      subId: sub.subId,
+      /** The page and all open parts give up their subscriptions together. */
+      get subscriptions() {
+        return view.subscriptions;
+      },
+
       /** The history branch the view shows, or nothing for the space itself. */
       branch: sub.branch,
       setTheme,
@@ -490,12 +488,7 @@ export async function mountPattern(
         provider.remove();
         return closing;
       },
-      /** Removes what the view has drawn, and calls `onWithdrawn`. */
-      withdraw,
       send: live.send.bind(live),
-      owns: (id: string) => issued.has(id),
-      matches: (space: string, instance: string) =>
-        sub.space === space && sub.instance === instance,
       async reconnect(next: DeviceConnection) {
         if (closed) {
           next.socket.close();
@@ -724,7 +717,7 @@ export async function mountAddress(
     if (done) return;
     done = true;
     stopRenewals();
-    session.close();
+    session.close(pattern?.subscriptions);
     const closing = release();
     unsaved.close();
     element.replaceChildren();

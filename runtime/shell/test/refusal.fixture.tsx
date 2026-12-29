@@ -4,6 +4,7 @@
 import {
   type Default,
   handler,
+  type InstanceRef,
   pattern,
   type PatternState,
   type RequiresOwner,
@@ -12,6 +13,7 @@ import {
 
 interface State {
   sold: Default<number, 0>;
+  other?: InstanceRef<{ sold: number }>;
 }
 
 /** The server decides each sale, because only an owner may make one. */
@@ -26,17 +28,21 @@ const sell = handler<RequiresOwner<{ loaves: number }>, State>(
 export default pattern((s: PatternState<State>) => {
   const buy = sell(s);
   return {
+    sold: s.sold,
     [UI]: (
-      <section>
-        <div style="height: 3000px">Menu</div>
-        <button type="button" onClick={() => buy({ loaves: 2 })}>
-          Buy two
-        </button>
-        <button type="button" onClick={() => buy({ loaves: 1 })}>
-          Buy one
-        </button>
-        <p>Sold {s.sold}</p>
-      </section>
+      <div>
+        <section>
+          <div style="height: 3000px">Menu</div>
+          <button type="button" onClick={() => buy({ loaves: 2 })}>
+            Buy two
+          </button>
+          <button type="button" onClick={() => buy({ loaves: 1 })}>
+            Buy one
+          </button>
+          <p>Sold {s.sold}</p>
+        </section>
+        {s.other !== undefined && <div>{s.other}</div>}
+      </div>
     ),
   };
 });
