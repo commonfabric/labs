@@ -201,9 +201,9 @@ pub enum ReasonClass {
     Role(Role),
     Session(SessionReason),
     Unsupported(Unsupported),
-    /// A class that this build does not know. A sender's reply can state it. No
+    /// The code of a class that this build does not know. A sender's reply can state it. No
     /// check of this build does, and no record holds it.
-    Unknown,
+    Unknown(u8),
 }
 
 impl ReasonClass {
@@ -227,7 +227,7 @@ impl ReasonClass {
             Self::Role(_) => 11,
             Self::Session(_) => 12,
             Self::Unsupported(_) => 13,
-            Self::Unknown => u8::MAX,
+            Self::Unknown(code) => code,
         }
     }
 
@@ -242,7 +242,7 @@ impl ReasonClass {
     pub fn recorded(self) -> Self {
         match self {
             Self::Role(_) | Self::Session(_) | Self::Unsupported(_) => Self::Policy,
-            Self::Unknown => Self::Unavailable,
+            Self::Unknown(_) => Self::Unavailable,
             known => known,
         }
     }
@@ -287,7 +287,7 @@ impl ReasonClass {
             Self::Role(_) => "role",
             Self::Session(_) => "session",
             Self::Unsupported(_) => "unsupported",
-            Self::Unknown => "unknown",
+            Self::Unknown(_) => "unknown",
         }
     }
 }

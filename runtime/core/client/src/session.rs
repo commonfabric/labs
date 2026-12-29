@@ -13,7 +13,7 @@ use commonfabric_core_identity::{
     verify_sign1,
 };
 use commonfabric_core_protocol::session::{
-    self, ClientKind, Control, Further, Limits, Open, Refused, Routing,
+    self, ClientKind, Closing, Control, Further, Limits, Open, Refused, Routing,
 };
 use commonfabric_core_protocol::{
     lifecycle::{D52_COMPACT, LOCK_EDITS, PROTOCOL, WRITE_BOUND, missing},
@@ -130,8 +130,9 @@ pub struct Client {
     /// Sends this client's writes, where another session has to.
     pub(crate) writer: Option<Box<Client>>,
     pub(crate) auto_reconnect: bool,
-    /// Events that this session got an answer about that it does not know.
-    pub(crate) uncertain: Arc<std::sync::Mutex<BTreeSet<Id>>>,
+    /// The events that this session got an answer about that it does not know,
+    /// with the number of the answer.
+    pub(crate) uncertain: Arc<std::sync::Mutex<BTreeMap<Id, Json>>>,
     pub(crate) lock_edits: bool,
     /// Whether the server reads what this client states with an event.
     pub(crate) statements: bool,
@@ -285,10 +286,14 @@ async fn discover(authority: &str, tls: bool, config: &ClientConfig) -> Result<J
 const UNDERSTANDS: [&str; 5] = ["base", "d52", D52_COMPACT, WRITE_BOUND, LOCK_EDITS];
 
 fn refusal(reason: Refused, features: Vec<String>, retry_after_ms: Option<u32>) -> Failure {
-    Failure(json!({
+    let mut reply = json!({
         "status": "refused", "reason": reason, "features": features,
         "retry_after_ms": retry_after_ms
-    }))
+    });
+    if let Refused::Unknown(number) = reason {
+        reply["number"] = json!(number);
+    }
+    Failure(reply)
 }
 
 fn wake_body(
@@ -340,10 +345,15 @@ fn control(bytes: &[u8]) -> Result<Option<Control>> {
         Some(Control::Closing {
             reason,
             retry_after_ms,
-        }) => Err(Failure(json!({
-            "status": "closing", "reason": reason, "retry_after_ms": retry_after_ms
-        }))
-        .into()),
+        }) => {
+            let mut reply = json!({
+                "status": "closing", "reason": reason, "retry_after_ms": retry_after_ms
+            });
+            if let Closing::Unknown(number) = reason {
+                reply["number"] = json!(number);
+            }
+            Err(Failure(reply).into())
+        }
         other => Ok(other),
     }
 }

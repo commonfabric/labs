@@ -57,6 +57,9 @@ pub enum Error {
     Digest,
 
     Plan,
+    /// The number of a kind in an answer that this build does not know.
+    #[cfg(feature = "tooling")]
+    UnknownKind(u8),
     #[cfg(feature = "tooling")]
     UnknownPolicy(u32),
     #[cfg(feature = "tooling")]
@@ -80,6 +83,8 @@ impl Error {
             Self::Digest => "digest_mismatch",
 
             Self::Plan => "invalid_plan",
+            #[cfg(feature = "tooling")]
+            Self::UnknownKind(_) => "invalid_encoding",
             #[cfg(feature = "tooling")]
             Self::UnknownPolicy(id) => {
                 return wire::Writer::error("unknown_policy", &id.to_string());

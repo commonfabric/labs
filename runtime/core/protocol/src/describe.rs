@@ -43,6 +43,18 @@ pub struct Described {
     pub indexes: Vec<DeclaredIndex>,
 }
 
+/// The answer to a [`Describe`].
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum Answer {
+    Known(Box<Described>),
+    /// A description that holds a kind of export or of value that this build
+    /// does not know, with the number of the kind.
+    Unknown {
+        request_id: u32,
+        kind: u8,
+    },
+}
+
 /// An exported query expression and its physical order, without source text
 /// or the value of a filter parameter.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -257,7 +269,7 @@ impl Type {
             6 => Self::Instance(r.u32()?),
             7 => Self::Opened(Box::new(Self::read(r, depth + 1)?)),
             5 => Self::Optional(Box::new(Self::read(r, depth + 1)?)),
-            _ => return Err(Error::Encoding),
+            kind => return Err(Error::UnknownKind(kind)),
         })
     }
     fn write(&self, w: &mut Writer, depth: usize) -> Result<()> {
@@ -354,7 +366,7 @@ impl Export {
             2 => ExportKind::Verb,
             3 => ExportKind::Output,
             4 => ExportKind::Title,
-            _ => return Err(Error::Encoding),
+            kind => return Err(Error::UnknownKind(kind)),
         };
         let description = flag(r)?.then(|| string(r)).transpose()?;
         let parameters = fields(r, 0)?;
@@ -365,7 +377,7 @@ impl Export {
                 0 => Callable::Meets,
                 1 => Callable::DoesNotMeet,
                 2 => Callable::AtCommit,
-                _ => return Err(Error::Encoding),
+                kind => return Err(Error::UnknownKind(kind)),
             };
             (None, Some(ty), Some(result), Some(call))
         } else {
@@ -489,6 +501,22 @@ impl Described {
     }
 
     pub fn decode(bytes: &[u8]) -> Option<Self> {
+        match Answer::decode(bytes)? {
+            Answer::Known(described) => Some(*described),
+            Answer::Unknown { .. } => None,
+        }
+    }
+}
+
+impl Answer {
+    pub fn request_id(&self) -> u32 {
+        match self {
+            Self::Known(described) => described.request_id,
+            Self::Unknown { request_id, .. } => *request_id,
+        }
+    }
+
+    pub fn decode(bytes: &[u8]) -> Option<Self> {
         let (DESCRIBED, mut r) = Reader::message(bytes).ok()? else {
             return None;
         };
@@ -513,62 +541,15 @@ impl Described {
         if system.is_some_and(|content| !content.is_empty()) {
             return None;
         }
+        let request_id = request(id)?;
+        let exports = Exports::read(body, evidence, inherited);
+        if let Err(Error::UnknownKind(kind)) = exports {
+            return Some(Self::Unknown { request_id, kind });
+        }
+        let Exports { exports, origins } = exports.ok()?;
         let existence = match entry {
             Some(bytes) => Some(crate::outcome::decode_label(bytes)?),
             None => None,
-        };
-        let mut r = Reader::payload(body);
-        let mut seen = BTreeSet::new();
-        let mut evidence = evidence.map(Reader::payload);
-        let mut exports = list(&mut r, |r| {
-            let mut e = Export::read(r)?;
-            if e.kind == ExportKind::Verb
-                && let Some(flags) = &mut evidence
-            {
-                e.needs_person = flag(flags)?;
-            }
-            if !seen.insert((e.kind as u8, e.id)) {
-                return Err(Error::Encoding);
-            }
-            Ok(e)
-        })
-        .ok()?;
-        r.finish().ok()?;
-        evidence.map(Reader::finish).transpose().ok()?;
-        let origins = if let Some(bytes) = inherited {
-            let mut r = Reader::payload(bytes);
-            let mut origins = BTreeMap::new();
-            let mut identities = BTreeSet::new();
-            let local = exports
-                .iter()
-                .map(|e| e.name.clone())
-                .collect::<BTreeSet<_>>();
-            let count = r.count(65536, 1).ok()?;
-            if local.len() != exports.len() || exports.len() + count > 65536 {
-                return None;
-            }
-            for _ in 0..count {
-                let origin = ExportOrigin {
-                    instance: r.take(32).ok()?.try_into().ok()?,
-                    lineage: LineageId(r.take(32).ok()?.try_into().ok()?),
-                    plan_hash: PlanHash(r.take(32).ok()?.try_into().ok()?),
-                };
-                let needs_person = flag(&mut r).ok()?;
-                let mut e = Export::read(&mut r).ok()?;
-                if needs_person && e.kind != ExportKind::Verb
-                    || local.contains(&e.name)
-                    || origins.insert(e.name.clone(), origin).is_some()
-                    || !identities.insert((origin.instance, e.kind as u8, e.id))
-                {
-                    return None;
-                }
-                e.needs_person = needs_person;
-                exports.push(e);
-            }
-            r.finish().ok()?;
-            Some(origins)
-        } else {
-            None
         };
         let indexes = if let Some(bytes) = indexes {
             let mut r = Reader::payload(bytes);
@@ -587,17 +568,81 @@ impl Described {
         } else {
             vec![]
         };
-        Some(Self {
+        Some(Self::Known(Box::new(Described {
             origins,
             seq,
             existence,
-            request_id: request(id)?,
+            request_id,
             lineage: LineageId(lineage.try_into().ok()?),
             plan_hash: PlanHash(hash.try_into().ok()?),
             system: system.is_some(),
             exports,
             indexes,
-        })
+        })))
+    }
+}
+
+/// The exports in a description, with the provider of each inherited one.
+struct Exports {
+    exports: Vec<Export>,
+    origins: Option<BTreeMap<String, ExportOrigin>>,
+}
+
+impl Exports {
+    fn read(body: &[u8], evidence: Option<&[u8]>, inherited: Option<&[u8]>) -> Result<Self> {
+        let mut r = Reader::payload(body);
+        let mut seen = BTreeSet::new();
+        let mut evidence = evidence.map(Reader::payload);
+        let mut exports = list(&mut r, |r| {
+            let mut e = Export::read(r)?;
+            if e.kind == ExportKind::Verb
+                && let Some(flags) = &mut evidence
+            {
+                e.needs_person = flag(flags)?;
+            }
+            if !seen.insert((e.kind as u8, e.id)) {
+                return Err(Error::Encoding);
+            }
+            Ok(e)
+        })?;
+        r.finish()?;
+        evidence.map(Reader::finish).transpose()?;
+        let origins = if let Some(bytes) = inherited {
+            let mut r = Reader::payload(bytes);
+            let mut origins = BTreeMap::new();
+            let mut identities = BTreeSet::new();
+            let local = exports
+                .iter()
+                .map(|e| e.name.clone())
+                .collect::<BTreeSet<_>>();
+            let count = r.count(65536, 1)?;
+            if local.len() != exports.len() || exports.len() + count > 65536 {
+                return Err(Error::Encoding);
+            }
+            for _ in 0..count {
+                let origin = ExportOrigin {
+                    instance: r.take(32)?.try_into().map_err(|_| Error::Encoding)?,
+                    lineage: LineageId(r.take(32)?.try_into().map_err(|_| Error::Encoding)?),
+                    plan_hash: PlanHash(r.take(32)?.try_into().map_err(|_| Error::Encoding)?),
+                };
+                let needs_person = flag(&mut r)?;
+                let mut e = Export::read(&mut r)?;
+                if needs_person && e.kind != ExportKind::Verb
+                    || local.contains(&e.name)
+                    || origins.insert(e.name.clone(), origin).is_some()
+                    || !identities.insert((origin.instance, e.kind as u8, e.id))
+                {
+                    return Err(Error::Encoding);
+                }
+                e.needs_person = needs_person;
+                exports.push(e);
+            }
+            r.finish()?;
+            Some(origins)
+        } else {
+            None
+        };
+        Ok(Self { exports, origins })
     }
 }
 

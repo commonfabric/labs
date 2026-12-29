@@ -1,6 +1,6 @@
 //! Classifies service failures while preserving the CLI's structured replies.
 
-use crate::Failure;
+use crate::{Failure, json};
 use commonfabric_core_ir::plan::UnavailableReason;
 use std::io;
 
@@ -116,6 +116,22 @@ impl ClientError {
             };
         }
         Self::Protocol(error.to_string())
+    }
+
+    /// The refusal of a request with the number of an answer that this client
+    /// does not know (CONN-28).
+    pub(crate) fn unknown_answer(number: u8) -> Failure {
+        Failure(json!({"status":"refused","class":"unknown","number":number}))
+    }
+
+    /// The number of the unknown answer that refused a request. The server can
+    /// mean anything by it, so a client does not ask again by itself.
+    pub fn unknown_number(error: &(dyn std::error::Error + Send + Sync + 'static)) -> Option<u8> {
+        let Failure(reply) = error.downcast_ref()?;
+        if reply["status"] != "refused" || reply["class"] != "unknown" {
+            return None;
+        }
+        reply["number"].as_u64()?.try_into().ok()
     }
 
     /// Whether an error from the JSON and labeled client APIs leaves the

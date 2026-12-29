@@ -252,7 +252,11 @@ fn refused(status: &str, reason: &outcome::Reason) -> Json {
         Some(case) => json!(case),
         None => json!(reason.detail()),
     };
-    json!({"status":status,"class":class.name(),"detail":detail})
+    let mut reply = json!({"status":status,"class":class.name(),"detail":detail});
+    if let outcome::ReasonClass::Unknown(number) = class {
+        reply["number"] = json!(number);
+    }
+    reply
 }
 
 pub fn receipt(r: &outcome::Outcome, address: &Address) -> Result<Json> {
@@ -298,7 +302,7 @@ pub fn outcome(reply: &Outcome, address: &Address) -> Result<Json> {
     Ok(match reply {
         Outcome::Receipt(r) => receipt(r, address)?,
         Outcome::Rejected { reason } => refused("rejected", reason),
-        Outcome::Unknown => json!({"status":"uncertain"}),
+        Outcome::Unknown(number) => json!({"status":"uncertain","number":number}),
         Outcome::Busy { retry_after_ms } => {
             json!({"status":"busy","retry_after_ms":retry_after_ms})
         }

@@ -117,7 +117,7 @@ fn unknown_class_skips_the_complete_detail() {
     assert_eq!(
         Response::decode(None, &bytes),
         Some(Response::Rejected {
-            reason: Reason::new(ReasonClass::Unknown)
+            reason: Reason::new(ReasonClass::Unknown(255))
         })
     );
     bytes[1] = ReasonClass::NotFound.code();
@@ -130,7 +130,7 @@ fn an_unknown_case_keeps_its_class() {
     for (class, shown) in [
         (
             ReasonClass::Role(schema::Role::Sender),
-            ReasonClass::Unknown,
+            ReasonClass::Unknown(11),
         ),
         (
             ReasonClass::ENDED,
@@ -188,7 +188,7 @@ fn t_call_18_shared_outcome_envelopes() {
                     assert_eq!((m.seq, m.request_id), (3, 9));
                     let expected = &v["value"]["state"];
                     match &m.state {
-                        SettledState::Unknown => return None,
+                        SettledState::Unknown(_) => return None,
                         SettledState::Found(receipt) => {
                             assert_eq!(receipt.event, Some(vec![0x33; 32]));
                             assert_eq!(receipt.generation, 2);

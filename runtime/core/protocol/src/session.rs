@@ -158,6 +158,10 @@ pub struct Limits {
     pub events_per_second: u32,
 }
 
+fn unknown<S: serde::Serializer>(_: &u8, s: S) -> std::result::Result<S::Ok, S::Error> {
+    s.serialize_str("unknown")
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum Refused {
@@ -165,8 +169,9 @@ pub enum Refused {
     UpdateRequired,
     Authentication,
     Unavailable,
-    /// A reason that this build does not know. It is only read.
-    Unknown,
+    /// The number of a reason that this build does not know. It is only read.
+    #[serde(untagged, serialize_with = "unknown")]
+    Unknown(u8),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
@@ -176,8 +181,33 @@ pub enum Closing {
     Expired,
     Authority,
     Features,
-    /// A reason that this build does not know. It is only read.
-    Unknown,
+    /// The number of a reason that this build does not know. It is only read.
+    #[serde(untagged, serialize_with = "unknown")]
+    Unknown(u8),
+}
+
+impl Refused {
+    fn number(self) -> Result<u8> {
+        Ok(match self {
+            Self::Features => 0,
+            Self::UpdateRequired => 1,
+            Self::Authentication => 2,
+            Self::Unavailable => 3,
+            Self::Unknown(_) => return Err(Error::Encoding),
+        })
+    }
+}
+
+impl Closing {
+    fn number(self) -> Result<u8> {
+        Ok(match self {
+            Self::Restart => 0,
+            Self::Expired => 1,
+            Self::Authority => 2,
+            Self::Features => 3,
+            Self::Unknown(_) => return Err(Error::Encoding),
+        })
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -445,7 +475,7 @@ impl Control {
                     [1] => Refused::UpdateRequired,
                     [2] => Refused::Authentication,
                     [3] => Refused::Unavailable,
-                    [_] => Refused::Unknown,
+                    [number] => Refused::Unknown(number),
                 },
                 features: f.names(2)?,
                 retry_after_ms: f.optional_u32(3)?,
@@ -463,7 +493,7 @@ impl Control {
                     [1] => Closing::Expired,
                     [2] => Closing::Authority,
                     [3] => Closing::Features,
-                    [_] => Closing::Unknown,
+                    [number] => Closing::Unknown(number),
                 },
                 retry_after_ms: f.optional_u32(2)?,
             },
@@ -488,14 +518,6 @@ impl Control {
         let mut fields = Vec::new();
         let mut add = |tag, bytes: &[u8]| fields.push((tag, bytes.to_vec()));
         let tag = match self {
-            Self::Refused {
-                reason: Refused::Unknown,
-                ..
-            }
-            | Self::Closing {
-                reason: Closing::Unknown,
-                ..
-            } => return Err(Error::Encoding),
             Self::Challenge {
                 nonce,
                 identity,
@@ -600,7 +622,7 @@ impl Control {
                 features: names,
                 retry_after_ms,
             } => {
-                add(1, &[*reason as u8]);
+                add(1, &[reason.number()?]);
                 add(2, &features(names)?);
                 if let Some(ms) = retry_after_ms {
                     add(3, &ms.to_le_bytes());
@@ -623,7 +645,7 @@ impl Control {
                 reason,
                 retry_after_ms,
             } => {
-                add(1, &[*reason as u8]);
+                add(1, &[reason.number()?]);
                 if let Some(ms) = retry_after_ms {
                     add(2, &ms.to_le_bytes());
                 }

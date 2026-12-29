@@ -69,8 +69,9 @@ pub enum SaveResult {
     },
     Refused,
     Fault,
-    /// An answer that this build does not know. The save may have taken effect.
-    Unknown,
+    /// The number of an answer, or of the outcome in an accepted one, that this
+    /// build does not know. The save may have taken effect.
+    Unknown(u8),
 }
 
 /// The declaration can be in a different module from the bundle's root.
@@ -125,8 +126,8 @@ pub enum SourceResult {
     },
     NoSource,
     Refused,
-    /// An answer that this build does not know. It is only read.
-    Unknown,
+    /// The number of an answer that this build does not know. It is only read.
+    Unknown(u8),
 }
 
 /// Transport sequence numbers include these replies. Core ordinals exclude them.
@@ -325,7 +326,7 @@ impl SourceMessage {
                     }
                     SourceResult::NoSource => w.byte(1)?,
                     SourceResult::Refused => w.byte(2)?,
-                    SourceResult::Unknown => return Err(Error::Encoding),
+                    SourceResult::Unknown(_) => return Err(Error::Encoding),
                 }
             }
         }
@@ -354,15 +355,18 @@ impl SourceMessage {
             10 => {
                 let seq = positive(r.u64()?)?;
                 let request_id = positive(r.u32()?)?;
-                let result = SaveResult::read(r)?;
+                let mut result = SaveResult::read(r)?;
                 let outcome = if matches!(result, SaveResult::Accepted { .. }) {
-                    let Some(Response::Settled(receipt)) = Response::decode(None, blob(r)?) else {
-                        return Err(Error::Encoding);
-                    };
-                    if receipt.request != Some(request_id) {
-                        return Err(Error::Encoding);
+                    match Response::decode(None, blob(r)?) {
+                        Some(Response::Settled(receipt)) if receipt.request == Some(request_id) => {
+                            Some(Box::new(receipt))
+                        }
+                        Some(Response::Unknown(kind)) => {
+                            result = SaveResult::Unknown(kind);
+                            None
+                        }
+                        _ => return Err(Error::Encoding),
                     }
-                    Some(Box::new(receipt))
                 } else {
                     None
                 };
@@ -420,7 +424,7 @@ impl SourceMessage {
                     }
                     1 => SourceResult::NoSource,
                     2 => SourceResult::Refused,
-                    _ => SourceResult::Unknown,
+                    number => SourceResult::Unknown(number),
                 },
             },
             _ => return Err(Error::Encoding),
@@ -574,7 +578,7 @@ impl SaveResult {
             }
             Self::Refused => w.byte(4),
             Self::Fault => w.byte(5),
-            Self::Unknown => Err(Error::Encoding),
+            Self::Unknown(_) => Err(Error::Encoding),
         }
     }
 
@@ -599,7 +603,7 @@ impl SaveResult {
             },
             4 => Self::Refused,
             5 => Self::Fault,
-            _ => Self::Unknown,
+            number => Self::Unknown(number),
         };
         result.check()?;
         Ok(result)

@@ -971,7 +971,7 @@ async fn t_conn_12_description_is_signed_and_independent_of_spaces() {
                 Refused::Features => m.requires.push("unsupported".into()),
                 Refused::UpdateRequired => m.understands.clear(),
                 Refused::Authentication => *m.signature.last_mut().unwrap() ^= 1,
-                Refused::Unavailable | Refused::Unknown => unreachable!(),
+                Refused::Unavailable | Refused::Unknown(_) => unreachable!(),
             }
             let refusal = exchange(&mut denied, m).await;
             assert!(matches!(refusal, Control::Refused { reason: actual, .. } if actual == reason));

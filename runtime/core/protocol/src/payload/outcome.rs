@@ -74,8 +74,8 @@ pub enum Response {
     Rejected {
         reason: Reason,
     },
-    /// A kind that this build does not know. It is only read.
-    Unknown,
+    /// The number of a kind that this build does not know. It is only read.
+    Unknown(u8),
 }
 
 /// The highest number of a kind that [`Response`] has.
@@ -96,8 +96,9 @@ impl Response {
     /// Decodes a frame reply with its retry key or an installation without one.
     pub fn decode(event: Option<Vec<u8>>, bytes: &[u8]) -> Option<Self> {
         // Only the build that defines a kind can tell what follows it.
-        if *bytes.first()? > LAST_KIND {
-            return Some(Self::Unknown);
+        let kind = *bytes.first()?;
+        if kind > LAST_KIND {
+            return Some(Self::Unknown(kind));
         }
         let mut r = Reader::payload(bytes);
         let mut skipped_detail = false;
@@ -177,7 +178,7 @@ impl Response {
                 w.byte(3)?;
                 w.u32(*retry_after_ms)?;
             }
-            Self::Unknown => return Err(Error::Encoding),
+            Self::Unknown(_) => return Err(Error::Encoding),
             Self::Rejected { reason } => {
                 w.byte(LAST_KIND)?;
                 write_reason(w, reason)?;
@@ -329,7 +330,7 @@ fn read_reason(r: &mut Reader) -> Result<(Reason, bool)> {
     .get(code as usize)
     .copied() else {
         // A future class has no interpretable detail in this client.
-        return Ok((Reason::new(Unknown), !bytes.is_empty()));
+        return Ok((Reason::new(Unknown(code)), !bytes.is_empty()));
     };
     if bytes.is_empty() {
         return Ok((Reason::new(class), false));
@@ -361,7 +362,8 @@ fn read_reason(r: &mut Reader) -> Result<(Reason, bool)> {
                 true,
             ));
         }
-        NotFound | Unavailable | StaleRender | Role(_) | Session(_) | Unsupported(_) | Unknown => {
+        NotFound | Unavailable | StaleRender | Role(_) | Session(_) | Unsupported(_)
+        | Unknown(_) => {
             return Err(Error::Encoding);
         }
     };

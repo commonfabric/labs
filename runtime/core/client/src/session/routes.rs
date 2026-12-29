@@ -3,7 +3,7 @@
 
 use super::*;
 use commonfabric_core_protocol::{
-    describe::{DESCRIBED, Described},
+    describe::{Answer, DESCRIBED},
     outcome_query::{SETTLED, Settled},
     protocol::{ClientMessage, FrameMessage, SUBSCRIBE, UnsubscribeMessage},
     resolve::{RESOLVED, ResolvedMessage},
@@ -103,7 +103,7 @@ impl Routes {
                 "detail":commonfabric_core_protocol::outcome::Detail::Limit { limit, value },
             }),
             Refusal::Refused => json!({"status":"refused"}),
-            Refusal::Unknown => json!({"status":"refused","class":"unknown"}),
+            Refusal::Unknown(number) => crate::ClientError::unknown_answer(number).0,
         };
         self.deliver(Key::Request(m.request_id), Err(Failure(detail).into()));
     }
@@ -122,8 +122,8 @@ impl Routes {
                 if let Some(key) = Key::event(&failure.client_event_id) {
                     use commonfabric_core_protocol::interaction::Reason;
                     let error = match failure.reason {
-                        Reason::Unknown => {
-                            Failure(json!({"status":"refused","class":"unknown"})).into()
+                        Reason::Unknown(number) => {
+                            crate::ClientError::unknown_answer(number).into()
                         }
                         reason => crate::ClientError::Protocol(format!("{reason:?}")).into(),
                     };
@@ -157,7 +157,7 @@ impl Routes {
             },
             10 | 11 => reader.u32().ok(),
             RESOLVED => ResolvedMessage::decode(&bytes).map(|m| m.request_id),
-            DESCRIBED => Described::decode(&bytes).map(|m| m.request_id),
+            DESCRIBED => Answer::decode(&bytes).map(|m| m.request_id()),
             SETTLED => Settled::decode(&bytes).map(|m| m.request_id),
             CREATED => Created::decode(&bytes).map(|m| m.request_id),
             NONCE => Nonce::decode(&bytes).map(|m| m.request_id),

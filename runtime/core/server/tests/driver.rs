@@ -356,7 +356,7 @@ mod vectors {
             Outcome::Busy { retry_after_ms } => {
                 json!({"kind": "busy", "retryAfterMs": retry_after_ms})
             }
-            Outcome::Unknown => json!({"kind": "unknown"}),
+            Outcome::Unknown(_) => json!({"kind": "unknown"}),
             other => panic!("Expected full reply, got {other:?}"),
         };
         value["clientEventId"] = json!(hex(&event.client_event_id));

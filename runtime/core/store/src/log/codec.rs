@@ -429,6 +429,9 @@ mod recorded_class_tests {
             let stated = encode(OUTCOME_PREFIX, &told).unwrap();
             assert_eq!(EventOutcome::decode(&stated).unwrap(), told);
         }
+        let [unknown, unavailable] = [ReasonClass::Unknown(200), ReasonClass::Unavailable]
+            .map(|class| EventOutcome::Refused(RefusalReason::class(class)).encode());
+        assert_eq!(unknown.unwrap(), unavailable.unwrap());
         let guard = EventOutcome::Refused(RefusalReason::class(ReasonClass::Guard));
         let kept = guard.encode().unwrap();
         assert_eq!(EventOutcome::decode(&kept).unwrap(), guard);

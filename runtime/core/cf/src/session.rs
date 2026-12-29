@@ -566,7 +566,7 @@ impl Session {
                         self.discard(open.number).await;
                     } else if refuses(error.as_ref()) {
                         let last = window.take();
-                        if last.is_none() || last == refused {
+                        if !may_ask_again(error.as_ref(), last.as_deref(), refused.as_deref()) {
                             return Err(error);
                         }
                         refused = last;
@@ -813,6 +813,18 @@ fn refuses(error: &(dyn std::error::Error + Send + Sync + 'static)) -> bool {
     })
 }
 
+/// Whether a refusal of a view can be asked about once more. `last` is the plan
+/// of the last window that the follow delivered, and `refused` the plan of the
+/// last one that a refusal followed. A refusal that this client does not know
+/// ends the follow (CONN-28).
+fn may_ask_again(
+    error: &(dyn std::error::Error + Send + Sync + 'static),
+    last: Option<&str>,
+    refused: Option<&str>,
+) -> bool {
+    ClientError::unknown_number(error).is_none() && last.is_some() && last != refused
+}
+
 /// Sends every window of a view, and leaves the plan of the last in `window`.
 async fn stream(
     lease: &Lease,
@@ -932,4 +944,26 @@ pub(super) async fn run(cli: Cli, options: SessionOptions, journal: Journal) -> 
     result?;
     drained?;
     Ok(Value::Null)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn t_conn_19_an_unknown_refusal_ends_a_follow() {
+        let refused = |reply| -> Box<dyn std::error::Error + Send + Sync> { Failure(reply).into() };
+        let known = refused(json!({"status":"refused","class":"unavailable"}));
+        let unknown = refused(json!({"status":"refused","class":"unknown","number":200}));
+        assert!(refuses(known.as_ref()) && refuses(unknown.as_ref()));
+        for (last, before, again) in [
+            (None, None, false),
+            (Some("a"), None, true),
+            (Some("a"), Some("a"), false),
+            (Some("b"), Some("a"), true),
+        ] {
+            assert_eq!(may_ask_again(known.as_ref(), last, before), again);
+            assert!(!may_ask_again(unknown.as_ref(), last, before));
+        }
+    }
 }

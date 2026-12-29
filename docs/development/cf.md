@@ -88,7 +88,8 @@ out. When a call ends with either status, whether its event committed is
 unknown, and `cf outcome ID` finds out. The status `uncertain` (exit 16) means
 that the deployment answered something that this `cf` does not know, so the
 event may have taken effect. `cf` does not send it again. A refusal for a reason
-that this `cf` does not know has the `class` `unknown`. `error` covers failures without a status of their
+that this `cf` does not know has the `class` `unknown`. Both give the number of
+the unknown answer in `number`. `error` covers failures without a status of their
 own. A committed call has `not_kept` in its result if the instance runs an
 earlier version of its pattern and wrote a value for a field that the installed
 version no longer has. That value is lost, and the rest is saved. A value that

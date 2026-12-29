@@ -511,9 +511,10 @@ pub enum Outcome {
         retry_after_ms: u32,
     },
     PlanChanged,
-    /// A kind that this build does not know. The event may have taken effect.
+    /// The number of a kind that this build does not know. The event may have
+    /// taken effect.
     #[cfg(not(target_arch = "wasm32"))]
-    Unknown,
+    Unknown(u8),
 }
 
 /// Core-produced dictionaries for a particular session delivery.
@@ -605,8 +606,8 @@ pub enum Refusal {
     NotSupported,
     /// The visible instance exports no presentation.
     NoView,
-    /// A reason that this build does not know. It is only read.
-    Unknown,
+    /// The number of a reason that this build does not know. It is only read.
+    Unknown(u8),
 }
 
 /// A display-only text update to an opaque hole reference.
@@ -1028,7 +1029,7 @@ impl ServerMessage {
                     Refusal::Unavailable => w.u8(5)?,
                     Refusal::NotSupported => w.u8(6)?,
                     Refusal::NoView => w.u8(7)?,
-                    Refusal::Unknown => return Err(CodecError("Unknown refusal reason")),
+                    Refusal::Unknown(_) => return Err(CodecError("Unknown refusal reason")),
                 }
             }
             Self::Stream(m) => {
@@ -1337,7 +1338,7 @@ fn read_server(r: &mut Reader<'_>, tag: u8) -> Result<ServerMessage> {
                 6 => Refusal::NotSupported,
                 7 => Refusal::NoView,
                 2 | 3 => return Err(CodecError("Invalid refusal reason")),
-                _ => Refusal::Unknown,
+                number => Refusal::Unknown(number),
             };
             ServerMessage::Refusal(RefusalMessage {
                 seq,
@@ -1500,7 +1501,7 @@ impl Outcome {
             call::Response::Settled(receipt) => Self::Receipt(Box::new(receipt)),
             call::Response::Rejected { reason } => Self::Rejected { reason },
             call::Response::Busy { retry_after_ms } => Self::Busy { retry_after_ms },
-            call::Response::Unknown => Self::Unknown,
+            call::Response::Unknown(kind) => Self::Unknown(kind),
         }
     }
 
@@ -1511,7 +1512,7 @@ impl Outcome {
             }
             Self::Rejected { reason } => return call::Response::Rejected { reason },
             Self::Busy { retry_after_ms } => return call::Response::Busy { retry_after_ms },
-            Self::Unknown => return call::Response::Unknown,
+            Self::Unknown(kind) => return call::Response::Unknown(kind),
             Self::Committed { allocations } => Disposition::Committed {
                 positions: call::Positions::default(),
                 result: Shown::Value(call::Value::Bytes(allocations)),

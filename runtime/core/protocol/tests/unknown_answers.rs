@@ -2,14 +2,18 @@
 
 #![cfg(not(target_arch = "wasm32"))]
 
+use commonfabric_core_ir::plan::{LineageId, PlanHash, WorkCounts};
 use commonfabric_core_protocol::{
+    describe::{Answer, Callable, Described, Export, Field, Type},
     interaction,
     outcome::{Outcome as Receipt, Reason, ReasonClass, Response},
     outcome_query::{Settled, SettledState},
     protocol::{
         DecodeError, EventOutcome, FrameMessage, Outcome, Refusal, RefusalMessage, ServerMessage,
     },
+    resolve::{ExportKind, Kind, Resolved, ResolvedMessage},
     session::{Closing, Control, Refused, Routing},
+    source::{SaveResult, SourceMessage, SourceResult},
     space::{CreateResult, Created},
 };
 
@@ -37,7 +41,7 @@ fn an_unknown_reason_refuses_the_request_that_it_answers() {
     for (number, reason) in [
         (0, Refusal::Refused),
         (7, Refusal::NoView),
-        (LATER, Refusal::Unknown),
+        (LATER, Refusal::Unknown(LATER)),
     ] {
         let bytes = Routing {
             session: 2,
@@ -82,7 +86,10 @@ fn an_unknown_reason_is_read_only_with_its_data_in_the_extension_fields() {
     let ServerMessage::Refusal(message) = ServerMessage::decode(&fields).unwrap() else {
         panic!("Expected a refusal")
     };
-    assert_eq!((message.request_id, message.reason), (9, Refusal::Unknown));
+    assert_eq!(
+        (message.request_id, message.reason),
+        (9, Refusal::Unknown(LATER))
+    );
 
     let before = sized(&[body, &data, &1u32.to_le_bytes(), &session]);
     assert_eq!(Routing::decode(&before), None);
@@ -122,7 +129,7 @@ fn an_unknown_class_is_not_read_as_a_known_one() {
             },
             other => panic!("{other:?}"),
         };
-        assert_eq!(reason.class(), ReasonClass::Unknown);
+        assert_eq!(reason.class(), ReasonClass::Unknown(LATER));
         assert_eq!(reason.class().name(), "unknown");
     }
 }
@@ -166,7 +173,7 @@ fn an_unknown_kind_of_outcome_leaves_the_rest_of_its_frame_readable() {
         .collect();
     assert_eq!(
         kinds,
-        [Outcome::Unknown, Outcome::Busy { retry_after_ms: 1 }]
+        [Outcome::Unknown(LATER), Outcome::Busy { retry_after_ms: 1 }]
     );
     // A kind that this build knows has to be whole.
     assert!(FrameMessage::decode_batch(&frame(&[3, 1])).is_err());
@@ -205,7 +212,7 @@ fn an_unknown_answer_about_an_event_is_an_unknown_state() {
         let settled = Settled::decode(&bytes).unwrap();
         assert_eq!(
             (settled.request_id, settled.state),
-            (5, SettledState::Unknown)
+            (5, SettledState::Unknown(LATER))
         );
     }
 }
@@ -223,7 +230,7 @@ fn an_unknown_answer_to_a_creation_is_an_unknown_result() {
     let created = Created::decode(&bytes).unwrap();
     assert_eq!(
         (created.request_id, created.result),
-        (5, CreateResult::Unknown)
+        (5, CreateResult::Unknown(LATER))
     );
 }
 
@@ -249,7 +256,7 @@ fn an_unknown_interaction_failure_names_its_event() {
     .unwrap();
     let failure = interaction::Failure::decode(&bytes).unwrap();
     assert_eq!((failure.session, failure.client_event_id), (3, vec![4; 32]));
-    assert_eq!(failure.reason, interaction::Reason::Unknown);
+    assert_eq!(failure.reason, interaction::Reason::Unknown(LATER));
 }
 
 /// T-CONN-17: the time to wait stays readable beside a later reason.
@@ -266,8 +273,8 @@ fn a_later_reason_is_unknown_and_keeps_its_time_to_wait() {
             retry_after_ms,
         };
         for (known, unknown) in [
-            (closing(Closing::Restart), closing(Closing::Unknown)),
-            (refused(Refused::Features), refused(Refused::Unknown)),
+            (closing(Closing::Restart), closing(Closing::Unknown(LATER))),
+            (refused(Refused::Features), refused(Refused::Unknown(LATER))),
         ] {
             let mut bytes = known.encode().unwrap();
             // Header, count of fields, and the head of the first field.
@@ -278,4 +285,245 @@ fn a_later_reason_is_unknown_and_keeps_its_time_to_wait() {
             assert_eq!(unknown.encode(), None);
         }
     }
+}
+
+/// Two messages of a known kind that differ in one number, with that number
+/// set to one that no version defines.
+fn later(one: Vec<u8>, other: Vec<u8>) -> Vec<u8> {
+    assert_eq!(one.len(), other.len());
+    let differs: Vec<_> = (0..one.len()).filter(|&at| one[at] != other[at]).collect();
+    let [at] = differs[..] else {
+        panic!("Expected one difference, not {differs:?}")
+    };
+    let mut bytes = one;
+    bytes[at] = LATER;
+    bytes
+}
+
+fn saved(result: SaveResult, outcome: Option<Receipt>) -> Vec<u8> {
+    SourceMessage::SavePatternResult {
+        seq: 1,
+        request_id: 5,
+        result,
+        outcome: outcome.map(Box::new),
+    }
+    .encode()
+    .unwrap()
+}
+
+#[test]
+fn an_unknown_answer_to_a_save_is_an_unknown_result() {
+    use commonfabric_core_protocol::outcome::Disposition;
+    let accepted = |disposition| {
+        saved(
+            SaveResult::Accepted {
+                plan_hash: [1; 32],
+                sub_plan_hashes: vec![],
+                lock: b"{}".to_vec(),
+                diagnostics: vec![],
+            },
+            Some(Receipt {
+                not_kept: vec![],
+                observation: None,
+                event: None,
+                request: Some(5),
+                generation: 1,
+                disposition,
+            }),
+        )
+    };
+    for bytes in [
+        later(
+            saved(SaveResult::Refused, None),
+            saved(SaveResult::Fault, None),
+        ),
+        // The kind of the outcome in an accepted save.
+        later(
+            accepted(Disposition::Fault),
+            accepted(Disposition::PlanChanged),
+        ),
+    ] {
+        let Some(SourceMessage::SavePatternResult {
+            request_id,
+            result,
+            outcome,
+            ..
+        }) = SourceMessage::decode(&bytes)
+        else {
+            panic!("Expected the result of a save")
+        };
+        assert_eq!(
+            (request_id, result, outcome),
+            (5, SaveResult::Unknown(LATER), None)
+        );
+        assert_eq!(
+            SourceMessage::SavePatternResult {
+                seq: 1,
+                request_id,
+                result: SaveResult::Unknown(LATER),
+                outcome: None,
+            }
+            .encode(),
+            None
+        );
+    }
+}
+
+#[test]
+fn an_unknown_answer_about_a_source_is_an_unknown_result() {
+    let reply = |result| {
+        SourceMessage::SourceReply {
+            seq: 1,
+            request_id: 5,
+            plan_hash: [1; 32],
+            result,
+        }
+        .encode()
+    };
+    let bytes = later(
+        reply(SourceResult::NoSource).unwrap(),
+        reply(SourceResult::Refused).unwrap(),
+    );
+    let Some(SourceMessage::SourceReply {
+        request_id, result, ..
+    }) = SourceMessage::decode(&bytes)
+    else {
+        panic!("Expected a source reply")
+    };
+    assert_eq!((request_id, result), (5, SourceResult::Unknown(LATER)));
+    assert_eq!(reply(SourceResult::Unknown(LATER)), None);
+}
+
+#[test]
+fn an_unknown_answer_or_kind_of_target_is_an_unknown_resolution() {
+    let resolved = |result| {
+        ResolvedMessage {
+            seq: 1,
+            request_id: 5,
+            result,
+        }
+        .encode()
+    };
+    let found = |kind| {
+        resolved(Resolved::Found {
+            kind,
+            space: [1; 32],
+            entity: [2; 32],
+            canonical: "cf://localhost/space".into(),
+        })
+        .unwrap()
+    };
+    let export = |what| found(Kind::Export { export: 7, what });
+    let mut answer = resolved(Resolved::NotFound).unwrap();
+    *answer.last_mut().unwrap() = LATER;
+    for bytes in [
+        answer,
+        later(found(Kind::Space), found(Kind::Row)),
+        later(export(ExportKind::View), export(ExportKind::Query)),
+    ] {
+        let message = ResolvedMessage::decode(&bytes).unwrap();
+        assert_eq!(
+            (message.request_id, message.result),
+            (5, Resolved::Unknown(LATER))
+        );
+    }
+    assert_eq!(resolved(Resolved::Unknown(LATER)), None);
+}
+
+#[test]
+fn a_description_with_an_unknown_kind_is_an_unknown_answer() {
+    let described = |kind, ty: Type, callable| {
+        let verb = kind == ExportKind::Verb;
+        Described {
+            origins: None,
+            existence: None,
+            seq: 1,
+            request_id: 5,
+            lineage: LineageId([1; 32]),
+            plan_hash: PlanHash([2; 32]),
+            system: false,
+            exports: vec![Export {
+                id: 17,
+                name: "items".into(),
+                kind,
+                description: None,
+                parameters: vec![],
+                rows: (!verb).then(|| ty.clone()),
+                event: verb.then(|| ty.clone()),
+                result: verb.then_some(ty),
+                needs_person: false,
+                callable: verb.then_some(callable),
+                effects: vec![],
+                requirements: vec![],
+                work: WorkCounts {
+                    rows_returned: true,
+                    changes_since_read: false,
+                    relations_scanned: Default::default(),
+                    reference_hops: 0,
+                    other_spaces: 0,
+                    first_result_round_trips: 1,
+                },
+            }],
+            indexes: vec![],
+        }
+        .encode()
+        .unwrap()
+    };
+    let rows = |ty| {
+        Type::Record(vec![Field {
+            id: 1,
+            name: "title".into(),
+            optional: false,
+            label: String::new(),
+            ty,
+        }])
+    };
+    let text = || Box::new(Type::Scalar("text".into()));
+    let read = |kind, ty| described(kind, rows(ty), Callable::Meets);
+    let call = |callable| described(ExportKind::Verb, rows(*text()), callable);
+    for bytes in [
+        later(
+            read(ExportKind::View, *text()),
+            read(ExportKind::Query, *text()),
+        ),
+        later(
+            read(ExportKind::View, Type::Array(text())),
+            read(ExportKind::View, Type::Optional(text())),
+        ),
+        later(call(Callable::Meets), call(Callable::AtCommit)),
+    ] {
+        assert_eq!(
+            Answer::decode(&bytes),
+            Some(Answer::Unknown {
+                request_id: 5,
+                kind: LATER
+            })
+        );
+        assert_eq!(Described::decode(&bytes), None);
+    }
+    // A damaged description is no answer.
+    let returned = |rows_returned| {
+        let mut known = Described::decode(&read(ExportKind::View, *text())).unwrap();
+        known.exports[0].work.rows_returned = rows_returned;
+        known.encode().unwrap()
+    };
+    assert_eq!(
+        Answer::decode(&later(returned(false), returned(true))),
+        None
+    );
+}
+
+/// A class that is read is written again with its number.
+#[test]
+fn an_unknown_class_keeps_its_number() {
+    let reason = Reason::new(ReasonClass::Unknown(LATER));
+    let bytes = Response::Rejected {
+        reason: reason.clone(),
+    }
+    .encode()
+    .unwrap();
+    assert_eq!(
+        Response::decode(None, &bytes),
+        Some(Response::Rejected { reason })
+    );
 }

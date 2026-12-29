@@ -5,7 +5,6 @@ use crate::Label;
 use commonfabric_core_identity::{Kind, ReadsFor, Role};
 use commonfabric_core_protocol::lifecycle::open_bytes;
 use commonfabric_core_protocol::protocol::ClientMessage;
-use commonfabric_core_protocol::session::{Closing, Refused};
 use commonfabric_core_protocol::{cose, interaction};
 use tokio::net::TcpListener;
 use tokio_tungstenite::tungstenite::protocol::Role as SocketRole;

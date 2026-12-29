@@ -646,7 +646,8 @@ itself for a write that it sent, unless its program turns that off. It makes one
 attempt at once after a lost connection. After `restart`, `expired` and
 `unavailable` it waits as above, within the limit that its program sets for the
 write. Its own wait starts again with each write. The native client does what
-CONN-28 says. The rest of CONN-27, and CONN-28 in the browser, are not built.
+CONN-28 says, and also gives the number of the answer that it does not know. The
+rest of CONN-27, and CONN-28 in the browser, are not built.
 
 ### Builds and assets
 

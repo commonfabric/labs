@@ -1,5 +1,5 @@
 //! First-immediate sender for one pure value-replacement handler.
-use crate::{Address, Client, Json, Result, session::Key};
+use crate::{Address, Client, Json, LabeledOutcome, Result, session::Key};
 use commonfabric_core_identity::{SigningKey, sha256, space_digest};
 use commonfabric_core_protocol::interaction::{
     Body, Id, LiveBurst, Micro, Opening, ReplayBurst, Session, Signed, Target, step_head,
@@ -173,7 +173,15 @@ impl Setter {
             .iter()
             .find(|m| m.client_event_id == id)
             .ok_or("Missing burst reply")?;
-        let result = crate::values::outcome(&item.kind, address)?;
+        let result = client
+            .concluded(
+                sha256(&id),
+                LabeledOutcome {
+                    json: crate::values::outcome(&item.kind, address)?,
+                    ..Default::default()
+                },
+            )
+            .json;
         if matches!(item.kind, Outcome::Receipt(_)) {
             self.settled(id);
         }

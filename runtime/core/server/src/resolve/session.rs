@@ -543,7 +543,7 @@ impl Resolver<'_> {
                 let (entity, target) = match self.resolve(store, &text) {
                     Resolved::Found { entity, kind, .. } => (entity, kind),
                     Resolved::NotFound => return Err(NotFound),
-                    Resolved::Unavailable { .. } | Resolved::Unknown => return Err(Unavailable),
+                    Resolved::Unavailable { .. } | Resolved::Unknown(_) => return Err(Unavailable),
                 };
                 let id = Id::from_bytes(entity);
                 let Some(Target::Row(key, _, _)) =
