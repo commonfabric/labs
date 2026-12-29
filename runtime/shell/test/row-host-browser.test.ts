@@ -768,7 +768,7 @@ async function drive(page: Page) {
         expect(await page.locator("#first").innerHTML()).toBe("");
         expect(sessions).toHaveLength(opened);
         await mount("first");
-        await counter("first", 6).waitFor();
+        await counter("first", 7).waitFor();
 
         // A revocation ends the mount, and the host learns why.
         await revoke(deployment, owner, home, did);
