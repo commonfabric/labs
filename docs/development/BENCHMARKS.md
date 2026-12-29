@@ -355,12 +355,24 @@ different labels. The owner's event counts the open offers and stores the number
 for the owner alone. The number of rows is the same at each size, so a
 difference between the sizes comes from the labels.
 
-A timing includes the server's work with labels for one event. It opens the labels
-of the space, gives each row its label, runs the handler, and checks the value
-that the handler writes. The server can open the labels more than once for an
+A timing includes the server's work with labels for one event. It opens the
+labels of the space, gives each row its label, runs the handler, and checks the
+value that the handler writes. The server can open the labels more than once for an
 event. The workload does so once. The label records are already in memory, as on
 a server that has handled an earlier event of the space. The timing leaves out
 reading the rows from the store and writing the result to the disk.
+
+A run of 2026-12-29 on an Intel Xeon Platinum 8573C had these lowest times of
+300 samples:
+
+| Different labels | Lowest time |
+| ---------------- | ----------- |
+| 10               | 7.9 ms      |
+| 100              | 8.3 ms      |
+| 1,000            | 11.7 ms     |
+
+The time grows in proportion to the number of labels, by about 4 µs for each
+label. Most of the time at each size does not depend on the number of labels.
 
 To run it:
 
