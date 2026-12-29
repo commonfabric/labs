@@ -1772,19 +1772,21 @@ handler of the page as a `Verb` for its control.
 A part cannot store other data yet. If the page omits a `PerUser` or shared field, the part
 reads its declared default without storing it. Without a default, the place of
 the part shows "This item is not available." and the rest of the page works.
-The same applies when a handler of the part reads or writes a field that the page
-passed, as in `<Rating stars={state.stars} />`. A part that fails for another
-reason shows the same text.
-One case still refuses the whole page: where the browser draws the parts, they
-share the limits of the page, and reaching one of these limits ends it. On a
-page that can show instances, a part whose handler writes a passed field is
-drawn, but its control changes nothing, and no message says so. A part can show
-a stored field that the page passes. Keep the field in the page, and put the
-control that writes it there too, or pass a handler of the page to the part as a
-`Verb`. The compiler gives a notice (`DATA-36`) where a page draws a part with a
-handler that uses a stored field, whether the page passes it or not, or a list
-or a `Verb` that the page passes. It gives none about a `PerSession` field that
-the page does not pass. A page can also show an
+A part that fails for another reason shows the same text. Where the browser
+draws the parts, they share the limits of the page. Reaching one of these
+limits ends the page.
+
+A page can pass a stored field to a part, as in
+`<Rating stars={state.stars} />`. When the server draws the part, its handler
+can read and write that field. Declare the same scope on both sides. A change
+to a `PerSpace` field appears for everyone who can read it. A change to a
+`PerUser` field updates the row for the person who pressed the control. The
+field's label and write rules still apply.
+
+If a part keeps a `PerSession` field, keep the writer of the stored field in
+the page and pass the handler as a `Verb`. The compiler gives a notice
+(`DATA-36`) for a handler that needs storage the part cannot use, including a
+field the part would store itself. A page can also show an
 [instance](#show-another-instances-view) of the pattern, which stores its own
 fields.
 

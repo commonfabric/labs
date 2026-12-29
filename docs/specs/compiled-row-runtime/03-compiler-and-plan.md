@@ -1047,7 +1047,7 @@ and allows the build to proceed.
 | Refused flow | A sink site's value, destination, or whether it runs carries a declared label that the kernel does not let flow to the site's declared destination, on every path to the site | Error |
 | Blank control | A text control's `value` is a private field that the control never shows (CLIENT-62) | Error |
 | Flow refused on a path | Some reaching paths are refused and others allowed or undecided, or a later observation causes a refusal at completion | Notice |
-| Handler of a part that cannot run | A page draws a sub-pattern with a handler that uses a field which the sub-pattern would store or which the page passes (DATA-36). A `PerSession` field that the page does not pass is excepted. | Notice, until a page can draw such a sub-pattern |
+| Handler of a part that cannot run | A page draws a sub-pattern with a handler that uses a field which the sub-pattern would store or which the page passes (DATA-36). The notice excludes a `PerSession` field that the page does not pass and a stored field passed directly from the page to a part that the server can compose. | Notice, until a page can draw such a sub-pattern |
 | Lock change | The compile would change the lock | Error, unless asked to update |
 | Recomputed over an unbounded collection | An `Apply` has an input with no bound | Notice |
 | No index | A filter or an order has no index to serve it | Notice |
