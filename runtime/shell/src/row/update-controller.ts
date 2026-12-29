@@ -18,31 +18,71 @@ import {
   showLocation,
 } from "./location.ts";
 
-/** Keeps unsaved actions visible until a person explicitly chooses replacement. */
-export function showUnconfirmed(
+/** Lists `actions` over the page, with a button that calls `proceed`. */
+function listActions(
+  title: string,
   actions: readonly UnconfirmedAction[],
+  choice: string,
   proceed: () => void,
 ) {
   const notice = document.createElement("dialog");
   const heading = document.createElement("h2");
-  heading.textContent = "These unconfirmed actions could not be saved.";
+  heading.textContent = title;
   const list = document.createElement("ol");
   for (const { label, space, instance, clientEventId } of actions) {
     const item = document.createElement("li");
     item.textContent = [label, space, instance, clientEventId].join(" · ");
     list.append(item);
   }
-  const reload = document.createElement("button");
-  reload.textContent = "Reload without saving";
-  reload.onclick = (event) => {
+  const button = document.createElement("button");
+  button.textContent = choice;
+  button.onclick = (event) => {
     if (!event.isTrusted || !navigator.userActivation.isActive) return;
-    reload.disabled = true;
+    button.disabled = true;
     proceed();
   };
-  notice.oncancel = (event) => event.preventDefault();
-  notice.append(heading, list, reload);
+  notice.append(heading, list, button);
   document.body.append(notice);
   notice.showModal();
+  return notice;
+}
+
+/** Keeps unsaved actions visible until a person explicitly chooses replacement. */
+export function showUnconfirmed(
+  actions: readonly UnconfirmedAction[],
+  proceed: () => void,
+) {
+  const notice = listActions(
+    "These unconfirmed actions could not be saved.",
+    actions,
+    "Reload without saving",
+    proceed,
+  );
+  notice.oncancel = (event) => event.preventDefault();
+}
+
+/** Lists the waiting actions, and returns whether the person gives them up. */
+export function choosesToForget(actions: readonly UnconfirmedAction[]) {
+  const chosen = Promise.withResolvers<boolean>();
+  const notice = listActions(
+    "These changes are not confirmed. They will not be sent again.",
+    actions,
+    "Give up these changes",
+    () => {
+      chosen.resolve(true);
+      notice.close();
+    },
+  );
+  const keep = document.createElement("button");
+  keep.textContent = "Keep them";
+  keep.onclick = () => notice.close();
+  notice.append(keep);
+  keep.focus();
+  notice.onclose = () => {
+    notice.remove();
+    chosen.resolve(false);
+  };
+  return chosen.promise;
 }
 
 /** Shell services constructed only for ordinary, authenticated navigation. */

@@ -313,6 +313,15 @@ export class RowSession {
     return count;
   }
 
+  /**
+   * Gives up every waiting action, also in storage, so that no later page sends
+   * it. If the server has run an action already, its effect stays.
+   */
+  async forget() {
+    await this.#store.forget();
+    this.#changed();
+  }
+
   /** Whether the person discarded the action, so that no reason is shown. */
   discarded(clientEventId: string) {
     return this.#discarded.has(clientEventId);
@@ -599,26 +608,14 @@ export class RowSession {
     return sessionStorage.getItem(this.#tried)?.split(" ") ?? [];
   }
 
-  /**
-   * Loads the page again for an end that asks for an update of the page. After
-   * an end for a message that the server could not read, the action that caused
-   * it is kept out of storage, once it can be only one.
-   */
-  async end(message: EndSession) {
-    if (message.kind === "closing" && message.reason === "protocol") {
-      try {
-        await this.#store.withhold();
-      } catch (error) {
-        this.#report(error);
-      }
-      return false;
-    }
+  /** Loads the page again for an end that asks for an update of the page. */
+  end(message: EndSession) {
     if (
       message.kind === "closing"
         ? message.reason !== "features"
         : message.reason !== "update-required"
-    ) return false;
-    return await this.reload();
+    ) return Promise.resolve(false);
+    return this.reload();
   }
 
   /**

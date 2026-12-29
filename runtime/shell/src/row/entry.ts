@@ -73,6 +73,7 @@ import { proposeSpaceAct } from "./space-act.ts";
 import { installTheme } from "./theme.ts";
 import {
   bootRowShell,
+  choosesToForget,
   type Runtime,
   startSession,
 } from "./update-controller.ts";
@@ -560,18 +561,16 @@ async function browserRuntime(
       action(document.body, "Reconnect", async () => {
         // The next page sends the actions that still wait on this one.
         if (!current || !session?.pending.length) return location.reload();
-        let replaced;
-        try {
-          replaced = await session.reload();
-        } catch (cause) {
-          throw new Error(
-            (cause instanceof Error ? cause.message : "Action failed") +
-              " To open the page without these changes, reload it in the browser.",
-            { cause },
-          );
-        }
-        if (!replaced) location.reload();
+        if (!await session.reload()) location.reload();
       });
+      if (current && session?.pending.length) {
+        const waiting = session;
+        action(document.body, "Reconnect without these changes", async () => {
+          if (!await choosesToForget(waiting.pending)) return;
+          await waiting.forget();
+          location.reload();
+        });
+      }
     } else {
       document.body.append(
         element("p", "Reopen the invitation link to try again."),

@@ -623,6 +623,22 @@ async function drive(page: Page) {
         served.set(core, readable);
         await counter("first", 6).waitFor();
 
+        // A message that the server could not read ends the mount. The page
+        // does not connect again.
+        const opened = sessions.length;
+        for (const session of sessions.filter((s) => s.open)) {
+          session.page.send(Buffer.from(encodeControl({
+            kind: "closing",
+            reason: "protocol",
+          })));
+          session.page.close();
+        }
+        await endedAs("first", "ended protocol");
+        expect(await page.locator("#first").innerHTML()).toBe("");
+        expect(sessions).toHaveLength(opened);
+        await mount("first");
+        await counter("first", 6).waitFor();
+
         // A revocation ends the mount, and the host learns why.
         await revoke(deployment, owner, home, did);
         await endedAs("first", "ended authority");

@@ -62,6 +62,7 @@ import { hasPendingInvitation } from "../src/row/join-link.ts";
 import { openExternalUrl } from "../src/row/location.ts";
 import {
   bootRowShell,
+  choosesToForget,
   consumeRowJoin,
   type InvitationClient,
   joinRowSpace,
@@ -108,6 +109,9 @@ class Control {
   parentNode?: Control;
   disabled = false;
   onclick?: (e: { isTrusted: boolean }) => void;
+  onclose?: () => void;
+
+  focus() {}
 
   append(...children: Control[]) {
     for (const child of children) {
@@ -127,6 +131,7 @@ class Control {
 
   close() {
     this.open = false;
+    this.onclose?.();
   }
 
   remove() {
@@ -2565,6 +2570,37 @@ describe("Row shell browser", () => {
     expect(reloads).toBe(1);
   });
 
+  it("lists the waiting actions, and gives them up only for the person's own click", async () => {
+    using page = browser();
+    const actions = ["e1", "e2"].map((clientEventId) => ({
+      clientEventId,
+      label: "Save",
+      space: "aa",
+      instance: "bb",
+    }));
+    const lines = actions.map(({ clientEventId }) =>
+      "Save · aa · bb · " + clientEventId
+    );
+    const open = () => {
+      const chosen = choosesToForget(actions);
+      const dialog = page.body.children[0];
+      expect(dialog.children[1].children.map((item) => item.textContent))
+        .toEqual(lines);
+      return { chosen, dialog };
+    };
+    const kept = open();
+    kept.dialog.children[2].onclick!({ isTrusted: false });
+    expect(kept.dialog.open).toBe(true);
+    kept.dialog.children[3].onclick!({ isTrusted: true });
+    expect(await kept.chosen).toBe(false);
+    expect(page.body.children).toEqual([]);
+
+    const given = open();
+    given.dialog.children[2].onclick!({ isTrusted: true });
+    expect(await given.chosen).toBe(true);
+    expect(page.body.children).toEqual([]);
+  });
+
   it("handles monolithic and distributed enrollment fallback in openEnrolledConnection", async () => {
     const root = new SigningKey();
     const server: Deployment = {
@@ -2800,7 +2836,7 @@ describe("Row shell browser", () => {
         }
         override setAttribute() {}
         prepend() {}
-        focus() {}
+        override focus() {}
         closest() {
           return this;
         }

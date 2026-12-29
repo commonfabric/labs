@@ -1803,119 +1803,76 @@ describe("Compiled-row shell", () => {
     expect(test.snapshots).toHaveLength(1);
   });
 
-  describe("after an end for a message that the server could not read", () => {
-    const unread = { kind: "closing", reason: "protocol" } as const;
-    const committed = (clientEventId: string): EventOutcome => ({
-      kind: "committed",
-      clientEventId,
-      generation: 1n,
-      positions: { space: 1n },
-      result: { kind: "withheld" },
-      minted: [],
-    });
-    const ids = (actions: readonly { clientEventId: string }[]) =>
-      actions.map((action) => action.clientEventId);
+  describe("forget()", () => {
+    const stored = (storage: ReturnType<typeof disk>) =>
+      [...storage.queues.values()].map((queue) =>
+        queue.map((action) => action.clientEventId)
+      );
 
-    it("names the action that the server did not read, and stores the others", async () => {
-      const test = run(disk());
-      await test.original.boot();
-      const [e1, e2, e3] = test.events;
-      test.original.submit(e1, "First");
-      test.original.submit(e2, "Second");
-      await test.original.settle(committed("e1"));
-      await test.original.settle({
-        kind: "busy",
-        clientEventId: "e2",
-        retryAfterMs: 60_000,
-      });
-      test.original.submit({ ...e3, space: "cc" }, "Third");
-      expect(await test.original.end(unread)).toBe(false);
-      // The page still holds both, so the browser asks before it goes.
-      expect(ids(test.original.pending)).toEqual(["e2", "e3"]);
-      expect(test.original.leaving).toBe(false);
-
-      expect(await test.original.reload()).toBe(true);
-      expect(test.prompts.map(({ actions }) => ids(actions))).toEqual([["e3"]]);
-      expect(test.original.leaving).toBe(false);
-      test.prompts[0].proceed();
-      expect(test.original.leaving).toBe(true);
-      expect(test.snapshots.map(([queue]) => ids(queue))).toEqual([["e2"]]);
-    });
-
-    it("sends several one at a time after an earlier page has stored them, and gives up one", async () => {
-      const storage = disk();
-      const stored = () => [...storage.queues.values()].map(ids);
-      const test = run(storage);
-      const events = test.events.map((event) => ({
-        ...event,
-        dependencies: [],
-      }));
-      events.forEach((event) => test.original.submit(event, "Action"));
-      await test.original.reload();
-      const sent = () =>
-        ids(
-          test.sent.splice(0).map(decodeClientMessage) as EventMessage[],
-        );
-      sent();
-
-      const second = test.open();
-      await second.boot();
-      expect(sent()).toEqual(["e1", "e2", "e3"]);
-      expect(await second.end(unread)).toBe(false);
-      expect(stored()).toEqual([["e1", "e2", "e3"]]);
-
-      const third = test.open();
-      await third.boot();
-      expect(sent()).toEqual(["e1"]);
-      await third.settle(committed("e1"));
-      expect(sent()).toEqual(["e2"]);
-      expect(await third.end(unread)).toBe(false);
-      expect(stored()).toEqual([["e3"]]);
-
-      const last = test.open();
-      await last.boot();
-      expect(sent()).toEqual(["e3"]);
-      await last.settle(committed("e3"));
-      expect(stored()).toEqual([]);
-      // Later actions do not wait for one another.
-      last.submit({ ...events[0], clientEventId: "e4" }, "Action");
-      last.submit({ ...events[0], clientEventId: "e5" }, "Action");
-      expect(sent()).toEqual(["e4", "e5"]);
-    });
-
-    it("gives up the action that the page was asking about", async () => {
-      const storage = disk();
-      const test = run(storage);
-      test.submit();
-      await test.original.reload();
-      const asked = Promise.withResolvers<void>();
-      test.peer.queryOutcome = () => {
-        asked.resolve();
-        return new Promise(() => {});
-      };
-      const next = test.open();
-      next.boot();
-      await asked.promise;
-      await next.end(unread);
-      // The second one depends on the first.
-      expect([...storage.queues.values()].map(ids)).toEqual([["e3"]]);
-    });
-
-    it("ends the session also when it cannot change the storage", async () => {
+    it("gives up the actions of this page and of the pages before it, for good", async () => {
       const storage = disk();
       const test = run(storage);
       test.submit();
       await test.original.reload();
       const next = test.open();
       await next.boot();
-      const reported: unknown[] = [];
-      test.peer.report = (error) => reported.push(error);
-      const full = new Error("Full");
-      storage.write = () => {
-        throw full;
+      next.submit({ ...test.events[0], clientEventId: "e4" }, "Later");
+      expect(await next.end({ kind: "closing", reason: "protocol" }))
+        .toBe(false);
+      expect(next.pending).toHaveLength(4);
+      expect(stored(storage)).toEqual([["e1", "e2", "e3"]]);
+
+      let changes = 0;
+      next.watch(() => changes++);
+      await next.forget();
+      expect(next.pending).toEqual([]);
+      expect(changes).toBe(1);
+      expect(stored(storage)).toEqual([]);
+      const { length } = test.sent;
+      next.close();
+      await test.open().boot();
+      expect(test.sent).toHaveLength(length);
+    });
+
+    it("keeps what another page has stored under the same name", async () => {
+      const storage = disk();
+      const test = run(storage);
+      test.submit();
+      await test.original.reload();
+      const [one, other] = [test.open(), test.open()];
+      await one.boot();
+      await other.boot();
+      other.submit({ ...test.events[0], clientEventId: "e4" }, "Other");
+      await other.reload();
+      await one.forget();
+      expect(stored(storage)).toEqual([["e4"]]);
+    });
+
+    it("does not need the storage when nothing is stored", async () => {
+      const storage = disk();
+      const test = run(storage);
+      storage.read = () => {
+        throw new Error("Blocked");
       };
-      expect(await next.end(unread)).toBe(false);
-      expect(reported).toEqual([full]);
+      await test.original.boot();
+      test.submit();
+      await test.original.forget();
+      expect(test.original.pending).toEqual([]);
+    });
+
+    it("keeps the actions when the storage cannot be changed", async () => {
+      const storage = disk();
+      const test = run(storage);
+      test.submit();
+      await test.original.reload();
+      const next = test.open();
+      await next.boot();
+      storage.write = () => {
+        throw new Error("Full");
+      };
+      await expect(next.forget()).rejects.toThrow("Full");
+      expect(next.pending).toHaveLength(3);
+      expect(stored(storage)).toEqual([["e1", "e2", "e3"]]);
     });
   });
 
