@@ -668,7 +668,7 @@ mod tests {
     }
 
     #[test]
-    fn t_conn_18_an_unknown_kind_of_outcome_is_an_unknown_effect() {
+    fn t_conn_19_an_unknown_kind_of_outcome_is_an_unknown_effect() {
         for (status, class) in [
             ("uncertain", Class::unknown_effect()),
             ("fault", Class::fault()),

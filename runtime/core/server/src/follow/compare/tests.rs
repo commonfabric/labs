@@ -127,9 +127,14 @@ impl Host {
     }
 
     pub async fn wait_for_compiler(&mut self, space: SpaceId, plan: Hash, version: &str) {
+        let shared = self.shared.clone();
         let named = async {
-            while self.compiler(space, plan).await.as_deref() != Some(version) {
-                tokio::time::sleep(Duration::from_millis(10)).await;
+            loop {
+                let changed = shared.following.compiler_changed.notified();
+                if self.compiler(space, plan).await.as_deref() == Some(version) {
+                    return;
+                }
+                changed.await;
             }
         };
         tokio::time::timeout(Duration::from_secs(60), named)

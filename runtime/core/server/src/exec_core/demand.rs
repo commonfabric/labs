@@ -295,8 +295,51 @@ pub(crate) fn needs_mounted_window(
                 TypeDef::Reference {
                     kind: RefKind::Verb { .. }
                 }
-            ) && client::projected::parent_verbs(parent, child.hash(), id).is_none()
+            ) && client::projected::parent_verbs(parent, child.hash(), id)
+                .is_none_or(|routes| reads_captured_list(parent, &routes))
         })
+}
+
+/// A repeated part that takes values from its row keeps the list on the
+/// server (`holds::inputs()`). Its verb needs a mounted window when it
+/// scans that list (CLIENT-50). A standalone button can take a value from
+/// the page and still predict a press on a list the page holds.
+fn reads_captured_list(plan: &ExecutablePlan, routes: &PlanTable<SiteId, HandlerId>) -> bool {
+    plan.templates.values().any(|template| {
+        client::projected::sites(&template.root)
+            .into_iter()
+            .any(|node| {
+                let TemplateNode::Application { sub_plan, bindings } = node else {
+                    return false;
+                };
+                let part = &plan.sub_plans[sub_plan];
+                let Some(handler) = routes.get(&part.site) else {
+                    return false;
+                };
+                if bindings
+                    .values()
+                    .chain(part.bindings.values())
+                    .all(|b| matches!(b, Binding::Verb { .. }))
+                {
+                    return false;
+                }
+                let handler = &plan.handlers[handler];
+                let reads = &handler.effects.reads.relations;
+                let view = template.view;
+                if !views::is_list_view(plan, view) {
+                    return false;
+                }
+                let inputs = dependencies(plan, [ViewInput::View { view }]);
+                if !reads
+                    .iter()
+                    .any(|&relation| inputs.contains(&ViewInput::Relation { relation }))
+                {
+                    return false;
+                }
+                let needs = commonfabric_core_compiler::needs::needs(plan, [handler.function]);
+                needs.whole_list || needs.lookup
+            })
+    })
 }
 
 impl Demand {

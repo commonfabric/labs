@@ -97,6 +97,7 @@ fn an_unknown_class_is_not_read_as_a_known_one() {
             reason: Reason::new(ReasonClass::Invalid),
         },
         Response::Settled(Receipt {
+            not_kept: vec![],
             observation: None,
             event: Some(vec![4; 32]),
             request: None,
@@ -187,6 +188,7 @@ fn an_unknown_answer_about_an_event_is_an_unknown_state() {
     // Header, sequence, count of fields, the request and the head of the state.
     let state = 10 + 8 + 4 + 9 + 5;
     let found = SettledState::Found(Receipt {
+        not_kept: vec![],
         observation: None,
         event: Some(vec![4; 32]),
         request: None,

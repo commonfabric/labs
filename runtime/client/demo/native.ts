@@ -22,21 +22,25 @@ const { origin, signers } = browserFixture(viewer);
 const editors = JSON.parse(
   document.getElementById("editors")?.textContent ?? "{}",
 );
+// The drawing can open visible parts while the worker loads the core.
+const worker = openWorkerCore(
+  new URL("/commonfabric_core_wasm.wasm", location.href),
+  new URL("/main.js", location.href),
+);
 const { frame, planHash, sub, request, sessionId, socket, viewers, token } =
   await openSession(
     origin,
     viewer,
     { root: editors, index: Number(url.searchParams.get("instance")) },
     signers,
-    pageFeatures,
-  );
+    [...pageFeatures, "first-drawing"],
+  ).catch((error) => {
+    worker.close();
+    throw error;
+  });
 const root = document.getElementById("app")!;
 registerComponents();
 selectViewer(root, viewers, viewer);
-const worker = openWorkerCore(
-  new URL("/commonfabric_core_wasm.wasm", location.href),
-  new URL("/main.js", location.href),
-);
 const host = new RowClientHost({
   document,
   root,

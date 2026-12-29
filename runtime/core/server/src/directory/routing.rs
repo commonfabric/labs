@@ -2606,7 +2606,7 @@ impl Shared {
             .ok()??;
         let me = me?;
         let role = me.role;
-        if (role == Role::Sender && !self.policy.sender_role) || !peer.direct() {
+        if !peer.direct() {
             return None;
         }
         match request {
@@ -5431,23 +5431,9 @@ impl Shared {
                 request_id,
                 plan_hash,
                 ..
-            }) if peer.engine
-                && !access.is_owner()
-                && access.can_read()
-                && peer.verified.unrestricted()
-                && !peer.session.acts_for =>
-            {
-                if !access.is_owner()
-                    && !live
-                        .engine
-                        .as_ref()
-                        .is_some_and(|engine| engine.delivered(peer, *plan_hash))
-                    && !super::plan_files::current_delivery(
-                        live,
-                        peer,
-                        commonfabric_core_ir::plan::PlanHash(*plan_hash),
-                    )
-                {
+            }) if !access.is_owner() && access.can_read() => {
+                let hash = commonfabric_core_ir::plan::PlanHash(*plan_hash);
+                if !super::plan_files::may_fetch_source(live, peer, hash) {
                     peer.refuse(&request);
                     return Ok(());
                 }
@@ -6739,7 +6725,7 @@ impl Live {
                 let delivery = deliveries.remove(&peer.id);
                 let mut rows = FrameDelivery::default();
                 let mut ended = departed.remove(&peer.id).unwrap_or_default();
-                let mut replaced = Vec::new();
+                let mut retry = Vec::new();
                 let mut policies = Vec::new();
                 // Preserve atomic multi-demand frames and enqueue each author
                 // before starting the independent recipient checks.
@@ -6854,7 +6840,7 @@ impl Live {
                                 return true;
                             }
                             let ends = if read.replaced(self, &peer, demand.branch) {
-                                &mut replaced
+                                &mut retry
                             } else {
                                 &mut ended
                             };
@@ -6882,16 +6868,35 @@ impl Live {
                     let mut tables = Dictionaries::default();
                     let released = if let Some(mut read) = demand.application.take() {
                         use super::application::Released;
-                        let result = read.release_with(
-                            self,
-                            &peer,
-                            demand,
-                            sub,
-                            &mut tables,
-                            true,
-                            Some(&mut fanout),
-                            background.filter(|_| !spared),
+                        // The instance lookup and projection see one committed
+                        // image at the publication's common expiry time.
+                        let result = commonfabric_core_store::binding::Reader::with_snapshot(
+                            &self.reader,
+                            fanout.time,
+                            || {
+                                read.release_with(
+                                    self,
+                                    &peer,
+                                    demand,
+                                    sub,
+                                    &mut tables,
+                                    true,
+                                    Some(&mut fanout),
+                                    background.filter(|_| !spared),
+                                )
+                            },
                         );
+                        let result = match result {
+                            Ok(result) => result,
+                            Err(error) => {
+                                // A failed snapshot tells us nothing about visibility.
+                                // End even a deferred view and have the client reopen it
+                                // under fresh authority (CLIENT-25).
+                                crate::auth::log_error("Cannot read a publication snapshot", error);
+                                retry.push((sub, demand.request));
+                                return false;
+                            }
+                        };
                         if result.is_some() {
                             self.queue_missing_requests(&peer, sub, &read);
                         }
@@ -6954,7 +6959,7 @@ impl Live {
                             .as_ref()
                             .is_some_and(|read| read.replaced(self, &peer, demand.branch))
                         {
-                            &mut replaced
+                            &mut retry
                         } else {
                             &mut ended
                         };
@@ -6972,7 +6977,7 @@ impl Live {
                 }
                 // Queue the end before another space can reuse the same ID.
                 let mut subs = peer.subs.lock().expect("session subscriptions");
-                for (sub, _) in ended.iter().chain(&replaced) {
+                for (sub, _) in ended.iter().chain(&retry) {
                     self.forget_editors(&peer, *sub);
                     subs.remove(sub);
                 }
@@ -6983,7 +6988,7 @@ impl Live {
                 {
                     peer.closed.cancel();
                 }
-                for (sub, request) in replaced {
+                for (sub, request) in retry {
                     peer.end_for_now(self.core.space_id(), sub, request);
                 }
                 !subscriber.demands.is_empty()
@@ -14190,6 +14195,73 @@ export const Consumer = pattern((s: PatternState<ConsumerState>) => {
     }
 
     #[test]
+    fn a_publication_uses_one_read_mark_per_recipient_for_instances_and_links() -> HostResult<()> {
+        let source =
+            DIRECTORY_MEMBER_VIEW.replace("<section>", r#"<section><a href={s.title}>Open</a>"#);
+        with_editor_page(
+            &source,
+            |shared, turn, [(owner, inbox), (other, others)], page| {
+                let view = crate::http::root_view(&page.plan.plan).unwrap().0;
+                open_view(shared, turn, owner, inbox, page.instance, view, 1)?;
+                open_view(shared, turn, other, others, page.instance, view, 1)?;
+                let live = turn.slot.live.as_mut().unwrap();
+                let publish = |live: &mut Live| {
+                    live.release([], true, None, Publication::Rebind(page.instance))
+                };
+                publish(live)?;
+                live.reader.borrow().take_work();
+                live.application.projections.take();
+                publish(live)?;
+                assert_eq!(live.application.projections.get(), 2);
+                let work = live.reader.borrow().take_work();
+                for peer in [owner, other] {
+                    assert!(live.subscribers[&peer.id].demands[&1].application.is_some());
+                }
+                // Each peer pins the versions once. The two projections share
+                // one head. The step budget includes the full-load check.
+                assert!(work.rows_read <= 3, "{work:?}");
+                assert!(work.read_steps <= 180, "{work:?}");
+                Ok(())
+            },
+        )
+    }
+
+    #[test]
+    fn a_publication_without_a_snapshot_reopens_even_a_deferred_view() -> HostResult<()> {
+        with_editor_page(
+            DIRECTORY_MEMBER_VIEW,
+            |shared, turn, [(owner, inbox), _], page| {
+                let view = crate::http::root_view(&page.plan.plan).unwrap().0;
+                open_view(shared, turn, owner, inbox, page.instance, view, 1)?;
+                let live = turn.slot.live.as_mut().unwrap();
+                let subscriber = live.subscribers.get_mut(&owner.id).unwrap();
+                let demand = subscriber.demands.get_mut(&1).unwrap();
+                demand.application.as_mut().unwrap().deferred = true;
+
+                // Dropping the writer closes the gate before the snapshot begins.
+                let closed = commonfabric_core_store::binding::Store::open_in_memory()?.reader()?;
+                let reader = live.reader.replace(closed);
+                live.release([], true, None, Publication::Rebind(page.instance))?;
+                live.reader.replace(reader);
+
+                assert!(!live.subscribers.contains_key(&owner.id));
+                assert!(!owner.subs.lock().unwrap().contains_key(&1));
+                let ServerMessage::Refusal(end) = ServerMessage::decode(&inbox.try_recv()?.0)?
+                else {
+                    panic!("Expected a retry for the open view");
+                };
+                assert_eq!((end.sub_id, end.request_id), (1, 1));
+                assert_eq!(
+                    end.reason,
+                    crate::protocol::Refusal::Busy { retry_after_ms: 0 }
+                );
+                open_view(shared, turn, owner, inbox, page.instance, view, 1)?;
+                Ok(())
+            },
+        )
+    }
+
+    #[test]
     fn opening_a_directory_member_view_uses_one_read_mark() -> HostResult<()> {
         with_editor_page(
             DIRECTORY_MEMBER_VIEW,
@@ -16179,6 +16251,7 @@ export const Tally=pattern((s:PatternState<State>)=>({[UI]:<main>
         };
         let deadline = crate::lifecycle::now() / 1000 + 60;
         let receipt = call::Outcome {
+            not_kept: vec![],
             observation: matches!(change, BranchChange::Timed).then(|| {
                 Box::new(call::ObservationLabel {
                     id: 0,
@@ -17339,7 +17412,7 @@ export default pattern((s: PatternState<State>)=>({save:save(s),title:s.title}))
     }
 
     #[test]
-    fn engine_mount_binds_opened_results_and_requires_evidence_for_both_review_surfaces()
+    fn engine_mount_binds_opened_results_and_requires_evidence_for_a_template_writer()
     -> HostResult<()> {
         use crate::protocol::ReasonClass;
         use commonfabric_core_compiler::{
@@ -17413,15 +17486,6 @@ export const Form = pattern((s: PatternState<State>) => ({
             root.path(),
             super::super::CreationPolicy {
                 default: Some(1),
-                reviewed_actions: vec![super::super::Surface {
-                    plan: crate::auth::hex(&hash),
-                    kind: super::super::SurfaceKind::Verb,
-                    verb: reset,
-                    template: crate::auth::hex(&[9; 32]),
-                    action: "reset".into(),
-                    purpose: "Reset the title".into(),
-                    inputs: Default::default(),
-                }],
                 ..Default::default()
             },
         )?;
@@ -17450,7 +17514,7 @@ export const Form = pattern((s: PatternState<State>) => ({
             .instance_id
             .as_bytes();
         // Only save needs a field binding. Its unavailable lock cannot
-        // prevent a separate deployment review of reset.
+        // affect an ordinary verb such as reset.
         let mut installed = live.instance_plan(&peer, instance, None).unwrap();
         installed.lock = None;
         let reset_handler =
@@ -17494,7 +17558,7 @@ export const Form = pattern((s: PatternState<State>) => ({
         engine
             .writer()
             .observe_commits(move |n, _| sent.send(n).unwrap());
-        for (id_byte, handler) in [(1, save), (2, reset), (3, add), (4, record)] {
+        for (id_byte, handler) in [(1, save), (3, add), (4, record), (5, reset)] {
             let arguments = if handler == save {
                 let detail = call::Value::Record([(0, call::Value::text(&"Room".into()))].into());
                 commonfabric_core_abi::space::arguments(&[(0, detail)].into()).unwrap()
@@ -17556,6 +17620,12 @@ export const Form = pattern((s: PatternState<State>) => ({
                 assert!(wait);
                 peer.verified.invocation.lock().unwrap().take();
                 // The shell awaits the result verb's receipt before leaving.
+                assert!(
+                    matches!(&frame.replies[0].kind, Outcome::Receipt(r) if matches!(r.disposition,call::Disposition::Committed{..})),
+                    "{frame:?}"
+                );
+                assert_eq!(frame.deltas.len(), 1);
+            } else if handler == reset {
                 assert!(
                     matches!(&frame.replies[0].kind, Outcome::Receipt(r) if matches!(r.disposition,call::Disposition::Committed{..})),
                     "{frame:?}"
@@ -24195,6 +24265,145 @@ export const Tasks=pattern((s:PatternState<State>)=>{
         Ok(())
     }
 
+    #[tokio::test]
+    async fn a_creator_with_the_sender_role_waits_for_a_promotion_to_write() -> HostResult<()> {
+        use commonfabric_core_store::members::Subject;
+        let code = r#"
+import {pattern,handler,once,type AdmitsSender,type PerUser,type PatternState,type Default} from "@commonfabric/pattern-language";
+interface State {tasks:Default<{text:string}[],[]>; saved:Default<{note:string}[],[]>; mine:PerUser<Default<{copy:string}[],[]>>}
+const add=handler<AdmitsSender<void>,State>((_,s)=>{s.tasks.push({text:"task"});});
+const save=handler<{text:string},State>(({text},s)=>{s.saved.push({note:text});});
+const remember=handler<{text:string},State>(({text},s)=>{s.mine.push({copy:text});});
+export const Tasks=pattern((s:PatternState<State>)=>{
+ const send=save(s), keep=remember(s);
+ return {add:add(s),send,keep,tasks:s.tasks.map(task=>({
+  pending:once(send,{text:task.text}).pending,
+  remembering:once(keep,{text:task.text}).pending
+ }))};
+});"#;
+        let host = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
+        let (_a, first, _out_a) = connect(&host);
+        let (_b, second, _out_b) = connect_as(&host, AuthorityCase::Direct, 5);
+        let dir = tempfile::tempdir()?;
+        let policy = super::super::CreationPolicy {
+            default: Some(1),
+            sender_role: true,
+            ..Default::default()
+        };
+        let directory = super::super::Directory::open(dir.path(), policy)?;
+        let shared = &directory.shared;
+        let space = RuleSpace::install(&directory, &first, code, |_| {}).await?;
+        let mut turn = shared.turn(space.id).await.unwrap();
+        turn.slot.wake(shared, space.id)?;
+        let creator = Subject::Principal(second.session.principal);
+        space.edit(shared, &mut turn, |s| {
+            Ok(s.set_member(creator, Some(Role::Writer))?)
+        })?;
+        let child = space.another(&mut turn, &second, 33)?;
+        child.edit(shared, &mut turn, |s| {
+            Ok(s.set_member(creator, Some(Role::Sender))?)
+        })?;
+        child.submit(shared, &mut turn, 1, &second, "add")?;
+        let count = |turn: &Turn, name: &str| -> HostResult<usize> {
+            let store = turn.slot.live.as_ref().unwrap().core.store();
+            Ok(store.read(|s| s.scan_relation(child.relation(name)))?.len())
+        };
+        assert_eq!(count(&turn, "note")?, 0);
+        child.submit(shared, &mut turn, 2, &first, "add")?;
+        assert_eq!(count(&turn, "note")?, 0);
+        assert_eq!(count(&turn, "copy")?, 0);
+        // A grant can leave the second event of a rule to the next round.
+        // Always split the pair so machine speed cannot decide the result.
+        *shared.rounds.lock().unwrap() = Some(Arc::new(TestRounds {
+            limit: std::time::Duration::ZERO,
+            due: Default::default(),
+            permits: tokio::sync::Semaphore::new(0),
+        }));
+        // Reader suffices for the creator's personal copies. Restoring
+        // membership as a writer sends only the two shared writes.
+        for (role, shared_rows) in [
+            (Some(Role::Reader), 0),
+            (None, 0),
+            (Some(Role::Writer), 2),
+            (Some(Role::Owner), 2),
+        ] {
+            child.edit(shared, &mut turn, |s| Ok(s.set_member(creator, role)?))?;
+            turn.slot.update(|live| {
+                live.membership_changed(&shared.policy, first.id, &mut Default::default())
+            })?;
+            if matches!(role, Some(Role::Reader | Role::Writer)) {
+                let field = if role == Some(Role::Reader) {
+                    "copy"
+                } else {
+                    "note"
+                };
+                assert_eq!(count(&turn, field)?, 1);
+                let live = turn.slot.live.as_ref().unwrap();
+                let (&ingress, &at) = live.application.issue_deadlines.first_key_value().unwrap();
+                turn.slot.update(|mut live| {
+                    live.application.issue_time = Some(at);
+                    Ok(live
+                        .drain_issue_scan(Some(ingress), None, &shared.policy)?
+                        .0)
+                })?;
+            }
+            let live = turn.slot.live.as_ref().unwrap();
+            assert!(live.application.issue_deadlines.is_empty());
+            assert_eq!(count(&turn, "note")?, shared_rows);
+            assert_eq!(count(&turn, "copy")?, 2);
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_reader_stores_a_personal_row_but_starts_no_agent() -> HostResult<()> {
+        use commonfabric_core_store::{members::Subject, schema::Value};
+        let code = r#"
+import {pattern,handler,agent,type PatternState,type PerUser,type Default} from "@commonfabric/pattern-language";
+interface State {tasks:PerUser<Default<{text:string}[],[]>>}
+const add=handler<void,State>((_,s)=>{s.tasks.push({text:"task"});});
+export const Tasks=pattern((s:PatternState<State>)=>({
+ add:add(s), runs:s.tasks.map(task=>({pending:agent<PerUser<string>>({prompt:task.text}).pending}))
+}));"#;
+        let host = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
+        let (_a, owner, _out_a) = connect(&host);
+        let (_b, reader, _out_b) = connect_as(&host, AuthorityCase::Direct, 5);
+        let dir = tempfile::tempdir()?;
+        let policy = super::super::CreationPolicy {
+            default: Some(1),
+            ..Default::default()
+        };
+        let directory = super::super::Directory::open(dir.path(), policy)?;
+        let space = RuleSpace::install(&directory, &owner, code, |_| {}).await?;
+        let shared = &directory.shared;
+        let mut turn = shared.turn(space.id).await.unwrap();
+        turn.slot.wake(shared, space.id)?;
+        space.edit(shared, &mut turn, |s| {
+            Ok(s.set_member(
+                Subject::Principal(reader.session.principal),
+                Some(Role::Reader),
+            )?)
+        })?;
+        space.submit(shared, &mut turn, 1, &reader, "add")?;
+        let store = turn.slot.live.as_ref().unwrap().core.store();
+        assert_eq!(
+            store
+                .read(|s| s.scan_relation(space.relation("text")))?
+                .len(),
+            1
+        );
+        let rule = space.plan.rules.keys().next().unwrap();
+        let markers = store.read(|s| s.scan_relation(space.key(rule.0)))?;
+        assert_eq!(markers.len(), 1);
+        let reason = Value::text(&"budget".into());
+        assert_eq!(
+            markers[0].fields[&11],
+            Value::Record([(0, reason), (1, Value::Bool(false))].into())
+        );
+        assert_eq!(markers[0].fields[&5], Value::Bytes(vec![]));
+        Ok(())
+    }
+
     /// Two instances of one pattern in a space, made by two people. A sender's
     /// change starts the event of its row, as the creator, also through a session
     /// that covers only this space. It starts no run of an agent and no call in the
@@ -25448,8 +25657,8 @@ export const Tasks=pattern((s:PatternState<State>)=>{
     async fn grouped_commit_wakes_parked_rule_consumers_at_each_rank() -> HostResult<()> {
         check_rule_delivery(false, Role::Writer, AuthorityCase::Direct).await?;
         check_rule_delivery(true, Role::Writer, AuthorityCase::Direct).await?;
-        // The creator of the instance may write, so the event is sent even if
-        // the person whose commit caused it may not.
+        // The creator can still store the stamp. The reader's act has no
+        // allowance for the request that accompanies it.
         check_rule_delivery(true, Role::Reader, AuthorityCase::Direct).await?;
         check_rule_delivery(true, Role::Reader, AuthorityCase::Agent).await?;
         Ok(())
@@ -25481,6 +25690,7 @@ export const Tasks=pattern((s:PatternState<State>)=>{
         Independent,
         Deferred,
         Restart,
+        NarrowCounts,
         DamagedSource,
         DamagedConsumer,
         FencedAfterReservation,
@@ -25557,6 +25767,12 @@ export const Tasks=pattern((s:PatternState<State>)=>{
     #[tokio::test]
     async fn startup_fires_a_parked_rule_without_a_new_write() -> HostResult<()> {
         check_rule_delivery(false, Role::Writer, AuthorityCase::Restart).await
+    }
+
+    #[tokio::test]
+    async fn startup_checks_a_queued_rule_before_its_parked_source_widens_blob_counts()
+    -> HostResult<()> {
+        check_rule_delivery(false, Role::Writer, AuthorityCase::NarrowCounts).await
     }
 
     #[tokio::test]
@@ -25781,6 +25997,7 @@ export const Work=pattern((s:PatternState<State>)=>{
             || matches!(
                 case,
                 AuthorityCase::Restart
+                    | AuthorityCase::NarrowCounts
                     | AuthorityCase::QueueFailure
                     | AuthorityCase::DamagedSource
                     | AuthorityCase::DamagedConsumer
@@ -26471,11 +26688,37 @@ export const Work=pattern((s:PatternState<State>)=>{
                 store.set_member(Subject::Principal(first), Some(Role::Reader))?;
                 store.park()?;
             }
+            if matches!(case, AuthorityCase::NarrowCounts) {
+                let db = rusqlite::Connection::open(path(source))?;
+                db.execute_batch(
+                    "DROP INDEX blobs_unheld;
+                     DELETE FROM blobs WHERE refs = 1 << 60;
+                     UPDATE blobs SET refs = refs - (1 << 60) WHERE refs > 1 << 60;
+                     DELETE FROM meta WHERE k = 'wide_blob_counts';",
+                )?;
+            }
             if let Some((damaged, _, _)) = damage {
                 std::fs::write(path(damaged), b"damaged")?;
             }
             let reopened =
                 super::super::Directory::with_effects(dir.path(), Default::default(), effects)?;
+            if matches!(case, AuthorityCase::NarrowCounts) {
+                // Check the first attempt before a writer can migrate the source.
+                let shared = &reopened.shared;
+                let _permit = shared.admit_local(source)?;
+                assert!(shared.heads.get(source).is_none());
+                let pending = shared.catalog.pending_rules(None)?;
+                let [rule] = pending.as_slice() else {
+                    panic!("Expected one queued rule")
+                };
+                assert_eq!(rule.cut.source, source);
+                assert_eq!(shared.current_cut(rule.cut)?, Some(true));
+                let stale = RuleCut {
+                    position: rule.cut.position + 1,
+                    ..rule.cut
+                };
+                assert_eq!(shared.current_cut(stale)?, Some(false));
+            }
             if engine_write {
                 reopened.bind_cold_projection(
                     consumer,
@@ -26514,17 +26757,17 @@ export const Work=pattern((s:PatternState<State>)=>{
                 // The server has no agent for the run that started. The other one
                 // was refused in the next interval, because the person may only
                 // read by then.
-                // A run starts after its rule has read the rows, and nothing read
-                // them for this one.
+                // The rule still reads the rows for the reader. Its marker
+                // records the budget refusal without starting a request.
                 let next = Value::Int(4_000_000_000_000);
-                for (reason, refused) in [(NO_AGENT, false), ("role", true)] {
+                for (reason, refused) in [(NO_AGENT, false), ("budget", true)] {
                     let row = rows.iter().find(|row| (row.fields[&6] == next) == refused);
                     let row = row.unwrap();
                     let error = [(0, Value::text(&reason.into())), (1, Value::Bool(false))];
                     assert_eq!(row.fields[&7], Value::Bytes(first.0.to_vec()));
                     assert_eq!(row.fields[&11], Value::Record(error.into()));
                 }
-                assert!(live.application.after_rule_read.is_some());
+                assert!(live.application.after_rule_read.is_none());
             } else {
                 assert_eq!(
                     live.core.store().read(|s| s.scan_relation(key))?[0].fields[&stamp],
@@ -26705,7 +26948,10 @@ export const Work=pattern((s:PatternState<State>)=>{
         let expected = Value::text(&if personal { "" } else { "42" }.into());
         assert_eq!(rows[0].fields[&stamp], expected);
         assert_eq!(*observed.lock().unwrap(), [expected]);
-        assert_eq!(calls.lock().unwrap().len(), usize::from(!personal));
+        assert_eq!(
+            calls.lock().unwrap().len(),
+            usize::from(!personal && role.can_write())
+        );
         assert!(!live.application.pending);
         {
             let event = live
@@ -26724,7 +26970,21 @@ export const Work=pattern((s:PatternState<State>)=>{
                 consumer
             };
             assert_eq!(event.principal, runner);
-            if personal && !role.can_write() || matches!(case, AuthorityCase::Revoked) {
+            if personal && role == Role::Reader {
+                assert!(event.outcome.applied());
+                let marker = RelationKey {
+                    lineage,
+                    relation: commonfabric_core_ir::plan::RelationId(
+                        plan.rules.keys().next().unwrap().0,
+                    ),
+                };
+                let rows = live.core.store().read(|s| s.scan_relation(marker))?;
+                assert_eq!(rows.len(), 1);
+                let error = [(0, Value::text(&"budget".into())), (1, Value::Bool(false))];
+                assert_eq!(rows[0].fields[&11], Value::Record(error.into()));
+                assert_eq!(rows[0].fields[&5], Value::Bytes(vec![]));
+            }
+            if matches!(case, AuthorityCase::Revoked) {
                 assert!(matches!(
                     event.outcome,
                     commonfabric_core_store::log::EventOutcome::Refused(_)

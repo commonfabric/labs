@@ -217,6 +217,35 @@ four functions for nested values.
    field counts as typed, as today. *A person notices:* bookmarks open in a
    private space. Depends on `may_follow` alone, which is in the kernel.
 
+7. **One's own words can be edited.** `attest` in
+   `exec/src/runtime/machine/state.rs` refuses three things that no label
+   requires.
+   - A field that only says `AuthoredByCurrentUser`, `RepresentsCurrentUser` or
+     `AuthoredForCurrentUser` can be filled once and never edited, because it
+     "names no writer". `Task.text` in module 02 is such a field. An edit names
+     whoever makes it. A pattern in which only the first author may edit
+     declares the writers. `exec/tests/execution/authorship.rs` expects the
+     refusal today.
+   - `RepresentsCurrentUser` in an optional field is always refused, because
+     `attest` does not look into `Some`. `passed_claims` does.
+     `patterns/showcase/oven-2-is-lying` has a workaround, which goes.
+   - An input of an instance cannot be set to a value that records its author
+     (`binding` in `server/src/directory/admin.rs`). With this change it can.
+     The caller names the label of the value itself, so the server never takes
+     an author from there. For a link to a field, the author comes from the
+     field at each read (`reference` in `application/inputs.rs`), and the label
+     that the caller names adds only limits. For a value that the caller sends,
+     the server records the author as for a write of the same session.
+     `stamp_binding`, which adds the limits of an agent, keeps the author that
+     the server recorded.
+
+   Tests: Ada corrects a task; Ben edits the same task, which then names Ben,
+   and not if the field declares Ada as its writer; the optional field, empty
+   and filled; an input that is linked to a text by Ada names Ada, also when an
+   agent links it; a value that Ben sends with a label that claims Ada as its
+   author names Ben. *A person notices:* a typing mistake can be corrected.
+   About +220, −60. Depends on change 1 of plan 13, which edits `state.rs` too.
+
 ## Open question: does the existence of a row take away a certificate?
 
 A new value keeps `PolicyCertified` only if every input has it. Reading a stored

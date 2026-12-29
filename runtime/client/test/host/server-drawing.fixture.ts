@@ -53,7 +53,10 @@ const templates = [{
 
 /** The page can also show a part before the first paint. */
 const overBudget = location.pathname === "/limit";
-const withPart = location.pathname === "/part" || overBudget;
+const starting = location.pathname === "/starting"
+  ? Promise.withResolvers<Uint8Array<ArrayBuffer>>()
+  : undefined;
+const withPart = location.pathname === "/part" || overBudget || !!starting;
 const member = new TextEncoder().encode(
   "\x01" + formatAddress({
     authority: { host: "shop.example", port: null },
@@ -196,13 +199,22 @@ const transport: RowTransport = {
   close() {},
 };
 
+const root = document.querySelector("main")!;
+if (root.hasAttribute("data-shadow")) {
+  const outer = document.createElement("div");
+  const inner = document.createElement("div");
+  root.replaceWith(outer);
+  outer.attachShadow({ mode: "open" }).append(inner);
+  inner.attachShadow({ mode: "open" }).append(root);
+}
 const host = new RowClientHost({
   document,
-  root: document.querySelector("main")!,
+  root,
   transport,
   sessionId: "a4".repeat(32),
   core: {
     deliver() {
+      if (starting && !part) return starting.promise;
       if (!part || !overBudget) return reply();
       const writer = new FrameWriter();
       writer.u8(1);
@@ -280,6 +292,12 @@ export function changeWindow() {
   };
   paint!();
   host.window(part!, { cursor: empty, count: 5 });
+}
+
+/** Returns whether the part was requested while the worker was starting. */
+export function startWorker() {
+  starting!.resolve(reply());
+  return part !== undefined;
 }
 
 /** Whether the page waits for the core's first frame. */

@@ -456,7 +456,9 @@ fn frame(
         positions(&mut write, delta.space_position, delta.user_position)?;
         let mut edits = Writer::payload();
         let projection = views.get(&delta.subscription);
-        let entries = delta.edits.len() + delta.session.len() + usize::from(projection.is_some());
+        let session = delta.session.iter().map(super::views::session_edits);
+        let entries =
+            delta.edits.len() + session.sum::<usize>() + usize::from(projection.is_some());
         if entries != 0 || delta.window.is_some() {
             count(&mut edits, entries)?;
         }
@@ -465,7 +467,6 @@ fn frame(
             super::views::write(&mut edits, projected, expose)?;
         }
         for result in &delta.session {
-            edits.byte(4)?;
             super::views::write_session(&mut edits, result, expose)?;
         }
         for edit in &delta.edits {
@@ -504,13 +505,11 @@ fn frame(
             return Err(Error::Arguments);
         }
         identifier(&mut write, &event.id)?;
-        use super::outcome::{
-            self, Disposition, Minted, Positions, Reason, ReasonClass, Response, Shown,
-        };
+        use super::outcome::{self, Disposition, Minted, Positions, Response, Shown};
         let response = if event.outcome == Outcome::Busy {
             Response::Busy { retry_after_ms: 0 }
         } else {
-            let disposition = match event.outcome {
+            let disposition = match &event.outcome {
                 Outcome::Committed => Disposition::Committed {
                     positions: Positions::default(),
                     result: Shown::Value(Value::Unit),
@@ -525,8 +524,8 @@ fn frame(
                         })
                         .collect(),
                 },
-                Outcome::Refused => Disposition::Refused {
-                    reason: Reason::new(ReasonClass::Policy),
+                Outcome::Refused(reason) => Disposition::Refused {
+                    reason: reason.clone(),
                 },
                 Outcome::Fault => Disposition::Fault,
                 Outcome::PlanChanged => Disposition::PlanChanged,
@@ -534,6 +533,7 @@ fn frame(
                 Outcome::Busy => unreachable!(),
             };
             Response::Settled(outcome::Outcome {
+                not_kept: vec![],
                 observation: None,
                 event: Some(event.id.clone()),
                 request: None,
@@ -788,13 +788,17 @@ mod tests {
     }
 
     #[test]
-    fn a_frame_carries_the_session_values_of_an_event_among_the_edits() {
-        use commonfabric_core_exec::client::SessionResult;
-        use commonfabric_core_ir::plan::PlanHash;
+    fn a_frame_carries_what_an_event_left_in_its_tab_among_the_edits() {
+        use commonfabric_core_exec::client::{SessionResult, TabChanges};
+        use commonfabric_core_ir::plan::{PlanHash, RelationId};
         let result = SessionResult {
             event: vec![7; 24],
             plan: PlanHash([5; 32]),
-            values: vec![],
+            changes: TabChanges {
+                fields: Some(vec![]),
+                lists: Some(vec![(RelationId(4), Default::default())]),
+                ..Default::default()
+            },
         };
         let message = Frame {
             sequence: 1,
@@ -813,11 +817,22 @@ mod tests {
         };
         let bytes = frame(&message, &[], &Default::default(), &Clone::clone).unwrap();
         let mut edits = Writer::payload();
-        edits.u32(1).unwrap();
-        edits.byte(4).unwrap();
+        edits.u32(2).unwrap();
         super::super::views::write_session(&mut edits, &result, &Clone::clone).unwrap();
         let edits = edits.finish();
         assert!(bytes.windows(edits.len()).any(|part| part == edits));
+
+        // The browser joins the two edits before looking up the subscription.
+        // A new core lacks that subscription. A duplicate result fails earlier.
+        let mut core = crate::Core::default();
+        assert!(matches!(core.deliver_message(&bytes), Err(Error::Handle)));
+        let mut duplicate = message;
+        duplicate.deltas[0].session.push(result);
+        let bytes = frame(&duplicate, &[], &Default::default(), &Clone::clone).unwrap();
+        assert!(matches!(
+            core.deliver_message(&bytes),
+            Err(Error::Arguments)
+        ));
     }
 
     #[test]
@@ -868,7 +883,7 @@ mod tests {
     }
 
     #[test]
-    fn t_conn_18_a_frame_with_an_unknown_kind_of_outcome_is_applied() {
+    fn t_conn_19_a_frame_with_an_unknown_kind_of_outcome_is_applied() {
         let settle = |outcome| {
             let message = Frame {
                 sequence: 1,

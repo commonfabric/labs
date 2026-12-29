@@ -81,8 +81,6 @@ struct Config {
     #[serde(default)]
     release_by_gesture: bool,
     #[serde(default)]
-    skip_for_integrity: bool,
-    #[serde(default)]
     dev_reload: bool,
     valid_for_ms: Option<u64>,
     events_per_second: Option<u32>,
@@ -293,7 +291,6 @@ pub async fn serve(
     policy.network = options.network;
     policy.composition = crate::directory::CompositionPolicy {
         release_by_gesture: config.release_by_gesture,
-        skip_for_integrity: config.skip_for_integrity,
     };
     if config.sinks.is_some() && config.services.is_empty() {
         eprintln!(

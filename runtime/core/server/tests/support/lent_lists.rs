@@ -356,6 +356,41 @@ async fn a_card_writes_after_its_page_got_another_version() {
     }
 }
 
+/// Each card writes personal columns of the page. The cost of a replacement
+/// is the size of the new value, even when another card wrote the first one.
+#[tokio::test]
+async fn cards_share_the_allowance_of_the_page_that_owns_the_list() {
+    let source = SOURCE
+        .replace("LINES", "Line[]")
+        .replace(
+            "interface Line {text:string}",
+            r#"interface Line {text:string;note:PerUser<Default<string,"">>}"#,
+        )
+        .replace("s.lines.remove(line);", r#"line.note="a".repeat(80000);"#);
+    let mut desk = Desk::install(&source).await;
+    let page = desk.page;
+    let first = desk.make(page, "make").await;
+    let second = desk.make(page, "make").await;
+    let mut written = 0;
+    for i in 0..16 {
+        let text = i.to_string();
+        desk.add(first, &text).await;
+        let result = desk.press(3, first, "remove", &text).await;
+        if result == Some(ReasonClass::Budget) {
+            break;
+        }
+        assert_eq!(result, None);
+        written += 1;
+    }
+    assert!((1..16).contains(&written));
+    assert_eq!(desk.press(3, second, "remove", "0").await, None);
+    assert_eq!(
+        desk.press(3, second, "remove", &written.to_string()).await,
+        Some(ReasonClass::Budget)
+    );
+    desk.server.stop().await;
+}
+
 /// VIEW-90. A rule of the page runs for a row that a card adds.
 #[tokio::test]
 async fn a_row_of_a_card_runs_the_rules_of_the_page() {

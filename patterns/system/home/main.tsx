@@ -39,6 +39,7 @@ import {
   openSpace,
   pin,
   profileLabel,
+  profileName,
   recordPersona,
   recordSpace,
   registerSharedSpace,
@@ -114,6 +115,16 @@ export const Home = pattern((state: PatternState<HomeInput>, { viewer }) => {
     : state.profiles.find((row) => !row.retired);
   return {
     profile: viewer === state.owner ? chosen?.target : undefined,
+    profileNames: state.profiles.filter((entry) =>
+      viewer === state.owner && !entry.retired
+    ).flatMap((entry) => {
+      const name = profileName(entry);
+      return name === undefined ? [] : [{
+        isDefault: entry === chosen,
+        name: name.name,
+        principal: name.principal,
+      }];
+    }),
     profiles: state.profiles.filter(() => viewer === state.owner).map((
       row,
     ) => ({
@@ -625,10 +636,7 @@ export const Home = pattern((state: PatternState<HomeInput>, { viewer }) => {
                           <h3 style="font-size:15px;margin:0 0 12px">
                             Default profile
                           </h3>
-                          <div
-                            className="cf-inline-space"
-                            aria-label={chosen.address}
-                          />
+                          {chosen.target}
                         </section>
                       )}
                       {state.profileRoot !== "" && (

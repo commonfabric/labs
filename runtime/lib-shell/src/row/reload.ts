@@ -64,6 +64,9 @@ export interface Deployment {
 
   /** Live channels owned by a shell tab, shared across its authenticated sessions. */
   channels?: {
+    /** Whether a session is open, or waits for its handshake. */
+    readonly inUse: boolean;
+
     open(
       login?: boolean,
     ): Promise<{ socket: WebSocket; homeRoot?: string; profileRoot?: string }>;
@@ -135,6 +138,9 @@ export async function browserDeployment(
         BigInt(date + 1000 * Math.floor((performance.now() - received) / 1000))
       : undefined,
     channels: {
+      get inUse() {
+        return sockets.inUse;
+      },
       async open(login) {
         if (refreshing) await refreshing;
         if (closed) throw new Error("Deployment closed");
@@ -393,11 +399,11 @@ export class RowSession {
   /**
    * Stops retry scheduling when the tab releases its connection. The server
    * still runs the events it was sent, so waiting events are sent first, as
-   * many as fit beside the last messages of `views` views. The rest is lost.
+   * many as fit beside the unsubscribe messages. The rest is lost.
    */
-  close(views = 1) {
+  close(subscriptions = 1) {
     try {
-      this.#flush(views);
+      this.#flush(subscriptions);
     } catch (error) {
       this.#report(error);
     }

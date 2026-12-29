@@ -321,21 +321,25 @@ fn creates(
         &mut world,
     )
     .unwrap();
-    // The host sets this ceiling.
-    let &site = plan.sub_plans.keys().next().unwrap();
-    let (ceiling, integrity) = (labels.public(), None);
-    let policy = WritePolicy {
-        ceiling: ceiling.clone(),
-        integrity: None,
-    };
-    world
-        .destinations
-        .insert(Destination::Instance(site), policy);
+    // An application through a pattern reference has a site of its own.
     let mut reference = oracle_world(&world);
-    reference.destinations.insert(
-        oracle::Destination::Instance(site),
-        oracle::WritePolicy { ceiling, integrity },
-    );
+    for &site in plan.sub_plans.keys() {
+        let ceiling = labels.public();
+        world.destinations.insert(
+            Destination::Instance(site),
+            WritePolicy {
+                ceiling: ceiling.clone(),
+                integrity: None,
+            },
+        );
+        reference.destinations.insert(
+            oracle::Destination::Instance(site),
+            oracle::WritePolicy {
+                ceiling,
+                integrity: None,
+            },
+        );
+    }
     let viewer = session(labels, "alice", 0);
     let identity = SpaceIdentity::new(&[2; 32]);
     let (bindings, authority) = Default::default();
@@ -374,11 +378,65 @@ fn private_label(labels: &mut LabelDictionary) -> commonfabric_core_kernel::Time
         .unwrap()
 }
 
+/// A pattern reference carries the labels of its bound arguments even
+/// after the handler removes a private item from one of them (DATA-76).
+#[test]
+fn a_pattern_reference_keeps_the_label_of_a_list_at_binding() {
+    let source = r#"
+import { type Default, handler, type InstanceRef, pattern, type PatternRef, type PatternState, UI }
+  from "@commonfabric/pattern-language";
+type Info = { grid: string[][] };
+export const Card = pattern((s: PatternState<{ info: Info }>) => ({
+  count: s.info.grid.length,
+  [UI]: <p>{s.info.grid.length}</p>,
+}));
+type CardRef = InstanceRef<{ count: number }>;
+type State = { made: Default<number, 0> };
+const add = handler<{ text: string }, State>(({ text }, _s) => {
+  const list = [text];
+  const held: { maker: PatternRef<{}, { count: number }> } = {
+    maker: Card.bind({ info: { grid: [list] } }),
+  };
+  list.pop();
+  const card: CardRef = held.maker({});
+});
+export default pattern((s: PatternState<State>) => ({ add: add(s), made: s.made }));
+"#;
+    let mut labels = LabelDictionary::new();
+    let public = Datum::new(Value::Text("hello".into()), labels.public());
+    let (run, expected) = creates(source, Value::Record([(0, public)].into()), &mut labels);
+    run.result.unwrap();
+    expected.result.unwrap();
+    assert_eq!(run.changes.len(), 1);
+    assert_eq!(expected.changes.len(), 1);
+    assert!(matches!(
+        run.changes[0].change,
+        runtime::Change::CreateInstance { .. }
+    ));
+    assert!(matches!(
+        expected.changes[0].change,
+        oracle::Change::CreateInstance { .. }
+    ));
+
+    let text = Datum::new(Value::Text("secret".into()), private_label(&mut labels));
+    let event = Value::Record([(0, text)].into());
+    let (run, expected) = creates(source, event, &mut labels);
+    assert!(matches!(
+        run.result.unwrap_err().fault,
+        RunFault::WriteRefused(_)
+    ));
+    assert!(matches!(
+        expected.result.unwrap_err().fault,
+        oracle::RunFault::WriteRefused(_)
+    ));
+}
+
 /// An array can change after it went into the record that is the argument. The
 /// new instance gets what it holds then, and with it the label (LABEL-117).
 #[test]
 fn a_new_instance_has_the_labels_of_what_its_arguments_hold_by_then() {
     for (body, public) in [
+        ("const info = { grid: [[text]] };", false),
         ("const info = { grid }; grid.push([text]);", false),
         ("const info = { grid }; grid.unshift([text]);", false),
         ("const info = { grid }; grid.splice(0, 1, [text]);", false),

@@ -60,7 +60,7 @@ fn verb(client: &Client) -> Result<crate::Address> {
 }
 
 #[tokio::test]
-async fn t_conn_18_an_unknown_outcome_is_uncertain_and_is_not_sent_again() -> Result<()> {
+async fn t_conn_19_an_unknown_outcome_is_uncertain_and_is_not_sent_again() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let journal = Journal(dir.path().to_owned());
     let (client, mut peer) = journal_session(journal.clone()).await?;
@@ -117,7 +117,7 @@ async fn t_conn_18_an_unknown_outcome_is_uncertain_and_is_not_sent_again() -> Re
 }
 
 #[tokio::test]
-async fn t_conn_18_an_unknown_answer_about_an_event_leaves_it_uncertain() -> Result<()> {
+async fn t_conn_19_an_unknown_answer_about_an_event_leaves_it_uncertain() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let (mut client, mut peer) = journal_session(Journal(dir.path().to_owned())).await?;
     let address = verb(&client)?;
@@ -146,7 +146,7 @@ async fn t_conn_18_an_unknown_answer_about_an_event_leaves_it_uncertain() -> Res
 }
 
 #[tokio::test]
-async fn t_conn_18_an_unknown_refusal_ends_only_its_request() -> Result<()> {
+async fn t_conn_19_an_unknown_refusal_ends_only_its_request() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let (client, mut peer) = journal_session(Journal(dir.path().to_owned())).await?;
     let mut reader = client.clone();
@@ -238,7 +238,7 @@ async fn call_a_closing_server(
 }
 
 #[tokio::test]
-async fn t_conn_17_a_call_goes_on_after_a_closing_that_allows_it() -> Result<()> {
+async fn t_conn_18_a_call_goes_on_after_a_closing_that_allows_it() -> Result<()> {
     for (reason, stated, least) in [
         // The two waits of the client itself.
         (0, None, 750),
@@ -260,7 +260,7 @@ async fn t_conn_17_a_call_goes_on_after_a_closing_that_allows_it() -> Result<()>
 }
 
 #[tokio::test]
-async fn t_conn_17_a_call_stops_after_any_other_closing() -> Result<()> {
+async fn t_conn_18_a_call_stops_after_any_other_closing() -> Result<()> {
     for (number, reason, stated) in [
         (2, "authority", Some(1)),
         (3, "features", Some(1)),
@@ -278,7 +278,7 @@ async fn t_conn_17_a_call_stops_after_any_other_closing() -> Result<()> {
 }
 
 #[tokio::test]
-async fn t_conn_17_an_unknown_closing_leaves_the_other_session_open() -> Result<()> {
+async fn t_conn_18_an_unknown_closing_leaves_the_other_session_open() -> Result<()> {
     let (socket, mut peer) = pair().await?;
     let server = SigningKey::from_seed(&[2; 32]);
     let person = Arc::new(credentials(1));

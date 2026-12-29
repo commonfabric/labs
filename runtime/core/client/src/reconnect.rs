@@ -145,7 +145,7 @@ mod tests {
     }
 
     #[test]
-    fn t_conn_17_a_client_connects_by_itself_only_where_the_reason_allows_it() {
+    fn t_conn_18_a_client_connects_by_itself_only_where_the_reason_allows_it() {
         let end = |status: &str, reason: &str, ms: Option<u64>| {
             Ended::of(&Failure(
                 json!({"status":status,"reason":reason,"retry_after_ms":ms}),
@@ -180,7 +180,7 @@ mod tests {
     }
 
     #[test]
-    fn t_conn_17_the_own_wait_doubles_between_its_bounds() {
+    fn t_conn_18_the_own_wait_doubles_between_its_bounds() {
         let waits = |end| [0, 1, 2, 5, 6, 8, 9, u32::MAX].map(|n| wait(n, end, 0).as_millis());
         let own = waits(Ended::LOST);
         assert_eq!(own, [250, 500, 1000, 8000, 10000, 10000, 10000, 10000]);
@@ -189,7 +189,7 @@ mod tests {
     }
 
     #[test]
-    fn t_conn_17_a_wait_is_the_longer_one_and_at_most_as_much_again() {
+    fn t_conn_18_a_wait_is_the_longer_one_and_at_most_as_much_again() {
         for (attempts, stated, base) in [
             (0, 0, 250),
             (0, 249, 250),
@@ -214,7 +214,7 @@ mod tests {
     }
 
     #[test]
-    fn t_conn_17_only_a_session_that_stayed_open_starts_the_waits_again() {
+    fn t_conn_18_only_a_session_that_stayed_open_starts_the_waits_again() {
         let mut waits = Waits::default();
         let mut next = |open: Option<Duration>| {
             waits.opened = open.and_then(|open| Instant::now().checked_sub(open));

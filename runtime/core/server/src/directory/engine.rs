@@ -1040,8 +1040,7 @@ impl crate::exec_core::DirectoryLinks for Destinations {
             let edge = (target.space, handle, interface, audience);
             return Ok(
                 match image.project(&peer, reader, world, session, edge, labels) {
-                    Some(Ok(())) => Ok((target, current)),
-                    Some(Err(error)) => Err(failure(&*error)),
+                    Some(()) => Ok((target, current)),
                     None => {
                         self.record_departure(&peer);
                         Err(UnavailableReason::Refused)
@@ -1146,10 +1145,6 @@ impl crate::exec_core::DirectoryLinks for Destinations {
 /// Reports a provider that failed, and says what its reader learns.
 fn failure(error: &(dyn std::error::Error + Send + Sync + 'static)) -> UnavailableReason {
     if error.is::<super::application::Ended>() {
-        return UnavailableReason::Error;
-    }
-    if let Some(unfit) = error.downcast_ref() {
-        crate::exec_core::diagnostics::unfit(unfit);
         return UnavailableReason::Error;
     }
     crate::exec_core::diagnostics::provider(error);
@@ -1288,8 +1283,7 @@ pub(super) fn invocation(
             .is_some_and(|directory| directory.remote.connected())
         && live.has_presentation(peer, 0, instance, &installed);
     // The queue commits only the events of writers.
-    let admits_reader = peer.access(live).is_some_and(|role| role < Role::Writer)
-        && live.page_role(peer, event, &installed.plan) < Role::Writer;
+    let admits_reader = peer.access(live).is_some_and(|role| role < Role::Writer);
     (directory_only
         || admits_reader
         || directory_mounted
@@ -1544,7 +1538,7 @@ impl Live {
             Some(engine) if engine.head_reader().load().is_none() => engine,
             previous => {
                 self.application.space.replace(previous);
-                super::application::Worker::engine(&directory.policy)
+                super::application::Worker::engine()
             }
         };
         engine.open_directory(self.core.store(), id)?;
@@ -1972,6 +1966,9 @@ impl Live {
             )
         })?;
         self = self.sync_external(policy)?;
+        if change.after > change.before {
+            self = self.creators_promoted(&change, policy)?;
+        }
         if let Some(engine) = &mut self.engine {
             for client in engine.clients.values() {
                 if let Some(peer) = client.peer.upgrade() {
@@ -2227,7 +2224,6 @@ impl Engine {
         {
             core.before_invoke = policy.before_invoke.clone();
         }
-        core.require_reviews(policy.reviewed_verbs());
         // Recovery also opens a new engine to replay admitted events.
         core.bind_effects(directory.effects.clone());
         core.bind_columns(directory.columns.clone());

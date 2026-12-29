@@ -36,7 +36,7 @@ pub mod groups;
 mod retention;
 mod rows;
 pub(crate) mod sender;
-pub use sender::SenderLimits;
+pub use sender::{PERSONAL_BYTES, SenderLimits};
 mod source;
 mod source_event;
 mod source_stage;
@@ -86,7 +86,7 @@ pub(crate) use retention::retire_blob;
 pub use retention::{Retention, RetentionProgress};
 pub(crate) use rows::{
     BLOB_THRESHOLD, BlobCache, column_hash, column_key, external_hash, fetch_blob, load_column,
-    release_blob, retain_blob,
+    release_blob, retain_blob, retain_existing,
 };
 pub use rows::{ReferenceLabels, Row, RowLabels, ScanBatch, ScanHeader, TextNumbers, Window};
 pub use source::{SourceBundleRecord, SourceFiles, SourcePlan, StoredSourceBundle};
@@ -951,6 +951,7 @@ impl Store {
     ) -> Result<SpacePositions> {
         transaction(db, page_size, |db| {
             db.batch(METADATA)?;
+            rows::prepare_blob_counts(db)?;
             db.execute(
                 "INSERT OR IGNORE INTO meta (k, v)
                      VALUES ('store_instance_id', randomblob(32))",
@@ -1550,6 +1551,7 @@ impl Store {
                 catalog,
                 installed: OnceCell::new(),
                 text_appends: RefCell::default(),
+                posting_budget: Cell::new(None),
                 text_merges: RefCell::default(),
                 text_work: Cell::default(),
                 text_resets: RefCell::default(),
@@ -2188,12 +2190,13 @@ fn wal_high_water_bytes(page_size: u64, pages: u32) -> u64 {
 /// Whether a writer can use the store without a migration. A read lease can be
 /// promoted to a writer, so it has the same condition.
 fn writable_metadata(db: &Database) -> Result<bool> {
-    let indexed = db.query(
-        "SELECT 1 FROM sqlite_schema WHERE name='waiting_batch' AND type='index'",
+    let indexes = db.query(
+        "SELECT count(*) FROM sqlite_schema
+         WHERE type='index' AND name IN ('waiting_batch','blobs_unheld')",
         [],
-        |_| Ok(()),
+        |row| row.get::<_, i32>(0),
     )?;
-    Ok(!indexed.is_empty() && current_metadata(db)? && plan_headers_ready(db)?)
+    Ok(indexes == [2] && current_metadata(db, false)? && plan_headers_ready(db)?)
 }
 
 /// Whether the store has built its header index or recorded that it cannot fit.
@@ -2208,7 +2211,9 @@ fn plan_headers_ready(db: &Database) -> Result<bool> {
 }
 
 /// Legacy sparse heads can write a verified position during validation.
-fn current_metadata(db: &Database) -> Result<bool> {
+/// A parked reader never interprets reference counts. Promotion to a
+/// writer checks their format under the writer lock.
+fn current_metadata(db: &Database, allow_narrow_counts: bool) -> Result<bool> {
     if db
         .query(
             "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='meta'",
@@ -2221,6 +2226,7 @@ fn current_metadata(db: &Database) -> Result<bool> {
     }
     let ready = db.query(
         "SELECT v FROM meta WHERE k='format'
+         AND coalesce((SELECT v IS X'01' FROM meta WHERE k='wide_blob_counts'), ?1)
          AND EXISTS (SELECT 1 FROM meta WHERE k='store_instance_id')
          AND EXISTS (SELECT 1 FROM meta WHERE k='projection_indexes')
          AND EXISTS (SELECT 1 FROM pragma_table_info('invitations') WHERE name='space_name')
@@ -2229,7 +2235,7 @@ fn current_metadata(db: &Database) -> Result<bool> {
          AND EXISTS (SELECT 1 FROM sqlite_schema WHERE name='event_provenance' AND type='table')
          AND (SELECT COUNT(*) FROM sqlite_schema WHERE type='table' AND name IN
               ('publications','release_statements','follows','standing_follows','upgrade_records','follow_log'))=6",
-        [],
+        [allow_narrow_counts],
         |row| row.get::<_, Vec<u8>>(0),
     )?;
     Ok(ready.as_slice() == [FORMAT]
@@ -2266,6 +2272,8 @@ pub struct Writer<'a> {
     text_work: Cell<TextWork>,
     text_merges: RefCell<BTreeMap<u32, crate::search::Index>>,
     pub(crate) text_appends: RefCell<Option<BTreeMap<u32, crate::search::Index>>>,
+    /// Bytes left for projections across all search sites of a batch (SEARCH-16).
+    pub(crate) posting_budget: Cell<Option<usize>>,
     pub(crate) committing_batch: Cell<Option<u64>>,
     /// Relations whose rows changed during an administrative write.
     pub(crate) changed_relations: RefCell<Option<BTreeSet<RelationKey>>>,
@@ -3442,6 +3450,111 @@ mod tests {
     };
 
     use super::*;
+
+    #[test]
+    fn a_parked_read_leaves_the_blob_count_upgrade_to_its_writer() -> Result<()> {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("space.sqlite");
+        Store::open(&path)?.park()?;
+        let db = rusqlite::Connection::open(&path)?;
+        db.execute("DELETE FROM meta WHERE k='wide_blob_counts'", [])?;
+        drop(db);
+
+        let read = ParkedRead::open(&path)?;
+        let marker = || {
+            rusqlite::Connection::open(&path)?.query_row(
+                "SELECT count(*) FROM meta WHERE k='wide_blob_counts' AND v=X'01'",
+                [],
+                |row| row.get::<_, i32>(0),
+            )
+        };
+        assert_eq!(marker()?, 0);
+        read.catch_up(|_| Ok(()))?;
+        assert_eq!(marker()?, 1);
+        Ok(())
+    }
+
+    #[test]
+    fn an_ambiguous_legacy_blob_count_stops_the_upgrade_before_reclamation() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("space.sqlite");
+        Store::open(&path).unwrap().park().unwrap();
+        for refs in [1_i64 << 60, (1_i64 << 60) + 5] {
+            let db = rusqlite::Connection::open(&path).unwrap();
+            db.execute("DELETE FROM meta WHERE k='wide_blob_counts'", [])
+                .unwrap();
+            db.execute(
+                "INSERT OR REPLACE INTO blobs(hash, refs, bytes) VALUES (zeroblob(32), ?, zeroblob(601))",
+                [refs],
+            ).unwrap();
+            drop(db);
+            assert!(matches!(
+                ParkedRead::open(&path).unwrap().catch_up(|_| Ok(())),
+                Err(Error::Format("Ambiguous blob reference count"))
+            ));
+            assert!(matches!(
+                Store::open(&path),
+                Err(Error::Format("Ambiguous blob reference count"))
+            ));
+            let db = rusqlite::Connection::open(&path).unwrap();
+            let kept: i64 = db
+                .query_row("SELECT refs FROM blobs", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(kept, refs);
+            db.execute(
+                "INSERT INTO meta (k, v) VALUES ('wide_blob_counts', X'02')",
+                [],
+            )
+            .unwrap();
+            drop(db);
+            assert!(ParkedRead::open(&path).is_err());
+            assert!(matches!(
+                Store::open(&path),
+                Err(Error::Format("Unknown blob count format"))
+            ));
+        }
+    }
+
+    #[test]
+    fn a_deferred_posting_still_checks_the_document() {
+        use crate::search::{Document, Index, RowKey};
+        use commonfabric_core_oplib::text::Text;
+        let index = Index { id: 42, fields: 1 };
+        let mut store = Store::open_in_memory().unwrap();
+        store.write(|w| w.create_text_index(index)).unwrap();
+        let key = RowKey {
+            relation: 1,
+            id: vec![1],
+        };
+        let other = RowKey {
+            relation: 1,
+            id: vec![2],
+        };
+        let row = Document {
+            key: &key,
+            position: 1,
+            existence: 2,
+            contribution: 2,
+            equality: &[],
+            fields: &[Text::from("test")],
+            tested: &[],
+        };
+        for invalid in [
+            Document { key: &other, ..row },
+            Document { fields: &[], ..row },
+        ] {
+            let result = store.write(|w| {
+                w.posting_budget.set(Some(0));
+                w.change_text_index(index, Some(&row), Some(&invalid))
+            });
+            assert!(matches!(
+                result,
+                Err(Error::Format(
+                    "Text search row has a mismatched identity or field count"
+                ))
+            ));
+        }
+    }
 
     #[test]
     fn the_headers_of_the_plans_come_from_their_index() {
