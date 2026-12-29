@@ -137,6 +137,16 @@ impl Clearance {
         }
     }
 
+    /// A reader at the same time of whom only these facts are known.
+    pub fn knowing(&self, facts: Vec<Atom>) -> Self {
+        let reader = Reader::new(&facts, None);
+        Self {
+            requirements: AccessRequirements::new(vec![reader], &[]),
+            derivations: Arc::default(),
+            ..self.clone()
+        }
+    }
+
     /// Compares authenticated facts, limits, floors and derivations only. Any
     /// decision still needs the current clock and dictionary position.
     #[cfg(not(target_arch = "wasm32"))]

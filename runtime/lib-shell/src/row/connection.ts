@@ -25,6 +25,7 @@ import {
   issueDelegation,
   SigningKey,
 } from "../../../client/src/identity/mod.ts";
+import { pageFeatures } from "../../../client/src/trusted/interaction.ts";
 import {
   type DeviceIdentity,
   didFromDigest,
@@ -56,6 +57,16 @@ export async function connectDevice(
   firstView?: string,
 ) {
   const { identity, base } = deployment;
+  // The read runs while the connection opens, and `open` does not wait for it.
+  const space = spaceDigest(did);
+  const kept = device.keptPlans(space);
+  let heldPlans: Bytes[] = [];
+  const cannotRemove = (error: unknown) =>
+    console.warn("Cannot remove the kept plans", error);
+  const forgetPlans = (of: string) => {
+    const plans = of === space ? kept : device.keptPlans(of);
+    plans?.forgetSpace().catch(cannotRemove);
+  };
   const { socket, homeRoot, profileRoot } = await deviceChannel(deployment);
   socket.binaryType = "arraybuffer";
   const ready = Promise.withResolvers<Welcome>();
@@ -64,7 +75,8 @@ export async function connectDevice(
     socket.close();
     return end(message);
   }
-  let proof: ReturnType<DeviceIdentity["open"]> | undefined;
+  let proof: Awaited<ReturnType<DeviceIdentity["open"]>> | undefined;
+  let challenged = false;
   let active = false;
   let ending = false;
   let renewal: ReturnType<typeof setTimeout> | undefined;
@@ -77,6 +89,10 @@ export async function connectDevice(
       ready.reject(new DeviceHandshakeInterrupted("Connection closed"));
     }
   }, { once: true });
+  function fail(error: unknown) {
+    ready.reject(error);
+    socket.close();
+  }
   socket.addEventListener("message", (event) => {
     try {
       const bytes = new Uint8Array(event.data);
@@ -84,6 +100,11 @@ export async function connectDevice(
       event.stopImmediatePropagation();
       const message = decodeControl(bytes);
       if (message.kind === "closing" || message.kind === "refused") {
+        if (
+          message.reason === "authority" || message.reason === "authentication"
+        ) {
+          kept?.forget().catch(cannotRemove);
+        }
         finish(message).then(
           () =>
             ready.reject(new Error("Session ended (" + message.reason + ")")),
@@ -91,25 +112,39 @@ export async function connectDevice(
         );
         return;
       }
-      if (message.kind === "challenge" && !proof) {
+      if (message.kind === "challenge" && !challenged) {
+        challenged = true;
         if (!message.offers.includes("first-view")) firstView = undefined;
+        if (kept && message.offers.includes("held-plans")) {
+          heldPlans = kept.hashes();
+        }
         serverTime = message.time;
         started = arrivedAt(socket);
-        proof = device.open(
+        device.open(
           base,
           identity,
           message,
           browserSupport,
-          firstView ? ["base", "presence", "first-view"] : ["base", "presence"],
+          [
+            ...pageFeatures,
+            "first-drawing",
+            ...(firstView ? ["first-view" as const] : []),
+            ...(heldPlans.length ? ["held-plans" as const] : []),
+          ],
           homeRoot,
           started,
-        );
-        const { message: open } = proof;
-        socket.send(
-          encodeControl(
-            open.clientKind === "engine" ? { ...open, firstView } : open,
-          ),
-        );
+        ).then((made) => {
+          if (socket.readyState !== WebSocket.OPEN) return;
+          proof = made;
+          const { message: open } = made;
+          socket.send(
+            encodeControl(
+              open.clientKind === "engine"
+                ? { ...open, firstView, heldPlans }
+                : open,
+            ),
+          );
+        }).catch(fail);
         return;
       }
       if (message.kind === "welcome" && proof && !active) {
@@ -127,18 +162,26 @@ export async function connectDevice(
       expires = message.expires;
       clearTimeout(renewal);
       renewal = setTimeout(() => {
-        if (socket.readyState === WebSocket.OPEN) {
-          socket.send(encodeControl(device.renew(message.renewalNonce)));
-        }
+        device.renew(message.renewalNonce).then((renew) => {
+          if (socket.readyState === WebSocket.OPEN) {
+            socket.send(encodeControl(renew));
+          }
+        }).catch(fail);
       }, remaining / 2);
       if (message.kind === "welcome") ready.resolve(message);
     } catch (error) {
-      ready.reject(error);
-      socket.close();
+      fail(error);
     }
   });
   const welcome = await ready.promise;
-  const engine = new EngineSession(socket);
+  const engine = new EngineSession(
+    socket,
+    kept &&
+      {
+        fill: (table) => kept.fill(table),
+        refused: (of = space) => forgetPlans(of),
+      },
+  );
   if (firstView && welcome.offers?.includes("first-view")) {
     engine.prepareFirstView(firstView);
   }
@@ -157,6 +200,26 @@ export async function connectDevice(
     engine,
     welcome,
     nextRequest,
+
+    /**
+     * Keeps the plans of a page for the next one, if the page is of the space
+     * that this connection opened for. A failure only costs time then.
+     */
+    keepPlans(of: string, plans: Bytes) {
+      if (!kept || of !== space) return;
+      kept.keep(plans).catch((error) =>
+        console.warn("Cannot keep the plans", error)
+      );
+    },
+
+    /**
+     * Removes the plans of a space, including one shown inline. The connection
+     * does it itself when the server refuses a view. A
+     * page calls it when the server does not find the page's address, which
+     * is the answer to a person who may no longer read the space.
+     */
+    forgetPlans,
+
     /** Ends the session as a server does that needs a newer build (CONN-21). */
     update: () => finish({ kind: "closing", reason: "features" }),
   };
@@ -473,15 +536,63 @@ async function followRelease(
   throw new Error("Follows unavailable");
 }
 
-/** A review follow stages the deployment's release without enabling automatic upgrades. */
-function stagedHome(
-  driver: RowDriver,
-  instance: string,
-  follow: string,
-) {
-  return stagedFollowRelease(driver, instance, { kind: "id", follow });
+const bytes = (hex: string): ResultValue => ({
+  kind: "bytes",
+  value: Uint8Array.fromHex(hex),
+});
+
+/** Returns a function that calls a verb of a space instance. */
+function spaceCaller(driver: RowDriver, instance: string, failure: string) {
+  return (handler: number, ...args: [number, ResultValue][]) =>
+    commitSettled(driver, instance, handler, new Map(args), failure);
 }
 
+/** Calls a verb on the space being set up. */
+type SpaceCall = ReturnType<typeof spaceCaller>;
+
+/**
+ * Follows the deployment's releases of `lineage`, without a hold and with
+ * their sources. In `review`, a release waits until an owner applies it. In
+ * `auto`, the server installs it.
+ */
+function followSystem(
+  call: SpaceCall,
+  lineage: string,
+  publisher: string,
+  mode: "auto" | "review",
+) {
+  return call(
+    25,
+    [1, bytes(lineage)],
+    [2, bytes(publisher)],
+    [3, bytes(publisher)],
+    [4, { kind: "enum", value: mode === "auto" ? 0 : 1 }],
+    [5, bytes("00".repeat(8))],
+    [6, { kind: "bool", value: true }],
+  );
+}
+
+/** Applies the staged release and enables later automatic updates. */
+async function installSystem(
+  driver: RowDriver,
+  instance: string,
+  call: SpaceCall,
+  lineage: string,
+  publisher: string,
+) {
+  const follow = await followSystem(call, lineage, publisher, "review");
+  if (follow.kind !== "value" || follow.value.kind !== "bytes") {
+    throw new Error("Missing system follow");
+  }
+  const number = await stagedFollowRelease(driver, instance, {
+    kind: "id",
+    follow: follow.value.value.toHex(),
+  });
+  await call(27, [1, bytes(lineage)], [2, number]);
+  await followSystem(call, lineage, publisher, "auto");
+}
+
+/** Installs a new Home or creates the missing root of an installed Home. */
 async function installHome(
   driver: RowDriver,
   instance: string,
@@ -489,18 +600,8 @@ async function installHome(
   identity: string,
   profileRoot?: string,
 ) {
-  const bytes = (hex: string): ResultValue => ({
-    kind: "bytes",
-    value: Uint8Array.fromHex(hex),
-  });
-  const call = (handler: number, ...args: [number, ResultValue][]) =>
-    commitSettled(
-      driver,
-      instance,
-      handler,
-      new Map(args),
-      "Home setup refused",
-    );
+  const call = spaceCaller(driver, instance, "Home setup refused");
+  const publisher = spaceDigest(identity);
   const installed = async () => {
     const rows = await lookupSettled(() => driver.read(8, { instance }));
     if (rows.hasMore) throw new Error("Incomplete Home catalog");
@@ -514,26 +615,10 @@ async function installHome(
     }
   };
   let plan = await installed();
+  // Preserve the owner's follow settings. If setup stopped between applying
+  // the release and enabling automatic updates, this leaves the Home in review.
   if (!plan) {
-    const publisher = spaceDigest(identity);
-    const follow = await call(
-      25,
-      [1, bytes(lineage)],
-      [2, bytes(publisher)],
-      [3, bytes(publisher)],
-      [4, { kind: "enum", value: 1 }],
-      [5, bytes("00".repeat(8))],
-      [6, { kind: "bool", value: true }],
-    );
-    if (follow.kind !== "value" || follow.value.kind !== "bytes") {
-      throw new Error("Missing Home follow");
-    }
-    const number = await stagedHome(
-      driver,
-      instance,
-      follow.value.value.toHex(),
-    );
-    await call(27, [1, bytes(lineage)], [2, number]);
+    await installSystem(driver, instance, call, lineage, publisher);
     plan = await installed();
   }
   if (!plan) throw new Error("Missing Home installation");
@@ -571,33 +656,9 @@ async function installSystemRoot(
   lineage: string,
   identity: string,
 ) {
-  const bytes = (hex: string): ResultValue => ({
-    kind: "bytes",
-    value: Uint8Array.fromHex(hex),
-  });
-  const call = (handler: number, ...args: [number, ResultValue][]) =>
-    commitSettled(
-      driver,
-      instance,
-      handler,
-      new Map(args),
-      "System root setup refused",
-    );
+  const call = spaceCaller(driver, instance, "System root setup refused");
   const publisher = spaceDigest(identity);
-  const follow = await call(
-    25,
-    [1, bytes(lineage)],
-    [2, bytes(publisher)],
-    [3, bytes(publisher)],
-    [4, { kind: "enum", value: 1 }],
-    [5, bytes("00".repeat(8))],
-    [6, { kind: "bool", value: true }],
-  );
-  if (follow.kind !== "value" || follow.value.kind !== "bytes") {
-    throw new Error("Missing system follow");
-  }
-  const number = await stagedHome(driver, instance, follow.value.value.toHex());
-  await call(27, [1, bytes(lineage)], [2, number]);
+  await installSystem(driver, instance, call, lineage, publisher);
   await call(
     spaceVerbs.instantiate,
     [1, bytes(lineage)],

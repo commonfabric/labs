@@ -22,8 +22,8 @@ address and first failing command with the report. Omit private keys.
    When the server's read reaches a limit, or the browser reaches one while it
    draws sub-patterns, the page shows the limit's name and value. `rows`,
    `elements` and `value-bytes` bound the data of one read, `fuel` bounds its
-   computation, and one page holds at most 32 compiled patterns, where each
-   different sub-pattern counts as one. Whether a view reaches a limit can
+   computation, and one page holds at most 256 compiled patterns totaling at
+   most 32 MiB. Each different sub-pattern counts as one. Whether a view reaches a limit can
    depend on rows that a viewer may not read, so the server and the browser name
    it only to a viewer who may see all contents of every row the view was given
    ([READ-20](../../specs/compiled-row-runtime/19-interface-and-reads.md)). When

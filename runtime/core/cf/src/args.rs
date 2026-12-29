@@ -3,6 +3,7 @@
 use std::path::PathBuf;
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
+use clap_complete::Shell;
 use commonfabric_core_client::LockEdit;
 use serde_json::Value;
 
@@ -212,6 +213,15 @@ pub enum Audience {
     Everyone,
 }
 
+/// What a runtime update may do to a pattern.
+#[derive(Clone, Copy, PartialEq, ValueEnum)]
+pub enum RuntimeUpdates {
+    /// Withdraw an owner's statement. One in the pattern's source stays.
+    Allow,
+    /// It may not make a label, a writer list or a check less strict.
+    NeverRelax,
+}
+
 #[derive(Clone, Copy, ValueEnum)]
 pub enum Mode {
     Auto,
@@ -267,7 +277,7 @@ pub enum Home {
 pub struct Init {
     pub dir: PathBuf,
     /// A key file or creator DID. Repeat for multiple creators
-    #[arg(long)]
+    #[arg(long, value_hint = clap::ValueHint::AnyPath)]
     pub creator_key: Vec<String>,
     #[arg(long, default_value_t = 8)]
     pub creator_limit: usize,
@@ -433,6 +443,8 @@ pub enum Command {
         #[arg(long)]
         from_recovery_phrase: bool,
     },
+    /// Print a script that completes cf's commands, flags and fixed values
+    Completion { shell: Shell },
     /// Print the signing key’s DID, or retire its identity
     #[command(visible_alias = "id")]
     Identity {
@@ -585,6 +597,12 @@ pub enum Command {
     },
     /// Remove an instance
     Remove { space: String, instance: String },
+    /// State whether an update of the runtime may loosen a pattern
+    RuntimeUpdates {
+        space: String,
+        lineage: String,
+        setting: RuntimeUpdates,
+    },
     /// Forget a lineage with no remaining instances
     Forget { space: String, lineage: String },
     /// Read the lineage catalog
@@ -673,6 +691,23 @@ pub enum Command {
     #[command(subcommand)]
     /// Manage signed delegations in the home space
     Delegation(Delegation),
+    #[command(subcommand)]
+    /// Verify signed records from standard input, without a key or a connection
+    Verify(Verify),
+}
+
+#[derive(Subcommand)]
+pub enum Verify {
+    /// Verify a server's description and print what it signed
+    Description {
+        /// The host and port that the description was fetched from
+        #[arg(value_hint = clap::ValueHint::Hostname)]
+        authority: String,
+        /// DID of the deployment that must have signed it
+        deployment: String,
+    },
+    /// Verify the release histories of a stream of JSON listings
+    Releases,
 }
 
 fn parse_json(s: &str) -> Result<Value, String> {

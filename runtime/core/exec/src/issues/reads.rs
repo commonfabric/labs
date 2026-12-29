@@ -53,7 +53,7 @@ pub fn reads(plan: &ExecutablePlan, query: QueryId) -> Option<Reads> {
             _ => return None,
         }
     }
-    for id in reachable(plan, functions.iter().copied())? {
+    for id in plan.reachable(functions.iter().copied())? {
         let body = &plan.functions.get(id.0 as usize)?.body;
         if body.contains_op(|op| !computes(op)) {
             return None;
@@ -74,7 +74,7 @@ pub fn markers(
         return Some(BTreeSet::new());
     }
     let found = std::cell::RefCell::new(BTreeSet::new());
-    for id in reachable(plan, functions)? {
+    for id in plan.reachable(functions)? {
         plan.functions.get(id.0 as usize)?.body.contains_op(|op| {
             if let Operation::Issue { rule, .. } = op {
                 found.borrow_mut().insert(RelationId(rule.0));
@@ -85,23 +85,36 @@ pub fn markers(
     Some(found.into_inner())
 }
 
-/// `functions` with every function that they call, also through a query.
-pub(super) fn reachable(
-    plan: &ExecutablePlan,
-    functions: impl IntoIterator<Item = FunctionId>,
-) -> Option<BTreeSet<FunctionId>> {
-    let mut pending = Vec::from_iter(functions);
-    let mut seen = BTreeSet::new();
-    while let Some(id) = pending.pop() {
-        if seen.insert(id) {
-            let function = plan.functions.get(id.0 as usize)?;
-            pending.extend(&function.calls);
-            for query in &function.effects.reads.queries {
-                pending.extend(plan.queries.get(query)?.dependencies(plan).functions);
-            }
-        }
-    }
-    Some(seen)
+/// Whether a function, or one that it calls, can read a field of an instance
+/// through a reference with this interface. A read of the members of an instance
+/// or of a role in it counts for every interface.
+pub fn reads_instance(plan: &ExecutablePlan, function: FunctionId, interface: InterfaceId) -> bool {
+    plan.reachable([function]).is_none_or(|functions| {
+        functions.iter().any(|id| {
+            plan.functions[id.0 as usize].body.contains_op(|op| {
+                let Operation::Library { op, arguments, .. } = op else {
+                    return matches!(
+                        op,
+                        Operation::MyRole {
+                            reference: Some(_),
+                            ..
+                        }
+                    );
+                };
+                // The first argument of the second one is the viewer.
+                if *op == LibraryOpId::SPACE_MEMBERS && !arguments.is_empty()
+                    || *op == LibraryOpId::VIEWER_MEMBERS && arguments.len() > 1
+                {
+                    return true;
+                }
+                op.member_parts().is_some_and(|(_, receiver, _)| {
+                    matches!(plan.types.get(receiver.0 as usize), Some(TypeDef::Reference {
+                        kind: RefKind::Instance { interface: read },
+                    }) if *read == interface)
+                })
+            })
+        })
+    })
 }
 
 /// Whether the rows of its relations decide the result of `query` for every

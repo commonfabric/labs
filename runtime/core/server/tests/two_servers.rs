@@ -323,6 +323,7 @@ impl Provider {
         let mut store = Store::open(&path).unwrap();
         let plan = plan();
         store.install_plan(&plan).unwrap();
+        store.name_index(REL, INDEX).unwrap();
         let hash = executable_hash(&plan).unwrap();
         let plan = commonfabric_core_verify::InstalledPlan::from_executable(plan, hash).unwrap();
         store
@@ -576,6 +577,7 @@ fn event(principal: Key, ingress: u64) -> QueuedEvent {
         evidence: None,
         admitted_at_ms: NOW as i64,
         random_seed: [8; 32],
+        provenance: None,
     }
 }
 

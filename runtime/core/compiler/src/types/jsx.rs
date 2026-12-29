@@ -124,7 +124,12 @@ impl<'a> Checker<'a, '_> {
             let Some(source) = fields.get(name) else {
                 return Err(self.error(span, &format!("the event sends no {name}")));
             };
-            self.event_data(&source.ty, &field.ty.present(), span)?;
+            let sometimes = matches!(source.ty, T::Optional(_));
+            if sometimes && !matches!(field.ty, T::Optional(_)) {
+                let message = format!("the event {}", not_always(name));
+                return Err(self.error(span, &message));
+            }
+            self.event_data(&source.ty.present(), &field.ty.present(), span)?;
         }
         Ok(())
     }
@@ -193,6 +198,7 @@ impl<'a> Checker<'a, '_> {
             }
         }
         let mut unchanged = 0;
+        let mut sometimes = None;
         for value in arguments {
             let Some(path) = self.event_path(value, &names) else {
                 continue;
@@ -219,6 +225,9 @@ impl<'a> Checker<'a, '_> {
                 [inner] if name == "detail" && has_field(&field.ty, inner) => inner,
                 _ => return Err(self.event_unchanged(value.span())),
             };
+            if matches!(field.ty, T::Optional(_)) {
+                sometimes = Some(name.clone());
+            }
             let span = value.span();
             let place = (self.file.clone(), span.start, span.end);
             self.facts.event_values.insert(place, host.clone());
@@ -227,7 +236,16 @@ impl<'a> Checker<'a, '_> {
         if uses(self, arrow.body.span) != unchanged {
             return Err(self.event_unchanged(call.span));
         }
-        let (ty, _) = self.arrow(arrow, std::slice::from_ref(sent), None)?;
+        let (ty, _) = self
+            .arrow(arrow, std::slice::from_ref(sent), None)
+            .map_err(|mut error| {
+                if let Some(name) = sometimes
+                    && error.message.contains("Optional")
+                {
+                    error.message += &format!(". The event {}.", not_always(&name));
+                }
+                error
+            })?;
         if matches!(&ty, T::Function(_, _, effect) if effect.has(Effect::SERVER)) {
             return Err(self.error(arrow.span, SERVER_ONLY));
         }
@@ -458,6 +476,12 @@ impl<'a> Checker<'a, '_> {
         if tag.eq_ignore_ascii_case("cf-iframe") {
             return Err(c.error(open.span, "declare a guest<Contract> instead of cf-iframe"));
         }
+        if tag == "cf-link-preview" {
+            return Err(c.error(
+                open.span,
+                "use <a href> instead of cf-link-preview, which draws nothing",
+            ));
+        }
         if let Some(T::Guest(files, contract)) = &target {
             c.guest_attributes(x, contract)?;
             c.facts.guests.insert(
@@ -559,6 +583,8 @@ impl<'a> Checker<'a, '_> {
                 }
             }
             if !tag.contains('-') {
+                special.insert("onPointerDown", "event");
+                special.insert("onPointerUp", "event");
                 for attr in &open.attributes {
                     let JSXAttributeItem::Attribute(a) = attr else {
                         continue;
@@ -713,6 +739,9 @@ impl<'a> Checker<'a, '_> {
                         && !matches!(&a.value,Some(JSXAttributeValue::StringLiteral(l)) if !l.value.trim().is_empty())
                     {
                         return Err(c.error(a.span, "use literal trusted surface metadata"));
+                    }
+                    if tag == "cf-cfc-authorship" && k == "avatar" {
+                        return Err(c.error(a.span, "remove avatar, which draws nothing"));
                     }
                     if tag == "cf-url-param"
                         && k == "name"
@@ -954,6 +983,10 @@ impl<'a> Checker<'a, '_> {
                 return Err(c.error(open.span, &format!("missing attribute {k}")));
             }
         }
+        let place = (c.file.clone(), open.span.start);
+        if c.facts.applications.contains_key(&place) {
+            c.facts.given.insert(place, supplied.clone());
+        }
         if let Some(component) = c.table.components.get(tag) {
             for (k, t) in &component.attributes {
                 if !t.starts_with('?') && !supplied.contains(*k) {
@@ -1144,6 +1177,14 @@ fn sends_principal(tag: &str, attribute: &str) -> bool {
     )
 }
 
+/// What to do with a value that some of the events do not have.
+fn not_always(name: &str) -> String {
+    format!(
+        "does not always send `{name}`: a press with the keyboard has no place. Take it in an \
+         optional field of the handler, such as `x?: number`"
+    )
+}
+
 /// Fields the browser host supplies for this binding (CLIENT-30). A handler
 /// can ignore fields or take no argument. Every unlisted event sends none.
 /// Never add a property that `commonfabric_core_verify::drawn_properties` lists.
@@ -1158,8 +1199,10 @@ fn sent_data(tag: &str, attribute: &str, open: &JSXOpeningElement) -> Ty {
         ("textarea" | "select", "onInput" | "onChange") => {
             T::record([("value", T::String), ("type", T::String)])
         }
-        (_, "onPointerMove") if !tag.contains('-') => {
-            T::record([("x", T::Number), ("y", T::Number)])
+        (_, "onClick" | "onPointerDown" | "onPointerUp" | "onPointerMove")
+            if !tag.contains('-') =>
+        {
+            place_data()
         }
         ("cf-input" | "cf-textarea", "oncf-input" | "oncf-change" | "oncf-submit")
         | ("cf-select", "oncf-change" | "onChange")
@@ -1222,6 +1265,14 @@ fn sent_data(tag: &str, attribute: &str, open: &JSXOpeningElement) -> Ty {
         }
         _ => T::record([]),
     }
+}
+
+/// Where the person pointed, inside the element that has the handler. A press
+/// with the keyboard has no place. The element's size is left out, because it
+/// follows from the text that is shown there and would lose that text's label.
+/// So is the place in the window: two of them with their fractions give the size.
+fn place_data() -> Ty {
+    T::record(["fractionX", "fractionY"].map(|name| (name, T::Number.optional())))
 }
 
 /// A compiled detail argument wraps the same scalar as a direct value.

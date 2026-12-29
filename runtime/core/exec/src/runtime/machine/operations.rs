@@ -1,8 +1,10 @@
 //! Evaluation of the plan instruction table.
 
-use crate::try_map;
+use std::rc::Rc;
+
+use crate::{eval::order::Key, issues::marker, try_map};
 use commonfabric_core_ir::plan::*;
-use commonfabric_core_kernel::PrincipalClaim;
+use commonfabric_core_kernel::{Access, PrincipalClaim};
 use commonfabric_core_oplib::{profile::BootstrapLibraryOp, search, vector};
 
 use super::{Datum, Failure, FailureKind, Frame, Machine, RunFault, Slot, Step, Value};
@@ -52,13 +54,19 @@ fn member_copy(frame: &Frame<'_>) -> bool {
 }
 
 impl Machine<'_, '_, '_> {
-    #[cfg_attr(target_arch = "wasm32", inline(never))]
     pub(super) fn constant(&mut self, id: ConstantId) -> Step<Datum> {
-        let Some(Constant::Value { value, .. }) = self.plan.constants.get(id.0 as usize) else {
+        self.constant_of(self.plan, id)
+    }
+
+    /// Reads a constant of `plan`, which can be the plan of another instance.
+    #[cfg_attr(target_arch = "wasm32", inline(never))]
+    pub(super) fn constant_of(&mut self, plan: &ExecutablePlan, id: ConstantId) -> Step<Datum> {
+        let Some(Constant::Value { value, .. }) = plan.constants.get(id.0 as usize) else {
             return Err(Failure::invalid_plan());
         };
-        let mut stack = vec![(value, 0)];
-        while let Some((value, depth)) = stack.pop() {
+        let mut root = Some((value, 0));
+        let mut stack = Vec::new();
+        while let Some((value, depth)) = root.take().or_else(|| stack.pop()) {
             if depth > commonfabric_core_oplib::collections::MAX_DEPTH {
                 return Err(Failure::value_depth());
             }
@@ -88,13 +96,34 @@ impl Machine<'_, '_, '_> {
             self.allocate(32 + size)?;
         }
         let label = self.operation_label()?;
-        Ok(Datum::new(Value::literal(value, &label), label))
+        // A handler finds the fuel and the source of a text by the address of
+        // the value, so each use of a constant is a value of its own there.
+        let shared = self.handler.is_none()
+            && matches!(
+                value,
+                Literal::Bool { .. }
+                    | Literal::Int { .. }
+                    | Literal::Number { .. }
+                    | Literal::String { .. }
+            );
+        if !shared {
+            return Ok(Datum::new(Value::literal(value, &label), label));
+        }
+        let kept = &mut self.constants[id.0 as usize % self.constants.len()];
+        if let Some((used, value)) = kept
+            && *used == id
+        {
+            return Ok(Datum::leaf(value.clone(), label));
+        }
+        let value = Rc::new(Value::literal(value, &label));
+        *kept = Some((id, value.clone()));
+        Ok(Datum::leaf(value, label))
     }
 
     // Projection keeps the selected component's label. A row reference
     // additionally observes authenticated membership and the field policy.
     fn project(&mut self, frame: &Frame<'_>, id: ValueId, field: FieldId) -> Step<Option<Slot>> {
-        let source = self.arg(frame, id)?;
+        let source = self.arg_ref(frame, id)?;
         // Only a display-only leaf can be absent.
         // Resolve row existence normally, even when its field is unreadable.
         #[cfg(not(target_arch = "wasm32"))]
@@ -140,7 +169,7 @@ impl Machine<'_, '_, '_> {
                             .world
                             .deferred
                             .iter()
-                            .any(|(_, leaf)| std::rc::Rc::ptr_eq(&leaf.value, &item.value)) =>
+                            .any(|(_, leaf)| Rc::ptr_eq(&leaf.value, &item.value)) =>
                 {
                     self.charge((frame.block.instructions.len() - frame.next) as u64)?;
                     if member_copy(frame) {
@@ -203,6 +232,7 @@ impl Machine<'_, '_, '_> {
             for entry in entries {
                 // A failed property leaves the others available (VIEW-79).
                 let value = vm.datum(frame.slot(entry.value)?)?;
+                let value = vm.held(value)?;
                 fields.push((entry.field, vm.record_field(ty, entry.field, value)?));
             }
             Ok(())
@@ -312,11 +342,10 @@ impl Machine<'_, '_, '_> {
     #[cfg_attr(target_arch = "wasm32", inline(never))]
     fn unary(&mut self, frame: &Frame<'_>, op: &Operation, id: ValueId) -> Step<Option<Slot>> {
         use Operation::*;
-        let value = self.datum(frame.slot(id)?)?;
         let value = if matches!(op, ReasonIs { .. }) {
-            value
+            self.datum_ref(frame.slot(id)?)?
         } else {
-            self.available(value)?
+            self.arg_ref(frame, id)?
         };
         if matches!(
             op,
@@ -436,7 +465,7 @@ impl Machine<'_, '_, '_> {
         right: ValueId,
     ) -> Step<Value> {
         use Operation::*;
-        let (left, right) = self.pair(frame, left, right)?;
+        let (left, right) = (self.arg_ref(frame, left)?, self.arg_ref(frame, right)?);
         if matches!(op, BlobEq { .. }) {
             let (Value::Blob(_), Value::Blob(_)) = (&*left.value, &*right.value) else {
                 return Err(Failure::invalid_value());
@@ -456,6 +485,8 @@ impl Machine<'_, '_, '_> {
             return Ok(Value::Bool(left.value == right.value));
         }
         if matches!(op, RefEq { .. } | Distance { .. }) {
+            let left = self.freeze(left.into_owned(), 0)?;
+            let right = self.freeze(right.into_owned(), 0)?;
             self.inspect(&left, false)?;
             self.inspect(&right, false)?;
             if let Distance { metric, .. } = op {
@@ -576,16 +607,28 @@ impl Machine<'_, '_, '_> {
                                 self.overlay.reads.read_member(instance, true);
                                 self.use_label(&list.label)?;
                             }
-                            None => self.use_read_label(&list.label)?,
+                            None => {
+                                self.overlay.reads.people = true;
+                                self.use_read_label(&list.label)?;
+                            }
                         }
-                        if list.rows.len() > commonfabric_core_oplib::collections::MAX_ELEMENTS {
+                        let ty = instruction.result.ok_or_else(Failure::invalid_plan)?;
+                        let TypeDef::Array { element } = self.plan.types[ty.0 as usize] else {
+                            return Err(Failure::invalid_plan());
+                        };
+                        let members = list.for_plan(self.plan, element);
+                        if members.len() > commonfabric_core_oplib::collections::MAX_ELEMENTS {
                             return Err(Failure::limit());
                         }
-                        self.charge(list.rows.len() as u64)?;
-                        self.allocate(std::mem::size_of_val(&*list.rows))?;
-                        Value::Array(list.rows.iter().map(|(_, row)| row.clone()).collect())
+                        self.charge(members.len() as u64)?;
+                        self.allocate(
+                            members.len()
+                                * size_of::<(commonfabric_core_ir::identity::Id, Datum)>(),
+                        )?;
+                        Value::Array(members.map(|(_, row)| row).collect())
                     }
                     Err(_) if self.handler.is_some() => return Err(Failure::read_refused()),
+                    Err(_) if self.environment.partial => return Err(Failure::unavailable()),
                     Err(reason) => Value::Reason(reason),
                 }
             }
@@ -598,6 +641,9 @@ impl Machine<'_, '_, '_> {
                     && let [value] = arguments.as_slice()
                     && matches!(*self.datum(frame.slot(*value)?)?.value, Value::Reason(_))
                 {
+                    if self.environment.partial {
+                        return Err(Failure::unavailable());
+                    }
                     self.branch_on()?;
                     self.charge(1)?;
                     return self.immutable_result(Value::Bool(true));
@@ -608,6 +654,7 @@ impl Machine<'_, '_, '_> {
                 let (arguments, unspent) = match self.inspected_args(frame, *op, arguments) {
                     Err(Failure(kind))
                         if *op == LibraryOpId::UNAVAILABLE
+                            && !self.environment.partial
                             && matches!(*kind, FailureKind::Unavailable) =>
                     {
                         self.branch_on()?;
@@ -887,7 +934,11 @@ impl Machine<'_, '_, '_> {
                 // A row can lack the field, and a view then goes on without it.
                 let unavailable = match unavailable {
                     None => match self.read_field(key, *field, &link) {
-                        Ok(_) => None,
+                        // A delivered row holds the reason in place of the value.
+                        Ok(value) => match *value.value {
+                            Value::Reason(reason) => Some(reason),
+                            _ => None,
+                        },
                         Err(failure) if self.isolated => Some(failure.reason().ok_or(failure)?),
                         Err(failure) => return Err(failure),
                     },
@@ -909,6 +960,7 @@ impl Machine<'_, '_, '_> {
                 self.operand(&label)?;
                 match role {
                     Some(role) => crate::runtime::membership::role_value(role),
+                    None if self.environment.partial => return Err(Failure::unavailable()),
                     None => Value::Reason(UnavailableReason::Refused),
                 }
             }
@@ -996,7 +1048,7 @@ impl Machine<'_, '_, '_> {
             }
             OptionalNone => Value::Undefined,
             OptionalSome { value } | UnionNew { value, .. } => {
-                let payload = self.members(|vm| vm.arg(frame, *value))?;
+                let payload = self.members(|vm| vm.part(frame, *value))?;
                 match instruction.operation {
                     UnionNew { tag, .. } => Value::Union { tag, payload },
                     _ => Value::Some(payload),
@@ -1241,7 +1293,8 @@ impl Machine<'_, '_, '_> {
                 return Ok(Some(Slot::immutable(self.with_branch(value)?)));
             }
             SearchRanks { keys, target, spec } => {
-                let (keys, target) = self.pair(frame, *keys, *target)?;
+                let keys = self.frozen_arg(frame, *keys)?;
+                let target = self.arg(frame, *target)?;
                 return self.search_ranks(&keys, &target, spec).map(Some);
             }
             ReasonOf { .. } => return Err(Failure::invalid_plan()),
@@ -1252,6 +1305,7 @@ impl Machine<'_, '_, '_> {
                 if self.plan.functions[frame.function.0 as usize].kind != FunctionKind::Handler {
                     return Err(Failure::invalid_plan());
                 }
+                self.overlay.reads.time |= *value == ContextValue::Time;
                 if *value == ContextValue::Random {
                     self.random()?
                 } else {
@@ -1271,15 +1325,15 @@ impl Machine<'_, '_, '_> {
                 }
             }
             LocalGet { local } => {
-                let locals = frame.locals.borrow();
+                let locals = frame.locals()?.borrow();
                 let source = locals[local.0 as usize]
-                    .clone()
+                    .as_ref()
                     .ok_or_else(Failure::invalid_plan)?;
                 return self.transfer(source).map(Some);
             }
             LocalSet { local, value } => {
-                let slot = self.transfer(frame.slot(*value)?.clone())?;
-                frame.locals.borrow_mut()[local.0 as usize] = Some(slot);
+                let slot = self.transfer(frame.slot(*value)?)?;
+                frame.locals()?.borrow_mut()[local.0 as usize] = Some(slot);
                 return Ok(None);
             }
             Issue {
@@ -1290,7 +1344,13 @@ impl Machine<'_, '_, '_> {
             } => {
                 use commonfabric_core_ir::identity::Id;
                 let event = self.frozen_arg(frame, *event)?;
+                let ty = frame.block.value_type(*key);
+                let ty = ty.ok_or_else(Failure::invalid_plan)?;
                 let key = self.frozen_arg(frame, *key)?;
+                // The marker depends on the whole key, so the event and the
+                // answer have the label of everything in it (LABEL-117).
+                let inside = key.joined_label(self.labels)?;
+                self.operand(&inside)?;
                 let owner = if let Some(slot) = owner {
                     let row = self.arg(frame, *slot)?;
                     let Value::Reference(Reference::Row(key)) = &*row.value else {
@@ -1306,24 +1366,29 @@ impl Machine<'_, '_, '_> {
                 else {
                     return Err(Failure::invalid_plan());
                 };
-                let marker = crate::issues::marker(
-                    self.environment.identity,
-                    instance,
-                    site,
-                    owner,
-                    (scope == Scope::PerUser).then(|| self.environment.session.principal_key()),
-                    &key.value,
-                )
-                .map_err(|_| Failure::invalid_value())?;
-                let row = crate::RowKey {
+                let environment = self.environment;
+                let user = environment.session.principal_key();
+                let user = (scope == Scope::PerUser).then_some(user);
+                let name = |key: &Key<'_>| crate::RowKey {
                     relation: RelationId(rule.0),
-                    id: marker,
+                    id: marker(environment.identity, instance, site, owner, user, key),
                 };
-                if let Some(prior) = world
-                    .rows
-                    .get(&row)
-                    .filter(|_| self.environment.in_scope(&row))
-                {
+                let find = |row: &crate::RowKey| {
+                    let rows = world.rows.get(row);
+                    rows.filter(|_| environment.in_scope(row))
+                };
+                let types = &self.plan.types;
+                let author = Key::of_author(types, ty, &key.value);
+                let row = name(&author.map_err(|_| Failure::invalid_value())?);
+                let mut prior = find(&row);
+                if prior.is_none() {
+                    // A marker stored by position still suppresses delivery.
+                    // Sending the event twice could send a second message.
+                    let place = Key::by_place(types, ty, &key.value);
+                    let place = place.map_err(|_| Failure::invalid_value())?;
+                    prior = place.and_then(|key| find(&name(&key)));
+                }
+                if let Some(prior) = prior {
                     self.use_read_label(&prior.existence)?;
                     if let Some(out) = prior.fields.get(&FieldId(11)) {
                         self.use_read_label(&out.label)?;
@@ -1342,7 +1407,7 @@ impl Machine<'_, '_, '_> {
                     pending
                         .events
                         .borrow_mut()
-                        .entry(marker)
+                        .entry(row.id)
                         .or_insert((owner, event));
                 }
                 Value::Record([(1, Datum::new(Value::Bool(true), self.operation_label()?))].into())
@@ -1361,7 +1426,11 @@ impl Machine<'_, '_, '_> {
                     .filter(|binding| binding.dimension > 0)
                     .ok_or_else(Failure::policy_unavailable)?;
                 input.label = self.operation_label()?;
-                let response = if self.labels.can_write_ids(&input.label, &binding.ceiling)? {
+                let asking = self.environment.session.clearance();
+                let sent = self
+                    .labels
+                    .may_send(asking, &input.label, binding.recipient)?;
+                let response = if sent == Access::Allowed {
                     let mut response = self.read(|| Read::Embedding {
                         sink: sink.clone(),
                         model: binding.model,
@@ -1375,7 +1444,7 @@ impl Machine<'_, '_, '_> {
                     // SEARCH-32 exposes a labeled error without contacting the sink.
                     self.branch_on()?;
                     Datum::new(
-                        Value::Text(Text::from("Embedding request exceeds sink ceiling")),
+                        Value::Text(Text::from("The service may not receive this text")),
                         input.label,
                     )
                 };
@@ -1397,7 +1466,7 @@ impl Machine<'_, '_, '_> {
                 Value::Record(fields)
             }
             Copy { value } => {
-                let datum = self.branch_arg(frame, *value)?;
+                let datum = self.branch_arg(frame, *value)?.into_owned();
                 if let Value::Object(fields) = &*datum.value {
                     self.charge(fields.len() as u64)?;
                 }
@@ -1426,6 +1495,9 @@ impl Machine<'_, '_, '_> {
         calls: usize,
     ) -> Step<Slot> {
         let argument = self.datum(root.slot(ValueId(input.0))?)?;
+        if self.environment.partial {
+            self.available(argument.clone())?;
+        }
         let reason = if matches!(*argument.value, Value::Reason(_)) {
             Some(argument)
         } else if self.plan.functions[root.function.0 as usize].kind == FunctionKind::Handler
@@ -1472,7 +1544,10 @@ impl Machine<'_, '_, '_> {
         calls: usize,
     ) -> Step<Value> {
         use crate::{
-            outbox::native::{self, Request},
+            outbox::{
+                derived::request_fuel,
+                native::{self, Request},
+            },
             requests::{Asked, Reply},
         };
         use commonfabric_core_ir::identity::Id;
@@ -1521,8 +1596,6 @@ impl Machine<'_, '_, '_> {
         let mut label = self.operation_label()?;
         let reply = if Request::idle(payload) {
             Reply::Idle
-        } else if !self.labels.is_public(&label) && !Request::is_generation(payload) {
-            Reply::Settled(Err("Denied".into()))
         } else if let Some(mut request) = Request::encode(payload, self.labels) {
             request.label = label.clone();
             self.charge(request.bytes.len() as u64)?;
@@ -1531,6 +1604,7 @@ impl Machine<'_, '_, '_> {
                 Ok(key) => {
                     let asked = Asked {
                         rule,
+                        fuel: request_fuel(&request.bytes),
                         response: Id::from_bytes(key.row_id(self.environment.identity)),
                         key,
                         rows: selected,
@@ -1544,7 +1618,21 @@ impl Machine<'_, '_, '_> {
                     if self.trace_reads {
                         self.overlay.reads.rows.insert(stored.clone());
                     }
-                    if let Some(row) = self.environment.world.rows.get(&stored) {
+                    let rows = &self.environment.world.rows;
+                    let current = rows.get(&stored);
+                    let answer = current.or_else(|| {
+                        let sink = host.previous_sink(rule)?;
+                        let previous = key.with_sink(sink, &request.bytes);
+                        let stored = crate::RowKey {
+                            relation: RelationId(rule.0),
+                            id: Id::from_bytes(previous.row_id(self.environment.identity)),
+                        };
+                        if self.trace_reads {
+                            self.overlay.reads.rows.insert(stored.clone());
+                        }
+                        rows.get(&stored)
+                    });
+                    let reply = if let Some(row) = answer {
                         self.operand(&row.existence)?;
                         for field in row.fields.values() {
                             self.operand(&field.label)?;
@@ -1559,6 +1647,14 @@ impl Machine<'_, '_, '_> {
                         let reply = request
                             .reply(row, &label)
                             .ok_or_else(Failure::invalid_value)?;
+                        Some(reply)
+                    } else {
+                        None
+                    };
+                    // Only settled answers survive a change of destination.
+                    if let Some(reply) = reply
+                        && (current.is_some() || !matches!(reply, Reply::Pending))
+                    {
                         if !matches!(reply, Reply::Settled(Ok(_))) {
                             host.unsettled(asked, matches!(reply, Reply::Pending));
                         }
@@ -1566,7 +1662,7 @@ impl Machine<'_, '_, '_> {
                     } else {
                         match host.absent(asked, self.environment.world, self.labels) {
                             Ok(()) => Reply::Pending,
-                            Err(error) => Reply::Settled(Err(error.into())),
+                            Err(error) => Reply::Settled(Err(error.into_owned())),
                         }
                     }
                 }
@@ -1575,6 +1671,17 @@ impl Machine<'_, '_, '_> {
             Reply::Settled(Err("Destination".into()))
         };
         Ok(reply.record(self.plan, output, &label))
+    }
+
+    /// The reference keeps the label of what the argument holds now, even
+    /// when the array it points to changes before the instance is made.
+    fn inspect_binding(&mut self, value: &Datum) -> Step<()> {
+        if value.has_aliases() {
+            let snapshot = self.freeze(value.clone(), 0)?;
+            self.inspect(&snapshot, false)
+        } else {
+            self.inspect(value, false)
+        }
     }
 
     /// Adds arguments to a pattern. With `freeze`, a later change of an array no
@@ -1589,7 +1696,7 @@ impl Machine<'_, '_, '_> {
         let Reference::Pattern { use_id, bindings } = Self::reference(reference)? else {
             return Err(Failure::invalid_value());
         };
-        self.inspect(reference, false)?;
+        self.inspect_binding(reference)?;
         let mut bindings = bindings.clone();
         for (input, value) in additions {
             let value = if freeze {
@@ -1597,7 +1704,7 @@ impl Machine<'_, '_, '_> {
             } else {
                 self.arg(frame, *value)?
             };
-            self.inspect(&value, false)?;
+            self.inspect_binding(&value)?;
             if bindings.insert(*input, value).is_some() {
                 return Err(Failure::invalid_value());
             }

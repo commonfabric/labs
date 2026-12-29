@@ -33,13 +33,18 @@ import {
   type RowClientHostOptions,
   type RowTransport,
   type RowTransportListener,
+  type SignedGesture,
   type SubmitResult,
   type SubscribeMessage,
   type UnsubscribeTarget,
 } from "../src/mod.ts";
 import { browserCoreCodec } from "../../core/abi/browser-codec.ts";
 import { EVENT_WINDOW } from "../src/host/pending-events.ts";
-import { baselineMode, readEnvelope } from "../src/protocol/binary.ts";
+import {
+  baselineMode,
+  readCoreReply,
+  readEnvelope,
+} from "../src/protocol/binary.ts";
 import { editorCodec } from "../src/boot/editors.ts";
 import {
   decodeSpaceMessage,
@@ -157,6 +162,14 @@ const refused = (clientEventId: string, reason: Reason): Change => ({
   event: id(clientEventId),
   reason,
 });
+
+/** Returns the refusal of a gesture for which the page made no event. */
+const refusedGesture = (reason: Reason): Change => ({
+  kind: "Refused",
+  event: undefined,
+  reason,
+});
+
 const oldHash = "a".repeat(64);
 const newHash = "b".repeat(64);
 const rootTemplate = template({
@@ -169,7 +182,7 @@ const rootTemplate = template({
     element("span", [{ kind: "Hole", hole: 0 }]),
     listNode,
   ],
-}, [{ kind: "Text" }]);
+}, [{ kind: "Text" }, { kind: "Title" }]);
 const itemTemplate = template(element("li", [{ kind: "Hole", hole: 0 }]), [
   { kind: "Text" },
 ]);
@@ -181,7 +194,7 @@ const mountScreen: Change = {
   kind: "Mount",
   instance: 1,
   templateKey: key(1, oldHash),
-  parent: { kind: "root" },
+  parent: { kind: "root", subId: 1 },
 };
 const rootList = { instance: 1, list: 0 };
 
@@ -260,6 +273,8 @@ function fixture(
       | "onTick"
       | "confirmReview"
       | "recoverEvents"
+      | "renderer"
+      | "mountReuse"
     >
     & {
       callerOwnedCore?: boolean;
@@ -307,7 +322,7 @@ function fixture(
     const group = { kind: "Constant", value: 0 } as const;
     const button = element("button", [], [
       ["data-pending-group", group],
-      ["data-pending-text", { kind: "Constant", value: 1 }],
+      ["data-pending-text", { kind: "Hole", hole: 1 }],
     ], [["click", binding()]]);
     const output = element("span", [{ kind: "Hole", hole: 0 }], [
       ["data-pending-output", group],
@@ -317,8 +332,8 @@ function fixture(
       definition: template({
         kind: "Fragment",
         children: [button, output],
-      }, [{ kind: "Text" }]),
-      constants: new Map([[0, "choice"], [1, "pending"]]),
+      }, [{ kind: "Text" }, { kind: "Attribute" }]),
+      constants: new Map([[0, "choice"]]),
     };
   }
   if (editor) {
@@ -346,12 +361,13 @@ function fixture(
     };
   }
   if (options?.confirmReview) {
-    const definition = structuredClone(rootTemplate);
+    const { definition } = structuredClone(templates[0]!);
     if (definition.root.kind !== "Fragment") throw new Error();
     const button = definition.root.children[0]!;
     if (button.kind !== "Element") throw new Error();
     Object.assign(button, {
       attributes: new Map([
+        ...button.attributes,
         ["data-ui-pattern", { kind: "Constant", value: 0 }],
         ["data-ui-event-integrity", { kind: "Constant", value: 0 }],
         ["data-ui-action", { kind: "Constant", value: 1 }],
@@ -374,10 +390,11 @@ function fixture(
   }
   let heldPlanHashes = [oldHash];
   let releases = 0;
+  let redrawn = 0;
   const resumed = new Map<number, Bytes>();
   let onDeliver = (_message: KnownServerMessage): CoreReply => success();
   let onSessionUnsubscribe = (): CoreReply => success();
-  let onTick = (): void => {};
+  let onTick = (): void | Promise<void> => {};
 
   function reply(batch: RenderBatch | SubmitResult): Bytes {
     batches.set(++nextBatch, batch);
@@ -389,7 +406,8 @@ function fixture(
       0,
       true,
     );
-    const batch = batches.get(id)!;
+    const batch = batches.get(id);
+    if (!batch) return browserCoreCodec.decodeChanges(payload);
     batches.delete(id);
     return batch;
   }
@@ -402,6 +420,8 @@ function fixture(
       writer.u32(behind);
       return writer.finish();
     },
+    encodeLocate: () => success(),
+    decodeLocate: () => [],
     decodeSubmit: decodeBatch,
     decodeChanges: decodeBatch,
     encodeDelivery(bytes, _ordinal, mode) {
@@ -413,14 +433,21 @@ function fixture(
 
   const core: CoreBridge = {
     deliver(bytes) {
-      if (readEnvelope(bytes).kind === 0x47) {
+      const { kind, body } = readEnvelope(bytes);
+      if (kind === 0x47) {
+        const named = body.length
+          ? new FrameReader(body, "payload").u32()
+          : undefined;
+        const tabs = [...resumed].filter(([id]) => (named ?? id) === id);
         const writer = new FrameWriter();
         writer.u8(0);
-        if (!resumed.size) return writer.finish();
-        writer.u32(resumed.size);
-        for (const [subId, values] of resumed) {
+        if (!tabs.length) return writer.finish();
+        writer.u32(tabs.length);
+        for (const [subId, values] of tabs) {
           writer.u32(subId);
           writer.blob(values);
+          // Stands for what the core states about the origin of the values.
+          writer.blob(new Uint8Array(16).fill(subId));
         }
         return writer.finish();
       }
@@ -470,12 +497,14 @@ function fixture(
     },
     tick(now) {
       times.push({ entry: "tick", now });
-      onTick();
-      const bytes = reply({ templates, changes, deadlineMs });
-      deadlineMs = undefined;
-      changes = [];
-      templates = [];
-      return bytes;
+      const paint = () => {
+        const bytes = reply({ templates, changes, deadlineMs });
+        deadlineMs = undefined;
+        changes = [];
+        templates = [];
+        return bytes;
+      };
+      return onTick()?.then(paint) ?? paint();
     },
     unsubscribe(target) {
       targets.push(target);
@@ -517,6 +546,7 @@ function fixture(
       for (const issue of batch) issues.push(issue);
     },
     onError: (error) => errors.push(error),
+    onRedrawn: () => redrawn++,
     ...limits,
     releaseCore: callerOwnedCore ? undefined : () => {
       releases++;
@@ -524,21 +554,23 @@ function fixture(
     },
   });
 
-  function open(subId = 1, space = "space"): void {
+  function open(subId = 1, space = "space", part = false): void {
     host.subscribe({
       subId,
+      ...(part ? { page: "public" as const } : {}),
       space: options?.confirmReview ? oldHash : id(space),
       instance: options?.confirmReview ? newHash : id("instance"),
-      view: 1,
+      view: part ? 0 : 1,
       window: { cursor: empty, count: 50 },
       parameters: empty,
       includeChanges: false,
     });
   }
 
-  function show(): void {
-    open();
+  function show(part = false): void {
+    open(1, "space", part);
     changes = [mountScreen, setHole(1, 0, "confirmed")];
+    if (pendingDisplay && !editor) changes.push(setHole(1, 1, "pending"));
     transport.receive(first(transport.subscriptions()[0]!));
     scheduler.paint();
   }
@@ -559,16 +591,20 @@ function fixture(
     typing = false;
   }
 
+  /** Presses the button, which can hand over a way to `restore` its text. */
   function submit(
     result: RenderBatch & { readonly event?: EventMessage },
     subId = 1,
+    restore?: () => void,
   ): void {
     if (result.event) gestures.push({ ...result, event: result.event, subId });
     else {gestures.push({
         changes: result.changes,
         templates: result.templates,
       });}
-    root.elements("button")[0]!.dispatch(new Event("click"));
+    root.elements("button")[0]!.dispatch(
+      new CustomEvent("click", { detail: { restore } }),
+    );
   }
 
   return {
@@ -598,6 +634,9 @@ function fixture(
     get releases() {
       return releases;
     },
+    get redrawn() {
+      return redrawn;
+    },
     stage(batch: Change[]) {
       for (const change of batch) changes.push(change);
     },
@@ -614,7 +653,7 @@ function fixture(
     onSessionUnsubscribe(handler: () => CoreReply) {
       onSessionUnsubscribe = handler;
     },
-    onTick(handler: () => void) {
+    onTick(handler: typeof onTick) {
       onTick = handler;
     },
     /** Lets the next tick name the time of the one after it. */
@@ -629,11 +668,52 @@ function fixture(
         constants: new Map(),
       });
     },
+    /** Sends a first view that carries the changes it leads to. */
+    paint(changes: Change[]) {
+      transport.receive({
+        ...first(transport.subscriptions()[0]!),
+        changes: readCoreReply(reply({ templates, changes })),
+      });
+      templates = [];
+    },
     text: () => root.elements("span")[0]?.textContent,
   };
 }
 
 describe("host", () => {
+  it("gives the replacement page the title while a part stays open", async () => {
+    const titles: (string | undefined)[] = [];
+    const f = fixture(undefined, {
+      renderer: { onTitleChange: (title) => titles.push(title) },
+    });
+    f.open();
+    f.stage([mountScreen, setHole(1, 1, "Page")]);
+    f.transport.receive(first(f.transport.subscriptions()[0]!));
+    f.scheduler.paint();
+    f.open(2);
+    f.host.unmount(1);
+    f.open(3, "space", true);
+    f.open(4);
+    for (const subId of [2, 3, 4]) {
+      f.stage([
+        {
+          kind: "Mount",
+          instance: subId,
+          templateKey: key(1, oldHash),
+          parent: { kind: "root", subId },
+        },
+        setHole(subId, 1, subId === 4 ? "Branch" : "Part"),
+      ]);
+      f.transport.receive(
+        first(f.transport.subscriptions()[subId - 1]!, BigInt(subId)),
+      );
+      f.scheduler.paint();
+    }
+    expect(titles).toEqual(["Page", undefined, "Branch"]);
+    expect(f.errors).toEqual([]);
+    await f.host.close();
+  });
+
   describe("pending displays", () => {
     it("previews on dispatch and sends only after the worker replies", async () => {
       const f = fixture(undefined, { pendingDisplay: true });
@@ -649,6 +729,126 @@ describe("host", () => {
       expect(f.text()).toBe("confirmed");
       await f.host.close();
     });
+
+    it("marks a press on the server's drawing, and then shows what it sends", async () => {
+      const f = fixture(undefined, { pendingDisplay: true });
+      f.open();
+      f.paint([mountScreen, setHole(1, 0, "confirmed"), setHole(1, 1, "")]);
+      const busy = () =>
+        f.root.elements("button")[0]!.getAttribute("aria-busy");
+      const worker = Promise.withResolvers<void>();
+      f.onTick(() => worker.promise);
+      f.submit({ event: event("choice"), changes: [] });
+      f.scheduler.advance(150);
+      expect(busy()).toBe("true");
+      expect(f.text()).toBe("confirmed");
+      // The letters that the person typed before the press.
+      f.stage([setHole(1, 1, "typed")]);
+      worker.resolve();
+      await new Promise<void>((done) => setTimeout(done));
+      expect(f.submissions).toHaveLength(1);
+      expect(busy()).toBe(null);
+      expect(f.text()).toBe("typed");
+      f.committedReply.resolve();
+      await new Promise<void>((done) => setTimeout(done));
+      f.scheduler.advance(150);
+      expect(busy()).toBe(null);
+      expect(f.text()).toBe("typed");
+      expect(f.transport.events()).toHaveLength(1);
+      expect(f.errors).toEqual([]);
+      await f.host.close();
+    });
+
+    it("keeps the sign of a press on the server's drawing whose text is not shown", async () => {
+      const settle = () => new Promise<void>((done) => setTimeout(done));
+      const pressed = (...ids: string[]) => {
+        const f = fixture(undefined, { pendingDisplay: true });
+        f.open();
+        f.paint([mountScreen, setHole(1, 0, "confirmed"), setHole(1, 1, "")]);
+        const worker = Promise.withResolvers<void>();
+        f.onTick(() => worker.promise);
+        for (const id of ids) f.submit({ event: event(id), changes: [] });
+        f.scheduler.advance(150);
+        const [button] = f.root.elements("button");
+        return {
+          ...f,
+          busy: () => button!.getAttribute("aria-busy"),
+          async start() {
+            worker.resolve();
+            f.committedReply.resolve();
+            await settle();
+          },
+        };
+      };
+      // Two presses overlap on one output, which then shows confirmed values.
+      const twice = pressed("one", "two");
+      await twice.start();
+      expect(twice.transport.events()).toHaveLength(2);
+      expect(twice.text()).toBe("confirmed");
+      expect(twice.busy()).toBe("true");
+      twice.transport.receive(frame(2n, [committed("one"), committed("two")]));
+      twice.scheduler.paint();
+      expect(twice.busy()).toBe(null);
+      await twice.host.close();
+
+      const cut = pressed("one");
+      cut.transport.setConnected(false);
+      await cut.start();
+      expect(cut.submissions).toHaveLength(1);
+      expect(cut.text()).toBe("confirmed");
+      expect(cut.busy()).toBe("true");
+      await cut.host.close();
+    });
+
+    for (const changes of [false, true]) {
+      const name = changes
+        ? "does not show a text that changed after the person confirmed another"
+        : "shows the text that a person confirmed, and no sign";
+      it(name, async () => {
+        const opened = Promise.withResolvers<void>();
+        const confirmation = Promise.withResolvers<SignedGesture>();
+        const f = fixture(undefined, {
+          pendingDisplay: true,
+          confirmReview: () => {
+            opened.resolve();
+            return confirmation.promise;
+          },
+        });
+        f.show();
+        f.root.elements("button")[0]!.dispatch(new Event("focusin"));
+        f.transport.listener!.receive(encodeSpaceMessage({
+          kind: "nonce",
+          requestId: 2,
+          seq: 2n,
+          nonce: oldHash,
+          expiresAtMs: 60000n,
+        }));
+        f.submit({ event: event("press"), changes: [] });
+        await opened.promise;
+        if (changes) {
+          f.stage([setHole(1, 1, "later")]);
+          f.transport.receive(frame(3n));
+          f.scheduler.paint();
+        }
+        confirmation.resolve({
+          payload: "approval",
+          key: new Uint8Array(1952),
+          signature: new Uint8Array(3309),
+        });
+        await new Promise<void>((done) => setTimeout(done));
+        const text = changes ? "confirmed" : "pending";
+        expect(f.submissions).toEqual(["commit"]);
+        expect(f.text()).toBe(text);
+        f.committedReply.resolve();
+        await new Promise<void>((done) => setTimeout(done));
+        expect(f.transport.events()).toHaveLength(1);
+        expect(f.text()).toBe(text);
+        f.scheduler.advance(150);
+        expect(f.root.elements("button")[0]!.getAttribute("aria-busy"))
+          .toBe(changes ? "true" : null);
+        await f.host.close();
+      });
+    }
 
     it("clears a retiring view before the worker replies", async () => {
       const f = fixture(undefined, { pendingDisplay: true });
@@ -692,6 +892,84 @@ describe("host", () => {
     });
   });
 
+  describe("texts that a component has sent", () => {
+    /** Sends a text, and returns how often the component has it back. */
+    function send(result: Parameters<ReturnType<typeof fixture>["submit"]>[0]) {
+      const f = fixture();
+      f.show();
+      const texts = { restored: 0 };
+      f.submit(result, 1, () => texts.restored++);
+      let seq = 2n;
+      const answer = (outcome: EventOutcome, ...changes: Change[]) => {
+        f.stage(changes);
+        f.transport.receive(frame(seq++, [outcome]));
+        f.scheduler.paint();
+      };
+      return { ...f, texts, answer };
+    }
+
+    it("returns the text when the page refuses to send it", async () => {
+      const f = send({
+        changes: [refusedGesture({ class: "handler" })],
+      });
+      expect(f.texts.restored).toBe(1);
+      expect(f.errors).toEqual([]);
+      await f.host.close();
+    });
+
+    it("returns the text once when the server refuses it", async () => {
+      const f = send({ event: event("mine"), changes: [] });
+      const outcome: EventOutcome = {
+        kind: "refused",
+        clientEventId: id("mine"),
+        generation: 1n,
+        reason: { class: "policy" },
+      };
+      f.answer({ kind: "busy", clientEventId: id("mine"), retryAfterMs: 5 });
+      expect(f.texts.restored).toBe(0);
+      f.answer(outcome, refused("mine", { class: "policy" }));
+      expect(f.texts.restored).toBe(1);
+      f.answer(outcome, refused("mine", { class: "policy" }));
+      expect(f.texts.restored).toBe(1);
+      expect(f.errors).toEqual([]);
+      await f.host.close();
+    });
+
+    it("returns no text that the server has taken", async () => {
+      const f = send({ event: event("mine"), changes: [] });
+      f.answer(committed("mine"));
+      f.answer(committed("other"), refused("mine", { class: "policy" }));
+      expect(f.texts.restored).toBe(0);
+      expect(f.errors).toEqual([]);
+      await f.host.close();
+    });
+
+    it("returns no text whose result the server does not disclose", async () => {
+      const f = send({ event: event("mine"), changes: [] });
+      f.answer({
+        kind: "undisclosed",
+        clientEventId: id("mine"),
+        generation: 1n,
+      });
+      f.answer(committed("other"), refused("mine", { class: "policy" }));
+      expect(f.texts.restored).toBe(0);
+      await f.host.close();
+    });
+
+    it("returns no text to a handler that only changes the page", async () => {
+      // The reply also has the late refusal of another message.
+      const f = send({
+        changes: [
+          refused("other", { class: "policy" }),
+          setHole(1, 0, "local"),
+        ],
+      });
+      expect(f.text()).toBe("local");
+      expect(f.texts.restored).toBe(0);
+      await f.host.close();
+    });
+  });
+
   it("gives a new session the values of the tab once", async () => {
     const f = fixture();
     f.show();
@@ -706,13 +984,14 @@ describe("host", () => {
       f.transport.setConnected(true);
       return f.transport.subscriptions().slice(before);
     };
-    expect(reconnect().map((s) => s.sessionValues)).toEqual([
-      values,
-      undefined,
-    ]);
+    const provenance = new Uint8Array(16).fill(1);
+    const resumed = reconnect();
+    expect(resumed.map((s) => s.sessionValues)).toEqual([values, undefined]);
+    expect(resumed.map((s) => s.provenance)).toEqual([provenance, undefined]);
     // This connection drops too, before the server has answered.
     const [again, other] = reconnect();
     expect(again!.sessionValues).toEqual(values);
+    expect(again!.provenance).toEqual(provenance);
     f.transport.receive(first(again!, 1n));
     f.transport.receive(first(other!, 2n));
     f.resumed.clear();
@@ -725,6 +1004,7 @@ describe("host", () => {
     f.resumed.set(1, new Uint8Array());
     const [withheld, unchanged] = reconnect();
     expect(withheld!.positions).toBeUndefined();
+    expect(withheld!.provenance).toBeUndefined();
     expect(unchanged!.positions).toBeDefined();
     f.resumed.clear();
     const [unanswered] = reconnect();
@@ -963,6 +1243,27 @@ describe("host", () => {
       expect(f.typed()).toBe("");
       expect(f.errors).toEqual([]);
       await f.host.close();
+    });
+
+    it("keeps the text that the server did not keep", () => {
+      const f = answers();
+      const field = f.root.elements("cf-input")[0]!;
+      const document = { activeElement: field };
+      Object.assign(field, { getRootNode: () => document });
+      f.type("Milk", typed("Milk"));
+      f.answer("none", {
+        ...committed("Milk"),
+        notKept: { fields: ["note"], others: false },
+      });
+      expect(f.typed()).toBe("Milk");
+      f.deliver("theirs");
+      f.submit({ event: event("next"), changes: [] });
+      expect(f.typed()).toBe("Milk");
+      f.type("Mint", typed("Mint"));
+      f.answer("Mint", committed("Mint"));
+      f.answer("theirs");
+      expect(f.typed()).toBe("theirs");
+      expect(f.errors).toEqual([]);
     });
 
     it("keeps the text when the server refuses or changes earlier letters", () => {
@@ -1421,6 +1722,53 @@ describe("host", () => {
   });
 
   describe("gestures and frames", () => {
+    it("draws a first view that carries its changes before the worker replies", async () => {
+      const delivered = Promise.withResolvers<void>();
+      const f = fixture(undefined, {
+        paired: true,
+        onLoadingChange: (_, loading) => loading || delivered.resolve(),
+      });
+      const worker = Promise.withResolvers<Bytes>();
+      f.onDeliver(() => worker.promise);
+      f.open();
+      f.paint([mountScreen, setHole(1, 0, "sent")]);
+      expect(f.text()).toBe("sent");
+      // Unchanged state gives the worker nothing to draw again.
+      const drawn = f.root.elements("span")[0];
+      worker.resolve(success());
+      await delivered.promise;
+      f.scheduler.paint();
+      expect(f.text()).toBe("sent");
+      expect(f.root.elements("span")[0]).toBe(drawn);
+      expect(f.errors).toEqual([]);
+      await f.host.close();
+    });
+
+    it("lets the core draw a first view whose changes it cannot read", async () => {
+      const f = fixture();
+      f.open();
+      const list = new FrameWriter("payload");
+      list.u32(0);
+      list.u32(2);
+      list.u8(13);
+      list.u8(0xff);
+      f.stage([mountScreen, setHole(1, 0, "rendered"), { kind: "Baseline" }]);
+      f.transport.receive({
+        ...first(f.transport.subscriptions()[0]!),
+        changes: list.finish(),
+      });
+      expect(f.root.elements()).toEqual([]);
+      expect(f.deliveries).toEqual([
+        expect.not.objectContaining({ changes: expect.anything() }),
+      ]);
+      f.scheduler.paint();
+      expect(f.text()).toBe("rendered");
+      expect(f.redrawn).toBe(0);
+      expect(f.issues).toEqual([]);
+      expect(f.errors).toEqual([]);
+      await f.host.close();
+    });
+
     it("renders an isolated worker delivery before the next animation frame", async () => {
       const painted = Promise.withResolvers<void>();
       const f = fixture(undefined, {
@@ -1440,6 +1788,48 @@ describe("host", () => {
       expect(f.times.at(-1)).toEqual({ entry: "tick", now: 1005 });
       f.scheduler.paint();
       expect(f.entries).toEqual(["deliver", "tick"]);
+      await f.host.close();
+    });
+
+    it("replaces the server's first view if the worker renders another one", async () => {
+      const f = fixture();
+      f.open();
+      f.paint([mountScreen, setHole(1, 0, "sent"), { kind: "Baseline" }]);
+      expect(f.text()).toBe("sent");
+      f.install(oldHash);
+      f.stage([
+        { kind: "Unmount", instance: 0 },
+        mountScreen,
+        setHole(1, 0, "rendered"),
+        { kind: "Baseline" },
+      ]);
+      f.scheduler.paint();
+      expect(f.root.elements("span")).toHaveLength(1);
+      expect(f.text()).toBe("rendered");
+      expect(f.redrawn).toBe(1);
+      expect(f.issues).toEqual([]);
+      expect(f.errors).toEqual([]);
+      await f.host.close();
+    });
+
+    it("keeps the server's first view if a later delivery removes a part of it", async () => {
+      const f = fixture();
+      f.open();
+      f.paint([
+        mountScreen,
+        setHole(1, 0, "sent"),
+        ...item("a", 2, "row"),
+        { kind: "Baseline" },
+      ]);
+      const shown = f.root.textContent;
+      // The delivery arrives before the core has painted for the first time.
+      f.stage([{ kind: "Unmount", instance: 2 }]);
+      f.scheduler.paint();
+      expect(f.text()).toBe("sent");
+      expect(f.root.textContent).toBe(shown.replace("row", ""));
+      expect(f.redrawn).toBe(0);
+      expect(f.issues).toEqual([]);
+      expect(f.errors).toEqual([]);
       await f.host.close();
     });
 
@@ -1609,6 +1999,38 @@ describe("host", () => {
       expect(f.errors).toEqual([]);
     });
 
+    it("states which delivery the page showed when the person made an event", () => {
+      const f = fixture();
+      f.show();
+      const press = (name: string) => {
+        const statement = new Uint8Array(25);
+        f.submit({ event: { ...event(name), statement }, changes: [] });
+      };
+      const numbers = (from: number) =>
+        f.transport.events().slice(from).map(({ statement }) =>
+          new DataView(statement!.slice().buffer).getBigUint64(0, true)
+        );
+      press("first");
+      f.transport.receive(frame(2n, [], [{
+        subId: 1,
+        positions: { space: 11n },
+        delta: empty,
+      }]));
+      // The core has the second delivery, and the page does not show it yet.
+      press("unpainted");
+      f.scheduler.paint();
+      f.transport.receive(frame(3n));
+      f.scheduler.paint();
+      // The third delivery had nothing for this view.
+      press("painted");
+      expect(numbers(0)).toEqual([1n, 1n, 2n]);
+      f.transport.setConnected(false);
+      press("offline");
+      f.transport.setConnected(true);
+      expect(numbers(3)).toEqual([0n, 0n, 0n, 0n]);
+      expect(f.errors).toEqual([]);
+    });
+
     it("paints a stream as text inside the server frame batch", () => {
       const f = fixture();
       f.show();
@@ -1739,6 +2161,87 @@ describe("host", () => {
       expect(f.errors).toEqual([]);
     });
 
+    it("brings the values of the tab when an ended view subscribes again", () => {
+      const f = fixture();
+      f.show();
+      f.open(2);
+      f.transport.receive(first(f.transport.subscriptions()[1]!, 2n));
+      const busy = (seq: bigint, subId: number, requestId: number) =>
+        f.transport.receive({
+          kind: "refusal",
+          seq,
+          subId,
+          requestId,
+          reason: "busy",
+          retryAfterMs: 10,
+        });
+      const [one, two] = f.transport.subscriptions();
+      busy(3n, 1, one!.requestId);
+      busy(4n, 2, two!.requestId);
+      // The person goes on typing until the page asks again.
+      f.resumed.set(1, Uint8Array.of(1));
+      f.scheduler.advance(10);
+      let again = f.transport.subscriptions().slice(2);
+      expect(again.map((s) => [s.subId, s.sessionValues, s.positions]))
+        .toEqual([
+          [1, Uint8Array.of(1), undefined],
+          [2, undefined, { space: 10n, user: 1n }],
+        ]);
+
+      busy(5n, 1, again[0]!.requestId);
+      f.resumed.set(1, Uint8Array.of(2));
+      f.scheduler.advance(10);
+      again = f.transport.subscriptions().slice(4);
+      expect(again.map((s) => s.sessionValues)).toEqual([Uint8Array.of(2)]);
+      expect(again[0]!.provenance).toEqual(new Uint8Array(16).fill(1));
+
+      // A press has sent the text, so the old one must not come back.
+      busy(6n, 1, again[0]!.requestId);
+      f.resumed.clear();
+      f.scheduler.advance(10);
+      again = f.transport.subscriptions().slice(5);
+      expect(again[0]!.provenance).toBeUndefined();
+      expect(again.map((s) => [s.sessionValues, s.positions]))
+        .toEqual([[undefined, undefined]]);
+
+      // The new view has the values now.
+      f.transport.receive(first(again[0]!, 7n));
+      f.resumed.clear();
+      busy(8n, 1, again[0]!.requestId);
+      f.scheduler.advance(10);
+      expect(f.transport.subscriptions().at(-1)!.sessionValues).toBeUndefined();
+      expect(f.errors).toEqual([]);
+    });
+
+    it("asks once more for a view that a frame ends, and gives it up if it is refused", () => {
+      const refusals: number[] = [];
+      const f = fixture(undefined, {
+        onSubscriptionRefused: (subId) => refusals.push(subId),
+      });
+      f.show();
+      f.resumed.set(1, Uint8Array.of(1));
+      const [open] = f.transport.subscriptions();
+      f.transport.receive({
+        ...frame(2n),
+        refusals: [{ subId: 1, requestId: open!.requestId, code: "not-found" }],
+      });
+      const again = f.transport.subscriptions().at(-1)!;
+      expect(again).not.toBe(open);
+      expect([again.sessionValues, again.positions])
+        .toEqual([Uint8Array.of(1), undefined]);
+      expect(refusals).toEqual([]);
+      f.transport.receive({
+        kind: "refusal",
+        seq: 3n,
+        subId: 1,
+        requestId: again.requestId,
+        reason: "refused",
+      });
+      f.scheduler.paint();
+      expect(refusals).toEqual([1]);
+      expect(f.errors).toEqual([]);
+    });
+
     it("subscribes again in place of a window change that the ended view left open", () => {
       const f = fixture();
       f.show();
@@ -1755,6 +2258,40 @@ describe("host", () => {
       });
       f.scheduler.advance(0);
       expect(f.transport.subscriptions()[1]?.window).toEqual(window);
+    });
+
+    it("subscribes again when a view ends while its recovery baseline is queued", async () => {
+      const f = fixture();
+      f.show();
+      // A gap in the sequence starts recovery on the same connection.
+      f.transport.receive(frame(5n));
+      const recovery = f.transport.subscriptions()[1]!;
+      const baseline = Promise.withResolvers<Bytes>();
+      f.onDeliver((message) =>
+        message.kind === "first" ? baseline.promise : success()
+      );
+      f.transport.receive(first(recovery, 6n));
+      f.transport.receive({
+        kind: "refusal",
+        seq: 7n,
+        subId: 1,
+        requestId: recovery.requestId,
+        reason: "busy",
+        retryAfterMs: 10,
+      });
+      f.scheduler.advance(0);
+      expect(f.deliveries.at(-1)?.kind).toBe("first");
+      baseline.resolve(success());
+      await new Promise<void>((resolve) => setTimeout(resolve));
+      f.scheduler.advance(9);
+      expect(f.transport.subscriptions()).toHaveLength(2);
+      f.scheduler.advance(1);
+      const again = f.transport.subscriptions()[2]!;
+      expect(again.requestId).not.toBe(recovery.requestId);
+      f.onDeliver(() => success());
+      f.transport.receive(first(again, 8n));
+      expect(f.loading.at(-1)).toEqual([1, false]);
+      expect(f.errors).toEqual([]);
     });
 
     it("fences frames and event replay after a busy recovery reply", () => {
@@ -1827,6 +2364,22 @@ describe("host", () => {
       expect(f.modes.at(-1)).toBe("mountReuse");
     });
 
+    it("resolves mounts for a page whose relay signed the session", () => {
+      for (const mountReuse of [undefined, true]) {
+        const f = fixture(undefined, { mountReuse });
+        f.show();
+        f.transport.receive({
+          ...frame(2n, [], [{
+            subId: 1,
+            positions: { space: 10n, user: 1n },
+            delta: empty,
+          }]),
+          identifiers: new Uint8Array([1, 0, 0, 0, 1, 0, 0, 0]),
+        });
+        expect(f.modes.at(-1)).toBe(mountReuse ? "mountReuse" : "live");
+      }
+    });
+
     it("delivers an unsolicited First without a mount reuse tag", () => {
       const f = fixture();
       f.transport.welcome = {
@@ -1852,7 +2405,8 @@ describe("host", () => {
       expect(f.errors).toEqual([]);
     });
 
-    it("reviews the new row and labels from an unsolicited First", async () => {
+    /** Reviews the replacement row using the view that delivered it. */
+    async function reviewReplacement(part: boolean) {
       const payload = JSON.stringify({
         user_inputs: {},
         template_hash: newHash,
@@ -1876,12 +2430,29 @@ describe("host", () => {
         token: empty,
         serverSignature: empty,
       };
-      f.show();
+      f.show(part);
       const request = f.transport.subscriptions()[0]!;
+      const view = 1;
+      const ids = new FrameWriter("payload");
+      ids.identifier(oldHash);
+      ids.text("viewer");
+      ids.identifier(request.space);
+      ids.identifier(newHash);
+      ids.bytes(Uint8Array.fromHex(oldHash));
+      ids.u32(view);
+      // No parameters, window bounds, evidence, bindings, floors or inputs.
+      ids.u32(0);
+      ids.bool(false);
+      ids.bool(false);
+      ids.bytes(new Uint8Array(3 * 8 + 4));
+      ids.blob(empty);
+      ids.u32(0);
+      ids.u32(0);
+      ids.u32(0);
       const w = new FrameWriter("payload");
       w.u32(0);
       w.u32(1);
-      w.u32(request.view);
+      w.u32(view);
       w.u32(0);
       w.u32(2);
       // Window existence and a new row sharing one label.
@@ -1901,7 +2472,11 @@ describe("host", () => {
       w.u32(0);
       w.u32(0);
       const rows = w.finish();
-      const replacement = { ...first(request, 2n), rows };
+      const replacement = {
+        ...first(request, 2n),
+        rows,
+        identifiers: ids.finish(),
+      };
       const bytes = encodeMessage(replacement);
       baselineMode.set(bytes, "live");
       f.stage([setHole(1, 0, "replacement")]);
@@ -1914,7 +2489,7 @@ describe("host", () => {
       const labels = new ReviewLabels();
       labels.apply(rows, false);
       const bindings = labels.bindings({
-        view: request.view,
+        view,
         template: 0,
         planHash: oldHash,
         columns: new Map([["0", 0]]),
@@ -1924,13 +2499,19 @@ describe("host", () => {
       expect(f.transport.events()[0]?.evidence).toEqual(
         templateEvidence(
           { seq: 2n, bindings },
-          request,
+          { subId: request.subId, view },
           replacement.positions,
           payload,
         ),
       );
       await f.host.close();
-    });
+    }
+
+    it("reviews the new row and labels from an unsolicited First", () =>
+      reviewReplacement(false));
+
+    it("reviews a part with the view the server selected for it", () =>
+      reviewReplacement(true));
 
     it("preserves the original negotiation and delta count through recovery", () => {
       for (
@@ -2573,7 +3154,7 @@ describe("host", () => {
               kind: "Mount",
               instance: 1,
               templateKey: key(1, newHash),
-              parent: { kind: "root" },
+              parent: { kind: "root", subId: 1 },
             },
             setHole(1, 0, "kept"),
           ]);
@@ -2630,7 +3211,7 @@ describe("host", () => {
       expect(f.transport.events()).toEqual([...events, ...events]);
     });
 
-    it("preserves replay order across spaces without shortening an active busy delay", () => {
+    it("sends the events of all spaces again as soon as it reconnects", () => {
       const f = fixture();
       f.show();
       f.open(2, "other space");
@@ -2645,9 +3226,6 @@ describe("host", () => {
       expect(f.transport.events()).toEqual([slow, other]);
       f.transport.setConnected(false);
       f.transport.setConnected(true);
-      f.scheduler.advance(9);
-      expect(f.transport.events()).toEqual([slow, other]);
-      f.scheduler.advance(1);
       expect(f.transport.events()).toEqual([slow, other, slow, other]);
     });
 
@@ -2801,7 +3379,7 @@ describe("host", () => {
       expect(refusals).toEqual([[1, "subscribe", refusal.bound]]);
     });
 
-    it("keeps the loading deadline when a busy window is replaced by a reconnect subscribe", () => {
+    it("opens a view whose window was busy again as soon as it reconnects", () => {
       const f = fixture();
       f.show();
       const newWindow = { cursor: Uint8Array.of(7), count: 5 };
@@ -2820,11 +3398,9 @@ describe("host", () => {
       });
       f.transport.setConnected(false);
       f.scheduler.advance(10);
-      f.transport.setConnected(true);
-      f.scheduler.advance(19);
       expect(f.transport.subscriptions()).toHaveLength(1);
       expect(f.text()).toBe("confirmed");
-      f.scheduler.advance(1);
+      f.transport.setConnected(true);
       expect(f.transport.subscriptions()[1]?.window).toEqual(newWindow);
     });
 
@@ -3119,6 +3695,45 @@ describe("host", () => {
       await closed;
       expect(f.releases).toBe(1);
       expect(f.scheduler.timers.size).toBe(0);
+    });
+
+    it("counts editor packets only against the shared byte limit", async () => {
+      const packet = (seq: bigint) => ({
+        kind: "editors" as const,
+        seq,
+        updates: [{
+          editors: [{
+            subId: 1,
+            view: 2,
+            hole: 3,
+            at: {
+              space: "a1".repeat(32),
+              instance: "a2".repeat(32),
+              path: [],
+              planHash: "a3".repeat(32),
+              template: 4,
+              mount: 5,
+            },
+          }],
+          update: { kind: "snapshot" as const, version: 4n, text: "Milk" },
+        }],
+      });
+      const limit = 257 * encodeMessage(packet(3n)).length +
+        encodeMessage(frame(260n)).length;
+      const f = fixture(undefined, { maxQueuedDeliveryBytes: limit });
+      f.show();
+      const stalled = Promise.withResolvers<Bytes>();
+      f.onDeliver(() => stalled.promise);
+      f.transport.receive(frame(2n));
+      for (let seq = 3n; seq < 260n; seq++) f.transport.receive(packet(seq));
+      f.transport.receive(frame(260n));
+      expect(f.errors).toEqual([]);
+      f.transport.receive(packet(261n));
+      expect(f.errors).toEqual([
+        new Error("Row client delivery backlog exceeded"),
+      ]);
+      await f.host.close();
+      stalled.resolve(success());
     });
 
     it("closes on delivery byte overflow while a core call is stalled", async () => {
@@ -3784,6 +4399,7 @@ describe("host", () => {
       expect(counts()).toEqual(["1", "1"]);
       host.submit({
         instance: 1,
+        subId: 1,
         bindingIndex: 0,
         eventType: "click",
         handles: { bytes: Uint8Array.of(1, 2, 3) },
@@ -3837,6 +4453,7 @@ describe("host", () => {
       expect(counts()).toEqual(["2", "1"]);
       host.submit({
         instance: 999,
+        subId: 1,
         bindingIndex: 0,
         eventType: "click",
         handles: {},
@@ -4015,6 +4632,8 @@ for (
       },
     });
     f.show();
+    let restored = 0;
+    const returned = Promise.withResolvers<void>();
     f.root.elements("button")[0]!.dispatch(new Event("focusin"));
     f.transport.listener!.receive(encodeSpaceMessage({
       kind: "nonce",
@@ -4029,8 +4648,13 @@ for (
     }
     f.submit(
       action === "refuse"
-        ? { changes: [refused("approved", { class: "evidence" })] }
+        ? { changes: [refusedGesture({ class: "evidence" })] }
         : { event: event("approved"), changes: [] },
+      1,
+      () => {
+        restored++;
+        returned.resolve();
+      },
     );
     await opened.promise;
     const pending = () =>
@@ -4072,6 +4696,10 @@ for (
     await new Promise<void>((resolve) => queueMicrotask(resolve));
     const sent = !canceled && action !== "refuse";
     expect(f.transport.events()).toHaveLength(sent ? 1 : 0);
+    // A view that has ended has no field for the text.
+    const kept = !sent && !left;
+    if (kept) await returned.promise;
+    expect(restored).toBe(kept ? 1 : 0);
     if (action === "reconnect") {
       expect(f.notices).toEqual([{
         kind: "Refused",

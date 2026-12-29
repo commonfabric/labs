@@ -6,10 +6,15 @@
 #[path = "support/cluster.rs"]
 mod cluster;
 #[allow(dead_code)]
+#[path = "support/first_drawing.rs"]
+mod first_drawing;
+#[allow(dead_code)]
 #[path = "../../tests/browser/fixture.rs"]
 mod fixture;
 #[path = "support/host.rs"]
 mod host;
+#[path = "peer_protocol/parts.rs"]
+mod parts;
 #[allow(dead_code)]
 #[path = "support/socket.rs"]
 mod socket;
@@ -32,6 +37,7 @@ use commonfabric_core_ir::{
 };
 use commonfabric_core_server::{
     auth::did,
+    directory::sharded_path,
     interconnect::{self, SessionBinding, SessionDelegation, read_frame, write_frame},
     lifecycle::chain::Revocations,
 };
@@ -67,6 +73,19 @@ type Output = {
 };
 export const Profile = pattern<State,Output>((s: PatternState<State>) => ({
     rename: rename(s), visit: visit(s), name: s.name, role: myRole() === "reader" ? "reader" : "other", draft: s.secret
+}));
+"#;
+
+/// A text that only the helpers read.
+const PARTY: &str = r#"
+import {pattern, handler, type PatternState, type Principal, type Default, type Confidential,
+    type UserRole, type Verb} from "@commonfabric/pattern-language";
+type Helpers = readonly [UserRole<"helpers">];
+type State = {helpers: Principal[]; plan: Confidential<Default<string,"">, Helpers>};
+const write = handler<void,State>((_,s)=>{s.plan="a surprise";});
+type Output = {write: Verb<void>; plan: Confidential<string, Helpers>};
+export const Party = pattern<State,Output>((s: PatternState<State>) => ({
+    write: write(s), plan: s.plan
 }));
 "#;
 
@@ -159,6 +178,7 @@ impl Host {
             session_values: vec![],
             owning_row: None,
             dependencies: vec![],
+            statement: vec![],
         });
         let mut socket = socket::authenticate(self.addr, DEPLOYMENT, OWNER).await;
         let bytes = event.encode().unwrap();
@@ -489,6 +509,7 @@ async fn an_owner_reads_as_a_reader_and_cannot_write() {
         session_values: vec![],
         owning_row: None,
         dependencies: vec![],
+        statement: vec![],
     })
     .encode()
     .unwrap();
@@ -974,6 +995,29 @@ async fn a_stopping_server_closes_its_streams() {
     assert!(peers.accept(reader, writer).await.is_err());
 }
 
+/// The reader is not told that it may not read the space, so it keeps what it
+/// shows and asks again.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_space_that_cannot_be_opened_is_unavailable_and_not_refused() {
+    let host = Host::start().await;
+    let mut owner = host.client(OWNER).await;
+    let profile = host.install(&mut owner, 10, PROFILE).await;
+    drop(owner);
+    let dir = host.stop().await;
+    let data = dir.path().canonicalize().unwrap().join("directory/data");
+    let file = sharded_path(&data, profile.space()).join("space.sqlite");
+    let aside = file.with_extension("aside");
+    std::fs::rename(&file, &aside).unwrap();
+    std::fs::create_dir(&file).unwrap();
+
+    let host = Host::start_in(dir, None, None).await;
+    host.gate.open(profile.name(), 1);
+    let mut peer = host.open(OWNER, profile.space()).await;
+    peer.watch(1, &profile, ["name"]).await;
+    peer.ended(EndReason::Closing).await;
+    host.stop().await;
+}
+
 /// One watch reads the exports that one plan declares.
 #[tokio::test(flavor = "multi_thread")]
 async fn an_inherited_export_needs_its_own_watch() {
@@ -1079,5 +1123,40 @@ async fn a_deeper_source_appears_once_it_admits_the_viewer() {
 
     grant(&mut owner, &profile, READER, Role::Reader, 32).await;
     assert_eq!(text(&peer.settled("title").await, "title"), "Ada");
+    host.stop().await;
+}
+
+/// Another server shows a value of a role without people to nobody, and shows it
+/// to who comes into the list later, with what was written before.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_value_of_a_role_appears_once_the_list_has_the_viewer() {
+    let host = Host::start().await;
+    let mut owner = host.client(OWNER).await;
+    let nobody = json!({"helpers": []});
+    let base = host.install(&mut owner, 7, PROFILE).await.base;
+    let made = host.instance_with(&mut owner, &base, 10, PARTY, nobody);
+    let (party, lock) = made.await;
+    call(
+        &mut owner,
+        &format!("{}/write", party.instance),
+        json!({}),
+        20,
+    )
+    .await;
+    grant(&mut owner, &party, READER, Role::Reader, 21).await;
+
+    let mut peer = host.open(READER, party.space()).await;
+    peer.watch(1, &party, ["plan"]).await;
+    let refused = peer.settled("plan").await;
+    let shown = refused.fields.get("plan").and_then(|f| f.value.as_ref());
+    assert_eq!(shown, None);
+
+    let args = json!({
+        "instance": hex::encode(party.row()),
+        "input": input(&lock, "helpers"),
+        "binding": [did(&id(READER))],
+    });
+    call(&mut owner, &format!("{}/bind", party.base), args, 22).await;
+    assert_eq!(text(&peer.settled("plan").await, "plan"), "a surprise");
     host.stop().await;
 }

@@ -2,17 +2,18 @@
 //! collections stay in the authenticated host world, including their order,
 //! membership labels and per-user columns.
 
-use super::*;
+use super::{compose::ProjectionFor, *};
 use crate::{
     exec_core::{Handles, composition::Frame, mounts, wished_handles},
     http::{PlanAssets, root_view},
+    protocol::Choice,
 };
 use commonfabric_core_exec::{
     Datum,
     client::{BrowserSubscription, projected, views},
     eval::Evaluator,
 };
-use commonfabric_core_kernel::Clearance;
+use commonfabric_core_kernel::{Clearance, Label};
 use std::collections::BTreeSet;
 
 #[derive(Default)]
@@ -25,6 +26,8 @@ pub(super) struct Windows {
     pub position: u64,
     assets: BTreeMap<PlanHash, std::sync::Arc<PlanAssets>>,
     pub places: mounts::Places,
+    /// Whether the server draws the sub-patterns of the page.
+    pub draws_parts: bool,
     pub reads_membership: bool,
     pub plans: BTreeMap<PlanHash, Vec<u8>>,
     pub dependencies: std::collections::BTreeSet<[u8; 32]>,
@@ -75,7 +78,8 @@ impl Windows {
         image: &views::Image,
         labels: &mut LabelDictionary,
         roster: &mounts::Roster,
-    ) -> Option<()> {
+    ) -> Option<views::PartAddresses> {
+        self.places.names_parts = peer.verified.failed_parts;
         let mut host = DirectoryWindows {
             live,
             peer,
@@ -151,6 +155,36 @@ impl DirectoryWindows<'_> {
 }
 
 impl mounts::Source for DirectoryWindows<'_> {
+    fn opens_parts(&self) -> bool {
+        self.peer.verified.parts
+    }
+
+    fn draws_applications(&self) -> bool {
+        self.windows.draws_parts
+    }
+
+    fn session_lock(&mut self, id: [u8; 32]) -> Option<commonfabric_core_compiler::PlanLock> {
+        let installed = self
+            .live
+            .instance_plan(self.peer, id, self.windows.branch)?;
+        let bytes = installed.lock.as_deref()?;
+        commonfabric_core_compiler::PlanLock::parse(std::str::from_utf8(bytes).ok()?).ok()
+    }
+
+    fn choice(&self, subscription: u32) -> Choice {
+        self.peer.verified.choice(subscription)
+    }
+
+    fn part(&mut self, id: Id) -> Option<String> {
+        self.live.part_address(self.peer, id)
+    }
+
+    fn watchers(&mut self, id: Id) -> Option<Label> {
+        self.windows.reads_membership = true;
+        self.live
+            .part_watchers(self.peer, id, &mut self.windows.dependencies)
+    }
+
     fn assets(&mut self, hash: PlanHash) -> Option<Arc<PlanAssets>> {
         self.windows.assets(self.live, hash)
     }
@@ -179,11 +213,18 @@ impl mounts::Source for DirectoryWindows<'_> {
         )?);
         let mut execution = live.execution();
         execution.member_asset = Some(asset);
+        execution.capture = Some(Capture::Member);
         // Its values are those of its own page, whichever page draws it.
         let trail = trail.restart(*id.as_bytes());
         let projection = {
             let limit = peer.limit(live);
-            execution.composed(peer, &installed, true, labels, &trail, limit.as_ref())?
+            execution.composed(
+                peer,
+                &installed,
+                labels,
+                &trail,
+                ProjectionFor::View(limit.as_ref()),
+            )?
         };
         self.windows.dependencies.extend(projection.dependencies);
         self.windows.expiry.include(projection.provider_expiry);
@@ -276,7 +317,7 @@ impl mounts::Source for DirectoryWindows<'_> {
             labels,
             &mut self.windows.dependencies,
             // A part can show the page that it is on.
-            &trail.apart(),
+            &trail.detached(),
         );
         *world = frame.world;
         self.windows.expiry.include(projected?);
@@ -321,6 +362,9 @@ impl mounts::Source for DirectoryWindows<'_> {
     fn places(&mut self) -> &mut mounts::Places {
         &mut self.windows.places
     }
+    fn list_reasons(&self) -> bool {
+        self.peer.verified.list_reason
+    }
 }
 
 /// Rebuilds only bindings of a currently mounted control under the viewer's display ceiling.
@@ -329,6 +373,8 @@ pub(in crate::directory) struct Action {
     pub disclosed: BTreeMap<String, String>,
     pub bindings: BTreeMap<String, (Vec<u8>, Vec<u8>)>,
     pub inputs: BTreeMap<u32, String>,
+    /// Optional numeric fields supplied by a pointer press.
+    pub fractions: BTreeSet<u32>,
     pub input_wrappers: BTreeMap<u32, u32>,
     pub captures: BTreeMap<u32, Datum>,
     pub positions: Positions,
@@ -355,7 +401,7 @@ fn review_roots(plan: &ExecutablePlan, delivered: Option<ViewId>) -> impl Iterat
 }
 
 /// Returns the unique window and all views that can select its template.
-fn review_path(
+pub(crate) fn review_path(
     plan: &ExecutablePlan,
     root: ViewId,
     target: TemplateId,
@@ -513,7 +559,13 @@ impl Live {
         let labels = &mut LabelDictionary::new();
         let mut original = {
             let (trail, limit) = (Trail::new(instance), peer.limit(self));
-            execution.composed(peer, installed, true, labels, &trail, limit.as_ref())?
+            execution.composed(
+                peer,
+                installed,
+                labels,
+                &trail,
+                ProjectionFor::View(limit.as_ref()),
+            )?
         };
         self.review_action(
             peer,
@@ -536,26 +588,7 @@ impl Live {
     ) -> Option<Action> {
         let mut installed = self.instance_plan(peer, instance, None)?;
         let plan = &installed.plan;
-        let mut candidates = plan
-            .templates
-            .iter()
-            .filter(|(_, t)| template_hash(t).ok() == Some(action.template_hash));
-        let (&id, template) = candidates.next()?;
-        if candidates.next().is_some() {
-            return None;
-        }
-        let (event, contract) = template.reviewed_action(action.action_node, &plan.constants)?;
-        let EventBindingTarget::Reviewed {
-            handler: writer,
-            discloses,
-            ..
-        } = &event.target
-        else {
-            return None;
-        };
-        if *writer != handler {
-            return None;
-        }
+        let id = template_id(plan, action)?;
         installed.ui = Some(Ui::load(self.core.store(), plan, installed.hash, instance)?);
         let mut fresh;
         let (projection, dictionary) = match source {
@@ -564,10 +597,9 @@ impl Live {
                 fresh = self.execution().composed(
                     peer,
                     &installed,
-                    true,
                     dictionary,
                     &trail,
-                    peer.limit(self).as_ref(),
+                    ProjectionFor::View(peer.limit(self).as_ref()),
                 )?;
                 (&mut fresh, Some(dictionary))
             }
@@ -578,6 +610,47 @@ impl Live {
                 (projection, None)
             }
         };
+        let action = self.review_window(
+            peer,
+            instance,
+            &installed,
+            1,
+            delivered,
+            id,
+            projection,
+            |eval, request, display, image, labels, positions| {
+                action_for(
+                    peer, handler, action, instance, eval, request, display, image, labels,
+                    positions,
+                )
+            },
+        )?;
+        if let Some(dictionary) = dictionary {
+            *dictionary = std::mem::take(&mut projection.labels);
+        }
+        Some(action)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn review_window<T>(
+        &self,
+        peer: &Peer,
+        instance: [u8; 32],
+        installed: &InstancePlan,
+        sub_id: u32,
+        delivered: Option<ViewId>,
+        id: TemplateId,
+        projection: &mut Projection,
+        read: impl FnOnce(
+            &Evaluator,
+            &BrowserSubscription,
+            Clearance,
+            &views::Image,
+            &mut LabelDictionary,
+            Positions,
+        ) -> Option<T>,
+    ) -> Option<T> {
+        let plan = &installed.plan;
         let assets = self
             .application
             .assets(self.core.store(), installed.hash)
@@ -589,7 +662,7 @@ impl Live {
             Some((view, selected, controls))
         })?;
         let request = BrowserSubscription {
-            id: 1,
+            id: sub_id,
             space: self.core.space_id().to_vec(),
             instance: instance.to_vec(),
             plan: installed.hash,
@@ -619,12 +692,12 @@ impl Live {
             &bindings,
             &authority,
         );
-        let members = bindings::collection(
+        let mut members = bindings::collection(
             &projection.classes,
             &selected,
             self,
             peer,
-            &installed,
+            installed,
             labels,
             &eval,
             &assets,
@@ -635,16 +708,22 @@ impl Live {
             projection.historical.as_deref_mut(),
             &mut projection.dependencies,
         )?;
-        let mut scoped;
-        if let Some(bindings::Members::Configured(provider)) = &members
-            && !provider.deferred.is_empty()
-        {
-            scoped = eval.world.clone();
-            scoped.deferred.extend_from_slice(&provider.deferred);
-            eval.world = &scoped;
+        if !plan.sub_plans.is_empty() {
+            let views = selected.iter().map(|id| &plan.views[id]);
+            let id = Id::from_bytes(instance);
+            if let Some(provider) = &mut members {
+                provider.add_arrays(&eval, id, labels, views).ok()?;
+            } else {
+                members = Some(
+                    crate::exec_core::Provider::arrays(&eval, &assets, id, labels, views).ok()?,
+                );
+            }
         }
-        if let Some(members) = &members {
-            eval.query_bindings = Some(members.bindings());
+        let scoped;
+        if let Some(provider) = &members {
+            scoped = provider.scope(eval.world);
+            eval.world = scoped.as_ref().unwrap_or(eval.world);
+            eval.query_bindings = Some(provider);
         }
         let image = projection
             .mounted
@@ -654,100 +733,340 @@ impl Live {
                 &eval,
                 &display,
                 labels,
-                bindings::is_directory(&installed),
+                bindings::is_directory(installed),
                 Some(&selected),
             )?
             .ok()?;
-        let owners = projected::owners(&eval, &request, display, &image, labels).ok()?;
-        let mut selected = owners.iter().filter(|(tid, row)| {
-            *tid == id
-                && (if template.view == request.view {
-                    &instance
-                } else {
-                    row.id.as_bytes()
-                }) == &action.owning_row
-        });
-        let (_, row) = selected.next()?;
-        if selected.next().is_some() {
-            return None;
-        }
-        let output = image.get(&review_slot(plan, request.view, id)?)?;
-        let delivered = output.rows.iter().find(|r| r.id == row.id)?;
-        let mut disclosed = BTreeMap::new();
-        let mut bindings = BTreeMap::new();
-        for hole in discloses {
-            let column = template.holes[hole].field;
-            let value = row.field(column).ok()?;
-            // The browser receives canonical, viewer-specific labels. Bind the
-            // field and its containing row and view, including optional wrappers.
-            let field = delivered.fields.get(&column.0)?;
-            let mut record = commonfabric_core_protocol::wire::Writer::payload();
-            for label in [&output.existence, &delivered.label]
-                .into_iter()
-                .chain(&field.labels)
-            {
-                commonfabric_core_protocol::payload::evidence::encode(
-                    &mut record,
-                    &peer.verified.redact(label.clone()),
-                )
-                .ok()?;
-            }
-            let mut provenance = template.view.0.to_le_bytes().to_vec();
-            provenance.extend(row.id.as_bytes());
-            provenance.extend(column.0.to_le_bytes());
-            bindings.insert(hole.0.to_string(), (record.finish(), provenance));
-            let shown =
-                commonfabric_core_exec::cfc::disclosure_text(plan, template.holes[hole].ty, value)?;
-            disclosed.insert(hole.0.to_string(), shown);
-        }
-        let TypeDef::Row { fields } = &plan.types[event.argument_row_type.0 as usize] else {
-            return None;
+        let result = read(
+            &eval,
+            &request,
+            display,
+            &image,
+            labels,
+            projection.positions,
+        )?;
+        bindings::restore_controls(saved, &projection.policy, &mut projection.world)?;
+        Some(result)
+    }
+}
+
+/// The view and execution inputs of the handler at an application site.
+pub(super) struct Application {
+    pub page: PlanHash,
+    pub plan: Arc<PlanAsset>,
+    pub projection: Projection,
+    pub action: Option<Action>,
+}
+
+impl Live {
+    /// Rebuilds the selected applications from this person's page. The handler
+    /// gets precisely the world in which the innermost control was drawn.
+    pub(super) fn applied_action(
+        &self,
+        peer: &Peer,
+        message: &crate::protocol::EventMessage,
+        positions: Option<Positions>,
+    ) -> Option<Application> {
+        use crate::directory::gesture;
+        use commonfabric_core_exec::render::event_binding;
+        let control = super::super::engine::applied_control(message)?;
+        let at = &control.at;
+        let first = at.path.first()?;
+        let mut page = self.instance_plan(peer, at.instance, None)?;
+        page.ui = Some(Ui::load(
+            self.core.store(),
+            &page.plan,
+            page.hash,
+            at.instance,
+        )?);
+        let challenge = gesture::challenge(peer, message);
+        let delivered = challenge.as_ref().and_then(|(_, view)| *view);
+        let mut execution = self.execution();
+        execution.render_positions = positions;
+        let mut projection = execution.composed(
+            peer,
+            &page,
+            &mut LabelDictionary::new(),
+            &Trail::new(at.instance),
+            ProjectionFor::View(peer.limit(self).as_ref()),
+        )?;
+        let mut windows = Windows::new(&page, projection.policy.time);
+        windows.position = projection.positions.space;
+        windows.add_origins(at.instance, std::mem::take(&mut projection.origins));
+        windows.assets(self, page.hash)?;
+        let mut source = DirectoryWindows {
+            live: self,
+            peer,
+            windows: &mut windows,
         };
-        let mut inputs = BTreeMap::new();
-        let mut input_wrappers = BTreeMap::new();
-        let mut captures = BTreeMap::new();
-        for (field, argument) in &event.arguments {
-            match argument {
-                EventArgument::Payload { name } => {
-                    // CLIENT-67. The same typed component event as the browser
-                    // can carry one signed scalar inside a detail record.
-                    if let TypeDef::Record { fields: nested } =
-                        &plan.types[fields.get(field)?.ty.0 as usize]
-                    {
-                        let (&key, inner) = nested.first_key_value()?;
-                        if nested.len() != 1
-                            || !matches!(plan.types[inner.ty.0 as usize], TypeDef::String)
+        let members = projection.mount_members.take();
+        let mut policy = projection.policy.clone();
+        let session = projection.session.clone();
+        let with_members = |labels: &LabelDictionary| {
+            let mut policy = policy.clone();
+            if policy.space_members.is_empty() {
+                policy.space_members = members
+                    .as_ref()?
+                    .snapshot()?
+                    .into_iter()
+                    .map(Into::into)
+                    .collect();
+            }
+            Some(policy.session(&session, 0, labels).ok()?.0)
+        };
+        let (part, action) = self.review_window(
+            peer,
+            at.instance,
+            &page,
+            control.sub_id,
+            delivered,
+            TemplateId(first.template),
+            &mut projection,
+            |eval, request, display, image, labels, positions| {
+                let part = mounts::review_path(
+                    &mut source,
+                    eval,
+                    request,
+                    &display,
+                    image,
+                    labels,
+                    &mounts::Roster::new(&with_members),
+                    &at.path,
+                )?;
+                let plan = part.plan.verified();
+                if plan.hash().0 != at.plan {
+                    return None;
+                }
+                let template = plan.templates.get(&TemplateId(at.template))?;
+                let (_, binding) = event_binding(&template.root, &mut (control.node as usize))?;
+                let (bindings, authority) = Default::default();
+                let eval = Evaluator::new(
+                    &plan,
+                    &part.world,
+                    &part.session,
+                    eval.identity,
+                    &bindings,
+                    &authority,
+                );
+                let handler = HandlerId(message.handler);
+                if !plan.handlers.get(&handler)?.bound {
+                    return None;
+                }
+                let action = match binding.target {
+                    EventBindingTarget::Reviewed {
+                        handler: writer,
+                        node,
+                        ..
+                    } if writer == handler => {
+                        let (action, _) = challenge?;
+                        if node != action.action_node
+                            || template_hash(template).ok()? != action.template_hash
                         {
                             return None;
                         }
-                        input_wrappers.insert(field.0, key);
+                        let root = at.path.last()?.row;
+                        if template.view != part.request.view && at.row != Some(action.owning_row) {
+                            return None;
+                        }
+                        Some(action_for(
+                            peer,
+                            handler,
+                            &action,
+                            root,
+                            &eval,
+                            &part.request,
+                            display,
+                            &part.image,
+                            labels,
+                            positions,
+                        )?)
                     }
-                    inputs.insert(field.0, String::from_utf16(&name.to_utf16()).ok()?);
-                }
-                EventArgument::Column { field: column } => {
-                    captures.insert(field.0, row.field(*column).ok()?.clone());
-                }
-                EventArgument::Constant { value } => {
-                    captures.insert(field.0, eval.constant(*value, labels).ok()?);
-                }
-                _ => return None,
-            }
+                    EventBindingTarget::Handler { handler: writer } if writer == handler => {
+                        projected::control_row(
+                            &eval,
+                            &part.request,
+                            display,
+                            &part.image,
+                            labels,
+                            TemplateId(at.template),
+                            at.row,
+                        )
+                        .ok()?;
+                        None
+                    }
+                    _ => return None,
+                };
+                Some((part, action))
+            },
+        )?;
+        if part.plan.reads_space_members() && policy.space_members.is_empty() {
+            policy.space_members = members
+                .as_ref()?
+                .snapshot()?
+                .into_iter()
+                .map(Into::into)
+                .collect();
         }
-        if let Some(dictionary) = dictionary {
-            *dictionary = std::mem::take(&mut projection.labels);
-        } else {
-            bindings::restore_controls(saved, &projection.policy, &mut projection.world)?;
-        }
-        Some(Action {
-            contract,
-            disclosed,
-            bindings,
-            inputs,
-            input_wrappers,
-            captures,
-            positions: projection.positions,
+        projection.world = part.world;
+        policy.inputs.clear();
+        policy.bindings.clear();
+        policy.floors.clear();
+        projection.policy = policy;
+        projection.seeks.clear();
+        projection.home_inputs = part.inputs;
+        projection.external_fields.clear();
+        projection.borrowed.clear();
+        projection.configured = false;
+        Some(Application {
+            page: page.hash,
+            plan: part.plan,
+            projection,
+            action,
         })
     }
+}
+
+fn template_id(
+    plan: &ExecutablePlan,
+    action: &commonfabric_core_abi::space::TemplateReview,
+) -> Option<TemplateId> {
+    let mut candidates = plan
+        .templates
+        .iter()
+        .filter(|(_, t)| template_hash(t).ok() == Some(action.template_hash));
+    let (&id, _) = candidates.next()?;
+    if candidates.next().is_some() {
+        return None;
+    }
+    Some(id)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn action_for(
+    peer: &Peer,
+    handler: HandlerId,
+    action: &commonfabric_core_abi::space::TemplateReview,
+    root: [u8; 32],
+    eval: &Evaluator,
+    request: &BrowserSubscription,
+    display: Clearance,
+    image: &views::Image,
+    labels: &mut LabelDictionary,
+    positions: Positions,
+) -> Option<Action> {
+    let plan = eval.plan();
+    let id = template_id(plan, action)?;
+    let template = &plan.templates[&id];
+    let (event, contract) = template.reviewed_action(action.action_node, &plan.constants)?;
+    let EventBindingTarget::Reviewed {
+        handler: writer,
+        discloses,
+        ..
+    } = &event.target
+    else {
+        return None;
+    };
+    if *writer != handler {
+        return None;
+    }
+    if template.view == request.view && root != action.owning_row {
+        return None;
+    }
+    let row = projected::control_row(
+        eval,
+        request,
+        display,
+        image,
+        labels,
+        id,
+        Some(action.owning_row),
+    )
+    .ok()?;
+    let mut disclosed = BTreeMap::new();
+    let mut bindings = BTreeMap::new();
+    let disclosure = if discloses.is_empty() {
+        None
+    } else {
+        let row = row.as_ref()?;
+        let output = image.get(&review_slot(plan, request.view, id)?)?;
+        let delivered = output.rows.iter().find(|r| r.id == row.id)?;
+        Some((row, output, delivered))
+    };
+    for hole in discloses {
+        let (row, output, delivered) = disclosure?;
+        let column = template.holes[hole].field;
+        let value = row.field(column).ok()?;
+        // The browser receives canonical, viewer-specific labels. Bind the
+        // field and its containing row and view, including optional wrappers.
+        let field = delivered.fields.get(&column.0)?;
+        let mut record = commonfabric_core_protocol::wire::Writer::payload();
+        for label in [&output.existence, &delivered.label]
+            .into_iter()
+            .chain(&field.labels)
+        {
+            commonfabric_core_protocol::payload::evidence::encode(
+                &mut record,
+                &peer.verified.redact(label.clone()),
+            )
+            .ok()?;
+        }
+        let mut provenance = template.view.0.to_le_bytes().to_vec();
+        provenance.extend(row.id.as_bytes());
+        provenance.extend(column.0.to_le_bytes());
+        bindings.insert(hole.0.to_string(), (record.finish(), provenance));
+        let shown =
+            commonfabric_core_exec::cfc::disclosure_text(plan, template.holes[hole].ty, value)?;
+        disclosed.insert(hole.0.to_string(), shown);
+    }
+    let TypeDef::Row { fields } = &plan.types[event.argument_row_type.0 as usize] else {
+        return None;
+    };
+    let mut inputs = BTreeMap::new();
+    let mut fractions = BTreeSet::new();
+    let mut input_wrappers = BTreeMap::new();
+    let mut captures = BTreeMap::new();
+    for (field, argument) in &event.arguments {
+        match argument {
+            EventArgument::Payload { name } => {
+                // CLIENT-67. The same typed component event as the browser
+                // can carry one signed scalar inside a detail record.
+                let input = fields.get(field)?;
+                if let TypeDef::Record { fields: nested } = &plan.types[input.ty.0 as usize] {
+                    let (&key, inner) = nested.first_key_value()?;
+                    if nested.len() != 1
+                        || !matches!(plan.types[inner.ty.0 as usize], TypeDef::String)
+                    {
+                        return None;
+                    }
+                    input_wrappers.insert(field.0, key);
+                }
+                if input.optional
+                    && matches!(plan.types[input.ty.0 as usize], TypeDef::Number)
+                    && matches!(name.index_key(), b"fractionX" | b"fractionY")
+                {
+                    fractions.insert(field.0);
+                }
+                inputs.insert(field.0, String::from_utf16(&name.to_utf16()).ok()?);
+            }
+            EventArgument::Column { field: column } => {
+                captures.insert(field.0, row.as_ref()?.field(*column).ok()?.clone());
+            }
+            EventArgument::Constant { value } => {
+                captures.insert(field.0, eval.constant(*value, labels).ok()?);
+            }
+            _ => return None,
+        }
+    }
+    Some(Action {
+        contract,
+        disclosed,
+        bindings,
+        inputs,
+        fractions,
+        input_wrappers,
+        captures,
+        positions,
+    })
 }
 
 #[test]

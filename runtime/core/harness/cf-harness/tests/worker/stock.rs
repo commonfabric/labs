@@ -17,9 +17,10 @@ use commonfabric_core_kernel::IntegrityAtom;
 use commonfabric_core_kernel::{Atom, Label};
 use commonfabric_core_server::{
     auth::Auth,
-    connectors::{Harness, Registry, SinkBinding},
+    connectors::{Harness, Registry},
     directory::Directory,
     http::serve,
+    protocol::ReasonClass,
 };
 use commonfabric_core_store::{binding::Store, events::PrincipalId};
 use harness_kit::wire::{Item, read_request};
@@ -122,6 +123,18 @@ pub(super) async fn call(client: &mut Client, addr: Address, args: Json, n: u8) 
         .unwrap()
 }
 
+/// The request that the person with this key made.
+fn asked_by(queue: &Json, person: u8) -> &serde_json::Map<String, Json> {
+    let edits = queue["edits"].as_array().unwrap();
+    let rows = edits.iter().filter_map(|edit| edit["fields"].as_object());
+    let mut records = rows.filter_map(|slots| slots.values().next()?.as_object());
+    // A principal's stored form is its DID as an index key.
+    let person = Text::from(key(person).did().as_str());
+    let person = json!(hex::encode(person.index_key()));
+    let asked = records.find(|record| record.values().any(|value| *value == person));
+    asked.expect("a request of this person")
+}
+
 pub(super) fn fields(j: &Json) -> &serde_json::Map<String, Json> {
     j["edits"]
         .as_array()
@@ -159,9 +172,11 @@ enum Scenario {
     Fired,
     PassedOn,
     Delegated,
-    /// As `Delegated`, where the server records who wrote the text.
+    /// The agent writes the text and the owner starts the run later.
     Recorded,
     Canceled,
+    /// The profile admits only what everyone can read.
+    PublicProfile,
     /// The topic decides which profile the request names.
     Profiles,
 }
@@ -210,6 +225,11 @@ async fn another_authors_task_is_quoted() {
 #[tokio::test]
 async fn missing_tool_settles_without_a_model_request() {
     run_stock(Scenario::MissingTool).await;
+}
+
+#[tokio::test]
+async fn a_public_profile_ends_a_request_of_a_private_space() {
+    run_stock(Scenario::PublicProfile).await;
 }
 
 #[tokio::test]
@@ -325,49 +345,28 @@ pub(super) struct Deployment {
     pub task: tokio::task::JoinHandle<commonfabric_core_server::HostResult<()>>,
 }
 
-/// Serves `dir`. Each effect of `plan` sends to the queue `instance`.
+/// Serves `dir` with a harness that sends to the queue `instance`.
 pub(super) async fn serve_work(
     dir: &Path,
-    plan: &ExecutablePlan,
     instance: [u8; 32],
-    readers: &[u8],
     policy: commonfabric_core_server::directory::CreationPolicy,
 ) -> Deployment {
     let spec = SinkSpec {
-        repeatable: false,
         integrity: vec![IntegrityAtom::PolicyCertified {
             policy_id: "harness".into(),
             enforcer: None,
         }],
-        ceiling: readers
-            .iter()
-            .map(|&n| vec![Atom::User(key(n).did().to_string())])
-            .collect(),
         ..spec()
     };
+    let queue = Harness {
+        instance,
+        workers: [installed::id(2), installed::id(3)].into(),
+        max_lease_ms: 45_000,
+    };
+    let lifetime = std::time::Duration::from_secs(120);
     let mut registry = Registry::default();
     registry
-        .register_harness(
-            spec,
-            Harness {
-                instance,
-                workers: [installed::id(2), installed::id(3)].into(),
-                max_lease_ms: 45_000,
-            },
-            plan.effects
-                .keys()
-                .zip(SITE.0[0]..)
-                .map(|(&effect, site)| SinkBinding {
-                    plan: executable_hash(plan).unwrap(),
-                    effect,
-                    name: "harness".into(),
-                    site: SiteId([site; 32]),
-                    grant: GRANT,
-                    lifetime: std::time::Duration::from_secs(120),
-                    demand_installer: None,
-                })
-                .collect(),
-        )
+        .register_harness("harness", lifetime, spec, queue)
         .unwrap();
     let directory =
         Directory::with_effects(&dir.join("spaces"), policy, Arc::new(registry)).unwrap();
@@ -469,7 +468,7 @@ async fn run_stock(scenario: Scenario) {
     let composed = matches!(scenario, Scenario::Composed | Scenario::Observed);
     // A text that is passed on unchanged keeps its author (LABEL-116), and a
     // text that the pattern composes has none.
-    let source = r#"import { pattern, agent, once, handler, type Confidential,type CurrentPrincipal,type PerUser,type AuthoredByCurrentUser, type WriteAuthorizedBy, type Default, type PatternState } from "@commonfabric/pattern-language";
+    let source = r#"import { pattern, agent, once, handler, type Confidential,type CurrentPrincipal,type PerUser,type AuthoredByCurrentUser, type WriteAuthorizedBy, type Default, type PatternState, type TrustedActionUiContract } from "@commonfabric/pattern-language";
 interface Note { text: Confidential<string,readonly [{type:"https://commonfabric.org/cfc/atom/User";subject:CurrentPrincipal}]> }
 interface State {
  notes:PerUser<Default<Note[],[]>>;
@@ -477,7 +476,7 @@ interface State {
  tasks:Default<{text:AuthoredByCurrentUser<string>}[],[]>;
  command:AuthoredByCurrentUser<WriteAuthorizedBy<Default<string,"">,typeof add>>;
 }
-const block=handler<{text:string},State>(({text},s)=>{s.blocked=text;});
+const block=handler<TrustedActionUiContract<{text:string},"Publish","Board">,State>(({text},s)=>{s.blocked=text;});
 const add=handler<{text:string},State>(({text},s)=>{s.tasks.push({text});s.command=text;s.notes.push({text:"private pepper"});});
 const set=handler<{text:string},State>(({text},s)=>{s.topic=text;});
 const save=handler<{text:string},State>(({text},s)=>{s.saved=text;});
@@ -494,7 +493,7 @@ export const Work=pattern((s:PatternState<State>)=>{
     let dir = temp.path();
     fs::create_dir(dir.join("public")).unwrap();
     // When another writer posts first, the owner's read issues a separate
-    // request. The other writer's request cannot occupy the owner's slot.
+    // request. The other writer's request does not occupy the owner's slot.
     let per_user = matches!(
         scenario,
         Scenario::OtherAuthor
@@ -565,34 +564,13 @@ export const Work=pattern((s:PatternState<State>)=>{
         &key(4),
         &commonfabric_core_server::directory::system::HOME_ROOT.plan,
     );
+    let policy = commonfabric_core_server::directory::CreationPolicy::default();
     let readers: &[u8] = if scenario == Scenario::PrivateKey {
         &[1]
     } else {
         &[]
     };
-    let mut policy = commonfabric_core_server::directory::CreationPolicy {
-        record_delegate_authors: scenario == Scenario::Recorded,
-        ..Default::default()
-    };
-    let verb = plan
-        .interface
-        .verbs
-        .iter()
-        .find(|(_, v)| String::from_utf16(&v.name.current.to_utf16()).unwrap() == "blocked")
-        .unwrap()
-        .0;
-    policy
-        .reviewed_actions
-        .push(commonfabric_core_server::directory::Surface {
-            plan: hex::encode(executable_hash(&plan).unwrap().0),
-            kind: commonfabric_core_server::directory::SurfaceKind::Verb,
-            verb: verb.0,
-            template: hex::encode([7; 32]),
-            action: "confirm".into(),
-            purpose: "Publish".into(),
-            inputs: Default::default(),
-        });
-    let Deployment { addr, stop, task } = serve_work(dir, &plan, instance, readers, policy).await;
+    let Deployment { addr, stop, task } = serve_work(dir, instance, policy).await;
 
     let mut owner = connect(dir, addr, 1, 1, readers).await;
     // The space's readers are persons 1 and 4, so its queue is read as one.
@@ -657,14 +635,19 @@ export const Work=pattern((s:PatternState<State>)=>{
     let saved = owner.read(&view("saved"), Read::default()).await.unwrap();
     assert!(saved.to_string().contains("first"), "{saved}");
     let queue = worker.read(&requests, Read::default()).await.unwrap();
-    assert_eq!(queue["rows"].as_array().unwrap().len(), 1, "{queue}");
-    let inputs: Json = serde_json::from_str(fields(&queue)["3"].as_str().unwrap()).unwrap();
+    // A rule asks the harness for each writer whose event made the call due.
+    let writers = match scenario {
+        Scenario::OtherAuthor | Scenario::Fired => 2,
+        _ => 1,
+    };
+    assert_eq!(queue["rows"].as_array().unwrap().len(), writers, "{queue}");
+    let asked = asked_by(&queue, 1);
+    let inputs: Json = serde_json::from_str(asked["3"].as_str().unwrap()).unwrap();
     assert!(inputs["list"]["collection"].is_number());
     assert!(inputs["list"]["instance"].is_string());
     assert_eq!(inputs["list"]["path"], "tasks");
 
-    let parts: Vec<(String, Label)> =
-        serde_json::from_str(fields(&queue)["9"].as_str().unwrap()).unwrap();
+    let parts: Vec<(String, Label)> = serde_json::from_str(asked["9"].as_str().unwrap()).unwrap();
     assert_eq!(
         parts[1].0,
         if composed { "first:" } else { "first" },
@@ -696,7 +679,7 @@ export const Work=pattern((s:PatternState<State>)=>{
     };
     assert_eq!(
         parts[1].1.integrity.contains(&written_for),
-        scenario == Scenario::Recorded,
+        matches!(scenario, Scenario::Recorded | Scenario::Delegated),
         "{parts:?}"
     );
     assert!(
@@ -729,7 +712,7 @@ export const Work=pattern((s:PatternState<State>)=>{
         task.await.unwrap().unwrap();
         return;
     }
-    let id = fields(&queue)
+    let id = asked
         .values()
         .filter_map(Json::as_str)
         .find(|v| v.len() == 64)
@@ -744,8 +727,12 @@ export const Work=pattern((s:PatternState<State>)=>{
     assert!(announcement.to_string().contains(id), "{announcement}");
     assert!(!announcement.to_string().contains("Summarize"));
     // Both signing keys are configured workers. Neither a chain for
-    // another writer nor an unnecessarily broad read bound may claim it.
-    for (signer, issuer, open) in [(3, 4, true), (2, 1, false)] {
+    // another writer nor an unnecessarily broad read bound may claim it. The
+    // other writer gets the answer for a request that does not exist (DATA-61).
+    for (signer, issuer, open, class) in [
+        (3, 4, true, ReasonClass::NotFound),
+        (2, 1, false, ReasonClass::Policy),
+    ] {
         let mut denied = if open {
             writes_openly(dir, addr, signer, issuer).await
         } else {
@@ -762,11 +749,7 @@ export const Work=pattern((s:PatternState<State>)=>{
             matches!(result["status"].as_str(), Some("refused" | "rejected")),
             "{result}"
         );
-        assert_eq!(
-            result["class"],
-            commonfabric_core_server::protocol::ReasonClass::Policy.name(),
-            "{result}"
-        );
+        assert_eq!(result["class"], class.name(), "{result}");
     }
     let read_note = matches!(scenario, Scenario::Authored | Scenario::Private);
     let mut steps = vec![
@@ -808,9 +791,13 @@ export const Work=pattern((s:PatternState<State>)=>{
     }
     // The model service accepts private data, but a declared public
     // ceiling must still prevent a private read.
-    let accepts = json!({"ceiling":Label {
-        confidentiality: vec![vec![Atom::User(key(1).did().to_string())]], ..Default::default()
-    }});
+    let accepts = if scenario == Scenario::PublicProfile {
+        json!({})
+    } else {
+        json!({"ceiling":Label {
+            confidentiality: vec![vec![Atom::User(key(1).did().to_string())]], ..Default::default()
+        }})
+    };
     let mut world = if composed {
         World::with_changed_bakery(steps, accepts)
     } else {
@@ -869,12 +856,25 @@ export const Work=pattern((s:PatternState<State>)=>{
     let mut stream = owner.follow_handle(&run, Read::default()).await.unwrap();
     let serving = world.serve_command(command);
     use commonfabric_core_client::{TypedEdit, TypedValue as V};
-    if scenario == Scenario::MissingTool {
+    let reason = match scenario {
+        Scenario::MissingTool => {
+            Some("Your agent did not run. Its profile lacks a tool that this asks for.")
+        }
+        Scenario::PublicProfile => Some(
+            "Your agent did not run. Not everyone can read this space, and your agent's settings \
+             admit only what everyone can read. To let it work here, name yourself in the \
+             profile's `ceiling` and in the gateway's `service` label. The command `cf-harness \
+             config person` does both.",
+        ),
+        _ => None,
+    };
+    if let Some(reason) = reason {
+        let reason = V::Text(reason.into());
         timeout(LIMIT,async {
             loop {
                 let delivery=stream.next().await.unwrap();
                 for edit in delivery.changes.into_values().flatten(){
-                    if let TypedEdit::Update(row)=edit && row.fields.iter().any(|f| matches!(&f.value,Some(V::Record(v)) if v.contains_key(&0)&&v.get(&1)==Some(&V::Bool(false)))) {return;}
+                    if let TypedEdit::Update(row)=edit && row.fields.iter().any(|f| matches!(&f.value,Some(V::Record(v)) if v.get(&0)==Some(&reason)&&v.get(&1)==Some(&V::Bool(false)))) {return;}
                 }
             }
         }).await.unwrap();
@@ -980,7 +980,7 @@ export const Work=pattern((s:PatternState<State>)=>{
         };
         status(Some("claimed")).await;
         let request = json!({"requestId":id});
-        // The agent that works for the requester cannot end its own run.
+        // The agent that works for the requester cannot end its own run yet.
         let agent = call(
             &mut worker,
             address(addr, instance, "cancel"),
@@ -988,7 +988,7 @@ export const Work=pattern((s:PatternState<State>)=>{
             90,
         )
         .await;
-        assert_eq!(agent["class"], "policy", "{agent}");
+        assert_eq!(agent["class"], "unsupported", "{agent}");
         let canceled = call(
             &mut owner,
             address(addr, instance, "cancel"),
@@ -1149,11 +1149,10 @@ export const Work=pattern((s:PatternState<State>)=>{
             other = outsider.read(&run, Read::default()).await.unwrap();
         }
         if !public {
-            // Only the owner has a grant to send to the harness (LANG-136).
-            assert_eq!(fields(&other)["0"], "policy", "{other}");
-            assert_eq!(fields(&other)["1"], false, "{other}");
+            // The request of this person waits for a harness of their own.
+            assert_eq!(fields(&other)["1"], true, "{other}");
             let queue = worker.read(&requests, Read::default()).await.unwrap();
-            assert_eq!(queue["rows"].as_array().unwrap().len(), 1, "{queue}");
+            assert_eq!(queue["rows"].as_array().unwrap().len(), 2, "{queue}");
         }
     }
     drop(outsider);
@@ -1593,6 +1592,7 @@ export const Work=pattern((s:PatternState<State>)=>{
         evidence: None,
         admitted_at_ms: now,
         random_seed: [0; 32],
+        provenance: None,
     };
     Sequencer::open(&mut store, Default::default())
         .unwrap()

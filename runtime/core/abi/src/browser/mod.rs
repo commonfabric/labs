@@ -6,13 +6,14 @@ use commonfabric_core_exec::{
     Datum, Refusal, Value,
     client::{
         Allocation, BrowserPolicy, BrowserSession, BrowserSubscription, ConfirmedDelta,
-        ConfirmedRow, Event, First, Frame, Gesture, GestureMode, Outcome, PlanBytes, RowEdit,
-        SessionFields, Settlement,
+        ConfirmedRow, Event, First, Frame, Gesture, GestureMode, Outcome, PlanBytes, Provenance,
+        RowEdit, SessionFields, Settlement, TabLists, TabValues, tab_lists::TabRow,
     },
+    render::{Change, InstanceRef},
     subs::ViewWindow,
 };
 use commonfabric_core_ir::plan::*;
-use commonfabric_core_protocol::MAX_SESSION_VALUES;
+use commonfabric_core_protocol::{MAX_SESSION_VALUES, place, statement};
 use commonfabric_core_store::{
     image,
     schema::projection::{AllocationCause, Place},
@@ -69,6 +70,10 @@ impl Core {
                 read.u64()?;
                 return collaborative::map(read);
             }
+            if bytes[wire::HEADER.len()..].starts_with(&(u64::MAX - 2).to_le_bytes()) {
+                read.u64()?;
+                return self.locate(read);
+            }
             // A reserved non-finite prefix distinguishes a reviewed preview
             // from a committing gesture, even for a zero host clock.
             let preview = bytes[wire::HEADER.len()..].starts_with(&(u64::MAX - 1).to_le_bytes());
@@ -100,6 +105,10 @@ impl Core {
                         if let Some(event) = result.event {
                             output.u32(event.subscription)?;
                             blob_out(&mut output, &event_message(&event)?)?;
+                            output.len(result.independent_of.len())?;
+                            for id in &result.independent_of {
+                                blob_out(&mut output, id)?;
+                            }
                         }
                         Ok(output)
                     })
@@ -123,6 +132,34 @@ impl Core {
             Ok(output)
         })();
         self.page_reply(result)
+    }
+
+    /// Renders the first screen that the host has already drawn from `drawn`,
+    /// the server's changes, so that the next frame has nothing to add. A
+    /// server of another version can draw a screen in another way. The next
+    /// frame then starts with an `Unmount`, which has the host remove what it
+    /// drew, and contains this render.
+    fn take_over(&mut self, drawn: &[u8], now_ms: f64) -> Result<()> {
+        let mut differs = false;
+        let taken = self.browser.tick_with(now_ms, |batch| {
+            let mut rendered = Writer::payload();
+            // The next frame encodes this render again and reports an error
+            // that keeps it from being encoded.
+            differs = render::batch(&mut rendered, &batch).is_err() || rendered.finish() != drawn;
+            // A refused publication leaves the render for the next frame.
+            if differs {
+                Err(Refusal::Refused)
+            } else {
+                Ok(())
+            }
+        });
+        if differs {
+            self.retired.push(Change::Unmount {
+                instance: InstanceRef::Explicit(0),
+            });
+            return Ok(());
+        }
+        taken.map_err(refusal)
     }
 
     /// Flushes the browser's staged changes for the next frame.
@@ -187,18 +224,35 @@ impl Core {
             return presence::receive(self, read).or_else(|_| Ok(Writer::success()));
         }
         if fragment == 0x47 {
+            // A number names one view, whose session goes on.
+            let ended = read.remaining().is_empty();
+            let resumed = if ended {
+                self.browser.resume_session()
+            } else {
+                Vec::from_iter(self.browser.resume_view(read.u32()?))
+            };
             read.finish()?;
             let mut edits = Vec::new();
-            for (sub, values) in self.browser.resume_session() {
-                edits.push((sub, resumed_values(values)?));
+            for (sub, values) in resumed {
+                let values = resumed_values(values)?;
+                let fields = self.browser.stated_fields(&values);
+                let provenance = statement::Provenance {
+                    fields,
+                    ..Default::default()
+                };
+                let values = session_values(&values, &Default::default())?;
+                edits.push((sub, values, provenance.encode()?));
             }
-            self.browser.reconnect();
+            if ended {
+                self.browser.reconnect();
+            }
             let mut output = Writer::success();
             if !edits.is_empty() {
                 count(&mut output, edits.len())?;
-                for (sub, values) in &edits {
+                for (sub, values, provenance) in &edits {
                     output.u32(*sub)?;
                     blob_out(&mut output, values)?;
+                    blob_out(&mut output, provenance)?;
                 }
             }
             return Ok(output);
@@ -284,19 +338,8 @@ impl Core {
                     plans,
                 };
                 let classes = labels(label_bytes)?;
-                if let Some(changes) = changes {
-                    let mut verified = Writer::payload();
-                    render::batch(
-                        &mut verified,
-                        &first
-                            .initial_render_with_views(&classes, &support, projected.clone())
-                            .map_err(refusal)?,
-                    )?;
-                    if verified.finish() != changes {
-                        return Err(Error::Encoding);
-                    }
-                }
-                let adopt = sequence == 1 && changes.is_some();
+                // The host applies a change list only with the first delivery.
+                let adopted = changes.filter(|_| sequence == 1);
                 let time = first.policy.time;
                 // A host-local history reset retires rows and predictions before
                 // applying a baseline whose counters may have moved backward.
@@ -307,10 +350,8 @@ impl Core {
                     .first_with_views(first, support, classes, projected)
                     .map_err(refusal)?;
                 shown = Some(id);
-                if adopt {
-                    self.browser
-                        .tick_composed(time as f64 * 1000.)
-                        .map_err(refusal)?;
+                if let Some(changes) = adopted {
+                    self.take_over(changes, time as f64 * 1000.)?;
                 }
             }
             5 => {
@@ -670,6 +711,7 @@ fn read_policy(
     } else {
         None
     };
+    use commonfabric_core_exec::runtime::MemberSubject;
     let space_members = if read.remaining().starts_with(&(u32::MAX - 2).to_le_bytes()) {
         read.u32()?;
         list(read, |r| {
@@ -677,8 +719,9 @@ fn read_policy(
                 id: id_from_bytes(&r.fixed()?),
                 role: read_role(r)?,
                 subject: match r.byte()? {
-                    0 => None,
-                    1 => Some(r.fixed()?),
+                    0 => MemberSubject::Everyone,
+                    1 => MemberSubject::Principal(r.fixed()?),
+                    2 => MemberSubject::Group(read_text(r)?),
                     _ => return Err(Error::Encoding),
                 },
             })
@@ -724,7 +767,7 @@ fn read_policy(
                 instance: id_from_bytes(&r.fixed()?),
                 plan: PlanHash(r.fixed()?),
                 view: ViewId(r.u32()?),
-                changes: views::read(r)?,
+                changes: views::read(r)?.into(),
             };
             record(r.remaining().len());
             Ok(mount)
@@ -1013,7 +1056,7 @@ fn event_message(event: &Event) -> Result<Vec<u8>> {
     blob_out(&mut output, &args.finish())?;
     blob_out(
         &mut output,
-        &session_values(&event.session_values, &event.causes)?,
+        &tab_values(&event.session_values, &event.causes)?,
     )?;
     count(&mut output, event.dependencies.len())?;
     for dependency in &event.dependencies {
@@ -1021,9 +1064,11 @@ fn event_message(event: &Event) -> Result<Vec<u8>> {
     }
     output.byte(0)?; // Evidence.
     // Tag 1 carries the executable the client used to bind this gesture.
-    output.u32(1)?;
+    output.u32(2)?;
     output.byte(1)?;
     blob_out(&mut output, &event.plan.0)?;
+    output.byte(statement::FIELD)?;
+    blob_out(&mut output, &stated(&event.provenance)?)?;
     let mut bytes = output.finish();
     let body = wire::HEADER.len() + 1 + 4;
     let length = (bytes.len() - body) as u32;
@@ -1031,9 +1076,50 @@ fn event_message(event: &Event) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
-/// Encodes the values that a new session gets. One that the message cannot hold
+/// Encodes what the page states about an event. The host adds the number of the
+/// delivery, because it numbers the deliveries to this core itself.
+fn stated(page: &Provenance) -> Result<Vec<u8>> {
+    let handle = |bytes: &[u8]| <[u8; 32]>::try_from(bytes).ok();
+    let control = page.control.as_ref().and_then(|control| {
+        // A press on a control inside more patterns than that says nothing
+        // about its place.
+        if control.path.len() > place::MAX_PATH {
+            return None;
+        }
+        let steps = control.path.iter().map(|step| place::Step {
+            template: step.template.0,
+            row: *step.row.as_bytes(),
+            slot: step.slot,
+        });
+        Some(statement::Control {
+            sub_id: control.subscription,
+            node: control.node,
+            at: place::Occurrence {
+                space: handle(&control.space)?,
+                instance: handle(&control.instance)?,
+                path: steps.collect(),
+                plan: control.plan.0,
+                template: control.template.0,
+                row: control.row.map(|row| *row.as_bytes()),
+                mount: control.mount,
+            },
+        })
+    });
+    statement::Statement {
+        delivery: None,
+        control,
+        provenance: statement::Provenance {
+            trigger: page.trigger.clone(),
+            arguments: page.arguments.clone(),
+            fields: page.fields.clone(),
+        },
+    }
+    .encode()
+}
+
+/// Selects the values that a subscription gets. One that the message cannot hold
 /// stays in this tab alone.
-fn resumed_values(values: SessionFields) -> Result<Vec<u8>> {
+fn resumed_values(values: SessionFields) -> Result<SessionFields> {
     let encode = |values: &SessionFields| session_values(values, &Default::default());
     let mut room = MAX_SESSION_VALUES;
     let mut kept = SessionFields::new();
@@ -1047,7 +1133,35 @@ fn resumed_values(values: SessionFields) -> Result<Vec<u8>> {
             kept.insert(slot, value);
         }
     }
-    encode(&kept)
+    Ok(kept)
+}
+
+/// Encodes the values of a tab that an event carries. The lists follow the
+/// fields.
+fn tab_values(values: &TabValues, causes: &Causes) -> Result<Vec<u8>> {
+    let fields = session_values(&values.fields, causes)?;
+    if values.lists.is_empty() {
+        return Ok(fields);
+    }
+    let mut output = Writer::payload();
+    if fields.is_empty() {
+        output.u32(0)?;
+    }
+    output.bytes(&fields)?;
+    count(&mut output, values.lists.len())?;
+    for (relation, rows) in &values.lists {
+        output.u32(relation.0)?;
+        count(&mut output, rows.len())?;
+        for row in rows {
+            output.bytes(row.id.as_bytes())?;
+            count(&mut output, row.fields.len())?;
+            for (field, value) in &row.fields {
+                output.u32(field.0)?;
+                encode_value(&mut output, &value.value, 0, causes, true)?;
+            }
+        }
+    }
+    Ok(output.finish())
 }
 
 fn session_values(values: &SessionFields, causes: &Causes) -> Result<Vec<u8>> {
@@ -1236,6 +1350,11 @@ fn reason(write: &mut Writer, reason: UnavailableReason) -> Result<()> {
     })
 }
 
+fn optional_reason(write: &mut Writer, value: Option<UnavailableReason>) -> Result<()> {
+    write.byte(u8::from(value.is_some()))?;
+    value.map_or(Ok(()), |value| reason(write, value))
+}
+
 /// Reads a subscription parameter vector using the same literals as a first image.
 pub fn view_parameters(bytes: &[u8]) -> Option<Vec<Literal>> {
     if bytes.is_empty() {
@@ -1296,8 +1415,6 @@ impl NewRows {
         self.missed.get()
     }
 }
-
-type SessionValues = BTreeMap<(commonfabric_core_exec::RowKey, FieldId), Datum>;
 
 /// Without `NewRows`, a row that a waiting event creates has a zero identifier.
 struct Inputs<'a>(Option<&'a NewRows>, bool);
@@ -1402,6 +1519,42 @@ impl Inputs<'_> {
         })?;
         Ok(Value::Record(fields))
     }
+
+    fn tab_values(
+        &self,
+        read: &mut Reader,
+        label: &commonfabric_core_kernel::TimedLabel,
+    ) -> Result<TabValues> {
+        let datum = |read: &mut Reader| {
+            let field = FieldId(read.u32()?);
+            let tag = read.byte()?;
+            let value = self.input_value(read, 0, tag, label)?;
+            Ok((field, Datum::new(value, label.clone())))
+        };
+        let mut fields = SessionFields::new();
+        for _ in 0..read.count(MAX_ITEMS, 42)? {
+            let tag = read.byte()?;
+            let row = self.row(read, tag)?;
+            let (field, value) = datum(read)?;
+            if fields.insert((row, field), value).is_some() {
+                return Err(Error::Encoding);
+            }
+        }
+        let mut lists = TabLists::new();
+        if !read.remaining().is_empty() {
+            lists = table(read, 8, |read| {
+                let relation = RelationId(read.u32()?);
+                let rows = entries(read, 36, |read| {
+                    Ok(TabRow {
+                        id: id_from_bytes(&read.fixed()?),
+                        fields: table(read, 5, datum)?,
+                    })
+                })?;
+                Ok((relation, rows))
+            })?;
+        }
+        Ok(TabValues { fields, lists })
+    }
 }
 
 impl Core {
@@ -1477,33 +1630,32 @@ impl Core {
         Some(write.finish())
     }
 
-    /// Decodes exactly one value per session field with the host-supplied label.
+    /// Decodes the tab's fields and lists that an event carries, with the
+    /// host-supplied label. Each field and each list occurs once.
+    pub fn tab_values(
+        bytes: &[u8],
+        label: &commonfabric_core_kernel::TimedLabel,
+        created: &NewRows,
+    ) -> Option<TabValues> {
+        if bytes.is_empty() {
+            return Some(TabValues::default());
+        }
+        let mut read = Reader::payload(bytes);
+        let values = Inputs(Some(created), false)
+            .tab_values(&mut read, label)
+            .ok()?;
+        read.finish().ok()?;
+        Some(values)
+    }
+
+    /// As `tab_values`, for a message that has no lists.
     pub fn session_inputs(
         bytes: &[u8],
         label: &commonfabric_core_kernel::TimedLabel,
         created: &NewRows,
-    ) -> Option<SessionValues> {
-        let mut fields = BTreeMap::new();
-        if bytes.is_empty() {
-            return Some(fields);
-        }
-        let mut read = Reader::payload(bytes);
-        let inputs = Inputs(Some(created), false);
-        for _ in 0..read.count(MAX_ITEMS, 42).ok()? {
-            let tag = read.byte().ok()?;
-            let row = inputs.row(&mut read, tag).ok()?;
-            let field = FieldId(read.u32().ok()?);
-            let tag = read.byte().ok()?;
-            let value = inputs.input_value(&mut read, 0, tag, label).ok()?;
-            if fields
-                .insert((row, field), Datum::new(value, label.clone()))
-                .is_some()
-            {
-                return None;
-            }
-        }
-        read.finish().ok()?;
-        Some(fields)
+    ) -> Option<SessionFields> {
+        let values = Self::tab_values(bytes, label, created)?;
+        values.lists.is_empty().then_some(values.fields)
     }
 }
 
@@ -1627,11 +1779,11 @@ mod tests {
 
     /// Returns a page that has just refused more plans than it can hold.
     fn overfull() -> Core {
-        let plan = |i: u8| PlanBytes {
-            hash: PlanHash([i; 32]),
+        let plan = |i: u16| PlanBytes {
+            hash: PlanHash(i.to_le_bytes().repeat(16).try_into().unwrap()),
             bytes: vec![],
         };
-        let (core, refused) = opened(PlanHash([0; 32]), (0..33).map(plan).collect());
+        let (core, refused) = opened(PlanHash([0; 32]), (0..257).map(plan).collect());
         assert_eq!(refused, Some(Refusal::Limit));
         core
     }
@@ -1667,7 +1819,7 @@ mod tests {
         let mut core = overfull();
         assert_eq!(
             core.page_reply(Err(Error::Limit)),
-            Writer::error("limit_exceeded", "plans 32")
+            Writer::error("limit_exceeded", "plans 256")
         );
         assert_eq!(core.page_reply(Err(Error::Limit)), Error::Limit.reply());
     }
@@ -1678,6 +1830,25 @@ mod tests {
             let mut core = overfull();
             assert_eq!(call(&mut core, &[]), Error::Version.reply());
             assert_eq!(core.page_reply(Err(Error::Limit)), Error::Limit.reply());
+        }
+    }
+
+    #[test]
+    fn the_next_frame_replaces_a_first_drawing_only_if_the_core_renders_another() {
+        let nothing = [0; 8];
+        let unmount = [0, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 0, 0];
+        let time = [b"CRAB\x01".as_slice(), &0f64.to_le_bytes()].concat();
+        let cases: [(&[u8], &[u8]); 3] =
+            [(&nothing, &nothing), (&[0; 9], &unmount), (&[], &unmount)];
+        for (drawn, frame) in cases {
+            // A core without views renders nothing.
+            let mut core = Core::default();
+            core.take_over(drawn, 0.).unwrap();
+            for expected in [frame, &nothing] {
+                let reply = core.tick(&time);
+                let payload = reply.strip_prefix(b"CRAB\x01\x00").unwrap();
+                assert!(payload.starts_with(expected), "{payload:?}");
+            }
         }
     }
 
@@ -1726,14 +1897,18 @@ mod tests {
             owning_row: None,
             arguments: PlanTable::new(),
             dependencies: vec![vec![0xdd]],
+            provenance: Default::default(),
         })
         .unwrap();
         let mut expected = vec![
-            0x43, 0x52, 0x41, 0x42, 1, 3, 91, 0, 0, 0, 1, 0, 0, 0, 0xaa, 1, 0, 0, 0, 0xbb, 1, 0, 0,
-            0, 0xcc, 9, 0, 0, 0, 0, 0, 0, 0, 0, 0xe0, 0x5e, 0x40, 0, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-            0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 0xdd, 0, 1, 0, 0, 0, 1, 32, 0, 0, 0,
+            0x43, 0x52, 0x41, 0x42, 1, 3, 121, 0, 0, 0, 1, 0, 0, 0, 0xaa, 1, 0, 0, 0, 0xbb, 1, 0,
+            0, 0, 0xcc, 9, 0, 0, 0, 0, 0, 0, 0, 0, 0xe0, 0x5e, 0x40, 0, 4, 0, 0, 0, 0, 0, 0, 0, 0,
+            0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 0xdd, 0, 2, 0, 0, 0, 1, 32, 0, 0, 0,
         ];
         expected.extend([0x12; 32]);
+        // Nothing is known about the control or the values.
+        expected.extend([12, 25, 0, 0, 0]);
+        expected.extend([0; 25]);
         assert_eq!(bytes, expected);
     }
 
@@ -1848,6 +2023,7 @@ mod tests {
             owning_row: Some(provisional),
             arguments: [(0, nested)].into(),
             dependencies: vec![vec![0x44]],
+            provenance: Default::default(),
         };
         let bytes = event_message(&event).unwrap();
         assert_eq!(bytes, event_message(&event).unwrap());
@@ -1863,6 +2039,55 @@ mod tests {
                 .count(),
             2
         );
+    }
+
+    #[test]
+    fn the_lists_of_a_tab_follow_its_fields_in_an_event() {
+        use commonfabric_core_exec::RowKey;
+        let label = commonfabric_core_kernel::LabelDictionary::new().public();
+        let row = |id: u8, fields: &[(u32, i64)]| TabRow {
+            id: id_from_bytes(&[id; 32]),
+            fields: fields
+                .iter()
+                .map(|&(field, n)| (FieldId(field), Datum::new(Value::Int(n), label.clone())))
+                .collect(),
+        };
+        let own = RowKey {
+            relation: RelationId(3),
+            id: id_from_bytes(&[8; 32]),
+        };
+        let fields = SessionFields::from([(
+            (own, FieldId(1)),
+            Datum::new(Value::Bool(true), label.clone()),
+        )]);
+        let lists = TabLists::from([
+            (RelationId(4), vec![]),
+            (
+                RelationId(5),
+                vec![row(2, &[(0, 7), (6, 8)]), row(1, &[(0, 9)])],
+            ),
+        ]);
+        let decode = |bytes: &[u8]| Core::tab_values(bytes, &label, &NewRows::default());
+        for fields in [SessionFields::new(), fields] {
+            let without = TabValues {
+                fields: fields.clone(),
+                lists: TabLists::new(),
+            };
+            let bytes = tab_values(&without, &Causes::new()).unwrap();
+            assert_eq!(bytes, session_values(&fields, &Causes::new()).unwrap());
+            assert_eq!(decode(&bytes), Some(without));
+
+            let values = TabValues {
+                fields,
+                lists: lists.clone(),
+            };
+            let bytes = tab_values(&values, &Causes::new()).unwrap();
+            assert_eq!(decode(&bytes), Some(values));
+            assert_eq!(decode(&bytes[..bytes.len() - 1]), None);
+            // A message that can have no list refuses one.
+            let session = Core::session_inputs(&bytes, &label, &NewRows::default());
+            assert_eq!(session, None);
+        }
     }
 
     #[test]

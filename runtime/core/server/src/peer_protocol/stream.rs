@@ -571,13 +571,16 @@ impl Stream {
             .map_err(|_| ended(EndReason::Closing))?;
         match result {
             Ok(Some(result)) => Ok(result),
-            refused => {
-                if let Err(error) = refused {
-                    crate::auth::log_error("Cannot read a space for a peer", error);
-                }
+            Ok(None) => {
                 // Evidence revoked during the turn also reads as no access.
                 self.guard.check()?;
                 Err(REFUSED)
+            }
+            // The reader keeps what it has and asks again (XSPACE-1).
+            Err(error) => {
+                crate::auth::log_error("Cannot read a space for a peer", error);
+                self.guard.check()?;
+                Err(ended(EndReason::Closing))
             }
         }
     }

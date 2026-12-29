@@ -224,7 +224,7 @@ pub enum EndReason {
     Moving,
     /// The space is closed and has to be woken.
     Parking,
-    /// The source server is stopping.
+    /// The source server is stopping, or cannot read the space now.
     Closing,
     /// The viewer's evidence expired or was revoked.
     EvidenceExpired,

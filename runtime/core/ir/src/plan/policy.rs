@@ -401,8 +401,17 @@ impl ExecutablePlan {
             .filter(move |atom| atom.binds(handler))
     }
 
-    /// Adds bound field writers to the routing index. Export-only verbs use
-    /// their deployment's named review route.
+    /// Whether the verb or a field it can write requires a reviewed press.
+    pub fn needs_gesture(&self, verb: &ExportVerb) -> bool {
+        let caller = verb.caller_requirements;
+        self.interface.reviewed_writers.contains(&verb.handler)
+            || self.interface.trusted_actions.contains_key(&verb.handler)
+            || caller.is_some_and(|id| self.policies[&id].condition(atom_kind::UI_ACTION).is_some())
+            || self.field_actions(verb.handler).next().is_some()
+    }
+
+    /// Adds bound field writers to the routing index. An export alone
+    /// supplies no evidence of a press.
     pub fn bound_field_writers(&self) -> impl Iterator<Item = HandlerId> {
         let named = self
             .policies

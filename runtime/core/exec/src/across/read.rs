@@ -242,7 +242,6 @@ impl Binding<'_> {
             read.role = crate::space_instance::role(
                 space.store().members(),
                 crate::space_instance::PrincipalId(principal),
-                true,
             );
             if read.role.is_some_and(|r| r.can_read()) {
                 read.members =
@@ -295,7 +294,6 @@ impl Binding<'_> {
                 || !crate::space_instance::role(
                     store.members(),
                     crate::space_instance::PrincipalId(principal),
-                    false,
                 )
                 .is_some_and(|role| role.can_read())
                 || store

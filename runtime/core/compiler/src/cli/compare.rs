@@ -12,7 +12,7 @@ use commonfabric_core_verify::{
     InstalledPlan,
     upgrade::{
         LockScope, LockSnapshot,
-        compare::{Difference, Kind, differences, identifiers},
+        compare::{Difference, differences, identifiers, unpaired},
     },
 };
 use serde::Deserialize;
@@ -102,13 +102,7 @@ pub fn run(before: &Path, after: &Path) -> Result<()> {
         }));
     };
     // The two compilers may divide a pattern into other linked plans.
-    let unmatched = || {
-        BTreeSet::from([Difference {
-            kind: Kind::Unpaired,
-            part: "linked plan",
-            at: None,
-        }])
-    };
+    let unmatched = || BTreeSet::from([unpaired(None)]);
     report(None, identifiers(&old, &new));
 
     let mut later = BTreeMap::new();

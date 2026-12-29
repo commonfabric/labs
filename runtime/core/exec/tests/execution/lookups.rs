@@ -688,6 +688,36 @@ fn a_lookup_has_the_label_of_the_value_it_looks_up() {
     }
 }
 
+/// The key lies in a record of the event. Reading it there makes only the key private,
+/// not what the handler does next. In a column that can hold `null`, the key also lies
+/// in a union (LABEL-117).
+#[test]
+fn a_lookup_has_the_label_of_a_key_that_the_event_holds() {
+    for column in ["name", "note"] {
+        let handler =
+            format!("({{ key }}, s) => s.tasks.filter((t) => t.{column} === key.name).length");
+        let mut lookup = Lookup::new("{ name: string }", &handler, 8);
+        let label = Label {
+            confidentiality: vec![vec![Atom::User("alice".into())]],
+            ..Default::default()
+        };
+        let secret = lookup.labels.intern(label).unwrap();
+        for label in [lookup.labels.public(), secret] {
+            for (id, count) in [(FOUND, 1), (99, 0)] {
+                let name = Datum::new(text("t", id), label.clone());
+                let key = Value::Record([(0, name)].into());
+                let run = lookup.run(key.clone());
+                assert!(!run.observations.ranges.is_empty(), "{column}");
+                let found = run.result.unwrap();
+                assert_eq!(*found.value, Value::Number(Number::new(count.into())));
+                assert_eq!(found.label, label, "{column}, {count} rows");
+                let expected = lookup.expected(key).result.unwrap();
+                assert_eq!(oracle_value(&found), expected, "{column}, {count} rows");
+            }
+        }
+    }
+}
+
 /// Which rows match is as private as what was pushed into the list that they
 /// are compared with. The number of its elements stays public (LABEL-117).
 #[test]
@@ -754,12 +784,17 @@ fn a_private_list_decides_whether_a_value_is_too_deep() {
             nested("key.list", 31)
         ),
         format!(
+            "const own = [key.list]; const kept = [own]; own.pop();
+            {} const all = [a29]; all.push(a29); return all.length;",
+            nested("kept", 29)
+        ),
+        format!(
             "const none: string[] = []; const own = [none, key.list]; own.pop();
             {} const all = [a30]; all.push(a30); return all.length;",
             nested("own", 30)
         ),
     ];
-    for body in bodies {
+    for (body, private_list) in bodies.into_iter().zip([false, false, true]) {
         let handler = format!("({{ key }}, s) => {{ {body} }}");
         let mut lookup = Lookup::new("{ list: string[] }", &handler, 0);
         let label = Label {
@@ -770,7 +805,12 @@ fn a_private_list_decides_whether_a_value_is_too_deep() {
         for (texts, fits) in [(vec![], true), (vec![text("t", 0)], false)] {
             let list = texts.into_iter();
             let list = list.map(|text| Datum::new(text, secret.clone())).collect();
-            let list = Datum::new(Value::Array(list), secret.clone());
+            let label = if private_list {
+                secret.clone()
+            } else {
+                lookup.labels.public()
+            };
+            let list = Datum::new(Value::Array(list), label);
             let sent = Value::Record([(0, list)].into());
             let run = lookup.run(sent.clone());
             let expected = lookup.expected(sent);
@@ -807,5 +847,31 @@ fn a_lookup_reads_its_value_first_and_fails_when_that_row_is_gone() {
         let key = key(&lookup, "person");
         assert!(lookup.run(key.clone()).result.is_err(), "{test}");
         assert!(lookup.expected(key).result.is_err(), "{test}");
+    }
+}
+
+/// A reference can outlive its row. A list holds the rows that are there, so such a
+/// reference is in no list, whether the handler looks up the row or reads the list.
+#[test]
+fn a_reference_to_a_missing_row_is_in_no_list() {
+    for (test, looked_up) in [
+        ("s.tasks.includes(row)", true),
+        ("s.tasks.some((t) => t === row)", true),
+        ("s.tasks.find((t) => t === row) !== undefined", true),
+        ("s.tasks.findLast((t) => t === row) !== undefined", true),
+        ("s.tasks.filter((t) => t === row).length === 1", false),
+    ] {
+        let handler = format!("({{ key: row }}, s) => row !== undefined && {test}");
+        let mut lookup = Lookup::new("Task | undefined", &handler, 8);
+        let code = format!("{:?}", lookup.plan.functions);
+        assert_eq!(code.contains("RowResolve"), looked_up, "{test}");
+        for (id, present) in [(FOUND, true), (99, false)] {
+            let row = Datum::new(lookup.reference("tasks", id), lookup.labels.public());
+            let key = Value::Some(row);
+            let found = lookup.run(key.clone()).result.unwrap();
+            assert_eq!(*found.value, Value::Bool(present), "{test}, row {id}");
+            let expected = lookup.expected(key).result.unwrap();
+            assert_eq!(oracle_value(&found), expected, "{test}, row {id}");
+        }
     }
 }

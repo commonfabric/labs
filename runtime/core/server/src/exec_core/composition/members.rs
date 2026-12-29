@@ -86,6 +86,13 @@ impl SpaceAccess {
         (for_person || role.is_some_and(Role::can_read)).then_some(Self { role })
     }
 
+    /// Limits the displayed role after establishing access to the space.
+    pub(crate) fn with_role(self, role: Option<Role>) -> Self {
+        Self {
+            role: self.role.min(role),
+        }
+    }
+
     /// The role that a pattern shows its reader. Reading for a person gives none.
     pub fn role(self) -> Option<Role> {
         self.role
@@ -110,6 +117,11 @@ pub struct ReferenceSite {
 }
 
 impl ReferenceSite {
+    /// Whether a later read can ask the provider.
+    pub(crate) fn asks(&self, reader: &VerifiedPlan) -> bool {
+        self.methods(reader).next().is_some() || self.windows(reader).next().is_some()
+    }
+
     pub(crate) fn windows<'a>(
         &'a self,
         reader: &'a VerifiedPlan<'_>,
@@ -1060,7 +1072,7 @@ impl Frame {
 /// Whether a reader finds an export unavailable. `value` is absent if the
 /// reader may not read it. The computation of a value that the reader may read
 /// could have failed or not, so either answer has the label of the value.
-fn unavailable(
+pub(crate) fn unavailable(
     value: Option<&Datum>,
     label: &TimedLabel,
     labels: &mut LabelDictionary,

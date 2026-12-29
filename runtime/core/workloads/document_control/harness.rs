@@ -27,6 +27,7 @@ mod boards;
 mod collection;
 #[path = "../home/house.rs"]
 mod house;
+mod labels;
 mod many;
 #[path = "../fabrichat/room.rs"]
 mod room;
@@ -37,10 +38,11 @@ pub fn run(name: &str, samples: usize) {
         "fabrichat" => room::run(samples),
         "home" => house::run(samples),
         "mixed" => collection::run(samples),
+        "labels" => labels::run(samples),
         "many" => many::run(samples),
         "server" => server::run(samples),
         "document_control" => boards::run(samples),
-        _ => panic!("Expected fabrichat, home, mixed, document_control, many or server"),
+        _ => panic!("Expected fabrichat, home, mixed, document_control, labels, many or server"),
     }
 }
 

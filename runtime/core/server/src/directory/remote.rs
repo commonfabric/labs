@@ -183,15 +183,15 @@ impl ExportImage {
             && !self.audience.confidentiality.iter().any(Vec::is_empty)
     }
 
-    /// Projects the exports into the reader's world, under the checks that
-    /// a local provider's exports pass.
+    /// Projects the exports of an instance of `space` into the reader's world, under
+    /// the checks that a local provider's exports pass.
     pub(super) fn project(
         &self,
         peer: &Peer,
         reader: &VerifiedPlan,
         world: &mut World,
         session: &Session,
-        (handle, interface, known): (Id, InterfaceId, &mut TimedLabel),
+        (space, handle, interface, known): (SpaceId, Id, InterfaceId, &mut TimedLabel),
         labels: &mut LabelDictionary,
     ) -> Option<crate::HostResult<()>> {
         if !peer.active() || peer.verified.live(crate::lifecycle::now()).is_err() {
@@ -229,9 +229,12 @@ impl ExportImage {
                     return Ok(Err(Unreadable::Syncing(labels.public())));
                 }
                 let value = self.export(&plan, name, ty, shape, labels);
-                let export = value.map(|value| Exported {
-                    value,
-                    plain: false,
+                let export = value.map(|mut value| {
+                    member::rename(&mut value, &space);
+                    Exported {
+                        value,
+                        plain: false,
+                    }
                 });
                 Ok(export.ok_or(Unreadable::Refused(labels.public())))
             },
@@ -371,35 +374,49 @@ impl Arrivals {
 /// The immutable source of one space's rows in an evaluation.
 #[derive(Clone)]
 pub(super) enum SourceCut {
-    Local(Weak<crate::exec_core::PublishedSpaceHead>),
+    /// A head of a space on this server, and its position in the shared rows,
+    /// which is still known after the writer has retired the head.
+    Local(Weak<crate::exec_core::PublishedSpaceHead>, u64),
     Remote(Weak<ExportImage>),
 }
 
 impl SourceCut {
+    pub fn local(head: &Arc<crate::exec_core::PublishedSpaceHead>) -> Self {
+        Self::Local(Arc::downgrade(head), head.root.positions().space_position)
+    }
+
+    /// The position in the shared rows of a space on this server.
+    pub fn space_position(&self) -> Option<u64> {
+        match self {
+            Self::Local(_, position) => Some(*position),
+            Self::Remote(_) => None,
+        }
+    }
+
     /// Whether both name one cut, given that their positions agree. A local
     /// writer can publish two heads at one position. An image names its cut
     /// by the position alone.
     pub fn same(&self, other: &Self) -> bool {
         match (self, other) {
-            (Self::Local(a), Self::Local(b)) => a.ptr_eq(b),
+            (Self::Local(a, _), Self::Local(b, _)) => a.ptr_eq(b),
             _ => true,
         }
     }
 
     pub fn is_head(&self, head: &Arc<crate::exec_core::PublishedSpaceHead>) -> bool {
-        matches!(self, Self::Local(old) if old.ptr_eq(&Arc::downgrade(head)))
+        matches!(self, Self::Local(old, _) if old.ptr_eq(&Arc::downgrade(head)))
     }
 
     pub fn image(&self) -> Option<&Weak<ExportImage>> {
         match self {
-            Self::Local(_) => None,
+            Self::Local(..) => None,
             Self::Remote(image) => Some(image),
         }
     }
 
     pub fn head(&self) -> Option<Arc<crate::exec_core::PublishedSpaceHead>> {
         match self {
-            Self::Local(head) => head.upgrade(),
+            Self::Local(head, _) => head.upgrade(),
             Self::Remote(_) => None,
         }
     }
@@ -648,7 +665,7 @@ impl Shared {
     }
 
     /// Whether `id` can only be read through the remote view.
-    pub(super) fn elsewhere(&self, id: SpaceId) -> bool {
+    pub(crate) fn elsewhere(&self, id: SpaceId) -> bool {
         self.remote.connected() && self.unserved(id)
     }
 
@@ -715,7 +732,7 @@ impl Shared {
             // A wish reads its viewer's home only in place.
             return peers.iter().any(|peer| !peer.uses_home(space));
         }
-        let Ok(turn) = self.turn(space).await else {
+        let Ok(mut turn) = self.turn(space).await else {
             return false;
         };
         if !peers.iter().any(|peer| peer.uses_home(space)) {
@@ -724,7 +741,7 @@ impl Shared {
         let directory = self.clone();
         let opened = tokio::task::spawn_blocking(move || {
             directory
-                .publish_loaded(turn)
+                .publish_loaded(&mut turn)
                 .map_err(|error| error.to_string())
         });
         match opened.await {

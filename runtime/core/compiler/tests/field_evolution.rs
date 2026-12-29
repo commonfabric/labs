@@ -9,8 +9,8 @@ use commonfabric_core_compiler::{
     CompileRequest, CompileResponse, Limits, LockMode, PlanLock, compile_in_process, lock::Edits,
 };
 use commonfabric_core_ir::plan::{
-    ExecutablePlan, FieldId, LabelExpr, PolicyClause, PolicyId, RelationId, TemplateNode,
-    atom_kind, decode_executable, executable_hash,
+    ExecutablePlan, ExportOutput, FieldId, LabelExpr, LineageId, PolicyClause, PolicyId,
+    RelationId, TemplateNode, Text, atom_kind, decode_executable, executable_hash,
 };
 use commonfabric_core_verify::{PlanSchema, upgrade::*, verify_plan};
 
@@ -74,6 +74,10 @@ fn version_with(
 }
 
 fn upgrade(a: &Version, b: &Version) -> UpgradePlan {
+    check(a, b).unwrap()
+}
+
+fn check(a: &Version, b: &Version) -> Result<UpgradePlan, UpgradeRejection> {
     b.lock.check_extends(&a.lock).unwrap();
     let current = verify_plan(&a.plan).unwrap();
     let candidate = verify_plan(&b.plan).unwrap();
@@ -81,7 +85,7 @@ fn upgrade(a: &Version, b: &Version) -> UpgradePlan {
         current: &a.lock.upgrade_snapshot().unwrap(),
         candidate: &b.lock.upgrade_snapshot().unwrap(),
     };
-    verify_upgrade(&UpgradeCheckInput::new(&current, &candidate, locks)).unwrap()
+    verify_upgrade(&UpgradeCheckInput::new(&current, &candidate, locks))
 }
 
 #[test]
@@ -273,7 +277,7 @@ fn three_versions_keep_the_renamed_field_then_retire_another_and_tighten_confide
             },
         ]
     );
-    assert_eq!(second.changes[1].row_work(), RowWork::RewriteRowHeaders);
+    assert_eq!(second.changes[1].row_work(), RowWork::NoRowRewrite);
     assert_eq!(first.kept_sites, second.kept_sites);
     assert!(second.retired_sites.is_empty() && second.added_sites.is_empty());
 }
@@ -812,6 +816,102 @@ fn an_earlier_lock_keeps_the_policy_name_of_an_output_beside_a_public_field() {
     assert_eq!(replayed.plan, current.plan);
 }
 
+/// XSPACE-37. An instance that reads the output `list` of the first version
+/// stays bound to the second one if the order or the numbers of the plan
+/// change, and not if the rows get their identity in another way.
+#[test]
+fn an_upgrade_keeps_the_row_identity_of_a_list_that_another_instance_reads() {
+    let source = |before: &str, list: &str| {
+        format!(
+            r#"
+import {{pattern,type PatternState,type Default}} from '@commonfabric/pattern-language';
+type Item = {{title:string; kind:string; at:number}};
+export const List = pattern((s:PatternState<{{items:Default<Item[],[]>; more:Default<Item[],[]>}}>)=>({{
+    {before} list:{list}
+}}));
+"#
+        )
+    };
+    let keeps = |old: &str, new: &str| {
+        let before = version(old, LockMode::Init, None);
+        let after = version(new, LockMode::Update, Some(&before.lock));
+        let bound = verify_plan(&before.plan).unwrap();
+        let next = verify_plan(&after.plan).unwrap();
+        let columns = |(id, output): (&_, &ExportOutput)| {
+            let named = output.name.current == Text::from("list");
+            named.then(|| (*id, output.fields.keys().copied().collect()))
+        };
+        let outputs = before.plan.interface.outputs.iter();
+        let views: BTreeMap<_, _> = outputs.filter_map(columns).collect();
+        assert_eq!(views.len(), 1);
+        let contract = ConsumerContract {
+            consumer: LineageId([9; 32]),
+            bound: &bound,
+            verbs: Default::default(),
+            views,
+            read: Default::default(),
+            queries: Default::default(),
+        };
+        assert!(contract.accepts(&bound));
+        contract.accepts(&next)
+    };
+    // Each of these moves the numbers of types, constants or functions.
+    let edits = [
+        "",
+        "about:'seven',",
+        "count:s.items.filter(i=>i.at>41).length,",
+        "kinds:[...new Set(s.items.map(i=>i.kind))],",
+        "ats:s.items.filter(i=>i.at>41).map(i=>({at:i.at,n:7})),",
+    ];
+    let titles = "s.items.map(i=>i.title)";
+    let sorted = "s.items.toSorted((a,b)=>(a.at>5?0:1)-(b.at>5?0:1)).map(i=>i.title)";
+    let window = "s.items.map(r=>({at:r.at,title:r.title})).toSorted((a,b)=>b.at-a.at).slice(0,3)";
+    let distinct = "[...new Set(s.items.map(i=>i.title))]";
+    let ordered = "[...new Set(s.items.map(i=>i.title))].toSorted((a,b)=>a<b?-1:1)";
+    let both = "[...s.items,...s.more].map(i=>i.title)";
+    let some = "s.items.filter(i=>i.kind==='x').map(i=>i.title)";
+    // Its columns do not depend on the key.
+    let newest = "[...new Set(s.items.map(i=>i.kind))]
+        .map(k=>s.items.filter(i=>i.kind===k).toSorted((a,b)=>b.at-a.at)[0])";
+    let mut wrong = vec![];
+    for (old, new, expected) in [
+        (titles, titles.to_owned(), true),
+        // The label of a title names the stored field that it comes from.
+        (titles, titles.replace("items", "more"), false),
+        (titles, both.to_owned(), false),
+        (
+            both,
+            both.replace("s.items", "s.items.toSorted((a,b)=>b.at-a.at)"),
+            true,
+        ),
+        (titles, sorted.to_owned(), true),
+        (sorted, sorted.replace("at>5", "at>9"), true),
+        (sorted, titles.to_owned(), true),
+        (window, window.to_owned(), true),
+        (window, window.replace("b.at-a.at", "a.at-b.at"), true),
+        (distinct, ordered.to_owned(), true),
+        (ordered, ordered.replace("a<b", "a>b"), true),
+        (ordered, ordered.replace("i.title", "i.kind"), true),
+        (titles, distinct.to_owned(), false),
+        (distinct, titles.to_owned(), false),
+        (distinct, distinct.replace("i.title", "i.at"), false),
+        // Only the identity of the rows differs in the rest.
+        (some, both.to_owned(), true),
+        (both, some.to_owned(), true),
+        (both, distinct.to_owned(), false),
+        (distinct, both.to_owned(), false),
+        (newest, newest.replace("i.kind", "i.title"), true),
+        (newest, newest.replace("i.kind", "i.at"), false),
+    ] {
+        for before in edits {
+            if keeps(&source("", old), &source(before, &new)) != expected {
+                wrong.push((expected, old, before, new.clone()));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
 /// A known exception to LIFE-2 and not the wanted result. Only a lock from an
 /// earlier compiler holds the shorter name for the output.
 #[test]
@@ -854,4 +954,32 @@ fn a_public_field_that_becomes_private_takes_the_policy_name_of_an_earlier_outpu
         ),
         "{changes:?}"
     );
+}
+
+#[test]
+fn an_installed_page_can_start_to_wish_for_a_list_of_records() {
+    let source = |field: &str| {
+        format!(
+            r#"
+import {{pattern,type Default,type PatternState,type Wish}} from '@commonfabric/pattern-language';
+interface Tag {{text:string}}
+export const Page = pattern((s:PatternState<{{note:Default<string,"">;{field}}}>)=>({{note:s.note}}));
+"#
+        )
+    };
+    let first = version(&source(""), LockMode::Init, None);
+    for wish in [
+        r#"tags:Wish<Tag[],"space","tags">"#,
+        r#"tags?:Wish<Tag[],"space","tags">"#,
+        r#"tags:Wish<{text:string;size:number}[],"space","tags">"#,
+    ] {
+        let next = version(&source(wish), LockMode::Update, Some(&first.lock));
+        upgrade(&first, &next);
+    }
+    // A value that the page stores still needs a default.
+    let given = version(&source("tags:string"), LockMode::Update, Some(&first.lock));
+    assert!(matches!(
+        check(&first, &given),
+        Err(UpgradeRejection::MissingDefault(_))
+    ));
 }

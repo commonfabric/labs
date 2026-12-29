@@ -1211,11 +1211,20 @@ export const Threads=pattern((s:PatternState<State>)=>({
 
 /// Lets the second person read `space` for the first.
 pub(super) fn read_grant(space: u8, restricted: bool) -> Vec<u8> {
-    read_grant_to(2, &[space], restricted)
+    read_grant_for(&[space], restricted)
+}
+
+/// Lets the second person read `spaces` for the first.
+pub(super) fn read_grant_for(spaces: &[u8], restricted: bool) -> Vec<u8> {
+    read_grant_to(2, spaces, restricted.then(Vec::new))
 }
 
 /// Lets `reader` read `spaces` for the first person.
-pub(super) fn read_grant_to(reader: u8, spaces: &[u8], restricted: bool) -> Vec<u8> {
+pub(super) fn read_grant_to(
+    reader: u8,
+    spaces: &[u8],
+    reads: Option<Vec<commonfabric_core_identity::MlDsa65Did>>,
+) -> Vec<u8> {
     use commonfabric_core_identity::{Covered, ReadDelegation, ReadsFor};
     ReadDelegation::issue(
         &key(1),
@@ -1227,7 +1236,7 @@ pub(super) fn read_grant_to(reader: u8, spaces: &[u8], restricted: bool) -> Vec<
             role: Ceiling::Reader,
             further: false,
             verbs: Covered::Only(vec![]),
-            reads: restricted.then(Vec::new),
+            reads,
         },
         now() - 1000,
         Some(now() + 60000),
@@ -1459,11 +1468,12 @@ export const List=pattern((s:PatternState<State>)=>({seed:seed(s),edit:edit(s),c
                 .values()
                 .find(|v| v.name.current.index_key() == name.as_bytes())
                 .unwrap();
-            let seeks = commonfabric_core_exec::eval::indexed::handler_seeks(
+            let seeks = commonfabric_core_exec::eval::indexed::handler_reads(
                 &plan,
                 &plan.handlers[&verb.handler],
             )
-            .unwrap();
+            .unwrap()
+            .seeks;
             assert!(seeks.iter().any(|(r, _)| *r == relation.relation), "{name}");
         }
         let key = lock.fields[&number].active["key"];
