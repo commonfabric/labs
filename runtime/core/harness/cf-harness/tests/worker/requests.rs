@@ -64,7 +64,7 @@ impl Asked {
         home(root);
         installed::create(root, 4, &key(4), &HOME_ROOT.plan);
         let policy = CreationPolicy::default();
-        let serving = serve_work(root, queue, &[], policy).await;
+        let serving = serve_work(root, queue, policy).await;
         let mut owner = connect(root, serving.addr, 1, 1, &[]).await;
         let requests = address(serving.addr, queue, "requests");
         make_home(&mut owner).await;
@@ -85,7 +85,7 @@ impl Asked {
         assert!(store.write(|w| w.open_lease(id)).unwrap());
         drop(store);
         let policy = CreationPolicy::default();
-        let serving = serve_work(root, queue, &[], policy).await;
+        let serving = serve_work(root, queue, policy).await;
         Self {
             requests: address(serving.addr, queue, "requests"),
             serving,
@@ -105,7 +105,7 @@ impl Asked {
         store.execute_batch(sql).unwrap();
         drop(store);
         let policy = CreationPolicy::default();
-        let serving = serve_work(self.dir.path(), self.queue, &[], policy).await;
+        let serving = serve_work(self.dir.path(), self.queue, policy).await;
         Self {
             requests: address(serving.addr, self.queue, "requests"),
             serving,

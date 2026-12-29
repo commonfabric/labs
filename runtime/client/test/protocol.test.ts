@@ -185,6 +185,7 @@ describe("protocol", () => {
       "hops",
       "call-depth",
       "value-depth",
+      "daily-calls",
     ]);
     for (const limit of limits) {
       const message = {
@@ -203,13 +204,13 @@ describe("protocol", () => {
   it("validates observations even when it skips a future bound", async () => {
     const path = new URL("../../core/server/tests/limits.hex", import.meta.url);
     const vectors = (await Deno.readTextFile(path)).trim().split("\n");
-    expect(vectors.length).toBe(13);
+    expect(vectors.length).toBe(limits.length + 4);
     for (const [index, vector] of vectors.entries()) {
       const w = new FrameWriter("payload");
       w.blob(Uint8Array.fromHex(vector));
       const bytes = w.finish();
       const decode = () => readResponse(new FrameReader(bytes, "payload"));
-      if (index >= 11) {
+      if (index >= limits.length + 2) {
         expect(decode).toThrow();
         continue;
       }
@@ -219,7 +220,7 @@ describe("protocol", () => {
         generation: 1n,
         reason: { class: "budget" },
       };
-      if (index >= 9) {
+      if (index >= limits.length) {
         expect(reply).toEqual(bare);
         continue;
       }
