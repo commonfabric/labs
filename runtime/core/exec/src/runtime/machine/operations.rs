@@ -1307,6 +1307,7 @@ impl Machine<'_, '_, '_> {
                 if self.plan.functions[frame.function.0 as usize].kind != FunctionKind::Handler {
                     return Err(Failure::invalid_plan());
                 }
+                self.overlay.reads.time |= *value == ContextValue::Time;
                 if *value == ContextValue::Random {
                     self.random()?
                 } else {

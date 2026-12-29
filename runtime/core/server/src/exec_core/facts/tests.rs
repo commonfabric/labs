@@ -161,7 +161,7 @@ fn a_control_belongs_to_the_step_that_its_handler_needs() {
         ),
         (
             "<button onClick={stamp(s)}>Stamp</button>",
-            Step::Time,
+            Step::Predicted,
             Shown::Unread,
             false,
         ),
