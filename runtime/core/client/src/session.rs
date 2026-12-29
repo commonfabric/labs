@@ -544,6 +544,47 @@ impl Client {
         .map_err(ClientError::classify)
     }
 
+    /// Connects as [`Client::connect_with_config`] does, and goes on while the
+    /// deployment refuses the session for a reason that can pass by itself. It
+    /// waits longer before each attempt. It stops when the next attempt would
+    /// start later than the connection deadline of `config`. It does not go on
+    /// when no deployment answers, because the endpoint can be wrong.
+    pub async fn connect_waiting(
+        endpoint: &str,
+        credentials: Arc<Credentials>,
+        journal: Journal,
+        branch: Option<u64>,
+        config: ClientConfig,
+    ) -> Result<Self> {
+        let config = Arc::new(config);
+        let deadline = Instant::now() + config.connect_timeout;
+        let mut waits = Waits::default();
+        loop {
+            let attempt = Self::connect_inner(
+                endpoint,
+                credentials.clone(),
+                journal.clone(),
+                branch,
+                None,
+                config.clone(),
+                None,
+            );
+            let error = match attempt.await {
+                Ok(client) => return Ok(client),
+                Err(error) => error,
+            };
+            let end = Ended::of(&*error);
+            if !end.by_itself || !error.is::<Failure>() {
+                return Err(error);
+            }
+            waits.ended(end);
+            if waits.ready().is_none_or(|ready| ready >= deadline) {
+                return Err(error);
+            }
+            waits.pause().await;
+        }
+    }
+
     /// Leaves recovery to a caller that queries settlement before replay.
     pub fn manual_recovery(&mut self) {
         self.auto_reconnect = false;

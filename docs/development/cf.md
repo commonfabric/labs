@@ -85,7 +85,9 @@ deployment closed the session, for the `reason` the result names, and gives
 `retry_after_ms` for a restart. `unreachable` means that no connection to the
 deployment carried the request to an answer: it was refused, reset or timed
 out. When a call ends with either status, whether its event committed is
-unknown, and `cf outcome ID` finds out. If the deployment closes the session
+unknown, and `cf outcome ID` finds out. While the deployment refuses a new
+session as `unavailable`, `cf` waits and tries again, for at most a minute. If
+no deployment answers at the address, it ends at once. If the deployment closes the session
 with `restart` or `expired`, or the connection is lost, a write connects again
 and asks for the outcome before it sends the event again. It gives up after a
 minute. The status `uncertain` (exit 16) means that the deployment answered

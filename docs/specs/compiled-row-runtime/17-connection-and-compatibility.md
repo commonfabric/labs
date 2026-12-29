@@ -186,6 +186,12 @@ named features.
   server offers it. A new reason, class or kind of outcome is such an
   addition: a session that did not list its feature gets the known one that
   asks the same of the client.
+
+  A new reason of a refusal, a failed signed action, a save or a source reply
+  states its data in the message's list of fields, and never before that list.
+  These messages do not state the length of what comes before the list, so a
+  client that does not know the reason finds the list only if the reason brings
+  no data there.
 - **CONN-7.** A client lists the features it understands and the features
   it requires. The server refuses a session that requires a feature the
   server does not offer, and a session that does not list a feature the
@@ -627,8 +633,11 @@ pattern connects again by itself after a lost connection, `restart` and
 `unavailable`. Its own wait has the bounds above, but after a lost connection
 it makes the first attempt at once. Its random time is at most half of the
 wait, and is not held to a minute. Before it loads a newer build, it writes its
-events to storage, or tells the person which were not confirmed. The rest of
-CONN-27, and CONN-28, are not built.
+events to storage, or tells the person which were not confirmed. The native
+client connects again and waits as CONN-27 says, and does what CONN-28 says. For
+a session that ends during a request it goes on for at most a minute. A first
+connection goes on only after a refusal that can pass. The rest of CONN-27, and
+CONN-28 in the browser, are not built.
 
 ### Builds and assets
 

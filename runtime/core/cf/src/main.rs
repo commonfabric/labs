@@ -60,7 +60,8 @@ use std::{
 use clap::Parser;
 #[cfg(not(target_arch = "wasm32"))]
 use commonfabric_core_client::{
-    Address, Client, ClientError, Failure, Id, Read, Result, fixed, parse_lenient, random, usage,
+    Address, Client, ClientConfig, ClientError, Failure, Id, Read, Result, fixed, parse_lenient,
+    random, usage,
 };
 #[cfg(not(target_arch = "wasm32"))]
 use serde_json::{Value, json};
@@ -273,8 +274,14 @@ async fn run(cli: Cli) -> Result<Value> {
         .server
         .as_deref()
         .ok_or_else(|| usage("Set --server or CF_SERVER"))?;
-    let mut client =
-        Client::connect(endpoint, keys::credentials(&cli)?, journal, cli.branch).await?;
+    let mut client = Client::connect_waiting(
+        endpoint,
+        keys::credentials(&cli)?,
+        journal,
+        cli.branch,
+        ClientConfig::default(),
+    )
+    .await?;
     let mut review = |terms: &Value| confirm(terms, cli.confirm_stdin);
     match &cli.command {
         Test { .. }
