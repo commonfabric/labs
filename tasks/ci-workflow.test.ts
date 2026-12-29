@@ -1948,6 +1948,21 @@ test("the check of a published deployment reports and stops no publication", asy
   assertStringIncludes(last.run!, "::error::");
 });
 
+test("the parts of the publication's browser tests run each test file once", async () => {
+  const { jobs } = await parsedWorkflow("compiled-row-publish.yml");
+  const { strategy, steps } = jobs.test;
+  assertEquals(strategy?.["fail-fast"], false);
+  const parts = strategy?.matrix?.include as { files: string }[];
+  assertEquals(parts.flatMap(({ files }) => files.split(/\s+/)).sort(), [
+    "runtime/shell/test/row-assets.test.ts",
+    "runtime/shell/test/row-entry.test.ts",
+    "runtime/shell/test/row-host-browser.test.ts",
+    "runtime/shell/test/row-shell-browser.test.ts",
+  ]);
+  const run = steps!.find((step) => step.run?.includes("deno test"))!.run!;
+  assertStringIncludes(run, "${{ matrix.files }}");
+});
+
 test("a merge lets the publication in progress finish", async () => {
   const release = await parsedWorkflow("compiled-row-publish.yml");
   assertEquals(release.concurrency, {

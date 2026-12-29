@@ -218,6 +218,7 @@ fn signed_open(addr: SocketAddr, challenge: &[u8], chain: Vec<Vec<u8>>) -> Open 
             "lock-edits",
             "d52-compact",
             "first-view",
+            "held-plans",
             "editor-occurrence",
             "event-provenance"
         ]
@@ -270,6 +271,7 @@ async fn t_conn_1_13_signed_description_extensions_and_feature_negotiation() {
             "lock-edits",
             "d52-compact",
             "first-view",
+            "held-plans",
             "editor-occurrence",
             "event-provenance"
         ])

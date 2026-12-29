@@ -613,6 +613,7 @@ impl Deployment {
             list_reason,
             release_session,
             compressed,
+            held_plans: Default::default(),
             parts,
             interaction,
             presence,
@@ -811,6 +812,7 @@ impl Deployment {
             list_reason: false,
             release_session: false,
             compressed: false,
+            held_plans: Default::default(),
             parts: false,
             interaction,
             presence: None,
@@ -845,6 +847,8 @@ pub(crate) struct Lease {
     pub release_session: bool,
     /// The client can receive a message whose long texts are compressed.
     pub compressed: bool,
+    /// The plans whose bytes the socket leaves out of each `first`.
+    pub held_plans: crate::http::socket::HeldPlans,
     pub parts: bool,
     pub interaction: commonfabric_core_protocol::interaction::Session,
     pub presence: Option<PresenceLimits>,

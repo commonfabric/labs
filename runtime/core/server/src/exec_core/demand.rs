@@ -245,17 +245,57 @@ pub(super) fn finished(
 
 /// The directory resolves membership, checked destinations and the endpoints of
 /// captured verbs in the mounted plan's own namespace.
-pub(crate) fn needs_mounted_window(child: &ExecutablePlan) -> bool {
-    child.reads_membership()
+pub(crate) fn needs_mounted_window(
+    assets: &PlanAssets,
+    parent: &ExecutablePlan,
+    child: &commonfabric_core_exec::VerifiedPlan,
+) -> bool {
+    // The same child plan can appear in a direct slot and under another
+    // parent. Only a direct slot has the root's event namespace.
+    let made = lookups::made(child);
+    let nested_verb = child.sub_plans.iter().any(|(id, site)| {
+        if made.contains(id) {
+            return false;
+        }
+        let receives_verb = |plan: &ExecutablePlan| {
+            plan.inputs.values().any(|input| {
+                matches!(
+                    plan.types[input.ty.0 as usize],
+                    TypeDef::Reference {
+                        kind: RefKind::Verb { .. }
+                    }
+                )
+            })
+        };
+        match site.target {
+            SubPlanTarget::Plan { hash } => assets
+                .entries
+                .get(&hash)
+                .is_none_or(|entry| receives_verb(&entry.installed.verified())),
+            SubPlanTarget::Reference { interface } => assets.entries.values().any(|entry| {
+                let plan = entry.installed.verified();
+                plan.interface.provides.contains_key(&interface) && receives_verb(&plan)
+            }),
+        }
+    });
+    nested_verb
+        || child.reads_membership()
         || !child.interface.reviewed_writers.is_empty()
         || checked_destinations(child)
-        || child.inputs.values().any(|input| {
+        || child.templates.values().any(|template| {
+            template.has_reviewed_event()
+                || template
+                    .holes
+                    .values()
+                    .any(|hole| matches!(hole.sink, SinkClass::Trusted { .. }))
+        })
+        || child.inputs.iter().any(|(&id, input)| {
             matches!(
                 child.types[input.ty.0 as usize],
                 TypeDef::Reference {
                     kind: RefKind::Verb { .. }
                 }
-            )
+            ) && client::projected::parent_verbs(parent, child.hash(), id).is_none()
         })
 }
 
@@ -634,7 +674,13 @@ impl Demand {
         }
         // The evaluator owns collection windows. A handler's effect set
         // describes potential work, never a license to send a collection.
-        let mut targets = relations.clone();
+        // Support rows follow references in stored singletons. A selection
+        // kept by the tab adds no stored row to that search.
+        let mut targets = relations
+            .iter()
+            .copied()
+            .filter(|id| plan.relations[id].scope != Scope::PerSession)
+            .collect::<BTreeSet<_>>();
         include_targets(plan, &mut targets);
         targets.retain(|r| !relations.contains(r));
         let mut remote: BTreeSet<_> = mounted
@@ -730,7 +776,8 @@ impl Demand {
             || (looks_up_in_parts || shows_members || reads_in_parts) && !keeps_field
             || parts().any(|hash| {
                 let child = assets.entries[hash].installed.verified();
-                needs_mounted_window(&child) || !child.interface.opened_handlers.is_empty()
+                needs_mounted_window(assets, plan, &child)
+                    || !child.interface.opened_handlers.is_empty()
             })
             || passes_collection(
                 assets,

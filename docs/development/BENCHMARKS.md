@@ -116,16 +116,21 @@ results for 90 days.
   pattern grows.
 - The job then times the Topics page in Chrome, on a generated board of 4,800
   topics at a 28 ms round trip and 15 Mbit/s, and
-  `tasks/add-topics-benchmarks.ts` adds six of its timings to the same report.
+  `tasks/add-topics-benchmarks.ts` adds eight of its timings to the same report.
   They are charted at `/bench` and served by `/bench/runs.json` and
   `/bench/steps.json` under `match=topics%20page`. These times are mostly
-  simulated network wait, so read them without the machine calibration. Opening
-  and reloading the board use the demo client, not the web shell, so they leave
-  out the time to load the shell's files. The benchmark starts the server anew
-  for each sample. "Open the board in the demo client" is the first visit to that
-  server and includes its first read of the board. The timing marked "server
-  already running" is a second person's visit, and is the one to compare with a
-  deployed server.
+  simulated network wait, so read them without the machine calibration. The two
+  times "in the web page" open the board in the web shell, as a person who has
+  already signed in there. Read these for what a person waits for. "Server just
+  started" is the first opening of the board on a new server, so it includes the
+  server's first read of the board. "Second visit" opens it again in the same
+  session. The other times come from the test page, which is the demo client. It
+  does not ask the server for the drawing of the first screen, so opening and
+  reloading the board there leave out what that drawing saves. In the test page,
+  "server just started" is the first visit to a new server and also includes the
+  first read of the board. "Server already running" is a second person's visit,
+  and is the one to compare with a deployed server. The benchmark starts the
+  server anew for each sample.
 
 - The job then opens pattern pages in the web shell and presses their controls
   with `deno task bench-pages`, and `tasks/add-page-benchmarks.ts` adds the times
@@ -168,7 +173,9 @@ is not timed.
 - "Finished" is the drawing of the last change. A press can show one style at
   once and the rest with the server's answer, so compare both.
 - "Answer" is the server's first message after the press.
-- The line "first" is the first opening after the server started.
+- The line "first" is the first opening after the server started. The browser
+  keeps the plans of that opening, and the other openings do not receive them
+  again.
 
 `"visitors": 10` repeats the rounds while ten other people have the page open.
 Each has a key made for the run and may write to the space. They connect without

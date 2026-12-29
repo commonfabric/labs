@@ -963,6 +963,7 @@ export const understoodFeatures = [
   editorOccurrence,
   "first-drawing",
   "compressed",
+  "held-plans",
   "d52",
   compactEvidence,
 ] as const;
