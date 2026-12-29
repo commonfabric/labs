@@ -529,15 +529,17 @@ timing the engine reports, and an audit record.
   Any other caller receives the uniform refusal of LABEL-33, with no site.
   The record holds positions in the plan and label identifiers, and never a
   value of a row.
-- **LABEL-96.** A plan's bundle, its source record, and its debug section
-  are readable by a session that may receive the plan: a session with an
-  open subscription whose `first` or `frame` messages carry the plan, or
-  would carry it to a client that lacked it (CLIENT-57). A `source`
-  request from any other session gets the uniform refusal of LABEL-33,
-  whether or not the space holds the plan. The core decides this, as it
-  decides a read. A bundle has no label of its own. It gives its plan no
-  integrity. A gesture on the template names the plan by hash
-  (CLIENT-70).
+- **LABEL-96.** A reader or writer in their own unrestricted session may
+  read the source of a version that runs on an instance they can see in
+  the space (LIFE-15). An owner may also read an unused pattern (LIFE-72).
+  The server checks at each request, independently of subscriptions and of
+  the plans the client holds. The rule covers the bundle, lock, guest files,
+  source record and debug section, including linked declarations in the
+  bundle. An agent acting for a member, including an owner, cannot read
+  source. A revision has no recorded label, so a session with a read bound
+  cannot read it. A request outside this rule gets the uniform refusal of
+  LABEL-33, whether or not the space holds the plan. A bundle gives its plan
+  no integrity. A gesture on the template names the plan by hash (CLIENT-70).
 - **LABEL-126.** When a server compiles a bundle again under the
   conditions of LIFE-90, whoever asked for it, statements about the
   replaced plan also cover the new plan, and so on through later
@@ -1163,14 +1165,12 @@ D13 limits input shaping to the input in LABEL-58 that wakes pattern code.
   refusal or the same absence in both, with no site. A viewer who may read
   it receives the site, and the debug section maps it to the lookup and the
   write. The record contains no value of any row.
-- **T-LABEL-31. Reading source.** A session with an open subscription to a
-  view of an instance fetches the bundle, the source record, and the debug
-  section of the instance's plan and of each plan its view applies. A
-  session of a principal who may read no view of any instance of the plan
-  gets the uniform refusal. Its refusal for a plan the space holds and its
-  refusal for a hash the space does not hold are equal in bytes, in
-  counts, and in fuel. After the first session's subscription ends, its
-  next `source` request is refused.
+- **T-LABEL-31. Reading source.** A reader with a visible instance fetches
+  its source, lock, guest files and debug section before, during and after a
+  subscription. An owner also reads an unused pattern. A stranger, a removed
+  member, a reader's agent and a session with a read bound get the uniform
+  refusal. The refusal for a plan the space holds and the refusal for a hash
+  the space does not hold are equal in bytes, in counts and in fuel.
 - **T-LABEL-32. A gesture after a change of source.** The signed gesture
   names the installed plan by hash (CLIENT-70). After an edit changes that
   hash and the server restarts, a press for the earlier plan fails. A fresh
@@ -1404,7 +1404,7 @@ correspondence procedure, which is where its text and its proof belong.
 | A gesture after an upgrade | A gesture names a plan by hash. A source edit that changes the hash needs a fresh gesture (CLIENT-70). |
 | Authority and labels after a runtime update | A plan that a trusted server compiled again from the same bundle, with a later version of the compiler, keeps the write authority and the endorsements of the plan it replaces, with no act of a principal, and the record says that the server did it. The update may loosen everything the compiler derived from the source, and a looser label applies to rows already stored. A statement under LIFE-91 covers everything that a comparison of the two plans shows (LIFE-90, LIFE-91, LABEL-126). The specification states it in §8.15.12.1 and in route 4 of §8.12.7 ([specs#162](https://github.com/commonfabric/specs/pull/162)). |
 | The report of a blind run | It holds published kinds with coarse counts over the whole deployment, and whoever runs the server turns it on (LIFE-93). The specification states it in §9.6.1 ([specs#163](https://github.com/commonfabric/specs/pull/163)). |
-| Who may read a plan's source | Whoever may receive the plan. Its bundle, its source record, and its debug section have that one rule, and a bundle has no label of its own (LABEL-96). |
+| Who may read a plan's source | A member who can see an instance, or an owner, subject to the session limits in LABEL-96. |
 | What a value read through a wish carries | The label of the export and of the root's field behind it. The root instance is the supplier of the reference, and a wish adds no integrity and no confidentiality (LABEL-98). A thing a home offers, such as a profile, is data in a space of its own, and each reader of a reference to it is given what that reader may read, which may be nothing (DATA-95). |
 | Writing a reference taken from a person's home into shared state | No wish and no gesture releases the reference's label. The write is checked as any flow, and commits against a declared confidentiality only where the act that writes it is itself a release under the declared policies, as sending a message releases its author's profile to the conversation (LABEL-98). |
 | Data written with no label | It is governed by its space. A principal's role in the space decides who reads it and who writes it, and a policy the pattern declares applies to it as to any event's argument (D38, LABEL-106). |
@@ -1491,21 +1491,14 @@ proposed.
 | When a revoked delegation stops | IDENT-20 and IDENT-21 stop it at the next use on the server that holds the revocation and within the lease on another. This joins the parked row on a mirror held under a lease. |
 | An invitation addressed to a principal | [SHARE-3](23-sharing-and-invitations.md#an-invitation) and [SHARE-9](23-sharing-and-invitations.md#redemption) make it a grant of membership to a named principal, consumed once in the redeeming transaction, with the redemption taken as the invitee's consent. §4.3.5 defines single-use grants and no grant of membership. |
 | What a preview of an invitation shows | SHARE-11 shows the issuer's note and optional name claims, the role, the expiry, the issuer, and the root lineage to a principal with no role. Not stated. |
-| An owner reads the bundle of a lineage with no instance | [LIFE-72](13-lifecycle-and-migration.md#administration) adds the owner to those LABEL-96 admits. |
+| An owner reads the bundle of a lineage with no instance | [LIFE-72](13-lifecycle-and-migration.md#administration) and LABEL-96 allow an owner to read an unused pattern. |
 | An owner reads the times of a space's positions | The `history` view of LIFE-68 shows when a space changed, which says when others acted. §14.3.7 leaves counters and cursors open. |
 | What a follow conveys | FOLLOW-28 has it convey the admission of one upgrade event and no integrity: the event writes only through migration functions and defaults (LIFE-6, LIFE-7). §8.15.4 gives initialization a narrow authority of the runtime's own record, and says nothing of a standing permission to install code. |
-| Who reads a publication | FOLLOW-7 gives the statements and the material of a release to the audience its publisher declared, which may be every principal. LABEL-96 gives a plan's source to whoever may receive the plan. |
+| Who reads a publication | FOLLOW-7 gives the statements and the material of a release to the audience its publisher declared, which may be every principal. LABEL-96 governs reads of the original in its space. |
 | What a follower's read tells the source | FOLLOW-43 sends the source the reading server and, for a restricted audience, the follow's issuer, and names no following space. The ruling that a subscription across spaces is a flow to the source covers it, and what the `follow` gesture has to show for that flow is not stated. |
 
 ## Open questions
 
-- **The source of a plan with no instance.** LABEL-96 lets a session read
-  a plan's source when it may receive the plan. A plan that was saved and
-  has no instance is sent to no session.
-  [LIFE-72](13-lifecycle-and-migration.md#administration) proposes that
-  an owner may fetch it, and the row above asks for the ruling. Whether
-  the principal that saved the plan may also fetch it, where that
-  principal is no longer an owner, is not proposed.
 - **What the limit of 32 levels tells.** A function that nests a value close to
   the limit (CORE-72) goes on if the value fits and fails if it does not. What
   is nested in the value decides that, and a run that goes on does not carry its

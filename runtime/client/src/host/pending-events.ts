@@ -84,8 +84,11 @@ interface Pending {
   /** Display metadata kept only by queues that survive a build change. */
   readonly action?: UnconfirmedAction;
 
-  /** Earlier events this event depends on. */
-  readonly dependencies: readonly string[];
+  /**
+   * Earlier events that this event is given up with. The wire image names them
+   * all, also one with an unclear outcome, which is left out here.
+   */
+  dependencies: readonly string[];
 
   /** Earlier events that this one can run before (CLIENT-139). */
   readonly independentOf: ReadonlySet<string>;
@@ -351,6 +354,7 @@ export class PendingEvents {
     const removed = new Set<string>();
     const failed = new Set<string>();
     const busy = new Set<string>();
+    const unclear = new Set<string>();
 
     for (const outcome of outcomes) {
       // A second send of an event can be answered after the event is gone.
@@ -374,6 +378,7 @@ export class PendingEvents {
         transmission.sent = true;
         transmission.held = false;
         transmission.unclear = true;
+        unclear.add(outcome.clientEventId);
       } else {
         removed.add(outcome.clientEventId);
         if (
@@ -400,6 +405,11 @@ export class PendingEvents {
     const again = new Map<string, string[]>();
     // A core-produced dependency always points to an earlier event.
     for (const [id, pending] of this.#events) {
+      // The page's core forgets the dependency too. From here on only the
+      // server decides whether the later event can run.
+      pending.dependencies = pending.dependencies.filter((dependency) =>
+        !unclear.has(dependency)
+      );
       if (
         pending.dependencies.some((dependency) => failed.has(dependency))
       ) {
@@ -777,6 +787,11 @@ export class PendingEventsStore {
    */
   get waiting(): WaitingActions[] {
     return this.#queue.waiting;
+  }
+
+  /** Whether an earlier page made the action, so that no view here did. */
+  restored(clientEventId: string): boolean {
+    return this.#restored.has(clientEventId);
   }
 
   /** Whether an action still has to be sent, for the first time or again. */

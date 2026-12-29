@@ -11,6 +11,7 @@ import {
 } from "../../integration/directory.ts";
 import { buildFixture } from "../../scripts/native-fixture.ts";
 import { spaceDatabase } from "../../scripts/space-path.ts";
+import { RowDisconnected } from "./connection.ts";
 import { EngineSession } from "./engine.ts";
 import { baselineMode } from "../protocol/binary.ts";
 import { decodeOutcomeQuery } from "../protocol/codec.ts";
@@ -893,6 +894,15 @@ describe("EngineSession", () => {
     view.close();
     expect(settled).toEqual([ids[1]]);
     await home.close();
+  });
+
+  it("throws `RowDisconnected` when the socket closes before the first screen", async () => {
+    const { engine, socket } = directoryPair(true);
+    const view = engine!.mount();
+    const screen = view.open({ ...sub, subId: view.subId });
+    socket.close();
+    await expect(screen).rejects.toThrow(RowDisconnected);
+    expect(() => view.listen(() => {})).toThrow(RowDisconnected);
   });
 
   it("separates mixed receipts and keeps a sibling active after cancellation", async () => {

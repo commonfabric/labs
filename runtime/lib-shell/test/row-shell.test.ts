@@ -63,7 +63,9 @@ import {
   welcomeStatement,
 } from "../../client/src/identity/mod.ts";
 import {
+  AnotherVersionNeeded,
   browserDeployment,
+  claimUpdate,
   connectDevice,
   createRoom,
   deviceChannel,
@@ -1731,10 +1733,72 @@ describe("Compiled-row shell", () => {
       await next.reconnected(view, socket);
       expect(lookups).toBe(2);
       expect(heard).toEqual(["unknown"]);
-      expect(reported).toHaveLength(1);
+      // No view of this page made it, so the session tells the person again.
+      expect(reported).toHaveLength(2);
       expect(sent).toHaveLength(1);
     } finally {
       next.close();
+    }
+  });
+
+  it("reports a saved action whose answer becomes unknown while a view is open (T-CONN-19)", async () => {
+    const { original, open, peer, events } = run(disk());
+    const reported: string[] = [];
+    let state: "busy" | "unknown" = "busy";
+    peer.report = (error) => reported.push(String(error));
+    peer.queryOutcome = () =>
+      Promise.resolve(
+        state === "busy"
+          ? { kind: state, retryAfterMs: 60_000 }
+          : { kind: state },
+      );
+    await original.boot();
+    original.submit(events[0], "Edit");
+    await original.reload();
+    original.close();
+
+    const next = open();
+    try {
+      await next.boot();
+      // The busy space does not hold back an action in another one.
+      next.submit({ ...events[2], space: "cc" }, "Edit");
+      expect(reported).toEqual([]);
+      state = "unknown";
+      const heard: string[] = [];
+      await next.reconnected(
+        ({ clientEventId }) => void heard.push(clientEventId),
+        new EventTarget() as WebSocket,
+      );
+      // The view that made the second action says so itself.
+      expect(heard).toEqual(["e1", "e3"]);
+      expect(reported).toHaveLength(1);
+      expect(reported[0]).toContain("may or may not have been saved");
+    } finally {
+      next.close();
+    }
+  });
+
+  it("reports an unknown answer to an action that is sent without a view (T-CONN-19)", async () => {
+    const { original, peer, events } = run(disk());
+    const reported: string[] = [];
+    peer.report = (error) => reported.push(String(error));
+    peer.send = (bytes) => {
+      const event = decodeClientMessage(bytes);
+      if (event.kind !== "event") throw new Error("Expected event");
+      const { clientEventId } = event;
+      return Promise.resolve({ kind: "unknown", clientEventId });
+    };
+    try {
+      await original.boot();
+      // The caller gets this answer, and says what became of its action.
+      expect((await original.invoke(events[0], "Edit")).kind).toBe("unknown");
+      expect(reported).toEqual([]);
+      original.submit(events[2], "Edit");
+      await new Promise((resolve) => setTimeout(resolve));
+      expect(reported).toHaveLength(1);
+      expect(original.waiting).toEqual([]);
+    } finally {
+      original.close();
     }
   });
 
@@ -2158,6 +2222,54 @@ describe("Compiled-row shell", () => {
     );
     expect(test.original.pending).toHaveLength(3);
     expect(test.snapshots).toEqual([]);
+  });
+
+  describe("a server that asks for a newer build again", () => {
+    beforeEach(() => sessionStorage.clear());
+    afterEach(() => sessionStorage.clear());
+
+    it("loads each build once, and keeps the actions for the person's own reload (CONN-21)", async () => {
+      const test = run(disk());
+      test.submit();
+      expect(await test.original.end(updates[0], claimUpdate)).toBe(true);
+      expect(test.snapshots).toHaveLength(1);
+
+      const next = test.open();
+      await next.boot();
+      for (const update of updates) {
+        await expect(next.end(update, claimUpdate)).rejects.toThrow(
+          AnotherVersionNeeded,
+        );
+      }
+      expect(test.snapshots).toHaveLength(1);
+      expect(next.pending).toHaveLength(3);
+      expect(next.leaving).toBe(false);
+      expect(await next.reload()).toBe(true);
+      expect(test.snapshots).toHaveLength(2);
+      expect(test.snapshots[1][0]).toHaveLength(3);
+    });
+
+    it("loads a build that the server lists later", async () => {
+      await run(disk()).original.end(updates[0], claimUpdate);
+      const { manifest } = run(disk()).server;
+      const later = { ...manifest, identifier: "later" };
+      const build = { manifest: later } as Parameters<typeof claimUpdate>[0];
+      expect(() => claimUpdate(build)).not.toThrow();
+      expect(() => claimUpdate(build)).toThrow(AnotherVersionNeeded);
+    });
+
+    it("stays on the page if the tab cannot record the build", async () => {
+      const test = run(disk());
+      test.submit();
+      using _set = stub(Storage.prototype, "setItem", () => {
+        throw new DOMException("Full", "QuotaExceededError");
+      });
+      await expect(test.original.end(updates[0], claimUpdate)).rejects.toThrow(
+        AnotherVersionNeeded,
+      );
+      expect(test.snapshots).toEqual([]);
+      expect(test.original.pending).toHaveLength(3);
+    });
   });
 
   describe("a browser core that cannot read a plan", () => {

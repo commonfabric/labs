@@ -242,8 +242,11 @@ interface Network {
    */
   lost?: string;
 
-  /** Called for each socket that closed for that reason. */
+  /** Called for each socket that closed because the network was down. */
   onRefused?: () => void;
+
+  /** Called for each session that lost its connection after it opened. */
+  onLost?: () => void;
 
   /** The number of next sockets that the server refuses as unavailable. */
   unavailable: number;
@@ -252,10 +255,13 @@ interface Network {
   onUnavailable?: () => void;
 
   /**
-   * The first session that opens with this chain is refused its view, and the
-   * next two sockets are refused as unavailable.
+   * The first session that opens with this chain is refused its view. Unless
+   * `onWithheld` is set, the next two sockets are refused as unavailable.
    */
   withheld?: string;
+
+  /** Called when a session is refused its view. */
+  onWithheld?: () => void;
 }
 
 /** One session socket of the page, as its route saw it. */
@@ -316,6 +322,7 @@ async function routeSessions(page: Page, server: string, network: Network) {
         closed();
         route.close();
         upstream.close();
+        network.onLost?.();
         return;
       }
       if (typeof message !== "string" && !session.kind) {
@@ -344,7 +351,8 @@ async function routeSessions(page: Page, server: string, network: Network) {
           ? reply.deltas.find((d) => d.requestId)
           : undefined;
         if (reply && "seq" in reply && asked?.requestId) {
-          network.unavailable = 2;
+          if (network.onWithheld) network.onWithheld();
+          else network.unavailable = 2;
           route.send(Buffer.from(encodeMessage({
             kind: "refusal",
             seq: reply.seq,
@@ -730,6 +738,59 @@ async function drive(page: Page) {
         await page.evaluate(() => host.close("third"));
         served.set(core, readable);
         await counter("first", 7).waitFor();
+
+        // A view that the server refused is drawn from the start, also when
+        // the server description cannot be read, a socket closes before it
+        // opens a session, and a session loses its connection before the view
+        // is there. The host hears of one loss and one return. The intervals
+        // between attempts are short again in a new mount.
+        await page.evaluate(() => host.close("first"));
+        await mount("first");
+        await counter("first", 7).waitFor();
+        await page.evaluate(() => {
+          host.connections.length = 0;
+        });
+        const redrawn = delegation(
+          owner,
+          did,
+          deployment.identity,
+          2_700_000n,
+        );
+        const description = new URL("/.well-known/cf-server", deployment.url)
+          .href;
+        const faults: string[] = [];
+        network.withheld = detached(redrawn);
+        network.onWithheld = () => {
+          network.withheld = undefined;
+          network.down = true;
+        };
+        network.onRefused = () => {
+          faults.push("socket");
+          network.down = false;
+          network.lost = detached(redrawn);
+        };
+        network.onLost = () => {
+          faults.push("session");
+          network.lost = undefined;
+        };
+        await page.route(description, async (route) => {
+          if (!network.down || faults.length) return await route.fallback();
+          faults.push("description");
+          await route.abort();
+        });
+        await page.evaluate((s) => host.renew(s), redrawn);
+        await heard(false);
+        await heard(true);
+        await counter("first", 7).waitFor();
+        await page.unroute(description);
+        network.onWithheld = network.onRefused = network.onLost = undefined;
+        expect(faults).toEqual(["description", "socket", "session"]);
+        expect(
+          await page.evaluate(() => host.connections.map(([, now]) => now)),
+        ).toEqual([false, true]);
+        expect(await page.evaluate(() => host.errors.splice(0))).toHaveLength(
+          1,
+        );
 
         // The host hears that a view is gone when the server refuses it and
         // is then unavailable. The connection was not lost before.

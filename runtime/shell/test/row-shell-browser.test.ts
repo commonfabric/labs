@@ -1086,27 +1086,44 @@ describe("a page without its first content", { ignore: unavailable }, () => {
     });
   });
 
-  it("says that a view with an unknown refusal cannot be shown (T-CONN-19)", async () => {
-    await exerciseInstance(draft, async (page) => {
-      await page.locator("cf-input input").waitFor();
-      await cutConnections(page, [], (bytes) => {
-        if (typeof bytes === "string" || bytes[5] !== 4) return bytes;
-        const first = decodeServerMessage(new Uint8Array(bytes));
-        if (first.kind !== "first") return bytes;
-        const { seq, subId, requestId } = first;
-        return Buffer.from(encodeMessage({
-          kind: "refusal",
-          seq,
-          subId,
-          requestId,
-          reason: "refused",
-          code: "unknown",
-        }));
+  for (const when of ["opens", "subscribes again"] as const) {
+    it(`says that the server refused a view for an unknown reason when it ${when} (T-CONN-19)`, async () => {
+      await exerciseInstance(draft, async (page) => {
+        const input = page.locator("cf-input input");
+        await input.waitFor();
+        let refusing = when === "opens";
+        const { opened, sockets } = await cutConnections(page, [], (bytes) => {
+          if (typeof bytes === "string" || bytes[5] !== 4 || !refusing) {
+            return bytes;
+          }
+          const first = decodeServerMessage(new Uint8Array(bytes));
+          if (first.kind !== "first") return bytes;
+          const { seq, subId, requestId } = first;
+          return Buffer.from(encodeMessage({
+            kind: "refusal",
+            seq,
+            subId,
+            requestId,
+            reason: "refused",
+            code: "unknown",
+          }));
+        });
+        await page.reload();
+        const message = page.getByText(
+          viewRefusalMessage(undefined, "unknown"),
+        );
+        if (when === "subscribes again") {
+          await input.waitFor();
+          expect(await message.count()).toBe(0);
+          refusing = true;
+          await sockets[0].close();
+        }
+        await message.waitFor();
+        expect(await page.getByText("Session ended").count()).toBe(0);
+        expect(opened).toHaveLength(when === "opens" ? 1 : 2);
       });
-      await page.reload();
-      await page.getByText(viewRefusalMessage(undefined, "unknown")).waitFor();
     });
-  });
+  }
 
   it("sends an action of the earlier visit once after a restart", async () => {
     await exerciseInstance(
@@ -1208,6 +1225,61 @@ describe("a page without its first content", { ignore: unavailable }, () => {
       });
     });
   }
+
+  for (
+    const cut of [
+      {
+        before: "welcome",
+        message: { kind: "refused", reason: "update-required", features: [] },
+      },
+      { after: "welcome", message: { kind: "closing", reason: "features" } },
+    ] satisfies Cut[]
+  ) {
+    const { kind, reason } = cut.message;
+
+    it(`loads the newest build once on repeated ${kind} ${reason}, and sends the action after \`Reconnect\` (CONN-21)`, async () => {
+      await exerciseInstance(list, async (page) => {
+        const { later, found } = await pressWithoutConnection(page, [cut, cut]);
+        const loaded = page.waitForEvent("load");
+        found.resolve();
+        await loaded;
+        await page.getByText("This page needs another version").waitFor();
+        expect(later.opened).toHaveLength(2);
+        await page.getByRole("button", { name: "Reconnect" }).click();
+        const item = page.locator('p:text-is("Milk")');
+        await item.waitFor();
+        expect(await item.count()).toBe(1);
+        expect(later.opened).toHaveLength(3);
+      });
+    });
+  }
+
+  it("loads the newest build once when each sign-in is told `update-required` (CONN-21)", async () => {
+    await exerciseInstance(draft, async (page, key) => {
+      const context = await page.context().browser()!.newContext();
+      const guest = await context.newPage();
+      const cut = {
+        before: "welcome",
+        message: { kind: "refused", reason: "update-required", features: [] },
+      } satisfies Cut;
+      const { opened } = await cutConnections(guest, [cut, cut, cut]);
+      await guest.goto(page.url());
+      const file = guest.getByLabel("Identity key file");
+      const loaded = guest.waitForEvent("load");
+      await file.setInputFiles(key);
+      await loaded;
+      await file.setInputFiles(key);
+      // Each press asks the server once more, and never loads by itself again.
+      for (const asked of [2, 3]) {
+        await guest.getByText("This page needs another version").waitFor();
+        expect(opened).toHaveLength(asked);
+        await guest.getByRole("button", { name: "Reconnect" }).click();
+        await file.setInputFiles(key);
+      }
+      await guest.locator("cf-input input").waitFor();
+      await context.close();
+    });
+  });
 
   for (
     const [why, cuts, answer] of [
