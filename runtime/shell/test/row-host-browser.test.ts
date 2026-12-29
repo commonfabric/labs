@@ -628,11 +628,11 @@ async function drive(page: Page) {
 
         // So does the server's notice of a restart, after the interval it
         // states.
-        const restart = () => {
+        const restart = (reason: "restart" | "unknown" = "restart") => {
           for (const session of sessions.filter((s) => s.open)) {
             session.page.send(Buffer.from(encodeControl({
               kind: "closing",
-              reason: "restart",
+              reason,
               retryAfterMs: 200,
             })));
             session.page.close();
@@ -684,10 +684,11 @@ async function drive(page: Page) {
         await mount("second");
         await both(6);
 
-        // Views wait while a server that restarted refuses sessions. The
+        // Views wait while a server that restarted refuses sessions, also when
+        // it ended them for a reason that the page does not know. The
         // intervals between attempts are short again in the new page.
         await stale(6);
-        restart();
+        restart("unknown");
         network.unavailable = 3;
         await counter("first", 6).click();
         await kept(7);

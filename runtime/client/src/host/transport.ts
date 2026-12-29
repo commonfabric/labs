@@ -51,6 +51,7 @@ import {
   type EndSession,
   type EventMessage,
   eventProvenance,
+  invitesBack,
   openKeys,
   outcomeQuery,
   type Positions,
@@ -66,7 +67,10 @@ import {
 export function decodeRowDelivery(bytes: Bytes) {
   if (bytes[5] === 43) {
     const failure = decodeFailure(bytes);
-    if (failure.reason !== "stale-render") throw new Error(failure.reason);
+    const { reason } = failure;
+    if (reason !== "stale-render" && reason !== "unknown") {
+      throw new Error(reason);
+    }
     return {
       kind: "frame" as const,
       seq: failure.seq,
@@ -77,7 +81,7 @@ export function decodeRowDelivery(bytes: Bytes) {
       outcomes: [{
         clientEventId: failure.clientEventId.toHex(),
         kind: "rejected" as const,
-        reason: { class: "stale-render" as const },
+        reason: { class: reason },
       }],
     };
   }
@@ -536,6 +540,9 @@ export async function querySocketOutcome(
               reason: { class: "not-found" },
             });
           }
+          if (message.reason === "refused" && message.code === "unknown") {
+            return reply.resolve({ kind: "unknown" });
+          }
           throw new Error("Outcome query refused");
         }
         if (
@@ -924,7 +931,7 @@ export class WebSocketRowTransport implements RowTransport {
           options.onEnd?.(message);
           if (
             message.reason === "unavailable" || message.reason === "restart" ||
-            message.reason === "expired"
+            message.reason === "expired" || invitesBack(message)
           ) {
             retry(message.retryAfterMs ?? 0);
           } else if (message.kind === "closing") {
@@ -936,7 +943,8 @@ export class WebSocketRowTransport implements RowTransport {
       });
     } catch (error) {
       if (
-        terminal?.reason !== "unavailable" && !this.#closed &&
+        terminal?.reason !== "unavailable" &&
+        !(terminal && invitesBack(terminal)) && !this.#closed &&
         attempt === this.#attempt
       ) throw error;
       return;

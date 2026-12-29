@@ -118,6 +118,12 @@ interface Transmission {
   /** A lookup left the action waiting for another status check. */
   held?: boolean;
 
+  /**
+   * The server gave an answer that this client does not know. The event is
+   * neither sent nor asked about again on this connection (CONN-28).
+   */
+  unclear?: boolean;
+
   /** Earliest time the server permits another attempt. */
   retryAt?: number;
 
@@ -177,9 +183,15 @@ export class PendingEvents {
   /** Spaces that have replied to an event on this connection. */
   readonly #answered = new Set<string>();
 
-  /** Whether an invocation still needs a terminal reply, including retries. */
+  /**
+   * Whether an invocation still needs a terminal reply on this connection,
+   * including retries.
+   */
   get pending() {
-    return this.#events.size > 0;
+    for (const { transmission } of this.#events.values()) {
+      if (!transmission?.unclear) return true;
+    }
+    return false;
   }
 
   /** Returns the target space of an event retained for settlement. */
@@ -192,9 +204,13 @@ export class PendingEvents {
     return this.#events.get(clientEventId)?.subId;
   }
 
-  /** Canceled sends can still have an ID while a reply is in flight. */
+  /**
+   * Whether an event still waits for an answer on this connection. Canceled
+   * sends can still have an ID while a reply is in flight.
+   */
   hasTransmission(id: string): boolean {
-    return this.#events.get(id)?.transmission !== undefined;
+    const transmission = this.#events.get(id)?.transmission;
+    return transmission !== undefined && !transmission.unclear;
   }
 
   /**
@@ -345,9 +361,16 @@ export class PendingEvents {
         } else if (pending.outstandingSends === 0) {
           removed.add(outcome.clientEventId);
         }
+      } else if (outcome.kind === "unknown" && transmission) {
+        transmission.sent = true;
+        transmission.held = false;
+        transmission.unclear = true;
       } else {
         removed.add(outcome.clientEventId);
-        if (outcome.kind !== "committed" && outcome.kind !== "undisclosed") {
+        if (
+          outcome.kind !== "committed" && outcome.kind !== "undisclosed" &&
+          outcome.kind !== "unknown"
+        ) {
           failed.add(outcome.clientEventId);
         }
         // A stale review requires a fresh disclosure from the subscribed view.
@@ -378,7 +401,7 @@ export class PendingEvents {
         this.#events.delete(id);
         continue;
       }
-      if (!transmission) continue;
+      if (!transmission || transmission.unclear) continue;
       const { space, independentOf } = pending;
       const earlier = again.get(space) ?? [];
       if (busy.has(id) || !earlier.every((other) => independentOf.has(other))) {
@@ -514,6 +537,7 @@ export class PendingEvents {
     for (const { transmission } of this.#events.values()) {
       if (!transmission) continue;
       transmission.sent = false;
+      transmission.unclear = false;
       transmission.bytes = withoutDelivery(transmission.bytes);
       transmission.retryAt = undefined;
     }
@@ -844,6 +868,9 @@ export class PendingEventsStore {
       case "rejected":
         await hold(true);
         return state;
+      case "unknown":
+        await this.settle({ kind: "unknown", clientEventId: id });
+        return state;
       case "found":
         if (state.outcome.clientEventId !== id) {
           throw new TypeError("Mismatched receipt");
@@ -904,7 +931,9 @@ export class PendingEventsStore {
       this.#dropped?.(clientEventId);
     }
     if (!known) return;
-    if (outcome.kind !== "busy" && (this.#restored.delete(id) || this.#saved)) {
+    // The journal keeps an event until its answer is final.
+    if (outcome.kind === "busy" || outcome.kind === "unknown") return;
+    if (this.#restored.delete(id) || this.#saved) {
       await this.#saveQueue();
     }
   }
@@ -968,6 +997,9 @@ export class PendingEventsStore {
             break;
           }
           case "not-applied":
+            break;
+          case "unknown":
+            settled({ kind: "unknown", clientEventId: id });
             break;
           case "fresh-gesture-required":
           case "unknowable":

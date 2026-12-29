@@ -40,7 +40,9 @@ function rejection(
     clientEventId: message.clientEventId.toHex(),
     kind: "rejected",
     reason: {
-      class: message.reason === "stale-render" ? "stale-render" : "invalid",
+      class: message.reason === "stale-render" || message.reason === "unknown"
+        ? message.reason
+        : "invalid",
     },
   };
 }

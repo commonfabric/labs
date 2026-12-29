@@ -59,7 +59,7 @@ export class RefusalNotice {
   /**
    * Removes the message if an event committed that the person made after it
    * appeared. The answer to something that they did before does not take it
-   * away. Report a fault or a value that the server did not keep only
+   * away. Report a fault, an unknown answer or a value that the server did not keep only
    * while the page still wants the result.
    */
   settle(outcome: Settled, report = true): void {
@@ -69,6 +69,9 @@ export class RefusalNotice {
     if (!report) return;
     const message = outcome.kind === "fault"
       ? "The action failed on the server."
+      : outcome.kind === "unknown"
+      ? "The server’s answer is one that this version of the page does not " +
+        "know. The action may or may not have been saved."
       : outcome.kind === "committed" && outcome.notKept
       ? notKeptMessage(outcome.notKept)
       : undefined;

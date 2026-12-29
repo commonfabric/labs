@@ -8,6 +8,7 @@ import {
   encodeSpaceMessage,
   type EndSession,
   FrameWriter,
+  invitesBack,
   type ResultValue,
   spaceArguments,
   type SpaceRequest,
@@ -105,7 +106,10 @@ export async function connectDevice(
       event.stopImmediatePropagation();
       const message = decodeControl(bytes);
       if (message.kind === "closing" || message.kind === "refused") {
-        if (message.kind === "refused" && message.reason === "unavailable") {
+        if (
+          message.kind === "refused" &&
+          (message.reason === "unavailable" || invitesBack(message))
+        ) {
           ready.reject(new ServerUnavailable(message.retryAfterMs));
           socket.close();
           return;

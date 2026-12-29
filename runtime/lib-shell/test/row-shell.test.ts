@@ -477,6 +477,12 @@ describe("Compiled-row shell", () => {
     );
   });
 
+  it("suggests no retry after a refusal with an unknown reason (CONN-28)", () => {
+    expect(refusalMessage({ class: "unknown" })).toBe(
+      "The server refused this action for a reason that this version of the page does not know.",
+    );
+  });
+
   it("suggests a retry for a late action or a temporary outage", () => {
     expect(refusalMessage({ class: "expired", detail: 123n })).toBe(
       "This action arrived too late. Try it again.",
@@ -1154,6 +1160,44 @@ describe("Compiled-row shell", () => {
     expect(ended).toEqual([]);
     expect(socket.readyState).toBe(WebSocket.CLOSED);
   });
+
+  for (const retryAfterMs of [undefined, 1000]) {
+    const stated = retryAfterMs === undefined ? "no time" : "a time";
+    it(
+      "handles a refusal with an unknown reason that states " + stated +
+        " (T-CONN-17)",
+      async () => {
+        const { server, device, listening, deliver } = await handshake();
+        const ended: string[] = [];
+        const opening = connectDevice(
+          server,
+          device,
+          device.principal,
+          (message) => {
+            ended.push(message.reason);
+            return Promise.resolve();
+          },
+        ).catch((error) => error);
+        await listening;
+        deliver({
+          kind: "refused",
+          reason: "unknown",
+          features: [],
+          ...(retryAfterMs !== undefined && { retryAfterMs }),
+        });
+        const error = await opening;
+        if (retryAfterMs === undefined) {
+          expect(error).not.toBeInstanceOf(ServerUnavailable);
+          expect(error.message).toBe("Session ended (unknown)");
+          expect(ended).toEqual(["unknown"]);
+        } else {
+          expect(error).toBeInstanceOf(ServerUnavailable);
+          expect(error.retryAfterMs).toBe(retryAfterMs);
+          expect(ended).toEqual([]);
+        }
+      },
+    );
+  }
 
   it("rejects with the stated time when the owner's session is unavailable (CONN-11)", async () => {
     const listening = Promise.withResolvers<(event: MessageEvent) => void>();

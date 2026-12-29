@@ -944,17 +944,23 @@ describe("host", () => {
       await f.host.close();
     });
 
-    it("returns no text whose result the server does not disclose", async () => {
-      const f = send({ event: event("mine"), changes: [] });
-      f.answer({
-        kind: "undisclosed",
-        clientEventId: id("mine"),
-        generation: 1n,
+    for (
+      const [answer, outcome] of [
+        ["result the server does not disclose", {
+          kind: "undisclosed",
+          generation: 1n,
+        }],
+        ["answer the client does not know (T-CONN-18)", { kind: "unknown" }],
+      ] as const
+    ) {
+      it("returns no text whose " + answer, async () => {
+        const f = send({ event: event("mine"), changes: [] });
+        f.answer({ ...outcome, clientEventId: id("mine") });
+        f.answer(committed("other"), refused("mine", { class: "policy" }));
+        expect(f.texts.restored).toBe(0);
+        await f.host.close();
       });
-      f.answer(committed("other"), refused("mine", { class: "policy" }));
-      expect(f.texts.restored).toBe(0);
-      await f.host.close();
-    });
+    }
 
     it("returns no text to a handler that only changes the page", async () => {
       // The reply also has the late refusal of another message.

@@ -983,6 +983,7 @@ export class RowDriver {
               reason: { class: "not-found" },
             } as const;
           }
+          if (message.code === "unknown") return { kind: "unknown" } as const;
         }
         if (message.kind !== "settled" || message.requestId !== requestId) {
           return;

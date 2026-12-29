@@ -39,6 +39,7 @@ import {
   type Bytes,
   decodeClientMessage,
   type EndSession,
+  invitesBack,
   type ResultValue,
   spaceArguments,
   spaceVerbs,
@@ -527,7 +528,8 @@ async function browserRuntime(
     if (ending || stopped) return;
     if (
       route && message.kind === "closing" &&
-      (message.reason === "restart" || message.reason === "expired")
+      (message.reason === "restart" || message.reason === "expired" ||
+        invitesBack(message))
     ) {
       // A directory rebind retires the server's engine. Recover as after a
       // lost connection. The session can end before `primary` is set.

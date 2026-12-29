@@ -2031,6 +2031,14 @@ export class RowClientHost {
         }
         const id = origin.clientEventId;
         if (!this.#pending.spaceFor(id)) return;
+        if (
+          message.kind === "refusal"
+            ? message.reason === "refused" && message.code === "unknown"
+            : message.state.kind === "unknown"
+        ) {
+          this.#recovered({ kind: "unknown", clientEventId: id });
+          return;
+        }
         if (message.kind === "refusal") {
           const problem =
             message.reason === "refused" && message.code === "not-found"
@@ -2710,7 +2718,7 @@ export class RowClientHost {
         }
         this.#deliveringOutcomes = [];
         for (const outcome of message.outcomes) {
-          if (outcome.kind === "undisclosed") {
+          if (outcome.kind === "undisclosed" || outcome.kind === "unknown") {
             this.#renderer.sentTexts.forget(outcome.clientEventId);
           }
           if (outcome.kind !== "committed") continue;
@@ -2740,7 +2748,7 @@ export class RowClientHost {
             // or a server fault has a message of its own.
             this.#pressed.told = reply.kind === "committed" ||
               reply.kind === "refused" || reply.kind === "rejected" ||
-              reply.kind === "fault";
+              reply.kind === "fault" || reply.kind === "unknown";
           }
           const origin = this.#activations.get(reply.clientEventId);
           this.#activations.delete(reply.clientEventId);

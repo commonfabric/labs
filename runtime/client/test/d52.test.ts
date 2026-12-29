@@ -580,6 +580,58 @@ describe("D52 session-bound interactions", () => {
     }
   });
 
+  for (const answer of ["refusal", "settled"] as const) {
+    it(
+      "neither repeats nor drops an event after an unknown " + answer +
+        " (T-CONN-18)",
+      async () => {
+        const {
+          errors,
+          host,
+          listener,
+          queried,
+          event,
+          sent,
+          subscribe,
+          click,
+        } = recoveryHost(false);
+        try {
+          subscribe();
+          host.submit(click, bytes(16));
+          listener!.connected(false);
+          listener!.connected(true);
+          const { requestId } = decodeOutcomeQuery(await queried.promise);
+          const before = sent.length;
+          listener!.receive(
+            answer === "refusal"
+              ? encodeMessage({
+                kind: "refusal",
+                seq: 1n,
+                subId: 0,
+                requestId,
+                reason: "refused",
+                code: "unknown",
+              })
+              : encodeSettled({
+                kind: "settled",
+                seq: 1n,
+                requestId,
+                state: { kind: "unknown" },
+              }),
+          );
+          expect(errors).toEqual([]);
+          expect(sent).toHaveLength(before);
+          expect(
+            host.accessForTestingOnly.pendingEventSpace(event.clientEventId),
+          )
+            .toBeDefined();
+        } finally {
+          await host.close();
+        }
+      },
+    );
+  }
+
   for (const reason of ["fresh-gesture-required", "unknowable", "not-found"]) {
     for (const throws of [false, true]) {
       const suffix = throws ? " when onError throws" : "";

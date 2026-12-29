@@ -33,6 +33,15 @@ describe("RefusalNotice", () => {
       expect(shown).toEqual(["The action failed on the server."]);
     });
 
+    it("says that an action with an unknown answer may have been saved (T-CONN-18)", () => {
+      const { notice, shown } = page();
+      notice.settle({ clientEventId: "active", kind: "unknown" });
+      expect(shown).toEqual([
+        "The server’s answer is one that this version of the page does not " +
+        "know. The action may or may not have been saved.",
+      ]);
+    });
+
     it("leaves the current notice alone when a discarded event lost a value", () => {
       const { notice, shown } = page();
       notice.show("Choose a room");

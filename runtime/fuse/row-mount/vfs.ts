@@ -53,6 +53,7 @@ const errors = {
   role: "EACCES",
   session: "EACCES",
   unsupported: "ENOTSUP",
+  unknown: "EACCES",
 } as const satisfies Record<ReasonClass, MountError["code"]>;
 
 function checkOutcome(result: EventOutcome) {
@@ -63,6 +64,7 @@ function checkOutcome(result: EventOutcome) {
     case "refused":
       throw new MountError(errors[result.reason.class], result);
     case "fault":
+    case "unknown":
       throw new MountError("EIO", result);
     case "undisclosed":
       throw new MountError("EACCES", result);

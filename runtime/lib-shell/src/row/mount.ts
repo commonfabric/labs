@@ -11,6 +11,7 @@ import {
   type EndSession,
   fileSession,
   FrameReader,
+  invitesBack,
   isUnseenReview,
   openWorkerCore,
   type Reason,
@@ -150,6 +151,9 @@ export function refusalMessage(reason: Reason): string {
         ? `This action reached the limit “${reason.detail.limit}” ` +
           `(${reason.detail.value}).`
         : "This action reached a limit of the server.";
+    case "unknown":
+      return "The server refused this action for a reason that this version " +
+        "of the page does not know.";
     case "unavailable":
       return "Something that this action needs cannot be reached now. Try it " +
         "again later.";
@@ -745,7 +749,7 @@ export async function mountAddress(
     // lease the server did not renew, and at once for a chain a renewal
     // already replaced.
     if (message.kind === "closing") {
-      if (message.reason === "restart") {
+      if (message.reason === "restart" || invitesBack(message)) {
         restartDelay = message.retryAfterMs ?? 0;
         return Promise.resolve();
       }
