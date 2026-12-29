@@ -87,8 +87,21 @@ named features.
   who creates a space
   ([SPACE-5](21-spaces-and-membership.md#what-a-space-is)) and decides
   nothing else about a principal: a principal that authenticates is refused
-  a session for no reason outside CONN-11. A server that lacks what the
-  handshake needs, such as the deployment's signing key, does not start. The
+  a session for no reason outside CONN-11. A deployment may, however, let its
+  operator block a key or a person until a time that the operator states. The
+  block covers each session whose proven chain names that key or person, as
+  signer, issuer or delegate, and each session that presents a `reads-for`
+  delegation
+  ([IDENT-24](22-identity-and-delegation.md#representing-a-principal)) which
+  that key or person issued. It covers no other session, such as one of
+  another key that holds a role of its own, or one that a service opens for
+  somebody else. Until the stated time the deployment refuses a session that
+  the block covers with `authentication`, and ends an open one with `closing`
+  and `authority`. Both messages are the same as for a chain that does not
+  hold. An event already admitted runs and settles. One not yet admitted gets
+  no refusal, unlike in IDENT-20, so the client keeps it. A server that lacks
+  what the handshake needs, such as the deployment's signing key, does not
+  start. The
   operator's own routes report the state of the process and stop it. None of
   them changes a member relation, a delegation, a revocation, or a row: an
   operator who must change one does it as a principal with a role, on a
@@ -135,6 +148,11 @@ named features.
   The optional `parts` feature says that the page opens the instances it shows
   with subscriptions of their own. The server then sends the address of each
   instance and draws none of them (CLIENT-41).
+  With `tab-list-changes`, the outcome of an event also states what the
+  server's run changed in the lists of the tab
+  ([CLIENT-143](09-client-and-rendering.md)). A page that does not list it
+  keeps what its own run of the handler did. A server that does not offer it
+  states no such changes, and the page does the same.
   The optional `lock-edits` feature allows a client to confirm declaration
   renames and retirements on a source save or preview in lock update mode.
   The client checks the offers in `welcome` before sending those decisions,
@@ -371,8 +389,8 @@ closes that connection without an `open`.
   | --- | --- | --- |
   | `features` | The client requires a feature the server lacks | Reports the features. A new build of the server is needed |
   | `update-required` | The client lacks a feature the server requires, or its core runs none of the server's plan formats and profiles | Loads a newer build (CONN-21) or reports that the tool has to be updated |
-  | `authentication` | The signature, the chain, or the stated scope does not hold | Does not retry with the same credentials |
-  | `unavailable` | The server cannot open a session now | Waits the stated time and connects again |
+  | `authentication` | The signature, the chain, or the stated scope does not hold, or an operator blocked the client (CONN-23) | Does not retry by itself with the same credentials |
+  | `unavailable` | The server cannot open a session now | Waits and connects again. The wait is at least the stated time, and at least an interval that grows with each refusal up to 10 seconds. A random part is added |
 
   A principal the deployment's configuration does not admit gets
   `authentication`. Nothing in a `refused` depends on a space.
@@ -525,7 +543,7 @@ struct Welcome {
   | --- | --- | --- |
   | `restart` | The process is stopping, the deployment is being upgraded, or the client released this session | On a requested release, expects no retry delay and stops. Otherwise waits the stated time, reads the server description again, and connects |
   | `expired` | The session was not renewed | Connects again |
-  | `authority` | A delegation in the chain no longer holds ([IDENT-20](22-identity-and-delegation.md#ending-a-delegation)) | Does not connect with the same chain |
+  | `authority` | A delegation in the chain no longer holds ([IDENT-20](22-identity-and-delegation.md#ending-a-delegation)), or an operator blocked the client (CONN-23) | Does not connect by itself with the same chain |
   | `protocol` | The session sent a message the server could not read, or one that its state does not allow | Reports a fault of the client, and does not expect the same client to fare better on a new session |
 | `features` | The server now requires a feature the session did not list, or no longer offers one it requires | As for `refused` with the matching reason |
 
@@ -664,7 +682,9 @@ struct Welcome {
   open and events unsettled, with and without a restart of the server.
   On the new session the client receives the changes since its positions
   or the window again, each event settles once, and the server holds no
-  state of the earlier session, counted in its tables.
+  state of the earlier session, counted in its tables. A server that
+  answers `unavailable` a few times delays the first session of a page,
+  and a later one, and ends neither.
 - **T-CONN-6. A changed generation.** A space is restored from a backup
   while a client is connected and holds rows from after the backup. On
   its next session the client discards them, receives the restored rows,
@@ -731,6 +751,19 @@ struct Welcome {
   configuration keys holds none that names an owner, a member, a space, a
   plan, or a root instance, and no route of the operator's changes a member
   relation, a delegation, a revocation, or a row.
+
+  Where a deployment lets its operator block a client, the operator blocks one
+  key while an event of it waits: its session ends with `authority`, the event
+  gets no refusal, and a new `open` is refused with `authentication`. Both
+  messages are equal, byte for byte, to those for a chain that does not hold.
+  Another session on the same connection, which the block does not cover, goes
+  on. Another device of the same person is still served, until the operator
+  blocks the person. Then a profile and an agent of the person are refused too.
+  So is a device that presents the person's `reads-for` delegation and no
+  chain. The same device opens a session without that delegation. A service
+  that acts for two people keeps its session for the second. After the stated
+  time each opens a session again when its program asks, and an event within
+  the retry window settles once. This part of the test is not built.
 - **T-CONN-14. Several sessions on one connection.** On one connection a
   client opens a session as a person and a second as a profile of that
   person. Each gets its own `welcome` and number. A subscription on one is

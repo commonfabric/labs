@@ -247,6 +247,13 @@ export const authoringMatrix: readonly AuthoringCase[] = [
 export const allAuthoringMatrix: readonly AuthoringCase[] = [
   ...authoringMatrix,
   {
+    exports: "Access",
+    test: typed(`
+      import { type Access } from "@commonfabric/pattern-language";
+      export function probe(act: Access) { return <cf-access value={act}/>; }
+    `),
+  },
+  {
     exports: "sha256",
     test: typed(`
       import { sha256 } from "@commonfabric/pattern-language";

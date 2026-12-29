@@ -24,7 +24,12 @@ import {
   decodeResolution,
   encodeResolution,
 } from "../../client/src/protocol/resolve.ts";
-import { connectDevice, DeviceIdentity, mountAddress } from "../src/row/mod.ts";
+import {
+  connectDevice,
+  DeviceIdentity,
+  mountAddress,
+  ServerUnavailable,
+} from "../src/row/mod.ts";
 import { deviceScope, spaceDigest } from "../src/row/device-identity.ts";
 import { boundWelcome, deviceKeys, savedDevice } from "./device.fixture.ts";
 
@@ -170,6 +175,7 @@ class Browser {
       base: new URL("https://server.invalid/"),
       identity: key.did,
       channels: {
+        inUse: false,
         open: () => Promise.resolve({ socket: socket as unknown as WebSocket }),
         refresh: () => Promise.resolve(),
         close: () => socket.close(),
@@ -188,7 +194,31 @@ class Browser {
         requires: [],
       }));
     };
-    return { deployment, challenge, opened: opened.promise, deliver };
+    return {
+      deployment,
+      listening: listening.promise,
+      challenge,
+      opened: opened.promise,
+      deliver,
+    };
+  }
+
+  /** Opens a session that the server refuses for `reason`. */
+  async refuse(
+    device: DeviceIdentity,
+    reason: "unavailable" | "authentication",
+  ) {
+    const { deployment, listening, deliver } = this.#serve(device, offers);
+    const pending = connectDevice(
+      deployment,
+      device,
+      device.principal,
+      () => Promise.resolve(),
+    );
+    await listening;
+    await turn();
+    deliver(encodeControl({ kind: "refused", reason, features: [] }));
+    await pending;
   }
 
   /**
@@ -337,6 +367,27 @@ describe("held plans", () => {
       // Nothing awaits between the two.
       expect(device.keptPlans(own)?.hashes()).toHaveLength(Number(count));
     }
+  });
+
+  it("are named again after a server was unavailable, and not after it refused the device", async () => {
+    const browser = new Browser();
+    const device = await browser.link(new SigningKey());
+    await browser.page(device, whole);
+
+    await expect(browser.refuse(device, "unavailable")).rejects.toThrow(
+      ServerUnavailable,
+    );
+    await turn();
+    const { open, plans } = await browser.page(device, named);
+    expect(claim(open)).toEqual([hash]);
+    expect(plans).toEqual(whole);
+
+    await expect(browser.refuse(device, "authentication")).rejects.toThrow(
+      "Session ended (authentication)",
+    );
+    await turn();
+    expect(claim((await browser.open(device)).open)).toBeUndefined();
+    expect(await browser.records()).toEqual([]);
   });
 
   it("are not named to a server that does not offer the feature", async () => {

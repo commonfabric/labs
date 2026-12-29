@@ -930,6 +930,7 @@ impl<'a> Checker<'a, '_> {
                 ("AnyOf", [T::Tuple(items)]) if !items.is_empty() => T::AnyOf(items.clone()),
                 ("CurrentPrincipal", []) => T::CurrentPrincipal,
 
+                ("Access", []) => T::access(),
                 ("Principal", []) => T::Principal,
                 ("Profile", []) => {
                     T::record([("principal", T::Principal), ("displayName", T::String)])

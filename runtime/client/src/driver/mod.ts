@@ -86,6 +86,22 @@ type Request =
   | Describe
   | Extract<SpaceRequest, { kind: "create" }>;
 
+type SubscriptionOptions = Partial<
+  Pick<
+    SubscribeMessage,
+    | "space"
+    | "instance"
+    | "branch"
+    | "once"
+    | "projection"
+    | "view"
+    | "window"
+    | "parameters"
+    | "includeChanges"
+    | "heldPlanHashes"
+  >
+>;
+
 /** Optional destination and evidence for an invocation. */
 type CallOptions = Pick<EventMessage, "branch" | "planHash" | "evidence"> & {
   instance?: string;
@@ -467,8 +483,7 @@ export class RowDriver {
         coordinates: !this.#spaceKey,
       },
       (m) => m.kind === "resolved" && m.requestId === requestId ? m : undefined,
-      false,
-      opening,
+      { opening },
     );
     const { result } = reply;
     if (opening) {
@@ -523,8 +538,7 @@ export class RowDriver {
       { kind: "describe", requestId, instance, space, branch },
       (m) =>
         m.kind === "described" && m.requestId === requestId ? m : undefined,
-      false,
-      opening,
+      { opening },
     );
     if (opening) this.#connection.engine?.describedFirst(description);
     // A read in another space leaves this driver's signing target unchanged.
@@ -679,24 +693,13 @@ export class RowDriver {
     });
   }
 
-  /** Subscribes from a baseline or resumes using retained positions. */
-  async subscribe(subId: number, positions?: Positions, options: Partial<
-    Pick<
-      SubscribeMessage,
-      | "space"
-      | "instance"
-      | "branch"
-      | "once"
-      | "projection"
-      | "view"
-      | "window"
-      | "parameters"
-      | "includeChanges"
-      | "heldPlanHashes"
-    >
-  > = {}) {
+  #subscription(
+    subId: number,
+    positions: Positions | undefined,
+    options: SubscriptionOptions,
+  ): SubscribeMessage {
     const space = options.space ?? this.#space;
-    const request: SubscribeMessage = {
+    return {
       kind: "subscribe",
       subId,
       requestId: this.#nextRequest(),
@@ -713,6 +716,15 @@ export class RowDriver {
       instance: options.instance ?? this.#rootFor(space).instanceId,
       view: options.view ?? this.#rootFor(space).rootViewId,
     };
+  }
+
+  /** Subscribes from a baseline or resumes using retained positions. */
+  async subscribe(
+    subId: number,
+    positions?: Positions,
+    options: SubscriptionOptions = {},
+  ) {
+    const request = this.#subscription(subId, positions, options);
     const reply = await this.#view(request);
     const next = reply.kind === "first"
       ? reply.positions
@@ -739,17 +751,40 @@ export class RowDriver {
    * subscription takes its ID from the descending end of the session's
    * request range, leaving low IDs for caller-managed subscriptions.
    */
-  async *follow(instance: string, view: number) {
+  async *follow(
+    instance: string,
+    view: number,
+    options: { signal?: AbortSignal; wholeList?: boolean } = {},
+  ) {
+    const { signal } = options;
+    if (signal?.aborted) return;
     const subId = 0xffff_ffff - this.#transcript.request;
-    const first = await this.subscribe(subId, undefined, { instance, view });
-    if (first.kind === "refusal") throw refusedView(first);
-    if (first.kind !== "first") throw new RowUnavailable("View unavailable");
+    const count = options.wholeList && this.#welcome?.limits.window;
+    // Wake the reader on an idle connection too. Readers of other exports
+    // recheck their own position before taking the next delivery.
+    const wake = () => {
+      this.#transcript.changed.resolve();
+      this.#transcript.changed = Promise.withResolvers<void>();
+    };
+    signal?.addEventListener("abort", wake);
+    let opened = false;
     try {
+      const request = this.#subscription(subId, undefined, {
+        instance,
+        view,
+        ...(count && { window: { count, cursor: new Uint8Array() } }),
+      });
+      const first = await this.#view(request, signal);
+      if (signal?.aborted) return;
+      if (first.kind === "refusal") throw refusedView(first);
+      if (first.kind !== "first") throw new RowUnavailable("View unavailable");
+      opened = true;
       yield { subId, message: first };
       // Renderer-only deliveries do not occupy directory history.
       let index = this.#transcript.messages.lastIndexOf(first) + 1;
-      while (true) {
-        const message = await this.receive(index++);
+      while (!signal?.aborted) {
+        const message = await this.#delivery(index++, signal);
+        if (signal?.aborted) return;
         if (message.kind === "first" && message.subId === subId) {
           yield { subId, message };
         } else if (
@@ -768,8 +803,13 @@ export class RowDriver {
           }
         }
       }
+    } catch (error) {
+      if (!signal?.aborted) throw error;
     } finally {
-      if (!this.#transcript.failure) this.unsubscribe(subId);
+      signal?.removeEventListener("abort", wake);
+      if ((opened || signal?.aborted) && !this.#transcript.failure) {
+        this.unsubscribe(subId);
+      }
     }
   }
 
@@ -1056,7 +1096,13 @@ export class RowDriver {
     if (!Number.isSafeInteger(index) || index < 0) {
       throw new RangeError("Invalid transcript index");
     }
+    return await this.#delivery(index);
+  }
+
+  /** A follow wakes the transcript on cancellation, even before its baseline. */
+  async #delivery(index: number, signal?: AbortSignal): Promise<Delivery> {
     while (index >= this.#transcript.messages.length) {
+      signal?.throwIfAborted();
       if (this.#transcript.failure) throw this.#transcript.failure;
       await this.#transcript.changed.promise;
     }
@@ -1246,27 +1292,32 @@ export class RowDriver {
   /** Matches window and resume deltas by both subscription and request. */
   #view(
     request: Extract<KnownClientMessage, { kind: "subscribe" | "window" }>,
+    signal?: AbortSignal,
   ) {
     const matches = (item: { subId: number; requestId?: number }) =>
       item.subId === request.subId && item.requestId === request.requestId;
-    return this.#exchange(request, (message) => {
-      const end = message.kind === "frame" && message.refusals?.find(matches);
-      if (end) {
-        return {
-          kind: "refusal" as const,
-          reason: "refused" as const,
-          seq: message.seq,
-          ...end,
-        };
-      }
-      if (message.kind === "frame" && message.deltas.some(matches)) {
-        return message;
-      }
-      if (
-        (message.kind === "first" || message.kind === "refusal") &&
-        matches(message)
-      ) return message;
-    });
+    return this.#request(
+      request,
+      (message) => {
+        const end = message.kind === "frame" && message.refusals?.find(matches);
+        if (end) {
+          return {
+            kind: "refusal" as const,
+            reason: "refused" as const,
+            seq: message.seq,
+            ...end,
+          };
+        }
+        if (message.kind === "frame" && message.deltas.some(matches)) {
+          return message;
+        }
+        if (
+          (message.kind === "first" || message.kind === "refusal") &&
+          matches(message)
+        ) return message;
+      },
+      { signal },
+    );
   }
 
   /** A receipt names only the event ID, even on a session spanning spaces. */
@@ -1279,12 +1330,14 @@ export class RowDriver {
       request.kind === "event" || request.kind === "save" && !request.check
         ? request.clientEventId
         : undefined;
-    if (id === undefined) return this.#request(request, select, reviewedSpace);
+    if (id === undefined) {
+      return this.#request(request, select, { reviewedSpace });
+    }
     const pending = this.#transcript.pendingEvents;
     if (pending.has(id)) throw new Error("Event ID already in flight");
     pending.add(id);
     try {
-      return await this.#request(request, select, reviewedSpace);
+      return await this.#request(request, select, { reviewedSpace });
     } finally {
       pending.delete(id);
     }
@@ -1294,8 +1347,11 @@ export class RowDriver {
   async #request<T>(
     request: Request,
     select: (message: Delivery) => T | undefined,
-    reviewedSpace: boolean,
-    opening = false,
+    { reviewedSpace, opening, signal }: {
+      reviewedSpace?: boolean;
+      opening?: boolean;
+      signal?: AbortSignal;
+    },
   ): Promise<T> {
     if (request.kind === "event" || request.kind === "save" && !request.check) {
       this.#preparing++;
@@ -1326,7 +1382,7 @@ export class RowDriver {
       if (sent) await sent;
     }
     while (true) {
-      const message = await this.receive(index++);
+      const message = await this.#delivery(index++, signal);
       if (
         (request.kind === "describe" || request.kind === "resolve" ||
           request.kind === "source") &&

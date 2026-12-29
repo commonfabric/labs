@@ -404,10 +404,12 @@ mod tests {
             .transact(|db, _| {
                 sent(db, 1, 10)?;
                 sent(db, 2, 10)?;
-                scan(db, 3, 10)
+                scan(db, 3, 10)?;
+                db.execute("INSERT INTO deferred_issue_scans VALUES(3,x'07')", [])
             })
             .unwrap();
         store.write(|w| w.record_reviewed_origin(1)).unwrap();
+        assert_eq!(store.deferred_scan(3).unwrap(), Some(vec![7]));
         store
             .transact(|db, _| {
                 db.execute(
@@ -421,6 +423,7 @@ mod tests {
             .unwrap();
         store.park().unwrap();
         let store = Store::open(file).unwrap();
+        assert_eq!(store.deferred_scan(3).unwrap(), None);
         let presses = [10, 11, 12].map(|batch| store.chain_presses(batch).unwrap());
         assert_eq!(presses, [vec![1], vec![1], vec![]]);
     }
@@ -544,10 +547,24 @@ mod tests {
         let mut store = Store::open(root.path().join("space")).unwrap();
         store.install_origins().unwrap();
         // The target of such an event ends with its retry key.
-        let (target, retry_key) = ([5u8; 68], [5u8; 32]);
+        let retry_key = [5u8; 32];
+        let issue = EventTarget {
+            instance: [3; 32],
+            handler: 4,
+            owning_row: Some(retry_key),
+        };
+        let target = issue.encode();
         store
-            .transact(|db, _| db.execute("INSERT INTO issue_sources VALUES(?,41)", [target]))
+            .transact(|db, _| {
+                db.execute("INSERT INTO issue_sources VALUES(?,41)", [&target])?;
+                db.execute(
+                    "INSERT INTO queued_issues VALUES(?,8,?,?,?)",
+                    params![target, issue.instance, issue.handler, retry_key],
+                )
+            })
             .unwrap();
+        assert_eq!(store.queued_issues(8).unwrap(), [issue]);
+        assert!(store.queued_issues(9).unwrap().is_empty());
         assert!(store.holds_issues(41).unwrap());
         assert!(!store.holds_issues(42).unwrap());
         store
@@ -560,5 +577,6 @@ mod tests {
             })
             .unwrap();
         assert!(!store.holds_issues(41).unwrap());
+        assert!(store.queued_issues(8).unwrap().is_empty());
     }
 }
