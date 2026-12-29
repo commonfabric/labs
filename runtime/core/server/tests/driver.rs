@@ -218,6 +218,7 @@ mod vectors {
     struct Vectors {
         accepted: Vec<Vector>,
         skipped: Vec<Vector>,
+        unknown: Vec<Vector>,
         refused: Vec<Vector>,
     }
 
@@ -355,6 +356,7 @@ mod vectors {
             Outcome::Busy { retry_after_ms } => {
                 json!({"kind": "busy", "retryAfterMs": retry_after_ms})
             }
+            Outcome::Unknown => json!({"kind": "unknown"}),
             other => panic!("Expected full reply, got {other:?}"),
         };
         value["clientEventId"] = json!(hex(&event.client_event_id));
@@ -558,8 +560,8 @@ mod vectors {
     }
 
     impl Vector {
-        // A skipped kind has a valid envelope but no known encoding. Only
-        // decoder failures count as refusals.
+        // A skipped kind, and an unknown answer, have a valid envelope but no
+        // known encoding. Only decoder failures count as refusals.
         fn decode(&self) -> Result<(Value, Option<Vec<u8>>), String> {
             let mut bytes = hex::decode(&self.hex).unwrap();
             bytes.resize(bytes.len() + self.zero_bytes, 0);
@@ -572,23 +574,22 @@ mod vectors {
                     {
                         return Err("wrong direction".into());
                     }
-                    let encoded = message.encode().ok_or("not encoded")?;
-                    return Ok((control(&message), Some(encoded)));
+                    return Ok((control(&message), message.encode()));
                 }
                 ("client", Some(8 | 9)) | ("server", Some(10 | 11)) => {
                     let m = SourceMessage::decode(&bytes).ok_or("not a source message")?;
                     return Ok((source(&m), Some(m.encode().unwrap())));
                 }
                 ("client", _) => {
-                    ClientMessage::decode(&bytes).map(|m| (client(&m), m.encode().unwrap()))
+                    ClientMessage::decode(&bytes).map(|m| (client(&m), m.encode().ok()))
                 }
                 ("server", _) => {
-                    ServerMessage::decode(&bytes).map(|m| (server(&m), m.encode().unwrap()))
+                    ServerMessage::decode(&bytes).map(|m| (server(&m), m.encode().ok()))
                 }
                 _ => panic!("Unknown direction"),
             };
             match decoded {
-                Ok((value, bytes)) => Ok((value, Some(bytes))),
+                Ok(message) => Ok(message),
                 Err(DecodeError::Unknown { kind }) => {
                     Ok((json!({"kind": "unknown", "tag": kind}), None))
                 }
@@ -615,7 +616,11 @@ mod vectors {
         let vectors: Vectors =
             serde_json::from_str(include_str!("../../abi/vectors/messages.json")).unwrap();
         for vector in &vectors.accepted {
+            assert!(vector.decode().unwrap().1.is_some());
             vector.check();
+        }
+        for vector in &vectors.unknown {
+            assert_eq!(vector.decode().unwrap(), (vector.value.clone(), None));
         }
         for vector in &vectors.skipped {
             vector.check();

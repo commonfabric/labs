@@ -132,6 +132,13 @@ function checkMessages() {
       messages.outcomes,
     ]
   ) {
+    // This client refuses a message with a number that it does not know.
+    const unknown = "unknown" in group ? group.unknown : [];
+    for (const v of unknown) {
+      const direction = "direction" in v ? v.direction : undefined;
+      assertThrows(() => packet(Uint8Array.fromHex(v.hex), direction));
+      count++;
+    }
     for (const v of [...group.accepted, ...group.skipped]) {
       checkMessage(v);
       if ("after" in v) {
