@@ -364,7 +364,9 @@ describe("EngineSession", () => {
       reason: "refused",
       code: "not-found",
     }));
-    await expect(home.resolve(address)).rejects.toThrow("Request refused");
+    await expect(home.resolve(address)).rejects.toThrow(
+      "This page does not exist, or you cannot open it.",
+    );
     await expect(screen).rejects.toThrow("No opening view");
     expect(engine!.firstScreen).toBeUndefined();
     expect(sent).toHaveLength(0);
@@ -393,9 +395,118 @@ describe("EngineSession", () => {
         const error = await read.catch((error) => error);
         expect(error).toBeInstanceOf(RowUnavailable);
         expect(error.code).toBe(code === "unavailable" ? code : undefined);
+        expect(error.message).toBe(
+          code === "unavailable"
+            ? "This page is unavailable."
+            : "This page does not exist, or you cannot open it.",
+        );
       }
       await home.close();
     }
+  });
+
+  it("leaves the proposal panel's subscription with the directory", async () => {
+    const { home, engine } = directoryPair(true);
+    const response = {
+      kind: "first" as const,
+      seq: 1n,
+      requestId: 1,
+      subId: 0x7fff_fff0,
+      positions: { space: 1n, generation: 1n },
+      rows: empty,
+      supportRows: empty,
+      plans: empty,
+      identifiers: empty,
+      labels: empty,
+    };
+    expect(engine!.receive(response, encodeMessage(response))).toBe(response);
+    await home.close();
+  });
+
+  it("shares the space for 256 subscriptions across mounted pages", async () => {
+    const { home, engine } = directoryPair(true);
+    const a = engine!.mount();
+    const b = engine!.mount();
+    const parts = Array.from({ length: 254 }, () => a.nextPart());
+    expect(new Set(parts).size).toBe(254);
+    expect(b.nextPart()).toBeUndefined();
+    a.forget(parts[0]!);
+    expect(b.nextPart()).toBeGreaterThan(parts.at(-1)!);
+    await home.close();
+  });
+
+  it("delivers a part and its page together, apart from other mounts", async () => {
+    const { home, engine, socket, deliver, sent } = directoryPair(true);
+    const page = engine!.mount();
+    const other = engine!.mount();
+    const part = page.nextPart()!;
+    const transport = new WebSocketRowTransport();
+    transport.connect(socket, page);
+    const received: number[][] = [];
+    transport.listen({
+      connected() {},
+      receive(bytes) {
+        const message = decodeServerMessage(bytes);
+        if (message.kind === "frame") {
+          received.push(message.deltas.map((d) => d.subId));
+        }
+        if (message.kind === "first") received.push([message.subId]);
+      },
+      fail(error) {
+        throw error;
+      },
+    });
+    const requestId = page.nextRequest();
+    transport.send(
+      encodeMessage({
+        ...sub,
+        kind: "subscribe",
+        subId: part,
+        view: 0,
+        page: "private",
+        requestId,
+        heldPlanHashes: [],
+      }),
+    );
+    expect(decodeClientMessage(sent[0])).toMatchObject({
+      page: "private",
+      view: 0,
+      subId: part,
+    });
+    const positions = { space: 1n, generation: 1n };
+    const dictionaries = { plans: empty, identifiers: empty, labels: empty };
+    deliver(
+      encodeMessage({
+        ...dictionaries,
+        kind: "first",
+        seq: 1n,
+        requestId,
+        subId: part,
+        positions,
+        rows: empty,
+        supportRows: empty,
+      }),
+    );
+    deliver(
+      encodeMessage({
+        ...dictionaries,
+        kind: "frame",
+        seq: 2n,
+        outcomes: [],
+        deltas: [page.subId, part, other.subId].map((subId) => ({
+          subId,
+          positions,
+          delta: empty,
+        })),
+      }),
+    );
+    expect(received).toEqual([[part], [page.subId, part]]);
+    transport.close();
+    expect(sent.slice(1).map((bytes) => decodeClientMessage(bytes))).toEqual([
+      { kind: "unsubscribe", subId: page.subId },
+      { kind: "unsubscribe", subId: part },
+    ]);
+    await home.close();
   });
 
   it("keeps the wire sequence and replacement mode across directory reads", async () => {
@@ -860,7 +971,11 @@ describe("RowDriver", () => {
 
       it("separates simultaneous follows and ignores unrelated baselines", async () => {
         const { home, target, sent, deliver } = directoryPair();
-        const one = home.follow("11".repeat(32), 17);
+        const stop = new AbortController();
+        const one = home.follow("11".repeat(32), 17, {
+          signal: stop.signal,
+          wholeList: true,
+        });
         const two = target.follow("22".repeat(32), 17);
         const a = one.next();
         const b = two.next();
@@ -891,7 +1006,9 @@ describe("RowDriver", () => {
         baseline(3n, 7, 8);
         baseline(4n, right.subId, right.requestId);
         expect((await next).value).toMatchObject({ message: { seq: 4n } });
-        await one.return();
+        const idle = one.next();
+        stop.abort();
+        expect((await idle).done).toBe(true);
         await two.return();
         expect(sent.slice(2).map((bytes) => decodeClientMessage(bytes)))
           .toMatchObject([
@@ -1080,6 +1197,25 @@ describe("RowDriver", () => {
         await home.close();
       });
     }
+
+    it("cancels a follow before the baseline without waiting for another message", async () => {
+      const { home, sent } = directoryPair();
+      const controller = new AbortController();
+      const { signal } = controller;
+      const opening = home.follow(instance, 17, { signal }).next();
+      const { subId } = ids(sent[0]);
+      controller.abort();
+      expect((await opening).done).toBe(true);
+      expect(decodeClientMessage(sent[1])).toMatchObject({
+        kind: "unsubscribe",
+        subId,
+      });
+      expect((await home.follow(instance, 17, { signal }).next()).done).toBe(
+        true,
+      );
+      expect(sent.length).toBe(2);
+      await home.close();
+    });
 
     it("follow() throws `DirectoryBusy` when an answered view ends", async () => {
       const { home, sent, deliver } = directoryPair();
@@ -1292,11 +1428,12 @@ describe("RowDriver", () => {
     const { driver } = signedDirectory(socket, key);
     try {
       await driver.resolve("cf://example.org", { branch });
+      const missing = "This page does not exist, or you cannot open it.";
       await expect(driver.describe(instance, { branch })).rejects.toThrow(
-        "refused",
+        missing,
       );
       await expect(driver.read(4, { instance, branch })).rejects.toThrow(
-        "unavailable",
+        missing,
       );
       await driver.subscribe(1, undefined, { instance, branch, view: 4 });
       const event = driver.event(5, new Uint8Array(), undefined, {

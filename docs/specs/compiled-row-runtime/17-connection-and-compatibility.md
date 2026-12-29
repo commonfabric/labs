@@ -87,8 +87,21 @@ named features.
   who creates a space
   ([SPACE-5](21-spaces-and-membership.md#what-a-space-is)) and decides
   nothing else about a principal: a principal that authenticates is refused
-  a session for no reason outside CONN-11. A server that lacks what the
-  handshake needs, such as the deployment's signing key, does not start. The
+  a session for no reason outside CONN-11. A deployment may, however, let its
+  operator block a key or a person until a time that the operator states. The
+  block covers each session whose proven chain names that key or person, as
+  signer, issuer or delegate, and each session that presents a `reads-for`
+  delegation
+  ([IDENT-24](22-identity-and-delegation.md#representing-a-principal)) which
+  that key or person issued. It covers no other session, such as one of
+  another key that holds a role of its own, or one that a service opens for
+  somebody else. Until the stated time the deployment refuses a session that
+  the block covers with `authentication`, and ends an open one with `closing`
+  and `authority`. Both messages are the same as for a chain that does not
+  hold. An event already admitted runs and settles. One not yet admitted gets
+  no refusal, unlike in IDENT-20, so the client keeps it. A server that lacks
+  what the handshake needs, such as the deployment's signing key, does not
+  start. The
   operator's own routes report the state of the process and stop it. None of
   them changes a member relation, a delegation, a revocation, or a row: an
   operator who must change one does it as a principal with a role, on a
@@ -135,6 +148,11 @@ named features.
   The optional `parts` feature says that the page opens the instances it shows
   with subscriptions of their own. The server then sends the address of each
   instance and draws none of them (CLIENT-41).
+  With `tab-list-changes`, the outcome of an event also states what the
+  server's run changed in the lists of the tab
+  ([CLIENT-143](09-client-and-rendering.md)). A page that does not list it
+  keeps what its own run of the handler did. A server that does not offer it
+  states no such changes, and the page does the same.
   The optional `lock-edits` feature allows a client to confirm declaration
   renames and retirements on a source save or preview in lock update mode.
   The client checks the offers in `welcome` before sending those decisions,
@@ -261,6 +279,35 @@ closes that connection without an `open`.
   2,048 UTF-8 bytes). This requests reads on the authenticated session.
   The address grants no authority and does not enter the signature or
   the session anchor.
+  When `challenge` offers `held-plans`, an engine client that lists it in
+  `understands` may name in tag 17 of `open` the hashes of plans that it
+  keeps ([REPLICA-59](30-client-replica.md#kept-plans)): 1 to 64 distinct
+  32-byte hashes in increasing byte order, one after another. An `open`
+  with any other value there is refused with `authentication`. Where the
+  offers in `welcome` include `held-plans`, each `first` of the session
+  names such a plan in its table of plans with an empty byte string in
+  place of the plan. The field asks for fewer bytes and does nothing else.
+  It grants no authority, and enters neither the signature nor the session
+  anchor. The server applies it to a finished message, after every
+  decision about access and labels, so that it changes no decision and no
+  other message. It does not say whether the server knows a hash that a
+  `first` does not name. A client ends the connection when a `first` names
+  a plan that it does not keep.
+  The client names plans only after `challenge` states the identity that
+  it holds for the deployment. That statement is not a proof. The proof is
+  in `welcome` (CONN-9), and waiting for it would cost a round trip. A
+  false server that receives connections for the authority, which over TLS
+  needs a certificate for it, therefore learns the hashes. The same `open`
+  tells it the person's identifier and the address of the page, which names
+  the space. The hashes add which plans the person's pages of that space
+  used, up to the bound above. For a plan whose content the false server
+  knows, such as that of a published pattern, this tells it that the person
+  opened the pattern there. For any other plan, the hash tells it neither
+  the source text nor the name. A page's plans include those of the parts
+  that it embeds from other spaces, and they are kept under the space of
+  the page. So the hashes can also tell which known patterns such a part
+  uses. They do not name the other space, and the plans kept under another
+  space are not named.
   When enrolling a device, the client may include the issuer's signed
   home-space genesis as a `create` message in tag 12. The issuer must be
   both the space identifier and its first owner. This requires one direct,
@@ -332,7 +379,8 @@ closes that connection without an `open`.
      the sequence ends. The subscription starts with an empty cursor, a
      window of 65,536, no parameters, no held plans and no saved
      positions. It asks for a change list if the session listed
-     `first-drawing`.
+     `first-drawing`. The plans that `open` names (CONN-8) are left out
+     of the response as out of any other `first`.
 - **CONN-10.** A nonce is used once. An `open` that names a nonce the
   server did not send on this connection, or that arrives after the time
   the deployment's configuration allows, is refused.
@@ -343,8 +391,8 @@ closes that connection without an `open`.
   | --- | --- | --- |
   | `features` | The client requires a feature the server lacks | Reports the features. A new build of the server is needed |
   | `update-required` | The client lacks a feature the server requires, or its core runs none of the server's plan formats and profiles | Loads a newer build (CONN-21) or reports that the tool has to be updated |
-  | `authentication` | The signature, the chain, or the stated scope does not hold | Does not retry with the same credentials |
-  | `unavailable` | The server cannot open a session now | Waits the stated time and connects again |
+  | `authentication` | The signature, the chain, or the stated scope does not hold, or an operator blocked the client (CONN-23) | Does not retry by itself with the same credentials |
+  | `unavailable` | The server cannot open a session now | Waits and connects again. The wait is at least the stated time, and at least an interval that grows with each refusal up to 10 seconds. A random part is added |
 
   A principal the deployment's configuration does not admit gets
   `authentication`. Nothing in a `refused` depends on a space.
@@ -400,6 +448,7 @@ struct Open {
     core: Option<CoreSupport>, // plan formats and execution profiles
     client: Option<ClientInfo>, // name and build, for diagnosis
     first_view: Option<Address>, // first-view on an engine session
+    held_plans: Vec<Hash>, // held-plans on an engine session
 }
 
 struct Welcome {
@@ -496,7 +545,7 @@ struct Welcome {
   | --- | --- | --- |
   | `restart` | The process is stopping, the deployment is being upgraded, or the client released this session | On a requested release, expects no retry delay and stops. Otherwise waits the stated time, reads the server description again, and connects |
   | `expired` | The session was not renewed | Connects again |
-  | `authority` | A delegation in the chain no longer holds ([IDENT-20](22-identity-and-delegation.md#ending-a-delegation)) | Does not connect with the same chain |
+  | `authority` | A delegation in the chain no longer holds ([IDENT-20](22-identity-and-delegation.md#ending-a-delegation)), or an operator blocked the client (CONN-23) | Does not connect by itself with the same chain |
   | `protocol` | The session sent a message the server could not read, or one that its state does not allow. Its number in the message is 4 | Reports a fault of the client, and does not expect the same client to fare better on a new session |
   | `features` | The server now requires a feature the session did not list, or no longer offers one it requires | As for `refused` with the matching reason |
 
@@ -538,15 +587,15 @@ struct Welcome {
     only when its program asks. An interactive program asks only when its
     person asks. Any other program waits in the same way between its requests,
     and its own wait goes on to double up to a minute.
-  - _It keeps its unsettled events_, and returns them to its program with the
-    reason, or with `unknown`. A view that stays on the page keeps them with
-    the rest of what [CLIENT-7](09-client-and-rendering.md#the-browser-host)
-    names. Before the client ends or loads its page again, it writes them to
-    storage that its next start reads for the same principal. Where it cannot,
-    it tells the person which actions were not confirmed. When the person closes
-    the page or loads it again,
-    [CLIENT-136](09-client-and-rendering.md#the-protocol) says what happens
-    to the events that are not in that storage.
+  - _It keeps its unsettled events_, until its person gives them up, and
+    returns them to its program with the reason, or with `unknown`. A view that
+    stays on the page keeps them with the rest of what
+    [CLIENT-7](09-client-and-rendering.md#the-browser-host) names. Before the
+    client ends or loads its page again, it writes them to storage that its
+    next start reads for the same principal. Where it cannot, it tells the
+    person which actions were not confirmed. When the person closes the page or
+    loads it again, [CLIENT-136](09-client-and-rendering.md#the-protocol) says
+    what happens to the events that are not in that storage.
 - **CONN-28.** An answer to one request that the client does not know ends
   only that request.
 
@@ -569,10 +618,11 @@ struct Welcome {
 A part of CONN-27 is built. A page of the browser shell that opens or shows a
 pattern connects again by itself after a lost connection, `restart` and
 `expired`. It keeps its views and their events while it does, and goes on after
-`unavailable`. Its own wait has the bounds above, but it makes the first
-attempt at once and adds no random time. Before it loads a newer build, it
-writes its events to storage, or tells the person which were not confirmed. The
-rest of CONN-27, and CONN-28, are not built.
+`unavailable`. Its own wait has the bounds above, but after a lost connection
+it makes the first attempt at once. Its random time is at most half of the
+wait, and is not held to a minute. Before it loads a newer build, it writes its
+events to storage, or tells the person which were not confirmed. The rest of
+CONN-27, and CONN-28, are not built.
 
 ### Builds and assets
 
@@ -625,7 +675,8 @@ rest of CONN-27, and CONN-28, are not built.
   | An unsettled event and its bytes | It settles or is rejected ([CALL-10](20-invocation-and-outcomes.md#the-states-of-an-event)) |
 
   An engine client keeps these in its replica, which
-  [Client replica](30-client-replica.md) specifies.
+  [Client replica](30-client-replica.md) specifies. A browser with no
+  replica keeps plans under REPLICA-59.
 
 ## Failure modes this design rules out
 
@@ -643,9 +694,10 @@ rest of CONN-27, and CONN-28, are not built.
 | A session that reads slowly is closed, and its pending events are resent as a storm | CONN-18 | T-CONN-11 | E-008 |
 | A client written in another language decodes rows with its own reading of the format | CONN-2 | T-CONN-1 | E-009 |
 | The description or a refusal tells a caller with no role which spaces a server holds | CONN-4, CONN-11 | T-CONN-12 | E-043 |
-| A client connects again without pause or together with all others, for ever after a reason it does not know, or not at all after a lost connection | CONN-27 | T-CONN-17 | |
-| A person's unconfirmed actions are lost without notice when a session ends, or a saved change is reported as refused | CONN-27, CONN-28 | T-CONN-17, T-CONN-18 | |
+| A client connects again without pause or together with all others, for ever after a reason it does not know, or not at all after a lost connection | CONN-27 | T-CONN-18 | |
+| A person's unconfirmed actions are lost without notice when a session ends, or a saved change is reported as refused | CONN-27, CONN-28 | T-CONN-18, T-CONN-19 | |
 | An event or batch signature signed in an earlier session is replayed on a new connection, or two sessions on one connection share a `session_anchor` or `micro` transport key | CONN-24, CONN-26 | T-CONN-16 | |
+| A client names the hash of a plan that it was never sent, and learns from the response whether the server has it | CONN-8 | T-CONN-17 | |
 
 ## Tests
 
@@ -692,7 +744,9 @@ rest of CONN-27, and CONN-28, are not built.
   open and events unsettled, with and without a restart of the server.
   On the new session the client receives the changes since its positions
   or the window again, each event settles once, and the server holds no
-  state of the earlier session, counted in its tables.
+  state of the earlier session, counted in its tables. A server that
+  answers `unavailable` a few times delays the first session of a page,
+  and a later one, and ends neither.
 - **T-CONN-6. A changed generation.** A space is restored from a backup
   while a client is connected and holds rows from after the backup. On
   its next session the client discards them, receives the restored rows,
@@ -759,6 +813,19 @@ rest of CONN-27, and CONN-28, are not built.
   configuration keys holds none that names an owner, a member, a space, a
   plan, or a root instance, and no route of the operator's changes a member
   relation, a delegation, a revocation, or a row.
+
+  Where a deployment lets its operator block a client, the operator blocks one
+  key while an event of it waits: its session ends with `authority`, the event
+  gets no refusal, and a new `open` is refused with `authentication`. Both
+  messages are equal, byte for byte, to those for a chain that does not hold.
+  Another session on the same connection, which the block does not cover, goes
+  on. Another device of the same person is still served, until the operator
+  blocks the person. Then a profile and an agent of the person are refused too.
+  So is a device that presents the person's `reads-for` delegation and no
+  chain. The same device opens a session without that delegation. A service
+  that acts for two people keeps its session for the second. After the stated
+  time each opens a session again when its program asks, and an event within
+  the retry window settles once. This part of the test is not built.
 - **T-CONN-14. Several sessions on one connection.** On one connection a
   client opens a session as a person and a second as a profile of that
   person. Each gets its own `welcome` and number. A subscription on one is
@@ -791,7 +858,13 @@ rest of CONN-27, and CONN-28, are not built.
   the second session and on the reconnected session, a `renew` keeps the
   first session's `session_anchor` and `session_slot` valid, and a `micro`
   frame authenticated with another session's `micro_mac_key` is refused.
-- **T-CONN-17. Connecting again.** The connection is cut, an attempt to
+- **T-CONN-17. Held plans.** An `open` that names the plans of a view gets
+  its `first` with their hashes and no plan bytes, and with every other field
+  as a session that names none gets it. An `open` that names a hash the view
+  does not use gets the same bytes as one that names none. A person without
+  access gets the same refusal whether or not the hash is of a plan that the
+  server holds. A server that does not offer `held-plans` sends every plan.
+- **T-CONN-18. Connecting again.** The connection is cut, an attempt to
   connect fails, and `refused` and `closing` are each sent with every reason
   of CONN-11 and CONN-17 and with one that no version defines, with and
   without a time to wait. The client connects by itself in the cases of
@@ -811,7 +884,7 @@ rest of CONN-27, and CONN-28, are not built.
   again, it still has both, or the person was told which they are. Another
   principal who starts the client gets neither. The browser shell, an
   embedded shell and the native client each pass.
-- **T-CONN-18. Answers the client does not know.** A `refusal` and a
+- **T-CONN-19. Answers the client does not know.** A `refusal` and a
   `rejected` with a reason that no version defines each end their own request
   as refused, with `unknown` as the reason, and the request is not sent again.
   An outcome of a kind that no version defines, and such an answer to an
@@ -821,7 +894,7 @@ rest of CONN-27, and CONN-28, are not built.
   a client that knows the kind learns the outcome of the first one. One that
   does not still holds it as uncertain, and reports it as `Unknowable` after
   the retry window. After each of these, the
-  session serves another request. The three clients of T-CONN-17 each pass.
+  session serves another request. The three clients of T-CONN-18 each pass.
 
 ## Interfaces to other modules
 

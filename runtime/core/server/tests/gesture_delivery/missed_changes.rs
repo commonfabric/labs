@@ -37,7 +37,8 @@ struct Field {
 }
 
 const LINES: &str = "lines: SCOPE<Default<Line[], []>>;";
-const LINE: &str = "s.lines.push({ done: false });";
+// The window cases below add a random draw to each list handler.
+const LINE: &str = "if (s.lines.length === 0) s.lines.push({ done: false });";
 
 const FIELDS: [Field; 7] = [
     Field {
@@ -126,6 +127,15 @@ impl Field {
             .replace("SET", self.set)
             .replace("CLEAR", self.clear)
             .replace("SHOW", self.show);
+        // Keep a window through reconnect for every edit of this list.
+        let source = if self.start == LINE {
+            source.replace(
+                "((_, s) => {",
+                "((_, s, ctx) => { if (ctx.random() < 0) return;",
+            )
+        } else {
+            source
+        };
         compile(&source)
     }
 }
@@ -138,10 +148,21 @@ async fn press(app: &mut Harness, viewer: usize, button: &str) {
 
 /// Changes each field while the first page has no connection. Checks what the
 /// page shows afterwards.
-async fn shows_what_it_missed(scope: &str, viewers: [u8; 2]) {
+async fn shows_what_it_missed(scope: &str, viewers: [u8; 2], fresh: bool) {
     let mut wrong = Vec::new();
     for field in &FIELDS {
-        let mut app = Harness::install(field.page(scope), &viewers).await;
+        let mut app = if fresh {
+            if field.declare != LINES {
+                continue;
+            }
+            let local = Field {
+                start: "s.lines.push({ done: false });",
+                ..*field
+            };
+            Harness::install(local.page(scope), &viewers).await
+        } else {
+            Harness::install(field.page(scope), &viewers).await
+        };
         press(&mut app, 1, "Start").await;
         for (missed, expected) in [
             (&["Set"][..], field.shown_set),
@@ -155,8 +176,11 @@ async fn shows_what_it_missed(scope: &str, viewers: [u8; 2]) {
             assert_eq!(app.view(1).one("p").text, expected);
             let answer = app.reconnect(0).await;
             let shown = &app.view(0).one("p").text;
-            // Only changes arrive, and not the whole page.
-            if shown != expected || !matches!(answer, ServerMessage::Frame(_)) {
+            let delivery = matches!(
+                (&answer, fresh),
+                (ServerMessage::Frame(_), false) | (ServerMessage::First(_), true)
+            );
+            if shown != expected || !delivery {
                 wrong.push(format!(
                     "{} {} {missed:?}: shows {shown}, received {answer:?}",
                     field.declare, field.show
@@ -170,13 +194,20 @@ async fn shows_what_it_missed(scope: &str, viewers: [u8; 2]) {
 
 #[tokio::test]
 async fn a_page_that_reconnects_shows_the_shared_values_that_changed() {
-    shows_what_it_missed("PerSpace", [1, 2]).await;
+    shows_what_it_missed("PerSpace", [1, 2], false).await;
+}
+
+/// A position cannot tell the server whether the page last held the input
+/// rows of a short list or a window of a longer one.
+#[tokio::test]
+async fn a_page_that_reconnects_gets_a_fresh_list_when_it_can_hold_rows() {
+    shows_what_it_missed("PerSpace", [1, 2], true).await;
 }
 
 /// The two pages belong to one person.
 #[tokio::test]
 async fn a_page_that_reconnects_shows_the_personal_values_that_changed() {
-    shows_what_it_missed("PerUser", [1, 1]).await;
+    shows_what_it_missed("PerUser", [1, 1], false).await;
 }
 
 #[tokio::test]
@@ -230,5 +261,33 @@ async fn a_page_that_reconnects_receives_only_what_its_person_can_read() {
     assert!(!carries(&answer, "berry"), "{answer:?}");
     assert_eq!(texts(app.view(0), "p"), ["apple", "apple"]);
     assert_eq!(texts(app.view(1), "p"), ["berry", "berry"]);
+    app.shutdown().await;
+}
+
+/// A finished view with no visible rows does not prove that a list is empty.
+#[tokio::test]
+async fn a_count_waits_when_another_persons_review_is_hidden() {
+    let source = REVIEWS
+        .replace(
+            "const add =",
+            r#"const count = handler<void, State>((_, s) => {
+            if (s.reviews.length === 0) throw new Error("Empty");
+        });
+        const add ="#,
+        )
+        .replace(
+            "<main>",
+            r#"<main><button onClick={count(s)}>Count</button>"#,
+        );
+    let mut app = Harness::install(compile(&source), &[1, 2]).await;
+    press(&mut app, 1, "Berry").await;
+    assert_eq!(texts(app.view(1), "p"), ["berry"]);
+    assert!(texts(app.view(0), "p").is_empty());
+    let count = app.submit(0, click("Count"));
+    assert!(count.event.is_some());
+    assert!(!count.predicted.refused);
+    assert!(texts(&count.predicted, "p").is_empty());
+    app.settle(count).await;
+    assert!(texts(app.view(0), "p").is_empty());
     app.shutdown().await;
 }

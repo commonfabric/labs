@@ -520,6 +520,7 @@ pub(super) struct Combined {
     next_reader: AtomicU64,
     epoch: AtomicU64,
     orders: Mutex<Orders>,
+    pub(super) collections: Mutex<super::rows::CollectionReads>,
 }
 
 #[derive(Default)]
@@ -549,6 +550,13 @@ impl Combined {
     pub(super) fn epoch(&self) -> u64 {
         self.epoch.load(Ordering::Acquire)
     }
+
+    /// A deferred transaction can take its first read mark after a new
+    /// writer opens the space. Its commits will advance a different epoch.
+    pub(super) fn close(&self) {
+        self.epoch.fetch_or(1, Ordering::Release);
+    }
+
     pub(super) fn begin(&self, db: &Database) {
         self.epoch.fetch_add(1, Ordering::AcqRel);
         if !self.orders.lock().expect("aggregate orders").is_empty() {

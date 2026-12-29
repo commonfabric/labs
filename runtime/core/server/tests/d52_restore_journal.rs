@@ -415,6 +415,7 @@ async fn check_rule_origins(deferred: bool, files: Files) {
             event: Some(vec![ingress; 32]),
             request: None,
             generation: 0,
+            not_kept: vec![],
             observation: None,
             disposition: call::Disposition::Committed {
                 positions: call::Positions {

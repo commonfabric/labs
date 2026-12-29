@@ -500,7 +500,7 @@ impl Subscription {
                 self.hash,
             );
         } else if self.window.delivery.is_none() {
-            self.sponsor(live, &installed, crate::lifecycle::now() as i64)?;
+            self.serves(live, &installed, crate::lifecycle::now() as i64)?;
         }
         let plan = &installed.plan;
         if self.browser.is_some()
@@ -578,6 +578,7 @@ impl Subscription {
                     &windows,
                     Some(super::Capture::Window(publication.take())),
                     true,
+                    None,
                 )?;
                 if scan.is_some() {
                     projection.search = scan.take();
@@ -1325,13 +1326,19 @@ impl Projection {
 #[derive(Clone, Default)]
 pub(super) struct Publication(Rc<Cell<Option<Inputs>>>);
 
+type Imports = (PlanHash, std::sync::Arc<crate::http::PlanAssets>);
+
 struct Inputs {
+    version: Option<(u64, i64)>,
+    imports: Option<Imports>,
     epoch: u64,
     classes: LabelStore,
     head: ImagePositions,
 }
 
 pub(super) struct PublicationRead {
+    version: Option<(u64, i64)>,
+    imports: Option<Imports>,
     publication: Publication,
     epoch: u64,
     head: ImagePositions,
@@ -1343,18 +1350,23 @@ impl PublicationRead {
         publication: Option<&Publication>,
     ) -> Option<(LabelStore, ImagePositions, Option<Self>)> {
         let stable = publication.zip(snapshot.stable_epoch());
-        let (classes, head) = if let Some((publication, epoch)) = stable
+        let version = snapshot.reader_version();
+        let (classes, head, imports) = if let Some((publication, epoch)) = stable
             && let Some(inputs) = publication.0.take()
             && inputs.epoch == epoch
+            && inputs.version == version
         {
-            (inputs.classes, inputs.head)
+            (inputs.classes, inputs.head, inputs.imports)
         } else {
             (
                 LabelStore::load(snapshot).ok()?,
                 snapshot.image_positions().ok()?,
+                None,
             )
         };
         let read = stable.map(|(publication, epoch)| Self {
+            version,
+            imports,
             publication: publication.clone(),
             epoch,
             head: head.clone(),
@@ -1362,8 +1374,31 @@ impl PublicationRead {
         Some((classes, head, read))
     }
 
+    /// Reuse only the verified imports of the same root under this
+    /// publication's writer. Each recipient resolves its lock and handles.
+    pub(super) fn imports(
+        &mut self,
+        live: &Live,
+        hash: PlanHash,
+    ) -> Option<std::sync::Arc<crate::http::PlanAssets>> {
+        let store = live.core.store();
+        if self.version.is_none() || store.plan_cache_epoch().1 != self.epoch {
+            return live.application.assets(store, hash).ok();
+        }
+        if let Some((root, assets)) = &self.imports
+            && *root == hash
+        {
+            return Some(assets.clone());
+        }
+        let assets = live.application.assets(store, hash).ok()?;
+        self.imports = Some((hash, assets.clone()));
+        Some(assets)
+    }
+
     pub(super) fn finish(self, classes: LabelStore) {
         self.publication.0.set(Some(Inputs {
+            version: self.version,
+            imports: self.imports,
             epoch: self.epoch,
             classes,
             head: self.head,
@@ -1374,7 +1409,7 @@ impl PublicationRead {
 /// Exists for one publication under one space writer. Role, clearance,
 /// catalog and input bindings are fixed for a direct principal in this turn.
 pub(in crate::directory) struct Fanout {
-    time: u64,
+    pub(in crate::directory) time: u64,
     publication: Option<Publication>,
     images: BTreeMap<Group, (Rendered, BTreeSet<[u8; 32]>)>,
     plans: BTreeMap<PlanHash, PublicationPlan>,
@@ -1526,4 +1561,31 @@ fn a_publication_reads_the_dictionary_once_until_the_next_write() {
         .unwrap();
     assert!(read(second) > empty);
     assert_eq!(read(second), empty);
+}
+
+#[test]
+fn a_publication_reloads_imports_after_a_write_on_another_connection() {
+    use commonfabric_core_store::binding::Store;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("store");
+    let store = Store::open(&path).unwrap();
+    let mut reader = store.reader().unwrap();
+    let publication = Publication::default();
+    let mut read = || {
+        let (classes, _, read) = reader
+            .read(|snapshot| Ok(PublicationRead::load(snapshot, Some(&publication)).unwrap()))
+            .unwrap();
+        let mut read = read.unwrap();
+        let reuse = read.imports.is_some();
+        read.imports = Some((PlanHash([1; 32]), Default::default()));
+        read.finish(classes);
+        reuse
+    };
+    assert!(!read());
+    assert!(read());
+    rusqlite::Connection::open(path)
+        .unwrap()
+        .execute("INSERT INTO meta(k, v) VALUES ('marker', X'01')", [])
+        .unwrap();
+    assert!(!read());
 }

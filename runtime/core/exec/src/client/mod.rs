@@ -5,6 +5,7 @@ use std::{collections::BTreeMap, rc::Rc};
 use crate::runtime::{Change as RowChange, HANDLER_BASE_FUEL, Limit, Staged};
 use commonfabric_core_ir::{identity::SpaceIdentity, plan::*};
 use commonfabric_core_kernel::{Atom, Clearance, LabelDictionary, MemoPosition, TimedLabel};
+use commonfabric_core_store::schema::outcome::{Reason, ReasonClass};
 
 use crate::{
     Datum, InstalledPlan, Refusal, Value, World,
@@ -40,7 +41,10 @@ pub use image::{
     ConfirmedRow, RowEdit, decode_field, encode_field, encode_result, materialize, session_key,
     storage_columns, update_rows, valid_input,
 };
-pub use session::{SessionResult, session_values};
+pub use session::{
+    ListChange, ListChanges, ListDelivery, ListPlace, ListStep, ListValue, SessionResult,
+    TabChanges, Told, tab_changes,
+};
 pub use tab_lists::{TabLists, TabValues};
 
 /// Authenticated evidence for a subscription, refreshed with its delivered rows.
@@ -79,7 +83,10 @@ pub struct BrowserPolicy {
 pub const MAX_IDENTIFIER_BYTES: usize = 65_536;
 
 const BUDGET: u64 = 1_048_576;
-const MAX_PLANS: usize = 32;
+/// Maximum number of distinct plans installed in a browser core.
+pub const MAX_PLANS: usize = 256;
+/// Maximum total size of installed executables in a browser core.
+pub const MAX_INSTALLED_BYTES: usize = 32 * 1024 * 1024;
 const MAX_PENDING: usize = 1024;
 const MAX_SUBSCRIPTIONS: usize = 256;
 const MAX_ROWS: usize = 65_536;
@@ -174,10 +181,10 @@ pub struct Allocation {
 }
 
 /// A delivery's effect on pending events.
-#[derive(Clone, Copy, Eq, PartialEq)]
+#[derive(Clone, Eq, PartialEq)]
 pub enum Outcome {
     Committed,
-    Refused,
+    Refused(Reason),
     Fault,
     Busy,
     PlanChanged,
@@ -414,6 +421,7 @@ fn fits(plan: &ExecutablePlan, edit: &Staged) -> bool {
 }
 
 struct Snapshot {
+    held_lists: Rc<PlanKeys<RelationId>>,
     views: views::Image,
     // Decoded rows share this core's label dictionary. Each paint still
     // applies overlays and checks the current session and display clearance.
@@ -463,8 +471,10 @@ struct Pending {
     args: Vec<Datum>,
     session_values: SessionFields,
     lists: TabLists,
-    template: TemplateId,
-    holes: PlanKeys<HoleId>,
+    predict: bool,
+    /// A shifted loop keeps its session writes until settlement. Neither the
+    /// paint nor another gesture can use this run's provisional rows.
+    withdrawn: bool,
     edits: Vec<Staged>,
     allocations: PlanTable<Id, Creation>,
     causes: PlanTable<Id, AllocationCause>,
@@ -479,11 +489,20 @@ struct Pending {
 }
 
 impl Pending {
-    /// Whether the event names a row for which an answer lists no identifier.
-    fn unresolved(&self, completed: &PlanSet<Vec<u8>>, rekeys: &PlanMap<Id, Id>) -> bool {
-        self.causes
-            .iter()
-            .any(|(id, cause)| completed.contains(&cause.event) && !rekeys.contains_key(id))
+    /// A loop gives several creations the same place. Even a unique
+    /// element match cannot authorize a gesture sent before confirmation.
+    fn unresolved(
+        &self,
+        completed: &PlanSet<Vec<u8>>,
+        retained: &PlanSet<Id>,
+        rekeys: &PlanMap<Id, Id>,
+    ) -> bool {
+        self.causes.iter().any(|(id, cause)| {
+            completed.contains(&cause.event)
+                && (cause.creation.place.is_none()
+                    || !retained.contains(id)
+                    || !rekeys.contains_key(id))
+        })
     }
 }
 
@@ -520,6 +539,7 @@ pub struct BrowserCore {
     labels: LabelDictionary,
     classes: PlanTable<u32, TimedLabel>,
     plans: PlanMap<PlanHash, SharedPlan>,
+    plan_bytes: PlanMap<PlanHash, usize>,
     snapshots: PlanMap<u32, Snapshot>,
     presence: PlanMap<(u32, FieldUse), presence::Entries>,
     watermarks: PlanMap<Vec<u8>, MemoPosition>,
@@ -577,6 +597,22 @@ impl BrowserCore {
         plans: &mut PlanMap<PlanHash, SharedPlan>,
         incoming: Vec<PlanBytes>,
     ) -> Result<(), Refusal> {
+        // Charge each executable once. A delivery can fail after verification,
+        // so the committed plan table decides which charges carry forward.
+        self.plan_bytes.retain(|hash, _| plans.contains_key(hash));
+        for entry in &incoming {
+            if !plans.contains_key(&entry.hash) {
+                self.plan_bytes.insert(entry.hash, entry.bytes.len());
+                if self.plan_bytes.len() > MAX_PLANS {
+                    self.limit = Some(("plans", MAX_PLANS as u64));
+                    return Err(Refusal::Limit);
+                }
+            }
+        }
+        if self.plan_bytes.values().sum::<usize>() > MAX_INSTALLED_BYTES {
+            self.limit = Some(("plan-bytes", MAX_INSTALLED_BYTES as u64));
+            return Err(Refusal::Limit);
+        }
         let result = install_plans(plans, incoming);
         match result {
             Err(Refusal::Limit) => self.limit = Some(("plans", MAX_PLANS as u64)),
@@ -729,16 +765,17 @@ impl BrowserCore {
     /// Returns nothing if no view of the subscription reads an edited field.
     /// A tab whose session has `ended` keeps its local drafts.
     fn resume_fields(&mut self, id: u32, ended: bool) -> Result<Option<SessionFields>, Refusal> {
+        let policy = self.delivery_policy(id)?;
         let snapshot = &self.snapshots[&id];
         let request = snapshot.request.clone();
         let installed = self.plans[&request.plan].clone();
         let verified = installed.verified();
-        let views = views::controllers(
+        let views = views::browser_controllers(
             verified.executable(),
+            &policy,
             request.view,
             snapshot.views.keys().map(|key| key.0),
         );
-        let policy = self.delivery_policy(id)?;
         let inputs = views::session_fields(verified.executable(), &policy, views.into_iter());
         // A new version can move the view to the server. Its first result
         // needs the public text typed into the view that ran in the browser.
@@ -1004,6 +1041,7 @@ impl BrowserCore {
             self.snapshot_labels(&decoded.index, &first.policy, &views, None, &plans)?;
         let confirmed = image::Confirmed::new(plan.executable(), first.rows)?;
         let snapshot = Snapshot {
+            held_lists: views::held_lists(plan.executable(), &first.policy, request.view, &views),
             views,
             delivered,
             policy: first.policy,
@@ -1112,7 +1150,14 @@ impl BrowserCore {
         let mut returned = PlanMap::new();
         for mut delta in frame.deltas {
             for result in std::mem::take(&mut delta.session) {
-                returned.insert(result.event.clone(), result);
+                // The fields and the lists of one event arrive apart.
+                match returned.get_mut(&result.event) {
+                    None => _ = returned.insert(result.event.clone(), result),
+                    Some(known) if known.plan == result.plan => {
+                        known.changes.join(result.changes)?;
+                    }
+                    Some(_) => return Err(Refusal::InvalidInput),
+                }
             }
             let Some(snapshot) = self.snapshots.get(&delta.subscription) else {
                 return Err(Refusal::Missing);
@@ -1193,7 +1238,7 @@ impl BrowserCore {
         if !changes.is_empty() {
             return Err(Refusal::InvalidInput);
         }
-        let mut rejected = PlanSet::new();
+        let mut rejected = PlanMap::new();
         let mut completed = PlanSet::new();
         let mut undisclosed = PlanSet::new();
         let mut recovered = PlanMap::new();
@@ -1201,7 +1246,8 @@ impl BrowserCore {
         // of them that are the same rows.
         let mut replaced = PlanMap::new();
         let mut rekeys = PlanMap::new();
-        let mut differing = PlanSet::new();
+        let mut retained = PlanSet::new();
+        let mut differing = PlanMap::new();
         let mut finalized = Vec::new();
         let mut seen = PlanSet::new();
         for settlement in frame.settlements {
@@ -1217,16 +1263,13 @@ impl BrowserCore {
             };
             match settlement.outcome {
                 Outcome::Committed => {
-                    let unresolved = self.pending[index].unresolved(&completed, &rekeys);
+                    let unresolved = self.pending[index].unresolved(&completed, &retained, &rekeys);
                     let mut mapped = PlanMap::new();
                     let mut confirmed = PlanSet::new();
                     for allocation in settlement.allocations {
                         let key = (allocation.site, allocation.ordinal);
-                        if mapped
-                            .insert(key, image::parse_id(&allocation.confirmed))
-                            .is_some()
-                            || !confirmed.insert(allocation.confirmed)
-                        {
+                        let id = image::parse_id(&allocation.confirmed);
+                        if mapped.insert(key, id).is_some() || !confirmed.insert(id) {
                             return Err(Refusal::InvalidInput);
                         }
                     }
@@ -1242,19 +1285,25 @@ impl BrowserCore {
                     } else {
                         None
                     };
-                    let allocations = replay
-                        .as_ref()
-                        .map_or(&self.pending[index].allocations, |run| {
-                            &run.observations.allocations
-                        });
-                    let edits = replay
-                        .as_ref()
-                        .map_or(&self.pending[index].edits, |run| &run.changes);
                     let event = &self.pending[index];
+                    let allocations = match &replay {
+                        Some(run) => run.observations.allocations.clone(),
+                        None => event.allocations.clone(),
+                    };
+                    // A resumed connection can already hold the confirmed
+                    // rows in its first frame when the outcome arrives.
+                    let decoded = replacement
+                        .get(&event.subscription)
+                        .map(|next| &next.decoded)
+                        .or_else(|| self.snapshots.get(&event.subscription).map(|s| &s.decoded));
+                    if let Some(decoded) = decoded {
+                        event.retain_elements(decoded, &mapped, &mut retained);
+                    }
+                    let edits = replay.as_ref().map_or(&event.edits, |run| &run.changes);
                     let plan = self.plans[&event.plan].verified();
                     let same = event.varied.is_none()
-                        && matching::same_places(plan.executable(), edits, allocations, &mapped);
-                    for (&id, made) in allocations {
+                        && matching::same_places(plan.executable(), edits, &allocations, &mapped);
+                    for (&id, made) in &allocations {
                         if let Some(&new) = mapped.get(&(made.site, made.ordinal)) {
                             replaced.insert(id, new);
                             if same {
@@ -1263,10 +1312,9 @@ impl BrowserCore {
                         }
                     }
                     if !same {
-                        differing.insert(settlement.id.clone());
+                        differing.insert(settlement.id.clone(), confirmed.clone());
                     }
                     let replay = replay.map(|run| run.changes);
-                    let event = &self.pending[index];
                     if let Some(result) = returned
                         .get(&settlement.id)
                         .filter(|result| result.plan == event.plan)
@@ -1276,10 +1324,28 @@ impl BrowserCore {
                             None if unresolved => vec![],
                             None => event.edits.clone(),
                         };
-                        self.replace_session(index, result, &mut edits);
-                        recovered.insert(settlement.id.clone(), edits);
+                        // Discard aliases from the browser's own run before
+                        // accepting session values supplied by the server.
+                        if let Some(confirmed) = differing.get_mut(&settlement.id) {
+                            matching::forget_rows(
+                                plan.executable(),
+                                &mut edits,
+                                confirmed,
+                                &self.labels.public(),
+                            );
+                        }
+                        let mut lost =
+                            self.replace_session(index, result, &allocations, &mut edits);
+                        // A later press can still name a tab row that lost
+                        // a required reference. It can choose a stored row
+                        // by its confirmed name independently of this press.
+                        if let Some(discarded) = differing.get_mut(&settlement.id) {
+                            discarded.retain(|id| !confirmed.contains(id));
+                            lost.extend(std::mem::take(discarded));
+                        }
+                        recovered.insert(settlement.id.clone(), (edits, lost));
                     } else if let Some(edits) = replay {
-                        recovered.insert(settlement.id.clone(), edits);
+                        recovered.insert(settlement.id.clone(), (edits, PlanSet::new()));
                     }
                     // A gesture can still name an earlier replay's provisional row.
                     for dependent in &self.pending {
@@ -1297,8 +1363,14 @@ impl BrowserCore {
                     }
                     completed.insert(settlement.id);
                 }
-                Outcome::Refused | Outcome::Fault | Outcome::PlanChanged => {
-                    rejected.insert(settlement.id);
+                Outcome::Refused(reason) => {
+                    rejected.insert(settlement.id, reason);
+                }
+                Outcome::Fault => {
+                    rejected.insert(settlement.id, Reason::new(ReasonClass::Unavailable));
+                }
+                Outcome::PlanChanged => {
+                    rejected.insert(settlement.id, Reason::new(ReasonClass::StaleRender));
                 }
                 Outcome::Undisclosed => {
                     undisclosed.insert(settlement.id);
@@ -1318,7 +1390,7 @@ impl BrowserCore {
                 continue;
             }
             entry.dependencies.retain(|id| !undisclosed.contains(id));
-            if entry.unresolved(&completed, &rekeys) {
+            if entry.unresolved(&completed, &retained, &rekeys) {
                 // The server alone knows the place in which it created a row.
                 // Its answer decides whether the event counts (CLIENT-46).
                 entry.handler = None;
@@ -1326,10 +1398,15 @@ impl BrowserCore {
                 entry.edits.clear();
                 entry.allocations.clear();
             }
-            if rejected.contains(&entry.id)
-                || entry.dependencies.iter().any(|id| rejected.contains(id))
+            if rejected.contains_key(&entry.id) {
+                continue;
+            }
+            if entry
+                .dependencies
+                .iter()
+                .any(|id| rejected.contains_key(id))
             {
-                rejected.insert(entry.id);
+                rejected.insert(entry.id, Reason::new(ReasonClass::Dependency));
             } else if completed.contains(&entry.id) {
                 if let Some((key, field)) = &entry.remote_reset {
                     for overlay in &mut self.session_local {
@@ -1341,7 +1418,9 @@ impl BrowserCore {
                     }
                     self.session_local.retain(|state| !state.edits.is_empty());
                 }
-                if let Some(edits) = recovered.remove(&entry.id) {
+                let mut lost = entry.varied.take().unwrap_or_default();
+                if let Some((edits, missing)) = recovered.remove(&entry.id) {
+                    lost.extend(missing);
                     entry.edits = edits;
                 } else {
                     for overlay in &mut self.session_local {
@@ -1351,10 +1430,16 @@ impl BrowserCore {
                 let verified = plans[&entry.plan].verified();
                 let plan = verified.executable();
                 let public = self.labels.public();
-                let mut lost = entry.varied.take().unwrap_or_default();
-                if differing.contains(&entry.id) {
+                let confirmed = differing.remove(&entry.id);
+                if confirmed.is_some() {
                     lost.extend(matching::created_ids(plan, &entry.edits));
-                    matching::forget_rows(plan, &mut entry.edits, &mut lost, &public);
+                }
+                matching::forget_rows(plan, &mut entry.edits, &mut lost, &public);
+                if let Some(mut confirmed) = confirmed {
+                    // A replay after reconnect can find the stored copy before
+                    // the provisional one. Only the event's own run can have
+                    // mistaken it for its choice. A later press can choose it.
+                    matching::forget_rows(plan, &mut entry.edits, &mut confirmed, &public);
                 }
                 // An immediate tab gesture can copy a provisional choice before
                 // this answer arrives. It has no pending event of its own.
@@ -1436,6 +1521,10 @@ impl BrowserCore {
             let snapshot = self.snapshots.get_mut(&id).expect("staged subscription");
             snapshot.confirmed.finish(true);
             snapshot.decoded = decoded;
+            let refresh_lists = views.is_some()
+                || policy
+                    .as_ref()
+                    .is_some_and(|next| next.inputs != snapshot.policy.inputs);
             if let Some((next, delivered)) = views {
                 snapshot.views = next;
                 snapshot.delivered = delivered;
@@ -1450,6 +1539,15 @@ impl BrowserCore {
                     policy.targets = std::mem::take(&mut snapshot.policy.targets);
                 }
                 snapshot.policy = policy;
+            }
+            if refresh_lists {
+                let plan = self.plans[&snapshot.request.plan].verified();
+                snapshot.held_lists = views::held_lists(
+                    plan.executable(),
+                    &snapshot.policy,
+                    snapshot.request.view,
+                    &snapshot.views,
+                );
             }
             if let Some(id) = request_id {
                 snapshot.latest_request_id = id;
@@ -1470,6 +1568,9 @@ impl BrowserCore {
             self.finalize(overlay);
         }
         for (old, new) in replaced {
+            if !retained.contains(&old) {
+                continue;
+            }
             for &subscription in self.snapshots.keys() {
                 // Child keys depend on their owning rows. Only standalone
                 // subscriptions can rekey the root without remounting children.
@@ -1483,8 +1584,11 @@ impl BrowserCore {
                 }
             }
         }
-        for event in rejected {
-            self.staged.push(Change::Refused { event: Some(event) });
+        for (event, reason) in rejected {
+            self.staged.push(Change::Refused {
+                event: Some(event),
+                reason,
+            });
         }
         self.last_sequence = frame.sequence;
         self.rebase();
@@ -1533,8 +1637,8 @@ impl BrowserCore {
                 snapshot.latest_request_id = request;
             } else {
                 self.remove_subscription(sub);
+                self.staged.push(Change::Ended { subscription: sub });
             }
-            self.staged.push(Change::Refused { event: None });
         }
         self.last_sequence = sequence;
         Ok(())
@@ -1738,6 +1842,7 @@ impl BrowserCore {
                         current.plan == child.plan
                             && current.instance == child.instance
                             && current.projected == child.projected
+                            && current.parent == child.parent
                             && current.binding == child.binding
                             && same_row(&current.row, &child.row)
                     });
@@ -1752,8 +1857,14 @@ impl BrowserCore {
         };
         let browser = self.session.clone().ok_or(Refusal::Missing)?;
         let mut request = self.snapshots[&id].request.clone();
-        let source = plan;
-        let root_event = child.is_none();
+        let parent_handler = child.as_ref().and_then(|c| c.parent);
+        let source_plan = plan;
+        let plan = if parent_handler.is_some() {
+            request.plan
+        } else {
+            plan
+        };
+        let root_event = child.is_none() || parent_handler.is_some();
         let target_instance = child
             .as_ref()
             .and_then(|_| self.snapshots[&id].policy.targets.get(&plan).copied());
@@ -1772,7 +1883,35 @@ impl BrowserCore {
         let verified = installed.verified();
         let projected = route.is_some() && !forwarded;
         let child_binding;
-        let (binding, mut child_world) = if let Some(child) = child {
+        let mut source = None;
+        let (binding, mut child_world) = if let Some(handler) = parent_handler {
+            let mut child = child.ok_or(Refusal::Missing)?;
+            // Decode sparse fields in the child's type table as arguments
+            // of a handler, just as for a server-resolved verb.
+            child.binding.target = EventBindingTarget::Handler { handler };
+            child_binding = EventBinding {
+                target: EventBindingTarget::Handler { handler },
+                argument_row_type: verified.handlers[&handler].argument_row_type,
+                // Only a direct slot whose verified handler passed
+                // parent_verbs reaches this branch. A window stays remote.
+                prediction: if gesture.event_type.index_key() == b"cf-files" {
+                    Prediction::ConfirmedOnly
+                } else {
+                    Prediction::Predict {
+                        holes: Default::default(),
+                    }
+                },
+                arguments: Default::default(),
+                lookups: vec![],
+                session_reads: session_reads(
+                    &verified,
+                    &verified.handlers[&handler],
+                    &self.snapshots[&id].policy,
+                ),
+            };
+            source = Some(child);
+            (&child_binding, None)
+        } else if let Some(child) = child {
             child_binding = child.binding;
             if !forwarded {
                 request.instance = child.instance;
@@ -1804,6 +1943,9 @@ impl BrowserCore {
         let mut policy = self.delivery_policy(id)?;
         policy.time = policy.time.max(time as u64);
         let (session, display) = policy.session(&browser, time, &self.labels)?;
+        // Clearance follows the latest policy even when the browser clock
+        // runs behind it. The prediction uses the time of the press.
+        let session = session.at_event_time(time);
         let mut world = if let Some(world) = child_world.take_if(|_| !forwarded) {
             policy.inputs = policy.children.get(&plan).cloned().unwrap_or_default();
             world
@@ -1867,17 +2009,30 @@ impl BrowserCore {
             self.remember_typed(&gesture, pressed);
         }
         let mut observed = crate::runtime::Observations::default();
-        let source_plan = self.plans[&source].verified();
+        // The child supplies the event record in its own type and constant
+        // tables. The parent's handler captures from the parent's rows.
+        let child_plan = self.plans[&source_plan].verified();
+        let supplied = source.as_ref().map(|child| {
+            Evaluator::new(
+                &child_plan,
+                &child.world,
+                &session,
+                &identity,
+                &bindings,
+                &authority,
+            )
+        });
+        let source_binding = source.as_ref().map_or(binding, |child| &child.binding);
         let fields = prediction::arguments(
             &browser,
             &gesture,
-            binding,
+            source_binding,
             row.as_ref(),
-            &Evaluator {
-                plan: &source_plan,
+            supplied.as_ref().unwrap_or(&Evaluator {
+                plan: &child_plan,
                 world: child_world.as_ref().unwrap_or(&world),
                 ..evaluator
-            },
+            }),
             &mut self.labels,
             &mut observed,
         )?;
@@ -1935,7 +2090,11 @@ impl BrowserCore {
             self.labels.public(),
         )];
         crate::eval::types::check(
-            source_plan.executable(),
+            if forwarded {
+                child_plan.executable()
+            } else {
+                verified.executable()
+            },
             binding.argument_row_type,
             &args[0],
         )
@@ -1956,6 +2115,7 @@ impl BrowserCore {
         let mut edits = vec![];
         let mut handler = None;
         let mut confirmed_mixed = None;
+        let mut capture_declared = remote.is_some();
         if let Some(id) = remote {
             if !projected {
                 let def = &verified.handlers[&id];
@@ -1969,16 +2129,6 @@ impl BrowserCore {
                     && writes_session(&verified, def, &world)
                 {
                     confirmed_mixed = Some(id);
-                }
-            }
-            for (row, field) in world.inputs.values() {
-                if session_fields.contains(&FieldUse {
-                    relation: row.relation,
-                    field: *field,
-                }) && let Some(value) =
-                    evaluator.public_session_input(row, *field, &mut self.labels)
-                {
-                    observed.fields.insert((row.clone(), *field), value);
                 }
             }
         } else if let Target::Handler(id, captures) = &target {
@@ -2007,17 +2157,34 @@ impl BrowserCore {
                 } else {
                     HANDLER_BASE_FUEL
                 };
-                let run =
-                    evaluator.predict_handler(*id, supplied, ordinal, &mut self.labels, budget);
+                let mut refused = crate::runtime::Observations::default();
+                let run = evaluator.predict_handler(
+                    *id,
+                    supplied,
+                    ordinal,
+                    &mut self.labels,
+                    budget,
+                    &mut refused,
+                );
                 let decides = binding.prediction != Prediction::ConfirmedOnly;
                 match run {
+                    Ok(run) if !session_local && prediction::missing(&run, &world) => {
+                        // A window can show a reference without its stored
+                        // row. Absence here does not decide membership.
+                        capture_declared = true;
+                        observed.extend_reads(run.observations);
+                    }
                     Ok(run)
                         if run.result.is_ok()
                             || decides && !session_local && prediction::lacks_row(&run) =>
                     {
                         observed.allocations = observed.extend_reads(run.observations);
-                        prediction::restore_found(&mut observed, &evaluator, &mut self.labels);
                         edits = run.changes;
+                    }
+                    // The server clock can take the handler down another
+                    // branch. Send the event without showing a refusal.
+                    Ok(run) if decides && !session_local && run.observations.time => {
+                        observed.extend_reads(run.observations);
                     }
                     // The handler refused the gesture, so nothing is sent.
                     Ok(run) if decides => {
@@ -2031,23 +2198,43 @@ impl BrowserCore {
                             ..Default::default()
                         });
                     }
-                    Err(error) if decides => return Err(error),
-                    // A failed confirmed-only run contributes no edits or
-                    // observations. Capture its declared inputs independently.
+                    Err(error) if session_local => return Err(error),
+                    // The server takes the arguments as supplied by the press.
+                    // Here they still have the labels of the page, so a refusal
+                    // of this run decides nothing. What it read of the space
+                    // names the events that this one depends on. Of the tab,
+                    // the server gets only the public inputs. A handler that
+                    // the browser never predicts can belong to a directory
+                    // writer, which takes no dependencies.
                     _ => {
-                        for (row, field) in world.inputs.values() {
-                            let slot = FieldUse {
-                                relation: row.relation,
-                                field: *field,
-                            };
-                            if session_fields.contains(&slot)
-                                && let Some(value) =
-                                    evaluator.public_session_input(row, *field, &mut self.labels)
-                            {
-                                observed.fields.insert((row.clone(), *field), value);
-                            }
+                        capture_declared = true;
+                        if decides {
+                            refused.fields.retain(|(row, _), _| {
+                                verified.relations[&row.relation].scope != Scope::PerSession
+                            });
+                            observed.extend_reads(refused);
                         }
                     }
+                }
+                prediction::restore_found(&mut observed, &evaluator, &mut self.labels);
+            }
+        }
+        // The clock or list can change which draft the server reads.
+        // Send the public inputs as they stood at the press (CLIENT-53).
+        if capture_declared
+            || observed.time
+            || !observed.scans.is_empty()
+            || !observed.ranges.is_empty()
+        {
+            for (row, field) in world.inputs.values() {
+                if session_fields.contains(&FieldUse {
+                    relation: row.relation,
+                    field: *field,
+                }) && let Some(value) =
+                    evaluator.public_session_input(row, *field, &mut self.labels)
+                    && (capture_declared || evaluator.may_name(&value, &mut self.labels))
+                {
+                    observed.fields.insert((row.clone(), *field), value);
                 }
             }
         }
@@ -2068,9 +2255,8 @@ impl BrowserCore {
                 &mut self.labels,
             );
         }
-        // A paint shows a pending event only through the holes that its binding
-        // predicts and through its presence fields.
-        let predicts = matches!(&binding.prediction, Prediction::Predict { holes } if !holes.is_empty())
+        let predicts = matches!(binding.prediction, Prediction::Predict { .. })
+            && !edits.is_empty()
             || edits.iter().any(|edit| {
                 matches!(&edit.change, RowChange::Set(key, field, _)
                     if verified.relations[&key.relation].fields[field].storage
@@ -2089,7 +2275,6 @@ impl BrowserCore {
                 s.request.plan == plan
                     && s.request.space == request.space
                     && s.request.instance == request.instance
-                    && !s.views.is_empty()
             };
             let inputs = views::session_fields(
                 verified.executable(),
@@ -2098,8 +2283,9 @@ impl BrowserCore {
                     .values()
                     .filter(same_projection)
                     .flat_map(|s| {
-                        views::controllers(
+                        views::browser_controllers(
                             verified.executable(),
+                            &policy,
                             s.request.view,
                             s.views.keys().map(|key| key.0),
                         )
@@ -2252,20 +2438,23 @@ impl BrowserCore {
                     args,
                     session_values,
                     lists,
-                    template,
-                    holes: match &binding.prediction {
-                        Prediction::Predict { holes } => holes.clone(),
-                        _ => Default::default(),
-                    },
+                    predict: matches!(binding.prediction, Prediction::Predict { .. }),
                     allocations: observed.allocations,
                     edits,
                     dependencies: dependencies.clone(),
                     causes: causes.clone(),
                     varied: None,
+                    withdrawn: false,
                 });
             }
-            let provenance =
-                self.provenance(pressed, &gesture, binding, row.as_ref(), &fields, &payload);
+            let provenance = self.provenance(
+                pressed,
+                &gesture,
+                source_binding,
+                row.as_ref(),
+                &fields,
+                &payload,
+            );
             Some(Event {
                 provenance,
                 subscription: id,
@@ -2450,7 +2639,9 @@ impl BrowserCore {
     /// Cancellations to stop retransmitting before the next paint.
     pub fn cancellations(&self) -> impl Iterator<Item = &[u8]> {
         self.staged.iter().filter_map(|c| match c {
-            Change::Refused { event: Some(id) } => Some(id.as_slice()),
+            Change::Refused {
+                event: Some(id), ..
+            } => Some(id.as_slice()),
             _ => None,
         })
     }
@@ -2574,6 +2765,38 @@ impl BrowserCore {
             }
         });
         self.subscriptions.unsubscribe(id, &mut self.staged);
+        let mut pending = Vec::new();
+        // A gesture in flight can still name either of the last two paints,
+        // even after a replacement baseline installed a different plan.
+        pending.extend(self.trees.painted_plans());
+        for (&sub, earlier) in &self.earlier {
+            pending.extend(earlier.mounts.root(sub).map(|root| root.plan));
+            pending.extend(earlier.trees.painted_plans());
+        }
+        for (&sub, snapshot) in &self.snapshots {
+            pending.extend(self.subscriptions.root(sub).map(|root| root.plan));
+            let policy = &snapshot.policy;
+            pending.push(snapshot.request.plan);
+            pending.extend(policy.targets.keys().copied());
+            pending.extend(policy.children.keys().copied());
+            pending.extend(policy.members.values().copied());
+            pending.extend(policy.mounts.iter().flatten().map(|m| m.plan));
+        }
+        pending.extend(self.pending.iter().map(|event| event.plan));
+        let mut used = PlanSet::new();
+        while let Some(hash) = pending.pop() {
+            if used.insert(hash)
+                && let Some(plan) = self.plans.get(&hash)
+            {
+                for sub in plan.verified().executable().sub_plans.values() {
+                    if let SubPlanTarget::Plan { hash } = sub.target {
+                        pending.push(hash);
+                    }
+                }
+            }
+        }
+        self.plans.retain(|hash, _| used.contains(hash));
+        self.plan_bytes.retain(|hash, _| used.contains(hash));
     }
 
     /// Ends the authenticated session and unmounts every subscription.
@@ -2637,6 +2860,7 @@ impl BrowserCore {
             &mut self.labels,
             &snapshot.classes,
         )?;
+        world.prediction_lists = Some(snapshot.held_lists.clone());
         apply_session(
             &mut world,
             &self.session_local,
@@ -2728,14 +2952,21 @@ impl BrowserCore {
 
     /// Puts the session values of the server's run in the place of those that
     /// this browser computed.
-    fn replace_session(&mut self, index: usize, result: &SessionResult, edits: &mut Vec<Staged>) {
+    /// `allocations` has the rows that this browser's run created.
+    fn replace_session(
+        &mut self,
+        index: usize,
+        result: &SessionResult,
+        allocations: &PlanTable<Id, Creation>,
+        edits: &mut Vec<Staged>,
+    ) -> PlanSet<Id> {
         let event = &self.pending[index];
         let Snapshot {
             policy, request, ..
         } = &self.snapshots[&event.subscription];
         let plan = self.plans[&event.plan].verified();
         let Ok(instance) = event.instance.as_slice().try_into() else {
-            return;
+            return PlanSet::new();
         };
         // The view can show a newer version of the pattern than the event.
         let owner = if request.space == event.space
@@ -2746,11 +2977,27 @@ impl BrowserCore {
         } else {
             slots::child_owner(policy, event.plan, Id::from_bytes(instance))
         };
-        let Ok(values) = result.restore(&plan, owner, policy.partition, &mut self.labels) else {
-            return;
+        let own = (owner, policy.partition);
+        let Ok(values) = result.restore(&plan, own, allocations, edits, &mut self.labels) else {
+            return PlanSet::new();
         };
-        edits.retain(|edit| !SessionResult::replaces(&plan, edit, owner, policy.partition));
+        // A kept field or a later local press can still name a row of this
+        // prediction. Only a matching creation restores it under that name.
+        let mut lost = PlanSet::new();
+        edits.retain(|edit| {
+            let removed = result.replaces(&plan, edit, owner, policy.partition);
+            if removed && let RowChange::Create(key, _) = &edit.change {
+                lost.insert(key.id);
+            }
+            !removed
+        });
+        for edit in &values {
+            if let RowChange::Create(key, _) = &edit.change {
+                lost.remove(&key.id);
+            }
+        }
         edits.extend(values);
+        lost
     }
 
     // A finalized session owns current row state, independent of pending capacity.
@@ -2777,6 +3024,14 @@ impl BrowserCore {
     fn rebase(&mut self) {
         #[cfg(test)]
         self.reconcile_local_models();
+        self.replay_pending(0, &mut Pending::record);
+    }
+
+    fn replay_pending(
+        &mut self,
+        now: i64,
+        record: &mut dyn FnMut(&mut Pending, &ExecutablePlan, Option<prediction::Replayed>),
+    ) {
         let Some(browser) = self.session.clone() else {
             return;
         };
@@ -2789,8 +3044,9 @@ impl BrowserCore {
         for id in owners {
             let request = self.snapshots[&id].request.clone();
             let installed = self.plans[&request.plan].clone();
-            let state = self.delivery_policy(id).and_then(|policy| {
-                let (session, _) = policy.session(&browser, 0, &self.labels)?;
+            let state = self.delivery_policy(id).and_then(|mut policy| {
+                policy.time = policy.time.max(now as u64);
+                let (session, _) = policy.session(&browser, now, &self.labels)?;
                 let world = self.world(&request, &policy)?;
                 Ok((session, world))
             });
@@ -2802,11 +3058,11 @@ impl BrowserCore {
                     identity: &identity,
                     session: &session,
                 }
-                .record(&mut pending, &mut world, &mut self.labels);
+                .record(&mut pending, &mut world, &mut self.labels, record);
             } else {
                 for event in pending.iter_mut().filter(|event| event.subscription == id) {
-                    let plan = self.plans[&event.plan].clone();
-                    event.record(plan.verified().executable(), None);
+                    let plan = self.plans[&event.plan].verified();
+                    record(event, plan.executable(), None);
                 }
             }
         }
@@ -2824,6 +3080,24 @@ impl BrowserCore {
         let Some(browser) = self.session.clone() else {
             return Ok(());
         };
+        // A frame records the edits at delivery time. A row or label can
+        // expire before the next frame. Replay at paint time then, without
+        // changing the allocations that settlement still needs.
+        let mut replayed = PlanMap::new();
+        if !self.pending.is_empty()
+            && self
+                .snapshots
+                .values()
+                .any(|s| s.deadlines.crossed(s.policy.time as i64, now))
+        {
+            self.replay_pending(now, &mut |event, _, run| {
+                let changes = match run {
+                    Some(prediction::Replayed::Applied(run)) => run.changes,
+                    _ => Vec::new(),
+                };
+                replayed.insert(event.ordinal, changes);
+            });
+        }
         let identity = prediction_identity(&self.first_session);
         let requests = match only {
             Some(id) => vec![self.snapshots[&id].request.clone()],
@@ -2880,36 +3154,23 @@ impl BrowserCore {
                 &mut delivered,
                 &mut self.labels,
             )?;
-            // A presence write can add or remove a list item. The ordinary
-            // prediction mask can update only scalar holes. Paint these
-            // session edits separately so other stored predictions remain masked.
-            let mut preview = presence::preview(
-                &world,
-                &verified,
-                &request,
-                &self.pending,
-                &self.session_local,
-                session.partition(),
-            );
-            let visible = Evaluator {
-                world: preview.as_ref().unwrap_or(&world),
-                ..own
-            };
-            tab_lists::show(
-                &visible,
-                &policy,
-                &sub.parameters,
-                &mut delivered,
-                &mut self.labels,
-            );
             let mut sub = sub;
             if views.contains_key(&(request.view, 0)) {
                 sub.window = ViewWindow::default();
             }
             let support = &snapshot.support;
+            let start = self.counters.fuel_used;
             let compose = |world: &World,
+                           delivered: &mut views::Delivered,
                            labels: &mut LabelDictionary,
                            counters: &mut EvalCounters| {
+                tab_lists::show(
+                    &Evaluator::new(&verified, world, &session, &identity, &bindings, &authority),
+                    &policy,
+                    &sub.parameters,
+                    delivered,
+                    labels,
+                );
                 let mut visible;
                 let world = if support.is_empty() {
                     world
@@ -2920,32 +3181,56 @@ impl BrowserCore {
                 };
                 let mut evaluator =
                     Evaluator::new(&verified, world, &session, &identity, &bindings, &authority);
-                evaluator.delivered = Some((&delivered, &sub.parameters));
+                evaluator.delivered = Some((delivered, &sub.parameters));
                 evaluator.empty_rooms = Some(&empty_rooms);
                 crate::subs::compose_from(
                     &evaluator,
                     &sub,
                     labels,
                     counters,
-                    BUDGET,
+                    BUDGET.saturating_sub(counters.fuel_used - start),
                     subscriptions.root(request.id),
                 )
                 .ok()
             };
-            let start = self.counters.fuel_used;
             self.counters.limit = None;
-            let mut scene = compose(
-                preview.as_ref().unwrap_or(&world),
+            let edits = prediction::visible_edits(
+                &verified,
+                &request,
+                &self.pending,
+                &replayed,
+                &self.session_local,
                 &mut self.labels,
-                &mut self.counters,
-            );
+            )?;
+            // Ordinary pages need one drawing. Only a protected place needs a
+            // second drawing to supply its confirmed values and captures.
+            let protected = !edits.is_empty() && render::protected(&verified, request.view);
+            let confirmed = protected.then(|| {
+                compose(
+                    &world,
+                    &mut delivered.clone(),
+                    &mut self.labels,
+                    &mut self.counters,
+                )
+            });
+            crate::runtime::apply_rows(&mut world, &edits, session.partition());
+            let mut scene = compose(&world, &mut delivered, &mut self.labels, &mut self.counters);
+            if let Some(confirmed) = confirmed {
+                scene = match (scene, confirmed) {
+                    (Some(mut visible), Some(confirmed)) => {
+                        visible.restore(confirmed);
+                        Some(visible)
+                    }
+                    (_, confirmed) => confirmed,
+                };
+            }
             if scene.is_some()
                 && (!verified.executable().sub_plans.is_empty()
                     || !verified.executable().interface.requires.is_empty()
                     || !verified.executable().interface.provides.is_empty())
             {
                 // The mount owners must see the same pending entries as the scene.
-                let visible = preview.as_mut().unwrap_or(&mut world);
+                let visible = &mut world;
                 let mut references = crate::runtime::RowTable::default();
                 if !support.is_empty() {
                     for (key, row) in &visible.rows {
@@ -3039,26 +3324,6 @@ impl BrowserCore {
                 continue;
             }
             trees.remove(request.id);
-            Replay {
-                local: &self.session_local,
-                request: &request,
-                plan: &verified,
-                identity: &identity,
-                session: &session,
-            }
-            .preview(
-                &self.pending,
-                &mut world,
-                &mut self.labels,
-                &mut |event, _, world, labels, _| {
-                    if !event.holes.is_empty()
-                        && let (Some(current), Some(next)) =
-                            (&mut scene, compose(world, labels, &mut self.counters))
-                    {
-                        current.predict(next, event.template, &event.holes);
-                    }
-                },
-            );
             batch
                 .roots
                 .append(subscriptions.browser_scene(request.id, scene)?);
@@ -3104,7 +3369,7 @@ impl Replay<'_> {
         for event in events {
             let mut revisions = Vec::new();
             if same_target(self.request, event)
-                && let Some(run) =
+                && let Some(prediction::Replayed::Applied(run)) =
                     event.replay(self, world, labels, Some(&mut revisions), &mut failed)
             {
                 visit(event, run, world, labels, revisions);
@@ -3113,7 +3378,13 @@ impl Replay<'_> {
     }
 
     /// Only the owning subscription records edits, including failed replays.
-    fn record(&self, events: &mut [Pending], world: &mut World, labels: &mut LabelDictionary) {
+    fn record(
+        &self,
+        events: &mut [Pending],
+        world: &mut World,
+        labels: &mut LabelDictionary,
+        record: &mut dyn FnMut(&mut Pending, &ExecutablePlan, Option<prediction::Replayed>),
+    ) {
         let mut failed = PlanSet::new();
         for event in events
             .iter_mut()
@@ -3121,7 +3392,7 @@ impl Replay<'_> {
         {
             let run = event.replay(self, world, labels, None, &mut failed);
             if event.subscription == self.request.id {
-                event.record(self.plan.executable(), run);
+                record(event, self.plan.executable(), run);
             }
         }
     }
@@ -3142,11 +3413,15 @@ impl Deadlines {
         let Some(painted_at) = self.painted_at else {
             return true;
         };
+        self.crossed(painted_at, now)
+    }
+
+    fn crossed(&self, from: i64, now: i64) -> bool {
         self.rows
             .iter()
             .map(|(_, end)| end)
             .chain(&self.labels)
-            .any(|&end| painted_at <= end && end < now)
+            .any(|&end| from <= end && end < now)
     }
 
     /// The first second after `time` at which a row or a label has expired, or
@@ -3622,36 +3897,43 @@ fn rewrite_reference(
     old: commonfabric_core_ir::identity::Id,
     new: commonfabric_core_ir::identity::Id,
 ) {
-    let mut payload = (*value.value).clone();
-    match &mut payload {
-        Value::Reference(crate::Reference::Handle(id)) if *id == old => *id = new,
-        Value::Reference(crate::Reference::Row(row) | crate::Reference::Field { row, .. })
-            if row.id == old =>
-        {
-            row.id = new
-        }
-        Value::Record(fields) => fields
-            .values_mut()
-            .for_each(|field| rewrite_reference(field, old, new)),
-        Value::Object(fields) => fields
-            .iter_mut()
-            .for_each(|(_, field)| rewrite_reference(field, old, new)),
-        Value::Array(values) | Value::Set(values) => values
-            .iter_mut()
-            .for_each(|v| rewrite_reference(v, old, new)),
-        Value::Some(value) | Value::Union { payload: value, .. } => {
-            rewrite_reference(value, old, new)
-        }
-        Value::Reference(crate::Reference::Pattern { bindings, .. }) => bindings
-            .values_mut()
-            .for_each(|v| rewrite_reference(v, old, new)),
-        Value::Map(entries) => entries.iter_mut().for_each(|(key, value)| {
-            rewrite_reference(key, old, new);
-            rewrite_reference(value, old, new);
-        }),
-        _ => return,
+    let _ =
+        visit_value(value, &mut |value| {
+            match Rc::make_mut(&mut value.value) {
+                Value::Reference(crate::Reference::Handle(id)) if *id == old => *id = new,
+                Value::Reference(
+                    crate::Reference::Row(row) | crate::Reference::Field { row, .. },
+                ) if row.id == old => row.id = new,
+                _ => {}
+            }
+            Ok(())
+        });
+}
+
+/// Visits a working copy of a value without changing the confirmed projection.
+fn visit_value(
+    value: &mut Datum,
+    visit: &mut impl FnMut(&mut Datum) -> Result<(), Refusal>,
+) -> Result<(), Refusal> {
+    visit(value)?;
+    if value.children().next().is_none() {
+        return Ok(());
     }
-    *value = Datum::new(payload, value.label.clone());
+    let mut child = |v: &mut Datum| visit_value(v, visit);
+    match Rc::make_mut(&mut value.value) {
+        Value::Record(fields) => fields.values_mut().try_for_each(child),
+        Value::Object(fields) => fields.iter_mut().try_for_each(|(_, field)| child(field)),
+        Value::Array(values) | Value::Set(values) => values.iter_mut().try_for_each(child),
+        Value::Some(inner) | Value::Union { payload: inner, .. } => child(inner),
+        Value::Reference(crate::Reference::Pattern { bindings, .. }) => {
+            bindings.values_mut().try_for_each(child)
+        }
+        Value::Map(entries) => entries.iter_mut().try_for_each(|(key, value)| {
+            child(key)?;
+            child(value)
+        }),
+        _ => Ok(()),
+    }
 }
 
 // A delivered query can supply a real reference without shipping the source relation.
@@ -3861,6 +4143,103 @@ mod tests {
         .unwrap();
         assert!(!read(&mut core, 0).rows.contains_key(&key(1)));
         assert!(core.snapshots[&1].classes.is_empty());
+    }
+
+    #[test]
+    fn removing_the_last_subscription_releases_its_plan() {
+        use crate::browser_fixture as fixture;
+        let mut core = BrowserCore::default();
+        let plan = fixture::fixture();
+        core.first(fixture::baseline(&plan)).unwrap();
+        let mut next = fixture::baseline(&plan);
+        next.sequence = 2;
+        next.subscription.id = 2;
+        next.plans.clear();
+        core.first(next).unwrap();
+        core.unsubscribe(1);
+        assert_eq!(core.held_plan_hashes(None).count(), 1);
+        core.unsubscribe(2);
+        assert_eq!(core.held_plan_hashes(None).count(), 0);
+    }
+
+    #[test]
+    fn removing_a_part_keeps_the_plan_of_a_gesture_in_flight() {
+        use crate::browser_fixture as fixture;
+        let mut core = BrowserCore::default();
+        let first = fixture::fixture();
+        core.first(fixture::baseline(&first)).unwrap();
+        let mut next = fixture::baseline(&first);
+        next.sequence = 2;
+        next.subscription.id = 2;
+        next.plans.clear();
+        core.first(next).unwrap();
+        core.tick(10_000.).unwrap();
+        // A new baseline of the same view keeps its previous drawing for
+        // gestures that the person made before that baseline was painted.
+        core.first(First {
+            sequence: 3,
+            request_id: 3,
+            ..fixture::baseline(&first)
+        })
+        .unwrap();
+        core.tick(10_000.).unwrap();
+        assert!(core.earlier[&1].mounts.root(1).is_some());
+        let mut second = first.clone();
+        second
+            .interface
+            .verbs
+            .get_mut(&VerbId(0))
+            .unwrap()
+            .name
+            .current = "put".into();
+        core.first(First {
+            sequence: 4,
+            request_id: 4,
+            ..fixture::baseline(&second)
+        })
+        .unwrap();
+        // The new plan is installed, but the browser has not painted it yet.
+        core.unsubscribe(2);
+        assert_eq!(core.held_plan_hashes(None).count(), 2);
+        core.unsubscribe(1);
+        assert_eq!(core.held_plan_hashes(None).count(), 0);
+    }
+
+    #[test]
+    fn a_page_limits_installed_bytes_across_its_subscriptions() {
+        use crate::browser_fixture as fixture;
+        let mut core = BrowserCore::default();
+        let plan = fixture::fixture();
+        let mut first = fixture::baseline(&plan);
+        first.plans.push(PlanBytes {
+            hash: PlanHash([0; 32]),
+            bytes: vec![0; MAX_INSTALLED_BYTES],
+        });
+        assert_eq!(core.first(first), Err(Refusal::Limit));
+        assert_eq!(
+            core.take_limit(),
+            Some(("plan-bytes", MAX_INSTALLED_BYTES as u64))
+        );
+        core.first(fixture::baseline(&plan)).unwrap();
+        assert_eq!(core.held_plan_hashes(None).count(), 1);
+    }
+
+    #[test]
+    fn a_page_holds_256_distinct_plans() {
+        let mut plans = PlanMap::new();
+        let bytes = |id: u16| {
+            let mut plan = crate::browser_fixture::fixture();
+            plan.header.lineage = LineageId(id.to_le_bytes().repeat(16).try_into().unwrap());
+            PlanBytes {
+                hash: executable_hash(&plan).unwrap(),
+                bytes: encode_executable(&plan).unwrap(),
+            }
+        };
+        install_plans(&mut plans, (1..=256).map(bytes).collect()).unwrap();
+        assert_eq!(
+            install_plans(&mut plans, vec![bytes(257)]),
+            Err(Refusal::Limit)
+        );
     }
 
     #[test]
@@ -4316,39 +4695,34 @@ mod tests {
     fn confirmed_submission_reuses_only_a_current_paint() {
         use crate::browser_fixture as fixture;
 
-        // The second one runs its handler here, but no hole shows the result.
-        let hidden = Prediction::Predict {
-            holes: Default::default(),
+        let mut plan = fixture::fixture();
+        fixture::scan_template(&mut plan, fixture::REL, fixture::ROW).prediction =
+            Prediction::ConfirmedOnly;
+        let view = plan.views.get_mut(&fixture::VIEW).unwrap();
+        view.inputs.insert(ViewInput::TimeBucket { seconds: 60 });
+        let mut core = BrowserCore::default();
+        core.first(fixture::baseline(&plan)).unwrap();
+        core.tick(10_000.).unwrap();
+        let instance = (*core.subscriptions.nodes(1).keys().next().unwrap()).clone();
+        let click = || Gesture {
+            instance: instance.clone(),
+            binding: 0,
+            event_type: "click".into(),
+            handles: Default::default(),
+            payload: Default::default(),
         };
-        for prediction in [Prediction::ConfirmedOnly, hidden] {
-            let mut plan = fixture::fixture();
-            fixture::scan_template(&mut plan, fixture::REL, fixture::ROW).prediction = prediction;
-            let view = plan.views.get_mut(&fixture::VIEW).unwrap();
-            view.inputs.insert(ViewInput::TimeBucket { seconds: 60 });
-            let mut core = BrowserCore::default();
-            core.first(fixture::baseline(&plan)).unwrap();
-            core.tick(10_000.).unwrap();
-            let instance = (*core.subscriptions.nodes(1).keys().next().unwrap()).clone();
-            let click = || Gesture {
-                instance: instance.clone(),
-                binding: 0,
-                event_type: "click".into(),
-                handles: Default::default(),
-                payload: Default::default(),
-            };
-            let painted = core.counters.query_evaluations;
-            assert!(painted > 0);
-            // The view reads the minute, so it stays current until second 60.
-            for (index, now) in [10_001., 11_000., 59_999.].into_iter().enumerate() {
-                let submission = core.submit(click(), now).unwrap();
-                assert!(submission.render.changes.is_empty());
-                assert_eq!(submission.event.unwrap().id, core.pending[index].id);
-                assert_eq!(core.counters.query_evaluations, painted);
-            }
-
-            core.submit(click(), 60_000.).unwrap();
-            assert!(core.counters.query_evaluations > painted);
+        let painted = core.counters.query_evaluations;
+        assert!(painted > 0);
+        // The view reads the minute, so it stays current until second 60.
+        for (index, now) in [10_001., 11_000., 59_999.].into_iter().enumerate() {
+            let submission = core.submit(click(), now).unwrap();
+            assert!(submission.render.changes.is_empty());
+            assert_eq!(submission.event.unwrap().id, core.pending[index].id);
+            assert_eq!(core.counters.query_evaluations, painted);
         }
+
+        core.submit(click(), 60_000.).unwrap();
+        assert!(core.counters.query_evaluations > painted);
     }
 
     #[test]

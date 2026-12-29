@@ -5,6 +5,7 @@ use super::{reasons::*, *};
 mod charges;
 mod lookups;
 mod members;
+mod prediction;
 mod requests;
 
 const UNIT: TypeId = TypeId(0);
@@ -2581,6 +2582,13 @@ fn verifies_event_lookups_session_reads_and_prediction() {
     mutation(&plan, EventSessionReads, |plan| {
         event_mut(plan).session_reads.clear()
     });
+    // The handler reads a query. Even a page that shows its result
+    // cannot run a scan against the rows of a partial window.
+    mutation(&plan, EventPrediction, |plan| {
+        event_mut(plan).prediction = Prediction::Predict {
+            holes: PlanKeys::new(),
+        }
+    });
     plan.functions[1].effects.context.insert(ContextValue::Time);
     plan.functions[1].body.instructions.push(instruction(
         Some(TIME),
@@ -3544,6 +3552,145 @@ fn bootstrap_profile_admits_and_executes_structured_library_calls() {
         exec.run(vec![Data::text("B")], regex(), fuel),
         Ok(Data::Null)
     );
+}
+
+/// A field that a mail can lack is an optional field of the plan's type. The
+/// first field of what `pop` gives is always there and can hold `undefined`.
+/// Taking a key out of a header leaves both fields of the rest optional.
+#[test]
+fn a_library_result_has_its_optional_fields_where_the_operation_leaves_them_out() {
+    let mut plan = fixture();
+    let first = plan.types.len() as u32;
+    let [
+        bytes,
+        strings,
+        address,
+        addresses,
+        file,
+        files,
+        header,
+        headers,
+        mail,
+    ] = std::array::from_fn(|at| TypeId(first + at as u32));
+    let [maybe, popped, rest, pair] = std::array::from_fn(|at| TypeId(mail.0 + 1 + at as u32));
+    let absent = |ty| FieldType {
+        optional: true,
+        ..field(ty)
+    };
+    let record = |fields: Vec<FieldType>| TypeDef::Record {
+        fields: (0..).zip(fields).collect(),
+    };
+    let array = |element| TypeDef::Array { element };
+    let text = || absent(STRING);
+    plan.types.extend([
+        TypeDef::Bytes,
+        array(STRING),
+        record(vec![field(STRING), text()]),
+        array(address),
+        record(vec![field(bytes), text(), text(), field(STRING)]),
+        array(file),
+        record(vec![field(STRING), field(STRING)]),
+        array(header),
+        record(vec![
+            field(files),
+            field(addresses),
+            field(addresses),
+            text(),
+            field(addresses),
+            field(headers),
+            text(),
+            field(strings),
+            text(),
+            field(strings),
+            field(strings),
+            field(addresses),
+            text(),
+            text(),
+            field(addresses),
+        ]),
+        TypeDef::Optional { value: STRING },
+        record(vec![field(maybe), field(strings)]),
+        record(vec![text(), text()]),
+        record(vec![field(maybe), field(rest)]),
+    ]);
+    let zero = ConstantId(plan.constants.len() as u32);
+    plan.constants.push(Constant::Value {
+        ty: INT,
+        value: Literal::Int { value: 0 },
+    });
+    let key = ConstantId(plan.constants.len() as u32);
+    plan.constants.push(Constant::Value {
+        ty: STRING,
+        value: Literal::String { value: "0".into() },
+    });
+    let source = ConstantId(plan.constants.len() as u32);
+    plan.constants.push(Constant::Value {
+        ty: STRING,
+        value: Literal::String {
+            value: "Subject: a".into(),
+        },
+    });
+    let library = |op: BootstrapLibraryOp, argument| Operation::Library {
+        op: LibraryOpId(op as u32),
+        arguments: vec![ValueId(argument)],
+        regex: None,
+    };
+    plan.functions[2].body.instructions = vec![
+        instruction(Some(STRING), Operation::Constant { constant: source }),
+        instruction(Some(bytes), library(BootstrapLibraryOp::BytesFromText, 0)),
+        instruction(Some(mail), library(BootstrapLibraryOp::ParseMail, 1)),
+        instruction(
+            Some(strings),
+            Operation::ArrayNew {
+                elements: vec![ValueId(0)],
+            },
+        ),
+        instruction(Some(popped), library(BootstrapLibraryOp::ArrayPop, 3)),
+        instruction(
+            Some(headers),
+            Operation::RecordGet {
+                record: ValueId(2),
+                field: 5,
+            },
+        ),
+        instruction(Some(INT), Operation::Constant { constant: zero }),
+        instruction(
+            Some(header),
+            Operation::ArrayGet {
+                array: ValueId(5),
+                index: ValueId(6),
+                out_of_range: OutOfRange::Fault,
+            },
+        ),
+        instruction(Some(STRING), Operation::Constant { constant: key }),
+        instruction(
+            Some(pair),
+            Operation::Library {
+                op: LibraryOpId(BootstrapLibraryOp::RecordDestructure as u32),
+                arguments: vec![ValueId(7), ValueId(8)],
+                regex: None,
+            },
+        ),
+    ];
+    install(&plan, &[]).unwrap();
+    for (ty, at, changed) in [
+        (mail, 12, field(STRING)),
+        (mail, 13, field(maybe)),
+        (mail, 3, absent(NUMBER)),
+        (mail, 7, absent(strings)),
+        (file, 2, field(STRING)),
+        (popped, 0, absent(STRING)),
+        (rest, 1, field(STRING)),
+        (rest, 1, absent(NUMBER)),
+        (mail, 15, text()),
+    ] {
+        mutation(&plan, ResultType, |plan| {
+            let TypeDef::Record { fields } = &mut plan.types[ty.0 as usize] else {
+                unreachable!()
+            };
+            fields.insert(at, changed);
+        });
+    }
 }
 
 #[test]
@@ -5801,6 +5948,167 @@ fn display_destinations_own_their_columns_across_templates() {
             });
         }
     }
+}
+
+/// A preview needs no review. When a control uses it, the entire act
+/// belongs to that control and no other control can borrow its fields.
+#[test]
+fn membership_act_disclosures_belong_to_their_control() {
+    let mut plan = query_fixture();
+    let principal = TypeId(plan.types.len() as u32);
+    plan.types.push(TypeDef::Principal);
+    let check = |plan: &ExecutablePlan| {
+        let budget = schema::Budget::default();
+        let schema = Schema::new(plan, vec![], &budget, false).unwrap();
+        let template = &plan.templates[&TEMPLATE];
+        schema.access_disclosures(template, &template.reviewed_sites())
+    };
+    let mut properties = PlanTable::new();
+    let mut disclosed = PlanKeys::new();
+    for (index, (name, ty, kind)) in [
+        ("accessAct", STRING, ""),
+        ("accessSpace", STRING, ""),
+        ("accessSubject", principal, "principal"),
+        ("accessRole", STRING, "string"),
+        ("accessMembers", NUMBER, "number"),
+        ("accessLimit", NUMBER, "number"),
+        ("accessUntil", NUMBER, "number"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let hole = HoleId(index as u32);
+        disclosed.insert(hole);
+        let (ty, property) = if kind.is_empty() {
+            (ty, Attribute::Hole { hole })
+        } else {
+            let union = TypeId(plan.types.len() as u32);
+            plan.types.push(TypeDef::Union {
+                cases: [(0, ty), (1, BOOL)].into(),
+            });
+            let shape = ValueShape {
+                name: "".into(),
+                kind: "union".into(),
+                fields: [kind, "boolean"]
+                    .into_iter()
+                    .map(|kind| ValueShape {
+                        name: "".into(),
+                        kind: kind.into(),
+                        fields: vec![],
+                    })
+                    .collect(),
+            };
+            (
+                union,
+                Attribute::Named {
+                    hole,
+                    shape: shape.into(),
+                },
+            )
+        };
+        properties.insert(Text::from(name), property);
+        plan.templates.get_mut(&TEMPLATE).unwrap().holes.insert(
+            hole,
+            Hole {
+                field: FieldId(hole.0),
+                ty,
+                sink: SinkClass::ComponentProperty {
+                    property: name.into(),
+                },
+            },
+        );
+    }
+    let display = TemplateNode::Component {
+        component: "cf-access".into(),
+        properties,
+        children: vec![],
+        events: PlanTable::new(),
+    };
+    let button = |plan: &mut ExecutablePlan, children: Vec<TemplateNode>| {
+        let TemplateNode::Element {
+            children: inside, ..
+        } = &mut plan.templates.get_mut(&TEMPLATE).unwrap().root
+        else {
+            unreachable!()
+        };
+        *inside = children;
+    };
+    // Check the renderer's restoration of case names as well as ownership.
+    let mut preview = plan.clone();
+    let row = TypeId(preview.types.len() as u32);
+    let fields = preview.templates[&TEMPLATE]
+        .holes
+        .values()
+        .map(|hole| (hole.field, field(hole.ty)))
+        .collect();
+    preview.types.push(TypeDef::Row { fields });
+    preview.views.get_mut(&VIEW).unwrap().row_type = row;
+    preview.handlers.get_mut(&RECEIVE).unwrap().bound = false;
+    preview.templates.get_mut(&TEMPLATE).unwrap().root = display.clone();
+    let valid = |plan: &ExecutablePlan| {
+        let budget = schema::Budget::default();
+        Schema::new(plan, vec![], &budget, false)
+            .unwrap()
+            .templates(PlanKeys::new())
+            .map(|_| ())
+    };
+    assert_eq!(valid(&preview), Ok(()));
+    let TemplateNode::Component { properties, .. } =
+        &mut preview.templates.get_mut(&TEMPLATE).unwrap().root
+    else {
+        unreachable!()
+    };
+    let Attribute::Named { shape, .. } = properties.get_mut(&Text::from("accessSubject")).unwrap()
+    else {
+        unreachable!()
+    };
+    shape.fields[0].kind = "string".into();
+    assert_eq!(valid(&preview), Err(InvalidTemplate));
+    let mut constant = display.clone();
+    let TemplateNode::Component { properties, .. } = &mut constant else {
+        unreachable!()
+    };
+    properties.insert(
+        "accessRole".into(),
+        Attribute::Constant {
+            value: ConstantId(0),
+        },
+    );
+    button(&mut plan, vec![constant]);
+    assert_eq!(check(&plan), Err(InvalidTemplate));
+    button(&mut plan, vec![display.clone()]);
+    assert_eq!(check(&plan), Ok(()));
+    event_mut(&mut plan).target = EventBindingTarget::Reviewed {
+        handler: RECEIVE,
+        node: 0,
+        discloses: disclosed,
+    };
+    assert_eq!(check(&plan), Ok(()));
+    let mut wrong = plan.clone();
+    button(&mut wrong, vec![display.clone(), display.clone()]);
+    assert_eq!(check(&wrong), Err(InvalidTemplate));
+    let mut wrong = plan.clone();
+    wrong
+        .templates
+        .get_mut(&TEMPLATE)
+        .unwrap()
+        .holes
+        .get_mut(&HoleId(2))
+        .unwrap()
+        .ty = STRING;
+    assert_eq!(check(&wrong), Err(InvalidTemplate));
+    let mut outside = plan.clone();
+    button(&mut outside, vec![]);
+    let template = outside.templates.get_mut(&TEMPLATE).unwrap();
+    template.root = TemplateNode::Fragment {
+        children: vec![template.root.clone(), display],
+    };
+    assert_eq!(check(&outside), Err(InvalidEventBinding));
+    let EventBindingTarget::Reviewed { discloses, .. } = &mut event_mut(&mut plan).target else {
+        unreachable!()
+    };
+    discloses.pop_first();
+    assert_eq!(check(&plan), Err(InvalidEventBinding));
 }
 
 #[test]

@@ -127,7 +127,8 @@ use crate::{
     plans::verified::{Declared, SpacePlans, declared},
     protocol::{
         Disposition, EventMessage, FirstMessage, Outcome, Reason, ReasonClass, Refusal,
-        ServerMessage, Shown, SubscribeMessage, Unsupported, WindowMessage, call,
+        ServerMessage, Shown, SubscribeMessage, Unsupported, WindowMessage,
+        call::{self, NotKept},
     },
     queue::{
         AdmittedRequest, BatchDelivery, BatchEnd, CoreRead, EventInput, EventPreparer,
@@ -301,9 +302,6 @@ pub struct BrowserBindings {
     session_edits:
         BTreeMap<commonfabric_core_store::events::IngressId, BTreeMap<FieldUse, views::Field>>,
     session_results: BTreeMap<commonfabric_core_store::events::IngressId, client::SessionResult>,
-    /// Exported verbs that need a reviewed press. A call from another instance
-    /// does not carry the evidence of one.
-    reviewed: BTreeSet<(PlanHash, VerbId)>,
     identity: Option<SpaceIdentity>,
     connections: Arc<SpaceIdentity>,
     installations: BTreeMap<[u8; 32], install::State>,
@@ -556,7 +554,6 @@ impl BrowserBindings {
             unread: Default::default(),
             session_edits: Default::default(),
             session_results: Default::default(),
-            reviewed: Default::default(),
             identity: None,
             installations: Default::default(),
             root: None,
@@ -872,9 +869,48 @@ fn encode_first(
     Ok(reply)
 }
 
+/// The partitions in which a page can find a private answer. The labels
+/// still have to admit the reader within the bounds of the session.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct AnswerReaders {
+    pub instance: [u8; 32],
+    pub actor: PrincipalId,
+    pub delegated: Option<PrincipalId>,
+}
+
+impl AnswerReaders {
+    /// A private demand row names its instance and its full issuer. The short
+    /// partition number alone does not identify a reader.
+    pub(crate) fn includes(
+        &self,
+        plan: &ExecutablePlan,
+        relation: RelationId,
+        row: &image::Row,
+    ) -> Option<bool> {
+        if row.partition == 0
+            || !commonfabric_core_verify::upgrade::fixed_response(plan, relation)
+            || !plan
+                .rules
+                .get(&RuleId(relation.0))
+                .is_some_and(|rule| matches!(rule.trigger, RuleTrigger::Demand { .. }))
+        {
+            return None;
+        }
+        Some(
+            row.owner == self.instance
+                && std::iter::once(self.actor)
+                    .chain(self.delegated)
+                    .any(|reader| {
+                        row.partition == partition(reader) && row.issuer == Some(reader.0)
+                    }),
+        )
+    }
+}
+
 #[derive(Clone)]
 struct Reader {
     principal: PrincipalId,
+    answers: Option<AnswerReaders>,
     selection: Arc<install::Selection>,
 }
 
@@ -882,6 +918,7 @@ impl From<PrincipalId> for Reader {
     fn from(principal: PrincipalId) -> Self {
         Self {
             principal,
+            answers: None,
             selection: Default::default(),
         }
     }
@@ -889,6 +926,12 @@ impl From<PrincipalId> for Reader {
 
 impl Reader {
     fn visible(&self, plan: &ExecutablePlan, r: RelationId, row: &image::Row) -> bool {
+        if let Some(visible) = self
+            .answers
+            .and_then(|readers| readers.includes(plan, r, row))
+        {
+            return visible;
+        }
         self.selection.visible(
             r,
             plan.relations[&r].scope,
@@ -903,6 +946,7 @@ impl BrowserBindings {
     fn reader(&self, principal: PrincipalId, instance: [u8; 32]) -> Reader {
         Reader {
             principal,
+            answers: None,
             selection: self.installations[&instance].selection.clone(),
         }
     }
@@ -979,6 +1023,7 @@ fn policy_time(seq: &Sequencer) -> HostResult<i64> {
 
 fn receipt(request: &AdmittedRequest, generation: u64, disposition: Disposition) -> call::Outcome {
     call::Outcome {
+        not_kept: vec![],
         observation: None,
         event: Some(request.message.client_event_id.clone()),
         request: None,
@@ -1583,22 +1628,26 @@ impl BrowserBindings {
                     }
                 }
             }
-            let returned = client::session_values(
+            let peer = self.roots.sessions.get(&actor.id);
+            let returned = client::tab_changes(
                 plan,
                 handler,
                 world,
                 &run,
-                policy.instance,
-                policy.partition,
+                (policy.instance, policy.partition),
                 dictionary,
+                client::ListDelivery {
+                    told: peer.map_or(client::Told::Nothing, |peer| peer.told()),
+                    bytes: commonfabric_core_abi::list_change_bytes,
+                },
             );
-            if let Some(values) = returned {
+            if let Some(changes) = returned {
                 self.session_results.insert(
                     request.ingress(),
                     client::SessionResult {
                         event: message.client_event_id.clone(),
                         plan: verified.hash(),
-                        values,
+                        changes,
                     },
                 );
             }
@@ -1979,11 +2028,14 @@ impl BrowserBindings {
             read.labels,
             &demand.relations,
         )?;
-        rows.extend(
-            demand
-                .holds
-                .deliver(&query, &verified, &mut projected, false, None)?,
-        );
+        rows.extend(demand.holds.deliver(
+            &query,
+            &verified,
+            &mut projected,
+            false,
+            None,
+            read.worlds,
+        )?);
         rows.extend(demand.prediction_rows(
             Release {
                 plan: &verified,
@@ -2404,6 +2456,7 @@ impl BrowserBindings {
                         &mut current,
                         reset.is_some() || unavailable,
                         Some((&peer.recipient, sub)),
+                        worlds,
                     )?;
                     mounts::Places::deliver(mounts, &mut policy);
                     let previous = demand.applied.values().copied().collect::<BTreeSet<_>>();
@@ -3686,7 +3739,12 @@ impl BrowserBindings {
                     }
                     client::Outcome::Committed
                 } else {
-                    client::Outcome::Refused
+                    match &stored.disposition {
+                        Disposition::Refused { reason } => client::Outcome::Refused(reason.clone()),
+                        Disposition::Fault => client::Outcome::Fault,
+                        Disposition::Undisclosed => client::Outcome::Undisclosed,
+                        Disposition::PlanChanged | Disposition::Committed { .. } => unreachable!(),
+                    }
                 };
                 replies
                     .entry(request.session.id)
@@ -3958,6 +4016,7 @@ pub trait Bindings {
             EventOutcome::Refused(reason) => reason.disposition(),
         };
         Ok(Outcome::Receipt(Box::new(call::Outcome {
+            not_kept: vec![],
             observation: None,
             event: None,
             request: None,
@@ -4328,11 +4387,6 @@ impl ExecSpaceCore {
     ) -> Option<&crate::plans::verified::PlanAsset> {
         let asset = self.assets.installed_plan(hash)?;
         (asset.bytes.as_ref() == bytes).then_some(asset)
-    }
-
-    /// Names the exported verbs that the deployment reviews (CLIENT-70).
-    pub(crate) fn require_reviews(&mut self, verbs: BTreeSet<(PlanHash, VerbId)>) {
-        self.bindings.reviewed = verbs;
     }
 
     /// Provides the deployment key for standalone deliveries without a directory.
@@ -5475,10 +5529,10 @@ fn check_delivery(
         labels.dictionary(),
     ))?;
     let instance = Id::from_bytes(instance);
-    if snapshot.instance(instance)?.is_none() {
-        receipt.disposition = Disposition::Undisclosed;
+    let Some(installed) = snapshot.instance(instance)? else {
+        receipt.withhold();
         return Ok(now..=through.get());
-    }
+    };
     let allows = |label: &FactoredLabel| {
         observe(label.confidentiality());
         for unit in label.exchange_units() {
@@ -5503,7 +5557,7 @@ fn check_delivery(
                 .is_some_and(allows)
         })
     {
-        receipt.disposition = Disposition::Undisclosed;
+        receipt.withhold();
         return Ok(now..=through.get());
     }
     let label = observation.map(|o| o.label).unwrap_or_default();
@@ -5520,8 +5574,12 @@ fn check_delivery(
                     })
             })
     });
-    let mut visible = |id: &[u8; 32]| -> HostResult<bool> {
+    // An ID alone stands for the row that has it, in whichever relation.
+    let mut visible_in = |id: &[u8; 32], relation: Option<RelationKey>| -> HostResult<bool> {
         for key in snapshot.relations() {
+            if relation.is_some_and(|relation| relation != key) {
+                continue;
+            }
             let Some(row) = snapshot.get(key, id)? else {
                 continue;
             };
@@ -5558,6 +5616,32 @@ fn check_delivery(
         }
         Ok(false)
     };
+    // CALL-31. A caller who may not read the row does not learn that the event
+    // lost a value there. One row per field is enough to name it.
+    let mut kept = BTreeSet::new();
+    let mut not_kept = vec![];
+    for lost in std::mem::take(&mut receipt.not_kept) {
+        if let NotKept::Field {
+            plan,
+            relation,
+            field,
+            row,
+        } = &lost
+            && !kept.contains(&(*plan, *relation, *field))
+            && visible_in(
+                row,
+                Some(RelationKey {
+                    lineage: installed.lineage,
+                    relation: RelationId(*relation),
+                }),
+            )?
+        {
+            kept.insert((*plan, *relation, *field));
+            not_kept.push(lost);
+        }
+    }
+    receipt.not_kept = not_kept;
+    let mut visible = |id: &[u8; 32]| visible_in(id, None);
     match &mut receipt.disposition {
         Disposition::Committed { minted, result, .. } => {
             let mut keep = Vec::new();

@@ -72,6 +72,24 @@ tagged! {
 }
 
 impl TemplateNode {
+    /// Lists the applications and member slots of this template in drawing order.
+    pub fn sites(&self) -> Vec<&TemplateNode> {
+        let mut pending = vec![self];
+        let mut result = vec![];
+        while let Some(node) = pending.pop() {
+            match node {
+                TemplateNode::Fragment { children }
+                | TemplateNode::Element { children, .. }
+                | TemplateNode::Component { children, .. } => pending.extend(children.iter().rev()),
+                TemplateNode::Application { .. } | TemplateNode::MemberView { .. } => {
+                    result.push(node)
+                }
+                _ => {}
+            }
+        }
+        result
+    }
+
     /// Collects the holes in the rendered text and property sinks of this
     /// template only.
     pub fn shown_holes(&self) -> PlanKeys<HoleId> {

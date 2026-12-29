@@ -245,18 +245,101 @@ pub(super) fn finished(
 
 /// The directory resolves membership, checked destinations and the endpoints of
 /// captured verbs in the mounted plan's own namespace.
-pub(crate) fn needs_mounted_window(child: &ExecutablePlan) -> bool {
-    child.reads_membership()
+pub(crate) fn needs_mounted_window(
+    assets: &PlanAssets,
+    parent: &ExecutablePlan,
+    child: &commonfabric_core_exec::VerifiedPlan,
+) -> bool {
+    // The same child plan can appear in a direct slot and under another
+    // parent. Only a direct slot has the root's event namespace.
+    let made = lookups::made(child);
+    let nested_verb = child.sub_plans.iter().any(|(id, site)| {
+        if made.contains(id) {
+            return false;
+        }
+        let receives_verb = |plan: &ExecutablePlan| {
+            plan.inputs.values().any(|input| {
+                matches!(
+                    plan.types[input.ty.0 as usize],
+                    TypeDef::Reference {
+                        kind: RefKind::Verb { .. }
+                    }
+                )
+            })
+        };
+        match site.target {
+            SubPlanTarget::Plan { hash } => assets
+                .entries
+                .get(&hash)
+                .is_none_or(|entry| receives_verb(&entry.installed.verified())),
+            SubPlanTarget::Reference { interface } => assets.entries.values().any(|entry| {
+                let plan = entry.installed.verified();
+                plan.interface.provides.contains_key(&interface) && receives_verb(&plan)
+            }),
+        }
+    });
+    nested_verb
+        || child.reads_membership()
         || !child.interface.reviewed_writers.is_empty()
         || checked_destinations(child)
-        || child.inputs.values().any(|input| {
+        || child.templates.values().any(|template| {
+            template.has_reviewed_event()
+                || template
+                    .holes
+                    .values()
+                    .any(|hole| matches!(hole.sink, SinkClass::Trusted { .. }))
+        })
+        || child.inputs.iter().any(|(&id, input)| {
             matches!(
                 child.types[input.ty.0 as usize],
                 TypeDef::Reference {
                     kind: RefKind::Verb { .. }
                 }
-            )
+            ) && client::projected::parent_verbs(parent, child.hash(), id)
+                .is_none_or(|routes| reads_captured_list(parent, &routes))
         })
+}
+
+/// A repeated part that takes values from its row keeps the list on the
+/// server (`holds::inputs()`). Its verb needs a mounted window when it
+/// scans that list (CLIENT-50). A standalone button can take a value from
+/// the page and still predict a press on a list the page holds.
+fn reads_captured_list(plan: &ExecutablePlan, routes: &PlanTable<SiteId, HandlerId>) -> bool {
+    plan.templates.values().any(|template| {
+        client::projected::sites(&template.root)
+            .into_iter()
+            .any(|node| {
+                let TemplateNode::Application { sub_plan, bindings } = node else {
+                    return false;
+                };
+                let part = &plan.sub_plans[sub_plan];
+                let Some(handler) = routes.get(&part.site) else {
+                    return false;
+                };
+                if bindings
+                    .values()
+                    .chain(part.bindings.values())
+                    .all(|b| matches!(b, Binding::Verb { .. }))
+                {
+                    return false;
+                }
+                let handler = &plan.handlers[handler];
+                let reads = &handler.effects.reads.relations;
+                let view = template.view;
+                if !views::is_list_view(plan, view) {
+                    return false;
+                }
+                let inputs = dependencies(plan, [ViewInput::View { view }]);
+                if !reads
+                    .iter()
+                    .any(|&relation| inputs.contains(&ViewInput::Relation { relation }))
+                {
+                    return false;
+                }
+                let needs = commonfabric_core_compiler::needs::needs(plan, [handler.function]);
+                needs.whole_list || needs.lookup
+            })
+    })
 }
 
 impl Demand {
@@ -634,7 +717,13 @@ impl Demand {
         }
         // The evaluator owns collection windows. A handler's effect set
         // describes potential work, never a license to send a collection.
-        let mut targets = relations.clone();
+        // Support rows follow references in stored singletons. A selection
+        // kept by the tab adds no stored row to that search.
+        let mut targets = relations
+            .iter()
+            .copied()
+            .filter(|id| plan.relations[id].scope != Scope::PerSession)
+            .collect::<BTreeSet<_>>();
         include_targets(plan, &mut targets);
         targets.retain(|r| !relations.contains(r));
         let mut remote: BTreeSet<_> = mounted
@@ -730,7 +819,8 @@ impl Demand {
             || (looks_up_in_parts || shows_members || reads_in_parts) && !keeps_field
             || parts().any(|hash| {
                 let child = assets.entries[hash].installed.verified();
-                needs_mounted_window(&child) || !child.interface.opened_handlers.is_empty()
+                needs_mounted_window(assets, plan, &child)
+                    || !child.interface.opened_handlers.is_empty()
             })
             || passes_collection(
                 assets,

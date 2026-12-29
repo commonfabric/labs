@@ -3,13 +3,15 @@
 pub mod derived;
 pub mod dialog;
 pub mod native;
-pub use derived::{DerivedRequestKey, DerivedRequests, DerivedState, PayerConfig};
+pub use derived::{DerivedRequestKey, DerivedRequests, DerivedState};
 
 use std::{cell::RefCell, collections::BTreeMap};
 
+use commonfabric_core_identity::MlDsa65Did;
 use commonfabric_core_ir::identity::{Cause, SiteId, SpaceIdentity, mint};
+pub use commonfabric_core_kernel::Recipient;
 use commonfabric_core_kernel::{
-    Atom, Confidentiality, FactoredLabel, IntegrityAtom, Label, can_write, join_confidentiality,
+    Access, Atom, Clearance, IntegrityAtom, Label, TimedLabel, make_principal,
 };
 use commonfabric_core_store::{
     LabelClassId,
@@ -24,38 +26,33 @@ use commonfabric_core_store::{
     },
 };
 
-use crate::roles::{Role, SpaceMembers, SpaceRoles, role};
+use crate::{
+    cfc::reader_fact,
+    roles::{Role, SpaceMembers, SpaceRoles, role},
+};
 
 pub use commonfabric_core_store::outbox::{
     Failure, OutboxResponse, RequestId, ResponseEvent, SinkId, State,
 };
 
 /// An installed service. Its name, kind and response headers determine its ID.
-/// Only the response label is interned, never the sink ceiling (LABEL-8).
 #[derive(Clone, Debug)]
 pub struct SinkSpec {
     pub sink_id: SinkId,
-    pub ceiling: Confidentiality,
+
+    /// What an answer of the service carries as evidence.
     pub integrity: Vec<IntegrityAtom>,
-    pub response_confidentiality: Confidentiality,
     pub repeatable: bool,
     pub idempotent: bool,
     pub max_retries: u32,
+
+    /// How many requests of one person the service gets in a second.
+    pub max_requests: u32,
 
     /// Maximum size of the encoded response. Chunks that only preview it have
     /// the same limit of their own.
     pub max_response_bytes: usize,
     pub recipient: Recipient,
-}
-
-/// Who learns what a service receives.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub enum Recipient {
-    /// The service alone. An answer depends on nothing that another request sent.
-    #[default]
-    Deployment,
-    /// Others can see what arrives, or read it back later.
-    Everyone,
 }
 
 impl SinkSpec {
@@ -65,47 +62,93 @@ impl SinkSpec {
     /// everybody may read.
     // SPEC-PENDING https://github.com/commonfabric/specs/pull/166
     pub fn serves(&self, roles: &SpaceRoles) -> bool {
-        self.recipient == Recipient::Deployment || roles.everyone_reads()
-    }
-
-    pub fn fits(&self, source: &Label) -> bool {
-        let ceiling = Label {
-            confidentiality: self.ceiling.clone(),
-            ..Default::default()
-        };
-        !self.ceiling.iter().any(Vec::is_empty)
-            && FactoredLabel::try_from(ceiling.clone()).is_ok()
-            && FactoredLabel::try_from(self.stamp(source)).is_ok()
-            && !self
-                .response_confidentiality
-                .iter()
-                .flatten()
-                .any(|a| matches!(a, Atom::Expires(_) | Atom::Ttl(_)))
-            && can_write(source, &ceiling)
-    }
-
-    fn stamp(&self, source: &Label) -> Label {
-        Label {
-            confidentiality: join_confidentiality(
-                &source.confidentiality,
-                &self.response_confidentiality,
-            ),
-            integrity: self.integrity.clone(),
-        }
+        self.recipient == Recipient::Service || roles.everyone_reads()
     }
 }
 
-/// A verified effect site's inputs. Both classes belong to the event's space.
+/// What is known of a person whose access decides what a request can carry.
+/// A page asks with the same facts, so it shows no request as pending that is
+/// refused later.
+pub fn sender_facts(space: Option<[u8; 32]>, roles: &SpaceRoles, person: PrincipalId) -> Vec<Atom> {
+    let name = MlDsa65Did::from_digest(person.0).to_string();
+    let reader = space.and_then(|space| reader_fact(space, &name, role(person, roles)));
+    [Atom::User(name)].into_iter().chain(reader).collect()
+}
+
+/// Whether somebody may send a request, and what it may carry.
+struct Senders<'a> {
+    sinks: &'a BTreeMap<SinkId, SinkSpec>,
+    space: Option<[u8; 32]>,
+    roles: SpaceRoles,
+    labels: LabelStore,
+}
+
+impl<'a> Senders<'a> {
+    fn new(sinks: &'a BTreeMap<SinkId, SinkSpec>, store: &Store) -> Result<Self> {
+        Ok(Self {
+            sinks,
+            space: store.space_genesis()?.map(|genesis| genesis.space_id),
+            roles: SpaceRoles::new(store.members()),
+            labels: current_labels(store)?,
+        })
+    }
+
+    /// Finds a service that takes requests from the space.
+    fn sink(&self, id: &SinkId) -> Option<&'a SinkSpec> {
+        let sink = self.sinks.get(id)?;
+        (sink.sink_id == *id && sink.serves(&self.roles)).then_some(sink)
+    }
+
+    /// Whether somebody may cause a request. The answer to a page is for those
+    /// who may read what it asked, and every other answer is a change of the
+    /// space.
+    fn admits(&self, person: PrincipalId, of_page: bool) -> bool {
+        let needed = if of_page {
+            Role::can_read
+        } else {
+            Role::can_write
+        };
+        role(person, &self.roles).is_some_and(needed)
+    }
+
+    /// Decides whether a request that is sent with this person's access may carry
+    /// a value to the service.
+    fn may_send(
+        &mut self,
+        sink: &SinkSpec,
+        person: PrincipalId,
+        value: &TimedLabel,
+        now_ms: i64,
+    ) -> bool {
+        let facts = sender_facts(self.space, &self.roles, person);
+        let now = u64::try_from(now_ms / 1000).unwrap_or(0);
+        let person = make_principal(now, &facts);
+        let asking = Clearance::new(&person, &[], self.labels.position());
+        self.labels.may_send(&asking, value, sink.recipient) == Ok(Access::Allowed)
+    }
+}
+
+/// A verified effect site's inputs. The request label belongs to the event's space.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct OutboxRequest {
     pub sink_id: SinkId,
+
+    /// The person whose access decides what the request can carry.
+    pub person: PrincipalId,
     pub site: SiteId,
     pub ordinal: u64,
     pub payload_bytes: Vec<u8>,
+
+    /// Covers every nested value and what decided that the request is made.
     pub request_label: LabelClassId,
-    pub branch_label: LabelClassId,
     pub expires_at_ms: i64,
     pub response_target: EventTarget,
+}
+
+/// A page or a rule reads the answer from the row that asks. Exactly those
+/// who may read the request read the answer, and nothing else is written.
+pub fn page_request(repeatable: bool, owning_row: Option<&[u8; 32]>) -> bool {
+    repeatable && owning_row.is_some()
 }
 
 /// Uses the same DATA-17 cause as the allocation at this effect site.
@@ -126,26 +169,8 @@ pub fn idempotency_key(
     .as_bytes()
 }
 
-/// Unbound deadlines and exchange clauses require a resolved policy at the
-/// boundary. Refuse them instead of dropping a condition from the comparison.
-fn source_label(labels: &LabelStore, class: LabelClassId) -> Option<Label> {
-    let label = labels.dictionary().resolve(labels.label(class)?).ok()?;
-    if !label.exchange_units().is_empty() {
-        return None;
-    }
-    Some(Label {
-        confidentiality: label.confidentiality().to_vec(),
-        integrity: label.integrity().to_vec(),
-    })
-}
-
 fn current_labels(store: &Store) -> Result<LabelStore> {
     LabelStore::open(store).map_err(|_| Error::Format("Cannot resolve outbox labels"))
-}
-
-/// Whether somebody may cause a request, whose answer the space stores.
-fn authorized(roles: &SpaceRoles, principal: PrincipalId) -> bool {
-    role(principal, roles).is_some_and(Role::can_write)
 }
 
 /// The services that the operator configured.
@@ -194,8 +219,7 @@ impl OutboxCheck<'_> {
     ) -> Result<BatchReport> {
         let store = sequencer.store();
         let identity = store.space_identity()?;
-        let roles = SpaceRoles::new(store.members());
-        let mut labels = current_labels(store)?;
+        let mut senders = Senders::new(self.sinks, store)?;
         let batch = sequencer
             .durable()
             .batch
@@ -209,37 +233,33 @@ impl OutboxCheck<'_> {
             let (mut overlay, requests) = run(event, view)?;
             invalid.set(!overlay.outbox.is_empty());
             for request in requests {
-                let Some(sink) = self.sinks.get(&request.sink_id) else {
+                let Some(sink) = senders.sink(&request.sink_id) else {
                     invalid.set(true);
                     break;
                 };
-                let joined = labels
-                    .label(request.request_label)
-                    .cloned()
-                    .zip(labels.label(request.branch_label).cloned())
-                    .and_then(|(payload, branch)| labels.join(&payload, &branch).ok())
-                    .and_then(|label| labels.class_id(label.class_id()));
-                let Some((class, source)) =
-                    joined.and_then(|id| Some((id, source_label(&labels, id)?)))
-                else {
+                let Some(value) = senders.labels.label(request.request_label).cloned() else {
                     invalid.set(true);
                     break;
                 };
-                if sink.sink_id != request.sink_id
-                    || !sink.fits(&source)
-                    || !sink.serves(&roles)
-                    || !authorized(&roles, PrincipalId(event.principal))
+                let of_page =
+                    page_request(sink.repeatable, request.response_target.owning_row.as_ref());
+                if !senders.admits(request.person, of_page)
+                    || !senders.may_send(sink, request.person, &value, event.admitted_at_ms)
                 {
                     invalid.set(true);
                     break;
                 }
+                let Ok(shape) = senders.labels.dictionary().resolve(&value) else {
+                    invalid.set(true);
+                    break;
+                };
                 let key = idempotency_key(&identity, event.ingress, request.site, request.ordinal);
                 overlay.outbox.push(OutboxEntry {
                     idempotency_key: key,
                     sink: request.sink_id.to_vec(),
                     payload: request.payload_bytes,
-                    label: class,
-                    principal: event.principal,
+                    label: request.request_label,
+                    principal: request.person.0,
                     expires_at_ms: request.expires_at_ms,
                 });
                 staged.borrow_mut().push((
@@ -248,7 +268,10 @@ impl OutboxCheck<'_> {
                     sink.repeatable,
                     Binding {
                         idempotent: sink.idempotent,
-                        response_label: sink.stamp(&source),
+                        response_label: Label {
+                            confidentiality: shape.confidentiality().to_vec(),
+                            integrity: sink.integrity.clone(),
+                        },
                         instance: request.response_target.instance,
                         handler: request.response_target.handler,
                         owning_row: request.response_target.owning_row,
@@ -326,10 +349,10 @@ impl OutboxCheck<'_> {
         if !request.digest_matches() {
             return Err(Failure::Digest);
         }
-        let roles = SpaceRoles::new(store.members());
-        // Nobody asks any more. The page of a derived request can ask again for
-        // somebody else, because its row goes with the canceled request.
-        if !authorized(&roles, request.principal) {
+        let mut senders = Senders::new(self.sinks, store).map_err(|_| Failure::Denied)?;
+        let of_page = page_request(request.repeatable, request.binding.owning_row.as_ref());
+        let admitted = senders.admits(request.principal, of_page);
+        if !of_page && !admitted {
             return Err(Failure::Canceled);
         }
         // The page of a request that was never sent finds the reason itself, and
@@ -338,19 +361,24 @@ impl OutboxCheck<'_> {
             0 => Failure::Canceled,
             _ => Failure::Destination,
         };
-        let sink = self
-            .sinks
-            .get(&request.sink_id)
-            .filter(|sink| sink.sink_id == request.sink_id && sink.serves(&roles))
-            .ok_or(gone)?;
+        let sink = senders.sink(&request.sink_id).ok_or(gone)?;
+        if of_page && !sink.repeatable {
+            return Err(gone);
+        }
         // The service may have done what an earlier attempt asked for.
         if request.state == State::Pending && request.attempt > 0 && !sink.idempotent {
             return Err(Failure::Destination);
         }
-        let labels = current_labels(store).map_err(|_| Failure::Denied)?;
-        let source = source_label(&labels, request.request_label).ok_or(Failure::Denied)?;
-        if !sink.fits(&source) || sink.stamp(&source) != request.binding.response_label {
-            return Err(Failure::Denied);
+        let value = senders.labels.label(request.request_label).cloned();
+        let value = value.ok_or(Failure::Denied)?;
+        // The person can lose access while the request waits, and a limit in time
+        // can end. A page can then ask again for somebody else, because the row of
+        // its request goes with the canceled request.
+        if !admitted || !senders.may_send(sink, request.principal, &value, now_ms) {
+            return Err(match of_page {
+                true => Failure::Canceled,
+                false => Failure::Denied,
+            });
         }
         Ok(sink)
     }

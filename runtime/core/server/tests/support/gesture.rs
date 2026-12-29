@@ -708,6 +708,19 @@ impl Harness {
         providers
     }
 
+    /// Opens each page again as a page that does not learn how its lists change.
+    #[allow(dead_code)]
+    pub async fn reopen_older(&mut self) {
+        for viewer in &mut self.viewers {
+            let url = format!("ws://{}/ws", self.addr);
+            let base = vec!["base".into()];
+            let opened = open_with_features(url, viewer.signer, browser(), None, base).await;
+            let (socket, first) =
+                view_in(opened, self.addr, SPACE, self.hash, false, self.root).await;
+            *viewer = Viewer::start(socket, first, viewer.signer);
+        }
+    }
+
     /// Saves an edit of the pattern, and opens each page again with its plan.
     #[allow(dead_code)]
     pub async fn edit(&mut self, source: &str, lock: PlanLock, revision: u64) {
@@ -913,9 +926,22 @@ impl Harness {
         result
     }
 
-    fn predict(&mut self, actor: usize, encoded: Vec<u8>) -> Submission {
+    /// Sets the browser clock for one press, independently of server time.
+    #[allow(dead_code)]
+    pub fn submit_at(&mut self, actor: usize, gesture: Gesture<'_>, millis: f64) -> Submission {
         let viewer = &mut self.viewers[actor];
-        let reply = viewer.core.submit(&timed(encoded));
+        let mut encoded = viewer.renderer.request(b'G', &gesture.select(&viewer.view));
+        encoded.splice(5..5, millis.to_le_bytes());
+        self.submit_timed(actor, encoded)
+    }
+
+    fn predict(&mut self, actor: usize, encoded: Vec<u8>) -> Submission {
+        self.submit_timed(actor, timed(encoded))
+    }
+
+    fn submit_timed(&mut self, actor: usize, encoded: Vec<u8>) -> Submission {
+        let viewer = &mut self.viewers[actor];
+        let reply = viewer.core.submit(&encoded);
         let event = viewer.paint(b'S', reply);
         Submission {
             actor,
