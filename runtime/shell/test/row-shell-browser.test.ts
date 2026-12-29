@@ -443,6 +443,8 @@ async function exerciseInstance(
     page: Page,
     key: string,
     update: (edit: (text: string) => string) => Promise<void>,
+    call: (verb: string) => Promise<void>,
+    disconnects: () => number,
   ) => Promise<void>,
   standalone = false,
   imports: readonly string[] = [],
@@ -453,7 +455,7 @@ async function exerciseInstance(
     owner.key,
     owner.key.did,
     async (deployment, _, assets) => {
-      const { route, file, update } = await placeInstance(
+      const { route, file, space, instance, update } = await placeInstance(
         source,
         deployment,
         dirname(assets),
@@ -464,7 +466,9 @@ async function exerciseInstance(
       await chrome(async (page) => {
         const closed: number[] = [];
         let admitted = false;
+        let disconnects = 0;
         page.on("websocket", (socket) => {
+          socket.on("close", () => disconnects++);
           socket.on("framereceived", ({ payload }) => {
             if (typeof payload === "string") return;
             const message = decodeServerMessage(new Uint8Array(payload));
@@ -481,7 +485,25 @@ async function exerciseInstance(
         });
         await page.goto(route.href);
         await page.getByLabel("Identity key file").setInputFiles(file);
-        await visit(page, file, update);
+        await visit(page, file, update, async (verb) => {
+          const driver = await RowDriver.connectDirectory(
+            deployment.url,
+            owner.key,
+            deployment.identity,
+            space,
+          );
+          try {
+            const target = await driver.describe(instance);
+            const { id } = target.exports.find((e) => e.name === verb)!;
+            const outcome = await driver.call(id, spaceArguments(new Map()), {
+              instance,
+              planHash: target.planHash,
+            });
+            expect(outcome.kind).toBe("committed");
+          } finally {
+            await driver.close();
+          }
+        }, () => disconnects);
         expect(closed).toEqual([]);
         if (await page.locator("cf-code-editor").count()) {
           expect(admitted).toBe(true);
@@ -1028,6 +1050,61 @@ describe("a page without its first content", { ignore: unavailable }, () => {
   });
 
   for (
+    const cut of [
+      {
+        before: "welcome",
+        message: { kind: "refused", reason: "update-required", features: [] },
+      },
+      { after: "welcome", message: { kind: "closing", reason: "features" } },
+    ] satisfies Cut[]
+  ) {
+    const { kind, reason } = cut.message;
+
+    it(`loads the newest build once on repeated ${kind} ${reason}, and sends the action after \`Reconnect\` (CONN-21)`, async () => {
+      await exerciseInstance(list, async (page) => {
+        const { later, found } = await pressWithoutConnection(page, [cut, cut]);
+        const loaded = page.waitForEvent("load");
+        found.resolve();
+        await loaded;
+        await page.getByText("This page needs another version").waitFor();
+        expect(later.opened).toHaveLength(2);
+        await page.getByRole("button", { name: "Reconnect" }).click();
+        const item = page.locator('p:text-is("Milk")');
+        await item.waitFor();
+        expect(await item.count()).toBe(1);
+        expect(later.opened).toHaveLength(3);
+      });
+    });
+  }
+
+  it("loads the newest build once when each sign-in is told `update-required` (CONN-21)", async () => {
+    await exerciseInstance(draft, async (page, key) => {
+      const context = await page.context().browser()!.newContext();
+      const guest = await context.newPage();
+      const cut = {
+        before: "welcome",
+        message: { kind: "refused", reason: "update-required", features: [] },
+      } satisfies Cut;
+      const { opened } = await cutConnections(guest, [cut, cut, cut]);
+      await guest.goto(page.url());
+      const file = guest.getByLabel("Identity key file");
+      const loaded = guest.waitForEvent("load");
+      await file.setInputFiles(key);
+      await loaded;
+      await file.setInputFiles(key);
+      // Each press asks the server once more, and never loads by itself again.
+      for (const asked of [2, 3]) {
+        await guest.getByText("This page needs another version").waitFor();
+        expect(opened).toHaveLength(asked);
+        await guest.getByRole("button", { name: "Reconnect" }).click();
+        await file.setInputFiles(key);
+      }
+      await guest.locator("cf-input input").waitFor();
+      await context.close();
+    });
+  });
+
+  for (
     const [why, cuts, answer] of [
       ["Could not reconnect.", [], () => "{}"],
       ["Could not verify the replacement build.", [{
@@ -1103,7 +1180,8 @@ describe("a page without its first content", { ignore: unavailable }, () => {
         await dialog.getByText("could not be saved").waitFor();
         const instance = new URL(page.url()).pathname.split("cfrow1:")[1];
         expect(await dialog.getByRole("listitem").last().textContent())
-          .toContain(instance);
+          .toContain("Add item");
+        expect(await dialog.textContent()).not.toContain(instance);
         const loaded = page.waitForEvent("load");
         const asked = await leaves(page);
         await loaded;
@@ -1317,6 +1395,25 @@ describe("directory instances", { ignore: unavailable }, () => {
     });
   });
 
+  it("shows a page that reached a limit again without a reload", async () => {
+    await exerciseInstance(
+      new URL("./large-page.fixture.tsx", import.meta.url),
+      async (page, _key, _update, call, disconnects) => {
+        await page.locator('p:text-is("size 3")').waitFor();
+        const initial = disconnects();
+        const limit = page.getByText("because it reached the limit");
+        for (let round = 0; round < 2; round++) {
+          await call("grow");
+          await limit.waitFor();
+          expect(await page.getByText("size").count()).toBe(0);
+          await call("shrink");
+          await page.locator('p:text-is("size 4")').waitFor();
+          expect(await limit.count()).toBe(0);
+        }
+        expect(disconnects()).toBe(initial);
+      },
+    );
+  });
   it("keeps a change while its space cannot be opened, and asks before it is lost", async () => {
     const owner = ownerWithSeed();
     await chrome((page) =>

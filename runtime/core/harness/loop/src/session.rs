@@ -815,12 +815,6 @@ impl Harness {
     /// Refuses a profile that its gateway cannot serve (AGENT-6, AGENT-26).
     fn checked(&self, profile: &SnapshotProfile, assembled: &Assembled) -> Result<(), Failure> {
         let support = &assembled.support;
-        if enforcing(profile.enforcement) && !labels::within(&profile.ceiling, &support.service) {
-            return Err(configuration_at(
-                "ceiling",
-                "The session's ceiling is not within the label of its model service.",
-            ));
-        }
         for (index, name) in profile.model.native_tools.iter().enumerate() {
             if !support.native_tools.iter().any(|tool| &tool.name == name) {
                 return Err(configuration_at(
@@ -1055,7 +1049,6 @@ impl Harness {
             native_tools: Vec::new(),
             controls: Vec::new(),
             compacts: false,
-            service: Label::default(),
             credential: stored.snapshot.credential.clone(),
         };
         let assembled = Assembled {
@@ -1339,6 +1332,7 @@ impl Harness {
                     },
                     class: Some(LoopClass::Ceiling.into()),
                     raw: Some(DecisionBasis {
+                        recipient: None,
                         labels: vec![
                             ComparedLabel {
                                 role: LabelRole::Value,
@@ -2264,14 +2258,14 @@ mod tests {
     use super::*;
     use crate::{
         Fault,
-        config::{Capture, Destinations, Notices, Options, Profiles, Surfaces},
+        config::{Capture, Notices, Options, Profiles, Surfaces},
         gateway::Gateways,
         provider::Providers,
         signal::Clock,
     };
     use harness_records::{
-        ContextReplacement, CredentialBinding, Destination, Limits, ModelChoice, Notice,
-        PromptRole, ProviderEntry, RunOutcome, Timestamp, WireFormat,
+        ContextReplacement, CredentialBinding, Limits, ModelChoice, Notice, PromptRole,
+        ProviderEntry, RunOutcome, Timestamp, WireFormat,
     };
     use harness_store::{Store, StoreOptions};
 
@@ -2347,7 +2341,6 @@ mod tests {
                 native_tools: Vec::new(),
                 controls: Vec::new(),
                 compacts: false,
-                service: Label::default(),
                 credential: CredentialBinding {
                     owner: "owner".into(),
                     source: "api-key".into(),
@@ -2365,12 +2358,6 @@ mod tests {
 
     impl Surfaces for EmptyEnv {
         fn capture(&self, _session: &SessionId, _evidence: &PromptEvidence) -> Option<Capture> {
-            None
-        }
-    }
-
-    impl Destinations for EmptyEnv {
-        fn label(&self, _destination: &Destination) -> Option<Label> {
             None
         }
     }
@@ -2396,7 +2383,6 @@ mod tests {
             gateways: env.clone(),
             profiles: env.clone(),
             surfaces: env.clone(),
-            destinations: env.clone(),
             notices: env,
             clock: Arc::new(FixedClock),
             options: Options::default(),

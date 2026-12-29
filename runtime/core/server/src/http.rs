@@ -631,7 +631,7 @@ impl PlanAssets {
             .filter_map(|hash| self.installed_plan(*hash).map(|asset| (hash, asset)))
     }
 
-    /// Resolves the plans a client without a cache would receive (LABEL-96).
+    /// Resolves the plans a client without a cache would receive (CLIENT-57).
     pub(crate) fn delivery_hashes(
         &self,
         roots: impl IntoIterator<Item = PlanHash>,

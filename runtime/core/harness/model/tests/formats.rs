@@ -1366,7 +1366,7 @@ async fn the_controls_and_the_native_tools_of_the_profile_are_in_the_request() {
         "reasoning_efforts": ["low", "high"],
         "native_tools": { "web_search": {
             "tool": { "type": "web_search", "external_web_access": true },
-            "destination": harness_records::Label::default(),
+            "recipient": "everyone",
         } },
     } } });
     for way in WAYS {
