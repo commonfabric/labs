@@ -918,6 +918,8 @@ impl<'a> Sequencer<'a> {
         let has_plane = options.write_plane.is_some();
         let mut wal_retried = false;
         loop {
+            // A retry can uncover copies that the last event overwrote.
+            prepared.prepare_counts(self.store, self.state.epoch, &self.state.durable)?;
             let plane = prepared.plane_application(mode, &mut options.write_plane)?;
             if let Some(image) = image.as_deref_mut() {
                 let changes = prepared

@@ -161,6 +161,12 @@ results for 90 days.
   artifact contains `topics-figures.jsonl`, which has every timing with its
   rows, pages and syncs. Each run starts with metadata followed by the workload's
   measurements.
+- The job times the information-flow check of one commit with the `labels`
+  workload of the `gate-a` program, and `tasks/add-label-check-benchmarks.ts`
+  adds its three timings to the same report. They are charted at `/bench` and
+  served by `/bench/runs.json` and `/bench/steps.json` under
+  `match=information-flow%20check`. See
+  [How the information-flow check grows](#how-the-information-flow-check-grows).
 - The job times compiling, checking and installing a small pattern (Bookmarks)
   and a large one (FabriChat) with `deno task bench-patterns`, and
   `tasks/add-pattern-benchmarks.ts` adds the six timings to the same report. They
@@ -372,6 +378,49 @@ new number. After an intended change, run the test with `CF_ACCEPT_WORK=1`, whic
 writes the new numbers, and commit the file. A press whose growth is not 0 needs a
 `reason` in the file, which says why it grows or what will repair it. A change
 that repairs a press lowers its numbers in the same pull request.
+
+## How the information-flow check grows
+
+Every write is checked: may the person read what the handler read, and may the
+result be stored where the handler puts it? The answer depends on the labels of
+the rows. The `labels` workload of `gate-a`
+([source](../../runtime/core/workloads/document_control/harness/labels.rs))
+shows how the time of this check grows with the number of different labels.
+
+The workload is a test application, not a shipped one. It is an inbox of 1,000
+offers. Only the owner may read an offer, and each offer has evidence of who
+sent it. The offers come from 10, 100 or 1,000 senders, so they have as many
+different labels. The owner's event counts the open offers and stores the number
+for the owner alone. The number of rows is the same at each size, so a
+difference between the sizes comes from the labels.
+
+A timing includes the server's work with labels for one event. It opens the
+labels of the space, gives each row its label, runs the handler, and checks the
+value that the handler writes. The server can open the labels more than once for an
+event. The workload does so once. The label records are already in memory, as on
+a server that has handled an earlier event of the space. The timing leaves out
+reading the rows from the store and writing the result to the disk.
+
+[A run of the workflow](https://github.com/commonfabric/labs/actions/runs/52429945123)
+on 2026-12-29 had these lowest times of 300 samples. It measured commit
+`b1859d9c88`, in a release build with Rust 1.100.1, on `ubuntu-32-core` with an
+Intel Xeon Platinum 8573C:
+
+| Different labels | Lowest time |
+| ---------------- | ----------- |
+| 10               | 7.9 ms      |
+| 100              | 8.3 ms      |
+| 1,000            | 11.7 ms     |
+
+The time grows in proportion to the number of labels, by about 4 µs for each
+label. Most of the time at each size does not depend on the number of labels.
+
+To run it:
+
+```bash
+cd runtime/core
+cargo run --release --locked -p commonfabric-core-workloads --example gate-a -- labels
+```
 
 ## The nightly comparison of the Topics page
 
