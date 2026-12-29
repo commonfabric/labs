@@ -2144,7 +2144,9 @@ impl BrowserCore {
                             ..Default::default()
                         });
                     }
-                    Err(error) if decides => return Err(error),
+                    Err(error) if session_local => return Err(error),
+                    // The press releases its arguments to the server. This run
+                    // still has their own labels, so its refusal decides nothing.
                     _ => capture_declared = true,
                 }
                 prediction::restore_found(&mut observed, &evaluator, &mut self.labels);
