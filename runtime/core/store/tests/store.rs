@@ -12,9 +12,9 @@ use std::{
 use std::{sync::mpsc, time::Duration};
 
 use commonfabric_core_ir::plan::{
-    Direction, ExecutablePlan, FieldDef, FieldId, FieldType, Header, IndexDef, LineageId,
-    NestedMember, NestedPath, OrderColumn, OrderKey, ProfileHash, RefKind, RelationDef, RelationId,
-    RelationSource, RowKind, Scope, SearchIndexId, StorageClass, TypeDef, TypeId,
+    Direction, ExecutablePlan, FieldDef, FieldId, FieldType, Header, IndexDef, InterfaceId,
+    LineageId, NestedMember, NestedPath, OrderColumn, OrderKey, ProfileHash, RefKind, RelationDef,
+    RelationId, RelationSource, RowKind, Scope, SearchIndexId, StorageClass, TypeDef, TypeId,
     encode_executable, executable_hash,
 };
 use commonfabric_core_oplib::text::Text;
@@ -287,6 +287,54 @@ fn window(index: Index) -> Window<'static> {
         reverse: false,
         limit: 50,
     }
+}
+
+#[test]
+fn a_loaded_collection_needs_no_sql_count_for_its_tracked_owner() -> binding::Result<()> {
+    use commonfabric_core_store::{
+        image::{FieldKind, MemoryImage, RelationColumnSpec},
+        schema::key::Kind,
+    };
+
+    let mut store = Store::open_in_memory()?;
+    store.install_plan(&plan())?;
+    store.write(|writer| {
+        for n in 1..=2000 {
+            writer.upsert(RELATION, &row(n, GRANTED))?;
+        }
+        writer.upsert(
+            RELATION,
+            &Row {
+                owner: id(98),
+                ..row(2001, WITHHELD)
+            },
+        )
+    })?;
+    let mut image = MemoryImage::new(store.read(|s| s.image_positions())?);
+    let columns = RelationColumnSpec {
+        fields: [
+            (2, FieldKind::Value(Kind::Number)),
+            (25, FieldKind::Ref(RELATION)),
+        ]
+        .into(),
+        indexes: store.image_indexes(RELATION)?,
+    };
+    let (unloaded, scan) =
+        store.read_counted(|s| s.collection_len_in(image.sequenced(), RELATION, &id(99)))?;
+    assert_eq!(unloaded, 2000);
+    store.read(|s| image.load_relation(s, RELATION, &columns))?;
+    let count = |owner| {
+        store.read_counted(|s| s.collection_len_in(image.sequenced(), RELATION, &id(owner)))
+    };
+    // Reading another owner also displaces the store's single saved count.
+    assert_eq!(count(98)?.0, 1);
+    let (_, empty) = store.read_counted(|_| Ok(()))?;
+    let (loaded, work) = count(99)?;
+    assert_eq!(loaded, unloaded);
+    assert_eq!(work.rows_read, empty.rows_read);
+    assert_eq!(work.read_steps, empty.read_steps);
+    assert!(scan.read_steps > work.read_steps + 2000);
+    Ok(())
 }
 
 #[test]
@@ -1914,6 +1962,35 @@ fn semantic_types_survive_reopen_and_reject_incompatible_changes() {
             .unwrap(),
         [original]
     );
+}
+
+#[test]
+fn a_new_plan_can_number_the_contracts_of_stored_references_differently() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = Store::open(dir.path().join("contracts")).unwrap();
+    let kinds = |pattern, instance| {
+        let mut plan = plan();
+        let fields = &mut plan.relations.get_mut(&RELATION.relation).unwrap().fields;
+        for (id, kind) in [(FieldId(61), pattern), (FieldId(62), instance)] {
+            fields.insert(id, field(plan.types.len() as u32, StorageClass::Column));
+            plan.types.push(TypeDef::Reference { kind });
+        }
+        plan
+    };
+    let pattern = |id| RefKind::PatternRef {
+        interface: InterfaceId(id),
+    };
+    let instance = |id| RefKind::Instance {
+        interface: InterfaceId(id),
+    };
+    store.install_plan(&kinds(pattern(1), instance(2))).unwrap();
+    store.install_plan(&kinds(pattern(4), instance(3))).unwrap();
+    assert!(matches!(
+        store.install_plan(&kinds(instance(4), instance(3))),
+        Err(Error::Format(
+            "Removing fields or changing their semantic type requires a lifecycle migration"
+        ))
+    ));
 }
 
 #[test]
