@@ -120,7 +120,7 @@ interface Transmission {
 
   /**
    * The server gave an answer that this client does not know. The event is
-   * neither sent nor asked about again on this connection (CONN-28).
+   * neither sent nor asked about again in this session (CONN-28).
    */
   unclear?: boolean;
 
@@ -129,6 +129,13 @@ interface Transmission {
 
   /** When the server last answered `busy`. */
   busyAt?: number;
+}
+
+/** Whether an event waits for an answer, or to be sent, in this session. */
+function waits(
+  transmission: Transmission | undefined,
+): transmission is Transmission {
+  return transmission !== undefined && !transmission.unclear;
 }
 
 /** The events of one space that wait during a flush. */
@@ -184,7 +191,7 @@ export class PendingEvents {
   readonly #answered = new Set<string>();
 
   /**
-   * Whether an invocation still needs a terminal reply on this connection,
+   * Whether an invocation still needs a terminal reply in this session,
    * including retries.
    */
   get pending() {
@@ -205,12 +212,11 @@ export class PendingEvents {
   }
 
   /**
-   * Whether an event still waits for an answer on this connection. Canceled
+   * Whether an event still waits for an answer in this session. Canceled
    * sends can still have an ID while a reply is in flight.
    */
   hasTransmission(id: string): boolean {
-    const transmission = this.#events.get(id)?.transmission;
-    return transmission !== undefined && !transmission.unclear;
+    return waits(this.#events.get(id)?.transmission);
   }
 
   /**
@@ -292,13 +298,16 @@ export class PendingEvents {
     return actions;
   }
 
-  /** The actions without a final answer, grouped by space, oldest first. */
+  /**
+   * The actions that wait for an answer in this session, grouped by space,
+   * oldest first.
+   */
   get waiting(): WaitingActions[] {
     const spaces = new Map<string, WaitingActions>();
     for (
       const { action, transmission, space, since } of this.#events.values()
     ) {
-      if (!action || !transmission) continue;
+      if (!action || !waits(transmission)) continue;
       const known = spaces.get(space);
       spaces.set(
         space,
@@ -401,7 +410,7 @@ export class PendingEvents {
         this.#events.delete(id);
         continue;
       }
-      if (!transmission || transmission.unclear) continue;
+      if (!waits(transmission)) continue;
       const { space, independentOf } = pending;
       const earlier = again.get(space) ?? [];
       if (busy.has(id) || !earlier.every((other) => independentOf.has(other))) {
@@ -461,7 +470,7 @@ export class PendingEvents {
     const failures = new Map<string, RecoveryProblem>();
     for (const [id, pending] of this.#events) {
       const tx = pending.transmission;
-      if (!tx) continue;
+      if (!waits(tx)) continue;
       if (!tx.attempted) {
         if (pending.reviewed) {
           tx.held = true;
@@ -512,7 +521,7 @@ export class PendingEvents {
     const unsent = new Set<string>();
     for (const [id, pending] of this.#events) {
       const tx = pending.transmission;
-      if (!tx) continue;
+      if (!waits(tx)) continue;
       if (!tx.attempted && !restored.has(id)) {
         if (!pending.reviewed) continue;
         unsent.add(id);
@@ -526,18 +535,24 @@ export class PendingEvents {
     return { ids, unsent };
   }
 
+  /** Lets a new session ask about the events that the last one left unclear. */
+  nextSession(): void {
+    for (const { transmission } of this.#events.values()) {
+      if (transmission) transmission.unclear = false;
+    }
+  }
+
   /**
-   * Marks all outstanding events for retransmission on a new connection. The
-   * delays that the server stated on the last one end with it, because the
+   * Marks all events that wait for an answer for retransmission. The delays
+   * that the server stated on the last connection end with it, because the
    * server can have been restarted to repair what they waited for.
    */
   resend(): void {
     this.#unread = [];
     this.#answered.clear();
     for (const { transmission } of this.#events.values()) {
-      if (!transmission) continue;
+      if (!waits(transmission)) continue;
       transmission.sent = false;
-      transmission.unclear = false;
       transmission.bytes = withoutDelivery(transmission.bytes);
       transmission.retryAt = undefined;
     }
@@ -756,7 +771,10 @@ export class PendingEventsStore {
     return this.#queue.actions;
   }
 
-  /** The actions without a final answer, grouped by space, oldest first. */
+  /**
+   * The actions that wait for an answer in this session, grouped by space,
+   * oldest first.
+   */
   get waiting(): WaitingActions[] {
     return this.#queue.waiting;
   }
@@ -910,8 +928,14 @@ export class PendingEventsStore {
 
   /** Makes unsettled retries ready on the next authenticated connection. */
   reconnect(): void {
+    this.nextSession();
     this.#queue.uncertain();
     this.#queue.resend();
+  }
+
+  /** Lets a new session ask about the actions that the last one left unclear. */
+  nextSession(): void {
+    this.#queue.nextSession();
   }
 
   /** Forgets a send that failed in the page, before it is settled. */

@@ -34,6 +34,8 @@ import {
   sessionSocket,
 } from "../../../client/src/host/transport.ts";
 
+import { unknownOutcomeMessage } from "./refusal.ts";
+
 export { RowDisconnected, sessionSocket };
 
 /** When to send an action again after an answer that names no delay. */
@@ -234,6 +236,8 @@ export class RowSession {
     string,
     Map<number, { baseline: Bytes; positions: Positions }>
   >();
+  /** The socket of the last new session that a view moved to. */
+  #opened?: WebSocket;
   #wake?: () => void;
   #paused = false;
   #leaving = false;
@@ -269,7 +273,10 @@ export class RowSession {
     return this.#store.actions;
   }
 
-  /** The actions without a final answer, grouped by space, oldest first. */
+  /**
+   * The actions that wait for an answer in this session, grouped by space,
+   * oldest first.
+   */
   get waiting() {
     return this.#store.waiting;
   }
@@ -339,7 +346,7 @@ export class RowSession {
 
   /** Registers the mounted view's settlement check while receipts are pending. */
   hasPendingReplay(wake: () => void) {
-    if (!this.pending.length) return false;
+    if (!this.waiting.length) return false;
     this.#wake = wake;
     return true;
   }
@@ -358,6 +365,7 @@ export class RowSession {
       // The saved actions wait from now on, also while there is no connection.
       this.#changed();
       await this.#peer.connect(this.#principal);
+      this.#store.nextSession();
       await this.#peer.subscribeFresh();
       await this.#resume();
     } finally {
@@ -369,10 +377,15 @@ export class RowSession {
   /**
    * Checks uncertain events against the replacement connection. Several views
    * can move to it at once. The last check covers all of them, so each result
-   * goes to every view that has asked and is not released.
+   * goes to every view that has asked and is not released. `opened` is the
+   * socket of a new session, and is left out while the session goes on.
    */
-  async reconnected(recovered?: Recovered) {
+  async reconnected(recovered?: Recovered, opened?: WebSocket) {
     if (recovered) this.#recovered.add(recovered);
+    if (opened && opened !== this.#opened) {
+      this.#opened = opened;
+      this.#store.nextSession();
+    }
     this.#connecting = true;
     try {
       await this.#resume();
@@ -653,7 +666,7 @@ export class RowSession {
 
   #notify(outcome: EventOutcome, problem?: string) {
     if (outcome.kind === "busy") return;
-    if (this.#wake && !this.pending.length) {
+    if (this.#wake && !this.waiting.length) {
       const wake = this.#wake;
       this.#wake = undefined;
       wake();
@@ -680,6 +693,10 @@ export class RowSession {
         try {
           this.#notify(outcome, problem);
           this.#changed();
+          // A view says this itself. After a page load there is none yet.
+          if (outcome.kind === "unknown" && !this.#recovered.size) {
+            this.#report(new Error(unknownOutcomeMessage));
+          }
         } finally {
           for (const recovered of this.#recovered) recovered(outcome, problem);
         }

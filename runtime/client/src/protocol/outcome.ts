@@ -109,6 +109,11 @@ const unknownTag = 255;
 /** Static identifier for a rejection or refusal. */
 export type ReasonClass = typeof classes[number] | "unknown";
 
+/** Reads a reason from a merge verdict, which carries only its class. */
+export function mergeReason(code: number): Reason {
+  return { class: classes[code] ?? "unavailable" };
+}
+
 /** A bound that was reached and its value. */
 export interface Bound {
   readonly limit: typeof limits[number];

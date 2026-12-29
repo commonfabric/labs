@@ -302,6 +302,8 @@ export async function mountPattern(
     live.connect(socket, view);
     worker ??= startWorker();
     const notice = new RefusalNotice(pageNotice(root));
+    const names = new Map<string, string>();
+    let pageName: string | undefined;
     const refused = (reason: Reason) => {
       if (!closed && root.isConnected) notice.show(refusalMessage(reason));
     };
@@ -358,6 +360,7 @@ export async function mountPattern(
           }
         },
         onTitleChange(title) {
+          pageName = title?.trim();
           if (!closed && root.isConnected) callbacks.onTitleChange?.(title);
         },
         urlParameters: callbacks.urlParameters && {
@@ -413,26 +416,37 @@ export async function mountPattern(
               sub.branch === undefined || message.space !== sub.space
                 ? message
                 : { ...message, branch: sub.branch },
-              "Pattern action",
+              names.get(message.clientEventId) ?? "Pattern action",
               independentOf,
             );
+            names.delete(message.clientEventId);
           }
           return true;
         },
       },
-      recoverEvents(recovered) {
+      recoverEvents(recovered, newSession) {
         settleRecovered = recovered;
-        recovery = session.reconnected(forwardRecovered);
         const { socket } = current;
+        recovery = session.reconnected(
+          forwardRecovered,
+          newSession ? socket : undefined,
+        );
         return recovery.catch((error) => {
           // The next connection checks the actions again.
           if (socket.readyState === WebSocket.OPEN) throw error;
         });
       },
       hasPendingReplay: (wake) => session.hasPendingReplay(wake),
-      onInvocation: notice.made.bind(notice),
+      onInvocation(id, time, controlName) {
+        notice.made(id, time);
+        const name = [pageName, controlName].flatMap((part) =>
+          part ? [excerpt(part)] : []
+        ).join(" · ");
+        if (name) names.set(id, name);
+      },
       onOutcome(outcome) {
         if (closed) return;
+        names.delete(outcome.clientEventId);
         view.acknowledge(outcome.clientEventId, outcome.kind);
         notice.settle(
           outcome,

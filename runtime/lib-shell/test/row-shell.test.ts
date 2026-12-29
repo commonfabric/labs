@@ -1165,7 +1165,7 @@ describe("Compiled-row shell", () => {
     const stated = retryAfterMs === undefined ? "no time" : "a time";
     it(
       "handles a refusal with an unknown reason that states " + stated +
-        " (T-CONN-17)",
+        " (T-CONN-18)",
       async () => {
         const { server, device, listening, deliver } = await handshake();
         const ended: string[] = [];
@@ -1593,6 +1593,24 @@ describe("Compiled-row shell", () => {
     }
   });
 
+  it("keeps one waiter per action and releases it when the session closes", async () => {
+    const { original, events } = run(disk());
+    await original.boot();
+    expect(original.paused).toBe(false);
+    const seen: number[] = [];
+    const detach = original.watch(() => seen.push(original.pending.length));
+    const pending = original.invoke(events[0], "Edit");
+    await expect(original.invoke(events[0], "Edit")).rejects.toThrow(
+      "Duplicate submission",
+    );
+    detach();
+    original.submit(events[1], "Next edit");
+    expect(seen).toEqual([1]);
+    original.close();
+    await expect(pending).rejects.toThrow("Session closed");
+    expect(original.paused).toBe(true);
+  });
+
   it("sends waiting events before the tab closes its connection", async () => {
     const { original, events, sent } = run(disk());
     await original.boot();
@@ -1668,6 +1686,68 @@ describe("Compiled-row shell", () => {
       expect(queries).toEqual(["e1"]);
       expect(sent).toHaveLength(1);
       expect(original.pending).toEqual([]);
+    } finally {
+      original.close();
+    }
+  });
+
+  it("reports a saved action with an unknown answer after a page load, and does not wait for it (T-CONN-19)", async () => {
+    const storage = disk();
+    const { original, open, peer, events, sent } = run(storage);
+    const reported: string[] = [];
+    let lookups = 0;
+    peer.report = (error) => reported.push(String(error));
+    peer.queryOutcome = () => {
+      lookups++;
+      return Promise.resolve({ kind: "unknown" });
+    };
+    await original.boot();
+    original.submit(events[0], "Edit");
+    await original.reload();
+    original.close();
+
+    const next = open();
+    try {
+      await next.boot();
+      expect(reported).toEqual([
+        "Error: The server’s answer is one that this version of the page " +
+        "does not know. The action may or may not have been saved.",
+      ]);
+      expect(next.waiting).toEqual([]);
+      expect(next.hasPendingReplay(() => {})).toBe(false);
+      expect(next.pending).toHaveLength(1);
+
+      // The session goes on after a gap, so the action is left alone.
+      await next.reconnected();
+      expect(lookups).toBe(1);
+      expect(sent).toHaveLength(1);
+      expect(reported).toHaveLength(1);
+
+      // Views that move to one new session ask about it once in all.
+      const heard: string[] = [];
+      const socket = new EventTarget() as WebSocket;
+      const view = ({ kind }: EventOutcome) => void heard.push(kind);
+      await next.reconnected(view, socket);
+      await next.reconnected(view, socket);
+      expect(lookups).toBe(2);
+      expect(heard).toEqual(["unknown"]);
+      expect(reported).toHaveLength(1);
+      expect(sent).toHaveLength(1);
+    } finally {
+      next.close();
+    }
+  });
+
+  it("stops waiting for an action when its answer is unknown (T-CONN-19)", async () => {
+    const { original, events } = run(disk());
+    try {
+      await original.boot();
+      original.submit(events[0], "Edit");
+      let woke = false;
+      expect(original.hasPendingReplay(() => woke = true)).toBe(true);
+      await original.settle({ kind: "unknown", clientEventId: "e1" });
+      expect(woke).toBe(true);
+      expect(original.pending).toHaveLength(1);
     } finally {
       original.close();
     }
@@ -2210,6 +2290,40 @@ describe("Compiled-row shell", () => {
     expect(original.baseline("aa", 1)).toBeUndefined();
   });
 
+  it("settles an action only after the frame has one generation", async () => {
+    const { original, events } = run(disk());
+    try {
+      await original.boot();
+      await original.receive("aa", first(1n));
+      original.submit(events[0], "Edit");
+      const frame = {
+        ...first(1n),
+        kind: "frame" as const,
+        deltas: [1n, 2n].map((generation, index) => ({
+          subId: index + 1,
+          positions: { generation, space: 9n },
+          delta: Uint8Array.of(5),
+        })),
+        outcomes: [{
+          kind: "undisclosed" as const,
+          generation: 1n,
+          clientEventId: "e1",
+        }],
+      };
+      await expect(original.receive("aa", frame)).rejects.toThrow(
+        "Invalid store generation",
+      );
+      expect(original.pending).toHaveLength(1);
+      await original.receive("aa", {
+        ...frame,
+        deltas: frame.deltas.slice(0, 1),
+      });
+      expect(original.pending).toEqual([]);
+    } finally {
+      original.close();
+    }
+  });
+
   it("follows the positions of a frame and drops refused and released baselines", async () => {
     const { original, order } = run(disk());
     for (const subId of [1, 2, 3]) {
@@ -2459,7 +2573,7 @@ describe("T-SHARE-14 room creation", () => {
           requestId: 0xffff_ffff,
           genesis: signGenesis(owner, owner.did),
         }),
-      ).rejects.toThrow("Space operation refused");
+      ).rejects.toThrow("declined to create this space");
       expect(attempts).toBe(1);
     }
 
@@ -2606,7 +2720,7 @@ describe("T-SHARE-14 room creation", () => {
           requestId: 0xffff_ffff,
           genesis: signGenesis(owner, owner.did),
         }),
-      ).rejects.toThrow("Space operation refused");
+      ).rejects.toThrow("declined to create this space");
       expect(attempts).toBe(1);
     }
 
@@ -2634,7 +2748,7 @@ describe("T-SHARE-14 room creation", () => {
           undefined,
           { maxWaitMs: 25 },
         ),
-      ).rejects.toThrow("Space operation refused");
+      ).rejects.toThrow("did not answer the space creation request");
     }
 
     // 4. Ignores unrelated replies, aborts retry backoff on socket close or
@@ -2703,7 +2817,7 @@ describe("T-SHARE-14 room creation", () => {
           undefined,
           { maxWaitMs: 0 },
         ),
-      ).rejects.toThrow("Space operation refused");
+      ).rejects.toThrow("did not answer the space creation request");
     }
     {
       // Already-closing socket aborts retry backoff immediately.

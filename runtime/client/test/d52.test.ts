@@ -583,7 +583,7 @@ describe("D52 session-bound interactions", () => {
   for (const answer of ["refusal", "settled"] as const) {
     it(
       "neither repeats nor drops an event after an unknown " + answer +
-        " (T-CONN-18)",
+        " (T-CONN-19)",
       async () => {
         const {
           errors,

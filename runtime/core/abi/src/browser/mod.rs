@@ -400,8 +400,8 @@ impl Core {
                                     projected.push((subscription, views::read(read)?));
                                     continue;
                                 }
-                                4 => {
-                                    session.push(views::read_session(read)?);
+                                tag @ (4 | 5) => {
+                                    session.push(views::read_session(tag, read)?);
                                     continue;
                                 }
                                 0 => RowEdit::Put(Box::new(row(read)?)),
@@ -456,6 +456,8 @@ impl Core {
                     let outcome = match response {
                         Response::Busy { .. } => Outcome::Busy,
                         Response::Rejected { reason } => Outcome::Refused(reason),
+                        // The event may have taken effect, so it refuses no other.
+                        Response::Unknown => Outcome::Undisclosed,
                         Response::Settled(receipt) => match receipt.disposition {
                             Disposition::Committed { minted, .. } => {
                                 allocations = minted
@@ -500,16 +502,15 @@ impl Core {
                 // Not-found has distinct codes for directory and subscription requests.
                 let busy = reason == 1;
                 match reason {
-                    0 | 5..=7 => {}
                     1 => {
                         read.u32()?;
                     }
+                    2 | 3 if reason != 2 + u8::from(sub != 0) => return Err(Error::Encoding),
+                    // A bound and its value.
                     4 => {
-                        read.byte()?;
-                        read.u64()?;
+                        read.take(9)?;
                     }
-                    code if code == 2 + u8::from(sub != 0) => {}
-                    _ => return Err(Error::Encoding),
+                    _ => {}
                 }
                 read.finish_message()?;
                 self.browser
@@ -2151,5 +2152,24 @@ mod tests {
             core.tick(tick),
             b"CRAB\x01\0\0\0\0\0\0\0\0\0\xff\xff\xff\xff\xff\xff\xff\xff\0\0\0\0"
         );
+    }
+
+    #[test]
+    fn t_conn_19_an_unknown_reason_refuses_only_its_subscription() {
+        let refuse = |reason| {
+            let mut core = Core::default();
+            let mut request =
+                *b"CRAB\x01\x06\x15\0\0\0\x01\0\0\0\0\0\0\0\x07\0\0\0\x01\0\0\0\0\0\0\0\0";
+            request[26] = reason;
+            let delivered = core.deliver(&request);
+            (delivered, core.tick(b"CRAB\x01\0\0\0\0\0\0\0\0"))
+        };
+        let refused = refuse(0);
+        assert_eq!(refused.0[5], 0);
+        for unknown in [8, 200, 255] {
+            assert_eq!(refuse(unknown), refused);
+        }
+        // This reason is for a request that names no subscription.
+        assert_eq!(refuse(2).0[5], 1);
     }
 }

@@ -7,6 +7,11 @@ import type { EventOutcome, NotKept } from "@commonfabric/client/protocol";
 
 import type { Notice } from "./notice.ts";
 
+/** What a person reads after an answer that this client does not know. */
+export const unknownOutcomeMessage =
+  "The server’s answer is one that this version of the page does not know. " +
+  "The action may or may not have been saved.";
+
 /** What the message needs to know of an outcome. */
 type Settled = Pick<EventOutcome, "clientEventId" | "kind"> & {
   readonly notKept?: NotKept;
@@ -59,8 +64,8 @@ export class RefusalNotice {
   /**
    * Removes the message if an event committed that the person made after it
    * appeared. The answer to something that they did before does not take it
-   * away. Report a fault, an unknown answer or a value that the server did not keep only
-   * while the page still wants the result.
+   * away. Report a fault, an unknown answer or a value that the server did
+   * not keep only while the page still wants the result.
    */
   settle(outcome: Settled, report = true): void {
     if (outcome.kind === "busy") return;
@@ -70,8 +75,7 @@ export class RefusalNotice {
     const message = outcome.kind === "fault"
       ? "The action failed on the server."
       : outcome.kind === "unknown"
-      ? "The server’s answer is one that this version of the page does not " +
-        "know. The action may or may not have been saved."
+      ? unknownOutcomeMessage
       : outcome.kind === "committed" && outcome.notKept
       ? notKeptMessage(outcome.notKept)
       : undefined;

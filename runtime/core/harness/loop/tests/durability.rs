@@ -1667,10 +1667,9 @@ fn observing(halt_after_events: Option<u64>) -> World {
     let mut world = World::new(profile, vec![read]);
     {
         let mut support = world.script.support.lock().unwrap();
-        support.service = secret("alice");
         support.native_tools = vec![NativeTool {
             name: "web_search".into(),
-            destination: Label::default(),
+            recipient: harness_records::Recipient::Everyone,
         }];
     }
     if halt_after_events.is_some() {
