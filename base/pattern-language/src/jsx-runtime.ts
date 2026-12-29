@@ -4,6 +4,7 @@ import type { Profile } from "../guest/contract.ts";
 import type { JSXElement } from "@commonfabric/api";
 
 import type {
+  Access,
   BlobRef,
   InstanceRef,
   Presence,
@@ -217,6 +218,7 @@ export declare namespace JSX {
     Omit<
       NativeIntrinsic,
       | "input"
+      | "cf-access"
       | "cf-iframe"
       | "cf-chip"
       | "cf-code-editor"
@@ -271,6 +273,7 @@ export declare namespace JSX {
       bindings?: readonly { id: number; value: string | number | boolean }[];
       subjects?: readonly { role: string; subject: Principal | "everyone" }[];
     };
+    "cf-access": { value: Access };
     "cf-principal": { value: Principal };
     // A face of a person the pattern names and does not hold. The viewer's
     // host says who that is, and the answer stays inside the face.

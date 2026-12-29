@@ -6526,6 +6526,94 @@ export default pattern((s:PatternState<State>)=>({[UI]:<div>
 }
 
 #[test]
+fn a_membership_act_is_disclosed_once_inside_the_pressed_control() {
+    use commonfabric_core_ir::plan::EventBindingTarget;
+    let source = r#"import {pattern,handler,UI,type PatternState,type TrustedActionWrite} from "@commonfabric/pattern-language";
+    type State = { space:string; done:TrustedActionWrite<boolean, typeof approve,"Approve","Room"> };
+    const approve = handler<void,State>((_,s)=>{s.done=true;});
+    export default pattern((s:PatternState<State>,ctx)=>{
+        const act = { act:"invite", role:"writer", subject:ctx.viewer, space:s.space } as const;
+        return {[UI]:<div data-ui-pattern="Room" data-ui-event-integrity="Room">
+          <button data-ui-action="Approve" discloses={[act]} onClick={approve(s)}>
+            <cf-access value={act}/>
+          </button>
+        </div>};
+    });"#;
+    let (_, mut plan) = accepted(&request(source));
+    let template = plan
+        .templates
+        .values_mut()
+        .find(|t| t.has_reviewed_event())
+        .unwrap();
+    let TemplateNode::Element { children, .. } = &mut template.root else {
+        panic!()
+    };
+    let TemplateNode::Element { events, .. } = &mut children[0] else {
+        panic!()
+    };
+    let EventBindingTarget::Reviewed { discloses, .. } =
+        &mut events.values_mut().next().unwrap().target
+    else {
+        panic!()
+    };
+    assert_eq!(discloses.len(), 4);
+    discloses.pop_first();
+    assert!(verify_plan(&plan).is_err());
+    for act in [
+        r#"{act:"take", subject:ctx.viewer, space:s.space}"#,
+        r#"{act:"give", role:"reader", subject:ctx.viewer, space:s.space}"#,
+        r#"{act:"delete", space:s.space, members:5}"#,
+        r#"{act:"link", space:s.space, role:"owner", limit:20, until:1950000000000}"#,
+    ] {
+        accepted(&request(&source.replace(
+            r#"{ act:"invite", role:"writer", subject:ctx.viewer, space:s.space }"#,
+            act,
+        )));
+    }
+    let stored = source
+        .replace("type PatternState", "type PatternState,type Access")
+        .replace("space:string;", "act:Access;")
+        .replace(
+            r#"{ act:"invite", role:"writer", subject:ctx.viewer, space:s.space } as const"#,
+            "s.act",
+        );
+    let (_, mut plan) = accepted(&request(&stored));
+    assert_eq!(
+        named_properties(&mut plan)
+            .iter()
+            .filter(|(name, _)| name.starts_with("access"))
+            .count(),
+        5
+    );
+    let dynamic = source
+        .replace("space:string;", r#"space:string; role:"reader"|"writer";"#)
+        .replace(r#"role:"writer""#, "role:s.role");
+    let (_, mut plan) = accepted(&request(&dynamic));
+    assert!(
+        named_properties(&mut plan)
+            .iter()
+            .any(|(field, _)| field == "accessRole")
+    );
+    let button = &source[source.find("<button").unwrap()..source.find("</button>").unwrap() + 9];
+    accepted(&request(&source.replace(button, &button.repeat(2))));
+    let display = "<cf-access value={act}/>";
+    for invalid in [
+        source.replace(display, "Ben"),
+        source
+            .replace(display, "")
+            .replace("</button>", &format!("</button>{display}")),
+        source.replace(display, &display.repeat(2)),
+        source.replace("ctx.viewer", r#""Ben""#),
+        source.replace("discloses={[act]}", "discloses={[]}"),
+    ] {
+        assert!(
+            matches!(parity(&request(&invalid)), CompileResponse::Rejected(_)),
+            "{invalid}"
+        );
+    }
+}
+
+#[test]
 fn a_face_takes_a_reference_to_a_person_and_nothing_else() {
     let source = |person: &str| {
         request(&format!(
@@ -11222,6 +11310,10 @@ export const Label = pattern((s: PatternState<{ open: string; note: string }>) =
         ("trimmed(s.note)", "<cf-copy-button text={value} />"),
         ("s.note", "<Copy text={value} />"),
         ("s.note", "<cf-button aria-label={value}>Go</cf-button>"),
+        (
+            "s.done",
+            r#"{value ? <cf-access value={{act:"delete", space:s.open, members:5} as const} /> : null}"#,
+        ),
         ("s.done", "<cf-checkbox checked={value} />"),
         ("s.note", "<cf-message-input value={value} />"),
         ("s.note", "<cf-tabs value={value} />"),
