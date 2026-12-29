@@ -302,9 +302,6 @@ pub struct BrowserBindings {
     session_edits:
         BTreeMap<commonfabric_core_store::events::IngressId, BTreeMap<FieldUse, views::Field>>,
     session_results: BTreeMap<commonfabric_core_store::events::IngressId, client::SessionResult>,
-    /// Exported verbs that need a reviewed press. A call from another instance
-    /// does not carry the evidence of one.
-    reviewed: BTreeSet<(PlanHash, VerbId)>,
     identity: Option<SpaceIdentity>,
     connections: Arc<SpaceIdentity>,
     installations: BTreeMap<[u8; 32], install::State>,
@@ -557,7 +554,6 @@ impl BrowserBindings {
             unread: Default::default(),
             session_edits: Default::default(),
             session_results: Default::default(),
-            reviewed: Default::default(),
             identity: None,
             installations: Default::default(),
             root: None,
@@ -4387,11 +4383,6 @@ impl ExecSpaceCore {
     ) -> Option<&crate::plans::verified::PlanAsset> {
         let asset = self.assets.installed_plan(hash)?;
         (asset.bytes.as_ref() == bytes).then_some(asset)
-    }
-
-    /// Names the exported verbs that the deployment reviews (CLIENT-70).
-    pub(crate) fn require_reviews(&mut self, verbs: BTreeSet<(PlanHash, VerbId)>) {
-        self.bindings.reviewed = verbs;
     }
 
     /// Provides the deployment key for standalone deliveries without a directory.

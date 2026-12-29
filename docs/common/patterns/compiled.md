@@ -2504,11 +2504,10 @@ template. Bind reviewed clicks to the control itself. A click on a `<label>`
 can also activate its associated control, so the verifier rejects reviewed
 clicks on labels.
 
-Patterns choose their own names. By default, a trusted click or keyboard
+Patterns choose their own names. A trusted click or keyboard
 activation signs the matching control directly. A control without
 `data-ui-action` supplies no gesture proof, even when it forwards a key
-press. A deployment can require independent
-[endorsement](../../development/cf.md#reviewed-pattern-actions).
+press. See [reviewed pattern actions](../../development/cf.md#reviewed-pattern-actions).
 
 A press counts only if the person could see the text of the control and every
 value in `discloses`. The page ignores a press on something covered,

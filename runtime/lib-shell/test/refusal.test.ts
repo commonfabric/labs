@@ -76,6 +76,62 @@ describe("RefusalNotice", () => {
       expect(shown).toEqual(["The page changed"]);
     });
 
+    it("keeps a newer notice when an earlier edit lost a value", () => {
+      using _time = new FakeTime(1_000);
+      const { notice, shown } = page();
+      notice.made("earlier", 999);
+      notice.show("The page changed");
+      const notKept = { fields: ["note"], others: false };
+      notice.settle({ clientEventId: "earlier", kind: "committed", notKept });
+      expect(shown).toEqual(["The page changed"]);
+      notice.settle({ clientEventId: "unknown", kind: "committed", notKept });
+      expect(shown[0]).toContain('"note" is not kept');
+    });
+
+    it("names the later lost edit in either order of the replies", () => {
+      using _time = new FakeTime(1_020);
+      for (const later of [1_000, 1_010]) {
+        for (const order of [["note", "title"], ["title", "note"]]) {
+          const { notice, shown } = page();
+          notice.made("note", 1_000);
+          notice.made("title", later);
+          for (const field of order) {
+            notice.settle({
+              clientEventId: field,
+              kind: "committed",
+              notKept: { fields: [field], others: false },
+            });
+          }
+          expect(shown[0]).toContain('"title" is not kept');
+        }
+      }
+    });
+
+    it("orders faults and lost edits by the actions in either reply order", () => {
+      using _time = new FakeTime(1_020);
+      const fault = { clientEventId: "action", kind: "fault" } as const;
+      const lost = {
+        clientEventId: "edit",
+        kind: "committed",
+        notKept: { fields: ["note"], others: false },
+      } as const;
+      for (const later of [1_000, 1_010]) {
+        for (const replies of [[fault, lost], [lost, fault]]) {
+          for (const [first, second] of [[fault, lost], [lost, fault]]) {
+            const { notice, shown } = page();
+            notice.made(first.clientEventId, 1_000);
+            notice.made(second.clientEventId, later);
+            for (const reply of replies) notice.settle(reply);
+            expect(shown[0]).toContain(
+              second.kind === "fault"
+                ? "failed on the server"
+                : '"note" is not kept',
+            );
+          }
+        }
+      }
+    });
+
     it("says for each event which of its values are not kept", () => {
       using time = new FakeTime(1_000);
       const { notice, shown } = page();

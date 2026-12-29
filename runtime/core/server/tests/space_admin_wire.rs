@@ -5298,7 +5298,7 @@ async fn binary_names_rows_sender_admission_and_delivery() {
 }
 
 #[tokio::test]
-async fn binary_gesture_binds_the_signed_session_and_consumes_the_nonce() {
+async fn binary_issues_no_challenge_for_an_ordinary_export() {
     use serde_json::json;
     let dir = tempfile::tempdir().unwrap();
     let server = Binary::launch(dir.path(), json!({}));
@@ -5306,48 +5306,16 @@ async fn binary_gesture_binds_the_signed_session_and_consumes_the_nonce() {
     let target = (id(10), create(&mut owner, &genesis(10, 1, 7)).await);
     let app = Inbox::install(&mut owner, target).await;
     let verb = app.export("deliver");
-    let plan = hex::encode(app.description.plan_hash.0);
-    let template = hex::encode([9; 32]);
-    drop(server);
-    let server = Binary::launch(
-        dir.path(),
-        json!({"reviewed_actions":[{"plan":plan,"verb":verb,"template":template,"action":"confirm","purpose":"delivery","inputs":{}}]}),
-    );
-    let mut owner = server.socket(1).await;
     let mut request = review(target.0, SpaceVerbId::Grant);
     request[6..10].copy_from_slice(&96u32.to_le_bytes());
     request[10..14].copy_from_slice(&4u32.to_le_bytes());
     request[65..69].copy_from_slice(&verb.to_le_bytes());
     request.extend([4, 32, 0, 0, 0]);
     request.extend(app.app.1);
-    let challenge = Nonce::decode(&exchange(&mut owner, request).await).unwrap();
-    let instance = hex::encode(app.app.1);
-    let payload=json!({"plan_hash":plan,"template_hash":template,"action_node":"confirm","instance":instance,"owning_row":instance,"positions":{"space":1},"disclosed_digest":hex::encode(content_hash(b"[]")),"user_inputs":{},"nonce":hex::encode(challenge.nonce),"gesture_time":now()}).to_string();
-    let proof = |signer| {
-        let signature = key(signer)
-            .try_sign(&commonfabric_core_kernel::trusted::SignedGesture::to_be_signed(&payload))
-            .unwrap()
-            .to_vec();
-        commonfabric_core_kernel::trusted::SignedGesture {
-            payload: payload.clone(),
-            key: key(signer).public_key().to_vec(),
-            signature,
-        }
-        .encode_evidence()
-    };
-    for (n, signer) in [(4, None), (5, Some(2)), (6, Some(1)), (7, Some(1))] {
-        let mut m = app.call(n, "deliver");
-        m.evidence = signer.map(proof);
-        let response = invoke(&mut owner, m).await;
-        if n == 6 {
-            assert_eq!(result(&response), &Value::Unit)
-        } else {
-            assert!(
-                matches!(&response.outcomes[0].kind,Outcome::Refused{reason} if reason.class()==ReasonClass::Evidence),
-                "{response:?}"
-            )
-        }
-    }
+    assert!(matches!(
+        ServerMessage::decode(&exchange(&mut owner, request).await).unwrap(),
+        ServerMessage::Refusal(_)
+    ));
 }
 
 #[tokio::test]

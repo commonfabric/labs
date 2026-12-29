@@ -536,7 +536,7 @@ timing the engine reports, and an audit record.
   request from any other session gets the uniform refusal of LABEL-33,
   whether or not the space holds the plan. The core decides this, as it
   decides a read. A bundle has no label of its own. It gives its plan no
-  integrity. An endorsement of the template names the plan by hash
+  integrity. A gesture on the template names the plan by hash
   (CLIENT-70).
 - **LABEL-126.** When a server compiles a bundle again under the
   conditions of LIFE-90, whoever asked for it, statements about the
@@ -840,7 +840,7 @@ none (D6).
   binding's action, surface and ordered integrity requirements must match
   that writer's contract. The event carries evidence that the server verified
   (CLIENT-66) for a reviewed binding of that handler, in a template of
-  the handler's plan admitted by the deployment policy (CLIENT-70). The
+  the handler's installed plan (CLIENT-70). The
   instance and the owning row in the evidence's record are the ones the
   event runs on (CLIENT-80).
   The commit consumes the evidence (CLIENT-69, LABEL-77), so one gesture
@@ -1171,10 +1171,10 @@ D13 limits input shaping to the input in LABEL-58 that wakes pattern code.
   refusal for a hash the space does not hold are equal in bytes, in
   counts, and in fuel. After the first session's subscription ends, its
   next `source` request is refused.
-- **T-LABEL-32. Endorsement after a change of source.** An action that
-  needs an endorsed plan is refused after a source edit changes the plan
-  hash until an endorsement names the new hash. The same decisions hold after
-  the space is closed and reopened.
+- **T-LABEL-32. A gesture after a change of source.** The signed gesture
+  names the installed plan by hash (CLIENT-70). After an edit changes that
+  hash and the server restarts, a press for the earlier plan fails. A fresh
+  press on the same control in the new plan works.
 - **T-LABEL-34. An event no session sent.** A rule's firing and an
   upgrade under a follow each run as the principal their record names.
   With the record's principal changed in a copy of the store, the event's
@@ -1198,9 +1198,7 @@ D13 limits input shaping to the input in LABEL-58 that wakes pattern code.
   that pushes onto `notes` does not compile, and a plan edited to make
   that write is rejected by the verifier and refused at commit. With
   `WritePolicyAnyOf` over `addNote` and `removeNote`, evidence for one
-  does not admit the other's write. When the deployment requires
-  endorsement, it refuses a binding without explicit approval or an
-  endorsed plan. An upgrade that drops the policy is refused
+  does not admit the other's write. An upgrade that drops the policy is refused
   under LABEL-86.
 - **T-LABEL-39. A principal read from a label.** In two worlds that
   differ only in whom a confidential profile represents, a viewer who may
@@ -1408,7 +1406,7 @@ correspondence procedure, which is where its text and its proof belong.
 | `skip` on an aggregate | A schema permits `skip` for listings and for aggregates apart, and a `skip` aggregate is typed as possibly partial (LABEL-91). |
 | A member's fields read one member at a time | A collection of instances is a row-set read of its occurrences and one dereference per member, so one member the viewer may not read is shown as unavailable and does not refuse the list (DATA-70). |
 | Who may permit `skip` in a row-set read | Only the schema of the relation that owns the rows. A reader can be stricter and never looser (LABEL-40). |
-| Endorsement after an upgrade | An endorsement names a plan by hash. A source edit that changes the plan hash needs a new endorsement where CLIENT-70 requires one. The next row covers recompilation of the same bundle. |
+| A gesture after an upgrade | A gesture names a plan by hash. A source edit that changes the hash needs a fresh gesture (CLIENT-70). |
 | Authority and labels after a runtime update | A plan that a trusted server compiled again from the same bundle, with a later version of the compiler, keeps the write authority and the endorsements of the plan it replaces, with no act of a principal, and the record says that the server did it. The update may loosen everything the compiler derived from the source, and a looser label applies to rows already stored. A statement under LIFE-91 covers everything that a comparison of the two plans shows (LIFE-90, LIFE-91, LABEL-126). The specification states it in §8.15.12.1 and in route 4 of §8.12.7 ([specs#162](https://github.com/commonfabric/specs/pull/162)). |
 | The report of a blind run | It holds published kinds with coarse counts over the whole deployment, and whoever runs the server turns it on (LIFE-93). The specification states it in §9.6.1 ([specs#163](https://github.com/commonfabric/specs/pull/163)). |
 | Who may read a plan's source | Whoever may receive the plan. Its bundle, its source record, and its debug section have that one rule, and a bundle has no label of its own (LABEL-96). |
