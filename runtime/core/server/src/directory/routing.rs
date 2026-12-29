@@ -1479,7 +1479,7 @@ enum HeldRetry {
     Waits(u64),
 }
 
-pub(super) fn retryable_wake(error: &(dyn std::error::Error + 'static)) -> bool {
+pub(crate) fn retryable_wake(error: &(dyn std::error::Error + 'static)) -> bool {
     use commonfabric_core_store::binding::Error;
     use rusqlite::ErrorCode::{DatabaseBusy, DatabaseLocked};
     let sqlite = match error.downcast_ref::<Error>() {

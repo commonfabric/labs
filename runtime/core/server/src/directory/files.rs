@@ -174,7 +174,7 @@ fn store_file(
         })? {
             let (claim, size, until, reader) = item?;
             let charge = if store.file_claimed(&claim)? {
-                reader && !role.can_write() && !store.file_retired(&claim)?
+                reader && !store.file_retired(&claim)?
             } else {
                 until > time
             };
@@ -907,19 +907,14 @@ mod tests {
             .unwrap();
         collect(&store, 5, 115).unwrap();
         assert_eq!(count(), 1);
-        assert!(
-            store_file(
-                &store,
-                &policy,
-                (alice, Role::Reader),
-                &file,
-                b"abc",
-                false,
-                116
-            )
-            .unwrap()
-            .is_none()
-        );
+        // Changing roles leaves the receipt's charge with the uploader.
+        for role in [Role::Reader, Role::Writer] {
+            assert!(
+                store_file(&store, &policy, (alice, role), &file, b"abc", false, 116)
+                    .unwrap()
+                    .is_none()
+            );
+        }
         store.write(|w| w.remove_owned(owner)).unwrap();
         let removed = store.file_unheld_since(&file.hash).unwrap().unwrap();
         collect(&store, 5, removed + 4).unwrap();

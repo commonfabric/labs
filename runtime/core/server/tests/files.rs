@@ -595,7 +595,7 @@ export const Photos=pattern((s:PatternState<State>)=>{
 }
 
 #[tokio::test]
-async fn t_effect_20_a_full_file_store_is_a_server_fault() {
+async fn t_effect_20_only_a_temporary_storage_failure_asks_the_uploader_to_retry() {
     let dir = tempfile::tempdir().unwrap();
     let site = Site::start(dir.path()).await;
     let (reader, token, _) = site.connect(3).await;
@@ -611,7 +611,13 @@ async fn t_effect_20_a_full_file_store_is_a_server_fault() {
     let (status, _, body) = site.post(token, "upload", b"next", "").await;
     assert_eq!(status, 500);
     assert!(body.is_empty());
-    db.execute_batch("DROP TRIGGER disk_full").unwrap();
+    db.execute_batch("DROP TRIGGER disk_full; BEGIN EXCLUSIVE")
+        .unwrap();
+    let (status, headers, body) = site.post(token, "upload", b"next", "").await;
+    assert_eq!(status, 503);
+    assert!(headers.to_ascii_lowercase().contains("retry-after: 1"));
+    assert!(body.is_empty());
+    db.execute_batch("ROLLBACK").unwrap();
     assert_eq!(site.post(token, "upload", b"next", "").await.0, 200);
     drop((db, reader));
     site.stop().await;

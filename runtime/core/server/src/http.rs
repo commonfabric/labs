@@ -2245,7 +2245,7 @@ fn upload_fault(
     space: [u8; 32],
     error: Box<dyn std::error::Error + Send + Sync>,
 ) -> Response {
-    if error.is::<crate::interconnect::GateRefusal>() {
+    if error.is::<crate::interconnect::GateRefusal>() || crate::directory::retryable_wake(&*error) {
         return unavailable();
     }
     eprintln!("Could not store an upload: {error}");
