@@ -6124,6 +6124,7 @@ fn a_delivery_that_is_replaced_before_the_commit_bounds_the_press() -> HostResul
                     snapshot_digest: [0; 32],
                     discloses_digest: [0; 32],
                     inputs_digest: [0; 32],
+                    acts: vec![],
                 })),
             })),
         }),
