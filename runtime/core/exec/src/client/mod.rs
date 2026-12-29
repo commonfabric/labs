@@ -2110,8 +2110,15 @@ impl BrowserCore {
                 } else {
                     HANDLER_BASE_FUEL
                 };
-                let run =
-                    evaluator.predict_handler(*id, supplied, ordinal, &mut self.labels, budget);
+                let mut refused = crate::runtime::Observations::default();
+                let run = evaluator.predict_handler(
+                    *id,
+                    supplied,
+                    ordinal,
+                    &mut self.labels,
+                    budget,
+                    &mut refused,
+                );
                 let decides = binding.prediction != Prediction::ConfirmedOnly;
                 match run {
                     Ok(run) if !session_local && prediction::missing(&run, &world) => {
@@ -2145,9 +2152,22 @@ impl BrowserCore {
                         });
                     }
                     Err(error) if session_local => return Err(error),
-                    // The press releases its arguments to the server. This run
-                    // still has their own labels, so its refusal decides nothing.
-                    _ => capture_declared = true,
+                    // The server takes the arguments as supplied by the press.
+                    // Here they still have the labels of the page, so a refusal
+                    // of this run decides nothing. What it read of the space
+                    // names the events that this one depends on. Of the tab,
+                    // the server gets only the public inputs. A handler that
+                    // the browser never predicts can belong to a directory
+                    // writer, which takes no dependencies.
+                    _ => {
+                        capture_declared = true;
+                        if decides {
+                            refused.fields.retain(|(row, _), _| {
+                                verified.relations[&row.relation].scope != Scope::PerSession
+                            });
+                            observed.extend_reads(refused);
+                        }
+                    }
                 }
                 prediction::restore_found(&mut observed, &evaluator, &mut self.labels);
             }
