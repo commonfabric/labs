@@ -39,8 +39,8 @@ enum FailureKind {
     Run(RunFault),
     /// A resource fault that names its bound.
     Bound(Limit, u64),
-    /// An operand that is a failed value.
-    Unavailable,
+    /// An operand that did not produce a value.
+    Unavailable(UnavailableReason),
     Policy(PolicyError),
     Missing(&'static str),
     Denied(RunFault, commonfabric_core_kernel::Denied),
@@ -112,7 +112,7 @@ impl Failure {
             FailureKind::Missing(part) => crate::Refusal::fault(part),
             FailureKind::Denied(_, denied) => crate::Refusal::Denied(denied),
             FailureKind::Bound(..) => crate::Refusal::Limit,
-            FailureKind::Unavailable => crate::Refusal::Unavailable,
+            FailureKind::Unavailable(_) => crate::Refusal::Unavailable,
             FailureKind::Evidence(_) => crate::Refusal::Evidence,
             FailureKind::Handler => crate::Refusal::Handler,
             #[cfg(not(target_arch = "wasm32"))]
@@ -124,7 +124,8 @@ impl Failure {
     /// The reason that a view gives where this failure ends an expression.
     fn reason(&self) -> Option<UnavailableReason> {
         match &*self.0 {
-            FailureKind::Unavailable | FailureKind::Handler => Some(UnavailableReason::Error),
+            FailureKind::Unavailable(reason) => Some(*reason),
+            FailureKind::Handler => Some(UnavailableReason::Error),
             FailureKind::Run(fault) if fault.is_computation() => Some(UnavailableReason::Error),
             _ => None,
         }
@@ -151,7 +152,14 @@ impl Failure {
 
     #[cfg_attr(target_arch = "wasm32", inline(never))]
     fn unavailable() -> Self {
-        Self(Box::new(FailureKind::Unavailable))
+        Self(Box::new(FailureKind::Unavailable(UnavailableReason::Error)))
+    }
+
+    fn nested(reason: &crate::availability::Reason) -> Self {
+        match UnavailableReason::from(reason) {
+            UnavailableReason::Refused => Self::read_refused(),
+            reason => Self(Box::new(FailureKind::Unavailable(reason))),
+        }
     }
 
     #[cfg_attr(target_arch = "wasm32", inline(never))]
@@ -664,7 +672,7 @@ pub(crate) fn execute(
             let (fault, bound) = match *cause {
                 FailureKind::Policy(error) => return Err(error.into()),
                 FailureKind::Missing(part) => return Err(crate::Refusal::fault(part)),
-                FailureKind::Unavailable => return Err(crate::Refusal::Unavailable),
+                FailureKind::Unavailable(_) => return Err(crate::Refusal::Unavailable),
                 FailureKind::Denied(fault, _denied) => {
                     #[cfg(not(target_arch = "wasm32"))]
                     {
@@ -1758,9 +1766,13 @@ impl<'p> Machine<'p, '_, '_> {
             self.operand(&label)?;
             self.branch_on()?;
         }
-        // A refused read and a source that is not there yet stop the view.
-        if self.isolated && counters.take_failure().is_some() {
-            return Err(Failure::unavailable());
+        // The observation above includes the reason's label. Preserve a wait
+        // across the nested call. A refused read still stops the view.
+        if self.isolated
+            && matches!(result, Err(crate::Refusal::Unavailable))
+            && let Some(outcome) = counters.unavailable
+        {
+            return Err(Failure::nested(&outcome.reason));
         }
         let output = result.map_err(|e| match e {
             crate::Refusal::Limit => match counters.limit {
@@ -1798,4 +1810,14 @@ impl<'p> Machine<'p, '_, '_> {
         };
         Ok(Datum::new(value, label))
     }
+}
+
+#[test]
+fn a_nested_query_keeps_its_wait_but_a_denied_read_stops_the_view() {
+    use crate::availability::Reason;
+
+    for wait in [UnavailableReason::Pending, UnavailableReason::Syncing] {
+        assert_eq!(Failure::nested(&Reason::from(wait)).reason(), Some(wait));
+    }
+    assert_eq!(Failure::nested(&Reason::Refused).reason(), None);
 }

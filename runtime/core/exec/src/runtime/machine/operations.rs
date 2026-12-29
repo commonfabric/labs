@@ -658,7 +658,7 @@ impl Machine<'_, '_, '_> {
                     Err(Failure(kind))
                         if *op == LibraryOpId::UNAVAILABLE
                             && !self.environment.partial
-                            && matches!(*kind, FailureKind::Unavailable) =>
+                            && matches!(*kind, FailureKind::Unavailable(_)) =>
                     {
                         self.branch_on()?;
                         return self.immutable_result(Value::Bool(true));

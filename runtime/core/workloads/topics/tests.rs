@@ -175,9 +175,7 @@ fn assert_equivalent(
                 assert_eq!(cursor.fields, expected.cursors[id].fields);
             }
         }
-        // A cached failure cannot repeat the kernel decision of the fresh read.
-        (Err(Refusal::Unavailable), Err(Refusal::Denied(_))) => {}
-        (Err(a), Err(b)) => assert_eq!(a, b),
+        (Err(a), Err(b)) => assert_eq!(a, &b.withheld()),
         _ => panic!(
             "View and recomputation diverged: {:?} vs {:?}",
             actual.as_ref().err(),
@@ -257,7 +255,8 @@ fn check_views(
                 value: board
                     .engine
                     .read(live, view, &args, viewer, indexed, (time, memo))
-                    .0,
+                    .0
+                    .map_err(|error| error.withheld()),
                 interests: vec![],
                 ranges: vec![],
                 bytes: 0,

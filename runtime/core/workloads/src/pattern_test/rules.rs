@@ -642,7 +642,7 @@ impl Runner<'_> {
                     reason.class()
                 }
                 Disposition::Fault => {
-                    return Err(format!("the event of {name} ended in a server fault").into());
+                    return Err(format!("the event of {name} ended in a server fault"));
                 }
                 _ => {
                     passes.fired();

@@ -279,6 +279,9 @@ fn reviewed_writers_stamp_each_change_and_owner_erasure_without_impersonation() 
                     evaluator.origin = EventOrigin::Session;
                     evaluator.handler(handler, args.clone(), 1, &mut labels, 65536)
                 });
+                #[cfg(target_arch = "wasm32")]
+                assert_eq!(result, Err(Refusal::Unavailable));
+                #[cfg(not(target_arch = "wasm32"))]
                 if expected.is_none() {
                     assert!(
                         matches!(result, Err(Refusal::Observed(reason)) if reason.class() == commonfabric_core_store::schema::outcome::ReasonClass::Label)

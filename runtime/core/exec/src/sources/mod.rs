@@ -82,12 +82,10 @@ impl Access<'_> {
         {
             observation = self.labels.join_ids(&observation, label)?;
         }
-        if let commonfabric_core_kernel::Access::Refused(_) = self
-            .labels
-            .check_read(self.session.clearance(), &observation)?
-        {
-            return Err(Refusal::Missing);
-        }
+        Refusal::checked(
+            self.labels
+                .check_read(self.session.clearance(), &observation)?,
+        )?;
         let Some(data) = data else {
             return Ok((None, observation));
         };

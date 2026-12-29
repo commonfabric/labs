@@ -590,17 +590,20 @@ fn t_data_4_21_handler_and_view_recheck_access_and_admit_only_fitting_copies() {
             .len(),
         1
     );
-    assert!(matches!(
-        handler(
-            &plan,
-            &world,
-            &alice,
-            &mut labels,
-            &link,
-            Datum::new(Value::Int(3), secret.clone())
-        ),
-        Err(Refusal::Observed(reason)) if reason.class() == commonfabric_core_store::schema::outcome::ReasonClass::Label
-    ));
+    let refused = handler(
+        &plan,
+        &world,
+        &alice,
+        &mut labels,
+        &link,
+        Datum::new(Value::Int(3), secret.clone()),
+    );
+    #[cfg(not(target_arch = "wasm32"))]
+    assert!(
+        matches!(refused, Err(Refusal::Observed(reason)) if reason.class() == commonfabric_core_store::schema::outcome::ReasonClass::Label)
+    );
+    #[cfg(target_arch = "wasm32")]
+    assert_eq!(refused, Err(Refusal::Unavailable));
     world.rows.get_mut(&key(1)).unwrap().existence = secret;
     let changed = MemoPosition {
         policy: 0,

@@ -1166,6 +1166,17 @@ impl Live {
                         let outcome = self.before_admission_reason(peer, reason);
                         return Ok((self, Some(outcome), None));
                     }
+                    Err(Unprepared::Answer(Disposition::Undisclosed)) => {
+                        let outcome = Outcome::receipt(call::Outcome {
+                            event: Some(message.client_event_id.clone()),
+                            generation: self.generation,
+                            request: None,
+                            disposition: Disposition::Undisclosed,
+                            observation: None,
+                            not_kept: vec![],
+                        });
+                        return Ok((self, Some(outcome), None));
+                    }
                     Err(Unprepared::Answer(Disposition::Fault)) => {
                         return Ok((self, Some(Outcome::Fault), None));
                     }
