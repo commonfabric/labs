@@ -1341,6 +1341,24 @@ describe("Compiled-row shell", () => {
     }
   });
 
+  it("keeps one waiter per action and releases it when the session closes", async () => {
+    const { original, events } = run(disk());
+    await original.boot();
+    expect(original.paused).toBe(false);
+    const seen: number[] = [];
+    const detach = original.watch(() => seen.push(original.pending.length));
+    const pending = original.invoke(events[0], "Edit");
+    await expect(original.invoke(events[0], "Edit")).rejects.toThrow(
+      "Duplicate submission",
+    );
+    detach();
+    original.submit(events[1], "Next edit");
+    expect(seen).toEqual([1]);
+    original.close();
+    await expect(pending).rejects.toThrow("Session closed");
+    expect(original.paused).toBe(true);
+  });
+
   it("sends waiting events before the tab closes its connection", async () => {
     const { original, events, sent } = run(disk());
     await original.boot();
@@ -1943,6 +1961,40 @@ describe("Compiled-row shell", () => {
     expect(moved).toBe(false);
     expect(order).toEqual(["regression aa", "fresh aa"]);
     expect(original.baseline("aa", 1)).toBeUndefined();
+  });
+
+  it("settles an action only after the frame has one generation", async () => {
+    const { original, events } = run(disk());
+    try {
+      await original.boot();
+      await original.receive("aa", first(1n));
+      original.submit(events[0], "Edit");
+      const frame = {
+        ...first(1n),
+        kind: "frame" as const,
+        deltas: [1n, 2n].map((generation, index) => ({
+          subId: index + 1,
+          positions: { generation, space: 9n },
+          delta: Uint8Array.of(5),
+        })),
+        outcomes: [{
+          kind: "undisclosed" as const,
+          generation: 1n,
+          clientEventId: "e1",
+        }],
+      };
+      await expect(original.receive("aa", frame)).rejects.toThrow(
+        "Invalid store generation",
+      );
+      expect(original.pending).toHaveLength(1);
+      await original.receive("aa", {
+        ...frame,
+        deltas: frame.deltas.slice(0, 1),
+      });
+      expect(original.pending).toEqual([]);
+    } finally {
+      original.close();
+    }
   });
 
   it("follows the positions of a frame and drops refused and released baselines", async () => {
