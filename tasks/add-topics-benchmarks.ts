@@ -26,16 +26,19 @@ const ORIGIN = new URL(
 // generated board and the connection, so a change to either starts a new series.
 // The timings of the web page load the web shell. The other times come from the
 // benchmark's own test page. `shellFirst` and `cold` open the board on a server
-// that has just started.
+// that has just started. `saveAlone` uses no simulated connection.
 const actions = {
   shellFirst: "open the board in the web page, server just started",
   shellOpen: "open the board in the web page, second visit",
+  shellQuiet: "open the board in the web page, unused for 33 seconds",
   cold: "open the board in the test page, server just started",
   openWarm: "open the board in the test page, server already running",
   reload: "reload the board in the test page",
   switchCold: "open the largest topic in the list",
   switchNext: "open the next largest topic in the list",
   search: "search the board for a word",
+  "comment.local": "save a comment in the test page",
+  saveAlone: "save a comment without a page",
 };
 
 const recordSchema = z.object({
@@ -60,11 +63,14 @@ export function topicsBenches(record: unknown, size: number): Bench[] {
     if (!browser[key]) throw new Error("Missing timing " + key);
     const { minMs, avgMs, p75Ms, maxMs } = timingSchema.parse(browser[key]);
     const max = maxMs * 1e6;
+    const connection = action === "saveAlone"
+      ? "no network delay"
+      : `${rttMs} ms round trip, ${mbps} Mbit/s`;
     return {
       origin: ORIGIN,
       group: "topics page",
       name: `${name} (${size} topics like ${snapshot.generated}, ` +
-        `${rttMs} ms round trip, ${mbps} Mbit/s)`,
+        `${connection})`,
       results: [{
         // Too few samples are taken for the highest percentiles to differ.
         ok: {

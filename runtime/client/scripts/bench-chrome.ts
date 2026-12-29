@@ -14,6 +14,7 @@ import { discussion, mentionTarget, switches } from "./bench-discussion.ts";
 import type { Demo } from "./bench-fixtures.ts";
 import { burst, tally } from "./bench-stress.ts";
 import type { Samples } from "./bench-stats.ts";
+import { saveSample } from "./bench-topics-save.ts";
 
 declare global {
   interface Document {
@@ -868,10 +869,15 @@ export async function browserSample(
   }
 }
 
+/** The server unloads a board that nobody has used for 30 seconds. */
+const QUIET_MS = 33_000;
+
 /**
  * Opens the Topics board in the web shell, as a person who has signed in on this
  * device. The first opening also fetches the pattern's code and starts the
- * server's work on the space. The second one finds both ready.
+ * server's work on the space. The second one finds both ready. The third one
+ * comes after nobody has used the board for `QUIET_MS`. Before that wait, a
+ * program without a page saves comments.
  */
 export async function shellSample(
   browser: Browser,
@@ -925,17 +931,24 @@ export async function shellSample(
       );
       return { ms, sentBytes: sent, payloadBytes: sent + incoming };
     };
-    return {
+    const samples: Samples = {
       [demo.key + ".shellFirst"]: await open(),
       [demo.key + ".shellOpen"]: await open(),
     };
+    await page.goto("about:blank");
+    stage = "saves without a page";
+    Object.assign(samples, await saveSample(demo, url));
+    stage = "the board after a quiet time";
+    await new Promise((resolve) => setTimeout(resolve, QUIET_MS));
+    samples[demo.key + ".shellQuiet"] = await open();
+    return samples;
   };
   const deadline = setTimeout(
     () =>
       failed.reject(
-        new Error(`${demo.key}: the web shell did not show ${stage}`),
+        new Error(`${demo.key}: the web shell did not reach ${stage}`),
       ),
-    120_000,
+    120_000 + QUIET_MS,
   );
   try {
     return await Promise.race([visit(), failed.promise]);
