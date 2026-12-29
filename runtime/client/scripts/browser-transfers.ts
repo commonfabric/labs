@@ -56,9 +56,17 @@ export function browserFrame(payload: Uint8Array): Bytes {
   if (size > MAX_FRAME_BYTES || size <= payload.length) {
     throw new RangeError("Invalid delivery size");
   }
-  const frame = inflateSync(payload.subarray(5), { maxOutputLength: size });
-  if (frame.length !== size) throw new TypeError("Invalid compressed delivery");
-  return new Uint8Array(frame);
+  const stream = payload.subarray(5);
+  // The Node declaration only describes the result without "info".
+  const result: { buffer: unknown; engine?: { bytesWritten: number } } =
+    inflateSync(stream, { info: true, maxOutputLength: size });
+  if (
+    result.engine?.bytesWritten !== stream.length ||
+    !(result.buffer instanceof Uint8Array) || result.buffer.length !== size
+  ) {
+    throw new TypeError("Invalid compressed delivery");
+  }
+  return new Uint8Array(result.buffer);
 }
 
 /** Waits for the receipt of the event sent by one gesture. */
