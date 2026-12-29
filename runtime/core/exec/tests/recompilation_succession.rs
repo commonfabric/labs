@@ -461,12 +461,8 @@ mod native {
         store
             .set_member(Subject::Principal(WRITER), Some(Role::Writer))
             .unwrap();
-        let writer = role(store.members(), WRITER, false);
-        assert!(admits_message(
-            writer,
-            SpaceMessageKind::CreateInstance,
-            false
-        ));
+        let writer = role(store.members(), WRITER);
+        assert!(admits_message(writer, SpaceMessageKind::CreateInstance));
         let identity = store.space_identity().unwrap();
         let verified = verify_plan(&f.first).unwrap();
         let mut reference = pattern(Id::from_bytes(SPACE), &verified).unwrap();

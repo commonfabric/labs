@@ -16,10 +16,8 @@ change 9). On 26 December 2026 the owner dropped a part of them ("Drop the
 check"): nobody is refused an invitation because of the label of a pattern's
 source.
 
-**Assumes:**
-
-- Anyone with a link may join once, until the link expires (SHARE-4). If not,
-  change 5 leaves `invitation_by_secret` out, and the shell stops offering it.
+The shell requests one use of a link. The server checks the invitation's
+remaining uses and expiration on redemption (SHARE-4).
 
 ## Today
 
@@ -30,16 +28,15 @@ Paths are in `runtime/core/` unless they start with another directory.
 
 | Setting (default) | Read in | Effect | From now on | Change |
 | --- | --- | --- | --- | --- |
-| `require_plan_endorsement` (off), `endorsed_plans` | `CreationPolicy::surface` in `directory/gesture.rs` | On: a trusted control works only if the operator listed the hash of its plan | As with it off: the verified template declares the control | 6 |
-| `reviewed_actions` (empty) | `surface`, through `reviews` and `requires_review` | The operator makes a verb of one plan need a press, or changes the inputs of a control | A press is needed where the field or handler declares it | 6 |
+| No setting for trusted controls | `CreationPolicy::surface` in `directory/gesture.rs` | The verified template declares the control. A field or handler can require a press | Keep the declared contract | 6 |
 | No setting: `Supplied::proposals` (`directory/system.rs`) | `surface` | The decisions of the proposals pattern need a press | Gone with that pattern (plan 7, change 3) | 6 |
 | `outcome_policies` (empty) | `application/mod.rs`, `engine.rs`, then `check_delivery` in `exec_core.rs` | The operator gives the result of one handler an extra limit or grant | A result has the label of its values | 2 |
 | `release_by_gesture` (off) | Nowhere; `launch.rs` copies it into `CompositionPolicy` | None | The declared release | Plan 3, 4 |
 | `successor_trust` | In no configuration; only in tests of the kernel | None | Gone | 2 |
 | No setting for delegate authorship | `application/event.rs` | An authored field names the principal and delegate in `AuthoredFor` | Use the same evidence for shared text | 3 |
 | `skip_for_integrity` (off) | `application/compose.rs`, `exec_core/composition/members.rs` | Off: a list that declares `skip` fails as a whole if one row lacks the evidence | On: that row is left out where the list and its provider declare `skip` | 4 |
-| `invitation_by_secret` (off) | `exec/src/space_instance/invitations.rs`, `store/src/invitations/mod.rs` | Off: a link for anybody is refused, although the Members dialog offers it | On, once and until it expires | 5 |
-| `sender_role` (off) | A flag in about 35 calls of `SpaceInstance::open` and `create` | Off: a member entry `sender` counts as none | On; an owner gives the entry | 5, until plan 10 removes the role |
+| `invitation_by_secret` | `directory/create.rs` | The server logs and ignores the key. An owner can issue a link | Remove the key after rollout | 5 |
+| `sender_role` | `directory/create.rs` | The server logs and ignores the key. An owner can grant the role | Remove the key after rollout | 5, until plan 10 removes the role |
 
 A configuration with an unknown key stops the server from starting
 (`deny_unknown_fields`). `commonfabric/infra` (commit `13b53399`) sets only the
@@ -173,16 +170,15 @@ pub fn readable_revision(&self, viewer: &Clearance, plan: PlanHash)
    keys. (c) When (b) is applied on every host, the fields and the flag of
    `SpaceInstance::open` go, the error for an unknown key says "remove this
    key", and (a) is the oldest build to go back to.
-   `check_sender_write_owner_readable` goes with (a). _Tests:_
+   A sender may write a row that no owner may read. _Tests:_
    `store/tests/invitations.rs`, `space_admin_wire.rs`: a link lets one person
    in; the second person and an expired link are refused; a person with only an
    entry `sender` sends to a verb that admits senders and nowhere else, and
    reads nothing. _A person notices:_ links work on a server started with
    `bin/cf start`. +120 −350.
-6. **The operator names no plan and no control.** First (11.6a in the overview)
-   remove `require_plan_endorsement`, `endorsed_plans`, `reviewed_actions` and
-   their lookups in `surface` at the calls between instances (labs#11123) and at
-   rules for new members (labs#11129). `reviews` and the lookup of
+6. **The operator names no plan and no control.** A call between instances
+   and a rule for new members use the declarations of the installed pattern.
+   `reviews` and the lookup of
    `Supplied::proposals` stay until plan 7, change 3, or its decisions would
    need no press. Then (11.6b) remove them with `Surface`, `SurfaceKind`,
    `EndorsedSurface`, `ReviewNonce::kind`, the branch of `Live::review_pattern`

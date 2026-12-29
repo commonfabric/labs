@@ -247,9 +247,7 @@ impl SpaceInstance {
                 return Err(guard());
             }
             SpaceVerb::Grant(subject, role) => {
-                if (subject == Subject::Everyone && role.is_owner())
-                    || (role == Role::Sender && !self.sender_role_enabled)
-                {
+                if subject == Subject::Everyone && role.is_owner() {
                     return Err(guard());
                 }
                 (subject, Some(role), ChangeCause::Grant)

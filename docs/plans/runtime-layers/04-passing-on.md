@@ -113,7 +113,7 @@ says that this person's own event wrote the value, also if the handler computed
 it, as with `text.trim()` or a composed message. The mark `cf:direct-event` says
 that the person entered exactly this text. Among web addresses that are not
 constants of the plan, only one with the mark opens (`may_follow` in
-`kernel/src/links.rs`), and only the mark can support a command. A page that
+`kernel/src/links.rs`). A page that
 says that a person wrote exact words goes by the mark. The harness worker uses
 authors only to call a text a quotation (`role` in
 `harness/cf-harness/src/worker.rs`), and a command needs a captured

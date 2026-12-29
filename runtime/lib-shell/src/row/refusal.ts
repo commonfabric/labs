@@ -25,13 +25,19 @@ function notKeptMessage({ fields, others }: NotKept): string {
   return `${what} not kept. The card you used runs an earlier version of its pattern.`;
 }
 
+/** The order of invocations distinguishes edits made in the same millisecond. */
+type Made = { at: number; order: number };
+
 /** The message about the last refused action of a view. */
 export class RefusalNotice {
   readonly #notice: Notice;
 
   /** When the person made each event that has no outcome yet. */
-  readonly #made = new Map<string, number>();
+  readonly #made = new Map<string, Made>();
+  #order = 0;
   #shownAt = 0;
+  /** When the person made the edit that the message says was lost. */
+  #lostAt?: Made;
 
   /** Constructs an instance that shows its message with `notice`. */
   constructor(notice: Notice) {
@@ -41,12 +47,13 @@ export class RefusalNotice {
   /** Shows a message in place of the one before it. */
   show(message: string): void {
     this.#shownAt = Date.now();
+    this.#lostAt = undefined;
     this.#notice.show(message);
   }
 
   /** Notes when the person made an event. */
   made(clientEventId: string, atMs: number): void {
-    this.#made.set(clientEventId, atMs);
+    this.#made.set(clientEventId, { at: atMs, order: ++this.#order });
   }
 
   /**
@@ -59,13 +66,27 @@ export class RefusalNotice {
     if (outcome.kind === "busy") return;
     const madeAt = this.#made.get(outcome.clientEventId);
     this.#made.delete(outcome.clientEventId);
-    if (outcome.notKept) return this.show(notKeptMessage(outcome.notKept));
-    if (outcome.kind !== "committed" || madeAt === undefined) return;
-    if (madeAt > this.#shownAt) this.hide();
+    if (outcome.kind !== "committed") return;
+    if (outcome.notKept) {
+      // Both edits can precede both replies. Show the later edit's loss.
+      if (madeAt) {
+        const last = this.#lostAt;
+        if (last && last.at === madeAt.at) {
+          if (madeAt.order <= last.order) return;
+        } else if (madeAt.at <= (last?.at ?? this.#shownAt)) {
+          return;
+        }
+      }
+      this.show(notKeptMessage(outcome.notKept));
+      this.#lostAt = madeAt;
+    } else if (madeAt && madeAt.at > this.#shownAt) {
+      this.hide();
+    }
   }
 
   /** Removes the message, for example when its view closes. */
   hide(): void {
+    this.#lostAt = undefined;
     this.#notice.hide();
   }
 }

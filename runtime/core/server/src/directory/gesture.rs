@@ -1,4 +1,4 @@
-//! Trusted shell actions for installed templates and deployment surfaces.
+//! Trusted shell actions for installed templates and proposal decisions.
 //! Reviews are session-local and die with the signing connection.
 
 use super::{Peer, SpaceId, create::Live};
@@ -22,7 +22,6 @@ use commonfabric_core_kernel::{
     },
 };
 use serde::Deserialize;
-use std::collections::BTreeSet;
 
 /// The kind of program that checks a press, as the origin of its command.
 const COMMAND_KERNEL: &str = "commonfabric-server";
@@ -49,12 +48,6 @@ pub struct Surface {
     pub inputs: std::collections::BTreeMap<u32, String>,
 }
 
-impl Surface {
-    pub fn matches_export(&self, plan: PlanHash, verb: VerbId) -> bool {
-        self.kind == SurfaceKind::Verb && self.verb == verb.0 && self.plan == hex(&plan.0)
-    }
-}
-
 /// Handler and verb numbers belong to independent namespaces.
 pub(super) struct ReviewNonce {
     kind: SurfaceKind,
@@ -67,7 +60,7 @@ impl ReviewNonce {
     }
 }
 
-/// A binding admitted by the deployment policy at review or commit (CLIENT-70).
+/// A binding for a verified template or a proposal decision (CLIENT-70).
 /// A decision on a Home proposal also names the view that shows it.
 pub(super) struct EndorsedSurface(Surface, pub(super) Option<u32>);
 
@@ -75,25 +68,16 @@ pub(super) struct EndorsedSurface(Surface, pub(super) Option<u32>);
 fn exported_review_ignores_a_colliding_handler_number() {
     let mut plan = crate::exec_core::fixture::fixture();
     let mut handler = plan.handlers.values().next().unwrap().clone();
-    handler.exported_verb = Some(VerbId(9));
-    plan.handlers.insert(HandlerId(7), handler.clone());
-    handler.exported_verb = Some(VerbId(7));
-    plan.handlers.insert(HandlerId(8), handler);
-    let hash = PlanHash([1; 32]);
-    let policy = super::CreationPolicy {
-        reviewed_actions: vec![Surface {
-            plan: hex(&hash.0),
-            kind: SurfaceKind::Verb,
-            verb: 7,
-            template: hex(&[2; 32]),
-            action: "confirm".into(),
-            purpose: "save".into(),
-            inputs: Default::default(),
-        }],
-        ..Default::default()
-    };
-    assert!(!policy.requires_review(hash, &plan, HandlerId(7)));
-    assert!(policy.requires_review(hash, &plan, HandlerId(8)));
+    let proposals = &super::system::PROPOSALS;
+    let hash = proposals.hash();
+    let decision = proposals.verb("approve");
+    handler.exported_verb = Some(VerbId(proposals.verb("propose")));
+    plan.handlers.insert(HandlerId(decision), handler.clone());
+    handler.exported_verb = Some(VerbId(decision));
+    plan.handlers.insert(HandlerId(decision + 1), handler);
+    let policy = super::CreationPolicy::default();
+    assert!(!policy.requires_review(hash, &plan, HandlerId(decision)));
+    assert!(policy.requires_review(hash, &plan, HandlerId(decision + 1)));
 }
 
 #[test]
@@ -201,7 +185,7 @@ fn commit_requires_the_nonce_to_match_the_endorsement_kind() -> crate::HostResul
 }
 
 impl super::CreationPolicy {
-    /// Both wire identities of an exported handler share its deployment policy.
+    /// Both wire identities of an exported handler require the same evidence.
     pub(super) fn requires_review(
         &self,
         hash: PlanHash,
@@ -216,33 +200,12 @@ impl super::CreationPolicy {
                 .is_some_and(|verb| self.reviews(hash, verb))
     }
 
-    /// Whether an exported verb needs a gesture for a deployment surface.
+    /// Whether the verb decides a proposal.
     pub(super) fn reviews(&self, plan: PlanHash, verb: VerbId) -> bool {
         self.surface(plan, verb.0, None).is_some()
     }
 
-    /// Whether a setting names plans by their hashes.
-    pub(crate) fn names_plans(&self) -> bool {
-        self.require_plan_endorsement || !self.reviewed_actions.is_empty()
-    }
-
-    /// The exported verbs for which the deployment configured a surface. The
-    /// decisions on agent proposals, which `reviews` includes, are not in it.
-    pub(super) fn reviewed_verbs(&self) -> BTreeSet<(PlanHash, VerbId)> {
-        let verbs = self.reviewed_actions.iter();
-        let verbs = verbs.filter(|surface| surface.kind == SurfaceKind::Verb);
-        verbs
-            .filter_map(|surface| {
-                let plan = crate::auth::decode_hex(&surface.plan)?;
-                Some((PlanHash(plan), VerbId(surface.verb)))
-            })
-            .collect()
-    }
-
-    /// Applies the same policy at challenge and commit. A configured binding
-    /// always constrains its inputs. Otherwise a verified template can declare
-    /// its own action unless `require_plan_endorsement` is set, in which case
-    /// the deployment must list the plan hash.
+    /// Challenge and commit use the same verified action and input bindings.
     pub(super) fn surface(
         &self,
         plan: PlanHash,
@@ -255,28 +218,8 @@ impl super::CreationPolicy {
         {
             return Some(EndorsedSurface(decision.clone(), release.view));
         }
-        let configured = self.reviewed_actions.iter().find(|s| match binding {
-            None => s.matches_export(plan, VerbId(verb)),
-            Some((a, _)) => {
-                s.kind == SurfaceKind::Template
-                    && s.verb == verb
-                    && s.plan == hex(&plan.0)
-                    && s.template == hex(&a.template_hash)
-                    && s.action == a.action_node.to_string()
-            }
-        });
-        if let Some(surface) = configured {
-            if binding.is_some_and(|(_, state)| state.inputs != surface.inputs) {
-                return None;
-            }
-            return Some(EndorsedSurface(surface.clone(), None));
-        }
-        // A bare exported verb always needs an explicit deployment surface.
         let (action, state) = binding?;
         let plan = hex(&plan.0);
-        if self.require_plan_endorsement && !self.endorsed_plans.contains(&plan) {
-            return None;
-        }
         let surface = Surface {
             plan,
             kind: SurfaceKind::Template,
