@@ -168,7 +168,7 @@ impl Host for Requests {
         &self,
         rule: RuleId,
         request: &Request,
-        labels: &LabelDictionary,
+        labels: &mut LabelDictionary,
     ) -> Result<DerivedRequestKey, &'static str> {
         Ok(DerivedRequestKey {
             instance: [0; 32],
@@ -187,7 +187,12 @@ impl Host for Requests {
         self.1
     }
 
-    fn absent(&self, asked: Asked, _: &World, _: &LabelDictionary) -> Result<(), &'static str> {
+    fn absent(
+        &self,
+        asked: Asked,
+        _: &World,
+        _: &LabelDictionary,
+    ) -> Result<(), std::borrow::Cow<'static, str>> {
         self.0.borrow_mut().push(asked);
         Ok(())
     }

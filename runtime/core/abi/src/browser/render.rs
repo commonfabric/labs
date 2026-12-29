@@ -90,6 +90,7 @@ enum Tag {
     Baseline = 13,
     ListReason = 14,
     TextLost = 15,
+    ViewRefused = 16,
 }
 
 pub(super) fn commands(
@@ -241,6 +242,10 @@ fn change(write: &mut Writer, change: &Change) -> Result<()> {
         Change::Outdated => write.byte(Tag::Outdated as u8),
         Change::Baseline => write.byte(Tag::Baseline as u8),
         Change::TextLost => write.byte(Tag::TextLost as u8),
+        Change::ViewRefused { subscription } => {
+            write.byte(Tag::ViewRefused as u8)?;
+            write.u32(*subscription)
+        }
     }
 }
 

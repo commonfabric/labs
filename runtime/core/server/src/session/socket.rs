@@ -784,6 +784,16 @@ impl Routing {
         let mut request = request;
         let mut permit = match Self::admit(state, &peer, scope, &request) {
             Ok(permit) => permit,
+            Err(GateRefusal::GateClosed { current: None })
+                if scope.is_none()
+                    && matches!(&request, Request::View(ClientMessage::Subscribe(_), options) if options.page.is_some())
+                    && peer
+                        .target(&request)
+                        .is_some_and(|space| directory.elsewhere(space)) =>
+            {
+                peer.refuse_with(&request, Refusal::NotSupported);
+                return Ok(());
+            }
             Err(refusal) => return Self::refuse(&peer, scope, &request, refusal),
         };
         let place = queued(&request, &extensions).then(crate::directory::next_place);
