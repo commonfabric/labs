@@ -30,6 +30,7 @@ import {
   interfaceExport,
   type ResolvedMessage,
   viewRefusalMessage,
+  withheldViewMessage,
 } from "@commonfabric/client/protocol";
 
 import { browserCoreCodec } from "../../../core/abi/browser-codec.ts";
@@ -370,7 +371,11 @@ export async function mountPattern(
         components: componentBindings,
         guests,
 
-        onWithheld: () => report(new Error(viewRefusalMessage())),
+        onWithheld() {
+          if (!closed && root.isConnected) {
+            report(new Error(withheldViewMessage));
+          }
+        },
 
         // The receipt reports the reason for a reconciled event once.
         onRefused: ({ event, reason }) => {

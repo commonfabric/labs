@@ -1403,11 +1403,12 @@ describe("RowDriver", () => {
     const { driver } = signedDirectory(socket, key);
     try {
       await driver.resolve("cf://example.org", { branch });
+      const missing = "This page does not exist, or you cannot open it.";
       await expect(driver.describe(instance, { branch })).rejects.toThrow(
-        "refused",
+        missing,
       );
       await expect(driver.read(4, { instance, branch })).rejects.toThrow(
-        "unavailable",
+        missing,
       );
       await driver.subscribe(1, undefined, { instance, branch, view: 4 });
       const event = driver.event(5, new Uint8Array(), undefined, {

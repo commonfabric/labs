@@ -150,7 +150,7 @@ describe("protocol", () => {
     }]);
   });
 
-  it("keeps the class of a reason whose case it does not know", () => {
+  it("keeps a future session or unsupported case but needs a known role", () => {
     const frame = messages.find((m) => m.kind === "frame")!;
     const encode = (reason: Reason) =>
       encodeMessage({
@@ -173,6 +173,22 @@ describe("protocol", () => {
     if (outcome.kind !== "refused") throw new Error("Missing refusal");
     expect(outcome.reason).toEqual({ class: "session" });
     expect(encode(outcome.reason)).toEqual(encoded);
+    for (
+      const reason of [
+        { class: "role", case: "owner" },
+        { class: "unsupported", case: "branch" },
+      ] as const
+    ) {
+      const frame = encode(reason);
+      frame[offset] = 255;
+      const decoded = decodeServerMessage(frame);
+      if (decoded.kind !== "frame") throw new Error("Missing frame");
+      const [refused] = decoded.outcomes;
+      if (refused.kind !== "refused") throw new Error("Missing refusal");
+      expect(refused.reason).toEqual({
+        class: reason.class === "role" ? "unavailable" : "unsupported",
+      });
+    }
   });
 
   it("round-trips every CALL-29 bound with its value", () => {

@@ -499,11 +499,13 @@ parent instance.
 | Slot                          | 2   | Instance reference, u32 slot                                   |
 | Slot with an application step | 3   | Instance reference, u32 slot, u32 owner template, row identity |
 
-A Refused command carries the class and detail of an action. A window refusal
-keeps the current drawing and produces no action notice. Value tags are 0
-undefined, 1 Boolean byte, 2 i64, 3 binary64, 4 text, 5 blob bytes, 6 null, 7
-u32 enum, 8 a list of values, 9 a list of u32 field and value pairs, and 10 u32
-relation and row identity.
+A Refused command carries the class and detail of an action. The host reads the
+code and bound of a subscription refusal from the server message. Ended tells
+the renderer which subscription to retire. A window refusal keeps the current
+drawing and produces no action notice. Value tags are 0 undefined, 1 Boolean
+byte, 2 i64, 3 binary64, 4 text, 5 blob bytes, 6 null, 7 u32 enum, 8 a list of
+values, 9 a list of u32 field and value pairs, and 10 u32 relation and row
+identity.
 
 | Value tag | Payload                                                                    |
 | --------- | -------------------------------------------------------------------------- |

@@ -117,7 +117,7 @@ export class DirectoryBusy extends Error {
 function refusedView(refusal: RefusalMessage) {
   return refusal.reason === "busy"
     ? new DirectoryBusy(refusal.retryAfterMs)
-    : unavailable("View unavailable", refusal);
+    : unavailable(viewRefusalMessage(), refusal);
 }
 
 function unavailable(message: string, refusal: RefusalMessage) {

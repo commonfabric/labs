@@ -17,6 +17,9 @@ export const limits = [
   "daily-calls",
 ] as const;
 
+/** A withheld view stays subscribed and can be drawn again. */
+export const withheldViewMessage = "This page is temporarily unavailable.";
+
 /** Explains a refused view, with the limit that the server names, if any. */
 export function viewRefusalMessage(
   bound?: Bound,

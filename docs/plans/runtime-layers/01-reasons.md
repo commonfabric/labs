@@ -51,7 +51,7 @@ decision.
 | A readable row with one private field | `pack_output` in `exec/src/client/views.rs` | The page. Only links and titles are withheld alone, by `withheld()` |
 | A strict list with a row whose existence is private, or a lookup or total over it | `Read::scan`, `observe` and `query` in `exec/src/eval/query.rs` | The list, then the page, because `views::walk` and `Builder::visit` pass the error on with `?` |
 | An embedded pattern | `exec_core/mounts.rs` | An instance that is shown by a reference: only its place, which says "This page does not exist, or you cannot open it." and no reason. A lookup or input that only a part declares: that part stays empty. Every other failure of a sub-pattern: only its place, with the same text. A limit that the parts reach together in the browser: the page |
-| A page that opens, or an open page | `Demand::release_with`, `Peer::refuse_bound`; `Reset` in `server/src/exec_core.rs` | The page, or its rows. The answer is `NotFound`, and the driver says "This page does not exist, or you cannot open it." |
+| A page that opens, or an open page | `Demand::release_with`, `Peer::refuse_bound`; `Reset` in `server/src/exec_core.rs` | A missing or inaccessible page gives `NotFound`. The driver says "This page does not exist, or you cannot open it." A server limit gives `Budget` with the limit and its value when the viewer may know them. |
 | An event | `Evaluator::invoke` in `exec/src/runtime/invocation.rs` | The event, also when the unreadable input is never used. Plan 5 changes that |
 
 In `skip` mode the page leaves the row out, also if the person knows of it and

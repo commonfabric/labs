@@ -433,6 +433,9 @@ export function readReason(
   if (code === "role" || code === "session" || code === "unsupported") {
     const stated = { class: code, case: cases[code][d.u8()] } as Stated;
     d.end();
+    if (code === "role" && stated.case === undefined) {
+      return { reason: { class: "unavailable" }, present: false };
+    }
     return { reason: stated, present: false };
   }
   let reason: Reason;

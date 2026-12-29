@@ -3,7 +3,7 @@
 import { parseDid } from "@commonfabric/identity/peer";
 
 import { parseAddressStrict } from "../address/mod.ts";
-import { viewRefusalMessage } from "../protocol/limits.ts";
+import { viewRefusalMessage, withheldViewMessage } from "../protocol/limits.ts";
 import type { RefusalMessage } from "../protocol/messages.ts";
 import type { DomNode } from "../render/dom.ts";
 import { bindLinkPress, insideAddress } from "../render/links.ts";
@@ -155,7 +155,7 @@ export class Parts {
   withheld(id: number) {
     const element = this.destination(id);
     if (!element) return false;
-    element.textContent = viewRefusalMessage();
+    element.textContent = withheldViewMessage;
     return true;
   }
 
