@@ -1157,6 +1157,67 @@ which only the browser has: clear a draft in another handler. One handler run
 can store about 450,000 bytes of Markdown, which is far more than an ordinary
 page has. LANG-144 lists what is kept.
 
+## Read a mail message
+
+`parseMail` splits a message into its headers, addresses, text, HTML and
+attachments. Mail services give the whole message as base64:
+
+```tsx
+// Shown as a compiled pattern.
+import {
+  decode,
+  type Default,
+  handler,
+  htmlToMarkdown,
+  parseMail,
+  pattern,
+  type PatternState,
+} from "@commonfabric/pattern-language";
+
+interface Letter {
+  from: string;
+  subject: string;
+  text: string;
+  sent?: Temporal.Instant;
+}
+
+type State = { letters: Default<Letter[], []> };
+
+const receive = handler<{ raw: string }, State>(({ raw }, s) => {
+  const mail = parseMail(Uint8Array.fromBase64(raw, { alphabet: "base64url" }));
+  const sent = decode<Temporal.Instant>(mail.date ?? "");
+  s.letters.push({
+    from: mail.from[0]?.address ?? "",
+    subject: mail.subject ?? "",
+    text: mail.html ? htmlToMarkdown(mail.html) : mail.text ?? "",
+    sent: sent.status === "fulfilled" ? sent.value : undefined,
+  });
+});
+
+export default pattern((s: PatternState<State>) => ({
+  letters: s.letters,
+  receive: receive(s),
+}));
+```
+
+Call it in a handler and store what the view shows. The browser does not have
+the function, so the result appears when the server has run the handler.
+
+Many messages have their text only as HTML. `mail.text` can then be missing, or
+hold no more than the footer of a mailing list.
+
+A malformed message does not refuse the event. `mail.problems` lists what could
+not be read. Send one message per event as bytes. If the handler decodes the
+message from base64, allow about 500,000 bytes for a message with a file or
+300,000 bytes for one whose text you store. The exact limit depends on the
+message and the other work the handler does. Ask the mail service for large
+files on their own.
+
+The sender decides what a message says. `from` does not prove who wrote it, and
+a file name can hold a path.
+
+LANG-148 lists the fields and limits.
+
 ## Work with local arrays and records
 
 A function and a handler can change an array that they made. An array from the
