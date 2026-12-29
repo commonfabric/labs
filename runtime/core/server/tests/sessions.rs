@@ -552,10 +552,24 @@ async fn t_conn_4_a_late_further_answer_is_refused_once_as_unavailable() {
     // deadline is past when the same time has gone by here.
     let answer = further(&mut s, &server, &open).await;
     tokio::time::sleep(lifetime).await;
+    // A `further` that gets no challenge does not change the reason. Four
+    // other connections hold every challenge that the server can have open.
+    let mut others = Vec::new();
+    for _ in 0..4 {
+        others.push(server.challenge().await);
+    }
+    send(&mut s, Further.encode()).await;
+    assert_eq!(control(&mut s).await, late());
+    for (mut other, open) in others {
+        assert!(matches!(
+            exchange(&mut other, open).await,
+            Control::Welcome { .. }
+        ));
+    }
     assert_eq!(exchange(&mut s, answer.clone()).await, late());
     assert!(refused(exchange(&mut s, answer.clone()).await));
 
-    // Another `further` ends the wait for the late answer, whose nonce the
+    // Another challenge ends the wait for the late answer, whose nonce the
     // server still does not take.
     further(&mut s, &server, &open).await;
     assert!(refused(exchange(&mut s, answer).await));

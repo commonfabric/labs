@@ -393,7 +393,7 @@ closes that connection without an `open`.
     when the time ends, whether or not an `open` comes.
   - Where it carries a session, the server sends nothing when the time ends,
     because the client could take the refusal for one of its first session.
-    It refuses the next `open`, unless the client has sent another `further`.
+    It refuses the next `open`, unless it has sent another `challenge`.
     Only one `open` gets this reason.
 - **CONN-11.** A `refused` has one of these reasons, and the connection ends
   after it, unless it answers a further `open` (CONN-24):

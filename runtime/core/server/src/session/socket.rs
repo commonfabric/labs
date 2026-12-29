@@ -2099,7 +2099,6 @@ async fn multiplex(
             let invalid = || refuse(Refused::Authentication, vec![]);
             let response = match kind {
                 session::FURTHER => {
-                    late = false;
                     if Further::decode(&bytes).is_none() || pending.is_some() {
                         invalid()
                     } else if sessions.len() >= limit as usize || next > u16::MAX.into() {
@@ -2107,6 +2106,7 @@ async fn multiplex(
                     } else if let Some(challenge) = auth.challenge() {
                         let response = auth.deployment.challenge(challenge.nonce);
                         pending = Some(challenge);
+                        late = false;
                         response
                     } else {
                         refuse(Refused::Unavailable, vec![])
