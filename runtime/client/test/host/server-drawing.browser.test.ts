@@ -47,6 +47,12 @@ async function drawing(
   });
 }
 
+/** Navigation can finish before the fixture module has evaluated. */
+async function openDrawing(page: Page, path: string) {
+  await page.goto("https://shop.example/" + path);
+  await page.waitForFunction(() => Reflect.has(globalThis, "fixture"));
+}
+
 describe("the server's drawing", { ignore: unitOnly }, () => {
   for (
     const [name, markup, opened] of [
@@ -84,7 +90,7 @@ describe("the server's drawing", { ignore: unitOnly }, () => {
               }
             };
           });
-          await page.goto("https://shop.example/part");
+          await openDrawing(page, "part");
           const result = await page.evaluate(() => {
             const f: typeof fixture = Reflect.get(globalThis, "fixture");
             return {
@@ -100,7 +106,7 @@ describe("the server's drawing", { ignore: unitOnly }, () => {
 
   it("requests the visible part while the worker starts", () =>
     drawing(async (page) => {
-      await page.goto("https://shop.example/starting");
+      await openDrawing(page, "starting");
       expect(
         await page.evaluate(() => {
           const f: typeof fixture = Reflect.get(globalThis, "fixture");
@@ -115,13 +121,13 @@ describe("the server's drawing", { ignore: unitOnly }, () => {
 
   it("keeps a plan limit in the place that reached it", () =>
     drawing(async (page) => {
-      await page.goto("https://shop.example/limit");
+      await openDrawing(page, "limit");
       await page.locator("cf-part", { hasText: "33554432 bytes" }).waitFor();
       expect((await page.evaluate(state)).reports).toEqual([]);
     }));
   it("keeps the part when the server refuses a window change", () =>
     drawing(async (page) => {
-      await page.goto("https://shop.example/part");
+      await openDrawing(page, "part");
       await page.waitForFunction(() =>
         Reflect.get(globalThis, "fixture")?.waits()
       );
@@ -138,7 +144,7 @@ describe("the server's drawing", { ignore: unitOnly }, () => {
     }));
   it("retires an open part when the worker replaces its page", () =>
     drawing(async (page) => {
-      await page.goto("https://shop.example/part");
+      await openDrawing(page, "part");
       await page.waitForFunction(() =>
         Reflect.get(globalThis, "fixture")?.waits()
       );
@@ -163,7 +169,7 @@ describe("the server's drawing", { ignore: unitOnly }, () => {
   it("asks for an editor's address only after the core's first frame", () =>
     drawing(async (page) => {
       for (const text of [undefined, "Rendered"]) {
-        await page.goto("https://shop.example");
+        await openDrawing(page, "");
         await page.waitForFunction(() =>
           Reflect.get(globalThis, "fixture")?.waits()
         );
