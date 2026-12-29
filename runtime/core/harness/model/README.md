@@ -41,7 +41,6 @@ no address, no model name, and no price: each is in the configuration.
       "format": "responses",
       "attribution": true,
       "address": "https://gateway.example",
-      "service": { "confidentiality": [], "integrity": [] },
       "credential": { "kind": "api-key", "variable": "MODEL_GATEWAY_KEY" },
       "models": {
         "example-large": {
@@ -69,7 +68,6 @@ no address, no model name, and no price: each is in the configuration.
       "format": "codex-responses",
       "attribution": false,
       "address": "https://codex.example",
-      "service": { "confidentiality": [], "integrity": [] },
       "credential": { "kind": "sign-in" },
       "sign_in": {
         "address": "https://sign-in.example",
@@ -80,7 +78,7 @@ no address, no model name, and no price: each is in the configuration.
           "native_tools": {
             "web_search": {
               "tool": { "type": "web_search", "external_web_access": true },
-              "destination": { "confidentiality": [], "integrity": [] }
+              "recipient": "everyone"
             }
           }
         }

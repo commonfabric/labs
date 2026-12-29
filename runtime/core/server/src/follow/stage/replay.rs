@@ -7,7 +7,6 @@ use commonfabric_core_compiler::CompiledPlan;
 use commonfabric_core_exec::space_instance::Saved;
 use commonfabric_core_identity::releases::verify_statement;
 use commonfabric_core_ir::plan::encode_executable;
-use commonfabric_core_kernel::succession::{Evidence, FollowInstallation, SuccessionLink};
 use std::path::PathBuf;
 
 pub(super) fn encode(records: &[RecordedStatement], material: &Material) -> HostResult<Vec<u8>> {
@@ -160,9 +159,8 @@ fn pairing(
     live: &Live,
     target: Follow,
     number: u64,
-    successor: Hash,
     rest: &mut &[u8],
-) -> HostResult<Option<(Vec<u8>, Evidence)>> {
+) -> HostResult<Option<Vec<u8>>> {
     let Some(input) = rest.strip_prefix(b"CF/replacement/1") else {
         return Ok(None);
     };
@@ -215,28 +213,7 @@ fn pairing(
     {
         return Err("Replacement does not match installation".into());
     }
-    // RULING-PENDING(LABEL-97). Rebuild the original pairing from the
-    // predecessor publication and the signed target upgrade.
-    let source_space = predecessor.target.source_space;
-    let link = SuccessionLink {
-        issuer: p.publisher.digest(),
-        lineage: p.lineage,
-        from_plan: *prior,
-        to_plan: successor,
-    };
-    let installed = Some(FollowInstallation {
-        space: live.core.space_id(),
-        source_space,
-        lineage: link.lineage,
-        publisher: link.issuer,
-    });
-    let edge = Evidence::Replacement {
-        link,
-        source_space,
-        installed,
-        replacement_lineage: target.target.lineage,
-    };
-    Ok(Some(([prior.as_slice(), &bytes].concat(), edge)))
+    Ok(Some([prior.as_slice(), &bytes].concat()))
 }
 
 pub(super) fn restore(dir: &Shared, live: &mut Live, key: Key) -> HostResult<()> {
@@ -280,7 +257,7 @@ pub(super) fn restore(dir: &Shared, live: &mut Live, key: Key) -> HostResult<()>
         verify_statement(&signed, None, server, 0)?;
         let input = std::fs::read(path(dir, f.follow_id, u.release_digest))?;
         let mut rest = input.as_slice();
-        let (replacement, edge) = pairing(live, f, u.number, u.new_plan, &mut rest)?.unzip();
+        let replacement = pairing(live, f, u.number, &mut rest)?;
         let mut rest = rest
             .strip_prefix(b"CF/release/1")
             .ok_or("Unknown release input")?;
@@ -359,7 +336,6 @@ pub(super) fn restore(dir: &Shared, live: &mut Live, key: Key) -> HostResult<()>
         }
 
         let cutover = api::Cutover {
-            evidence: edge.or_else(|| proof.evidence()),
             previous: before.as_ref(),
             migration: migration::restore(dir, live, f, revision, before.as_ref(), &plan, lock)?,
             number: u.number,
@@ -389,6 +365,8 @@ pub(super) fn restore(dir: &Shared, live: &mut Live, key: Key) -> HostResult<()>
             .reader()?
             .read(|s| Ok(s.image_positions()?.space_position + 1))?;
         live.publication_changed(true)?;
+        #[cfg(test)]
+        dir.following.compiler_changed.notify_waiters();
     }
     Ok(())
 }

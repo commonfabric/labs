@@ -11,6 +11,7 @@ import {
 } from "../trusted/interaction.ts";
 import type { SubmitGuest } from "../guest/compiled.ts";
 import { PresenceBridge } from "../presence/bridge.ts";
+import { reviewMounts } from "../protocol/rows.ts";
 import type { Bound } from "../protocol/outcome.ts";
 import { encodeSpaceMessage, type SpaceReply } from "../protocol/space.ts";
 import {
@@ -19,13 +20,14 @@ import {
   type Review,
   type SignedGesture,
 } from "../trusted/review.ts";
-import {
-  CollaborativeEditor,
-  embeddedEditor,
-} from "../bindings/collaborative.ts";
+import { CollaborativeEditor } from "../bindings/collaborative.ts";
+import { sortUpdates, updatesByEditor } from "./editor-updates.ts";
 import {
   type Bytes,
   decodeMessage,
+  type EditorDeliveries,
+  type EditorDelivery,
+  editorOccurrence,
   encodeMessage,
   encodeOutcomeQuery,
   encodeTextEdit,
@@ -35,6 +37,7 @@ import {
   type KnownClientMessage,
   type KnownServerMessage,
   type LockMode,
+  maxPath,
   type OutcomeQuery,
   outcomeQuery,
   type Positions,
@@ -48,10 +51,13 @@ import {
   type SourceResult,
   type SubscribeMessage,
   type SubscriptionDelta,
+  type TextEdit,
   textHandler,
   type ViewMessage,
+  viewRefusalMessage,
   type ViewWindow,
   type WindowMessage,
+  withDelivery,
 } from "../protocol/mod.ts";
 import {
   baselineMode,
@@ -65,20 +71,22 @@ import {
   type DomContainer,
   type DomElement,
   type DomHost,
+  type FileSession,
+  type PaintedTemplate,
   Renderer,
   type RendererOptions,
   type RenderEvent,
   type RenderIssue,
 } from "../render/mod.ts";
 import { insideAddress } from "../render/links.ts";
-import { activation, type ReviewTarget } from "../render/renderer.ts";
+import { activation, type ReviewTarget, textLost } from "../render/renderer.ts";
 import type {
   CoreBridge,
   CoreEntry,
   CoreReply,
   EntryCounter,
 } from "../worker/mod.ts";
-import type { HostCoreCodec, RenderBatch } from "./core-codec.ts";
+import type { HostCoreCodec, PaintedPlace, RenderBatch } from "./core-codec.ts";
 import { type Gesture, GestureLine } from "./gesture-line.ts";
 import {
   EVENT_WINDOW,
@@ -93,6 +101,7 @@ import {
   type Clock,
   type FrameScheduler,
 } from "./scheduler.ts";
+import { Parts } from "./parts.ts";
 import { decodeRowDelivery, type RowTransport } from "./transport.ts";
 
 /** The application-independent identity and parameters of a mounted view. */
@@ -109,6 +118,10 @@ export interface RowClientHostOptions {
   readonly transport: RowTransport;
   /** Allocates across all hosts sharing an engine session. */
   readonly nextRequestId?: () => number;
+
+  /** Shares the namespace for parts when several pages use the session. */
+  readonly nextPartId?: () => number | undefined;
+
   readonly core: CoreBridge;
   readonly codec: HostCoreCodec;
   readonly entryCounter: EntryCounter;
@@ -116,8 +129,24 @@ export interface RowClientHostOptions {
   readonly scheduler?: FrameScheduler;
   readonly renderer?: Omit<
     RendererOptions,
-    "onEvent" | "onReview" | "onReviewPress" | "onGuest"
+    | "onEvent"
+    | "onReview"
+    | "onReviewPress"
+    | "onGuest"
+    | "files"
+    | "onSpaceAct"
+    | "isPage"
   >;
+  /** Supplies file access for the subscription that drew the element. */
+  readonly files?: (view: ViewSubscription) => FileSession | undefined;
+
+  /** Receives the proposal and the view that showed it. */
+  readonly onSpaceAct?: (
+    proposal: Readonly<Record<string, unknown>>,
+    plan: string,
+    view: ViewSubscription,
+  ) => Promise<void>;
+
   readonly confirmReview?: (review: Review) => Promise<SignedGesture>;
   /** Reports the number of changes applied at the end of a frame. */
   readonly onTick?: (changes: number) => void;
@@ -131,15 +160,24 @@ export interface RowClientHostOptions {
   readonly onRenderIssues?: (issues: readonly RenderIssue[]) => void;
   readonly onLoadingChange?: (subId: number, loading: boolean) => void;
   /**
-   * The server refused a request of a subscription. After a refused
-   * `subscribe` it sends nothing more for it. `bound` is the limit that the
-   * read reached, where the server names one.
+   * The server refused a request of a subscription. `bound` is the limit that
+   * the read reached, where the server names one. A `subscribe` refused with a
+   * bound leaves the view empty and mounted, and the host subscribes again
+   * when the server says so. After any other refused `subscribe` the server
+   * sends nothing more for the subscription.
    */
   readonly onSubscriptionRefused?: (
     subId: number,
     request: "subscribe" | "window",
     bound?: Bound,
+    code?: Extract<RefusalMessage, { reason: "refused" }>["code"],
   ) => void;
+
+  /**
+   * Whether the session understands `mount-reuse`, for a page whose relay
+   * signs the session. Such a page has no welcome that lists the feature.
+   */
+  readonly mountReuse?: boolean;
 
   /** Reports whether a signed relay can still query installation receipts. */
   readonly recoverSaves?: () => boolean;
@@ -153,13 +191,23 @@ export interface RowClientHostOptions {
   readonly hasPendingReplay?: (wake: () => void) => boolean;
 
   /** Names the event of a gesture, with the time when the person made it. */
-  readonly onInvocation?: (clientEventId: string, madeAtMs: number) => void;
+  readonly onInvocation?: (
+    clientEventId: string,
+    madeAtMs: number,
+    controlName?: string,
+  ) => void;
 
   /** Reports the caller-visible receipt after the frame has been applied. */
   readonly onOutcome?: (reply: EventOutcome) => void;
 
   /** Retains an editor invocation for the shell's reload protocol. */
   readonly onTextEdit?: (event: EventMessage) => void;
+
+  /**
+   * Receives a notice with text that a person typed into an editor and that
+   * was not saved, if the editor is no longer on the page to show it.
+   */
+  readonly onUnsavedText?: (notice: HTMLElement, subId: number) => void;
 
   readonly onError?: (error: unknown) => void;
   /** Maximum bytes retained by queued deliveries. Defaults to two full frames. */
@@ -258,19 +306,29 @@ type SubscriptionReply = Extract<
 interface Subscription {
   policyEpoch?: number;
   readonly view: ViewSubscription;
+
+  /** The view on the screen. A page request leaves the choice to the server. */
+  selected: { subId: number; view: number };
+
   window: ViewWindow;
   confirmedWindow?: ViewWindow;
+  refusal?: string;
   positions?: Positions;
 
   /**
-   * The plans that the core held at the last baseline of this view. Of the
-   * view's own pattern, only the version that it shows is one of them.
+   * Plans this subscription can reuse on reconnect. A baseline that
+   * identifies its own executable pins only that version of the pattern.
    */
   heldPlanHashes?: readonly string[];
 
-  /** The answered request that a server names when it ends the open view. */
+  /**
+   * The answered request that a server names when it ends the open view, or
+   * when a view that it refused at a limit may be within the limit again.
+   */
   opened?: number;
   render?: { seq: bigint; labels: ReviewLabels };
+  /** The number of the last delivery of this view that the core has. */
+  delivered?: bigint;
   request?: Request;
   cancelRetry?: () => void;
   retryAt?: number;
@@ -281,6 +339,8 @@ interface Subscription {
    * if the view reads such values and none of them can be sent.
    */
   sessionValues?: Bytes;
+  /** What the core states about the origin of `sessionValues`. */
+  provenance?: Bytes;
 }
 
 function compareBytes(a: object, b: object) {
@@ -290,8 +350,23 @@ function compareBytes(a: object, b: object) {
   return true;
 }
 
+/** A code editor and the template that contains it. */
+interface BoundEditor {
+  readonly editor: CollaborativeEditor;
+  readonly painted: PaintedTemplate;
+  readonly hole: number;
+
+  /** Tells apart the editors of an instance that the page shows twice. */
+  readonly mount: number;
+
+  /** What the template belongs to, once the core has answered. */
+  place?: PaintedPlace;
+}
+
 /** The first screen that the page drew from the server's changes. */
 interface ServerDrawing {
+  readonly subId: number;
+
   /** Whether the core rendered another screen, which has replaced this one. */
   replaced: boolean;
 
@@ -320,7 +395,7 @@ interface PreparedReview {
 
 interface Job {
   readonly run: () => void | Promise<void>;
-  readonly connectionScoped: boolean;
+  readonly connectionScoped: boolean | "editors";
   readonly deliveryBytes: number;
   readonly recoveryFrame?: RecoveryFrame;
 }
@@ -353,6 +428,7 @@ function copyWindow(window: ViewWindow): ViewWindow {
 export class RowClientHost {
   readonly #options: RowClientHostOptions;
   readonly #renderer: Renderer;
+  readonly #parts: Parts;
   readonly #renderSequences = new WeakMap<Bytes, bigint>();
   readonly #guestCalls = new Map<
     string,
@@ -367,8 +443,14 @@ export class RowClientHost {
     cancel?: () => void;
   }>();
   #presence?: PresenceBridge;
-  readonly #editors = new Set<CollaborativeEditor>();
+  readonly #editors = new Set<BoundEditor>();
+
+  /** Editors on the page whose address the core has not given yet. */
+  #unplaced: BoundEditor[] = [];
+
+  #editorMounts = 0;
   readonly #sourceRequests = new Map<number, PendingSource>();
+  #page?: number;
   readonly #subscriptions = new Map<number, Subscription>();
   readonly #usedSubIds = new Set<number>();
   readonly #recoveringSubs = new Map<number, string>();
@@ -384,6 +466,7 @@ export class RowClientHost {
   #cancelPreview?: () => void;
   #applied = 0n;
   #queuedDeliveryBytes = 0;
+  #queuedEditors = 0;
   #deferredDeliveryBytes = 0;
   #deliveringOutcomes: readonly EventOutcome[] = [];
   #drainingDeferredFrame = false;
@@ -416,6 +499,9 @@ export class RowClientHost {
   #nextRequest = 0;
   #heldPlanHashes: readonly string[] = [];
   #dirty = false;
+  /** For each subscription, the last delivery that the page shows. */
+  #shown: ReadonlyMap<number, bigint> = new Map();
+
   /** How many new baselines of a shown view the page has painted. */
   #baselines = 0;
 
@@ -445,9 +531,44 @@ export class RowClientHost {
     }
     this.#clock = options.clock ?? browserClock;
     this.#scheduler = options.scheduler ?? browserFrameScheduler;
+    // Hosts allocate their own subscriptions from the bottom of the range.
+    let next = 0xffff_ffff;
+    this.#parts = new Parts({
+      scheduler: this.#scheduler,
+      open: options.renderer?.onOpenAddress,
+      view: (id) => this.#subscriptions.get(id)?.view,
+      subscribe: (view) => {
+        // A rehearsal belongs to the space that opened it.
+        const page = this.#page === undefined
+          ? undefined
+          : this.#subscriptions.get(this.#page)?.view;
+        this.subscribe({
+          ...view,
+          branch: page?.space === view.space ? page.branch : undefined,
+        });
+      },
+      unmount: (id) => this.unmount(id),
+      next: () => {
+        if (this.#subscriptions.size >= 256) return;
+        if (options.nextPartId) return options.nextPartId();
+        while (this.#usedSubIds.has(next)) next--;
+        return next--;
+      },
+    });
     this.#renderer = new Renderer(options.document, options.root, {
       bindEditor: (...args) => this.#bindEditor(...args),
       ...options.renderer,
+      parts: this.#parts,
+      guestSpace: (id) => this.#subscriptions.get(id)?.view.space,
+      isPage: (id) => id === this.#page,
+      files: (id) => {
+        const view = this.#subscriptions.get(id)?.view;
+        return view && options.files?.(view);
+      },
+      onSpaceAct: options.onSpaceAct && (async (proposal, plan, id) => {
+        const view = this.#subscriptions.get(id)?.view;
+        if (view) await options.onSpaceAct?.(proposal, plan, view);
+      }),
       onReviewPress: (target) => this.#reviewPress(target),
       onReview: (target) => this.#review(target),
       onEvent: (event, current) => this.submit(event, undefined, current),
@@ -470,7 +591,9 @@ export class RowClientHost {
               this.#guestCalls.set(id, finish);
               return;
             }
-            const refusal = result?.changes.find((c) => c.kind === "Refused");
+            // A notice about lost text is not about this call.
+            const refusal = result?.changes.filter((c) => c.kind === "Refused")
+              .find((c) => c.reason !== textLost);
             if (result && !refusal) return finish({ kind: "committed" });
             finish({
               kind: "refused",
@@ -523,8 +646,10 @@ export class RowClientHost {
       throw new Error("Subscription number already used");
     }
     this.#usedSubIds.add(view.subId);
+    if (view.page === undefined) this.#page ??= view.subId;
     const sub: Subscription = {
       view: { ...view, parameters: view.parameters.slice() },
+      selected: { subId: view.subId, view: view.view },
       window: copyWindow(view.window),
       loading: false,
       includeChanges: view.includeChanges,
@@ -534,8 +659,24 @@ export class RowClientHost {
     if (this.#recoveringSubs.size) {
       this.#recoveringSubs.set(view.subId, view.space);
     }
+    // A new part needs no state from the worker. Ask for it while the
+    // worker checks the page's drawing. Its reply still queues behind the page.
+    if (
+      view.page && this.#page !== undefined &&
+      this.#awaitsCore(this.#subscriptions.get(this.#page))
+    ) {
+      try {
+        this.#request(sub, "subscribe");
+      } catch (error) {
+        this.#fail(error);
+      }
+      return;
+    }
     this.#enqueue(() => {
-      if (!this.#restoringConnection && !sub.request) {
+      if (
+        this.#subscriptions.has(view.subId) && !this.#restoringConnection &&
+        !sub.request
+      ) {
         this.#request(sub, "subscribe");
       }
     });
@@ -631,7 +772,7 @@ export class RowClientHost {
   // before a subscription request exists for the new connection.
   #reviewReady(sub: Subscription | undefined) {
     return this.#connected && !this.#restoringConnection &&
-      !this.#recoveringSubs.size && this.#subscriptions.size === 1 &&
+      !this.#recoveringSubs.size &&
       !!sub?.confirmedWindow && sub.request?.kind !== "subscribe";
   }
 
@@ -642,7 +783,7 @@ export class RowClientHost {
   #awaitsCore(sub: Subscription | undefined) {
     return this.#drawing !== undefined && this.#connected &&
       !this.#restoringConnection && !this.#recoveringSubs.size &&
-      this.#subscriptions.size === 1 && !!sub;
+      !!sub && sub.view.subId === this.#drawing.subId;
   }
 
   /**
@@ -652,7 +793,9 @@ export class RowClientHost {
    */
   #disclosure(sub: Subscription, target: ReviewTarget) {
     const digests = new Map<string, string>();
-    const drawing = this.#drawing;
+    const drawing = sub.view.subId === this.#drawing?.subId
+      ? this.#drawing
+      : undefined;
     const compare = () => {
       if (!sub.render) return "unconfirmed";
       const bindings: Binding[] = [];
@@ -695,7 +838,7 @@ export class RowClientHost {
   #reviewPress(target: ReviewTarget) {
     if (!this.#connected) return () => false;
     if (!this.#options.transport.welcome?.interaction) return;
-    const sub = this.#subscriptions.values().next().value;
+    const sub = this.#subscriptions.get(target.subId);
     if (!sub) return () => false;
     const disclosure = this.#disclosure(sub, target);
     const unchanged = () => disclosure() !== "changed";
@@ -709,7 +852,7 @@ export class RowClientHost {
     const direct = !!transport.welcome?.interaction &&
       this.#options.document === globalThis.document;
     if (direct && target.onFocus) return;
-    const sub = this.#subscriptions.values().next().value;
+    const sub = this.#subscriptions.get(target.subId);
     const drawing = transport.welcome?.interaction && this.#awaitsCore(sub)
       ? this.#drawing
       : undefined;
@@ -720,7 +863,7 @@ export class RowClientHost {
     }
     if (
       (!confirm && !direct) || !this.#connected ||
-      this.#subscriptions.size !== 1 || !sub?.view.instance
+      !sub?.view.instance
     ) return;
     const { space, instance } = sub.view;
     const pin = () => {
@@ -731,6 +874,7 @@ export class RowClientHost {
       });
       return positions && {
         positions,
+        selected: sub.selected,
         render: render && bindings ? { seq: render.seq, bindings } : undefined,
       };
     };
@@ -771,8 +915,10 @@ export class RowClientHost {
     const disclosure = this.#disclosure(sub, target);
     if (direct) disclosure();
     return (event: RenderEvent) => {
+      if (event.subId !== target.subId) return;
       const mounted = activation(event);
       const baselines = this.#baselines;
+      const seen = this.#shown;
       // Native form submission can be requested by script. Only a
       // forwarded submitter activation can replace shell confirmation.
       const activate = direct && (mounted !== undefined ||
@@ -833,9 +979,10 @@ export class RowClientHost {
             const review = describe(positions, target.owningRow ?? instance);
             return templateEvidence(
               shown,
-              sub.view,
+              sub.selected,
               positions,
               gesturePayload(review, values, time),
+              target.path,
             );
           };
           const waits = () =>
@@ -849,6 +996,7 @@ export class RowClientHost {
             undefined,
             undefined,
             baselines,
+            seen,
           );
           return;
         }
@@ -865,7 +1013,7 @@ export class RowClientHost {
           pinned = pin();
         }
         if (!pinned || (direct && !pinned.render)) return;
-        const { positions, render } = pinned;
+        const { positions, render, selected } = pinned;
         // The server would refuse a text that it does not have.
         if (disclosure() === "superseded") return this.#refusePress(target);
         const confirmation = confirm(describe(positions, owningRow));
@@ -900,7 +1048,13 @@ export class RowClientHost {
         if (left()) return;
         if (replaced()) return this.#refuseChanged();
         const evidence = render
-          ? templateEvidence(render, sub.view, positions, proof.payload)
+          ? templateEvidence(
+            render,
+            selected,
+            positions,
+            proof.payload,
+            target.path,
+          )
           : encodeSignedGestureEvidence(proof);
         submitted = true;
         this.#submit(
@@ -910,6 +1064,7 @@ export class RowClientHost {
           undefined,
           prepared,
           baselines,
+          seen,
           undefined,
           turn,
         );
@@ -1052,13 +1207,15 @@ export class RowClientHost {
       undefined,
       undefined,
       undefined,
+      undefined,
       current,
     );
   }
 
   /**
    * `proof` is the evidence of a reviewed gesture, or the press that signs it.
-   * `baselines` is the page's count when the person made the gesture. An event
+   * `baselines` and `shown` tell what the page showed when the person made the
+   * gesture. An event
    * for which `current` is false when its turn comes is dropped. A gesture
    * with a `turn` enters there, and any other one behind the earlier gestures.
    */
@@ -1069,6 +1226,7 @@ export class RowClientHost {
     signal?: AbortSignal,
     prepared?: PreparedReview,
     baselines = this.#baselines,
+    shown = this.#shown,
     current?: () => boolean,
     turn?: Turn,
   ): void {
@@ -1079,7 +1237,7 @@ export class RowClientHost {
     const texts = this.#renderer.sentTexts;
     const giveBack = () => {
       // A view that has ended has no field for the text.
-      if (this.#subscriptions.size) texts.failed(event);
+      if (this.#subscriptions.has(event.subId)) texts.failed(event);
     };
     const press = proof instanceof Uint8Array ? undefined : proof;
     const order = ++this.#gestures;
@@ -1092,6 +1250,7 @@ export class RowClientHost {
       const first = this.#pressed;
       return first && press && !(first === earlier && answered) &&
           first.last === order - 1 &&
+          first.event.subId === event.subId &&
           first.event.instance === event.instance &&
           first.event.bindingIndex === event.bindingIndex &&
           deepEqual(first.event.payload, event.payload) &&
@@ -1126,7 +1285,7 @@ export class RowClientHost {
             return;
           }
           // A person who left the view needs no message about its button.
-          if (!this.#subscriptions.size) return;
+          if (!this.#subscriptions.has(event.subId)) return;
           return this.#refusePress(press.target);
         }
         entered = { event, target: press.target, last: order };
@@ -1161,10 +1320,18 @@ export class RowClientHost {
           this.#activations.set(invocation.clientEventId, { subId, mounted });
         }
         if (entered) entered.id = invocation.clientEventId;
-        this.#options.onInvocation?.(invocation.clientEventId, madeAt);
+        this.#options.onInvocation?.(
+          invocation.clientEventId,
+          madeAt,
+          event.controlName,
+        );
+        const delivery = epoch === this.#recoveryEpoch
+          ? shown.get(subId)
+          : undefined;
+        const numbered = withDelivery(invocation, delivery ?? 0n);
         this.#pending.add(
           subId,
-          evidence ? { ...invocation, evidence } : invocation,
+          evidence ? { ...numbered, evidence } : numbered,
           undefined,
           sub.positions?.generation ?? 0n,
           independentOf,
@@ -1231,6 +1398,7 @@ export class RowClientHost {
             giveBack();
           }
           this.#apply(result, unpainted && edits.open ? undefined : event);
+          this.#markShown();
           edits.finish(event);
           if (!preview || !dispatched) this.#flushEvents();
         },
@@ -1285,6 +1453,13 @@ export class RowClientHost {
     const sub = this.#subscriptions.get(subId);
     if (!sub) return;
     this.#subscriptions.delete(subId);
+    if (this.#page === subId) {
+      this.#heldPlanHashes = [];
+      // A branch change opens a new page on this host. Existing parts
+      // keep their own subscriptions and cannot take over the document.
+      this.#page = undefined;
+      this.#options.renderer?.onTitleChange?.(undefined);
+    }
     this.#presence?.remove(subId);
     this.#cancelRequest(sub);
     for (const [id, a] of this.#activations) {
@@ -1304,6 +1479,7 @@ export class RowClientHost {
         () => core.unsubscribe({ kind: "subscription", subId }),
         (payload) => {
           this.#apply(codec.decodeChanges(payload));
+          this.#parts.retired(subId);
           this.#dirty = true;
           return this.#resumeAfterBaseline(this.#recoveryEpoch);
         },
@@ -1324,6 +1500,7 @@ export class RowClientHost {
     this.#cancelSources("Row session closed");
     this.#queue = [];
     this.#queuedDeliveryBytes = 0;
+    this.#queuedEditors = 0;
     return this.#closing;
   }
 
@@ -1410,69 +1587,181 @@ export class RowClientHost {
     }
   }
 
-  /** Uses a single unambiguous subscription, leaving input resolution to the host. */
-  #bindEditor(
-    element: DomElement,
-    planHash: string,
-    view: number,
-    hole: number,
-    embedded: boolean,
-  ) {
+  /** Shows the template's text until `#placeEditors` knows its address. */
+  #bindEditor(element: DomElement, painted: PaintedTemplate, hole: number) {
     if (
       typeof HTMLElement === "undefined" || !(element instanceof HTMLElement)
     ) return;
-    if (embedded) return embeddedEditor(element);
-    const candidates = [...this.#subscriptions.values()].filter((s) =>
-      s.view.view === view
-    );
-    const target = candidates.length === 1
-      ? candidates[0]!.view
-      : this.#subscriptions.size === 1
-      ? this.#subscriptions.values().next().value?.view
-      : undefined;
-    const instance = target?.instance;
-    if (!target || !instance || target.branch !== undefined) return;
-    const { subId, space } = target;
-    const editor = new CollaborativeEditor(element, { subId, view, hole }, {
+    const editor = new CollaborativeEditor(element, {
       core: this.#options.core,
-      trackPaint: (paint) => {
-        this.#editorPaints++;
-        paint.then(() => {
-          this.#editorPaints--;
-          this.#checkSettlement();
-        }, (error) => this.#fail(error));
+      trackPaint: (paint) => this.#track(paint),
+      send: (message) => {
+        const relayed = this.#inView(bound) && this.#presence?.editor(message);
+        // The server also ends the text stream of an editor that leaves.
+        return relayed && message.action !== "leave" || this.#send(message);
       },
-      send: (message) => this.#presence?.editor(message) || this.#send(message),
-      submit: (edit) => {
-        const event: EventMessage = {
-          kind: "event",
-          clientEventId: crypto.getRandomValues(new Uint8Array(32)).toHex(),
-          instance,
-          space,
-          planHash,
-          handler: textHandler,
-          createdAtMs: this.#clock.now(),
-          arguments: encodeTextEdit(edit),
-          dependencies: [],
-          sessionValues: new Uint8Array(),
-        };
-        this.#pending.add(
-          subId,
-          event,
-          undefined,
-          this.#subscriptions.get(subId)?.positions?.generation ?? 0n,
-        );
-        this.#options.onTextEdit?.(event);
-        this.#options.onInvocation?.(event.clientEventId, event.createdAtMs);
-        this.#flushEvents();
-        return event.clientEventId;
+      submit: (edit) => this.#submitEdit(edit, bound.place!),
+      unsaved: (notice) => {
+        if (bound.place) {
+          this.#options.onUnsavedText?.(notice, bound.place.subId);
+        }
       },
     });
-    this.#editors.add(editor);
+    const bound: BoundEditor = {
+      editor,
+      painted,
+      hole,
+      mount: ++this.#editorMounts,
+    };
+    this.#editors.add(bound);
+    this.#unplaced.push(bound);
     return () => {
-      this.#editors.delete(editor);
+      const stop = () => this.#editors.delete(bound);
+      const { place } = bound;
+      if (!this.#closing && place && this.#subscriptions.has(place.subId)) {
+        return editor.dispose(stop);
+      }
+      stop();
       editor.dispose();
     };
+  }
+
+  /**
+   * Whether an editor belongs to the view that its page subscribes to. The
+   * core lists the caret rooms of this view alone.
+   */
+  #inView({ place }: BoundEditor): boolean {
+    const sub = place && this.#subscriptions.get(place.subId);
+    return !!sub && sub.selected.view === place.view &&
+      sub.view.instance === place.instance;
+  }
+
+  /** Keeps the view unsettled until an editor's work is done. */
+  #track(work: Promise<void>) {
+    this.#editorPaints++;
+    work.then(() => {
+      this.#editorPaints--;
+      this.#checkSettlement();
+    }, (error) => this.#fail(error));
+  }
+
+  /**
+   * Asks the core where the editors of the last batch belong. The core
+   * answers before it reads another delivery, which could retire them.
+   * An editor on the server's drawing waits for the core's first frame, which
+   * can replace it. No editor has typed text before it has an address.
+   */
+  #placeEditors(): void {
+    if (this.#drawing || !this.#applied) return;
+    const editors = this.#unplaced.filter((bound) => this.#editors.has(bound));
+    this.#unplaced = [];
+    if (!editors.length) return;
+    const { core, codec } = this.#options;
+    const request = codec.encodeLocate(editors.map((e) => e.painted.instance));
+    const receive = (reply: Bytes) => {
+      const places = codec.decodeLocate(readCoreReply(reply));
+      for (const [i, bound] of editors.entries()) {
+        const place = places[i];
+        const { key } = bound.painted;
+        if (
+          !place?.instance || place.planHash !== key.planHash ||
+          place.template !== key.templateId
+        ) {
+          bound.editor.close("changed");
+          continue;
+        }
+        bound.place = place;
+        // A new connection subscribes first, and then opens every stream.
+        if (this.#connected && !this.#restoringConnection) {
+          this.#connectEditor(bound, place);
+        }
+      }
+    };
+    this.#options.entryCounter.count("submit");
+    const reply = core.submit(request, 0, "mapping");
+    if (reply instanceof Promise) this.#track(reply.then(receive));
+    else receive(reply);
+  }
+
+  #connectEditor(
+    { editor, painted, hole, mount }: BoundEditor,
+    place: PaintedPlace,
+  ): void {
+    const view = this.#subscriptions.get(place.subId)?.view;
+    if (!view) return editor.close("changed");
+    // The client can name any path that fits on the wire. The server
+    // decides which of those paths it can open.
+    if (view.branch !== undefined || place.path.length > maxPath) {
+      return editor.close("unsupported");
+    }
+    const address = { subId: place.subId, view: place.view, hole };
+    const { offers } = this.#options.transport.welcome ?? {};
+    if (offers?.includes(editorOccurrence)) {
+      const { space, instance, path, planHash, template, row } = place;
+      return editor.connect({
+        ...address,
+        at: { space, instance, path, planHash, template, row, mount },
+      });
+    }
+    // This server finds an editor by its view and hole in the page's own plan.
+    if (painted.top) editor.connect(address);
+    else editor.close("unsupported");
+  }
+
+  #receiveEditors(
+    message: EditorDelivery | EditorDeliveries,
+    bytes: number,
+  ): void {
+    const { now, later } = sortUpdates(message);
+    // A pending IME composition must never postpone a revocation.
+    for (const [editor, update] of updatesByEditor(this.#editors, now)) {
+      if (update.kind === "editorClosed") editor.close(update.reason);
+      else if (update.kind === "presence") editor.presence(update);
+    }
+    if (!later.size || !this.#checkDeliveryCapacity(bytes, true)) return;
+    this.#enqueue(
+      async () => {
+        for (const [editor, update] of updatesByEditor(this.#editors, later)) {
+          if (update.kind === "editorClosed") editor.close(update.reason);
+          else if (update.kind !== "presence") await editor.receive(update);
+        }
+      },
+      "editors",
+      bytes,
+    );
+  }
+
+  /** Opens the streams again, but not those the core has yet to place. */
+  #connectEditors(): void {
+    for (const bound of this.#editors) {
+      if (bound.place) this.#connectEditor(bound, bound.place);
+    }
+  }
+
+  #submitEdit(edit: TextEdit, place: PaintedPlace): string {
+    const { subId, space, instance, planHash } = place;
+    const event: EventMessage = {
+      kind: "event",
+      clientEventId: crypto.getRandomValues(new Uint8Array(32)).toHex(),
+      instance,
+      space,
+      planHash,
+      handler: textHandler,
+      createdAtMs: this.#clock.now(),
+      arguments: encodeTextEdit(edit),
+      dependencies: [],
+      sessionValues: new Uint8Array(),
+    };
+    this.#pending.add(
+      subId,
+      event,
+      undefined,
+      this.#subscriptions.get(subId)?.positions?.generation ?? 0n,
+    );
+    this.#options.onTextEdit?.(event);
+    this.#options.onInvocation?.(event.clientEventId, event.createdAtMs);
+    this.#flushEvents();
+    return event.clientEventId;
   }
 
   #connectionChanged(connected: boolean, reason?: "positionReset"): void {
@@ -1495,12 +1784,18 @@ export class RowClientHost {
           );
         },
         (sub, peers) => {
-          for (const editor of this.#editors) editor.carets(sub, peers);
+          for (const bound of this.#editors) {
+            if (bound.place?.subId === sub && this.#inView(bound)) {
+              bound.editor.carets(peers);
+            }
+          }
         },
       );
     }
     this.#restoringConnection = connected;
     this.#lastSeq = 0n;
+    for (const sub of this.#subscriptions.values()) sub.delivered = undefined;
+    this.#markShown();
     this.#activations.clear();
     this.#renderer.pendingDisplays.clear();
     this.#recoveryEpoch++;
@@ -1518,7 +1813,7 @@ export class RowClientHost {
     }
     this.#awaitingRecoveryAnchor = this.#recoveringSubs.size > 0;
     if (!connected) {
-      for (const editor of this.#editors) editor.disconnect();
+      for (const { editor } of this.#editors) editor.disconnect();
       this.#cancelSources("Row session disconnected", true);
       this.#pending.disconnect([
         this.#deliveringOutcomes,
@@ -1536,26 +1831,17 @@ export class RowClientHost {
         this.#enqueue(() => {
           // An in-flight First can establish the session after disconnect.
           if (!this.#subscriptions.size && !this.#sessionId) return;
-          const control = new FrameWriter();
-          control.messageKind(0x47);
-          return this.#enter(
-            "deliver",
-            () => core.deliver(control.finish()),
-            (payload) => {
-              for (const sub of this.#subscriptions.values()) {
-                // The last session may have ended before it corrected a view.
-                sub.sessionValues &&= new Uint8Array();
-              }
-              if (!payload.length) return;
-              const read = new FrameReader(payload, "payload");
-              read.list(() => {
-                const sub = this.#subscriptions.get(read.u32());
-                const values = read.blob().slice();
-                if (sub) sub.sessionValues = values;
-              });
-              read.end();
-            },
-          );
+          return this.#askForValues(undefined, (values) => {
+            for (const [subId, sub] of this.#subscriptions) {
+              // The last session may have ended before it corrected a view.
+              const tab = values.get(subId);
+              // A refusal at a limit left no view to ask on this connection.
+              if (!tab && !sub.confirmedWindow && sub.sessionValues) continue;
+              sub.sessionValues = tab?.values ??
+                (sub.sessionValues && new Uint8Array());
+              sub.provenance = tab?.provenance;
+            }
+          });
         });
       }
       this.#recoverJournal();
@@ -1564,11 +1850,46 @@ export class RowClientHost {
       for (const sub of this.#subscriptions.values()) {
         this.#request(sub, "subscribe");
       }
-      for (const editor of this.#editors) editor.connect();
+      this.#connectEditors();
       this.#recoverPending();
       this.#restoringConnection = false;
       return this.#resumeAfterBaseline(this.#recoveryEpoch);
     }, true);
+  }
+
+  /**
+   * Helper for subscribing again, which asks the core for the values that the
+   * tab gave to its own fields. Without a view, the session has ended.
+   */
+  #askForValues(
+    subId: number | undefined,
+    accept: (
+      values: ReadonlyMap<number, { values: Bytes; provenance: Bytes }>,
+    ) => void,
+  ) {
+    const body = new FrameWriter("payload");
+    if (subId !== undefined) body.u32(subId);
+    const control = new FrameWriter();
+    control.u8(0x47);
+    control.blob(body.finish());
+    return this.#enter(
+      "deliver",
+      () => this.#options.core.deliver(control.finish()),
+      (payload) => {
+        const values = new Map<number, { values: Bytes; provenance: Bytes }>();
+        if (payload.length) {
+          const read = new FrameReader(payload, "payload");
+          read.list(() =>
+            values.set(read.u32(), {
+              values: read.blob().slice(),
+              provenance: read.blob().slice(),
+            })
+          );
+          read.end();
+        }
+        accept(values);
+      },
+    );
   }
 
   #recoverPending() {
@@ -1781,26 +2102,12 @@ export class RowClientHost {
       this.#sourceReply(message);
       return;
     }
-    if (message.kind === "presence" || message.kind === "editorClosed") {
-      // A pending IME composition must never postpone a revocation.
-      for (const editor of this.#editors) {
-        if (!editor.matches(message)) continue;
-        if (message.kind === "editorClosed") editor.close();
-        else editor.presence(message);
-      }
-      return;
-    }
-    if (message.kind === "snapshot" || message.kind === "edit") {
-      if (!this.#checkDeliveryCapacity(deliveryBytes)) return;
-      this.#enqueue(
-        async () => {
-          for (const editor of this.#editors) {
-            if (editor.matches(message)) await editor.receive(message);
-          }
-        },
-        true,
-        deliveryBytes,
-      );
+    if (
+      message.kind === "snapshot" || message.kind === "edit" ||
+      message.kind === "presence" || message.kind === "editorClosed" ||
+      message.kind === "editors"
+    ) {
+      this.#receiveEditors(message, deliveryBytes);
       return;
     }
     // A signing lookup can advance the socket while the core is painting.
@@ -1858,12 +2165,26 @@ export class RowClientHost {
     if (message.kind === "frame") {
       for (const end of message.refusals ?? []) {
         const sub = this.#subscriptions.get(end.subId);
+        if (sub?.opened === end.requestId) {
+          // The pattern can have a new version, whose view the server gives to
+          // a new subscription. It refuses that one if the person has lost
+          // access, or if the instance is gone.
+          this.#request(sub, "subscribe");
+          continue;
+        }
         if (!sub || sub.request && sub.request.requestId !== end.requestId) {
           continue;
         }
         this.#journalUnsent();
-        this.unmount(end.subId);
-        this.#options.onSubscriptionRefused?.(end.subId, "subscribe");
+        if (!this.#parts.refused(end.subId, end.code)) {
+          this.unmount(end.subId);
+          this.#options.onSubscriptionRefused?.(
+            end.subId,
+            "subscribe",
+            undefined,
+            end.code,
+          );
+        }
       }
       for (const delta of message.deltas) {
         if (this.#catchUp(delta) && this.#recoveringSubs.has(delta.subId)) {
@@ -1881,7 +2202,9 @@ export class RowClientHost {
     // Only the complete frame on the negotiated connection can opt in.
     const mountReuse = message.kind === "frame" && bytes[5] === 5 &&
       message.deltas.length === 1 &&
-      this.#options.transport.welcome?.offers?.includes("mount-reuse") === true;
+      (this.#options.mountReuse === true ||
+        this.#options.transport.welcome?.offers?.includes("mount-reuse") ===
+          true);
     const isolated = message.kind === "frame" &&
       this.#options.core.deliverAndTick !== undefined &&
       !this.#running && !this.#queue.length && !this.#recoveringSubs.size &&
@@ -1890,6 +2213,35 @@ export class RowClientHost {
     this.#enqueue(
       () => {
         if (response && !this.#matchesRequest(response)) return;
+        // An embedded page owns its notice and teardown.
+        if (response?.kind === "refusal" && response.reason === "refused") {
+          const sub = this.#subscriptions.get(response.subId);
+          if (sub?.view.page !== undefined) {
+            if (sub.request?.kind === "window") {
+              this.#refusal(response);
+            } else if (response.code === "budget") {
+              // Remove the drawing locally. The server keeps the subscription
+              // number and tells this part when it can ask again.
+              const { core, codec } = this.#options;
+              const { subId, bound } = response;
+              this.#refusal(response);
+              return this.#enter(
+                "unsubscribe",
+                () => core.unsubscribe({ kind: "subscription", subId }),
+                (payload) => {
+                  this.#apply(codec.decodeChanges(payload));
+                  this.#parts.destination(subId);
+                  this.#parts.windowNotice(subId, viewRefusalMessage(bound));
+                  this.#dirty = true;
+                  return this.#resumeAfterBaseline(epoch);
+                },
+              );
+            } else {
+              this.#parts.refused(response.subId, response.code);
+            }
+            return;
+          }
+        }
         if (
           live && (!this.#subscriptions.has(message.subId) ||
             this.#recoveringSubs.has(message.subId))
@@ -1907,6 +2259,9 @@ export class RowClientHost {
             this.#deferFrame(deferred, deliveryBytes, journaled, mountReuse);
           }
         }
+        const opening = delivery.kind === "first" && !live &&
+          this.#subscriptions.get(delivery.subId)?.opened === undefined &&
+          !this.#recoveringSubs.size && !this.#deferredFrames.size;
         return this.#deliver(
           delivery,
           epoch,
@@ -1915,7 +2270,7 @@ export class RowClientHost {
               response ||
               delivery.kind === "frame" &&
                 delivery.deltas.some((delta) => delta.requestId !== undefined)
-            ) return this.#resumeAfterBaseline(epoch);
+            ) return this.#resumeAfterBaseline(epoch, opening);
             this.#flushEvents();
             this.#requestPaint();
           },
@@ -2079,9 +2434,15 @@ export class RowClientHost {
       }
     }
     const fragment = codec.encodeDelivery(passed, ordinal, mode);
-    if (drawn) {
+    if (drawn && delivery.kind === "first") {
+      // A press can precede the worker's reply for the page already on screen.
+      if (epoch === this.#recoveryEpoch) {
+        const seq = this.#renderSequences.get(delivery.rows) ?? delivery.seq;
+        this.#shown = new Map(this.#shown).set(delivery.subId, seq);
+      }
       this.#apply(drawn);
       this.#drawing = {
+        subId: delivery.subId,
         replaced: false,
         checks: [],
       };
@@ -2112,11 +2473,11 @@ export class RowClientHost {
       accept(payload);
       this.#dirty = true;
       return done?.();
-    });
+    }, delivery.kind === "first" ? { baseline: delivery.subId } : undefined);
   }
 
   /** Releases a space's deferred frames before scheduling paint or replay. */
-  #resumeAfterBaseline(epoch: number): void | Promise<void> {
+  #resumeAfterBaseline(epoch: number, opening = false): void | Promise<void> {
     if (this.#closing || epoch !== this.#recoveryEpoch) return;
     for (const frame of this.#deferredFrames) {
       const { ready, deferred } = this.#partitionFrame(
@@ -2145,6 +2506,20 @@ export class RowClientHost {
       if (this.#closing || epoch !== this.#recoveryEpoch) return;
     }
     this.#flushEvents();
+    // A worker tick takes another round trip. Start it as soon as the
+    // opening replies have drained so the browser can observe the page's
+    // parts on the next frame. A slow part never holds up its siblings.
+    if (
+      opening && this.#options.core.deliverAndTick && !this.#queue.length &&
+      !this.#tickQueued && !this.#closing
+    ) {
+      for (const sub of this.#subscriptions.values()) {
+        if (sub.view.page !== undefined && sub.opened === undefined) {
+          return this.#requestPaint();
+        }
+      }
+      return this.#tick();
+    }
     this.#requestPaint();
   }
 
@@ -2170,9 +2545,12 @@ export class RowClientHost {
   }
 
   /** Closes the session if queued and deferred frames exceed the backlog limit. */
-  #checkDeliveryCapacity(deliveryBytes: number): boolean {
+  #checkDeliveryCapacity(deliveryBytes: number, editors = false): boolean {
+    // A page can open more text streams than the limit on view deliveries.
+    const count = this.#queue.length - this.#queuedEditors +
+      this.#deferredFrames.size;
     if (
-      this.#queue.length + this.#deferredFrames.size < maxQueuedDeliveries &&
+      (editors || count < maxQueuedDeliveries) &&
       this.#queuedDeliveryBytes + this.#deferredDeliveryBytes + deliveryBytes <=
         this.#maxQueuedDeliveryBytes
     ) return true;
@@ -2212,7 +2590,7 @@ export class RowClientHost {
       for (const sub of this.#subscriptions.values()) {
         this.#request(sub, "subscribe");
       }
-      for (const editor of this.#editors) editor.connect();
+      this.#connectEditors();
       this.#recoverPending();
       this.#restoringConnection = false;
       this.#flushEvents();
@@ -2249,13 +2627,21 @@ export class RowClientHost {
       return !job.connectionScoped;
     });
     this.#queuedDeliveryBytes = 0;
+    this.#queuedEditors = 0;
     this.#cancelEventRetry?.();
     this.#cancelEventRetry = undefined;
   }
 
   #applyDelivery(message: ViewMessage, epoch: number, live: boolean): void {
     const transport = this.#options.transport;
-    const render = (projection: Bytes, previous?: ReviewLabels) => {
+    const sequence = (projection: Bytes) =>
+      this.#renderSequences.get(projection) ?? message.seq;
+    let mounts: ReturnType<typeof reviewMounts> | undefined;
+    const render = (
+      subId: number,
+      projection: Bytes,
+      previous?: ReviewLabels,
+    ) => {
       if (
         !transport.welcome?.interaction ||
         (message.kind !== "frame" && message.kind !== "first")
@@ -2263,13 +2649,16 @@ export class RowClientHost {
       const labels = previous ?? new ReviewLabels();
       try {
         labels.apply(projection, message.kind === "frame");
+        mounts ??= reviewMounts(message);
+        const parts = mounts.get(subId);
+        if (parts) labels.mount(parts);
       } catch (error) {
         // Prediction payloads without a confirmed row projection cannot authorize a review.
         if (error instanceof TypeError || error instanceof RangeError) return;
         throw error;
       }
       return {
-        seq: this.#renderSequences.get(projection) ?? message.seq,
+        seq: sequence(projection),
         labels,
       };
     };
@@ -2285,11 +2674,26 @@ export class RowClientHost {
         const sub = this.#subscriptions.get(message.subId);
         if (sub) {
           sub.policyEpoch = epoch;
-          sub.render = render(message.rows);
+          sub.render = render(message.subId, message.rows);
+          if (epoch === this.#recoveryEpoch) {
+            sub.delivered = sequence(message.rows);
+          }
           for (const check of this.#drawing?.checks ?? []) check();
           this.#renderer.validateReviewPresses();
           sub.positions = message.positions;
-          sub.heldPlanHashes = this.#heldPlanHashes;
+          // Only this subscription pins its executable through a reconnect.
+          // Other views can disappear while a request is on the wire.
+          if (message.identifiers.length) {
+            const ids = new FrameReader(message.identifiers, "payload");
+            ids.identifier();
+            ids.text();
+            ids.identifier();
+            ids.identifier();
+            sub.heldPlanHashes = [ids.bytes(32).toHex()];
+            if (sub.view.page) {
+              sub.selected = { subId: message.subId, view: ids.u32() };
+            }
+          } else sub.heldPlanHashes = this.#heldPlanHashes;
           sub.includeChanges = false;
           if (
             !live && epoch === this.#recoveryEpoch &&
@@ -2313,7 +2717,10 @@ export class RowClientHost {
               sub.policyEpoch = epoch;
             }
           }
-          sub.render = render(delta.delta, sub.render?.labels);
+          sub.render = render(delta.subId, delta.delta, sub.render?.labels);
+          if (epoch === this.#recoveryEpoch) {
+            sub.delivered = sequence(delta.delta);
+          }
           this.#renderer.validateReviewPresses();
           sub.positions = delta.positions;
           if (
@@ -2334,6 +2741,7 @@ export class RowClientHost {
           }
           if (outcome.kind !== "committed") continue;
           const { clientEventId: id, positions } = outcome;
+          if (outcome.notKept) this.#renderer.pendingEdits.notKept(id);
           this.#renderer.sentTexts.forget(id);
           const sub = this.#subscriptions.get(
             this.#pending.subscriptionOf(id) ?? 0,
@@ -2354,10 +2762,11 @@ export class RowClientHost {
         this.#reloadPlans(reloads);
         for (const reply of message.outcomes) {
           if (this.#pressed?.id === reply.clientEventId) {
-            // A committed press did what the person asked for. A refusal has a
-            // message of its own.
+            // A committed press did what the person asked for. A refusal
+            // or a server fault has a message of its own.
             this.#pressed.told = reply.kind === "committed" ||
-              reply.kind === "refused" || reply.kind === "rejected";
+              reply.kind === "refused" || reply.kind === "rejected" ||
+              reply.kind === "fault";
           }
           const origin = this.#activations.get(reply.clientEventId);
           this.#activations.delete(reply.clientEventId);
@@ -2383,7 +2792,7 @@ export class RowClientHost {
                 : { kind: "fault" },
             );
           }
-          for (const editor of this.#editors) editor.settle(reply);
+          for (const { editor } of this.#editors) editor.settle(reply);
           this.#options.onOutcome?.(reply);
         }
         break;
@@ -2416,6 +2825,7 @@ export class RowClientHost {
   #finishBaseline(sub: Subscription): void {
     this.#options.renderer?.guests?.resume();
     sub.sessionValues = undefined;
+    sub.provenance = undefined;
     const subId = sub.view.subId;
     for (const [space, waiting] of this.#reloadingSpaces) {
       if (waiting.delete(subId) && waiting.size === 0) {
@@ -2554,7 +2964,10 @@ export class RowClientHost {
       ? sub.retryAt
       : undefined);
     this.#cancelRequest(sub);
-    if (kind === "subscribe") sub.opened = undefined;
+    if (kind === "subscribe") {
+      sub.opened = undefined;
+      sub.refusal = undefined;
+    }
     if (!this.#connected) {
       this.#setLoading(sub, true);
       return;
@@ -2572,8 +2985,11 @@ export class RowClientHost {
         // Changes alone would leave them there.
         positions: sub.sessionValues ? undefined : positions,
         includeChanges: sub.includeChanges,
-        heldPlanHashes: sub.heldPlanHashes ?? this.#heldPlanHashes,
+        heldPlanHashes: sub.heldPlanHashes ??
+          (sub.view.page ? [] : this.#heldPlanHashes),
         sessionValues: sub.sessionValues,
+        // Values that the core did not return have none.
+        provenance: sub.sessionValues?.length ? sub.provenance : undefined,
       }
       : { kind, requestId, subId, window };
     sub.request = request;
@@ -2582,8 +2998,47 @@ export class RowClientHost {
     if (retryAt !== undefined && retryAt > this.#clock.now()) {
       this.#scheduleRequestRetry(sub, request, retryAt);
     } else {
-      this.#send(request);
+      this.#sendRequest(sub, request);
     }
+  }
+
+  /**
+   * Helper for sending requests. A view that subscribes again on the same
+   * connection brings the values that the tab gave to its fields until now,
+   * because the views of a new version start without them.
+   */
+  #sendRequest(sub: Subscription, request: Request): void {
+    const { subId } = sub.view;
+    if (
+      request.kind !== "subscribe" ||
+      // After a limit the view is gone. The last subscribe carries the
+      // values it could send before the refusal.
+      !sub.confirmedWindow ||
+      !request.positions && !request.sessionValues ||
+      this.#restoringConnection || this.#recoveringSubs.has(subId)
+    ) {
+      this.#send(request);
+      return;
+    }
+    this.#enqueue(() => {
+      if (sub.request !== request) return;
+      return this.#askForValues(subId, (values) => {
+        if (sub.request !== request) return;
+        // The last request may have named values that a press has sent since.
+        const tab = values.get(subId);
+        const sessionValues = tab?.values ??
+          (request.sessionValues && new Uint8Array());
+        if (sessionValues) {
+          sub.request = {
+            ...request,
+            positions: undefined,
+            sessionValues,
+            provenance: sessionValues.length ? tab?.provenance : undefined,
+          };
+        }
+        this.#send(sub.request);
+      });
+    });
   }
 
   #refusal(message: RefusalMessage): void {
@@ -2598,20 +3053,43 @@ export class RowClientHost {
     if (!sub || !request || request.requestId !== message.requestId) return;
     if (message.reason === "refused") {
       this.#cancelRequest(sub);
+      const bound = message.code === "budget" ? message.bound : undefined;
+      const text = viewRefusalMessage(bound, message.code);
       if (request.kind === "subscribe") {
+        // The core has removed the view. If the server named a limit, it sends
+        // `busy` for this request when the data may be within it again
+        // (CLIENT-25), and the next `first` draws the view anew.
+        sub.refusal = text;
+        if (bound) sub.opened = request.requestId;
+        this.#presence?.remove(message.subId);
+        sub.positions = undefined;
+        sub.heldPlanHashes = undefined;
         sub.confirmedWindow = undefined;
         this.#journalUnsent();
         this.#pending.retire(message.subId);
         this.#renderer.sentTexts.retire(message.subId);
         this.#clearInactiveDisplays();
         this.#finishBaseline(sub);
+        if (bound) {
+          sub.sessionValues = request.sessionValues;
+          sub.provenance = request.provenance;
+        }
       }
       this.#setLoading(sub, false);
-      this.#options.onSubscriptionRefused?.(
-        message.subId,
-        request.kind,
-        message.code === "budget" ? message.bound : undefined,
-      );
+      if (request.kind === "subscribe" && sub.view.page !== undefined) return;
+      if (
+        request.kind !== "window" || !this.#parts.windowNotice(
+          message.subId,
+          message.code ? text : "Could not show the requested rows.",
+        )
+      ) {
+        this.#options.onSubscriptionRefused?.(
+          message.subId,
+          request.kind,
+          bound,
+          message.code,
+        );
+      }
       if (request.kind === "window" && request.window !== sub.window) {
         this.#syncWindow(sub);
       }
@@ -2632,7 +3110,7 @@ export class RowClientHost {
       sub.cancelRetry = undefined;
       if (sub.request !== request || !this.#connected || this.#closing) return;
       sub.retryAt = undefined;
-      this.#send(request);
+      this.#sendRequest(sub, request);
     });
   }
 
@@ -2651,6 +3129,7 @@ export class RowClientHost {
   }
 
   #completeRequest(sub: Subscription): void {
+    this.#parts.windowNotice(sub.view.subId);
     sub.confirmedWindow = sub.request?.window;
     if (sub.request?.kind === "subscribe") sub.opened = sub.request.requestId;
     this.#cancelRequest(sub);
@@ -2765,7 +3244,17 @@ export class RowClientHost {
       this.#apply({ ...batch, changes: batch.changes.slice(1) });
       this.#options.onRedrawn?.();
     } else this.#apply(batch);
+    this.#markShown();
     this.#options.onTick?.(batch.changes.length);
+  }
+
+  /** Records that the page shows all that the core has. */
+  #markShown(): void {
+    const shown = new Map<number, bigint>();
+    for (const [subId, { delivered }] of this.#subscriptions) {
+      if (delivered !== undefined) shown.set(subId, delivered);
+    }
+    this.#shown = shown;
   }
 
   #apply(batch: RenderBatch, gesture?: RenderEvent): void {
@@ -2785,6 +3274,7 @@ export class RowClientHost {
     }
     const issues = this.#renderer.apply(batch.changes, gesture);
     if (issues.length) this.#options.onRenderIssues?.(issues);
+    this.#placeEditors();
   }
 
   #clearInactiveDisplays(): void {
@@ -2808,7 +3298,7 @@ export class RowClientHost {
     entry: CoreEntry,
     call: () => CoreReply,
     accept: (payload: Bytes) => void | Promise<void>,
-    mode?: "preview",
+    mode?: "preview" | { baseline: number },
   ): void | Promise<void> {
     this.#options.entryCounter.count(entry);
     const result = call();
@@ -2821,6 +3311,11 @@ export class RowClientHost {
         // A preview is optional. Only the confirmed submission can fail
         // the session when the core cannot encode the invocation.
         if (mode === "preview") return;
+        // A refused baseline did not advance the core's delivery number.
+        if (
+          mode && error instanceof Error && error.cause === "limit_exceeded" &&
+          this.#parts.refused(mode.baseline, "budget", error.message)
+        ) return;
         throw error;
       }
       return accept(payload);
@@ -2831,7 +3326,7 @@ export class RowClientHost {
 
   #enqueue(
     run: Job["run"],
-    connectionScoped = false,
+    connectionScoped: Job["connectionScoped"] = false,
     deliveryBytes = 0,
     recoveryFrame?: RecoveryFrame,
     isolated = false,
@@ -2839,6 +3334,7 @@ export class RowClientHost {
     if (this.#closing) return;
     this.#cancelSettlement?.();
     this.#cancelSettlement = undefined;
+    if (connectionScoped === "editors") this.#queuedEditors++;
     this.#queuedDeliveryBytes += deliveryBytes;
     this.#queue.push({ run, connectionScoped, deliveryBytes, recoveryFrame });
     if (this.#running) return;
@@ -2860,6 +3356,7 @@ export class RowClientHost {
     this.#running = true;
     let job: Job | undefined;
     while ((job = this.#queue.shift()) !== undefined) {
+      if (job.connectionScoped === "editors") this.#queuedEditors--;
       this.#queuedDeliveryBytes -= job.deliveryBytes;
       try {
         this.#turn++;
@@ -2928,7 +3425,7 @@ export class RowClientHost {
       if (!this.#connected || sub.loading) return;
       if (!sub.confirmedWindow) {
         this.#settlement = undefined;
-        wait.reject(new Error("Row subscription refused"));
+        wait.reject(new Error(sub.refusal ?? viewRefusalMessage()));
         return;
       }
     }

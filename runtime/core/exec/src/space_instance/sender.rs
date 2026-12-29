@@ -8,20 +8,63 @@ use std::{
     },
 };
 
+use commonfabric_core_ir::plan::{ExecutablePlan, FieldUse, HandlerId, Scope};
 use commonfabric_core_kernel::{Atom, Clearance, FactoredLabel};
 use commonfabric_core_store::schema::outcome::ReasonClass;
 
 use super::{PrincipalId, Role, SpaceInstance};
 
+/// Returns the role declared by the author for the handler.
+pub fn declared_role(plan: &ExecutablePlan, handler: HandlerId) -> Option<Role> {
+    if plan.interface.owner_handlers.contains(&handler) {
+        Some(Role::Owner)
+    } else if plan.interface.sender_handlers.contains(&handler) {
+        Some(Role::Sender)
+    } else {
+        None
+    }
+}
+
+/// Returns the role needed to store one write. A handler's declaration
+/// authorizes its writes in place of the default for their scope (SHARE-22).
+pub fn needed_role(scope: Scope, declared: Option<Role>) -> Option<Role> {
+    match scope {
+        Scope::PerSession => None,
+        Scope::PerUser => Some(declared.unwrap_or(Role::Reader)),
+        Scope::PerSpace => Some(declared.unwrap_or(Role::Writer)),
+    }
+}
+
+/// Returns the scope of a write, including an override on a shared row.
+pub fn write_scope(plan: &ExecutablePlan, change: &crate::runtime::Change) -> Option<Scope> {
+    use crate::runtime::Change;
+    match change {
+        Change::Set(key, field, _) => {
+            let column = FieldUse {
+                relation: key.relation,
+                field: *field,
+            };
+            Some(
+                plan.interface
+                    .field_scopes
+                    .get(&column)
+                    .copied()
+                    .unwrap_or(plan.relations[&key.relation].scope),
+            )
+        }
+        Change::Create(key, _) | Change::Remove(key) | Change::MoveAfter(key, _) => {
+            Some(plan.relations[&key.relation].scope)
+        }
+        Change::CreateInstance { .. } | Change::Collection(_) => Some(Scope::PerSpace),
+        Change::Send(..) | Change::SendMember(..) | Change::SendVerb(..) | Change::Enqueue(..) => {
+            None
+        }
+    }
+}
+
 /// Filters both the described interface and the verbs admitted for execution.
-pub fn admit_sender_verb(
-    role: Role,
-    verb_declared_role: Option<Role>,
-    sender_role_enabled: bool,
-) -> bool {
-    // RULING-PENDING(SHARE-14)
-    (role != Role::Sender || sender_role_enabled)
-        && role >= verb_declared_role.unwrap_or(Role::Writer)
+pub fn admit_sender_verb(role: Role, verb_declared_role: Option<Role>) -> bool {
+    role >= verb_declared_role.unwrap_or(Role::Reader)
 }
 
 /// Authenticated user name and current kernel clearance for a delivery.
@@ -47,29 +90,11 @@ pub fn may_read_outcome(actor: PrincipalId, origin: PrincipalId) -> bool {
     actor == origin
 }
 
-/// Requires a current owner with clearance for the complete proposed label.
-pub fn check_sender_write_owner_readable(
-    role: Role,
-    write_label: &FactoredLabel,
-    space_owners: impl IntoIterator<Item = PrincipalId>,
-    mut evaluator: impl FnMut(PrincipalId, &FactoredLabel) -> bool,
-) -> Result<(), ReasonClass> {
-    // RULING-PENDING(SHARE-16)
-    if role == Role::Sender
-        && !space_owners
-            .into_iter()
-            .any(|owner| evaluator(owner, write_label))
-    {
-        return Err(ReasonClass::Policy);
-    }
-    Ok(())
-}
-
 impl SpaceInstance {
     /// Checks admission against the actor's effective role at this position.
     pub fn admits_verb(&self, actor: PrincipalId, declared: Option<Role>) -> bool {
         self.role(actor)
-            .is_some_and(|role| admit_sender_verb(role, declared, self.sender_role_enabled))
+            .is_some_and(|role| admit_sender_verb(role, declared))
     }
 
     /// Applies the same unreadable-row refusal to a missing row, an unnamed
@@ -88,21 +113,16 @@ impl SpaceInstance {
         }
     }
 
-    /// Rechecks the verb and every write against the live relation at commit.
-    pub fn check_sender_commit<'a>(
+    /// Rechecks the verb against the current membership at commit.
+    pub fn check_sender_commit(
         &self,
         actor: PrincipalId,
         declared: Option<Role>,
-        writes: impl IntoIterator<Item = &'a FactoredLabel>,
-        mut evaluator: impl FnMut(PrincipalId, &FactoredLabel) -> bool,
     ) -> Result<(), ReasonClass> {
         let role = self.require_role(actor)?;
-        if !admit_sender_verb(role, declared, self.sender_role_enabled) {
-            let required = declared.unwrap_or(Role::Writer);
+        if !admit_sender_verb(role, declared) {
+            let required = declared.unwrap_or(Role::Reader);
             return Err(ReasonClass::missing_role(Some(role), required));
-        }
-        for label in writes {
-            check_sender_write_owner_readable(role, label, self.owners(), &mut evaluator)?;
         }
         Ok(())
     }

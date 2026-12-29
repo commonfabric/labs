@@ -57,7 +57,9 @@ across viewers is in
   the read's row mode (LABEL-40, VIEW-82), and an aggregate over the rows
   is typed as LABEL-91 says. The outcome carries the confidentiality of
   the value tested, and where it decides which rows appear it goes to
-  their existence (LABEL-36). Nothing gains integrity by being read. This
+  their existence (LABEL-36). Nothing gains integrity by being read. An
+  input that its page leaves out has no value to test. It reads as the
+  default that the reader declares, which carries no integrity. This
   requirement is proposed, and is a row of
   [Rulings needed](#rulings-needed).
 - **LABEL-93.** A handler that requires integrity of an input is not run
@@ -103,9 +105,10 @@ across viewers is in
   another space or server is given the receiver's identifiers through the
   dictionary, field by field, so per-field integrity and provenance survive
   the crossing.
-- **LABEL-8.** The ceiling of a sink is a property of the sink and is
-  checked at the boundary. It is not interned as a class, because classes
-  would otherwise multiply with every combination of viewers.
+- **LABEL-8.** What may go to a sink is checked at the boundary, from the
+  recipient of the sink and the access of the person who asks (EFFECT-2). It is
+  not interned as a class, because classes would otherwise multiply with every
+  combination of viewers.
 - **LABEL-61.** A dictionary entry is immutable. Interning an atom or a
   record whose attributes differ from the stored entry's is a fault, and no
   caller obtains a view of an entry that it can change.
@@ -327,8 +330,7 @@ Checks run in four places:
   does attest that a row represents the principal. What the delegate writes
   to a field that declares authorship carries
   `AuthoredFor { principal, delegate }` (§4.9.6), minted by the server from
-  the authenticated delegation, where the deployment sets
-  `record_delegate_authors`. Without the setting it carries no authorship. The atom states that the
+  the authenticated delegation. The atom states that the
   delegate wrote the value in a session that acts for the principal. It does
   not state that the principal asked for the value or saw it. It belongs to
   one value, as `AuthoredBy` does: a computed or replaced value does not
@@ -507,6 +509,11 @@ fault and its code, the fuel a run used, a count of rows read or withheld, a
 timing the engine reports, and an audit record.
 
 - **LABEL-32.** Every observation carries the label of what it depends on.
+  When an argument names an instance of the same space, the server joins
+  the label of its existence to the reference before running the event.
+  A handler can keep the reference only where that label allows it. A sender
+  who may not know of the instance gets the refusal for one that does not
+  exist.
 - **LABEL-33.** A caller who may not read that label receives one uniform
   refusal in the observation's place. The refusal is the same whether the
   cause was a result, a fault, or an assertion.
@@ -522,56 +529,24 @@ timing the engine reports, and an audit record.
   Any other caller receives the uniform refusal of LABEL-33, with no site.
   The record holds positions in the plan and label identifiers, and never a
   value of a row.
-- **LABEL-96.** A plan's bundle, its source record, and its debug section
-  are readable by a session that may receive the plan: a session with an
-  open subscription whose `first` or `frame` messages carry the plan, or
-  would carry it to a client that lacked it (CLIENT-57). A `source`
-  request from any other session gets the uniform refusal of LABEL-33,
-  whether or not the space holds the plan. The core decides this, as it
-  decides a read. A bundle has no label of its own. It gives its plan no
-  integrity, and no trust statement names it alone: trust in a plan is a
-  statement over the plan's hash (PLAN-59), which can name the bundle
-  beside it (LABEL-126).
-- **LABEL-97.** A _succession statement_ is a statement, signed by a
-  principal, that one plan succeeds another in one lineage, each named by
-  its hash. Wherever a decision asks whether a plan is the plan that a
-  statement names by hash, as an endorsement does (CLIENT-70), as a trust
-  statement does (PLAN-59), and as any requirement that names a plan
-  does, the kernel also accepts a plan that a chain of succession
-  statements links to the named plan. Each statement of the chain is
-  signed by the issuer of the statement that names the plan, or by a
-  principal that statement names as allowed to state successions for it.
-  A chain with a link that is missing, that anyone else signed, or that
-  joins plans of two lineages by anything but a replacement map links
-  nothing. Revoking the statement that
-  names the plan ends it for every successor. Nothing that a server or a
-  compiler records is a succession statement: the succession of LIFE-62
-  says which plan replaced which, and a principal signs a statement from
-  it. A release statement
-  ([FOLLOW-3](25-releases-and-following.md#publishing)) is a succession
-  statement from the plan of the release before to its own, signed by its
-  publisher. Beside the principals a statement names, the publisher that a
-  follow names states successions for the statements that an owner of the
-  following space issued in that space, for the releases installed while
-  that follow holds
-  ([FOLLOW-37](25-releases-and-following.md#what-carries-to-a-successor)).
-  It states them for no other principal's statements. A deprecation that
-  holds a replacement map
-  ([FOLLOW-56](25-releases-and-following.md#a-pattern-replaced-by-another))
-  is a succession statement from the plan of the deprecated lineage's
-  newest release to the plan of the replacement's release that it names,
-  with the same limits, and it is the one statement that joins two
-  lineages. This requirement is proposed, and it is a relaxation behind
-  the setting `successor_trust`. A plan that a server compiled again from
-  the same bundle needs no succession statement (LABEL-126).
+- **LABEL-96.** A reader or writer in their own unrestricted session may
+  read the source of a version that runs on an instance they can see in
+  the space (LIFE-15). An owner may also read an unused pattern (LIFE-72).
+  The server checks at each request, independently of subscriptions and of
+  the plans the client holds. The rule covers the bundle, lock, guest files,
+  source record and debug section, including linked declarations in the
+  bundle. An agent acting for a member, including an owner, cannot read
+  source. A revision has no recorded label, so a session with a read bound
+  cannot read it. A request outside this rule gets the uniform refusal of
+  LABEL-33, whether or not the space holds the plan. A bundle gives its plan
+  no integrity. A gesture on the template names the plan by hash (CLIENT-70).
 - **LABEL-126.** When a server compiles a bundle again under the
   conditions of LIFE-90, whoever asked for it, statements about the
   replaced plan also cover the new plan, and so on through later
   recompilations of that bundle (§8.15.12.1). This holds for a writer list
   that names a handler of the replaced plan, which then also names the
   same handler of the new one, for writer lists of other patterns, for
-  endorsements and trust statements, and for what a publisher signs about
-  a plan. A withdrawal or a hold of the old plan does not cover a plan
+  endorsements, and for what a publisher signs about a plan. A withdrawal or a hold of the old plan does not cover a plan
   that the publisher itself released. Revoking a statement ends it for
   every plan it covered. A statement about the new plan does not cover the
   replaced one. Where the new plan's own declarations require one of its
@@ -591,7 +566,7 @@ timing the engine reports, and an audit record.
 - **LABEL-89.** A verdict given at compile time is the kernel's answer over
   declared labels (CORE-99). A site whose decision depends on a row's
   label, a grant, the acting principal, the label of an argument, a time
-  such as an expiry, or the ceiling of a sink, or whose derivation is
+  such as an expiry, or the recipient of a sink, or whose derivation is
   `Dynamic`, is checked at commit, whatever the compiler reported.
 - **LABEL-98.** A wish adds nothing to a label and takes nothing from
   one. A value read through a wish carries the label of the export, and
@@ -831,6 +806,18 @@ none (D6).
   | The reference | Whoever passes it | What a write through this reference must carry, in addition. A reference passed for reading only states a requirement its recipient cannot meet. |
   | The input | The recipient's plan | What the supplier of a reference must carry before the recipient writes through it |
 
+  A handler can write to a collection that its instance got as an input. The
+  plan of the instance that owns the rows states the requirements of the field,
+  resolved with that instance's inputs and with the person who created it. The
+  handler that writes is one of the recipient's plan, so a write policy that
+  names a handler of the owner does not admit it (LABEL-103). A protected field
+  that the handler leaves out of a new row gets the default of the owner's plan
+  (LANG-120), so the recipient does not choose that value.
+
+  An instance that reads such a collection shows a row by the rules of its own
+  plan. Where the owner names the readers by a role, that plan has to name the
+  same people or some of them. Otherwise it would show the rows to people whom
+  the owner excludes, so the collection is not available there.
 - **LABEL-48.** Counting the supplier's integrity applies whether or not the
   recipient states a requirement on its input. It keeps code that is trusted
   to write from lending that trust to an untrusted supplier's choice of
@@ -855,7 +842,7 @@ none (D6).
   binding's action, surface and ordered integrity requirements must match
   that writer's contract. The event carries evidence that the server verified
   (CLIENT-66) for a reviewed binding of that handler, in a template of
-  the handler's plan admitted by the deployment policy (CLIENT-70). The
+  the handler's installed plan (CLIENT-70). The
   instance and the owning row in the evidence's record are the ones the
   event runs on (CLIENT-80).
   The commit consumes the evidence (CLIENT-69, LABEL-77), so one gesture
@@ -898,7 +885,7 @@ none (D6).
   line and is admitted for an authenticated principal. This covers a
   merge, an undo, a recovery, a migration, and a plan upgrade. A runtime
   update may loosen a declared label and acts for no principal, as far as
-  LIFE-90 says. A restored value is written as a fresh write. The check on
+  LIFE-90 says. A recovered value keeps its recorded evidence (CFC §8.12.10). The check on
   stored labels still applies when an update replaces writers under
   LABEL-103.
 
@@ -1013,11 +1000,11 @@ D13 limits input shaping to the input in LABEL-58 that wakes pattern code.
 | A merge, an undo, a recovery, or a change of schema widens or reverts declared policy, with no authorization | LABEL-51, LABEL-53, LABEL-86 | T-LABEL-19 | C-099, A-047, A-054 |
 | What is called a signature is a keyed hash that the verifier can produce, or a string nobody checks | LABEL-79 | T-LABEL-27 | C-102 |
 | Grants, revocations, consumed claims, and retired fields are held in process memory | LABEL-66 | T-LABEL-20 | C-103 |
-| A sink's ceiling is interned with data classes, so classes multiply with the set of viewers | LABEL-8 | T-LABEL-21 | A-019, A-145 |
+| What each viewer may send is interned with data classes, so classes multiply with the set of viewers | LABEL-8 | T-LABEL-21 | A-019, A-145 |
 | The ceiling that decides where a row is stored is copied onto the row as its declared label | LABEL-65 | T-LABEL-12 | A-008 |
 | Identifiers from one space's dictionary are compared with, or looked up in, another's | LABEL-7 | T-LABEL-8 | C-154, B-104, A-017 |
 | A label that packs expiry and per-row provenance into one identifier makes the dictionary grow with the rows | LABEL-1, LABEL-4 | T-LABEL-15 | A-041 |
-| An outbox entry is sent with no check of its label against the sink's ceiling | LABEL-8, and the outbox rules of [Effects and agents](10-effects-and-agents.md) | T-LABEL-21 | C-104 |
+| An outbox entry is sent without checking what its sender may send to the recipient | LABEL-8, and the outbox rules of [Effects and agents](10-effects-and-agents.md) | T-LABEL-21 | C-104 |
 | Nothing shapes or batches delivery, handlers read a millisecond clock, and a document claims timing bounds that no code implements | LABEL-54 to LABEL-60, LABEL-68, LABEL-87 | T-LABEL-16 | C-105, A-427 to A-430 |
 | A refusal says only that a write was refused, so its author cannot find the read that caused it, or it names the cause to a caller who may not read it | LABEL-88, LABEL-33 | T-LABEL-28 | B-172 |
 | An integrity floor is checked once for a write site, and a row whose values came from an unverified source passes with the rest | LABEL-22 | T-LABEL-9 | D-019 |
@@ -1124,10 +1111,10 @@ D13 limits input shaping to the input in LABEL-58 that wakes pattern code.
 - **T-LABEL-20. Policy state after a reopen.** A grant, a revocation, a
   consumed claim, a retired field, and a declared policy each give the same
   decision after the database is closed and reopened.
-- **T-LABEL-21. Many viewers.** With fifty viewers, each with its own sink,
-  the number of confidentiality classes in the dictionary does not grow
-  with the viewers, and the lookups of a commit check stay the same. An
-  outbox entry whose label does not flow to its sink's ceiling is not sent.
+- **T-LABEL-21. Many viewers.** With fifty viewers who send to one sink, the
+  number of confidentiality classes in the dictionary does not grow with the
+  viewers, and the lookups of a commit check stay the same. An outbox entry
+  that its person may not read is not sent.
 - **T-LABEL-22. Missing inputs.** A grant lookup with no resource, a check
   with no time, a comparison of declared labels with no baseline, a reader
   rule with no member set, and a floor check with no evidence context are
@@ -1178,25 +1165,16 @@ D13 limits input shaping to the input in LABEL-58 that wakes pattern code.
   refusal or the same absence in both, with no site. A viewer who may read
   it receives the site, and the debug section maps it to the lookup and the
   write. The record contains no value of any row.
-- **T-LABEL-31. Reading source.** A session with an open subscription to a
-  view of an instance fetches the bundle, the source record, and the debug
-  section of the instance's plan and of each plan its view applies. A
-  session of a principal who may read no view of any instance of the plan
-  gets the uniform refusal. Its refusal for a plan the space holds and its
-  refusal for a hash the space does not hold are equal in bytes, in
-  counts, and in fuel. After the first session's subscription ends, its
-  next `source` request is refused.
-- **T-LABEL-32. Trust across a succession.** With `successor_trust` off,
-  an action that needs an endorsed plan is refused after an upgrade to new
-  source until a statement names the new plan's hash. With it on, a
-  succession statement signed by the endorsement's issuer, and one signed
-  by a principal the endorsement names for successions, each make the
-  endorsement hold for the new plan, and a chain of two statements makes
-  it hold for the plan after that. A statement signed by any other
-  principal, a chain with a missing link, and a statement that joins plans
-  of two lineages make it hold for nothing. Revoking the endorsement ends
-  it for every successor, and the same decisions are made after the space
-  is closed and reopened.
+- **T-LABEL-31. Reading source.** A reader with a visible instance fetches
+  its source, lock, guest files and debug section before, during and after a
+  subscription. An owner also reads an unused pattern. A stranger, a removed
+  member, a reader's agent and a session with a read bound get the uniform
+  refusal. The refusal for a plan the space holds and the refusal for a hash
+  the space does not hold are equal in bytes, in counts and in fuel.
+- **T-LABEL-32. A gesture after a change of source.** The signed gesture
+  names the installed plan by hash (CLIENT-70). After an edit changes that
+  hash and the server restarts, a press for the earlier plan fails. A fresh
+  press on the same control in the new plan works.
 - **T-LABEL-34. An event no session sent.** A rule's firing and an
   upgrade under a follow each run as the principal their record names.
   With the record's principal changed in a copy of the store, the event's
@@ -1220,9 +1198,7 @@ D13 limits input shaping to the input in LABEL-58 that wakes pattern code.
   that pushes onto `notes` does not compile, and a plan edited to make
   that write is rejected by the verifier and refused at commit. With
   `WritePolicyAnyOf` over `addNote` and `removeNote`, evidence for one
-  does not admit the other's write. When the deployment requires
-  endorsement, it refuses a binding without explicit approval or an
-  endorsed plan. An upgrade that drops the policy is refused
+  does not admit the other's write. An upgrade that drops the policy is refused
   under LABEL-86.
 - **T-LABEL-39. A principal read from a label.** In two worlds that
   differ only in whom a confidential profile represents, a viewer who may
@@ -1324,8 +1300,7 @@ D13 limits input shaping to the input in LABEL-58 that wakes pattern code.
 - **T-LABEL-45. What a delegate writes.** A person's session and a session
   that acts for them each write the same words to a field that declares
   `authored-by` and a field that declares `authored-for`, and each uploads a
-  file. With the setting off, only the person's writes hold a claim. With it
-  on, the delegate's writes to the two declaring fields and the file hold
+  file. The delegate's writes to the two declaring fields and the file hold
   `AuthoredFor`, which meets a requirement for `authored-for` and none for
   `authored-by`. Each can replace what the other wrote.
 
@@ -1343,10 +1318,10 @@ D13 limits input shaping to the input in LABEL-58 that wakes pattern code.
   work per label class.
 - [Client and rendering](09-client-and-rendering.md) specifies trusted
   actions and where gesture evidence comes from.
-- [Effects and agents](10-effects-and-agents.md) checks sink ceilings.
+- [Effects and agents](10-effects-and-agents.md) checks what a person may
+  send to a sink.
 - [Releases and following](25-releases-and-following.md) signs release
-  statements, which are succession statements, and submits the upgrade
-  that LABEL-99 gives its acting principal.
+  statements and submits the upgrade that LABEL-99 gives its acting principal.
 
 ## Rulings needed
 Under
@@ -1391,16 +1366,9 @@ a setting this table does not list.
 | Setting | Requirement | With it off |
 | --- | --- | --- |
 | `release_by_gesture` | LABEL-94 | A pattern reference installed from a labeled place keeps the label of where it was found, whatever gesture installed it (DATA-76). |
-| `skip_for_integrity` | LABEL-92, for a read that asks for `skip` | A value that lacks an integrity its reader requires refuses the read, as it does a strict read. No row is dropped for integrity. |
-| `successor_trust` | LABEL-97 | A statement that names a plan by its hash holds for that plan and for no other. After an upgrade to new source, the new plan is trusted only by a new statement over its hash. A recompilation is LABEL-126, which no setting governs. A follow still installs releases, and a statement by hash holds for none of them. The owner ruled that this setting is removed when LABEL-97 is ruled. |
-| `sender_role` | [SPACE-10](21-spaces-and-membership.md#members-and-roles), [SHARE-14](23-sharing-and-invitations.md#sending-without-reading) | No subject is given the `sender` role, and a principal sends an event to a space only with the `writer` role or higher. |
-| `invitation_by_secret` | [SHARE-4](23-sharing-and-invitations.md#an-invitation) | Every invitation names its addressee, and an `invite` with none is refused. |
 
-Neither of the first two settings changes a handler that requires an
-integrity (LABEL-93), which is not run in either case, and none of the
-first three changes a rule on confidentiality. The last two admit a
-principal to a space, or admit its events, where the member relation
-without them would not. A test
+This setting does not change a rule on confidentiality or lets a handler run
+without the integrity it requires (LABEL-93). A test
 that depends on a setting runs with it off and with it on, and states
 what holds in each case.
 
@@ -1433,10 +1401,10 @@ correspondence procedure, which is where its text and its proof belong.
 | `skip` on an aggregate | A schema permits `skip` for listings and for aggregates apart, and a `skip` aggregate is typed as possibly partial (LABEL-91). |
 | A member's fields read one member at a time | A collection of instances is a row-set read of its occurrences and one dereference per member, so one member the viewer may not read is shown as unavailable and does not refuse the list (DATA-70). |
 | Who may permit `skip` in a row-set read | Only the schema of the relation that owns the rows. A reader can be stricter and never looser (LABEL-40). |
-| Trust in a plan after a recompilation or an upgrade | A plan may be compiled again from its stored source (LIFE-61), and there is to be a way to carry endorsements and authority to successor plans through chains of recompilation and upgrade, so that neither is stranded when a plan's hash changes. For a recompilation by the server, the next row says what carries them. For new source, which statements carry them is the open row on LABEL-97. |
+| A gesture after an upgrade | A gesture names a plan by hash. A source edit that changes the hash needs a fresh gesture (CLIENT-70). |
 | Authority and labels after a runtime update | A plan that a trusted server compiled again from the same bundle, with a later version of the compiler, keeps the write authority and the endorsements of the plan it replaces, with no act of a principal, and the record says that the server did it. The update may loosen everything the compiler derived from the source, and a looser label applies to rows already stored. A statement under LIFE-91 covers everything that a comparison of the two plans shows (LIFE-90, LIFE-91, LABEL-126). The specification states it in §8.15.12.1 and in route 4 of §8.12.7 ([specs#162](https://github.com/commonfabric/specs/pull/162)). |
 | The report of a blind run | It holds published kinds with coarse counts over the whole deployment, and whoever runs the server turns it on (LIFE-93). The specification states it in §9.6.1 ([specs#163](https://github.com/commonfabric/specs/pull/163)). |
-| Who may read a plan's source | Whoever may receive the plan. Its bundle, its source record, and its debug section have that one rule, and a bundle has no label of its own (LABEL-96). |
+| Who may read a plan's source | A member who can see an instance, or an owner, subject to the session limits in LABEL-96. |
 | What a value read through a wish carries | The label of the export and of the root's field behind it. The root instance is the supplier of the reference, and a wish adds no integrity and no confidentiality (LABEL-98). A thing a home offers, such as a profile, is data in a space of its own, and each reader of a reference to it is given what that reader may read, which may be nothing (DATA-95). |
 | Writing a reference taken from a person's home into shared state | No wish and no gesture releases the reference's label. The write is checked as any flow, and commits against a declared confidentiality only where the act that writes it is itself a release under the declared policies, as sending a message releases its author's profile to the conversation (LABEL-98). |
 | Data written with no label | It is governed by its space. A principal's role in the space decides who reads it and who writes it, and a policy the pattern declares applies to it as to any event's argument (D38, LABEL-106). |
@@ -1444,10 +1412,9 @@ correspondence procedure, which is where its text and its proof belong.
 | The acting principal of an upgrade under a follow | The owner who recorded the follow, with the publisher and the release in the event's record (LABEL-99, [FOLLOW-27](25-releases-and-following.md#which-principal-an-upgrade-under-a-follow-acts-as)). §4.9.1 requires one authenticated acting principal, and the principal here is authenticated by a record of an earlier gesture and not by a session, which is what is filed. |
 | A follow whose issuer is no longer an owner | It goes on, and its issuer stays the acting principal of the upgrades it admits. Any owner withdraws or replaces it (FOLLOW-12). |
 | What a release under a follow may add | It is installed whole: every sink, verb that admits senders, reference written through, and rule it declares is in force at the cutover, as after an owner's own upgrade. The follow is the owner's consent, and the difference is recorded and shown (FOLLOW-32, FOLLOW-33). A lineage that arrives by a pattern reference follows the publisher its home names where an owner recorded a standing follow (FOLLOW-55). |
-| A statement that passes grants to a pattern that replaces another | A deprecation may hold a replacement map (FOLLOW-56). The map of the publisher a space follows takes effect as a release does, and it passes sink bindings, verbs in a delegation's scope, and statements by hash to the paired identifiers. No instance and no row moves (FOLLOW-57, FOLLOW-58). The part on statements by hash is LABEL-97 and stays behind its setting. |
+| A statement that passes grants to a pattern that replaces another | A deprecation may hold a replacement map (FOLLOW-56). The map of the publisher a space follows takes effect as a release does. It passes verbs in a delegation's scope to the paired identifiers. No instance or row moves (FOLLOW-57, FOLLOW-58). |
 | Who records a follow | Any session of an owner, with no evidence of a gesture: an agent's session whose scope holds the verb, and the command line, included (FOLLOW-10). Tying an agent's follow to what the person asked for, by the intent refinement of §6.4, is the direction and is not specified. |
 | The installer of a rule that a release adds | The follow stands in the place of whoever installed it at the check of VIEW-67, and the owner who withdraws the follow becomes its installer (FOLLOW-34). |
-| The setting `successor_trust` | It is removed when LABEL-97 is ruled, and the rule then holds in every deployment. Until then it stays, and is off unless set. |
 | A profile that reads with its person's access | A person's key may delegate the person's reads to a profile of the person. A read on the profile's session is admitted where the person may make it within the delegation's scope, what is read keeps the person's label, and nothing is written as the person ([IDENT-24](22-identity-and-delegation.md#representing-a-principal)). It holds with no setting. A scope finer than IDENT-6 states is left open. |
 | Who can learn the viewer's role | A pattern reads `myRole()` as its viewer. For `reader` and higher, the result carries the same space label as the member list. A `sender` result or a refusal is confidential to the viewer. A reference contributes its own label and selects the space whose role is read (LANG-125). |
 | Who reads the member list | A principal whose role is `reader` or higher reads the list of a space's members, and a pattern reads it as its reader, labeled with the space (SPACE-16, SPACE-21, LANG-125, LANG-129). The record of membership changes stays with owners. The list is to move under a label of its own, which module 21 lists as an open question. |
@@ -1469,7 +1436,6 @@ builds it as proposed.
 | A mirror of another space's rows, held under a lease | A revocation reaches a mirror at acknowledgment or at lease expiry. What a read for display may rely on in that interval, including a leased membership check for a remote space ([XSPACE-65](12-across-spaces-and-servers.md#chains-diamonds-parked-rules-and-membership-across-servers)), and what a commit must verify again, has to be stated. | M10 |
 | A fenced commit admitted as of a confirmed position | Whether a commit whose remote basis was confirmed before a revocation, and made durable after it, is admitted. [Across spaces and servers](12-across-spaces-and-servers.md#rulings-needed) states the case. | M10 |
 | A viewer's proof presented by a consumer server | Whether a statement signed by the viewer is sufficient evidence for a source on another server to evaluate a read as that viewer | M10 |
-| Undo, recovery, and merge as fresh writes | That a restored value is a new write under the join of its old label and the location's declared label is an inference from the store monotonicity rules of §8.12 | M11 |
 | Declared-policy changes that are local to a branch | A rehearsal needs to test a tightened policy without changing the main line, while revocations and consumed claims stay global | M11 |
 | Rows already derived from a source that is later revoked | The engine relies on the stored label and retracts nothing. Whether that is sufficient has to be stated. | The work on changes of access |
 | Consumed claims kept per confidentiality class | LABEL-78 changes what a consume at one class can observe of another | The work on changes of access |
@@ -1494,7 +1460,6 @@ proposed.
 | The labels of a text field's version, its anchors, and presence in it | LABEL-95 gives an anchor's offset the join of its writer's label and the text field's label, gives the version the field's label, and releases carets only to sessions that may read the field. The specification has to state what a position in a labeled text reveals. |
 | An integrity a reader requires | LABEL-92 and LABEL-93 treat a value that does not carry an integrity its reader requires as withheld from that reader, so strict and `skip` apply as they do for confidentiality, a handler that requires it is not run, and a derived value is unavailable. The owner's direction is that this is the same case as confidentiality. The specification has to state it, and what the outcome's label is. One consequence to decide: a reader that requires integrity over a collection is refused by any member that permits no `skip`, though the reader chose the requirement. Whether the reader's own requirement is enough to drop such a row is part of this ruling. |
 | A pattern chosen by a labeled value, and its release by a gesture | DATA-76 gives an instance made from a pattern reference an existence label that includes the reference's label, because the reference decided which plan runs. LABEL-94 releases the part that comes from where the reference was found when a person's gesture installs it somewhere. The owner's direction is that the gesture is what declassifies. The specification has to say which evidence releases what, and whether anything else of DATA-76 can be relaxed. |
-| Which statements carry trust in a plan to its successor | LABEL-97 lets a statement that names a plan by hash hold for a plan that a chain of signed succession statements links to it, each signed by the statement's issuer or by a principal the statement names for that. The specification has to say who may state a succession and what of a predecessor's trust and integrity carries. Two plans that a server compiled from one bundle need no statement (LABEL-126). |
 | A copy at rest on the viewer's device | [REPLICA-38 and REPLICA-39](30-client-replica.md#what-may-be-kept) keep a delivered row on the device of the session that received it and let a policy forbid that. The specification has to say whether a delivery permits such a copy, how long an unreachable copy may be shown after access ends, and how a policy states that rows are not kept. |
 | A view evaluated by its reader's client | [REPLICA-10](30-client-replica.md#holds) sends a reader a view's input rows and lets the client compute the result, only where no input row is withheld from the reader. The specification has to say whether the change to evaluation on the server, when a withheld row arrives, reveals more than the refusal of a strict read. |
 | A reference to a row whose existence is confidential, stored in a later event than the one that created it | The ruling on creation covers the creating event. What existence label an occurrence in a public collection carries when it refers to such a row is not stated. DATA-12 covers a reference read from a confidential collection, not one stored into a public one. |
@@ -1506,7 +1471,6 @@ proposed.
 | A role whose list not everyone may read | Only the helpers may read the list `helpers` for a surprise party. A page has notes with `UserRole<"helpers">`. The server refuses to create the instance with this private list (`invalid`). The server cannot resolve a role from a private binding. A label that enumerates the helpers can disclose their names to anyone who can observe its metadata. §4.6.4.1 requires protection of those observations. Can a label refer to the list while each person learns only whether they belong? The kernel has a fact for membership in a space (LABEL-110, §4.9.3), but none for membership in a list. No clause requires refusing the whole instance. This remains open as SIDE-271. |
 | A name readable by every reader of a space | [ADDR-17](18-addresses.md#resolution) makes a bound name, and the identifier it is bound to, readable by every reader. A name says that an entity exists, so binding one releases that fact. |
 | One result for everything not found | [ADDR-15](18-addresses.md#resolution) and [SPACE-23](21-spaces-and-membership.md#the-end-of-a-space) give a deleted space the result a missing one gets, for every principal. §8.2.7 requires one normalized outcome and does not say that a former member is included. |
-| A role that admits a write without a read | [SPACE-10](21-spaces-and-membership.md#members-and-roles) and [SHARE-14 to SHARE-16](23-sharing-and-invitations.md#sending-without-reading) add `sender` below the three capabilities of §4.9.3, and bound the label of what a sender writes. Behind `sender_role`. |
 | A principal's role where `everyone` has an entry | SPACE-11 takes the greater of the principal's own entry and the `everyone` entry, whereas §4.9.3 resolves `acl[principal] ?? acl["*"]` (taking an explicit entry first and falling back to `"*"` only when absent). How the two combine when an explicit entry is lower than `everyone` has to be ruled. |
 | Several owners, the last owner, and no owner by configuration | SPACE-12 to SPACE-14 make owners equal, refuse a change that leaves none, and give no role to a service principal or to the key that names a space. §4.9.3 gives the owner capability to service principals without defining them. |
 | Evidence for a verb with no template | [SPACE-25](21-spaces-and-membership.md#the-space-instance) defines evidence for the reviewed verbs of the space instance as a zero-round-trip signature over the session anchor, the space, the verb, its arguments, the client event identifier, the event sequence, the time, and the surface, and counts a terminal prompt and a host's native control (pending Q22) as surfaces. §6 defines a reviewed surface as a rendered tree with a disclosure set, and has no surface for an act that no pattern draws. Whether either control gives the assurance a policy asks for is open. The record distinguishes `terminal`, `shell`, and `native`, so a policy can refuse any surface it does not accept. |
@@ -1526,24 +1490,15 @@ proposed.
 | A device linked by the holder of a root key | [IDENT-27 to IDENT-29](22-identity-and-delegation.md#linking-a-device-through-the-root-keys-holder) let a service that holds a person's root key sign a device's `represents` delegation as the person, on a one-time code, and renew it on the device key's signed request with nobody present, bounded only by a link that lapses when the device is not used, until the person removes the device. §4.9.5 attributes a delegation to the principal whose signature establishes it and does not consider a key that another party holds. §8.12.7 (route 2c) and §8.12.10 accept, for an owner release or a restore, a command a trusted host runs as the principal on the principal's own instruction; a renewal that nobody asked for is not such an instruction. |
 | When a revoked delegation stops | IDENT-20 and IDENT-21 stop it at the next use on the server that holds the revocation and within the lease on another. This joins the parked row on a mirror held under a lease. |
 | An invitation addressed to a principal | [SHARE-3](23-sharing-and-invitations.md#an-invitation) and [SHARE-9](23-sharing-and-invitations.md#redemption) make it a grant of membership to a named principal, consumed once in the redeeming transaction, with the redemption taken as the invitee's consent. §4.3.5 defines single-use grants and no grant of membership. |
-| An invitation redeemed by a secret | [SHARE-4](23-sharing-and-invitations.md#an-invitation) binds the first principals that present a secret. §4.3.5 requires a principal as a grant's audience, and §8.2 says that knowing a string is not evidence. Behind `invitation_by_secret`. |
 | What a preview of an invitation shows | SHARE-11 shows the issuer's note and optional name claims, the role, the expiry, the issuer, and the root lineage to a principal with no role. Not stated. |
-| An owner reads the bundle of a lineage with no instance | [LIFE-72](13-lifecycle-and-migration.md#administration) adds the owner to those LABEL-96 admits. |
+| An owner reads the bundle of a lineage with no instance | [LIFE-72](13-lifecycle-and-migration.md#administration) and LABEL-96 allow an owner to read an unused pattern. |
 | An owner reads the times of a space's positions | The `history` view of LIFE-68 shows when a space changed, which says when others acted. §14.3.7 leaves counters and cursors open. |
 | What a follow conveys | FOLLOW-28 has it convey the admission of one upgrade event and no integrity: the event writes only through migration functions and defaults (LIFE-6, LIFE-7). §8.15.4 gives initialization a narrow authority of the runtime's own record, and says nothing of a standing permission to install code. |
-| A release statement as a succession statement | FOLLOW-37 makes a publisher's release statement link a statement by hash to the next plan, for the statements of the following space's owners while their follow holds. §4.8.3 has a user delegate trust to a verifier for a concept, and §4.4.4 says that a change of module source never retargets an old label. This joins the row on LABEL-97. |
-| Who reads a publication | FOLLOW-7 gives the statements and the material of a release to the audience its publisher declared, which may be every principal. LABEL-96 gives a plan's source to whoever may receive the plan. |
+| Who reads a publication | FOLLOW-7 gives the statements and the material of a release to the audience its publisher declared, which may be every principal. LABEL-96 governs reads of the original in its space. |
 | What a follower's read tells the source | FOLLOW-43 sends the source the reading server and, for a restricted audience, the follow's issuer, and names no following space. The ruling that a subscription across spaces is a flow to the source covers it, and what the `follow` gesture has to show for that flow is not stated. |
 
 ## Open questions
 
-- **The source of a plan with no instance.** LABEL-96 lets a session read
-  a plan's source when it may receive the plan. A plan that was saved and
-  has no instance is sent to no session.
-  [LIFE-72](13-lifecycle-and-migration.md#administration) proposes that
-  an owner may fetch it, and the row above asks for the ruling. Whether
-  the principal that saved the plan may also fetch it, where that
-  principal is no longer an owner, is not proposed.
 - **What the limit of 32 levels tells.** A function that nests a value close to
   the limit (CORE-72) goes on if the value fits and fails if it does not. What
   is nested in the value decides that, and a run that goes on does not carry its

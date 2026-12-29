@@ -521,11 +521,25 @@ async fn unsubscribe_runs_on_drop_and_close_before_the_next_request() -> Result<
     let (socket, mut peer) = pair().await?;
     let server = SigningKey::from_seed(&[2; 32]);
     let person = Arc::new(credentials(1));
+    let (started, reading) = tokio::sync::oneshot::channel();
     let respond = async {
         let open = challenge(&mut peer, &server, 1, &person, None).await?;
         welcome(&mut peer, &server, open, person.signer.did(), 0, 60000).await?;
-        for seq in 1..=2 {
-            let ClientMessage::Subscribe(sub) = ClientMessage::decode(&binary(&mut peer).await?)?
+        let (ClientMessage::Subscribe(canceled), _) =
+            ClientMessage::decode_read(&binary(&mut peer).await?)?
+        else {
+            panic!()
+        };
+        started.send(()).unwrap();
+        assert_eq!(
+            ClientMessage::decode(&binary(&mut peer).await?)?,
+            ClientMessage::Unsubscribe(UnsubscribeMessage {
+                sub_id: canceled.sub_id
+            })
+        );
+        for seq in 1..=3 {
+            let (ClientMessage::Subscribe(sub), options) =
+                ClientMessage::decode_read(&binary(&mut peer).await?)?
             else {
                 panic!()
             };
@@ -545,6 +559,10 @@ async fn unsubscribe_runs_on_drop_and_close_before_the_next_request() -> Result<
                 .encode()?,
             )
             .await?;
+            assert_eq!(options.once, seq == 1);
+            if options.once {
+                continue;
+            }
             assert_eq!(
                 ClientMessage::decode(&binary(&mut peer).await?)?,
                 ClientMessage::Unsubscribe(UnsubscribeMessage { sub_id: sub.sub_id })
@@ -563,6 +581,16 @@ async fn unsubscribe_runs_on_drop_and_close_before_the_next_request() -> Result<
         )
         .await?;
         let base = client.home_address()?;
+        tokio::select! {
+            _ = client.open_read(&base, [7; 32], 1, Default::default(), true) => panic!("no reply"),
+            result = reading => result?,
+        }
+        // A completed one-time read needs no unsubscribe.
+        drop(
+            client
+                .open_read(&base, [7; 32], 1, Default::default(), true)
+                .await?,
+        );
         for explicit in [true, false] {
             let mut sub = client
                 .open_read(&base, [7; 32], 1, Default::default(), false)
@@ -572,6 +600,66 @@ async fn unsubscribe_runs_on_drop_and_close_before_the_next_request() -> Result<
                 sub.unfollow().await?;
             }
         }
+        Ok::<_, Box<dyn std::error::Error + Send + Sync>>(())
+    };
+    timeout(TIMEOUT, async { tokio::try_join!(respond, receive) }).await??;
+    Ok(())
+}
+
+#[tokio::test]
+async fn canceling_a_description_sends_no_unsubscribe_before_the_next_request() -> Result<()> {
+    use commonfabric_core_ir::plan::{LineageId, PlanHash};
+    use commonfabric_core_protocol::resolve::{Kind, Resolve, Resolved, ResolvedMessage};
+
+    let dir = tempfile::tempdir()?;
+    let (mut client, mut peer) = journal_session(Journal(dir.path().to_owned())).await?;
+    let space = client.principal().digest();
+    let address = crate::at(&client.home_address()?, crate::Entity::Row([6; 32]), vec![])?;
+    let canceled = tokio::select! {
+        _ = client.describe_labeled(&address) => panic!("The peer has not replied"),
+        bytes = binary(&mut peer) => Resolve::decode(&bytes?).unwrap(),
+    };
+    let respond = async {
+        // The next message must be the new resolution, even though the first
+        // request ended without an answer.
+        describe_target(&mut peer, space).await?;
+        let next = Resolve::decode(&binary(&mut peer).await?).unwrap();
+        assert_ne!(next.request_id, canceled.request_id);
+        let reply = |seq, request_id, result| {
+            ResolvedMessage {
+                seq,
+                request_id,
+                result,
+            }
+            .encode()
+            .unwrap()
+        };
+        send(
+            &mut peer,
+            0,
+            reply(3, canceled.request_id, Resolved::NotFound),
+        )
+        .await?;
+        let found = Resolved::Found {
+            kind: Kind::Instance {
+                lineage: LineageId([4; 32]),
+                plan: PlanHash([5; 32]),
+            },
+            space,
+            entity: [6; 32],
+            canonical: next.address,
+        };
+        send(&mut peer, 0, reply(4, next.request_id, found)).await
+    };
+    let receive = async {
+        let described = client.describe(&address).await?;
+        assert_eq!(described["exports"][0]["name"], "items");
+        assert_eq!(described["exports"][1]["name"], "reset");
+        // A late miss for the canceled request leaves the cached description
+        // available after the server confirms the same plan.
+        let cached = client.describe_labeled(&address).await?;
+        assert_eq!(cached.plan_hash, PlanHash([5; 32]));
+        assert_eq!(cached.exports[0].name, "items");
         Ok::<_, Box<dyn std::error::Error + Send + Sync>>(())
     };
     timeout(TIMEOUT, async { tokio::try_join!(respond, receive) }).await??;
@@ -842,6 +930,7 @@ async fn receipt_integers_bytes_and_rows_survive_native_json_and_typed_conversio
             event: None,
             request: None,
             generation: 1,
+            not_kept: vec![],
             observation: None,
             disposition: Disposition::Committed {
                 positions: Positions::default(),
@@ -1242,6 +1331,7 @@ async fn the_reading_session_learns_what_the_writing_one_is_not_told() -> Result
         generation: 1,
         disposition,
         observation: None,
+        not_kept: Default::default(),
     };
     let respond = async {
         describe_target(&mut peer, space).await?;
@@ -1280,28 +1370,60 @@ async fn the_reading_session_learns_what_the_writing_one_is_not_told() -> Result
     Ok(())
 }
 
-/// Accepts a client of the deployment `server` at `listener`: its request for
-/// the description, its session, and a further session for its writes.
-async fn accept_with_writer(
+/// Accepts a client of the deployment `server` at `listener` up to its `open`.
+async fn accept_open(
     listener: &TcpListener,
     server: &SigningKey,
     person: &Credentials,
-) -> Result<Socket> {
+) -> Result<(Socket, (Open, interaction::Session))> {
     let authority = listener.local_addr()?.to_string();
     let description = signed_description(server, &authority, "/ws".into())?;
     serve_description(listener, &description).await?;
     let (mut peer, _) = accept_socket(listener).await?;
     let open = challenge_for(&authority, &mut peer, server, 1, person, None).await?;
+    Ok((peer, open))
+}
+
+/// Accepts a client's session and, if it has a `writer`, a further session for
+/// its writes.
+async fn accept_session(
+    listener: &TcpListener,
+    server: &SigningKey,
+    person: &Credentials,
+    writer: bool,
+) -> Result<Socket> {
+    let (mut peer, open) = accept_open(listener, server, person).await?;
     welcome(&mut peer, server, open, person.signer.did(), 0, 60000).await?;
-    assert_eq!(binary(&mut peer).await?, Further.encode());
-    let open = challenge_for(&authority, &mut peer, server, 2, person, None).await?;
-    welcome(&mut peer, server, open, person.signer.did(), 1, 60000).await?;
+    if writer {
+        let authority = listener.local_addr()?.to_string();
+        assert_eq!(binary(&mut peer).await?, Further.encode());
+        let open = challenge_for(&authority, &mut peer, server, 2, person, None).await?;
+        welcome(&mut peer, server, open, person.signer.did(), 1, 60000).await?;
+    }
     Ok(peer)
 }
 
-/// Loses the connection of a writing session after it sent a call. The server
-/// has recorded the call if `recorded`.
-async fn call_through_a_lost_writer(recorded: bool) -> Result<()> {
+fn closing(reason: Closing, retry_after_ms: Option<u32>) -> Option<Control> {
+    Some(Control::Closing {
+        reason,
+        retry_after_ms,
+    })
+}
+
+/// How long a server that is away asks its clients to wait.
+const AWAY_MS: u32 = 400;
+
+/// Ends the session that sent a call, with `end` or without a message, and
+/// answers the call on the client's next connection. The call goes through a
+/// further session if the client has a `writer`. The server has recorded the
+/// call if `recorded`, and is `away` for the client's first two attempts to
+/// connect. Returns the time from the end to the next attempt.
+async fn call_through_an_ended_session(
+    writer: bool,
+    recorded: bool,
+    end: Option<Control>,
+    away: bool,
+) -> Result<Duration> {
     use commonfabric_core_protocol::{
         outcome::{self, Disposition, Shown, Value},
         outcome_query::{OutcomeQuery, Settled, SettledState},
@@ -1325,15 +1447,37 @@ async fn call_through_a_lost_writer(recorded: bool) -> Result<()> {
             minted: vec![],
         },
         observation: None,
+        not_kept: Default::default(),
     };
     let respond = async {
-        let mut peer = accept_with_writer(&listener, &server, &person).await?;
+        let slot = u32::from(writer);
+        let mut peer = accept_session(&listener, &server, &person, writer).await?;
         describe_target(&mut peer, person.signer.did().digest()).await?;
         let sent = binary(&mut peer).await?;
-        assert_eq!(interaction::Signed::decode(&sent).unwrap().session_slot, 1);
+        assert_eq!(
+            interaction::Signed::decode(&sent).unwrap().session_slot,
+            slot as u16
+        );
+        let ended = Instant::now();
+        if let Some(end) = end {
+            send(&mut peer, slot, end.encode().unwrap()).await?;
+        }
         drop(peer);
+        if away {
+            let (mut peer, _) = accept_open(&listener, &server, &person).await?;
+            let refused = Control::Refused {
+                reason: Refused::Unavailable,
+                features: vec![],
+                retry_after_ms: Some(AWAY_MS),
+            };
+            let refused_at = Instant::now();
+            send(&mut peer, 0, refused.encode().unwrap()).await?;
+            serve(&listener, "502 Bad Gateway", "").await?;
+            assert!(refused_at.elapsed() >= Duration::from_millis(AWAY_MS.into()));
+        }
 
-        let mut peer = accept_with_writer(&listener, &server, &person).await?;
+        let mut peer = accept_session(&listener, &server, &person, writer).await?;
+        let returned = ended.elapsed();
         // The session that reads asks before anything is sent again.
         let asked = binary(&mut peer).await?;
         assert_eq!(Routing::decode(&asked).unwrap().session, 0);
@@ -1356,24 +1500,27 @@ async fn call_through_a_lost_writer(recorded: bool) -> Result<()> {
             let resent = binary(&mut peer).await?;
             assert_eq!(
                 interaction::Signed::decode(&resent).unwrap().session_slot,
-                1
+                slot as u16
             );
+            let seq = if writer { 1 } else { 2 };
             let frame = FrameMessage {
-                seq: 1,
+                seq,
                 replies: vec![EventOutcome {
                     client_event_id: id.to_vec(),
                     kind: Outcome::Receipt(Box::new(receipt())),
                 }],
                 ..Default::default()
             };
-            send(&mut peer, 1, frame.encode_batch(1, &[]).unwrap()).await?;
+            send(&mut peer, slot, frame.encode_batch(1, &[]).unwrap()).await?;
         }
-        Ok::<_, Box<dyn std::error::Error + Send + Sync>>(peer)
+        Ok::<_, Box<dyn std::error::Error + Send + Sync>>((peer, returned))
     };
     let call = async {
         let mut client = Client::connect(&endpoint, person.clone(), journal.clone(), None).await?;
-        let writer = client.open_further_session(person.clone()).await?;
-        client.submit_through(Some(writer))?;
+        if writer {
+            let session = client.open_further_session(person.clone()).await?;
+            client.submit_through(Some(session))?;
+        }
         let verb = crate::at(
             &client.home_address()?,
             crate::Entity::Row([6; 32]),
@@ -1385,22 +1532,155 @@ async fn call_through_a_lost_writer(recorded: bool) -> Result<()> {
         Ok::<_, Box<dyn std::error::Error + Send + Sync>>((client, outcome))
     };
     let both = async { tokio::try_join!(call, respond) };
-    let ((client, outcome), _peer) = timeout(TIMEOUT, both).await??;
+    let ((client, outcome), (_peer, returned)) = timeout(TIMEOUT, both).await??;
     assert_eq!(outcome["status"], "committed", "{outcome}");
+    assert!(client.is_connected());
     // Later writes go through a writing session of the new connection.
-    assert!(client.writer.as_ref().is_some_and(|w| w.is_connected()));
+    assert_eq!(
+        client.writer.as_ref().map(|w| w.is_connected()),
+        writer.then_some(true)
+    );
     assert!(journal.list(true)?.is_empty());
-    Ok(())
+    Ok(returned)
 }
 
 #[tokio::test]
 async fn call_10_a_lost_writing_session_learns_of_a_recorded_call() -> Result<()> {
-    call_through_a_lost_writer(true).await
+    call_through_an_ended_session(true, true, None, false).await?;
+    Ok(())
 }
 
 #[tokio::test]
 async fn call_10_a_lost_writing_session_sends_an_unrecorded_call_again() -> Result<()> {
-    call_through_a_lost_writer(false).await
+    call_through_an_ended_session(true, false, None, false).await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn conn_27_a_call_waits_out_an_announced_restart() -> Result<()> {
+    let asked = Duration::from_millis(AWAY_MS.into());
+    for writer in [false, true] {
+        for recorded in [false, true] {
+            let end = closing(Closing::Restart, Some(AWAY_MS));
+            let returned = call_through_an_ended_session(writer, recorded, end, false).await?;
+            assert!(returned >= asked, "{returned:?}");
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn conn_27_a_call_connects_again_after_its_session_expired() -> Result<()> {
+    let end = closing(Closing::Expired, None);
+    call_through_an_ended_session(false, false, end, false).await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn conn_27_a_call_waits_for_a_server_that_is_still_away() -> Result<()> {
+    for end in [None, closing(Closing::Restart, Some(0))] {
+        call_through_an_ended_session(false, false, end, true).await?;
+    }
+    Ok(())
+}
+
+/// Ends the session of a call with `end`. Checks that the client `prepare`
+/// has set up returns that end and keeps the call. The server answers no new
+/// connection. Returns how often the client tried to make one.
+async fn call_that_stays_ended(end: Control, prepare: impl Fn(&mut Client)) -> Result<usize> {
+    let Control::Closing { reason, .. } = &end else {
+        panic!("Expected closing")
+    };
+    let reason = json!(reason);
+    let server = SigningKey::from_seed(&[2; 32]);
+    let person = Arc::new(credentials(1));
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let endpoint = format!("ws://{}", listener.local_addr()?);
+    let dir = tempfile::tempdir()?;
+    let journal = Journal(dir.path().to_owned());
+    let respond = async {
+        let mut peer = accept_session(&listener, &server, &person, false).await?;
+        describe_target(&mut peer, person.signer.did().digest()).await?;
+        binary(&mut peer).await?;
+        send(&mut peer, 0, end.encode().unwrap()).await?;
+        Ok::<_, Box<dyn std::error::Error + Send + Sync>>(peer)
+    };
+    let call = async {
+        let mut client = Client::connect(&endpoint, person.clone(), journal.clone(), None).await?;
+        prepare(&mut client);
+        let verb = crate::at(
+            &client.home_address()?,
+            crate::Entity::Row([6; 32]),
+            vec!["reset".into()],
+        )?;
+        let result = client
+            .call(&verb, json!({}), [7; 32], &mut |_| Ok(false))
+            .await;
+        Ok(result.unwrap_err())
+    };
+    let both = async { tokio::try_join!(call, respond) };
+    let (error, _peer) = timeout(TIMEOUT, both).await??;
+    let reply = &error.downcast_ref::<Failure>().unwrap().0;
+    assert_eq!(reply["status"], "closing", "{reply}");
+    assert_eq!(reply["reason"], reason, "{reply}");
+    assert_eq!(journal.list(true)?.len(), 1);
+    let listener = listener.into_std()?;
+    let mut attempts = 0;
+    loop {
+        match listener.accept() {
+            Ok(_) => attempts += 1,
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => return Ok(attempts),
+            Err(error) => return Err(error.into()),
+        }
+    }
+}
+
+#[tokio::test]
+async fn conn_27_other_ends_and_a_release_stay_errors() -> Result<()> {
+    for end in [
+        closing(Closing::Authority, Some(0)),
+        closing(Closing::Features, Some(0)),
+        closing(Closing::Restart, None),
+    ] {
+        assert_eq!(call_that_stays_ended(end.unwrap(), |_| ()).await?, 0);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn conn_27_a_program_limits_the_wait_for_a_restart() -> Result<()> {
+    let restart = |ms| closing(Closing::Restart, Some(ms)).unwrap();
+    let max_wait = crate::BusyRetry::default().max_wait;
+    let beyond = u32::try_from(max_wait.as_millis())? + 1;
+    let no_retry = |client: &mut Client| client.set_busy_retry(None);
+    assert_eq!(call_that_stays_ended(restart(beyond), |_| ()).await?, 0);
+    assert_eq!(call_that_stays_ended(restart(0), no_retry).await?, 0);
+    let manual = Client::manual_recovery;
+    assert_eq!(call_that_stays_ended(restart(0), manual).await?, 0);
+    Ok(())
+}
+
+#[tokio::test]
+async fn conn_27_a_stalled_attempt_ends_within_the_limit() -> Result<()> {
+    let stalled = |connect_timeout| {
+        let restart = closing(Closing::Restart, Some(0)).unwrap();
+        call_that_stays_ended(restart, move |client| {
+            client.set_busy_retry(Some(crate::BusyRetry {
+                max_wait: Duration::from_secs(3),
+                jitter_pct: 0,
+                ..Default::default()
+            }));
+            client.config = Arc::new(ClientConfig {
+                connect_timeout,
+                ..Default::default()
+            });
+        })
+    };
+    // The limit cuts off an attempt that could go on for longer.
+    assert_eq!(stalled(TIMEOUT).await?, 1);
+    // An attempt that times out before the limit is followed by another.
+    assert!(stalled(Duration::from_millis(200)).await? > 1);
+    Ok(())
 }
 
 /// Journals a call whose connection ends before the server answers it.
@@ -1636,6 +1916,7 @@ fn committed() -> commonfabric_core_protocol::protocol::Outcome {
             result: Shown::Value(Value::Unit),
             minted: vec![],
         },
+        not_kept: vec![],
         observation: None,
     }))
 }
@@ -1796,18 +2077,19 @@ async fn waiting_stops_before_it_would_overrun_the_budget() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let (mut client, mut peer) = journal_session(Journal(dir.path().to_owned())).await?;
     let seen = notices(&mut client);
-    // Exponential backoff: 40 ms + 80 ms = 120 ms fit in 160 ms; a third wait
-    // (160 ms) would end at ~280 ms and exceed the budget.
+    // The waits are the requested delay times 1, 2 and 4: 10 ms, 20 ms and
+    // 59,980 ms. The third is within the budget alone, but not after the 30 ms
+    // that the first two take.
     client.set_busy_retry(Some(crate::BusyRetry {
-        max_wait: Duration::from_millis(160),
+        max_wait: Duration::from_secs(60),
         min_delay: Duration::from_millis(10),
+        max_delay: Duration::from_secs(60),
         jitter_pct: 0,
-        ..Default::default()
     }));
     let address = client.home_address()?;
     let respond = async {
-        for seq in 1..=3 {
-            resolution(&mut peer, seq, Some(40)).await?;
+        for (seq, delay) in [(1, 10), (2, 10), (3, 14_995)] {
+            resolution(&mut peer, seq, Some(delay)).await?;
         }
         Ok::<_, Box<dyn std::error::Error + Send + Sync>>(())
     };
@@ -1816,13 +2098,12 @@ async fn waiting_stops_before_it_would_overrun_the_budget() -> Result<()> {
     let (result, ()) = timeout(TIMEOUT, async { tokio::try_join!(resolve, respond) }).await??;
     let error = result.unwrap_err();
     assert!(error.is_busy(), "{error:?}");
-    assert_eq!(error.retry_after_ms(), Some(40));
-    assert!(started.elapsed() >= Duration::from_millis(120));
+    assert_eq!(error.retry_after_ms(), Some(14_995));
+    assert!(started.elapsed() >= Duration::from_millis(30));
     let seen = seen.lock().unwrap();
     assert_eq!(seen.len(), 2);
-    assert_eq!(seen[0].wait, Duration::from_millis(40));
-    assert_eq!(seen[1].wait, Duration::from_millis(80));
-    assert!(seen.iter().map(|n| n.wait).sum::<Duration>() <= Duration::from_millis(160));
+    assert_eq!(seen[0].wait, Duration::from_millis(10));
+    assert_eq!(seen[1].wait, Duration::from_millis(20));
     Ok(())
 }
 

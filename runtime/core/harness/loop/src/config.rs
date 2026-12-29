@@ -4,9 +4,7 @@
 use std::sync::Arc;
 
 use commonfabric_core_kernel as kernel;
-use harness_records::{
-    Destination, Label, Notice, Profile, ProfileName, PromptEvidence, SessionId,
-};
+use harness_records::{Notice, Profile, ProfileName, PromptEvidence, SessionId};
 use harness_store::Store;
 
 use crate::{gateway::Gateways, provider::Providers, signal::Clock};
@@ -36,14 +34,6 @@ pub trait Surfaces: Send + Sync {
 pub trait Profiles: Send + Sync {
     /// The profile of this name.
     fn profile(&self, name: &ProfileName) -> Option<Profile>;
-}
-
-/// The labels the configuration gives the destinations a tool's input may
-/// leave the deployment for (AGENT-56).
-pub trait Destinations: Send + Sync {
-    /// The label of a destination. A call to a destination with none is
-    /// refused under an enforcing mode.
-    fn label(&self, destination: &Destination) -> Option<Label>;
 }
 
 /// Receives the notices of runs, which the callers that follow a session
@@ -124,8 +114,6 @@ pub struct Setup {
     pub profiles: Arc<dyn Profiles>,
     /// The surfaces that can give a command authority.
     pub surfaces: Arc<dyn Surfaces>,
-    /// The labels of destinations.
-    pub destinations: Arc<dyn Destinations>,
     /// Where notices go.
     pub notices: Arc<dyn Notices>,
     /// The clock.

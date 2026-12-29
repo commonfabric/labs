@@ -433,7 +433,7 @@ async fn t_conn_3_retires_only_incompatible_sessions() {
 }
 
 #[tokio::test]
-async fn t_conn_4_nonce_is_single_use_and_bound_to_identity_authority_and_deadline() {
+async fn t_conn_4_nonce_is_single_use_and_bound_to_identity_and_authority() {
     let server = Server::start().await;
     let (mut first, m) = server.challenge().await;
     let (mut second, _) = server.challenge().await;
@@ -485,21 +485,121 @@ async fn t_conn_4_nonce_is_single_use_and_bound_to_identity_authority_and_deadli
         ));
     }
     server.shutdown().await;
-    let server = Server::run(
-        tempfile::tempdir().unwrap(),
-        1,
-        Duration::from_millis(50),
-        60000,
-    )
-    .await;
-    let (mut late, _) = server.challenge().await;
+}
+
+/// The refusal of an answer that came too late, or not at all.
+fn late() -> Control {
+    Control::Refused {
+        reason: Refused::Unavailable,
+        features: vec![],
+        retry_after_ms: Some(1000),
+    }
+}
+
+/// Asks for a challenge on the open connection `s`, and answers it as `open`.
+async fn further(s: &mut Socket, server: &Server, open: &Open) -> Open {
+    send(s, Further.encode()).await;
+    let Control::Challenge {
+        nonce, identity, ..
+    } = control(s).await
+    else {
+        panic!("Expected a challenge")
+    };
+    Open {
+        signature: open_proof(&key(1), &nonce, &identity, &server.addr.to_string()).unwrap(),
+        ..open.clone()
+    }
+}
+
+#[tokio::test]
+async fn t_conn_4_a_connection_without_an_answer_is_refused_as_unavailable() {
+    let lifetime = Duration::from_millis(50);
+    let server = Server::run(tempfile::tempdir().unwrap(), 1, lifetime, 60000).await;
+    let (mut silent, _) = server.challenge().await;
+    assert_eq!(control(&mut silent).await, late());
+    assert!(matches!(silent.next().await, Some(Ok(Message::Close(_)))));
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn t_conn_4_a_late_further_answer_is_refused_once_as_unavailable() {
+    // Every answer that has to be in time gets this long.
+    let lifetime = Duration::from_secs(3);
+    let server = Server::run(tempfile::tempdir().unwrap(), 1, lifetime, 60000).await;
+    let (mut s, mut open) = server.challenge().await;
+    open.understands.push(RELEASE_SESSION.into());
+    let first = exchange(&mut s, open.clone()).await;
+    let Control::Welcome { renewal_nonce, .. } = first else {
+        panic!("Expected a welcome")
+    };
+    let refused = |reply| {
+        matches!(
+            reply,
+            Control::Refused {
+                reason: Refused::Authentication,
+                ..
+            }
+        )
+    };
+
+    // A bad signature in time, and an `open` that no challenge precedes.
+    let mut forged = further(&mut s, &server, &open).await;
+    *forged.signature.last_mut().unwrap() ^= 1;
+    assert!(refused(exchange(&mut s, forged.clone()).await));
+    assert!(refused(exchange(&mut s, forged).await));
+
+    // The server took its deadline before it sent the challenge, so the
+    // deadline is past when the same time has gone by here.
+    let answer = further(&mut s, &server, &open).await;
+    tokio::time::sleep(lifetime).await;
+    // A `further` that gets no challenge does not change the reason. Four
+    // other connections hold every challenge that the server can have open.
+    let mut others = Vec::new();
+    for _ in 0..4 {
+        others.push(server.challenge().await);
+    }
+    send(&mut s, Further.encode()).await;
+    assert_eq!(control(&mut s).await, late());
+    for (mut other, open) in others {
+        assert!(matches!(
+            exchange(&mut other, open).await,
+            Control::Welcome { .. }
+        ));
+    }
+    assert_eq!(exchange(&mut s, answer.clone()).await, late());
+    assert!(refused(exchange(&mut s, answer.clone()).await));
+
+    // Another challenge ends the wait for the late answer, whose nonce the
+    // server still does not take.
+    further(&mut s, &server, &open).await;
+    assert!(refused(exchange(&mut s, answer).await));
+    let fresh = further(&mut s, &server, &open).await;
     assert!(matches!(
-        control(&mut late).await,
-        Control::Refused {
-            reason: Refused::Authentication,
-            ..
-        }
+        {
+            send(&mut s, Control::Open(fresh).encode().unwrap()).await;
+            control(&mut s).await
+        },
+        Control::Welcome { .. }
     ));
+
+    // The first session has gone on.
+    let renewal = Control::Renew {
+        signature: key(1)
+            .try_sign_cose(&renew_bytes(&renewal_nonce))
+            .unwrap()
+            .to_vec(),
+    };
+    send(&mut s, renewal.encode().unwrap()).await;
+    assert!(matches!(control(&mut s).await, Control::Renewed { .. }));
+
+    // The connection carries no session when the last challenge expires.
+    further(&mut s, &server, &open).await;
+    for session in [0, 1] {
+        send(&mut s, release(session).unwrap()).await;
+        assert!(matches!(control(&mut s).await, Control::Closing { .. }));
+    }
+    assert_eq!(control(&mut s).await, late());
+    assert!(matches!(s.next().await, Some(Ok(Message::Close(_)))));
     server.shutdown().await;
 }
 
@@ -844,7 +944,10 @@ async fn t_conn_12_description_is_signed_and_independent_of_spaces() {
                 "acts-for-write-bound",
                 "lock-edits",
                 "d52-compact",
-                "first-view"
+                "first-view",
+                "held-plans",
+                "editor-occurrence",
+                "event-provenance"
             ])
         );
         let (mut socket, welcome) = server.connect().await;

@@ -18,9 +18,9 @@ use commonfabric_core_store::{
     events::PrincipalId,
     instances::Labeled,
     log::{
-        BatchRecord, BlobKind, EventOutcome, LoggedArgument, PlaneRecord, PriorFieldValue,
-        PriorRowState, RebuiltState, RefusalReason, RemoteBasisEntry, last_time, read_batch,
-        rebuild_at_batch,
+        BatchRecord, BlobKind, EventOutcome, LoggedArgument, LoggedOrigin, LoggedProvenance,
+        PlaneRecord, PriorFieldValue, PriorRowState, RebuiltState, RefusalReason, RemoteBasisEntry,
+        last_time, read_batch, rebuild_at_batch,
     },
     schema::{BlobRef, Index, RelationKey, Value},
     sequencer::{
@@ -211,6 +211,7 @@ fn event(ingress: u64) -> QueuedEvent {
         evidence: None,
         admitted_at_ms: -5,
         random_seed: [4; 32],
+        provenance: None,
     }
 }
 
@@ -248,6 +249,25 @@ fn record(store: &Store, generation: u64, batch: u64) -> BatchRecord {
         .read(|snapshot| read_batch(snapshot, generation, batch))
         .unwrap()
         .unwrap()
+}
+
+#[test]
+fn a_personal_column_of_a_transient_row_publishes_only_the_removal() -> Result<()> {
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = installed(&dir.path().join("source"));
+    let report = Sequencer::open(&mut store, BatchLimits::default())?.submit(
+        vec![event(1)],
+        &mut |_: &QueuedEvent, _: &mut OverlayView<'_>| {
+            let mut overlay = put(row(1, 0, 10));
+            overlay.personal_columns.push(((RELATION, id(1)), 7));
+            overlay.deletes.push((RELATION, id(1)));
+            Ok(overlay)
+        },
+        BatchOptions::default(),
+    )?;
+    assert!(report.changed.is_empty());
+    assert!(report.removed.contains(&id(1)));
+    Ok(())
 }
 
 #[test]
@@ -423,6 +443,7 @@ fn t_call_23_replay_skips_refused_invocations_and_retains_their_receipts() {
     let mut seq = Sequencer::open(&mut store, BatchLimits::default()).unwrap();
     let invocation = |disposition, applied| EventOutcome::Invocation {
         receipt: Box::new(Outcome {
+            not_kept: vec![],
             observation: None,
             event: Some(vec![1]),
             request: Some(7),
@@ -487,6 +508,48 @@ fn t_call_23_replay_skips_refused_invocations_and_retains_their_receipts() {
             Ok(())
         })
         .unwrap();
+}
+
+/// A replay compares the bytes of an entry, so it must not leave a part out
+/// that events do not have at present.
+#[test]
+fn a_replay_keeps_what_a_session_stated_with_an_event() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = installed(&dir.path().join("source"));
+    let mut stated = event(1);
+    stated.provenance = Some(Box::new(LoggedProvenance {
+        trigger: LoggedOrigin {
+            expires: Some(5),
+            ..Default::default()
+        },
+        ..Default::default()
+    }));
+    let mut refuse = |_: &QueuedEvent, _: &mut OverlayView<'_>| {
+        let outcome = EventOutcome::Refused(RefusalReason::Fault);
+        Ok(EventOverlay::new(outcome))
+    };
+    let events = vec![stated.clone(), event(2)];
+    Sequencer::open(&mut store, BatchLimits::default())
+        .unwrap()
+        .submit(events, &mut refuse, BatchOptions::default())
+        .unwrap();
+    let mut copy = installed(&dir.path().join("replay"));
+    let replayed = store.read(|snapshot| {
+        Sequencer::open(&mut copy, BatchLimits::default())?.replay_batch(
+            snapshot,
+            0,
+            1,
+            &mut |_, _, _| panic!("Refused handler ran"),
+            BatchOptions::default(),
+        )
+    });
+    replayed.unwrap();
+    let events = |store: &Store| {
+        let batch = store.read(|snapshot| read_batch(snapshot, 0, 1));
+        batch.unwrap().unwrap().events
+    };
+    assert_eq!(events(&copy)[0].provenance, stated.provenance);
+    assert_eq!(events(&copy), events(&store));
 }
 
 fn mixed(event: &QueuedEvent, view: &mut OverlayView<'_>) -> Result<EventOverlay> {
@@ -1133,9 +1196,11 @@ fn backward_rebuild_recovers_every_snapshot_and_retains_shared_large_values() {
     let db = Connection::open(&path).unwrap();
     assert_eq!(count(&db, "blobs"), 2);
     let refs: u64 = db
-        .query_row("SELECT refs FROM blobs WHERE hash = ?", [hash], |r| {
-            r.get(0)
-        })
+        .query_row(
+            "SELECT refs % (1 << 60) FROM blobs WHERE hash = ?",
+            [hash],
+            |r| r.get(0),
+        )
         .unwrap();
     assert_eq!(refs, 2);
     let changes: Vec<(u32, i32)> = db.prepare(
@@ -1237,7 +1302,11 @@ fn incomplete_wire_record_is_retained_as_one_opaque_argument() {
     let db = Connection::open(&path).unwrap();
     assert_eq!(count(&db, "blobs"), 1);
     let bytes: Vec<u8> = db
-        .query_row("SELECT bytes FROM blobs WHERE refs = 1", [], |r| r.get(0))
+        .query_row(
+            "SELECT bytes FROM blobs WHERE refs % (1 << 60) = 1",
+            [],
+            |r| r.get(0),
+        )
         .unwrap();
     assert_eq!(bytes, input.arguments[0].value);
 }
@@ -1271,7 +1340,7 @@ fn logged_text_uses_the_row_byte_threshold() {
     assert_eq!(count(&db, "blobs"), 1);
     let refs: usize = db
         .query_row(
-            "SELECT refs FROM blobs WHERE length(bytes) = 513",
+            "SELECT refs % (1 << 60) FROM blobs WHERE length(bytes) = 513",
             [],
             |r| r.get(0),
         )
@@ -1321,13 +1390,17 @@ fn t_store_29_argument_bytes_written_once() {
         let db = Connection::open(&path).unwrap();
         assert_eq!(count(&db, "blobs"), 1);
         let stored = db
-            .query_row("SELECT hash, length(bytes), refs FROM blobs", [], |r| {
-                Ok((
-                    r.get::<_, [u8; 32]>(0)?,
-                    r.get::<_, usize>(1)?,
-                    r.get::<_, usize>(2)?,
-                ))
-            })
+            .query_row(
+                "SELECT hash, length(bytes), refs % (1 << 60) FROM blobs",
+                [],
+                |r| {
+                    Ok((
+                        r.get::<_, [u8; 32]>(0)?,
+                        r.get::<_, usize>(1)?,
+                        r.get::<_, usize>(2)?,
+                    ))
+                },
+            )
             .unwrap();
         assert_eq!(stored, (hash, MIB, refs));
     };
@@ -1499,7 +1572,7 @@ fn large_packed_prior_values_are_retained_by_hash_after_update_and_delete() {
                     );
                 }
                 let retained: (u64, Vec<u8>) = db.query_row(
-                    "SELECT refs, bytes FROM blobs WHERE hash = ?",
+                    "SELECT refs % (1 << 60), bytes FROM blobs WHERE hash = ?",
                     [hash],
                     |row| Ok((row.get(0)?, row.get(1)?)),
                 )?;
@@ -2105,6 +2178,68 @@ fn a_store_notes_the_rows_that_change_without_a_batch() -> Result<()> {
 }
 
 #[test]
+fn a_batch_checks_its_prior_rows_once_and_detects_an_intervening_write() -> Result<()> {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("prior-rows");
+    let mut store = installed(&path);
+    let mut seq = Sequencer::open(&mut store, BatchLimits::default())?;
+    let replace = |value| {
+        let mut overlay = accepted();
+        overlay.upserts = (1..=100).map(|n| (RELATION, row(n, 0, value))).collect();
+        overlay
+    };
+    let submit = |seq: &mut Sequencer<'_>, n, value| {
+        seq.submit(
+            vec![event(n)],
+            &mut |_: &QueuedEvent, _: &mut OverlayView<'_>| Ok(replace(value)),
+            BatchOptions::default(),
+        )
+    };
+    submit(&mut seq, 1, 10)?;
+    seq.store().take_work();
+    let report = submit(&mut seq, 2, 20)?;
+    let work = seq.store().take_work();
+    assert_eq!(report.physical_row_writes, 100);
+    assert!(work.rows_read <= 110, "{work:?}");
+    assert!(work.read_steps <= 5400, "{work:?}");
+    assert_eq!(
+        record(seq.store(), seq.durable().generation, 2)
+            .prior_rows
+            .len(),
+        100
+    );
+
+    // A separate connection can change rows without moving the log head.
+    let other = Connection::open(&path)?;
+    let table = relation_table(&other);
+    let result = seq.submit(
+        vec![event(3)],
+        &mut |_: &QueuedEvent, view: &mut OverlayView<'_>| {
+            assert_eq!(view.get(RELATION, &id(1))?.unwrap().labels.existence, 2);
+            assert_eq!(
+                other.execute(&format!("UPDATE {table} SET exist = exist + 1"), [])?,
+                100
+            );
+            Ok(replace(30))
+        },
+        BatchOptions::default(),
+    );
+    assert!(matches!(
+        result,
+        Err(Error::Format("Durable row changed outside the sequencer"))
+    ));
+    assert_eq!(seq.durable().batch, 2);
+    let kept = rows(seq.store());
+    assert_eq!(kept[&RELATION].len(), 100);
+    assert!(
+        kept[&RELATION]
+            .values()
+            .all(|r| r.labels.existence == 3 && r.fields[&1] == Value::Int(20))
+    );
+    Ok(())
+}
+
+#[test]
 fn writer_epoch_is_checked_again_inside_the_write_transaction() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("epoch");
@@ -2696,6 +2831,18 @@ fn the_changed_rows_of_an_owner_include_those_that_left() {
             .submit(vec![event(number)], &mut run, BatchOptions::default())
             .unwrap();
     }
+    // Each class can take fewer steps than the SQLite progress interval.
+    let mut reader = sequencer.store().reader().unwrap();
+    let stopped = reader.read(|snapshot| {
+        commonfabric_core_store::binding::read_unless(
+            || true,
+            || snapshot.changed_rows(RELATION, &id(500), 0),
+        )
+    });
+    assert!(matches!(
+        stopped,
+        Err(Error::Sqlite(e)) if e.sqlite_error_code() == Some(rusqlite::ErrorCode::OperationInterrupted)
+    ));
     let changed = |owner, after| -> Vec<_> {
         let mut reader = sequencer.store().reader().unwrap();
         let changed = reader.read(|s| s.changed_rows(RELATION, &id(owner), after));

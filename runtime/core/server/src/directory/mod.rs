@@ -318,10 +318,11 @@ fn compact(schedule: &mut ParkSchedule) {
 }
 
 pub(crate) mod application;
+pub use crate::exec_core::columns::{fits_personal, flag_key, flags};
 #[doc(hidden)]
 #[cfg(feature = "measure")]
 pub use application::COMPOSITIONS;
-pub use application::{Child, attach};
+pub use application::{Child, attach, label_absent, wish_columns};
 mod calls;
 pub mod catalog;
 pub mod catchup;
@@ -343,6 +344,7 @@ pub(crate) use engine::EngineWorlds;
 mod federation;
 mod fence;
 mod gesture;
+mod left;
 mod receipts;
 pub mod remote;
 mod requests;
@@ -390,7 +392,23 @@ pub mod measurement {
 pub(crate) mod restore;
 pub use create::{CompositionPolicy, CreationPolicy, Directory};
 pub(crate) use create::{Shared, Turn, retry_ms, rewind_files};
-pub(crate) use routing::{DeliveryQueue, Peer, SessionEnded};
+pub(crate) use left::Left;
+pub(crate) use routing::{DeliveryQueue, Peer, SessionEnded, next_place};
 mod admin;
 mod branch;
 mod source;
+
+/// A test that evaluates a deeply nested query itself needs the stack of a
+/// directory worker.
+#[cfg(test)]
+fn on_directory_stack(test: impl AsyncFnOnce() -> HostResult<()> + Send) {
+    const STACK: usize = crate::launch::EVALUATION_STACK_BYTES;
+    let mut runtime = tokio::runtime::Builder::new_current_thread();
+    let runtime = runtime.enable_all().thread_stack_size(STACK).build();
+    std::thread::scope(|scope| {
+        let thread = std::thread::Builder::new().stack_size(STACK);
+        let run = || runtime.unwrap().block_on(test()).unwrap();
+        let run = thread.spawn_scoped(scope, run).unwrap();
+        run.join().unwrap();
+    });
+}

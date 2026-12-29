@@ -262,15 +262,17 @@ struct Export {
   be shown every row the evaluation was given receives a `refusal` that
   names the bound and states its value, with the names of
   [CALL-29](20-invocation-and-outcomes.md#what-an-outcome-holds). Any
-  other session receives the uniform refusal.
+  other session receives the uniform refusal. Only a session that was told
+  the bound hears that a later commit may have brought the view below it
+  (CLIENT-25), and only of a row that it may read.
 - **READ-21.** A window begins after the row that the reader names. If the
   view no longer has this row for this reader, because it was removed or
   the reader may no longer read it, the server sends the uniform refusal.
   It sends no empty window, which would say that the view ends there. The
   reader asks again with an earlier row of those it has read, or for the
   first window, and leaves out the rows that it has already. So a row must
-  keep its place in its view, as in the `members` view, which is in the
-  order of the members' identities, with `everyone` last. A row that is
+  keep its place in its view. The `members` view lists groups by their
+  identifiers, then principals by identity, then `everyone`. A row that is
   added before the place that a reader has reached is not in the pages that
   follow. The rows of `members()` keep the same order (LANG-129).
 

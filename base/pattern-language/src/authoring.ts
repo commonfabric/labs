@@ -26,6 +26,24 @@ export type BlobRef = {
 /** An opaque identity obtained from context or a row. */
 export type Principal = { readonly [principal]: true };
 
+/** The membership change a control shows. Times are Unix milliseconds. */
+export type Access =
+  | {
+    act: "give" | "invite";
+    subject: Principal;
+    role: "reader" | "writer" | "owner";
+    space: string;
+  }
+  | { act: "take"; subject: Principal; space: string }
+  | { act: "delete"; space: string; members: number }
+  | {
+    act: "link";
+    role: "reader" | "writer" | "owner";
+    space: string;
+    limit: number;
+    until: number;
+  };
+
 declare const defaultUI: unique symbol;
 
 /** The default view and the keys for target-specific presentations. */
@@ -301,6 +319,10 @@ export declare function myRole(
  */
 export declare function members(ref?: object): readonly {
   readonly subject: Principal | undefined;
+
+  /** The group identifier. Only `everyone` has neither a subject nor a group. */
+  readonly group?: string;
+
   readonly role: ReturnType<typeof myRole>;
 }[];
 
@@ -309,6 +331,52 @@ export declare function onInsert(
   rows: ReturnType<typeof members>,
   handler: Verb<ReturnType<typeof members>[number]>,
 ): void;
+
+/** One address in a header of a mail message. */
+export interface MailAddress {
+  name?: string;
+  address: string;
+}
+
+/** A part of a mail message that is not its text. */
+export interface MailAttachment {
+  /** The name that the sender chose. It can hold a path. */
+  filename?: string;
+  mimeType: string;
+  /** The name by which the HTML of the message refers to the part. */
+  contentId?: string;
+  content: Uint8Array;
+}
+
+/** What `parseMail` reads from a message. Texts are decoded. */
+export interface Mail {
+  /** Every header in the order of the message. */
+  headers: { name: string; value: string }[];
+  /** Whom the message names as its author. It does not prove who wrote it. */
+  from: MailAddress[];
+  replyTo: MailAddress[];
+  to: MailAddress[];
+  cc: MailAddress[];
+  bcc: MailAddress[];
+  subject?: string;
+  /** The `Date` header. `decode<Temporal.Instant>` reads the time in it. */
+  date?: string;
+  messageId?: string;
+  inReplyTo: string[];
+  references: string[];
+  /** The plain text, which can be only a part of what the HTML says. */
+  text?: string;
+  html?: string;
+  attachments: MailAttachment[];
+  /** What could not be read, in plain sentences. */
+  problems: string[];
+}
+
+/**
+ * Reads a mail message as RFC 5322 and MIME define it. A malformed message
+ * gives the parts that could be read. Only a handler can call it.
+ */
+export declare function parseMail(raw: Uint8Array): Mail;
 
 /**
  * Reads the one subject attested by the projected label. `"authored-by"` names
@@ -453,6 +521,17 @@ type PatternOutput<Output> = Output extends unknown ?
       })
   : never;
 
+/** Statements about a pattern as a whole. */
+export interface PatternOptions {
+  /**
+   * States that an update of the runtime never loosens a label, a writer list, a
+   * required gesture or an integrity floor of this pattern, or of a pattern that
+   * it embeds. A save is refused if it keeps something that only a newer compiler
+   * loosened. It is accepted if the source states the stricter form itself.
+   */
+  readonly runtimeUpdates: "never-relax";
+}
+
 /**
  * Declares a pattern whose body can be evaluated for a viewer.
  * Inference checks the body's full return type. Explicit output declarations
@@ -473,6 +552,7 @@ export declare function pattern<
     & (symbol extends keyof ReturnType<Body>
       ? ReturnType<Body> extends ComputedViews ? unknown : never
       : unknown),
+  options?: PatternOptions,
 ): Pattern<Input, Output>;
 export declare function pattern<
   Input extends object,
@@ -484,6 +564,7 @@ export declare function pattern<
       context: PatternContext,
     ) => NoInfer<PatternOutput<Output>>)
     & (typeof TITLE extends keyof Explicit<Output> ? never : unknown),
+  options?: PatternOptions,
 ): Pattern<Input, Output>;
 
 const unavailableValue: unique symbol = Symbol();
@@ -615,9 +696,9 @@ export type Text = string & {
 /** Reads the offsets attached to a stored text field. */
 export declare function anchorsOf(field: Text): FieldAnchors;
 
-/** A demand read at a repeatable destination configured by the host. */
+/** A demand read at a repeatable service of the server. */
 interface DemandOptions {
-  /** Installed destination name. */
+  /** Name of the service, `"http"` or `"model"` if left out. */
   sink?: string;
 
   /** Permission to issue requests from a view. */
@@ -732,10 +813,13 @@ interface Generation extends DemandOptions {
   /** Instructions included in the model request. */
   system?: string;
 
-  /** Model name allowed by the destination. */
+  /**
+   * The name of a model that the service offers. Without it, the service
+   * chooses the model.
+   */
   model?: string;
 
-  /** Generation limit. */
+  /** The length of the answer, 16,384 tokens if left out. */
   maxTokens?: number;
 }
 
@@ -811,7 +895,7 @@ type DialogTool =
 
 /** Messages and bound actions of one durable dialog. */
 export declare function llmDialog(options: {
-  /** Installed model destination. */
+  /** Name of the model service, `"model"` if left out. */
   sink?: string;
 
   /** Model name allowed by the destination. */

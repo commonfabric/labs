@@ -7,7 +7,7 @@ mod event;
 mod exchange;
 pub(super) mod recompile;
 mod stage;
-pub(super) use carry::{permits, sink};
+pub(super) use carry::permits;
 
 use super::{
     SpaceId,
@@ -68,6 +68,9 @@ pub(crate) struct Service {
     plans: Mutex<Cache<Hash, Arc<InstalledPlan>, 128>>,
     compared: compare::Compared,
     answers: recompile::Answers,
+    /// Wakes tests after a compiler version or a recompiled plan is installed.
+    #[cfg(test)]
+    compiler_changed: Notify,
 }
 
 /// A parked destination keeps its follows. Pin proofs by the active

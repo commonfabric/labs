@@ -1377,17 +1377,16 @@ impl Run {
         let conversation = self.conversation();
         let support = &self.live.support;
         let native = &self.live.profile().model.native_tools;
-        let blocked = std::iter::once(&support.service)
+        let blocked = std::iter::once(harness_records::Recipient::Deployment)
             .chain(
                 support
                     .native_tools
                     .iter()
                     .filter(|tool| native.contains(&tool.name))
-                    .map(|tool| &tool.destination),
+                    .map(|tool| tool.recipient),
             )
-            .find(|destination| !labels::flows(&conversation, destination))
-            .cloned();
-        let Some(destination) = blocked else {
+            .find(|recipient| !labels::may_send(&conversation, *recipient));
+        let Some(recipient) = blocked else {
             return Ok(());
         };
         // A run resumed after the decision was recorded and before the
@@ -1407,16 +1406,11 @@ impl Run {
                     },
                     class: Some(LoopClass::Destination.into()),
                     raw: Some(DecisionBasis {
-                        labels: vec![
-                            ComparedLabel {
-                                role: LabelRole::Conversation,
-                                label: conversation,
-                            },
-                            ComparedLabel {
-                                role: LabelRole::Destination,
-                                label: destination,
-                            },
-                        ],
+                        recipient: Some(recipient),
+                        labels: vec![ComparedLabel {
+                            role: LabelRole::Conversation,
+                            label: conversation,
+                        }],
                         evidence: Vec::new(),
                     }),
                 }),
@@ -1428,7 +1422,7 @@ impl Run {
             return Err(Stop::Fail(failure::failure(
                 LoopClass::Destination.into(),
                 harness_records::Boundary::Gateway,
-                "The conversation's label does not flow to the model service.",
+                "The model request would share private data through a native tool.",
             )));
         }
         Ok(())
@@ -1598,7 +1592,7 @@ impl Run {
             let attempt = AttemptId(format!("{}-s{step}-a{number}", self.flight.run));
             self.model_destination(&attempt)?;
             let started = self.now();
-            let failed = match self.send(&attempt, number, Purpose::Step).await? {
+            let mut failed = match self.send(&attempt, number, Purpose::Step).await? {
                 Ok(mut response)
                     if response.calls.is_empty() && blank(response.text.as_deref()) =>
                 {
@@ -1633,6 +1627,19 @@ impl Run {
             let wait = failed
                 .retry_after_ms
                 .filter(|_| number < allowed && !self.flight.canceled.is_canceled());
+            let left = self.remaining_ms();
+            let wait = wait.filter(|wait| {
+                let fits = *wait < left;
+                if !fits {
+                    failed.message.push_str(&format!(
+                        " The wait before the next attempt is {} seconds, and the run has {} \
+                         seconds left.",
+                        wait.div_ceil(1000),
+                        left / 1000
+                    ));
+                }
+                fits
+            });
             let result = AttemptResult::Failed {
                 class: failed.class.clone(),
                 retried: wait.is_some(),

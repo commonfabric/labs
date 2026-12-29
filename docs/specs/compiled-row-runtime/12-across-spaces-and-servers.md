@@ -56,8 +56,10 @@ a stated durable position ([Store and commit](06-store-and-commit.md)).
 - **XSPACE-5.** The grant is evaluated at each read against the granting
   space's current durable state
   ([LABEL-52](08-labels-and-policy.md#grants-and-revocation)).
-- **XSPACE-6.** Every row that leaves a space passes the grant check and the
-  delivery check for the requesting viewer. This holds on every path: the
+- **XSPACE-6.** The source space checks the requesting viewer's role
+  ([SPACE-10](21-spaces-and-membership.md#members-and-roles)) even when
+  the viewer reads through a reference on a page elsewhere. Each row also
+  passes the grant and delivery checks for that viewer. This covers the
   first rows, the target rows of a join, and the changes sent after a
   cursor.
 - **XSPACE-7.** The part of a query that runs against another space is a
@@ -370,9 +372,9 @@ over authenticated peer connections as follows:
   reference to the instance and an interface that names the verb. The same
   event can change the person's own session state. The runtime does not
   support a write, an effect, or a second call in it yet.
-  1. The event passes the checks of the calling space. A control needs only a
-     person who can read the page if its handler can change nothing there except
-     session state and does not require the owner (SHARE-22). The event's record
+  1. The event passes the checks of the calling space. A reader can use
+     a control unless it requires the owner. Each write needs the role for
+     its scope or the role declared by its handler (SHARE-22). The event's record
      holds the call and no outcome, so the client sees the event as admitted
      (CALL-18).
   2. The called space finds the verb through the caller's interface, as a
@@ -682,10 +684,8 @@ after the first ([VIEW-87](07-queries-views-and-rules.md)).
   needs an order sorts the rows itself. If a provider passes on the
   exports of an input ([LANG-61](02-pattern-language.md)) that leads out of
   the space, or that the check cannot follow for another reason, an upgrade
-  is checked against what the provider declares for that input. A save or a
-  release does not check a binding if either of its two instances has been
-  removed, except that an input which the plan keeps stays of its kind. A verb
-  whose arguments fit at an upgrade by their numbers alone, and not by name
+  is checked against what the provider declares for that input. A verb whose
+  arguments fit at an upgrade by their numbers alone, and not by name
   (XSPACE-38), does not stop the upgrade. The binding stays, and a call of that
   verb has the outcome `plan-changed` until one of the two plans has the names
   of the other. A call has the same outcome wherever its verb no longer takes
@@ -701,6 +701,10 @@ after the first ([VIEW-87](07-queries-views-and-rules.md)).
   type. The type of a field that is itself a reference to an instance includes
   that instance's interface. The other fields of the instance and its view are
   not affected.
+  A binding stays stored after one of its two instances is removed, because a
+  branch from before the removal still shows that instance. An upgrade does
+  not check the binding of a removed consumer. If the provider is removed,
+  the consumer can drop the input. An input it keeps must keep its kind.
 - **XSPACE-38.** When a binding is made, fields are matched by exported
   name and type as [DATA-34](05-data-model.md) says, and the binding stores
   the match. After that a field is matched by its identifier. It is never

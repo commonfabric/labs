@@ -281,6 +281,7 @@ async fn wal_rollback_with_a_withheld_result_delivers_only_the_budget_class() {
                         generation: 0,
                         request: None,
                         event: Some(event.client_event_id.clone()),
+                        not_kept: vec![],
                         observation: None,
                         disposition: Disposition::Committed {
                             positions: Default::default(),
@@ -641,6 +642,7 @@ fn t_call_3_browser_gesture_and_provisional_owner_match_row_client() {
         session_values: vec![],
         dependencies: vec![vec![0x42]],
         evidence: None,
+        statement: vec![],
     };
     use commonfabric_core_ir::bundle::content_hash;
     assert_eq!(

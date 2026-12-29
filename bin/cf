@@ -48,7 +48,17 @@ binary=$core/target/debug/cf
 stamp=$binary.checked
 since=$binary
 if [ "$stamp" -nt "$binary" ]; then since=$stamp; fi
-if [ ! -x "$binary" ] || [ -n "$(find "$core" "$root/patterns/system" \
+if [ "${1:-}" = completion ]; then
+  # A shell evaluates this command as it starts. Use a binary that is already
+  # built, from the default checkout if need be, and never wait for Cargo.
+  if [ ! -x "$binary" ] && [ -n "$DEFAULT_LABS_ROOT" ]; then
+    binary=$DEFAULT_LABS_ROOT/runtime/core/target/debug/cf
+  fi
+  if [ ! -x "$binary" ]; then
+    echo "cf: no completion script, because cf is not built in $root. Run 'cf --help' there to build it." >&2
+    exit 1
+  fi
+elif [ ! -x "$binary" ] || [ -n "$(find "$core" "$root/patterns/system" \
     \( -name target -o -name tests -o -name examples \) -prune -o \
     \( -name '*.rs' -o -name '*.tsx' -o -name '*.ts' -o -name root.lock -o -name Cargo.toml -o -name Cargo.lock -o -name rust-toolchain.toml -o -name browser-support.json \) \
     -newer "$since" -print -quit)" ]; then

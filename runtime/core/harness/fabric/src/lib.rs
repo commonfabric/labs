@@ -36,8 +36,8 @@ use tokio::sync::Mutex;
 use zeroize::Zeroizing;
 
 use catalog::{Catalog, effect};
-pub use readers::floor;
 use readers::reads;
+pub use readers::{floor, stated};
 
 type Result<T> = client::Result<T>;
 
@@ -83,7 +83,7 @@ struct Engine {
 /// session may not see, so this names both.
 const PRIVATE_SPACE: &str = "The Fabric instance does not exist, or not everyone can read its \
     space. A session with a public ceiling is shown nothing of such a space. To work there, name \
-    the person in the profile's `ceiling` and in the gateway's `service` label, which \
+    the person in the profile's `ceiling`, which \
     `cf-harness config person` does.";
 
 fn fault(class: Class, detail: impl ToString) -> Fault {

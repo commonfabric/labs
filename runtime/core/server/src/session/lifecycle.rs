@@ -8,6 +8,8 @@ pub mod chain;
 pub(crate) mod interaction;
 #[path = "../exec_core/live_root.rs"]
 pub mod live_root;
+#[path = "statement.rs"]
+pub(crate) mod statement;
 #[cfg(test)]
 #[path = "lifecycle_tests.rs"]
 mod tests;
@@ -20,7 +22,7 @@ use std::{
 
 use commonfabric_core_abi::session::{
     ClientKind, Closing, Control, FIRST_DRAWING, Limits, Nonce, Open, PARTS, RELEASE_SESSION,
-    Refused,
+    Refused, TAB_LIST_CHANGES,
 };
 
 use commonfabric_core_identity::{PublicKey, Revocation, SigningKey, verify_cose};
@@ -114,10 +116,12 @@ impl Requirements {
                     | "live-edits"
                     | "restore-gap"
                     | "mount-reuse"
+                    | "failed-parts"
                     | FIRST_DRAWING
                     | "list-reason"
                     | PARTS
                     | RELEASE_SESSION
+                    | TAB_LIST_CHANGES
             )
         });
         if !unsupported.is_empty() {
@@ -500,10 +504,12 @@ impl Deployment {
         let live_edits = supports("live-edits");
         let restore_gap = supports("restore-gap");
         let mount_reuse = supports("mount-reuse");
+        let failed_parts = supports("failed-parts");
         let first_drawing = supports(FIRST_DRAWING);
         let list_reason = supports("list-reason");
         let release_session = supports(RELEASE_SESSION);
         let parts = supports(PARTS);
+        let tab_list_changes = supports(TAB_LIST_CHANGES);
         let mut requirements = Requirements {
             understands: m.understands,
             requires: m.requires,
@@ -570,7 +576,7 @@ impl Deployment {
                 .features
                 .offers
                 .iter()
-                .filter(|f| *f != FEATURE && *f != RELEASE_SESSION)
+                .filter(|f| *f != FEATURE && *f != RELEASE_SESSION && *f != TAB_LIST_CHANGES)
                 .cloned()
                 .collect(),
             principal: acting,
@@ -601,9 +607,12 @@ impl Deployment {
             live_edits,
             restore_gap,
             mount_reuse,
+            failed_parts,
             first_drawing,
             list_reason,
+            tab_list_changes,
             release_session,
+            held_plans: Default::default(),
             parts,
             interaction,
             presence,
@@ -797,9 +806,12 @@ impl Deployment {
             live_edits: false,
             restore_gap: false,
             mount_reuse: false,
+            failed_parts: false,
             first_drawing: false,
             list_reason: false,
+            tab_list_changes: false,
             release_session: false,
+            held_plans: Default::default(),
             parts: false,
             interaction,
             presence: None,
@@ -827,10 +839,14 @@ pub(crate) struct Lease {
     pub live_edits: bool,
     pub restore_gap: bool,
     pub mount_reuse: bool,
+    pub failed_parts: bool,
     pub first_drawing: bool,
     /// The page can show why a list has no rows.
     pub list_reason: bool,
+    pub tab_list_changes: bool,
     pub release_session: bool,
+    /// The plans whose bytes the socket leaves out of each `first`.
+    pub held_plans: crate::http::socket::HeldPlans,
     pub parts: bool,
     pub interaction: commonfabric_core_protocol::interaction::Session,
     pub presence: Option<PresenceLimits>,

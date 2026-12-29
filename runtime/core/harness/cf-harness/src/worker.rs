@@ -12,9 +12,11 @@ use commonfabric_core_client::{
     self as client, Address, Id, Read, Result, TypedEdit, TypedField, TypedValue as Value,
 };
 use commonfabric_core_ir::plan::Text;
-use commonfabric_core_kernel::{ExternalIngest, IntegrityAtom, can_write, links::is_direct_event};
+use commonfabric_core_kernel::{
+    Clause, ExternalIngest, IntegrityAtom, can_write, links::is_direct_event,
+};
 use futures_util::{StreamExt, stream::FuturesUnordered};
-use harness_fabric::{Delegated, Settings, floor};
+use harness_fabric::{Delegated, Settings, floor, stated};
 use harness_loop::{Canceled, Clock};
 use harness_records::{
     Digest, EventBody, IdempotencyKey, Label, NoticeBody, ProfileChoice, ProfileName, PromptPart,
@@ -104,8 +106,8 @@ const PREFIX: &str = "cf-request:";
 /// Said to the requester where the run may not see what the space governs.
 const PRIVATE_QUEUE: &str = "Your agent did not run. Not everyone can read this space, and your \
     agent's settings admit only what everyone can read. To let it work here, name yourself in \
-    the profile's `ceiling` and in the gateway's `service` label. The command `cf-harness config \
-    person` does both.";
+    the profile's `ceiling`. The command `cf-harness config \
+    person` names you.";
 
 // A request that states a limit of its own holds nothing above that limit
 // (`stock`). So only the profile can be the reason for these two.
@@ -704,7 +706,16 @@ impl Worker {
 
     /// A durable event is replayed with its original signed bytes. A new
     /// claim after expiry has a different history length and event ID.
-    async fn verb(&self, name: &str, args: serde_json::Value, id: Id) -> Result<bool> {
+    ///
+    /// `limits` are the clauses of the label of the conversation that the
+    /// arguments come from, if a model wrote them.
+    async fn verb(
+        &self,
+        name: &str,
+        args: serde_json::Value,
+        id: Id,
+        limits: &[Clause],
+    ) -> Result<bool> {
         let mut client = self.engine.client.clone();
         let reply = if let Some((_, verb, stored)) = client.journaled(id)? {
             if verb != name || stored != args {
@@ -713,7 +724,7 @@ impl Worker {
             client.replay(id).await?
         } else {
             client
-                .call_pinned(&self.address(name)?, args, id, self.plan)
+                .call_pinned(&self.address(name)?, args, id, self.plan, limits)
                 .await?
                 .json
         };
@@ -748,7 +759,7 @@ impl Worker {
                 *attempt += 1;
                 continue;
             }
-            return self.verb("claim", self.lease_args(row), id).await;
+            return self.verb("claim", self.lease_args(row), id, &[]).await;
         }
     }
 
@@ -889,7 +900,7 @@ impl Worker {
                 let ended = tokio::select! {
                     biased;
                     result = Self::maintain(&row, &mut updates, &lease.signal, self.queue.lease_ms,
-                        || async { self.verb("renew", self.lease_args(&row), client::random()?).await }) => result,
+                        || async { self.verb("renew", self.lease_args(&row), client::random()?, &[]).await }) => result,
                     result = self.run(&row, lease.clone()) => result,
                 };
                 // The next pass records the cancellation, which leaves the
@@ -1200,16 +1211,15 @@ impl Worker {
         args: serde_json::Value,
         id: Id,
     ) -> Result<bool> {
+        let conversation = conversation.as_ref().unwrap_or(&self.ceiling);
+        let limits = &stated(conversation);
         if !self.unbounded(row) {
-            return self.verb(name, args, id).await;
+            return self.verb(name, args, id, limits).await;
         }
-        let bound = output_bound(
-            &row.response,
-            conversation.as_ref().unwrap_or(&self.ceiling),
-        );
+        let bound = output_bound(&row.response, conversation);
         let bound = floor(&bound, &self.engine.target)?;
         if bound.0.confidentiality == row.response.0.confidentiality {
-            return self.verb(name, args, id).await;
+            return self.verb(name, args, id, limits).await;
         }
         let journal = format!(
             "output:{}:{}:{bound:?}",
@@ -1228,7 +1238,7 @@ impl Worker {
             service: self.service.clone(),
             grant: self.grant.clone(),
         }
-        .verb(name, args, id)
+        .verb(name, args, id, limits)
         .await
     }
 
@@ -1694,8 +1704,7 @@ pub(crate) fn serve(
                 eprintln!(
                     "cf-harness: the profile `{name}` admits only what everyone can read, so a \
                      request in a space that not everyone can read ends without a run. This \
-                     command names {} in the profile's `ceiling` and the gateway's `service` \
-                     label, so what they can read may go to the model provider:\n  cf-harness \
+                     command names {} in the profile's `ceiling`, so what they can read may go to the model provider:\n  cf-harness \
                      config person --profile {name}",
                     identity.1
                 );
@@ -1723,6 +1732,49 @@ mod tests {
     use futures_util::FutureExt;
 
     use super::*;
+
+    #[test]
+    fn passing_an_input_reference_keeps_the_response_label_and_its_space() {
+        let identity = crate::export::signing_key(&[9; 32]).did().to_string();
+        let space = identity.as_str();
+        let target = client::parse_lenient(&format!("cf://example.com/{space}"), None).unwrap();
+        let label = Label(commonfabric_core_kernel::Label {
+            confidentiality: vec![vec![commonfabric_core_kernel::Atom::User(space.into())]],
+            ..Default::default()
+        });
+        let id = "01".repeat(32);
+        let row = json!({"row":id,"relation":4,"space":space});
+        let collection = json!({"collection":4,"path":"orders","instance":id});
+        for (value, kind, shape, path) in [
+            (row.clone(), "row", "relation/4", vec![]),
+            (
+                collection.clone(),
+                "collection",
+                "relation/4",
+                vec!["orders".to_string()],
+            ),
+            (json!({"instance":id}), "instance", "instance", vec![]),
+        ] {
+            let input = input_handle(&target, &value, &label).unwrap();
+            assert_eq!(input.label.as_ref(), Some(&label));
+            assert_eq!(input.space.as_deref(), Some(space));
+            assert_eq!(input.kind, kind);
+            assert_eq!(input.shape, shape);
+            let address = client::at(
+                &target,
+                client::Entity::Row(client::fixed(&id).unwrap()),
+                path,
+            )
+            .unwrap();
+            assert_eq!(input.identity, address.to_string());
+        }
+        let mut wrong_space = row;
+        wrong_space["space"] = json!("another");
+        assert!(input_handle(&target, &wrong_space, &label).is_err());
+        let mut missing_path = collection;
+        missing_path["path"] = json!("");
+        assert!(input_handle(&target, &missing_path, &label).is_err());
+    }
 
     #[test]
     fn a_completed_run_keeps_its_label_without_report_fields() {

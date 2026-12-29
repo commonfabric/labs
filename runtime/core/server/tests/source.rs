@@ -388,6 +388,7 @@ fn assert_install_receipt(store: &Store, outcome: &call::Outcome) {
             assert_eq!(
                 *outcome,
                 call::Outcome {
+                    not_kept: vec![],
                     observation: None,
                     event: None,
                     request: None,
@@ -1475,37 +1476,30 @@ async fn survey(survey: Survey) {
         plan_hash: hash.0,
     };
     let mut unsubscribed = authenticate(addr, 7, 2).await;
+    let expected = |seq| SourceMessage::SourceReply {
+        seq,
+        request_id: 27,
+        plan_hash: hash.0,
+        result: SourceResult::Found {
+            bundle_hash: manifest.bundle_hash,
+            bundle: crab::SourceBundle {
+                entry: request.entry.clone(),
+                modules: request.modules.clone(),
+                lock: Some(files.lock.clone()),
+            },
+            compiler_version: manifest.compiler_version.clone(),
+            declaration: Some(crab::Declaration {
+                module: stored.entry.clone(),
+                export: stored.export.clone(),
+            }),
+            debug: Some(compiled.debug_frame.clone()),
+        },
+    };
     assert_eq!(
         exchange(&mut unsubscribed, fetch.clone()).await,
-        SourceMessage::SourceReply {
-            seq: 1,
-            request_id: 27,
-            plan_hash: hash.0,
-            result: SourceResult::Refused,
-        }
+        expected(1)
     );
-    assert_eq!(
-        exchange(&mut viewer, fetch).await,
-        SourceMessage::SourceReply {
-            seq: first.seq + 1,
-            request_id: 27,
-            plan_hash: hash.0,
-            result: SourceResult::Found {
-                bundle_hash: manifest.bundle_hash,
-                bundle: crab::SourceBundle {
-                    entry: request.entry,
-                    modules: request.modules,
-                    lock: Some(files.lock),
-                },
-                compiler_version: manifest.compiler_version,
-                declaration: Some(crab::Declaration {
-                    module: stored.entry.clone(),
-                    export: stored.export.clone()
-                }),
-                debug: Some(compiled.debug_frame.clone()),
-            }
-        }
-    );
+    assert_eq!(exchange(&mut viewer, fetch).await, expected(first.seq + 1));
     // A fresh connection starts the browser delivery sequence at one.
     let (mut session, initial) = connect_view(addr, 7, hash, 1, true, ui).await;
     assert_plan(&initial, &compiled);
@@ -2047,14 +2041,7 @@ export const App = pattern((s: PatternState<{title: string}>) => ({[UI]: <div>{s
 }
 
 #[tokio::test]
-async fn t_life_15_and_t_label_32_signed_recompile_and_upgrade_survive_restart() {
-    use commonfabric_core_kernel::trusted::Endorsement;
-    use commonfabric_core_server::{
-        plans::ReviewCrypto,
-        source::succession::{History, record},
-    };
-    use commonfabric_core_verify::succession::SuccessionError;
-
+async fn t_life_15_recompile_and_upgrade_survive_restart() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("space.sqlite");
     let pool = pool(CompileMode::InProcess);
@@ -2083,64 +2070,15 @@ async fn t_life_15_and_t_label_32_signed_recompile_and_upgrade_survive_restart()
         .source;
     space.shutdown().await.unwrap();
 
-    let lineage = first.lineage;
-    let links = [(first, second, 1), (second, third, 2)].map(|(from, to, seed)| {
-        from.succession_to(&to, principal(seed).0)
-            .unwrap()
-            .sign(|bytes| (key(seed).try_sign(bytes).unwrap(), *key(seed).public_key()))
-            .unwrap()
-    });
-    assert_eq!(links[0].claim.bundle_hash, Some(first.bundle_hash));
-    assert_eq!(links[1].claim.bundle_hash, None);
-    let mut store = Store::open(&path).unwrap();
-    let mut forged = links[0].clone();
-    forged.signature[0] ^= 1;
-    assert!(record(&mut store, &ReviewCrypto, &forged).is_err());
-    record(&mut store, &ReviewCrypto, &links[1]).unwrap();
-    let from = first.plan_hash;
-    let to = third.plan_hash;
-    assert_eq!(
-        History::load(&store, lineage)
-            .unwrap()
-            .verify(&ReviewCrypto, from, to),
-        Err(SuccessionError::MissingLink)
-    );
-    record(&mut store, &ReviewCrypto, &links[0]).unwrap();
-    store.park().unwrap();
+    assert_eq!(first.bundle_hash, second.bundle_hash);
+    assert_ne!(second.bundle_hash, third.bundle_hash);
     start(dir.path()).shutdown().await.unwrap();
 
     let store = Store::open(&path).unwrap();
-    assert_eq!(store.successions(lineage).unwrap(), links);
-    let history = History::load(&store, lineage).unwrap();
-    let signers = history.verify(&ReviewCrypto, from, to).unwrap();
     assert_eq!(
-        history
-            .verify(&ReviewCrypto, second.plan_hash, to)
-            .unwrap()
-            .len(),
-        1
+        store.succession_history(first.lineage).unwrap(),
+        [first, second, third].map(|p| (p.plan_hash, p.bundle_hash))
     );
-    assert_eq!(
-        signers.iter().map(|s| s.key()).collect::<Vec<_>>(),
-        [owner.0, principal(2).0]
-    );
-    let delegates = [principal(2).0];
-    let mut endorsements = [Endorsement {
-        plan_hash: from.0,
-        issuer: owner.0,
-        succession_signers: &delegates,
-        revoked: false,
-    }];
-    let mut trust = history.trust(&endorsements);
-    assert!(!trust.successor_trust);
-    assert!(trust.endorses(&ReviewCrypto, from.0));
-    assert!(!trust.endorses(&ReviewCrypto, to.0));
-    trust.successor_trust = true;
-    assert!(trust.endorses(&ReviewCrypto, to.0));
-    endorsements[0].revoked = true;
-    let mut revoked = history.trust(&endorsements);
-    revoked.successor_trust = true;
-    assert!(!revoked.endorses(&ReviewCrypto, to.0));
 }
 
 #[path = "../../compiler/tests/fixtures/composites.rs"]
@@ -2731,6 +2669,7 @@ export const Form = pattern((s:PatternState<Fields>,{utcDay})=>({
                 .unwrap()
                 .as_millis() as f64,
             owning_row: None,
+            provenance: Default::default(),
             arguments: Default::default(),
             dependencies: vec![],
         };

@@ -300,6 +300,24 @@ fn retained(
     })
 }
 
+/// The number of the type of a handle input, which is local to the plan.
+fn handle_type(plan: &ExecutablePlan, input: InputId) -> Option<u32> {
+    let slot = plan.inputs.get(&input)?;
+    let ty = match plan.types.get(slot.ty.0 as usize)? {
+        TypeDef::Optional { value } => *value,
+        _ => slot.ty,
+    };
+    let TypeDef::Reference { kind } = plan.types.get(ty.0 as usize)? else {
+        return None;
+    };
+    match kind {
+        RefKind::Instance { interface } => Some(interface.0),
+        RefKind::Verb { signature } => Some(signature.0),
+        RefKind::Collection { row_type } => Some(row_type.0),
+        _ => None,
+    }
+}
+
 impl Writer<'_> {
     /// Advances authenticated addresses, their one-shot capture records and
     /// the instances themselves in the plan publication transaction. The caller
@@ -329,27 +347,13 @@ impl Writer<'_> {
                 };
                 if edge.consumer_moves {
                     target.consumer = hash.0;
-                    let ty = plan.inputs.get(&edge.input).map(|slot| slot.ty);
-                    let ty = ty.map(|ty| match plan.types.get(ty.0 as usize) {
-                        Some(TypeDef::Optional { value }) => *value,
-                        _ => ty,
-                    });
                     // Signature and collection type numbers are local to the consumer.
-                    // A binding without a fitting input stays if one of its instances
-                    // was removed. It needs the new plans too, because every later
-                    // update and every load of a live consumer authenticates it.
-                    target.interface = match ty.and_then(|ty| plan.types.get(ty.0 as usize)) {
-                        Some(TypeDef::Reference {
-                            kind: RefKind::Instance { interface },
-                        }) => interface.0,
-                        Some(TypeDef::Reference {
-                            kind: RefKind::Verb { signature },
-                        }) => signature.0,
-                        Some(TypeDef::Reference {
-                            kind: RefKind::Collection { row_type },
-                        }) => row_type.0,
-                        _ => target.interface,
-                    };
+                    // After either endpoint is removed the consumer can drop
+                    // the input. A branch can still show both instances, so
+                    // keep the number of the last plan that had the input.
+                    if let Some(number) = handle_type(plan, edge.input) {
+                        target.interface = number;
+                    }
                 }
                 if edge.provider_moves {
                     target.provider = hash.0;

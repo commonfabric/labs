@@ -17,7 +17,7 @@ pub struct Migration<'a> {
 }
 
 impl<'a> Migration<'a> {
-    /// `removed` tells which instances an event has removed.
+    /// `removed` tells which instances the space has removed.
     pub fn begin(
         store: &mut Store,
         removed: &dyn Fn(Id) -> bool,

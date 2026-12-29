@@ -4,7 +4,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use commonfabric_core_ir::bundle::{BundleError, SourceManifest, content_hash, valid_path};
-use commonfabric_core_ir::plan::{ExecutablePlan, LineageId, PlanHash, SuccessionStatement};
+use commonfabric_core_ir::plan::{ExecutablePlan, LineageId, PlanHash};
 use rusqlite::params;
 
 use super::{
@@ -13,15 +13,6 @@ use super::{
 };
 
 type Hash = [u8; 32];
-
-/// Decodes a stored succession statement. One in the earlier version is
-/// refused, with a warning that says why.
-fn stored_succession(bytes: &[u8]) -> Result<SuccessionStatement> {
-    if SuccessionStatement::is_earlier_version(bytes) {
-        commonfabric_core_identity::warn_old_style("a stored succession statement");
-    }
-    Ok(SuccessionStatement::decode(bytes)?)
-}
 
 /// Canonical bytes supplied by a compiler, or a manifest from `SourceFiles::record`.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -161,6 +152,18 @@ impl<'a> SourcePlan<'a> {
     }
 }
 
+/// One verified lock on this connection. A save may replace the source
+/// of the same executable, and a different writer may change either blob.
+pub(super) struct SavedLock {
+    plan: PlanHash,
+    manifest: Hash,
+    version: i64,
+    changes: u64,
+    epoch: u64,
+    complete: bool,
+    bytes: Vec<u8>,
+}
+
 /// Retrieves the content-addressed lock without loading source modules
 /// or debug data into an ordinary view or event.
 fn source_lock(db: &Database, hash: PlanHash) -> Result<Option<Vec<u8>>> {
@@ -175,10 +178,14 @@ fn source_lock(db: &Database, hash: PlanHash) -> Result<Option<Vec<u8>>> {
     else {
         return Ok(None);
     };
+    lock_bytes(db, manifest).map(Some)
+}
+
+fn lock_bytes(db: &Database, manifest: Hash) -> Result<Vec<u8>> {
     let lock = SourceManifest::decode(&blob(db, &manifest)?)?
         .lock_hash
         .ok_or(Error::Format("Stored source has no lock"))?;
-    blob(db, &lock).map(Some)
+    blob(db, &lock)
 }
 
 impl Store {
@@ -207,75 +214,23 @@ impl Store {
         self.install(plans, Some((record, files)), None)
     }
 
-    /// Attaches one principal's canonical statement to an installed LIFE-62 hop.
-    /// The caller authenticates the signature. Replaying identical bytes is safe.
-    pub fn record_succession(&mut self, statement: &SuccessionStatement) -> Result<()> {
-        let claim = &statement.claim;
-        let bytes = statement.encode()?;
-        self.transact(|db, _| {
-            let changed = db.execute(
-                "UPDATE plan_history AS successor SET statement = ?1
-                 WHERE lineage = ?2 AND plan = ?3 AND (statement IS NULL OR statement = ?1)
-                   AND EXISTS (SELECT 1 FROM plan_history AS prior
-                       WHERE prior.lineage = ?2 AND prior.position = successor.position - 1
-                         AND prior.plan = ?4
-                         AND (?5 IS NULL OR (prior.bundle = ?5 AND successor.bundle = ?5)))",
-                params![
-                    bytes,
-                    claim.lineage.0,
-                    claim.successor_plan_hash.0,
-                    claim.predecessor_plan_hash.0,
-                    claim.bundle_hash
-                ],
-            )?;
-            if changed != 1 {
-                return Err(Error::Format("Expected one matching succession hop"));
-            }
-            // Park must leave only the metadata frame for WAL validation.
-            db.execute(
-                "INSERT OR IGNORE INTO meta VALUES ('plans_pending_checkpoint', x'01')",
-                [],
-            )?;
-            Ok(())
-        })
-    }
-
-    /// Reads signed statements in installation order, independently of signing order.
-    pub fn successions(&self, lineage: LineageId) -> Result<Vec<SuccessionStatement>> {
-        let mut statements = Vec::new();
-        let mut previous = None;
-        self.visit_history(lineage, |plan, bundle, signed| {
-            if let Some(bytes) = signed {
-                let statement = stored_succession(bytes)?;
-                let claim = &statement.claim;
-                let Some((prior, prior_bundle)) = previous else {
-                    return Err(Error::Format("Succession has no predecessor"));
-                };
-                if claim.lineage != lineage
-                    || claim.predecessor_plan_hash != prior
-                    || claim.successor_plan_hash != plan
-                    || claim
-                        .bundle_hash
-                        .is_some_and(|hash| hash != prior_bundle || hash != bundle)
-                {
-                    return Err(Error::Format("Succession differs from the installed hop"));
-                }
-                statements.push(statement);
-            }
-            // An unsigned install still determines the next hop's predecessor.
-            previous = Some((plan, bundle));
-            Ok(())
-        })?;
-        Ok(statements)
-    }
-
     /// Returns the ordered plan and bundle identities written by source installs.
     pub fn succession_history(&self, lineage: LineageId) -> Result<Vec<(PlanHash, Hash)>> {
         let mut versions = Vec::new();
-        self.visit_history(lineage, |plan, bundle, _| {
-            versions.push((plan, bundle));
-            Ok(())
-        })?;
+        if !has_history(&self.db)? {
+            return Ok(versions);
+        }
+        self.db.scan(
+            "SELECT position, plan, bundle FROM plan_history WHERE lineage = ? ORDER BY position",
+            [lineage.0],
+            |row| {
+                if row.get::<_, i64>(0)? != versions.len() as i64 {
+                    return Err(Error::Format("Nonconsecutive plan history"));
+                }
+                versions.push((PlanHash(row.get(1)?), row.get(2)?));
+                Ok(true)
+            },
+        )?;
         Ok(versions)
     }
 
@@ -292,31 +247,6 @@ impl Store {
             .pop()
             .ok_or(Error::Format("Missing source executable"))?;
         self.succession_history(decode_retained_plan(hash, &bytes)?.header.lineage)
-    }
-
-    fn visit_history(
-        &self,
-        lineage: LineageId,
-        mut visit: impl FnMut(PlanHash, Hash, Option<&[u8]>) -> Result<()>,
-    ) -> Result<()> {
-        if !has_history(&self.db)? {
-            return Ok(());
-        }
-        let mut expected = 0;
-        self.db.scan(
-            "SELECT position, plan, bundle, statement FROM plan_history WHERE lineage = ? ORDER BY position",
-            [lineage.0],
-            |row| {
-                if row.get::<_, i64>(0)? != expected {
-                    return Err(Error::Format("Nonconsecutive plan history"));
-                }
-                expected += 1;
-                let signed = row.get_ref(3)?.as_blob_or_null()
-                    .map_err(|_| Error::Format("Invalid succession bytes"))?;
-                visit(PlanHash(row.get(1)?), row.get(2)?, signed)?;
-                Ok(true)
-            },
-        )
     }
 
     /// Reads the plan's source identity without fetching the bundle or modules (STORE-82).
@@ -344,11 +274,90 @@ impl Store {
 
     /// The lock that was saved with a plan, or `None` for one without source.
     pub fn source_lock(&self, hash: PlanHash) -> Result<Option<Vec<u8>>> {
-        source_lock(&self.db, hash)
+        self.read_lock(hash, false)
     }
 
-    /// Reads source on demand. The caller checks plan delivery permission
-    /// before looking up the hash (LABEL-96).
+    /// Returns a lock for name resolution after checking the entire saved
+    /// bundle, including the modules and debug data.
+    pub fn retained_source_lock(&self, hash: PlanHash) -> Result<Option<Vec<u8>>> {
+        self.read_lock(hash, true)
+    }
+
+    fn read_lock(&self, hash: PlanHash, complete: bool) -> Result<Option<Vec<u8>>> {
+        let db = &self.db;
+        let full = || {
+            Ok::<_, Error>(
+                read(db, hash)?
+                    .and_then(|bundle| bundle.files)
+                    .map(|files| files.lock),
+            )
+        };
+        if !db.db.is_autocommit() {
+            return if complete {
+                full()
+            } else {
+                source_lock(db, hash)
+            };
+        }
+        let changes = db.db.total_changes();
+        let epoch = self.readers.combined.epoch();
+        let tx = db.db.unchecked_transaction()?;
+        // Read the plan and the validation token together, so an absent
+        // source returns no row. A full read also checks fileless bundles.
+        let mut metadata = db.query(
+            "SELECT bundle_hash, entry_path, compiler_version, export_name, debug_hash, has_files,
+                    (SELECT data_version FROM temp.pragma_data_version())
+             FROM plans WHERE hash=? AND bundle_hash IS NOT NULL AND (has_files=1 OR ?)",
+            params![hash.0, complete],
+            |row| {
+                Ok((
+                    row.get::<_, Hash>(0)?,
+                    row.get::<_, i64>(6)?,
+                    complete.then(|| details(row)).transpose()?,
+                ))
+            },
+        )?;
+        let Some((manifest, version, source)) = metadata.pop() else {
+            tx.rollback()?;
+            return Ok(None);
+        };
+        if let Some(lock) = db.saved_lock.borrow().as_ref()
+            && lock.plan == hash
+            && lock.manifest == manifest
+            && lock.changes == changes
+            && lock.version == version
+            && lock.epoch == epoch
+            && (!complete || lock.complete)
+        {
+            tx.rollback()?;
+            return Ok(Some(lock.bytes.clone()));
+        }
+        let bytes = if let Some(source) = source {
+            load_bundle(db, manifest, source)?
+                .files
+                .map(|files| files.lock)
+        } else {
+            Some(lock_bytes(db, manifest)?)
+        };
+        tx.rollback()?;
+        if let Some(bytes) = &bytes
+            && bytes.len() <= 64 * 1024
+        {
+            db.saved_lock.replace(Some(SavedLock {
+                plan: hash,
+                manifest,
+                changes,
+                version,
+                epoch,
+                complete,
+                bytes: bytes.clone(),
+            }));
+        }
+        Ok(bytes)
+    }
+
+    /// Reads source on demand. The caller checks access to the revision
+    /// before returning any of its contents (LABEL-96).
     pub fn source_bundle(&self, hash: PlanHash) -> Result<Option<StoredSourceBundle>> {
         read(&self.db, hash)
     }
@@ -391,27 +400,44 @@ fn blob(db: &Database, hash: &Hash) -> Result<Vec<u8>> {
     fetch_blob(db, hash)?.ok_or(Error::Format("Missing or corrupt source blob"))
 }
 
+struct Details {
+    entry: String,
+    compiler_version: String,
+    export: String,
+    debug_hash: Option<Hash>,
+    has_files: bool,
+}
+
+fn details(row: &rusqlite::Row<'_>) -> rusqlite::Result<Details> {
+    Ok(Details {
+        entry: row.get(1)?,
+        compiler_version: row.get(2)?,
+        export: row.get(3)?,
+        debug_hash: row.get(4)?,
+        has_files: row.get(5)?,
+    })
+}
+
 fn read(db: &Database, hash: PlanHash) -> Result<Option<StoredSourceBundle>> {
-    let Some((bundle_hash, entry, compiler_version, export, debug_hash, has_files)) = db
-        .query(
-            "SELECT bundle_hash, entry_path, compiler_version, export_name, debug_hash, has_files
-             FROM plans WHERE hash = ? AND bundle_hash IS NOT NULL",
-            [hash.0],
-            |row| {
-                Ok((
-                    row.get::<_, Hash>(0)?,
-                    row.get(1)?,
-                    row.get(2)?,
-                    row.get(3)?,
-                    row.get::<_, Option<Hash>>(4)?,
-                    row.get::<_, bool>(5)?,
-                ))
-            },
-        )?
-        .pop()
-    else {
-        return Ok(None);
-    };
+    db.query(
+        "SELECT bundle_hash, entry_path, compiler_version, export_name, debug_hash, has_files
+         FROM plans WHERE hash = ? AND bundle_hash IS NOT NULL",
+        [hash.0],
+        |row| Ok((row.get(0)?, details(row)?)),
+    )?
+    .pop()
+    .map(|(hash, source)| load_bundle(db, hash, source))
+    .transpose()
+}
+
+fn load_bundle(db: &Database, bundle_hash: Hash, source: Details) -> Result<StoredSourceBundle> {
+    let Details {
+        entry,
+        compiler_version,
+        export,
+        debug_hash,
+        has_files,
+    } = source;
     let bytes = blob(db, &bundle_hash)?;
     let files = if has_files {
         let manifest = SourceManifest::decode(&bytes)?;
@@ -434,7 +460,7 @@ fn read(db: &Database, hash: PlanHash) -> Result<Option<StoredSourceBundle>> {
     } else {
         None
     };
-    Ok(Some(StoredSourceBundle {
+    Ok(StoredSourceBundle {
         bundle_hash,
         entry,
         compiler_version,
@@ -442,7 +468,7 @@ fn read(db: &Database, hash: PlanHash) -> Result<Option<StoredSourceBundle>> {
         export,
         files,
         debug: debug_hash.map(|hash| blob(db, &hash)).transpose()?,
-    }))
+    })
 }
 
 // A blob can also be held by a row or a log entry. Only plan links decide
@@ -523,7 +549,7 @@ pub(super) fn record_install(
 ) -> Result<()> {
     let last = db
         .query(
-            "SELECT position, plan, bundle, statement FROM plan_history
+            "SELECT position, plan, bundle FROM plan_history
              WHERE lineage = ? ORDER BY position DESC LIMIT 1",
             [lineage.0],
             |row| {
@@ -531,20 +557,14 @@ pub(super) fn record_install(
                     row.get::<_, i64>(0)?,
                     row.get::<_, Hash>(1)?,
                     row.get::<_, Hash>(2)?,
-                    row.get::<_, Option<Vec<u8>>>(3)?,
                 ))
             },
         )?
         .pop();
-    if let Some((position, plan, old, signed)) = &last
+    if let Some((position, plan, old)) = &last
         && *plan == hash.0
     {
         if *old != bundle {
-            if let Some(bytes) = signed
-                && stored_succession(bytes)?.claim.bundle_hash.is_some()
-            {
-                return Err(Error::Format("Cannot replace a signed succession bundle"));
-            }
             db.execute(
                 "UPDATE plan_history SET bundle = ? WHERE lineage = ? AND position = ?",
                 params![bundle, lineage.0, position],

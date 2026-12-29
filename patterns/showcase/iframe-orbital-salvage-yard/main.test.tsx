@@ -14,7 +14,7 @@ export const scene =
     return [
       a.sends(p.start, undefined),
       b.sends(p.start, undefined),
-      r.sends(p.start, undefined).refused("role"),
+      r.sends(p.start, undefined),
       a.sees(p.modules, (rows) => rows.length === 4),
       a.sends(
         p.transform,

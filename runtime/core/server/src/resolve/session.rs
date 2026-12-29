@@ -443,7 +443,7 @@ impl Resolver<'_> {
         ids: &SessionIds,
         event: &EventMessage,
         installed: bool,
-        verified: Option<(PlanHash, &ExecutablePlan)>,
+        verified: Option<(PlanHash, PlanHash, &ExecutablePlan)>,
     ) -> Result<Datum, ReasonClass> {
         use ReasonClass::{Invalid, NotFound, Unavailable};
         // Each reference among the arguments is resolved under `access`.
@@ -458,16 +458,20 @@ impl Resolver<'_> {
         else {
             return Err(NotFound);
         };
-        if event.plan.is_some_and(|hash| hash != instance.plan.0) {
-            return Err(Invalid);
-        }
-        // The directory has already verified these exact installed bytes.
-        // Session identity, target visibility and reference checks still run.
+        // The directory verifies the path from the installed page to the
+        // handler. An applied handler declares its own argument types.
         let declarations;
         let plan = match verified {
-            Some((hash, plan)) if hash == instance.plan => plan,
+            Some((page, handler, plan))
+                if page == instance.plan && event.plan == Some(handler.0) =>
+            {
+                plan
+            }
             Some(_) => return Err(Invalid),
             None => {
+                if event.plan.is_some_and(|hash| hash != instance.plan.0) {
+                    return Err(Invalid);
+                }
                 declarations =
                     super::Declarations::load(store, instance.plan).map_err(|_| Unavailable)?;
                 &declarations.plan
@@ -817,8 +821,9 @@ impl Visible {
                 self.edits(&mut input, delivered)?;
                 continue;
             }
-            if tag == 4 {
-                delivered.extend(commonfabric_core_abi::resolve::session_rows(&mut input)?);
+            if matches!(tag, 4 | 5) {
+                let named = commonfabric_core_abi::resolve::session_rows(tag, &mut input)?;
+                delivered.extend(named);
                 continue;
             }
             let key = (Source::Relation(input.u32()?), input.fixed()?);
@@ -1221,6 +1226,7 @@ mod visibility_tests {
             },
             created_at: 0.,
             owning_row: None,
+            provenance: Default::default(),
             arguments: Default::default(),
             dependencies: vec![],
         };
@@ -1308,6 +1314,7 @@ mod visibility_tests {
             session_values: vec![0; 4],
             dependencies: vec![],
             evidence: None,
+            statement: vec![],
         };
         assert!(ids.permits(&event));
         let mut delta = 1u32.to_le_bytes().to_vec();

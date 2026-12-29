@@ -8,10 +8,7 @@
       "gpt-5.4": {
         "native_tools": {
           "web_search": {
-            "destination": {
-              "confidentiality": [],
-              "integrity": []
-            },
+            "recipient": "everyone",
             "tool": {
               "external_web_access": true,
               "type": "web_search"

@@ -25,12 +25,11 @@ export function showUnconfirmed(
 ) {
   const notice = document.createElement("dialog");
   const heading = document.createElement("h2");
-  heading.textContent =
-    "Update paused. These unconfirmed actions could not be saved.";
+  heading.textContent = "These unconfirmed actions could not be saved.";
   const list = document.createElement("ol");
-  for (const { label, space, instance, clientEventId } of actions) {
+  for (const { label } of actions) {
     const item = document.createElement("li");
-    item.textContent = [label, space, instance, clientEventId].join(" · ");
+    item.textContent = label;
     list.append(item);
   }
   const reload = document.createElement("button");
@@ -66,8 +65,8 @@ export interface Runtime {
    */
   recovers?(error: unknown): boolean;
 
-  /** The number of mounted views, which give up their subscriptions at the end. */
-  views?(): number;
+  /** The number of subscriptions the page releases when the tab closes. */
+  subscriptions?(): number;
 }
 
 /** Scrubs invitations before constructing a runtime or opening a connection. */
@@ -130,8 +129,10 @@ export async function startSession(runtime: Runtime, current?: RowLocation) {
     discard: (space, reason) => peer.discard(space, reason),
     buildScope: "startup",
     replace(build) {
-      // The new build restores this tab's actions.
+      // The new build restores this tab's actions. The person can have moved
+      // to a history entry that does not name the tab.
       writeLocation();
+      showLocation(tab);
       return peer.replace(build);
     },
     warn: showUnconfirmed,
@@ -144,7 +145,7 @@ export async function startSession(runtime: Runtime, current?: RowLocation) {
     globalThis.removeEventListener("pagehide", close);
     // A page can be reloaded before the write at the end of the start.
     writeLocation();
-    session.close(runtime.views?.());
+    session.close(runtime.subscriptions?.());
     stop();
   }
   globalThis.addEventListener("pagehide", close);

@@ -99,10 +99,10 @@ fn person_of(settings: &Map<String, Value>) -> Result<String, String> {
 }
 
 /// `config person`: names the person that the profile `stated` works for in
-/// its `ceiling` and in its gateway's `service` label. Returns what changed.
+/// its `ceiling`. Returns what changed.
 pub(crate) fn name_person(home: &Home, stated: Option<String>) -> Result<String, String> {
     let name = harness_records::ProfileName::from(stated.unwrap_or_else(|| NAME.into()));
-    let mut configuration = home.configuration()?;
+    let configuration = home.configuration()?;
     let mut profiles = home.profiles()?;
     let profile = profiles
         .get_mut(&name)
@@ -118,77 +118,36 @@ pub(crate) fn name_person(home: &Home, stated: Option<String>) -> Result<String,
     let [person] = &named[..] else {
         return Err(format!(
             "The profile `{name}` works for {} people, and the command names one. Edit the \
-             profile's `ceiling` and the gateway's `service` label.",
+             profile's `ceiling`.",
             named.len()
         ));
     };
     let gateway = profile.model.gateway.to_string();
-    let entry = configuration
-        .gateways
-        .get_mut(gateway.as_str())
-        .ok_or_else(|| format!("There is no gateway `{gateway}`."))?;
+    if !configuration.gateways.contains_key(gateway.as_str()) {
+        return Err(format!("There is no gateway `{gateway}`."));
+    }
     let readable = readable(person);
-    // Each clause of these labels names somebody whose data is admitted, so a
-    // further clause takes nothing away.
-    let admit = |label: &mut Label| {
-        let missing = !commonfabric_core_kernel::can_write(&readable.0, &label.0);
-        if missing {
-            label
+    Ok(
+        if !commonfabric_core_kernel::can_write(&readable.0, &profile.ceiling.0) {
+            profile
+                .ceiling
                 .0
                 .confidentiality
-                .extend(readable.0.confidentiality.clone());
-        }
-        missing
-    };
-    // The gateway comes first: a ceiling above its label cannot be used.
-    let service = admit(&mut entry.service);
-    let ceiling = admit(&mut profile.ceiling);
-    let mut before = None;
-    if service {
-        let label = json!(entry.service);
-        before = Some(change(
-            &home.configuration_file(),
-            Exposure::Read,
-            |file| file["gateways"][&gateway]["service"] = label,
-        )?);
-    }
-    if ceiling {
-        let label = json!(profile.ceiling);
-        let changed = change(&home.profiles_file(), Exposure::None, |file| {
-            file["profiles"][name.as_str()]["ceiling"] = label;
-        });
-        if let Err(problem) = changed {
-            // The gateway admits the person only together with the profile.
-            let undone = before.map(|bytes| private::write(&home.configuration_file(), &bytes));
-            return Err(match undone {
-                Some(Err(other)) => format!("{problem} {other}"),
-                _ => problem,
-            });
-        }
-    }
-    Ok(if service || ceiling {
-        format!(
-            "The profile `{name}` now admits what {person} can read, and may send it to the model \
+                .extend(readable.0.confidentiality);
+            let path = home.profiles_file();
+            let bytes = private::read(&path, Exposure::None)?
+                .ok_or_else(|| format!("There is no file {}.", path.display()))?;
+            let mut file: Value = home::parse(&path, &bytes)?;
+            file["profiles"][name.as_str()]["ceiling"] = json!(profile.ceiling);
+            private::write(&path, format!("{file:#}\n").as_bytes())?;
+            format!(
+                "The profile `{name}` now admits what {person} can read, and may send it to the model \
              provider of the gateway `{gateway}`. Restart `cf-harness serve` if it runs."
-        )
-    } else {
-        format!("The profile `{name}` and the gateway `{gateway}` already name {person}.")
-    })
-}
-
-/// Changes the JSON file at `path` and leaves its other values. Returns what
-/// the file held before.
-fn change(
-    path: &Path,
-    exposure: Exposure,
-    edit: impl FnOnce(&mut Value),
-) -> Result<Vec<u8>, String> {
-    let bytes = private::read(path, exposure)?
-        .ok_or_else(|| format!("There is no file {}.", path.display()))?;
-    let mut file: Value = home::parse(path, &bytes)?;
-    edit(&mut file);
-    private::write(path, format!("{file:#}\n").as_bytes())?;
-    Ok(bytes)
+            )
+        } else {
+            format!("The profile `{name}` already names {person}.")
+        },
+    )
 }
 
 /// A name that a later command is given: it needs no quotes in a shell and
@@ -274,7 +233,6 @@ impl Files {
 
         let provider = options.fabric.as_deref().map(fabric).transpose()?;
         let mut starter = starter(&gateway, options.model.clone(), provider);
-        // The agent may read what its person may, so both labels name them.
         let person = people(&starter)?.pop();
         if let Some(person) = &person {
             starter.ceiling = readable(person);
@@ -286,7 +244,6 @@ impl Files {
             "adapter": adapter,
             "format": format,
             "address": options.address,
-            "service": &starter.ceiling,
             "models": { &options.model: {} },
         });
         let credential = match adapter {

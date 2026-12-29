@@ -15,7 +15,9 @@ import {
   type Bytes,
   type Control,
   decodeControl,
+  decodeServerMessage,
   encodeControl,
+  encodeMessage,
   spaceArguments,
 } from "@commonfabric/client/protocol";
 import { describe, it } from "@commonfabric/test-support/test";
@@ -33,6 +35,7 @@ import {
 } from "../../client/integration/directory.ts";
 import { newestBuild } from "../../client/src/boot/reload.ts";
 import { RowDriver } from "../../client/src/driver/mod.ts";
+import { hasRoute } from "../../client/src/protocol/codec.ts";
 import {
   detachDelegation,
   didFromDigest,
@@ -233,11 +236,32 @@ interface Network {
   /** Sessions that opened with this chain receive nothing more. */
   silent?: string;
 
-  /** Each session that opens with this chain is lost at its first request. */
+  /**
+   * Each session that opened with this chain loses its connection as soon as
+   * it sends its first request.
+   */
   lost?: string;
 
-  /** Called for each socket that closed for that reason. */
+  /** Called for each socket that closed because the network was down. */
   onRefused?: () => void;
+
+  /** Called for each session that lost its connection after it opened. */
+  onLost?: () => void;
+
+  /** The number of next sockets that the server refuses as unavailable. */
+  unavailable: number;
+
+  /** Called for each socket that the server refused as unavailable. */
+  onUnavailable?: () => void;
+
+  /**
+   * The first session that opens with this chain is refused its view. Unless
+   * `onWithheld` is set, the next two sockets are refused as unavailable.
+   */
+  withheld?: string;
+
+  /** Called when a session is refused its view. */
+  onWithheld?: () => void;
 }
 
 /** One session socket of the page, as its route saw it. */
@@ -270,6 +294,18 @@ async function routeSessions(page: Page, server: string, network: Network) {
       network.onRefused?.();
       return;
     }
+    if (network.unavailable) {
+      network.unavailable--;
+      route.send(Buffer.from(encodeControl({
+        kind: "refused",
+        reason: "unavailable",
+        features: [],
+        retryAfterMs: 100,
+      })));
+      route.close();
+      network.onUnavailable?.();
+      return;
+    }
     const upstream = route.connectToServer();
     const session: Session = { kind: "", chain: "", open: true, page: route };
     sessions.push(session);
@@ -286,6 +322,7 @@ async function routeSessions(page: Page, server: string, network: Network) {
         closed();
         route.close();
         upstream.close();
+        network.onLost?.();
         return;
       }
       if (typeof message !== "string" && !session.kind) {
@@ -303,6 +340,29 @@ async function routeSessions(page: Page, server: string, network: Network) {
       upstream.send(message);
     });
     upstream.onMessage((message) => {
+      if (session.chain && session.chain === network.withheld) {
+        const bytes = new Uint8Array(message as Buffer);
+        const reply = hasRoute(bytes[5])
+          ? decodeServerMessage(bytes)
+          : undefined;
+        const asked = reply?.kind === "first"
+          ? reply
+          : reply?.kind === "frame"
+          ? reply.deltas.find((d) => d.requestId)
+          : undefined;
+        if (reply && "seq" in reply && asked?.requestId) {
+          if (network.onWithheld) network.onWithheld();
+          else network.unavailable = 2;
+          route.send(Buffer.from(encodeMessage({
+            kind: "refusal",
+            seq: reply.seq,
+            subId: asked.subId,
+            requestId: asked.requestId,
+            reason: "refused",
+          })));
+          return;
+        }
+      }
       if (session.chain !== network.silent || !session.chain) {
         route.send(message);
       }
@@ -391,7 +451,7 @@ async function drive(page: Page) {
         }
         listed.publish(build, deployment, served);
         unlisted.publish(build, deployment, served);
-        const network: Network = { down: false };
+        const network: Network = { down: false, unavailable: 0 };
         const sessions = await routeSessions(page, deployment.url, network);
         const ready = () =>
           page.locator("body[data-ready=true]").waitFor({ state: "attached" });
@@ -455,7 +515,27 @@ async function drive(page: Page) {
             [first, owner.did],
           ),
         ).toEqual([owner.did, did, expect.any(String)]);
+        // A mount whose element leaves the page stops waiting.
+        const waiting = Promise.withResolvers<void>();
+        network.unavailable = Infinity;
+        network.onUnavailable = waiting.resolve;
+        const gone = page.evaluate((a) => {
+          const element = document.createElement("section");
+          element.id = "gone";
+          document.body.append(element);
+          return host.failure("gone", a);
+        }, address);
+        await waiting.promise;
+        await page.evaluate(() => document.getElementById("gone")!.remove());
+        expect(await gone).toBe("The element left the page");
+        const attempts = { after: 0 };
+        network.onUnavailable = () => attempts.after++;
+
+        // An unavailable server delays a mount and does not end it.
+        network.unavailable = 2;
         await mount("first");
+        expect(network.unavailable).toBe(0);
+        expect(attempts.after).toBe(2);
         await mount("second");
         await both(1);
         expect(sessions.map((s) => s.kind)).toEqual(["engine", "engine"]);
@@ -556,19 +636,23 @@ async function drive(page: Page) {
 
         // So does the server's notice of a restart, after the interval it
         // states.
-        for (const session of sessions.filter((s) => s.open)) {
-          session.page.send(Buffer.from(encodeControl({
-            kind: "closing",
-            reason: "restart",
-            retryAfterMs: 200,
-          })));
-          session.page.close();
-        }
+        const restart = () => {
+          for (const session of sessions.filter((s) => s.open)) {
+            session.page.send(Buffer.from(encodeControl({
+              kind: "closing",
+              reason: "restart",
+              retryAfterMs: 200,
+            })));
+            session.page.close();
+          }
+        };
+        restart();
         await counter("first", 4).click();
         await kept(5);
 
         // The page also learns of the loss when a renewal's new connection
-        // drops while the journal asks for the answer to a click.
+        // drops while the journal asks for the answer to a click. Either view
+        // can be the first to move.
         await page.evaluate(() => {
           host.connections.length = 0;
         });
@@ -587,6 +671,16 @@ async function drive(page: Page) {
         network.lost = undefined;
         await heard(true);
         await kept(6);
+        // Each view reports one loss and one return, or nothing where it lost
+        // no connection.
+        await page.waitForFunction(() =>
+          host.connections.findLast(([id]) => id === "second")?.[1] !== false
+        );
+        const told = await page.evaluate(() => host.connections);
+        const toldBy = (view: string) =>
+          told.filter(([id]) => id === view).map(([, now]) => now);
+        expect(toldBy("first")).toEqual([false, true]);
+        expect([[], [false, true]]).toContainEqual(toldBy("second"));
         expect(await page.evaluate(() => host.errors)).toEqual([]);
 
         // After a reload the page restores the renewed device.
@@ -595,11 +689,32 @@ async function drive(page: Page) {
         const restored = await page.evaluate(() => host.restore());
         expect(restored?.slice(0, 2)).toEqual([owner.did, did]);
         await mount("first");
-        await counter("first", 6).waitFor();
+        await mount("second");
+        await both(6);
+
+        // Views wait while a server that restarted refuses sessions. The
+        // intervals between attempts are short again in the new page.
+        await stale(6);
+        restart();
+        network.unavailable = 3;
+        await counter("first", 6).click();
+        await kept(7);
+        expect(network.unavailable).toBe(0);
+        expect(await page.evaluate(() => host.errors)).toEqual([]);
+        // The host hears of the wait once, and not of each attempt.
+        await heard(true);
+        expect(
+          await page.evaluate(() =>
+            host.connections.filter(([id]) => id === "first").map(([, now]) =>
+              now
+            )
+          ),
+        ).toEqual([false, true]);
 
         // A core that cannot read the pattern's plan ends its own mount, so
         // that the host serves the newest build. When that build has the same
         // core, the host learns that the page cannot be shown.
+        await page.evaluate(() => host.close("second"));
         const refusing = refusingCore("invalid_plan");
         served.set("/old.wasm", refusing);
         await page.evaluate(
@@ -621,7 +736,84 @@ async function drive(page: Page) {
         ]);
         await page.evaluate(() => host.close("third"));
         served.set(core, readable);
-        await counter("first", 6).waitFor();
+        await counter("first", 7).waitFor();
+
+        // A view that the server refused is drawn from the start, also when
+        // the server description cannot be read, a socket closes before it
+        // opens a session, and a session loses its connection before the view
+        // is there. The host hears of one loss and one return. The intervals
+        // between attempts are short again in a new mount.
+        await page.evaluate(() => host.close("first"));
+        await mount("first");
+        await counter("first", 7).waitFor();
+        await page.evaluate(() => {
+          host.connections.length = 0;
+        });
+        const redrawn = delegation(
+          owner,
+          did,
+          deployment.identity,
+          2_700_000n,
+        );
+        const description = new URL("/.well-known/cf-server", deployment.url)
+          .href;
+        const faults: string[] = [];
+        network.withheld = detached(redrawn);
+        network.onWithheld = () => {
+          network.withheld = undefined;
+          network.down = true;
+        };
+        network.onRefused = () => {
+          faults.push("socket");
+          network.down = false;
+          network.lost = detached(redrawn);
+        };
+        network.onLost = () => {
+          faults.push("session");
+          network.lost = undefined;
+        };
+        await page.route(description, async (route) => {
+          if (!network.down || faults.length) return await route.fallback();
+          faults.push("description");
+          await route.abort();
+        });
+        await page.evaluate((s) => host.renew(s), redrawn);
+        await heard(false);
+        await heard(true);
+        await counter("first", 7).waitFor();
+        await page.unroute(description);
+        network.onWithheld = network.onRefused = network.onLost = undefined;
+        expect(faults).toEqual(["description", "socket", "session"]);
+        expect(
+          await page.evaluate(() => host.connections.map(([, now]) => now)),
+        ).toEqual([false, true]);
+        expect(await page.evaluate(() => host.errors.splice(0))).toHaveLength(
+          1,
+        );
+
+        // The host hears that a view is gone when the server refuses it and
+        // is then unavailable. The connection was not lost before.
+        await page.evaluate(() => {
+          host.connections.length = 0;
+        });
+        const barred = delegation(
+          owner,
+          did,
+          deployment.identity,
+          3_000_000n,
+        );
+        network.withheld = detached(barred);
+        network.onUnavailable = () => network.withheld = undefined;
+        await page.evaluate((s) => host.renew(s), barred);
+        await heard(false);
+        await heard(true);
+        await counter("first", 7).waitFor();
+        expect(network.unavailable).toBe(0);
+        expect(
+          await page.evaluate(() => host.connections.map(([, now]) => now)),
+        ).toEqual([false, true]);
+        expect((await page.evaluate(() => host.errors.splice(0))).length)
+          .toBeGreaterThan(0);
 
         // A revocation ends the mount, and the host learns why.
         await revoke(deployment, owner, home, did);
@@ -635,7 +827,7 @@ async function drive(page: Page) {
           [delegation(owner, brief, deployment.identity, 15_000n), owner.did],
         );
         await mount("third");
-        await counter("third", 6).waitFor();
+        await counter("third", 7).waitFor();
         await endedAs("third", "ended authority");
         expect(await page.locator("#third").innerHTML()).toBe("");
         expect(await page.evaluate(() => host.errors)).toEqual([]);
@@ -775,11 +967,12 @@ async function exerciseShell(
 }
 
 /** Where the installed pattern is drawn, and which pattern it is. */
-type Surface = "host" | "shell" | "links";
+type Surface = "host" | "shell" | "links" | "refusal";
 
 /** Installs the pattern and the exact script that speaks the v1 port protocol. */
 async function compiledGuest(page: Page, surface: Surface = "host") {
   const links = surface === "links";
+  const plain = links || surface === "refusal";
   const seed = crypto.getRandomValues(new Uint8Array(32));
   const owner = new SigningKey(seed);
   const listed = hostServer();
@@ -803,7 +996,7 @@ async function compiledGuest(page: Page, surface: Surface = "host") {
           [
             "main.tsx",
             encode(
-              links ? linkPattern : `
+              links ? linkPattern : surface === "refusal" ? refusalPattern : `
 import { guest, handler, pattern, UI, type Default, type Presence } from "@commonfabric/pattern-language";
 interface State { count: Default<number,0>; cursor:Presence<number> }
 interface Contract { inputs: {count:number}; verbs:{increment:{by:number}}; presence:{cursor:number}; self:{}; participants:{} }
@@ -849,7 +1042,7 @@ addEventListener("message",function listen(event) {
 `),
           ],
         ]);
-        if (links) {
+        if (plain) {
           for (const path of [...modules.keys()]) {
             if (path !== "main.tsx") modules.delete(path);
           }
@@ -862,7 +1055,7 @@ addEventListener("message",function listen(event) {
             undefined,
             { check: true, condition: { kind: "first" } },
           );
-          if (!links) {
+          if (!plain) {
             expect(preview.guests).toHaveLength(1);
             expect(preview.guests![0]).toContain("input count");
             expect(preview.guests![0]).toContain("verb increment");
@@ -914,6 +1107,10 @@ addEventListener("message",function listen(event) {
         );
         if (surface === "shell") {
           await exerciseShell(page, address, url, seed);
+          return;
+        }
+        if (surface === "refusal") {
+          await exerciseRefusal(page, address);
           return;
         }
         if (links) {
@@ -1288,4 +1485,102 @@ describe("links and title", () => {
   it("T-CLIENT-31 follows released links in WebKit", {
     ignore: !playwrightInstalled("webkit"),
   }, () => webkit((page) => compiledGuest(page, "links")));
+});
+
+const refusalPattern = await Deno.readTextFile(
+  new URL("./refusal.fixture.tsx", import.meta.url),
+);
+
+/** Refuses actions of views that a scrolled host page mounts. */
+async function exerciseRefusal(page: Page, address: string) {
+  const alert = page.getByRole("alert");
+  const dismiss = page.getByRole("button", { name: "Dismiss" });
+  const buy = (id: string) =>
+    page.locator("#" + id).getByRole("button", { name: "Buy two" });
+  const mount = (id: string) =>
+    page.evaluate(([i, a]) => host.mount(i, a), [id, address]);
+  // The point where the message's text starts, and what a press there meets.
+  const place = () =>
+    alert.evaluate((message) => {
+      const { x, y } = message.getBoundingClientRect();
+      const tree = message.getRootNode() as Document | ShadowRoot;
+      return {
+        y,
+        uncovered: message.contains(tree.elementFromPoint(x + 2, y + 2)),
+      };
+    });
+
+  // The host's own rules reach neither the message nor its column.
+  await page.evaluate(() => {
+    const bar = document.createElement("header");
+    bar.style.cssText = "position:fixed; inset:0 0 auto; height:90px;" +
+      "background:Canvas; z-index:1";
+    const rules = document.createElement("style");
+    rules.textContent = ":root { scroll-padding-top:90px }" +
+      "body > div { min-height:100vh } p { display:none }";
+    document.body.append(bar);
+    document.head.append(rules);
+  });
+  await mount("first");
+  await buy("first").press("Enter");
+  await alert.waitFor();
+  expect(await page.evaluate(() => scrollY)).toBeGreaterThan(1000);
+  expect(await place()).toMatchObject({ uncovered: true });
+  const { y } = await place();
+  expect(y).toBeGreaterThanOrEqual(90);
+  expect(y).toBeLessThan(150);
+  expect(
+    await page.locator("body > .cf-notices").evaluate((e) =>
+      e.getBoundingClientRect().height
+    ),
+  ).toBeLessThan(120);
+
+  // The keyboard returns to the control that was refused.
+  await dismiss.press("Enter");
+  await alert.waitFor({ state: "detached" });
+  expect(
+    await buy("first").evaluate((button) => button === document.activeElement),
+  ).toBe(true);
+  await page.evaluate(() => host.close("first"));
+
+  // A modal dialog of the host makes the rest of the page inert. This one is
+  // in a component's shadow tree and shows the view through a slot. The
+  // view's own element has no size.
+  await page.evaluate(() => {
+    const component = document.createElement("div");
+    const dialog = document.createElement("dialog");
+    dialog.append(document.createElement("slot"));
+    component.attachShadow({ mode: "open" }).append(dialog);
+    const second = document.getElementById("second")!;
+    second.style.display = "contents";
+    component.append(second);
+    document.body.append(component);
+    dialog.showModal();
+  });
+  await mount("second");
+  await buy("second").click();
+  await alert.waitFor();
+  expect(await place()).toMatchObject({ uncovered: true });
+  await dismiss.click();
+  await alert.waitFor({ state: "detached" });
+
+  // A message goes with its view, also when the host leaves the mount open.
+  await buy("second").click();
+  await alert.waitFor();
+  await page.evaluate(() => {
+    const second = document.getElementById("second")!;
+    second.replaceWith(document.createElement("section"));
+  });
+  await alert.waitFor({ state: "detached" });
+  expect(await page.locator(".cf-notices").count()).toBe(0);
+}
+
+describe("refused action", () => {
+  it(
+    "shows the reason in the window of a scrolled host page and in its dialog",
+    {
+      ignore: noChrome,
+    },
+    () => chrome((page) => compiledGuest(page, "refusal")),
+  );
 });

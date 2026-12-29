@@ -318,6 +318,7 @@ impl<'a> Lower<'a, '_> {
                 },
                 bindings,
                 element: None,
+                stored: vec![],
             },
         );
         // A defaulted Text has a string projection even when its provider
@@ -569,6 +570,7 @@ impl<'a> Lower<'a, '_> {
             .site_id(&path)
             .map_err(|_| f.fail("missing application site"))?;
         let child = app.target.rsplit(['#', '/']).next().unwrap_or(&app.target);
+        let stored = self.stored_fields(f, &app, &args);
         let mut bindings = Map::new();
         for (name, arg) in args {
             let input = InputId(
@@ -620,7 +622,13 @@ impl<'a> Lower<'a, '_> {
                     kind: RefKind::Verb { signature },
                 });
                 bindings.insert(input, Capture::Verb { handler, state });
+                let local = self.entry
+                    && commonfabric_core_verify::predictable(&self.plan, handler, |_| true);
+                *self.local_verbs.entry(input).or_insert(true) &= local;
                 continue;
+            }
+            if matches!(field.ty, Ty::Verb(_)) {
+                self.local_verbs.insert(input, false);
             }
             if matches!(field.ty, Ty::Optional(_) | Ty::Nullable(_))
                 && let ArgumentValue::Expression(e) = arg
@@ -647,6 +655,9 @@ impl<'a> Lower<'a, '_> {
                     return Err(self.plan_error(&f.file, e.span(), format!("{problem}.")));
                 }
                 let relation = self.state[&source].relation;
+                if self.plan.relations[&relation].scope == Scope::PerSession {
+                    self.notice(&f.file, e.span(), TAB_LIST, &empty_tab_list(&source));
+                }
                 let row_type = self.plan.relations[&relation].row_type;
                 self.ty(TypeDef::Reference {
                     kind: RefKind::Collection { row_type },
@@ -711,6 +722,21 @@ impl<'a> Lower<'a, '_> {
                         && self.provider_call(f, e).is_some() =>
                 {
                     let call = self.provider_call(f, e).unwrap();
+                    if let Expression::Identifier(child) = e.get_inner_expression() {
+                        let made = match call.callee.get_inner_expression() {
+                            Expression::Identifier(id) => Some(id.name.as_str()),
+                            other => other
+                                .as_member_expression()
+                                .and_then(|m| m.static_property_name()),
+                        };
+                        let pattern = made
+                            .map_or_else(|| "the pattern".to_owned(), |name| format!("`{name}`"));
+                        let message = format!(
+                            "A server cannot open a page that passes on `{}` yet, because nothing stores that instance. Make it in a handler and store it, or render {pattern} directly on the page with its required inputs.",
+                            child.name
+                        );
+                        self.notice(&f.file, child.span, "LANG-59", &message);
+                    }
                     let (v, outputs) = self.provider(f, call, ty)?;
                     for (label, value) in outputs {
                         let id = InputId(
@@ -726,6 +752,19 @@ impl<'a> Lower<'a, '_> {
                         );
                     }
                     v
+                }
+                // A value that can be absent leaves the input to the child's own
+                // default, as it does for a column of a new row.
+                ArgumentValue::Expression(e)
+                    if let Some(default) = schema::attribute(field, "Default")
+                        && let Ok(Ty::Optional(_)) =
+                            self.graph.checked(&f.file, e.get_inner_expression().span()) =>
+                {
+                    let default = self.default_value(ty, default)?;
+                    let default = self.constant(ty, default);
+                    let optional = self.optional(ty);
+                    let value = self.expected(f, e, optional)?;
+                    self.present_or(f, value, Some(default))?
                 }
                 ArgumentValue::Expression(e) => self.expected(f, e, ty)?,
                 ArgumentValue::True => {
@@ -777,10 +816,60 @@ impl<'a> Lower<'a, '_> {
                 bindings: defaults,
                 mode,
                 element: Some((f.file.clone(), span)),
+                stored,
             },
         );
         p.nodes += 1;
         Ok(TemplateNode::Application { sub_plan, bindings })
+    }
+
+    /// The fields of a drawn pattern that its handlers cannot use yet (DATA-36):
+    /// all but a `PerSession` field that the page does not pass. An instance
+    /// stores its own fields.
+    fn stored_fields(
+        &self,
+        f: &Frame,
+        app: &Application,
+        args: &[(String, ArgumentValue<'a>)],
+    ) -> Vec<StoredField> {
+        let exports = &self.lock.exports.active;
+        let mut found = vec![];
+        for name in &app.handler_fields {
+            let Some(field) = app.inputs.get(name) else {
+                continue;
+            };
+            let passed = args.iter().find(|(arg, _)| arg == name);
+            if matches!(field.ty.present(), Ty::Instance(_))
+                || passed.is_none() && schema::scope(field) == Ok(Scope::PerSession)
+            {
+                continue;
+            }
+            // A handler uses a list through its relation, and another field
+            // through an input.
+            let relation = match passed {
+                Some((_, ArgumentValue::Expression(e))) => match self.binding(f, e) {
+                    Some(Binding::Field(source)) if self.state[&source].field.is_none() => {
+                        Some(self.state[&source].relation)
+                    }
+                    _ => None,
+                },
+                Some(_) => None,
+                None => {
+                    let own = format!("{}.{name}", app.target);
+                    let id = self.lock.relations.active.get(&own);
+                    id.map(|&id| RelationId(id))
+                }
+            };
+            let inputs = ["input", "state"].map(|kind| format!("{kind}:{}.{name}", app.target));
+            found.push(StoredField {
+                name: name.clone(),
+                inputs: (inputs.iter())
+                    .filter_map(|key| exports.get(key).map(|&id| InputId(id)))
+                    .collect(),
+                relation,
+            });
+        }
+        found
     }
 
     /// Whether the expression always gives a list that the view makes. A stored

@@ -145,7 +145,7 @@ fn an_event_without_a_prediction_is_not_counted_as_a_flow_notice() {
     let entry = dir.0.join("names.tsx");
     fs::write(&entry, r#"import {handler,pattern,UI,type PatternState,type Default} from '@commonfabric/pattern-language';
 type State={items:Default<{name:string}[],[]>};
-const add=handler<void,State>((_,s)=>{s.items.push({name:"Ada"});});
+const add=handler<void,State>((_,s,ctx)=>{if(ctx.random()<0.5)s.items.push({name:"Ada"});});
 export const App=pattern((s:PatternState<State>)=>({[UI]:<button onClick={add(s)}>Add</button>}));"#).unwrap();
     let result = compile(&entry, &out, &[]);
     let notice = String::from_utf8_lossy(&result.stderr);

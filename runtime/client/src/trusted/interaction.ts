@@ -21,6 +21,12 @@ import {
   FrameWriter,
   readEnvelope,
 } from "../protocol/binary.ts";
+import { statementTag } from "../protocol/codec.ts";
+import {
+  editorOccurrence,
+  type PatternStep,
+  writePatternPath,
+} from "../protocol/collaborative.ts";
 import {
   lockModes,
   writeAdministration,
@@ -32,7 +38,12 @@ import type {
   SavePattern,
 } from "../protocol/messages.ts";
 import type { ResultValue } from "../protocol/outcome.ts";
-import { projectionEdits } from "../protocol/rows.ts";
+import {
+  type DeliveredMount,
+  type MountAddress,
+  projectionEdits,
+  type readWindows,
+} from "../protocol/rows.ts";
 import { type CoreSupport, decodeControl } from "../protocol/session.ts";
 
 function check(ok: boolean): asserts ok {
@@ -412,6 +423,8 @@ export interface Event extends Stamp {
     | { kind: "export" }
     | { kind: "space"; surface: number }
     | { kind: "guest"; taint: Bytes };
+  /** What the core states with the event. The signature covers it. */
+  statement?: Bytes;
 }
 export interface Save extends Stamp {
   kind: "save";
@@ -507,6 +520,11 @@ function data(e: Event) {
     w.blob(e.sessionScopeValues);
   });
 }
+/** An event without a statement has the signature that every server expects. */
+function signedData(e: Event) {
+  const { statement } = e;
+  return statement ? cat(data(e), payload((w) => w.blob(statement))) : data(e);
+}
 function review(a: Review, signing: boolean) {
   return payload((w) => {
     w.bytes(fixed(a.templateHash));
@@ -586,7 +604,8 @@ function unsigned(i: Interaction) {
       check(
         [1, 2, 3].includes(a.surface) && i.branch === undefined &&
           !i.afterBurstId && !i.sealedBurst && !i.target.owningRow &&
-          !i.dependencies.length && !i.sessionScopeValues.length,
+          !i.dependencies.length && !i.sessionScopeValues.length &&
+          !i.statement,
       );
       w.u8(2);
       w.u8(a.surface);
@@ -599,13 +618,24 @@ function unsigned(i: Interaction) {
   return w;
 }
 export function encodeSigned(i: Signed) {
-  return withSignature(unsigned(i), i.signature);
+  return withSignature(unsigned(i), advisory(i), i.signature);
+}
+
+/** The fields of `i` that an older server passes over, copied. */
+function advisory(i: Interaction): [number, Bytes][] {
+  return i.kind === "event" && i.statement
+    ? [[statementTag, i.statement.slice()]]
+    : [];
 }
 
 /** Ends a message that `unsigned()` wrote with its signature. */
-function withSignature(message: FrameWriter, signature: Bytes) {
+function withSignature(
+  message: FrameWriter,
+  fields: [number, Bytes][],
+  signature: Bytes,
+) {
   message.bytes(fixed(signature, SIGNATURE_LENGTH));
-  return message.finishMessage();
+  return message.finishMessage(fields);
 }
 
 function readAuthority(r: FrameReader): Event["authority"] {
@@ -703,7 +733,16 @@ export function decodeSigned(bytes: Bytes): Signed {
   const r = new FrameReader(body, "payload");
   const i = readAction(kind, r);
   const signature = r.bytes(SIGNATURE_LENGTH);
-  check(!r.endMessage((tag) => check(tag !== 6)).session);
+  let statement: Bytes | undefined;
+  check(
+    !r.endMessage((tag, value) => {
+      check(tag !== 6);
+      if (tag !== statementTag) return;
+      check(!statement && value.length > 0);
+      statement = value;
+    }).session,
+  );
+  if (i.kind === "event" && statement) i.statement = statement;
   unsigned(i);
   return { ...i, signature };
 }
@@ -765,7 +804,7 @@ export function signingPayload(
     i.planHash,
     stamp,
     ordering(i),
-    hash(data(i)),
+    hash(signedData(i)),
   );
   switch (a.kind) {
     case "export":
@@ -803,10 +842,11 @@ function signMessage<K extends SessionKey>(
   // Written before the key answers, so that the message carries the bytes that
   // were signed even where the caller reuses a buffer in the meantime.
   const message = unsigned(i);
+  const fields = advisory(i);
   return signWith(
     key,
     signingPayload(i, binding.sessionAnchor),
-    (signature) => withSignature(message, signature),
+    (signature) => withSignature(message, fields, signature),
   );
 }
 
@@ -917,9 +957,14 @@ export const understoodFeatures = [
   "presence",
   "release-session",
   "mount-reuse",
+  "parts",
+  "failed-parts",
   "list-reason",
+  "tab-list-changes",
   "first-view",
+  editorOccurrence,
   "first-drawing",
+  "held-plans",
   "d52",
   compactEvidence,
 ] as const;
@@ -927,8 +972,19 @@ export const understoodFeatures = [
 /** A feature a session of this client can list as understood. */
 export type Feature = typeof understoodFeatures[number];
 
+/**
+ * A live page can subscribe to the instances it shows. A renderer of a
+ * single delivery needs their drawings in that delivery, even with a core.
+ */
+export const pageFeatures = ["base", "presence", "parts"] as const;
+
 /** Features that change what the server sends and that a browser core reads. */
-const coreFeatures: readonly Feature[] = ["mount-reuse", "list-reason"];
+const coreFeatures: readonly Feature[] = [
+  "mount-reuse",
+  "failed-parts",
+  "list-reason",
+  "tab-list-changes",
+];
 
 /**
  * Requires compact reviewed evidence on every signed session (CONN-7). A
@@ -942,7 +998,9 @@ export function interactionFeatures(
 ) {
   const features = core ? [...understands, ...coreFeatures] : understands;
   return {
-    understands: [...new Set([...features, "d52", compactEvidence])],
+    understands: [
+      ...new Set([...features, editorOccurrence, "d52", compactEvidence]),
+    ],
     requires: [...new Set([...requires, compactEvidence])],
   };
 }
@@ -1002,17 +1060,58 @@ interface ReviewWindow {
   rows: Map<string, ReviewRow>;
 }
 
+interface ReviewMount extends MountAddress {
+  key: string;
+  labels: ReviewLabels;
+}
+
+function stepKey({ template, row, slot }: PatternStep) {
+  return "/" + template + "/" + row + "/" + slot;
+}
+
 /** Keeps confirmed labels across incremental edits until focus pins a review. */
 export class ReviewLabels {
   readonly #windows = new Map<string, ReviewWindow>();
+  #mounts: ReviewMount[] = [];
+  #parts = new Map<string, ReviewMount>();
+
+  /** Replaces the mounted windows, including any retained by ordinal. */
+  mount(mounts: readonly DeliveredMount[]) {
+    const next: ReviewMount[] = [];
+    const parts = new Map<string, ReviewMount>();
+    for (const mount of mounts) {
+      const entry = typeof mount === "number" ? this.#mounts[mount] : mount;
+      check(!!entry);
+      // The server compares the entire window, including its parent number.
+      // A change in that number requires a fresh entry even for the same row.
+      const parent = entry.parent === 0 ? "" : next[entry.parent - 1]?.key;
+      check(parent !== undefined);
+      const key = parent + stepKey(entry.step);
+      const labels = "labels" in entry ? entry.labels : new ReviewLabels();
+      if ("windows" in entry) labels.#apply(entry.windows);
+      const part = {
+        parent: entry.parent,
+        step: entry.step,
+        plan: entry.plan,
+        key,
+        labels,
+      };
+      parts.set(key, part);
+      next.push(part);
+    }
+    this.#mounts = next;
+    this.#parts = parts;
+  }
 
   /** Applies label-only edits as well as replacements and removals. */
   apply(bytes: Bytes, delta: boolean) {
     if (!delta) this.#windows.clear();
     if (!bytes.length) return;
-    for (
-      const { view, template, edits } of projectionEdits(bytes, delta, "review")
-    ) {
+    this.#apply(projectionEdits(bytes, delta, "review"));
+  }
+
+  #apply(windows: ReturnType<typeof readWindows>) {
+    for (const { view, template, edits } of windows) {
       const key = view + "/" + template;
       const window: ReviewWindow = this.#windows.get(key) ??
         { rows: new Map() };
@@ -1045,6 +1144,7 @@ export class ReviewLabels {
       view: number;
       template: number;
       owningRow?: string;
+      path?: readonly PatternStep[];
       columns: ReadonlyMap<string, number>;
       cases?: ReadonlyMap<string, ReadonlyMap<number, string>>;
       disclosed: Record<string, string>;
@@ -1052,6 +1152,15 @@ export class ReviewLabels {
     },
     source: "shown" | "confirmed" = "shown",
   ): Binding[] | undefined {
+    if (target.path?.length) {
+      const part = this.#parts.get(target.path.map(stepKey).join(""));
+      if (!part || part.plan !== target.planHash) return;
+      return part.labels.bindings({
+        ...target,
+        path: [],
+        owningRow: target.template === 0 ? undefined : target.owningRow,
+      }, source);
+    }
     if (!target.columns.size) return [];
     const window = this.#windows.get(target.view + "/" + target.template);
     if (!window?.label) return;
@@ -1101,6 +1210,7 @@ export function templateEvidence(
   sub: { subId: number; view: number },
   positions: { space: bigint; user?: bigint },
   json: string,
+  path: readonly PatternStep[] = [],
 ) {
   const e = JSON.parse(json);
   const inputs = Object.entries<string>(e.user_inputs).map(([k, v]) => ({
@@ -1117,6 +1227,7 @@ export function templateEvidence(
     path: payload((w) => {
       w.u32(sub.subId);
       w.u32(sub.view);
+      if (path.length) writePatternPath(w, path);
       w.bytes(text.encode(json));
     }),
     instanceHandle: Uint8Array.fromHex(e.instance),
@@ -1188,6 +1299,8 @@ export function signInvocation<K extends SessionKey>(
       sessionScopeValues: request.sessionValues,
       dependencies: dependencyBytes(request.dependencies),
       authority,
+      // The log of a space event has no place for it.
+      statement: reviewedSpace ? undefined : request.statement,
     },
     binding,
     key,

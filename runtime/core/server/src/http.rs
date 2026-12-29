@@ -631,10 +631,27 @@ impl PlanAssets {
             .filter_map(|hash| self.installed_plan(*hash).map(|asset| (hash, asset)))
     }
 
-    /// Resolves the plans a client without a cache would receive (LABEL-96).
+    /// Resolves the plans a client without a cache would receive (CLIENT-57).
     pub(crate) fn delivery_hashes(
         &self,
         roots: impl IntoIterator<Item = PlanHash>,
+    ) -> HostResult<BTreeSet<PlanHash>> {
+        self.dependencies(roots, true)
+    }
+
+    /// The same without the patterns of which only a handler makes instances.
+    /// They are no parts of a page.
+    pub(crate) fn part_hashes(
+        &self,
+        roots: impl IntoIterator<Item = PlanHash>,
+    ) -> HostResult<BTreeSet<PlanHash>> {
+        self.dependencies(roots, false)
+    }
+
+    fn dependencies(
+        &self,
+        roots: impl IntoIterator<Item = PlanHash>,
+        with_made: bool,
     ) -> HostResult<BTreeSet<PlanHash>> {
         let mut pending = roots.into_iter().collect::<Vec<_>>();
         let mut seen = BTreeSet::new();
@@ -643,8 +660,12 @@ impl PlanAssets {
                 continue;
             }
             let asset = self.entries.get(&hash).ok_or("Unknown plan dependency")?;
-            for sub in asset.installed.verified().executable().sub_plans.values() {
-                if let SubPlanTarget::Plan { hash } = sub.target {
+            let plan = asset.installed.verified().executable();
+            let made = (!with_made).then(|| lookups::made(plan));
+            for (id, sub) in &plan.sub_plans {
+                if let SubPlanTarget::Plan { hash } = sub.target
+                    && made.as_ref().is_none_or(|made| !made.contains(id))
+                {
                     pending.push(hash);
                 }
             }
@@ -657,7 +678,7 @@ impl PlanAssets {
     /// read what the page passes to it.
     pub(crate) fn mounts_instances(&self, hash: PlanHash) -> Option<bool> {
         let page = self.entries.get(&hash)?.installed.verified();
-        let parts = self.delivery_hashes([hash]).ok()?;
+        let parts = self.part_hashes([hash]).ok()?;
         Some(
             crate::exec_core::window::mounts_instances(&page)
                 || parts.iter().filter(|part| **part != hash).any(|part| {

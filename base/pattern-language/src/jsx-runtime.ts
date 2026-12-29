@@ -4,6 +4,7 @@ import type { Profile } from "../guest/contract.ts";
 import type { JSXElement } from "@commonfabric/api";
 
 import type {
+  Access,
   BlobRef,
   InstanceRef,
   Presence,
@@ -34,11 +35,38 @@ type NativeProps<Props> =
 
 type NativeIntrinsic = {
   [Tag in keyof globalThis.JSX.IntrinsicElements]: Tag extends keyof SentEvents
-    ? Sending<
-      NativeProps<globalThis.JSX.IntrinsicElements[Tag]>,
-      SentEvents[Tag]
-    >
-    : NativeProps<globalThis.JSX.IntrinsicElements[Tag]>;
+    ?
+      & Sending<
+        NativeProps<globalThis.JSX.IntrinsicElements[Tag]>,
+        SentEvents[Tag]
+      >
+      & PointerEvents<Tag>
+    :
+      & Omit<
+        NativeProps<globalThis.JSX.IntrinsicElements[Tag]>,
+        keyof PointerEvents<Tag>
+      >
+      & PointerEvents<Tag>;
+};
+
+/**
+ * Where the person pointed, in the element that has the handler. A press with
+ * the keyboard or by a screen reader has no place, and sends none of these.
+ */
+type SentPlace = {
+  /** From 0 at the left edge of the element to 1 at the right one. */
+  fractionX?: number;
+
+  /** From 0 at the top edge of the element to 1 at the bottom one. */
+  fractionY?: number;
+};
+
+/** The pointer events of a native element. A component has its own events. */
+type PointerEvents<Tag> = Tag extends `${string}-${string}` ? unknown : {
+  onClick?: ControlEvent<SentPlace>;
+  onPointerDown?: ControlEvent<SentPlace>;
+  onPointerUp?: ControlEvent<SentPlace>;
+  onPointerMove?: ControlEvent<SentPlace> | Presence<SentPlace>;
 };
 
 /** Replaces the event attributes that send data to the pattern. */
@@ -190,7 +218,7 @@ export declare namespace JSX {
     Omit<
       NativeIntrinsic,
       | "input"
-      | "div"
+      | "cf-access"
       | "cf-iframe"
       | "cf-chip"
       | "cf-code-editor"
@@ -225,11 +253,6 @@ export declare namespace JSX {
     input:
       & Omit<NativeIntrinsic["input"], "type" | "onInput" | "onChange">
       & InputBinding;
-    div: Omit<NativeIntrinsic["div"], "onPointerMove"> & {
-      onPointerMove?:
-        | ControlEvent<{ x: number; y: number }>
-        | Presence<{ x: number; y: number }>;
-    };
     "cf-file": {
       name?: string;
       src?: BlobRef;
@@ -250,6 +273,7 @@ export declare namespace JSX {
       bindings?: readonly { id: number; value: string | number | boolean }[];
       subjects?: readonly { role: string; subject: Principal | "everyone" }[];
     };
+    "cf-access": { value: Access };
     "cf-principal": { value: Principal };
     // A face of a person the pattern names and does not hold. The viewer's
     // host says who that is, and the answer stays inside the face.

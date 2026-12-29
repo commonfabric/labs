@@ -1298,10 +1298,8 @@ fn install(fixture: &mut Fixture) -> (ExecutablePlan, HandlerId, Vec<Datum>, Exe
     }
     fixture
         .world
-        .destinations
-        .get_mut(&Destination::Effect(EffectId(0)))
-        .unwrap()
-        .ceiling = fixture.public.clone();
+        .services
+        .insert(EffectId(0), Recipient::Everyone);
     fixture
         .world
         .destinations
@@ -1357,7 +1355,7 @@ fn t_verify_3_generator_covers_the_full_ir_instruction_and_exit_inventory() {
         EmbeddingBinding {
             model: [1; 32],
             dimension: 2,
-            ceiling: fixture.secret.clone(),
+            recipient: Recipient::Service,
             response: fixture.public.clone(),
         },
     );

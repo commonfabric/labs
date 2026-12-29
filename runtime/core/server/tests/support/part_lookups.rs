@@ -131,7 +131,7 @@ export const Profile = pattern((s:PatternState<State>,{viewer})=>({
 "#;
 
 /// The text that the pages of these tests can show.
-const SHOWN: [&str; 12] = [
+const SHOWN: [&str; 13] = [
     "Ada",
     "Second",
     "Lovelace",
@@ -144,6 +144,7 @@ const SHOWN: [&str; 12] = [
     "Kept",
     "no motto",
     "counted",
+    "not available",
 ];
 
 /// Sends an event with named arguments to an exported verb, which accepts it.
@@ -182,6 +183,21 @@ pub(super) async fn outcome(
     n: u8,
     arguments: Vec<(&str, Argument)>,
 ) -> Outcome {
+    verb_reply(caller, target, verb, n, arguments)
+        .await
+        .outcomes[0]
+        .kind
+        .clone()
+}
+
+/// Returns the whole frame so callers can distinguish a rejection from a refusal.
+pub(super) async fn verb_reply(
+    caller: &mut Socket,
+    target: Space,
+    verb: &str,
+    n: u8,
+    arguments: Vec<(&str, Argument)>,
+) -> FrameMessage {
     let describe = Describe {
         request_id: 1,
         space: target.0,
@@ -207,7 +223,7 @@ pub(super) async fn outcome(
                 let time = std::time::Duration::from_millis((*retry_after_ms).into());
                 tokio::time::sleep(time).await;
             }
-            final_outcome => return final_outcome.clone(),
+            _ => return reply,
         }
     }
 }
@@ -413,8 +429,22 @@ impl Tab {
         app: Space,
         lock: &PlanLock,
     ) -> (Self, Vec<u8>) {
+        let features = &["base", "failed-parts"];
+        Self::open_as(server, features, page, app, lock).await
+    }
+
+    /// Opens a page in a browser that understands these features.
+    pub(super) async fn open_as(
+        server: &Server,
+        understands: &[&str],
+        page: &str,
+        app: Space,
+        lock: &PlanLock,
+    ) -> (Self, Vec<u8>) {
         let url = format!("ws://{}/ws", server.addr);
-        let socket = socket::authenticate_url(url, 1).await;
+        let understands = understands.iter().map(|&name| name.into()).collect();
+        let kind = socket::browser();
+        let (socket, _) = socket::open_with_features(url, 1, kind, None, understands).await;
         Self::show(socket, page, app, lock).await
     }
 
@@ -459,11 +489,13 @@ impl Tab {
 
     pub(super) fn paint(&mut self, message: &[u8]) -> Vec<u8> {
         self.received.extend(message);
-        paint(&mut self.browser, message)
+        socket::paint(&mut self.browser, message)
     }
 
-    /// Waits until the open page has painted each text.
-    pub(super) async fn follow(&mut self, page: &str, mut texts: Vec<&str>) {
+    /// Waits until the open page has painted each text, and returns what it
+    /// painted last.
+    pub(super) async fn follow(&mut self, page: &str, mut texts: Vec<&str>) -> Vec<u8> {
+        let mut render = vec![];
         while !texts.is_empty() {
             let update = self.socket.next();
             let Ok(message) = timeout(std::time::Duration::from_secs(20), update).await else {
@@ -474,20 +506,11 @@ impl Tab {
                 Some(Ok(Message::Ping(_) | Message::Pong(_))) => continue,
                 other => panic!("{page}: {other:?} before a view with {texts:?}"),
             };
-            let render = self.paint(&message);
+            render = self.paint(&message);
             texts.retain(|text| !paints(&render, text));
         }
+        render
     }
-}
-
-/// Gives a message to a browser and returns what it paints.
-pub(super) fn paint(browser: &mut commonfabric_core_abi::Core, message: &[u8]) -> Vec<u8> {
-    let reply = browser.deliver(message);
-    assert!(reply.starts_with(b"CRAB\x01\x00"), "{reply:?}");
-    let clock = [b"CRAB\x01".as_slice(), &0f64.to_le_bytes()].concat();
-    let render = browser.tick(&clock);
-    assert!(render.starts_with(b"CRAB\x01\x00"), "{render:?}");
-    render
 }
 
 pub(super) fn paints(render: &[u8], text: &str) -> bool {
@@ -726,7 +749,11 @@ async fn a_page_names_a_created_instance_that_has_no_view() {
         call(&mut owner, app, name, n, vec![("name", title)]).await;
     }
     let (_, render) = Tab::open(&server, "the page", app, &lock).await;
-    let texts = ["plain", "drawn", "This item is not available."];
+    let texts = [
+        "plain",
+        "drawn",
+        "This page does not exist, or you cannot open it.",
+    ];
     assert_eq!(texts.map(|text| times(&render, text)), [1, 2, 1]);
 }
 
@@ -885,4 +912,38 @@ async fn an_open_page_in_a_home_follows_what_it_looks_up_there() {
         tab.follow(page, vec![&format!("home mine {n}")]).await;
     }
     server.stop().await;
+}
+
+const BOARD: &str = r#"
+import {pattern,handler,UI,type PatternState,type Default,type InstanceRef,type PerSession} from "@commonfabric/pattern-language";
+type Shown = {title:string};
+type State = {notes:Default<{note:InstanceRef<Shown>}[],[]>};
+const Form = pattern((s:PatternState<{own:PerSession<Default<string,"Kept">>}>)=>({[UI]:<i>{s.own}</i>}));
+const add = handler<{note:InstanceRef<Shown>},State>(({note},s)=>{s.notes.push({note});});
+export const Page = pattern((s:PatternState<State>)=>({
+    add:add(s), [UI]:<main><Form/>{s.notes.map(({note})=><section>{note}</section>)}</main>
+}));
+"#;
+
+const NOTE: &str = r#"
+import {pattern,UI,type PatternState,type Default} from "@commonfabric/pattern-language";
+export const Note = pattern((s:PatternState<{text:Default<string,"Ada">}>)=>({title:s.text,[UI]:<p>{s.text}</p>}));
+"#;
+
+/// The directory draws the page of an instance that is not the root of its space.
+#[tokio::test]
+async fn a_part_keeps_a_field_beside_the_instances_that_the_page_shows() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let (mut owner, space) = setup(&server).await;
+    let lock = pattern(&mut owner, space, NOTE, 1).await;
+    let note = instance(&mut owner, space, &lock, 2, &[]).await;
+    let lock = pattern(&mut owner, space, BOARD, 3).await;
+    let board = instance(&mut owner, space, &lock, 4, &[]).await;
+    let (_, first) = Tab::open(&server, "without a note", board, &lock).await;
+    assert_eq!(shown(&first), ["Kept"]);
+    let note = vec![("note", Argument::Handle(note.1))];
+    call(&mut owner, board, "add", 90, note).await;
+    let (_, first) = Tab::open(&server, "with a note", board, &lock).await;
+    assert_eq!(shown(&first), ["Ada", "Kept"]);
 }

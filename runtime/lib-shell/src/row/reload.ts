@@ -3,8 +3,8 @@
 import {
   DeploymentUnavailable,
   newestBuild,
-  reloadForUpdate,
   type SignedDescription,
+  storeThenReload,
 } from "@commonfabric/client";
 import {
   type Bytes,
@@ -45,6 +45,50 @@ const CORE = "commonfabric_core_wasm.wasm";
 const UNREADABLE = "This page needs another version of Common Fabric, " +
   "which could not be loaded. Reload the page to try again.";
 
+/** Where a tab keeps which builds it has loaded because a server asked. */
+const UPDATES = "cf.row.updates";
+
+/** The builds in the tab's record at `key`. */
+function loadedBuilds(key: string) {
+  return sessionStorage.getItem(key)?.split(" ") ?? [];
+}
+
+/** Adds a build to the tab's record at `key`. */
+function recordBuild(key: string, build: string) {
+  sessionStorage.setItem(key, [...loadedBuilds(key), build].join(" "));
+}
+
+/** The server asks for a newer build, and the tab has loaded the newest. */
+export class AnotherVersionNeeded extends Error {
+  /** Constructs an instance with the message for the person. */
+  constructor(options?: ErrorOptions) {
+    super("This page needs another version of Common Fabric.", options);
+  }
+}
+
+/** Whether a session ended because the page needs a newer build (CONN-21). */
+export function asksForUpdate(message: EndSession) {
+  return message.kind === "closing"
+    ? message.reason === "features"
+    : message.reason === "update-required";
+}
+
+/**
+ * Records that the tab loads `build` because a server asked for a newer one.
+ * Throws `AnotherVersionNeeded` if the tab has done so before, or if it cannot
+ * keep the record: a build that does not help must not load forever.
+ */
+export function claimUpdate({ manifest }: VerifiedBuild) {
+  try {
+    if (!loadedBuilds(UPDATES).includes(manifest.identifier)) {
+      return recordBuild(UPDATES, manifest.identifier);
+    }
+  } catch (cause) {
+    throw new AnotherVersionNeeded({ cause });
+  }
+  throw new AnotherVersionNeeded();
+}
+
 /** Verified assets, including the worker and core. */
 export type VerifiedBuild = Awaited<ReturnType<typeof newestBuild>>;
 
@@ -64,6 +108,9 @@ export interface Deployment {
 
   /** Live channels owned by a shell tab, shared across its authenticated sessions. */
   channels?: {
+    /** Whether a session is open, or waits for its handshake. */
+    readonly inUse: boolean;
+
     open(
       login?: boolean,
     ): Promise<{ socket: WebSocket; homeRoot?: string; profileRoot?: string }>;
@@ -135,6 +182,9 @@ export async function browserDeployment(
         BigInt(date + 1000 * Math.floor((performance.now() - received) / 1000))
       : undefined,
     channels: {
+      get inUse() {
+        return sockets.inUse;
+      },
       async open(login) {
         if (refreshing) await refreshing;
         if (closed) throw new Error("Deployment closed");
@@ -230,6 +280,7 @@ export class RowSession {
   >();
   #wake?: () => void;
   #paused = false;
+  #leaving = false;
   #connecting = false;
   #retry?: ReturnType<typeof setTimeout>;
 
@@ -322,6 +373,14 @@ export class RowSession {
     return this.#paused;
   }
 
+  /**
+   * Whether the page is being replaced, after the unconfirmed actions were
+   * stored or the person chose to go on without them.
+   */
+  get leaving() {
+    return this.#leaving;
+  }
+
   /** Registers the mounted view's settlement check while receipts are pending. */
   hasPendingReplay(wake: () => void) {
     if (!this.pending.length) return false;
@@ -375,11 +434,11 @@ export class RowSession {
   /**
    * Stops retry scheduling when the tab releases its connection. The server
    * still runs the events it was sent, so waiting events are sent first, as
-   * many as fit beside the last messages of `views` views. The rest is lost.
+   * many as fit beside the unsubscribe messages. The rest is lost.
    */
-  close(views = 1) {
+  close(subscriptions = 1) {
     try {
-      this.#flush(views);
+      this.#flush(subscriptions);
     } catch (error) {
       this.#report(error);
     }
@@ -559,10 +618,7 @@ export class RowSession {
         if (!current) return;
         if (!build) return report(new Error(UNREADABLE));
         // A plan that no build can read must not reload the page forever.
-        sessionStorage.setItem(
-          this.#tried,
-          [...this.#builds(), build].join(" "),
-        );
+        recordBuild(this.#tried, build);
         await current.update();
       } catch (cause) {
         if (open()) report(new Error(UNREADABLE, { cause }));
@@ -580,24 +636,29 @@ export class RowSession {
     const same = manifest.files.some((f) =>
       f.name === CORE && f.path === pathname
     );
-    if (!same && !this.#builds().includes(manifest.identifier)) {
+    if (!same && !loadedBuilds(this.#tried).includes(manifest.identifier)) {
       return manifest.identifier;
     }
   }
 
-  /** The builds that this page has loaded to read a plan. */
-  #builds() {
-    return sessionStorage.getItem(this.#tried)?.split(" ") ?? [];
+  /**
+   * Loads the page again for an end that asks for an update of the page.
+   * `accept` can refuse the build, as for `reload()`.
+   */
+  end(message: EndSession, accept?: (build: VerifiedBuild) => void) {
+    if (!asksForUpdate(message)) return Promise.resolve(false);
+    return this.reload(accept);
   }
 
-  /** Freezes submissions until replacement or a failed verification. */
-  async end(message: EndSession) {
-    if (
-      this.#paused ||
-      (message.kind === "closing"
-        ? message.reason !== "features"
-        : message.reason !== "update-required")
-    ) return false;
+  /**
+   * Stores the unconfirmed actions and loads the newest build in place of the
+   * page, which sends them again. Freezes submissions until replacement or a
+   * failed verification. `accept` gets the verified build first, and the page
+   * stays if it throws. Returns false if the session has stopped taking
+   * actions.
+   */
+  async reload(accept?: (build: VerifiedBuild) => void) {
+    if (this.#paused) return false;
     this.#paused = true;
     this.#store.stopRecovery();
     clearTimeout(this.#retry);
@@ -606,14 +667,19 @@ export class RowSession {
         this.#deployment,
         this.#peer.buildScope,
       );
-      return await reloadForUpdate(
-        message,
+      accept?.(build);
+      await storeThenReload(
         this.#store,
-        () => this.#peer.replace(build),
+        () => {
+          this.#leaving = true;
+          this.#peer.replace(build);
+        },
         (actions, proceed) => this.#peer.warn(actions, proceed),
       );
+      return true;
     } catch (error) {
       this.#paused = false;
+      this.#leaving = false;
       throw error;
     }
   }
