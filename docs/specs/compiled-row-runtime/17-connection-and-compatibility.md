@@ -627,7 +627,12 @@ stated a time. The FUSE row mount connects again without a wait, when an
 operation needs the server, after a lost connection, `restart`, `expired` and
 `unavailable`. After a reason that it does not know with a stated time, it does
 so once that time has passed, and earlier operations fail. After any other
-reason it stops, and a person mounts it again. The rest of CONN-27 is not built.
+reason it stops, and a person mounts it again. The native client connects again
+by itself for a write that it sent, unless its program turns that off. It makes
+one attempt at once after a lost connection. After `restart`, `expired` and
+`unavailable` it waits as above, within the limit that its program sets for the
+write. Its own wait starts again with each write. The rest of CONN-27 is not
+built.
 
 CONN-28 is built in the browser client and the FUSE mount, for the end of a
 request and for an event. Three parts are not built. An event that stays
