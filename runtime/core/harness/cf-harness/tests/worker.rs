@@ -1004,3 +1004,22 @@ fn a_private_job_cannot_start_a_public_browsing_child() {
     // There is only the job's session. The denied delegation never ran.
     session_id(&world);
 }
+
+/// The server list contains only locators. A refused history write must
+/// leave the list live for a later removal, even with no model configured.
+#[test]
+fn request_lists_keep_following_removals_after_home_refuses_a_write() {
+    let world = World::new(vec![], json!({}));
+    let mut pattern = Pattern::new();
+    pattern.listing = Some("settled");
+    let mut worker = pattern.start(&world, 2, 30_000);
+    let settled = pattern.announcement(&mut worker, "completed");
+    worker.reply(&settled, false);
+    pattern.listing = Some("removed");
+    worker.update(&pattern);
+    let removed = pattern.announcement(&mut worker, "removed");
+    assert_ne!(settled.client_event_id, removed.client_event_id);
+    worker.reply(&removed, true);
+    worker.stop();
+    assert!(world.gateway.recorded().is_empty());
+}

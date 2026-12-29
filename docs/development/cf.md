@@ -239,9 +239,10 @@ that. Use a service of the kind `post` for such a webhook, or keep the whole
 address in a field of the pattern and send to that field, as in `url: s.hook`.
 The lock then shows only the field's name.
 
-No server can run an agent for a pattern yet. A call of `agent` fails at once
-with the error `unsupported`, and no entry changes that. The name `harness` is
-reserved for these calls.
+The built-in service `harness` needs no entry. An `agent` call puts a request
+in the outbox of the space that asked. The person's harness claims the request
+there and sends progress and an answer. If no harness answers within a day,
+the page shows why the request ended. See [Agent requests](#agent-requests).
 
 If a handler names a missing service, the server logs the reason without the
 name. A page reads `MissingService` for a missing entry. For a configured

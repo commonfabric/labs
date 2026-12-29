@@ -179,11 +179,11 @@ struct Task {
 
 /// Retry one locator independently.
 ///
-/// Dropping the sender of `listed` says that Home no longer lists the
-/// request. The locator is then followed until its follower ends, and is
-/// not retried.
+/// Dropping the sender of `listed` stops retries for a source that left
+/// the list. An explicit removal has no source to follow. Its local cleanup
+/// retries until it succeeds or the worker stops.
 async fn notice_loop<F: Future<Output = Result<()>>>(
-    mut listed: watch::Receiver<()>,
+    mut listed: Option<watch::Receiver<()>>,
     mut follow: impl FnMut() -> F,
 ) {
     let mut delay = Duration::from_secs(1);
@@ -196,9 +196,13 @@ async fn notice_loop<F: Future<Output = Result<()>>>(
             delay = Duration::from_secs(1);
         }
         eprintln!("cf-harness: notice unavailable: {error}");
-        tokio::select! {
-            _ = listed.changed() => return,
-            () = tokio::time::sleep(delay) => {}
+        if let Some(listed) = &mut listed {
+            tokio::select! {
+                _ = listed.changed() => return,
+                () = tokio::time::sleep(delay) => {}
+            }
+        } else {
+            tokio::time::sleep(delay).await;
         }
         delay = (delay * 2).min(Duration::from_secs(60));
     }
@@ -1544,6 +1548,20 @@ impl Worker {
         .await
     }
 
+    /// A removal can follow cancellation while the worker is offline.
+    /// No source row remains to follow, and the holder is no longer known.
+    async fn end_removed(&self, run: &IdempotencyKey) -> Result<()> {
+        if self.service.request_in_flight(run).map_err(problem)?
+            && let Some(session) = self.service.session_of_key(run).map_err(problem)?
+        {
+            self.service
+                .supersede_stored(&session)
+                .await
+                .map_err(problem)?;
+        }
+        Ok(())
+    }
+
     /// A person's Home can keep a history. Its absence or refusal cannot
     /// prevent the worker from answering the request in the source space.
     async fn history(&self, space: String, id: Id, status: String) -> Result<()> {
@@ -1619,6 +1637,7 @@ impl Worker {
         let mut active = FuturesUnordered::new();
         // Ending a stored run can wait for a lock held by an active
         // follower. Keep polling both until the follower releases it.
+        let mut removing = HashSet::new();
         let mut removals = FuturesUnordered::new();
         // Serialize history writes without blocking lease renewals on Home.
         let mut history = std::collections::VecDeque::new();
@@ -1631,8 +1650,8 @@ impl Worker {
             }
             let (stream, delivery, next) = tokio::select! {
                 Some(_) = writing.next(), if !writing.is_empty() => continue,
-                Some(result) = removals.next(), if !removals.is_empty() => {
-                    result?;
+                Some(key) = removals.next(), if !removals.is_empty() => {
+                    removing.remove(&key);
                     continue;
                 }
                 Some(_) = active.next(), if !active.is_empty() => continue,
@@ -1675,30 +1694,23 @@ impl Worker {
                             }
                             let target = self.source_space(space.to_owned())?;
                             let run = self.request_key(&target, &hex::encode(id));
-                            if !self.service.request_in_flight(&run).map_err(problem)? {
-                                continue;
-                            }
-                            // A removal can follow cancellation while the
-                            // worker is offline. No source row remains to
-                            // follow, and the holder is no longer known.
                             if status == "removed" {
-                                if let Some(session) =
-                                    self.service.session_of_key(&run).map_err(problem)?
-                                {
+                                if removing.insert(key) {
                                     removals.push(async move {
-                                        self.service
-                                            .supersede_stored(&session)
-                                            .await
-                                            .map_err(problem)
+                                        notice_loop(None, || self.end_removed(&run)).await;
+                                        key
                                     });
                                 }
+                                continue;
+                            }
+                            if !self.service.request_in_flight(&run).map_err(problem)? {
                                 continue;
                             }
                         }
                         watching.entry(key).or_insert_with(|| {
                             let space = space.to_owned();
                             let (listing, listed) = watch::channel(());
-                            active.push(notice_loop(listed.clone(), move || {
+                            active.push(notice_loop(Some(listed.clone()), move || {
                                 self.announced(space.clone(), id, listed.clone())
                             }));
                             listing
@@ -2265,10 +2277,30 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_removal_retries_locally_without_stopping_other_followers() {
+        let (failed, seen) = tokio::sync::oneshot::channel();
+        let mut first = Some(failed);
+        let cleanup = notice_loop(None, || {
+            std::future::ready(if let Some(signal) = first.take() {
+                signal.send(()).unwrap();
+                Err("record unavailable".into())
+            } else {
+                Ok(())
+            })
+        });
+        tokio::pin!(cleanup);
+        tokio::select! {
+            () = &mut cleanup => panic!("cleanup stopped at the first error"),
+            result = seen => result.unwrap(),
+        }
+        cleanup.await;
+    }
+
+    #[tokio::test]
     async fn an_unlisted_notice_is_not_retried() {
         let (listing, listed) = watch::channel(());
         drop(listing);
-        notice_loop(listed, || std::future::ready(Err("revoked".into()))).await;
+        notice_loop(Some(listed), || std::future::ready(Err("revoked".into()))).await;
     }
 
     #[test]
@@ -2332,6 +2364,105 @@ mod stock_tests {
             reason: None,
             references: Default::default(),
         }
+    }
+
+    #[test]
+    fn request_inputs_keep_the_source_space_and_the_response_label() {
+        let space = commonfabric_core_identity::MlDsa65Did::from_digest([1; 32]).to_string();
+        let target = Address::new(
+            commonfabric_core_address::Authority::new("example.test", None).unwrap(),
+            Some(space.clone()),
+            Some(client::Entity::SpaceInstance),
+            vec![],
+        )
+        .unwrap();
+        let label = Label(commonfabric_core_kernel::Label {
+            confidentiality: vec![vec![Atom::User(space.clone())]],
+            ..Default::default()
+        });
+        let id = hex::encode([2; 32]);
+        let row = json!({"row":id,"relation":5,"space":space});
+        let collection = json!({"collection":5,"instance":id,"path":"notes"});
+        for (value, kind, shape, path) in [
+            (row.clone(), "row", "relation/5", vec![]),
+            (collection, "collection", "relation/5", vec!["notes".into()]),
+            (json!({"instance":id}), "instance", "instance", vec![]),
+        ] {
+            let handle = input_handle(&target, &value, &label).unwrap();
+            assert_eq!(handle.kind, kind);
+            assert_eq!(handle.shape, shape);
+            assert_eq!(handle.label.as_ref(), Some(&label));
+            assert_eq!(handle.space.as_deref(), Some(space.as_str()));
+            let address = client::at(&target, client::Entity::Row([2; 32]), path).unwrap();
+            assert_eq!(handle.identity, address.to_string());
+        }
+        for invalid in [
+            json!({"row":id,"relation":5,"space":"another"}),
+            json!({"row":id,"space":space}),
+            json!({"collection":5,"instance":id,"path":""}),
+            json!({"collection":-1,"instance":id,"path":"notes"}),
+            json!({"instance":"short"}),
+        ] {
+            assert!(input_handle(&target, &invalid, &label).is_err());
+        }
+    }
+
+    #[test]
+    fn request_deltas_keep_the_prompt_and_clear_the_expired_holder() {
+        let signer = commonfabric_core_identity::MlDsa65Did::from_digest([5; 32]);
+        let mut columns = Columns::default();
+        let row = |fields: Vec<(u32, Value)>, removed| client::TypedRow {
+            id: [7; 32],
+            row_label: None,
+            support: None,
+            removed,
+            fields: fields
+                .into_iter()
+                .map(|(field_id, value)| TypedField {
+                    field_id,
+                    value: Some(value),
+                    labels: vec![Default::default()],
+                    ..fixture()
+                })
+                .collect(),
+        };
+        let parts = json!([["ask", Label::default()]]);
+        columns.update(row(
+            vec![
+                (1, Value::Bytes(vec![7; 32])),
+                (2, Value::Text("claimed".into())),
+                (6, Value::Text(parts.to_string())),
+                (7, Value::Text("{}".into())),
+                (8, Value::Text(r#"["notes"]"#.into())),
+                (9, Value::Text("work".into())),
+                (10, Value::Text("{}".into())),
+                (12, Value::Bool(true)),
+                (13, Value::Int(1)),
+                (14, Value::Bytes(vec![5; 32])),
+                (16, Value::Int(9000)),
+            ],
+            vec![],
+        ));
+        let claimed = columns.request(signer.as_str()).unwrap();
+        assert!(claimed.ours && claimed.progress);
+        assert_eq!(claimed.until, 9000);
+        assert_eq!(claimed.claims, 1);
+        let task = claimed.task.unwrap();
+        assert_eq!(task.profile, "work");
+        assert_eq!(task.tools, ["notes"]);
+        columns.update(row(vec![(2, Value::Text("expired".into()))], vec![14, 16]));
+        let expired = columns.request(signer.as_str()).unwrap();
+        assert_eq!(expired.status, "canceled");
+        assert_eq!(expired.prompt, "ask");
+        assert!(!expired.ours);
+        assert_eq!(expired.until, 0);
+
+        // A handle that the response cannot cover makes the task unreadable.
+        columns.0.get_mut(&7).unwrap().labels[0].confidentiality =
+            vec![vec![Atom::User(signer.to_string())]];
+        assert!(columns.request(signer.as_str()).is_none());
+        columns.update(row(vec![], vec![7]));
+        assert!(columns.request(signer.as_str()).is_none());
     }
 
     #[test]
@@ -2560,7 +2691,7 @@ mod stock_tests {
         let (failed, seen) = tokio::sync::oneshot::channel();
         let mut failed = Some(failed);
         let (_listing, listed) = watch::channel(());
-        let revoked = notice_loop(listed, || {
+        let revoked = notice_loop(Some(listed), || {
             if let Some(tx) = failed.take() {
                 tx.send(()).unwrap();
             }
