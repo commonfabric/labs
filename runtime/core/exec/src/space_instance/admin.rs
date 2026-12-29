@@ -16,7 +16,7 @@ use commonfabric_core_ir::{
         executable_hash, executable_lineage,
     },
 };
-use commonfabric_core_kernel::{Clearance, LabelDictionary, trusted::SessionCrypto};
+use commonfabric_core_kernel::{Clearance, LabelDictionary};
 use commonfabric_core_store::space::writer_audit::{SaveApproval, WriterChanges};
 use commonfabric_core_store::{
     binding::{
@@ -46,8 +46,8 @@ use commonfabric_core_verify::{
 };
 
 use super::{
-    PrincipalId, ReviewEvidence, Role, Session, SpaceInstance, SpaceVerbId, projection,
-    recompile::RECOMPILES, transaction::Invocation,
+    PrincipalId, Role, Session, SpaceInstance, SpaceVerbId, projection, recompile::RECOMPILES,
+    transaction::Invocation,
 };
 use crate::upgrade::can_upgrade_plan;
 use commonfabric_core_store::space::AdminChange;
@@ -3478,27 +3478,15 @@ impl SpaceInstance {
         )?)
     }
 
-    /// SPACE-25 binds the gesture to the exact little-endian batch number.
+    /// Restores data at the chosen batch without changing membership.
     pub fn recover(
         &mut self,
-        crypto: &dyn SessionCrypto,
         session: Session,
         target: u64,
-        evidence: Option<&ReviewEvidence>,
         now_ms: i64,
     ) -> Result<RecoveryReport> {
         let actor = session.principal;
         self.owner(actor)?;
-        let proof = self
-            .verify(
-                crypto,
-                session,
-                SpaceVerbId::Recover,
-                recovery_digest(target),
-                evidence,
-                now_ms,
-            )
-            .map_err(|r| r.class())?;
         let call = self.invocation(
             actor,
             SpaceVerbId::Recover,
@@ -3509,7 +3497,7 @@ impl SpaceInstance {
         Ok(history::recover_event(
             &mut self.store,
             target,
-            &call.event(Some(proof.into())),
+            &call.event(None),
             |report| recovery_result(report).into(),
         )?)
     }
@@ -3576,7 +3564,7 @@ pub fn recovery_result(report: &RecoveryReport) -> Value {
     )
 }
 
-/// SPACE-25 event record with one bytes field. The fixed eight-byte
+/// LIFE-69 recovery record with one bytes field. The fixed eight-byte
 /// payload preserves the entire unsigned batch range in the ABI.
 pub fn recovery_digest(target: u64) -> Hash {
     let mut arguments = Vec::with_capacity(21);
