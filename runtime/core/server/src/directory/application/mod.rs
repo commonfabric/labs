@@ -1249,6 +1249,16 @@ impl Live {
             &mut LabelDictionary::new(),
             named,
         )?;
+        // The checked template walk resolves each address that reaches the
+        // page. It records a dependency when the choice of opening needs
+        // the target's audience. Reading every provider here would also
+        // subscribe this page to every change of every card.
+        if matches!(execution.capture, Some(Capture::Window(_)))
+            && peer.verified.parts
+            && installed.plan.addresses_only()
+        {
+            current.handles.clear();
+        }
         let trail = Trail::new(instance);
         if wishes {
             return self.compose_projection(peer, installed, skip, current, &trail);

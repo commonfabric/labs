@@ -1332,6 +1332,8 @@ fn capture_rows(
 /// Projects children at their parent's image position. Only the released
 /// mounts and their handle dependencies survive this read.
 pub(super) struct Windows<'a, 'b> {
+    /// Whether this snapshot has any stored references to other spaces.
+    pub has_external_instances: Option<bool>,
     pub owners: Option<Vec<Owner>>,
     pub previous: Leaves,
     pub read: &'a projection::Read<'b>,
@@ -1343,10 +1345,25 @@ pub(super) struct Windows<'a, 'b> {
 
 impl Windows<'_, '_> {
     /// Where the instance of a reference is stored. `None` if it cannot be read.
-    fn target(&self, id: Id) -> Option<ExternalInstance> {
+    fn target(&mut self, id: Id) -> Option<ExternalInstance> {
         let read = self.read;
-        if let Some(target) = read.store.read(|s| s.external_instance(id)).ok()? {
-            return Some(target);
+        // One walk sees one snapshot. In a space with no external references
+        // a miss for every card would open the same empty table each time.
+        if self.has_external_instances != Some(false) {
+            let target = read
+                .store
+                .read(|s| {
+                    let target = s.external_instance(id)?;
+                    if self.has_external_instances.is_none() {
+                        self.has_external_instances =
+                            Some(target.is_some() || s.has_external_instances()?);
+                    }
+                    Ok(target)
+                })
+                .ok()?;
+            if target.is_some() {
+                return target;
+            }
         }
         let session = read.host.roots.sessions.get(&read.actor.id);
         let homes = &read.host.roots.homes;

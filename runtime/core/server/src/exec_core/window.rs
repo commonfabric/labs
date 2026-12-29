@@ -612,6 +612,26 @@ pub(crate) fn mounts_instances(plan: &ExecutablePlan) -> bool {
     })
 }
 
+/// A view can read an export, ask whether an instance has a view or use a
+/// role there. An instance input can also supply exports through the plan
+/// lock. Without such an input, a binding reads only the page's own values.
+/// Other mounted plans can read instances in turn.
+pub(crate) fn addresses_only(plan: &ExecutablePlan) -> bool {
+    !plan.interface.requires.is_empty()
+        && plan.rules.is_empty()
+        && !super::provider::declares_instances(plan)
+        && plan.interface.member_inputs.is_empty()
+        && !plan.reads_viewer_role()
+        && !plan.reads_through_references(plan.views.keys().copied(), |_| false)
+        && plan.templates.values().all(|template| {
+            template
+                .root
+                .sites()
+                .into_iter()
+                .all(|site| !matches!(site, TemplateNode::Application { .. }))
+        })
+}
+
 impl DeliveryKind {
     /// Chooses how to deliver a view. `mounts_instances` says whether the page
     /// or one of its parts can mount an instance that the page names.

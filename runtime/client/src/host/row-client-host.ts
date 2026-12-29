@@ -2205,6 +2205,9 @@ export class RowClientHost {
             this.#deferFrame(deferred, deliveryBytes, journaled, mountReuse);
           }
         }
+        const opening = delivery.kind === "first" && !live &&
+          this.#subscriptions.get(delivery.subId)?.opened === undefined &&
+          !this.#recoveringSubs.size && !this.#deferredFrames.size;
         return this.#deliver(
           delivery,
           epoch,
@@ -2213,7 +2216,7 @@ export class RowClientHost {
               response ||
               delivery.kind === "frame" &&
                 delivery.deltas.some((delta) => delta.requestId !== undefined)
-            ) return this.#resumeAfterBaseline(epoch);
+            ) return this.#resumeAfterBaseline(epoch, opening);
             this.#flushEvents();
             this.#requestPaint();
           },
@@ -2420,7 +2423,7 @@ export class RowClientHost {
   }
 
   /** Releases a space's deferred frames before scheduling paint or replay. */
-  #resumeAfterBaseline(epoch: number): void | Promise<void> {
+  #resumeAfterBaseline(epoch: number, opening = false): void | Promise<void> {
     if (this.#closing || epoch !== this.#recoveryEpoch) return;
     for (const frame of this.#deferredFrames) {
       const { ready, deferred } = this.#partitionFrame(
@@ -2449,6 +2452,20 @@ export class RowClientHost {
       if (this.#closing || epoch !== this.#recoveryEpoch) return;
     }
     this.#flushEvents();
+    // A worker tick takes another round trip. Start it as soon as the
+    // opening replies have drained so the browser can observe the page's
+    // parts on the next frame. A slow part never holds up its siblings.
+    if (
+      opening && this.#options.core.deliverAndTick && !this.#queue.length &&
+      !this.#tickQueued && !this.#closing
+    ) {
+      for (const sub of this.#subscriptions.values()) {
+        if (sub.view.page !== undefined && sub.opened === undefined) {
+          return this.#requestPaint();
+        }
+      }
+      return this.#tick();
+    }
     this.#requestPaint();
   }
 
