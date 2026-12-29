@@ -1717,7 +1717,9 @@ pub(crate) fn initial_state(
             && let Some((_, row)) = rows.find(|((key, _), _)| key.relation == place.relation)
         {
             row.field_labels.insert(place.field.0, value.label);
-            index_classes(row, &plan.relations[&place.relation], &labels)?;
+            index_classes(row, &plan.relations[&place.relation], &labels, |shape| {
+                labels.find_class(shape)
+            })?;
         }
     }
     // The actor also stores the text rows. Only the key of the space may give
@@ -1743,7 +1745,9 @@ pub(crate) fn initial_state(
                 row.field_labels.insert(field, class);
             }
         }
-        index_classes(row, &plan.relations[&key.relation], &labels)?;
+        index_classes(row, &plan.relations[&key.relation], &labels, |shape| {
+            labels.find_class(shape)
+        })?;
     }
     Ok(commonfabric_core_exec::space_instance::InitialState {
         external: Vec::new(),

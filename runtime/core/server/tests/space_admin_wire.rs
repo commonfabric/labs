@@ -6872,6 +6872,8 @@ mod stored_readers;
 mod stricter_labels;
 #[path = "support/typed_fields.rs"]
 mod typed_fields;
+#[path = "support/typed_texts.rs"]
+mod typed_texts;
 #[path = "support/undone_rows.rs"]
 mod undone_rows;
 #[path = "support/wished_instances.rs"]

@@ -1546,12 +1546,18 @@ fn projection_reset_registers_only_surviving_browser_demand() -> HostResult<()> 
 
     // A view can be withdrawn through a different worker-local cache.
     let sub = first.sub_id;
+    let demand = &core.bindings.peers[&actor.id].demand[&sub];
+    let instance = demand.subscription.instance.as_slice().try_into().unwrap();
+    let plan = demand.subscription.plan;
+    assert!(core.mounted(actor.id, instance, plan));
     let peer = core.bindings.peers.get_mut(&actor.id).unwrap();
     peer.demand.get_mut(&sub).unwrap().withdrawn = Some(Box::new(first));
+    assert!(!core.mounted(actor.id, instance, plan));
     worlds.reset(&core);
     assert!(worlds.active.is_empty());
     let peer = core.bindings.peers.get_mut(&actor.id).unwrap();
     peer.demand.get_mut(&sub).unwrap().withdrawn = None;
+    assert!(core.mounted(actor.id, instance, plan));
     worlds.reset(&core);
     assert_eq!(worlds.active, initial);
 
