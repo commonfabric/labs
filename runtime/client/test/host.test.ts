@@ -1833,6 +1833,31 @@ describe("host", () => {
       await f.host.close();
     });
 
+    it("starts the worker tick when the page and each group of parts arrive", async () => {
+      const f = fixture(undefined, { paired: true });
+      f.open();
+      f.stage([mountScreen, setHole(1, 0, "page")]);
+      f.transport.receive(first(f.transport.subscriptions()[0]!));
+      expect(f.text()).toBe("page");
+      f.open(2, "other", true);
+      f.open(3, "third", true);
+      const [, left, right] = f.transport.subscriptions();
+      f.transport.receive(first(left!, 2n));
+      expect(f.entries).toEqual(["deliver", "tick", "deliver"]);
+      f.transport.receive(first(right!, 3n));
+      expect(f.entries).toEqual([
+        "deliver",
+        "tick",
+        "deliver",
+        "deliver",
+        "tick",
+      ]);
+      f.scheduler.paint();
+      expect(f.entries).toHaveLength(5);
+      expect(f.errors).toEqual([]);
+      await f.host.close();
+    });
+
     it("collects a burst into one worker tick and holds later changes for the next frame", async () => {
       const f = fixture(undefined, { paired: true });
       f.show();
