@@ -64,6 +64,8 @@ pub(super) fn install(
     let old = prior(&live.core, lineage)?.ok_or("Missing predecessor")?;
     let plan = material.plan_after(Some(old.hash))?.verified();
     let before = old.schema()?;
+    let released = live.core.compiled_from(lineage);
+    let released = released.ok_or("Missing predecessor")?;
     let at = Occasion {
         space: live.core.space_id(),
         staged_revision: running.revision,
@@ -82,7 +84,7 @@ pub(super) fn install(
     let Some(grant) =
         history
             .publication
-            .replacement(f, at, mode, &before, &next.publication, &plan)
+            .replacement(f, at, mode, (&before, released), &next.publication, &plan)
     else {
         return Ok(None);
     };
@@ -93,7 +95,7 @@ pub(super) fn install(
     let original = exchange::encode(&source.records);
     let mut payload = b"CF/replacement/1".to_vec();
     payload.extend(f.follow_id);
-    payload.extend(running.plan_hash.0);
+    payload.extend(released.0);
     payload.extend((original.len() as u64).to_le_bytes());
     payload.extend(original);
     payload.extend(replay::encode(&remote.records, &material)?);
@@ -111,7 +113,7 @@ pub(super) fn install(
         input: payload.clone(),
         restored_position: None,
         restored_admission: None,
-        replacement: Some([running.plan_hash.0.as_slice(), bytes].concat()),
+        replacement: Some([released.0.as_slice(), bytes].concat()),
     };
     let hashes = release
         .imports

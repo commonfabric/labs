@@ -67,6 +67,7 @@ pub(crate) struct Mounted {
     reasons: Vec<Option<UnavailableReason>>,
     slots: Vec<Slot>,
     condition: Option<TimedLabel>,
+    retained: Box<[TimedLabel]>,
     given: Vec<Given>,
 }
 
@@ -147,7 +148,7 @@ impl Mounted {
     /// which the page shows the template.
     pub fn presence(&self) -> impl Iterator<Item = &TimedLabel> {
         let row = self.row.as_ref().map(|row| &row.record.label);
-        self.condition.iter().chain(row)
+        self.condition.iter().chain(row).chain(&self.retained)
     }
 
     pub fn shown(&self, hole: HoleId) -> Option<&Datum> {
@@ -203,11 +204,12 @@ impl Renderer {
 
     pub fn diff(
         &mut self,
+        subscription: u32,
         current: &mut Option<Mounted>,
         scene: Scene,
         batch: &mut RenderBatch,
     ) -> Result<(), Refusal> {
-        *current = self.render(current.as_ref(), scene, batch)?;
+        *current = self.render(subscription, current.as_ref(), scene, batch)?;
         Ok(())
     }
 
@@ -215,6 +217,7 @@ impl Renderer {
     /// published tree for event routing and rollback.
     pub(crate) fn render(
         &mut self,
+        subscription: u32,
         mut previous: Option<&Mounted>,
         scene: Scene,
         batch: &mut RenderBatch,
@@ -242,7 +245,7 @@ impl Renderer {
         let Some(node) = root else { return Ok(None) };
         let instance = match previous {
             Some(mount) => mount.instance.clone(),
-            None => self.mount(plan, node.template, Parent::Root, batch)?,
+            None => self.mount(plan, node.template, Parent::Root(subscription), batch)?,
         };
         self.update(plan, instance, previous, node, batch).map(Some)
     }
@@ -364,6 +367,7 @@ impl Renderer {
             reasons: node.reasons,
             slots: node.slots,
             condition: node.condition,
+            retained: node.retained,
             given,
         })
     }

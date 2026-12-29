@@ -535,6 +535,16 @@ an `Apply`.
   with `&&`, and filters that follow each other, give one key with up to four
   distinct fields. A condition that reads no row leaves the key unchanged.
   The core runs the whole filter on the rows of the range.
+  Patterns of one source that share a list keep its rows in one table, so
+  each plan declares the ordered indexes that any of them needs on that
+  list, under the same numbers. Whoever writes a row then gives it a class
+  in each index (STORE-73), also in those that only another pattern reads.
+  A key that is a prefix of a key in another of these plans stays an index of
+  its own, so that a read of one pattern never depends on the reads of another.
+  The store names an index by its number, so a new number builds the index
+  again. An index gets one only where its own stands for something else in
+  another of these plans, and then the entry's index keeps the number unless
+  the other one is the index of a search, which the lock numbers.
 - **PLAN-29.** A derived value that reads the viewer is a query with the
   viewer as a bound parameter and is marked `viewer_dependent`. The part of
   it that does not read the viewer is a separate query, so the core can
@@ -802,7 +812,7 @@ error: this write to a field anyone in the space may read reveals whether
   | --- | --- | --- |
   | Refused | Every term of the three derivations and the destination's label are declared, and the kernel refuses the flow | A diagnostic, as PLAN-80 says |
   | Allowed | The same, and the kernel allows the flow | The site compiles, and its pairs are known before the handler runs (LABEL-21) |
-  | Decided at run time | Paths disagree, the final batch can change the verdict, or a term is `Dynamic` or depends on a row's label, a grant, the acting principal, the label of an argument, a time such as an expiry, or the ceiling of a sink | The site compiles, the check runs at commit, and the site's influences are kept to explain a refusal (PLAN-82) |
+  | Decided at run time | Paths disagree, the final batch can change the verdict, or a term is `Dynamic` or depends on a row's label, a grant, the acting principal, the label of an argument, a time such as an expiry, or the recipient of a sink | The site compiles, the check runs at commit, and the site's influences are kept to explain a refusal (PLAN-82) |
 
   A write's reaching paths describe the assignment. Admission can also
   depend on subsequent observations and the prior labels of other fields
@@ -919,7 +929,7 @@ know about a plan without reading its body.
   ([CLIENT-98](09-client-and-rendering.md#guest-frames)), and each file with
   its specifier, its SHA-256 hash, its size, and its media type, which a fixed
   table gives from the specifier's extension. A plan's hash therefore covers a
-  guest's code and its grants. An endorsement of the template covers both
+  guest's code and its grants. The gesture names that plan hash
   (CLIENT-70). The verifier
   rejects a guest node whose bindings do not have the types the node states,
   whose verb binding is neither a bound handler nor a field reference, whose
@@ -1029,7 +1039,7 @@ and allows the build to proceed.
 | Write to a copy | An assignment to a binding destructured from a row | Error |
 | Built identity | A reference would be made from data, or `issuer` or an identifier is assigned | Error |
 | Effect in a derived value | A derived value, directly or through a helper, writes, sends, or enqueues an effect that is not repeatable | Error |
-| Clock or randomness | `Date.now`, `Math.random`, or a timer anywhere; the event's time read in a derived value | Error |
+| Clock or randomness | `Date.now` outside a handler, `Math.random` or a timer anywhere; the event's time read in a derived value | Error |
 | Changing capture | A closure captures a variable assigned after the closure is created | Error |
 | Untraceable identity | A sub-pattern with state is applied to elements that cannot be traced to stored rows | Error |
 | Forbidden skip | A read asks to skip withheld rows over a relation that does not allow it | Error |
@@ -1037,6 +1047,7 @@ and allows the build to proceed.
 | Refused flow | A sink site's value, destination, or whether it runs carries a declared label that the kernel does not let flow to the site's declared destination, on every path to the site | Error |
 | Blank control | A text control's `value` is a private field that the control never shows (CLIENT-62) | Error |
 | Flow refused on a path | Some reaching paths are refused and others allowed or undecided, or a later observation causes a refusal at completion | Notice |
+| Handler of a part that cannot run | A page draws a sub-pattern with a handler that uses a field which the sub-pattern would store or which the page passes (DATA-36). A `PerSession` field that the page does not pass is excepted. | Notice, until a page can draw such a sub-pattern |
 | Lock change | The compile would change the lock | Error, unless asked to update |
 | Recomputed over an unbounded collection | An `Apply` has an input with no bound | Notice |
 | No index | A filter or an order has no index to serve it | Notice |
@@ -1294,7 +1305,10 @@ the language and counts which ones compile to a plan that runs.
   further fields of the longer key carry the labels of the shorter one's,
   and two where a further field has a label of its own. A
   source whose filter compares no field for equality declares none and
-  carries the notice of VIEW-11.
+  carries the notice of VIEW-11. Two patterns of a source that read a shared
+  list by different keys declare the same indexes, each plan reads the one
+  with its own key, and the entry's keep their numbers. A row that an
+  instance of either pattern writes is found through the indexes of both.
 
 ## Interfaces to other modules
 

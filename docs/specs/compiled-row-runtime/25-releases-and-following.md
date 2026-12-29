@@ -58,6 +58,10 @@ following space has none in the publisher's.
 - **FOLLOW-2.** The publisher is the principal of the session that sent
   the first `publish` for the lineage, and stays that principal until a
   hand-over (FOLLOW-6). The audience is `everyone` or `members`. With
+  `everyone`, a following space can read the publication even when its
+  owner has no role in the source. This exception to
+  [SPACE-11](21-spaces-and-membership.md#members-and-roles) covers only
+  the publication. With
   `members`, the principals that hold a role of `reader` or higher in the
   source read the publication, and no other principal does.
 - **FOLLOW-3.** A _release_ is one published version, and it is stated by a
@@ -439,8 +443,8 @@ rows is computed, recorded, and shown, and none of it is held back.
   label, an incompatible type, and a broken consumer are refused
   (LIFE-12). An input reads nothing until it is bound, and an upgrade under a
   follow does not bind it (FOLLOW-28). A sink the release declares is found by
-  its name ([EFFECT-1](10-effects-and-agents.md)), and its ceiling and its
-  recipient are checked at every request
+  its name ([EFFECT-1](10-effects-and-agents.md)), and what a person may send
+  to it is checked at every request
   ([EFFECT-2](10-effects-and-agents.md)). A rule the release adds is
   checked at each firing
   ([VIEW-67](07-queries-views-and-rules.md)), with the follow in the
@@ -471,7 +475,7 @@ with that plan (FOLLOW-38).
   | --- | --- | --- | --- |
   | An instance, its rows, its state, its address, and a name bound to it | The instance's identifier | Yes | LIFE-11 |
   | A binding of an input, and an override | The instance and the input's identifier | Yes | The contract, at the upgrade ([XSPACE-37](12-across-spaces-and-servers.md#contracts-at-binding)) |
-  | A service that the pattern uses | The name in the plan (EFFECT-1) | Yes. The fields that flow into it may be more (FOLLOW-32) | The sink's ceiling and recipient, at each request (EFFECT-2) |
+  | A service that the pattern uses | The name in the plan (EFFECT-1) | Yes. The fields that flow into it may be more (FOLLOW-32) | What the person who asks may send to it, at each request (EFFECT-2) |
   | A consumer bound to an export, in this space or another, and a lease on it | The export's identifier | Yes | The contract. An upgrade that breaks it is refused (LIFE-12), and a follow never upgrades the consumer |
   | A verb reference, and a delegation's scope that names a verb | The lineage and the verb's identifier or exported name | Yes | [IDENT-14](22-identity-and-delegation.md#acting-for-a-principal), at each use. A new verb is covered only by a scope of every verb |
   | A pattern reference stored anywhere | The plan's hash and its home | It makes an instance of the version the space holds | [DATA-78](05-data-model.md) |
@@ -611,6 +615,12 @@ pattern to the other.
   | --- | --- | --- |
   | A delegation's scope that names a verb | It admits the paired verb, and no verb without a pair | [IDENT-14](22-identity-and-delegation.md#acting-for-a-principal), at each use |
 
+  The space may run a plan that its server compiled from that newest release
+  (LIFE-99). The map then takes effect in the same way, and the link still
+  starts at the release's plan. A space that has not installed the newest
+  release installs it first, also if its server's plan is the same as that
+  release's.
+
   A binding of an input, a consumer of an export, a name, and a stored
   pattern reference belong to an instance or name a plan of the
   deprecated lineage, and none passes. Evidence of a gesture never passes
@@ -655,7 +665,7 @@ claim that a follower is safe from a publisher it chose to follow.
 | Threat | What limits it | What remains |
 | --- | --- | --- |
 | A publisher turns hostile, or its key is taken | A release cannot loosen a label or break a consumer (LIFE-12). It binds no input, changes no member, and writes with no principal's integrity (FOLLOW-28, FOLLOW-34). Each release's difference in reach is recorded and shown (FOLLOW-33). A hold, `review`, `unfollow`, and FOLLOW-47. A hand-over suspends every follow (FOLLOW-12) | By the owner's ruling a release is installed whole, so a publisher is trusted for the lineage's code as an owner is. New handlers, views, verbs that admit senders, rules, and more fields into a sink all run at a follower's first occasion after the hold |
-| A release reads or sends more | A new input has no binding until an owner makes one (FOLLOW-34). A sink's ceiling and recipient are checked at every request ([EFFECT-2](10-effects-and-agents.md)). The difference is recorded and shown (FOLLOW-33) | A release may send more fields to a sink, and use another service of the deployment, within the sink's ceiling |
+| A release reads or sends more | A new input has no binding until an owner makes one (FOLLOW-34). Each request is checked against what the person may send to the sink ([EFFECT-2](10-effects-and-agents.md)). The difference is recorded and shown (FOLLOW-33) | A release may send more of the fields the person can read to a sink, and use another service of the deployment |
 | A principal replays, races, or withholds the occasion | No principal sends the event. One ingress identifier for each follow, release, and revision staged against (FOLLOW-21). Any occasion serves, an owner's included | A release is installed no sooner than a space's next occasion |
 | A server forges an upgrade record | A record admits nothing: the release statement is the publisher's and the follow is the owner's (FOLLOW-29). The inspector checks both (FOLLOW-30) | A server is trusted for the spaces it holds, here as for every event in their logs. Forgery by the holding server is found afterward and not prevented |
 | The source's server forges, reorders, or hides a release | Statements are signed by the publisher and chained by digest (FOLLOW-3, FOLLOW-8). `conflict` (FOLLOW-20) | It can withhold the newest releases, which a follower cannot tell from none being published |
@@ -864,7 +874,9 @@ claim that a follower is safe from a publisher it chose to follow.
   No instance is made or moved, no row changes, no input is bound, and
   the deprecated lineage takes a later release. A map that names another
   publisher's publication, and any map under the mode `review`, changes
-  nothing until an owner's `apply`. `deprecate` refuses a map with an
+  nothing until an owner's `apply`. A space whose server compiled the newest
+  release again takes the map too, and again after a restore from a backup.
+  `deprecate` refuses a map with an
   identifier that neither plan declares (FOLLOW-49, FOLLOW-50, FOLLOW-56
   to FOLLOW-58).
 - **T-FOLLOW-16. Surfaces.** Each verb and view of FOLLOW-51 and

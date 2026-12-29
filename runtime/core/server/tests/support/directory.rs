@@ -31,9 +31,7 @@ impl Revocations for Records {
 fn policy() -> CreationPolicy {
     CreationPolicy {
         creators: [(did(&id(1)), 2)].into(),
-        sender_role: true,
         invitation_lifetime_ms: 60_000,
-        invitation_by_secret: true,
         ..Default::default()
     }
 }
@@ -427,7 +425,17 @@ async fn invoke(s: &mut Socket, m: EventMessage) -> FrameMessage {
     }
 }
 async fn commit(s: &mut Socket, target: Space, n: u8, verb: SpaceVerb<'_>) -> FrameMessage {
-    let m = signed(s, target, n, verb, 1).await;
+    commit_as(s, target, n, verb, 1).await
+}
+/// The same for a session of the person `signer`.
+async fn commit_as(
+    s: &mut Socket,
+    target: Space,
+    n: u8,
+    verb: SpaceVerb<'_>,
+    signer: u8,
+) -> FrameMessage {
+    let m = signed(s, target, n, verb, signer).await;
     let f = invoke(s, m).await;
     assert!(
         matches!(f.outcomes[0].kind, Outcome::Committed { .. }),

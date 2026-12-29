@@ -23,6 +23,7 @@ function listed(title: string) {
 }
 const type = handler<Edit, List>(({ detail }, s) => { s.title = detail.value; });
 const file = handler<{ title: string }, List>(({ title }, s) => {
+  if (s.topics.length >= 20) return;
   s.topics.push({ title });
   s.title = "";
 });
@@ -166,6 +167,22 @@ fn a_press_waits_if_its_argument_comes_from_a_field_that_can_change() {
             assert_eq!(wait.repeats, button == FILE, "{button}");
         }
     }
+}
+
+/// Without a limit on the list the browser can already show the empty field.
+/// A second press then sends that value if the server confirms it.
+#[test]
+fn a_press_can_send_the_value_that_a_prediction_showed() {
+    let source = TOPICS.replace("if (s.topics.length >= 20) return;", "");
+    let mut page = Page::with_source(&source);
+    let first = page.press(FILE, 0).event.unwrap();
+    let wait = page.press(FILE, 0).wait.unwrap();
+    assert!(!wait.repeats);
+    page.answer(first, "");
+    let event = page.press(FILE, wait.number).event.unwrap();
+    assert_eq!(event.id, wait.id);
+    let title = event.arguments.values().next().unwrap();
+    assert_eq!(*title.value, Value::Text("".into()));
 }
 
 #[test]

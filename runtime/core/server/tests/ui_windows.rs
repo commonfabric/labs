@@ -69,22 +69,27 @@ fn a_browser_decodes_only_the_sorted_window() {
         .collect();
     let checked = std::env::var_os("CF_CHECK_LOADS").is_some();
     assert_eq!(records.len(), 12);
+    // Each event commits through the writer and reads its row there.
+    for record in &records {
+        assert!(record["read_steps"].is_u64(), "{record}");
+        let steps = record["writer"]["read_steps"].as_u64().unwrap();
+        assert!(record["request"] != "event" || steps > 0, "{record}");
+    }
     for (size, requests) in [1_000, 10_000].into_iter().zip(records.as_chunks::<6>().0) {
         for (tab, request) in requests[..4].iter().enumerate() {
             assert_eq!(request["request"], "subscribe");
-            assert_eq!(
-                request["rows_decoded"],
-                if checked {
-                    // The first tab also loads the relation for the space.
-                    let hydration = if tab == 0 { size } else { 0 };
-                    assert_eq!(request["hydration_rows"], hydration);
-                    hydration + size + 20
-                } else if tab == 0 {
-                    20
-                } else {
-                    0
-                }
-            );
+            // The first checked read loads the shared image. Each checked
+            // read also compares its 20 rows with a full scan.
+            let hydration = if checked && tab == 0 { size } else { 0 };
+            let decoded = if checked {
+                size + 20
+            } else if tab == 0 {
+                20
+            } else {
+                0
+            };
+            assert_eq!(request["hydration_rows"], hydration);
+            assert_eq!(request["rows_decoded"], hydration + decoded);
         }
         // The first append promotes the global occurrence order once.
         // Account for that load separately from the shared window and

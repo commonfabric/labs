@@ -164,9 +164,10 @@ impl Waiting {
         world: &mut World,
         local: &[SessionOverlay],
         request: &BrowserSubscription,
+        lineage: LineageId,
     ) {
         for kept in &self.values {
-            if set_at(local, request, &kept.row, kept.field) > u64::from(self.number)
+            if set_at(local, request, lineage, &kept.row, kept.field) > u64::from(self.number)
                 && let Some(row) = world.rows.get_mut(&kept.row)
             {
                 row.fields.insert(kept.field, kept.value.clone());
@@ -197,7 +198,7 @@ impl Lists {
             }
         }
         for overlay in local {
-            if overlay.belongs(request)
+            if overlay.belongs(&request.space, &request.instance, plan.header.lineage)
                 && let Some(edits) = self.list_edits(overlay)
             {
                 self.edits.push(edits);
@@ -224,7 +225,13 @@ impl Lists {
         Some(kept)
     }
 
-    pub fn restore(&self, world: &mut World, request: &BrowserSubscription, partition: u32) {
+    pub fn restore(
+        &self,
+        world: &mut World,
+        request: &BrowserSubscription,
+        plan: &crate::VerifiedPlan,
+        partition: u32,
+    ) {
         for &relation in &self.relations {
             for key in world.ordered_keys(relation) {
                 world.rows.remove(&key);
@@ -237,7 +244,7 @@ impl Lists {
             &self.edits,
             &request.space,
             &request.instance,
-            request.plan,
+            plan,
             partition,
         );
     }
@@ -258,12 +265,13 @@ pub(super) struct Kept {
 fn set_at(
     local: &[SessionOverlay],
     request: &BrowserSubscription,
+    lineage: LineageId,
     key: &RowKey,
     field: FieldId,
 ) -> u64 {
     let mut last = 0;
     for edits in local {
-        if !edits.belongs(request) {
+        if !edits.belongs(&request.space, &request.instance, lineage) {
             continue;
         }
         for edit in &edits.edits {
@@ -296,7 +304,7 @@ pub(super) fn tab_values(
             values.push(Kept {
                 row: row.clone(),
                 field: *field,
-                set: set_at(local, request, row, *field),
+                set: set_at(local, request, plan.header.lineage, row, *field),
                 value: value.clone(),
             });
         }

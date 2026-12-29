@@ -66,7 +66,12 @@ fn compiled(response: CompileResponse) -> Box<CompiledPlan> {
             executable: Some(plan),
             diagnostics,
             ..
-        } if diagnostics.iter().all(|d| d.rule == "VIEW-11") => plan,
+        } if diagnostics
+            .iter()
+            .all(|d| ["VIEW-11", "DATA-36"].contains(&&*d.rule)) =>
+        {
+            plan
+        }
         response => panic!("{response:?}"),
     }
 }

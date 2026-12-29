@@ -20,18 +20,19 @@ interface State {
 }
 type Edit = { detail: { value: string } };
 const typed = handler<Edit, State>(({ detail }, s) => { s.title = detail.value; });
+// Checking the size of the list leaves the title on screen until the answer.
 const entered = handler<Edit, State>(({ detail }, s) => {
-  if (detail.value === "") return;
+  if (detail.value === "" || s.topics.length >= 20) return;
   s.topics.push({ title: detail.value });
   s.title = "";
 });
 const file = handler<{ title: string }, State>(({ title }, s) => {
-  if (title === "") return;
+  if (title === "" || s.topics.length >= 20) return;
   s.topics.push({ title });
   s.title = "";
 });
 const strict = handler<{ title: string }, State>(({ title }, s) => {
-  if (!s.open) throw new Error("closed");
+  if (!s.open || s.topics.length >= 20) throw new Error("closed");
   s.topics.push({ title });
   s.title = "";
 });
@@ -43,7 +44,7 @@ const count = handler<void, State>((_, s) => {
   s.title = "";
 });
 const trim = handler<void, State>((_, s) => {
-  s.votes = s.votes + 1;
+  s.votes = s.topics.length + 1;
   s.title = s.title.trim();
 });
 const mark = handler<{ title: string; votes: number }, State>(({ title, votes }, s) => {

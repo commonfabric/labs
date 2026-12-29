@@ -339,17 +339,17 @@ impl<'a> Lower<'a, '_> {
     pub(super) fn space_member_type(&mut self) -> TypeId {
         let role = self.ty(viewer_role_type());
         let subject = self.ty(TypeDef::Principal);
+        let group = self.ty(TypeDef::String);
+        let optional = |ty| FieldType {
+            optional: true,
+            ..field_type(ty)
+        };
         self.record_type(
-            vec!["role".into(), "subject".into()],
+            vec!["group".into(), "role".into(), "subject".into()],
             [
-                (0, field_type(role)),
-                (
-                    1,
-                    FieldType {
-                        optional: true,
-                        ..field_type(subject)
-                    },
-                ),
+                (0, optional(group)),
+                (1, field_type(role)),
+                (2, optional(subject)),
             ]
             .into(),
         )

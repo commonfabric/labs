@@ -223,7 +223,7 @@ pub(crate) fn text_payloads(tag: &Text) -> Option<&'static [&'static [u8]]> {
 
 /// Whether a hole only names an instance to show. The value of a hole that is
 /// also written to the document has to pass the check of that place.
-fn names_instance(def: &TemplateDef, id: HoleId) -> bool {
+pub(super) fn names_instance(def: &TemplateDef, id: HoleId) -> bool {
     matches!(&def.holes[&id].sink, SinkClass::ComponentProperty { property } if property.index_key() == b"member")
         && crate::client::projected::member_holes(def).any(|hole| hole == id)
         && !hole_targets(&def.root).contains_key(&id)

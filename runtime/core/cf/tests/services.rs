@@ -53,19 +53,22 @@ export const Summary = pattern((s: PatternState<State>) => {
   return { write: write(s), text: s.text, summary: answer.error ?? "waiting" };
 });"#;
 
-/// Asks a model about a note that only its writer may read, and about a title.
-const NOTE: &str = r#"import { generateText, handler, pattern, type Confidential, type CurrentPrincipal, type Default, type PatternState } from "@commonfabric/pattern-language";
+/// Asks a model and a web service about a note that only its writer may read, and
+/// the model about a title.
+const NOTE: &str = r#"import { fetchText, generateText, handler, pattern, type Confidential, type CurrentPrincipal, type Default, type PatternState } from "@commonfabric/pattern-language";
 type Private<T> = Confidential<T, readonly [{ type: "https://commonfabric.org/cfc/atom/User"; subject: CurrentPrincipal }]>;
 interface State { note: Private<Default<string, "">>; title: Default<string, ""> }
 const write = handler<{ text: string }, State>(({ text }, s) => { s.note = text; });
 const name = handler<{ text: string }, State>(({ text }, s) => { s.title = text; });
 export const Note = pattern((s: PatternState<State>) => {
   const about = generateText({ prompt: s.note });
+  const found = fetchText({ url: `/notes/${s.note}` });
   const named = generateText({ prompt: s.title });
   return {
     write: write(s),
     name: name(s),
     note: about.error !== undefined ? `refused: ${about.error}` : about.result ?? "waiting",
+    found: found.error !== undefined ? `refused: ${found.error}` : found.result ?? "waiting",
     title: named.result ?? "waiting",
   };
 });"#;
@@ -472,21 +475,45 @@ fn people_ask_a_model_in_their_own_spaces() {
 }
 
 #[test]
-fn a_model_receives_no_text_that_only_its_writer_may_read() {
+fn a_service_receives_a_private_text_only_if_nobody_else_can_read_it_there() {
     let provider = Provider::start();
-    let host = Host::start(&provider, json!({ "model": model(&provider) }));
-    let (_, instance) = host.install(1, &host.file(NOTE));
-    let [note, title] = ["note", "title"].map(|view| host.page(1, &format!("{instance}/{view}")));
-    let call = |verb: &str, text: &str| {
+    let services = |recipient: &str| {
+        let mut model = model(&provider);
+        model["recipient"] = recipient.into();
+        let address = format!("http://{}/", provider.address);
+        let http = json!({ "kind": "http", "address": address, "recipient": recipient });
+        json!({ "model": model, "http": http })
+    };
+    let mut host = Host::start(&provider, services("deployment"));
+    let (space, instance) = host.install(1, &host.file(NOTE));
+    let call = |host: &Host, verb: &str, text: &str| {
         let argument = json!({ "text": text }).to_string();
         host.done(1, &["call", &format!("{instance}/{verb}"), &argument]);
     };
-    call("write", "My secret");
-    note.shows("refused: Denied");
-    call("name", "Plans");
-    title.shows("Answer to Plans");
+    let views = ["note", "found", "title"].map(|view| format!("{instance}/{view}"));
+
+    call(&host, "write", "secret");
+    host.page(1, &views[0]).shows("Answer to secret");
+    host.page(1, &views[1]).shows("Sunny");
     let requests = provider.requests.try_iter().collect::<Vec<_>>();
-    assert!(!requests.concat().contains("secret"), "{requests:?}");
+    let sent = |start: &str| {
+        requests
+            .iter()
+            .any(|r| r.starts_with(start) && r.contains("secret"))
+    };
+    assert!(sent("POST ") && sent("GET /notes/"), "{requests:?}");
+
+    host.server = None;
+    host.configure(services("everyone"));
+    host.restart();
+    host.admits(1, &space, "everyone", "reader");
+    call(&host, "write", "hidden");
+    call(&host, "name", "Plans");
+    host.page(1, &views[0]).shows("refused: Denied");
+    host.page(1, &views[1]).shows("refused: Denied");
+    host.page(1, &views[2]).shows("Answer to Plans");
+    let requests = provider.requests.try_iter().collect::<Vec<_>>();
+    assert!(!requests.concat().contains("hidden"), "{requests:?}");
 }
 
 #[test]
@@ -522,8 +549,7 @@ fn a_service_that_everyone_can_read_takes_requests_only_from_public_spaces() {
     provider.received_nothing_else();
 }
 
-/// Ben made the pattern, and the server asks for him. He leaves while the model
-/// works.
+/// Ben made the pattern, and leaves the space while the model works.
 #[test]
 fn a_page_shows_an_answer_after_its_maker_has_left_the_space() {
     let provider = Provider::start();
@@ -543,7 +569,6 @@ fn a_page_shows_an_answer_after_its_maker_has_left_the_space() {
     provider.silent.store(false, Ordering::SeqCst);
     page.shows("Answer to Q: Who are you?");
 
-    // The server asks for the owner from now on.
     host.ask(1, &instance, "And now?");
     provider.receives("And now?");
     page.shows("Answer to Q: And now?");

@@ -30,6 +30,7 @@ describe("file references", () => {
     const entry = new UploadedFile("a.png", file, receipt);
     const reader = new FrameReader(browserCoreCodec.encodeGesture({
       instance: 1,
+      subId: 1,
       bindingIndex: 0,
       eventType: "cf-files",
       handles: {},

@@ -438,6 +438,22 @@ fn withheld() -> Field {
     }
 }
 
+/// A root that scans rows to build a single summary needs no window.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn single_summary(plan: &ExecutablePlan, view: ViewId) -> bool {
+    let query = &plan.queries[&plan.views[&view].query];
+    let Operator::ApplyWithArguments { function, .. } =
+        query.nodes[query.output.node.0 as usize].operator
+    else {
+        return false;
+    };
+    let body = &plan.functions[function.0 as usize].body;
+    let Exit::Return { value: Some(root) } = body.exit else {
+        return false;
+    };
+    single_record(body, root).is_some() && !has_nested_return(body)
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 fn constant_column(plan: &ExecutablePlan, view: ViewId, field: FieldId) -> bool {
     let query = &plan.queries[&plan.views[&view].query];
@@ -1016,27 +1032,37 @@ pub(super) fn support_row(
         if selected.is_some_and(|s| !s.contains(&address)) {
             continue;
         }
-        if plan.interface.field_scopes.contains_key(&address)
-            && !evaluator.world.scoped_fields.contains(&address)
-        {
-            return Err(Refusal::Refused);
-        }
         let ty = &column.ty;
-        let mut value = crate::cfc::project_field(
+        let loaded = !plan.interface.field_scopes.contains_key(&address)
+            || evaluator.world.scoped_fields.contains(&address);
+        let value = match crate::cfc::project_field(
             evaluator.world,
             (key.relation, field),
             ty,
             target.fields.get(&field),
             labels,
-        )?;
-        for c in clearances {
-            if !crate::cfc::readable(&value, c, labels).map_err(|_| Refusal::Refused)? {
-                return Err(Refusal::Refused);
+        ) {
+            Ok(value) if loaded => {
+                let mut admitted = true;
+                for c in clearances {
+                    admitted &=
+                        crate::cfc::readable(&value, c, labels).map_err(|_| Refusal::Refused)?;
+                }
+                admitted.then_some(value)
             }
-        }
-        if crate::cfc::lost(plan, address, Some(&value)) {
-            value = Datum::new(Value::Reason(UnavailableReason::Error), value.label);
-        }
+            Ok(_) | Err(Refusal::Refused) => None,
+            Err(error) => return Err(error),
+        };
+        let value = match value {
+            Some(value) if crate::cfc::lost(plan, address, Some(&value)) => {
+                Datum::new(Value::Reason(UnavailableReason::Error), value.label)
+            }
+            Some(value) => value,
+            None if selected.is_some() => return Err(Refusal::Refused),
+            // Only what reads the field goes without it. Leaving the field out would
+            // say that an optional value is absent.
+            None => Datum::new(Value::Reason(UnavailableReason::Error), existence.clone()),
+        };
         fields.insert(field.0, Field::pack(plan, ty, &value, labels)?);
     }
     Ok(Row {
@@ -1719,10 +1745,32 @@ pub fn controllers(
     root: ViewId,
     remote: impl Iterator<Item = ViewId>,
 ) -> PlanKeys<ViewId> {
+    controller_views(plan, root, remote, None)
+}
+
+/// An unbound collection is always evaluated by the server, even while
+/// its complete rows replace the window. Keep sending its controls so a
+/// withdrawal can resume at the same tab selection.
+pub fn browser_controllers(
+    plan: &ExecutablePlan,
+    policy: &BrowserPolicy,
+    root: ViewId,
+    remote: impl Iterator<Item = ViewId>,
+) -> PlanKeys<ViewId> {
+    controller_views(plan, root, remote, Some(policy))
+}
+
+fn controller_views(
+    plan: &ExecutablePlan,
+    root: ViewId,
+    remote: impl Iterator<Item = ViewId>,
+    browser: Option<&BrowserPolicy>,
+) -> PlanKeys<ViewId> {
     let mut result = remote.collect::<PlanKeys<_>>();
-    if result.is_empty() {
+    if result.is_empty() && browser.is_none() {
         return result;
     }
+    let mut parents = PlanKeys::new();
     let mut templates = plan.views[&root]
         .template
         .into_iter()
@@ -1732,6 +1780,14 @@ pub fn controllers(
     while let Some((owner, id, conditional)) = templates.pop() {
         if !seen.insert((owner, id, conditional)) {
             continue;
+        }
+        if browser.is_some_and(|policy| {
+            plan.views[&owner].inputs.iter().any(|input| {
+                matches!(input, ViewInput::Relation { relation } | ViewInput::NextExpiry { relation }
+                    if !policy.inputs.values().any(|f| f.relation == *relation))
+            })
+        }) {
+            result.insert(owner);
         }
         let mut nodes = vec![&plan.templates[&id].root];
         while let Some(node) = nodes.pop() {
@@ -1744,13 +1800,16 @@ pub fn controllers(
                 }
                 TemplateNode::List { view, item, .. } => {
                     if conditional {
-                        result.insert(owner);
+                        parents.insert(owner);
                     }
                     templates.push((*view, *item, false));
                 }
                 _ => {}
             }
         }
+    }
+    if !result.is_empty() {
+        result.extend(parents);
     }
     result
 }
@@ -2062,11 +2121,7 @@ pub(super) fn overlay(
     // browser cannot replay its writes. A synthesized default is not a draft.
     let edited: PlanSet<_> = local
         .iter()
-        .filter(|state| {
-            state.space == request.space
-                && state.instance == request.instance
-                && state.plan == request.plan
-        })
+        .filter(|state| state.belongs(&request.space, &request.instance, plan.header.lineage))
         .flat_map(|state| &state.edits)
         .filter_map(|edit| match &edit.change {
             RowChange::Set(key, field, _) => Some((key.relation, *field)),

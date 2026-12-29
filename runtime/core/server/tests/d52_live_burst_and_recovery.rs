@@ -2480,7 +2480,7 @@ async fn press_template_in(dir: &Path, press: Press) -> Result<FrameMessage, wir
         |name| compiled.updated_lock.exports.active[&format!("verb:{}.{name}", compiled.root)];
     let template = plan.templates.values().next().unwrap();
 
-    let settings = json!({"creators":{did(&id(1)):2},"endorsed_plans":[hex::encode(hash)]});
+    let settings = json!({"creators":{did(&id(1)):2}});
     fs::write(dir.join("creation.json"), settings.to_string()).unwrap();
     let config = SessionConfig {
         render_validity_ms: press.validity_ms,

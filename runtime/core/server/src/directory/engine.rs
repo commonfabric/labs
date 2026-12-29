@@ -304,15 +304,17 @@ pub(super) struct Engine {
     upstream: Upstream,
     id: SpaceId,
     journal_gap_gen: u64,
-    administrative_reply: Option<(SpaceId, FrameDelivery)>,
+    // Only a change of membership or root needs space for a pending reply.
+    administrative_reply: Option<(SpaceId, Box<FrameDelivery>)>,
     landing: Option<Instance>,
     queue: Arc<Queue>,
     clients: BTreeMap<SpaceId, Client>,
     link_reads: Arc<std::sync::Mutex<LinkReads>>,
-    core: std::cell::RefCell<ExecSpaceCore>,
+    // These two are in boxes, because each step of an evaluation moves the engine.
+    core: Box<std::cell::RefCell<ExecSpaceCore>>,
     worlds: Arc<EngineWorlds>,
     members: Option<super::application::Members>,
-    paused: Option<Paused>,
+    paused: Option<Box<Paused>>,
     publication: Option<super::routing::EnginePublication>,
     /// The directory has changed something that the editor streams lack.
     editors_behind: bool,
@@ -777,6 +779,7 @@ impl Live {
 
 /// Resolves a link under the receiving session and the writer's current cut.
 struct Destinations {
+    session: SpaceId,
     // The socket can disappear during recovery. Accepted occurrence values
     // remain available to every retry of the admitted batch.
     columns: Arc<std::sync::Mutex<super::application::SessionColumns>>,
@@ -817,6 +820,10 @@ impl Destinations {
 }
 
 impl crate::exec_core::DirectoryLinks for Destinations {
+    fn session_id(&self) -> SpaceId {
+        self.session
+    }
+
     fn departed(&self) -> bool {
         self.departed.load(Ordering::Relaxed)
     }
@@ -834,6 +841,12 @@ impl crate::exec_core::DirectoryLinks for Destinations {
         directory
             .returns(space)
             .then(|| directory.fenced_for_ms(space).unwrap_or(soon))
+    }
+    fn opens_in_ms(&self) -> Option<u32> {
+        let busy = self.reads.lock().unwrap().busy.clone();
+        busy.into_iter()
+            .filter_map(|space| self.returns_in_ms(space))
+            .min()
     }
     fn inside(&self, store: &Store, handle: SpaceId) -> Option<String> {
         use commonfabric_core_address::{Address, Entity};
@@ -1024,7 +1037,7 @@ impl crate::exec_core::DirectoryLinks for Destinations {
             }
             // The provider sends another image when this one ends.
             let current = super::application::ProviderExpiry(None);
-            let edge = (handle, interface, audience);
+            let edge = (target.space, handle, interface, audience);
             return Ok(
                 match image.project(&peer, reader, world, session, edge, labels) {
                     Some(Ok(())) => Ok((target, current)),
@@ -1148,6 +1161,22 @@ pub(super) enum Invocation {
     Export(VerbId),
 }
 
+/// A handler in a nested pattern uses its own plan and handler numbers.
+/// The directory verifies the path in the mounted view before dispatch.
+pub(super) fn applied_control(
+    event: &crate::protocol::EventMessage,
+) -> Option<commonfabric_core_protocol::statement::Control> {
+    let control = crate::lifecycle::statement::read(&event.statement)
+        .ok()??
+        .control?;
+    let at = &control.at;
+    (!at.path.is_empty()
+        && Some(at.plan) == event.plan
+        && event.space == at.space
+        && event.instance == at.instance)
+        .then_some(control)
+}
+
 /// Selects the authenticated engine writer for reviewed actions, row verbs
 /// and calls into another space. A mounted browser uses its handler namespace
 /// for ordinary input.
@@ -1191,6 +1220,9 @@ pub(super) fn invocation(
     // Only the queue keeps the versions of a shared text.
     if event.handler == commonfabric_core_abi::collaborative::EDIT {
         return None;
+    }
+    if event.plan != Some(installed.hash.0) && applied_control(event).is_some() {
+        return Some(Invocation::Action);
     }
     let classify = |plan: &ExecutablePlan| {
         !plan.interface.verbs.contains_key(&VerbId(event.handler))
@@ -1307,6 +1339,7 @@ pub(super) fn upgraded_plan(
         && let Some(previous) = event.plan
         && let Ok(instance) = event.instance.as_slice().try_into()
         && live.inspect_plan(peer, instance, |hash, _| hash.0 != previous) == Some(true)
+        && applied_control(event).is_none()
         && let Some(current) = live.instance_plan(peer, instance, None)
         // Evidence and a paired edit describe the view of the earlier plan.
         && !(action
@@ -1484,6 +1517,7 @@ impl Connecting<'_> {
             engine.core.get_mut().directory_links().insert(
                 session.acting.id,
                 Arc::new(Destinations {
+                    session: peer.id,
                     departed: Default::default(),
                     columns: peer.columns.clone(),
                     reads: engine.link_reads.clone(),
@@ -1510,7 +1544,7 @@ impl Live {
             Some(engine) if engine.head_reader().load().is_none() => engine,
             previous => {
                 self.application.space.replace(previous);
-                super::application::Worker::engine(&directory.policy)
+                super::application::Worker::engine()
             }
         };
         engine.open_directory(self.core.store(), id)?;
@@ -1901,7 +1935,7 @@ impl Live {
             && let Some((_, pending)) = engine.administrative_reply.take()
             && !pending.deltas.is_empty()
         {
-            frames.insert(author, pending);
+            frames.insert(author, *pending);
         }
     }
 
@@ -2193,7 +2227,6 @@ impl Engine {
         {
             core.before_invoke = policy.before_invoke.clone();
         }
-        core.require_reviews(policy.reviewed_verbs());
         // Recovery also opens a new engine to replay admitted events.
         core.bind_effects(directory.effects.clone());
         core.bind_columns(directory.columns.clone());
@@ -2223,9 +2256,9 @@ impl Engine {
                 landing: root,
                 queue,
                 worlds: core.worker(&directory.worlds, id)?,
-                core: core.into(),
+                core: Box::new(core.into()),
                 members,
-                paused: Some(paused),
+                paused: Some(Box::new(paused)),
                 publication: None,
                 editors_behind: false,
                 clients: BTreeMap::new(),
@@ -2595,7 +2628,7 @@ impl Engine {
             }
         }
         let (store, paused) = running.pause();
-        self.paused = Some(paused);
+        self.paused = Some(Box::new(paused));
         Ok(store)
     }
 }
@@ -2794,7 +2827,7 @@ impl Live {
             peer.rooms.lock().unwrap().remove(&editor);
         }
         let (store, paused) = running.pause();
-        engine.paused = Some(paused);
+        engine.paused = Some(Box::new(paused));
         let store = Self::pump_with_permit(
             &mut self.engine,
             store,
@@ -3149,10 +3182,10 @@ fn consecutive_queue_steps_reuse_the_hydrated_projection() -> HostResult<()> {
         clients: Default::default(),
         link_reads: Default::default(),
         upstream: Default::default(),
-        core: core.into(),
+        core: Box::new(core.into()),
         worlds: pool.attach([1; 32])?,
         members: None,
-        paused: Some(paused),
+        paused: Some(Box::new(paused)),
         publication: None,
         editors_behind: false,
     };
@@ -3268,10 +3301,10 @@ async fn cross_thread_engine_frames_stay_staged_under_stage_guard() -> HostResul
         clients,
         link_reads: Default::default(),
         upstream: Default::default(),
-        core: core.into(),
+        core: Box::new(core.into()),
         worlds: pool.attach(space_id)?,
         members: None,
-        paused: Some(paused),
+        paused: Some(Box::new(paused)),
         publication: None,
         editors_behind: false,
     };
@@ -4423,6 +4456,7 @@ export const Count=pattern((s:PatternState<State>)=>({add:add(s),count:s.count})
             let sources = (source()?, source()?);
             let project = |peer: &Arc<Peer>, store: Store| {
                 let links = Destinations {
+                    session: peer.id,
                     departed: Default::default(),
                     columns: peer.columns.clone(),
                     reads: reads.clone(),

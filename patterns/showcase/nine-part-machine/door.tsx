@@ -93,7 +93,10 @@ export default pattern((s: PatternState<State>) => ({
             and hang it in the machine for the next marble.
           </p>
         )}
-      {members().some((m) => m.subject === undefined && m.role === "writer")
+      {members().some((m) =>
+          m.subject === undefined && m.group === undefined &&
+          m.role === "writer"
+        )
         ? (
           <p style="margin:36px 0px 0px;font-size:15px;line-height:1.45;max-width:560px">
             Everybody with an account here can come in and turn the crank.

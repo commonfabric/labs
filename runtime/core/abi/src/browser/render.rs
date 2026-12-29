@@ -71,6 +71,28 @@ pub(super) fn plain(write: &mut Writer, batch: &RenderBatch) -> Result<()> {
 
 use commonfabric_core_exec::render::Command;
 
+/// The first byte of each command. `browser-codec.ts` reads the same numbers,
+/// and the compiler refuses a number that is used twice.
+#[repr(u8)]
+enum Tag {
+    Mount = 0,
+    Unmount = 1,
+    SetHole = 2,
+    SetRegion = 3,
+    ListInsert = 4,
+    ListMove = 5,
+    ListRemove = 6,
+    Rekey = 7,
+    Refused = 8,
+    Minimum = 9,
+    Threw = 11,
+    Outdated = 12,
+    Baseline = 13,
+    ListReason = 14,
+    TextLost = 15,
+    ViewRefused = 16,
+}
+
 pub(super) fn commands(
     write: &mut Writer,
     batch: &RenderBatch,
@@ -92,18 +114,23 @@ pub(super) fn commands(
                 plan,
                 template,
                 parent,
+                step,
                 ..
             } => {
-                write.byte(0)?;
+                write.byte(Tag::Mount as u8)?;
                 write.u32(*id)?;
                 write.bytes(&plan.0)?;
                 write.u32(template.0)?;
-                write.byte(2)?;
+                write.byte(if step.is_some() { 3 } else { 2 })?;
                 instance(write, &parent.instance)?;
                 write.u32(parent.slot)?;
+                if let Some(step) = step {
+                    write.u32(step.template.0)?;
+                    write.bytes(step.row.as_bytes())?;
+                }
             }
             Command::Minimum { parent, text } => {
-                write.byte(9)?;
+                write.byte(Tag::Minimum as u8)?;
                 instance(write, &parent.instance)?;
                 write.u32(parent.slot)?;
                 write.byte(u8::from(text.is_some()))?;
@@ -127,12 +154,15 @@ fn change(write: &mut Writer, change: &Change) -> Result<()> {
             template,
             parent,
         } => {
-            write.byte(0)?;
+            write.byte(Tag::Mount as u8)?;
             write.u32(*instance)?;
             write.bytes(&plan.0)?;
             write.u32(template.0)?;
             match parent {
-                Parent::Root => write.byte(0),
+                Parent::Root(subscription) => {
+                    write.byte(0)?;
+                    write.u32(*subscription)
+                }
                 Parent::ListItem(list) => {
                     write.byte(1)?;
                     list_ref(write, list)
@@ -140,7 +170,7 @@ fn change(write: &mut Writer, change: &Change) -> Result<()> {
             }
         }
         Change::Unmount { instance: target } => {
-            write.byte(1)?;
+            write.byte(Tag::Unmount as u8)?;
             instance(write, target)
         }
         Change::SetHole {
@@ -148,7 +178,7 @@ fn change(write: &mut Writer, change: &Change) -> Result<()> {
             hole,
             value,
         } => {
-            write.byte(2)?;
+            write.byte(Tag::SetHole as u8)?;
             instance(write, target)?;
             write.u32(hole.0)?;
             output_value(write, &value.value, 0)
@@ -158,7 +188,7 @@ fn change(write: &mut Writer, change: &Change) -> Result<()> {
             region,
             arm,
         } => {
-            write.byte(3)?;
+            write.byte(Tag::SetRegion as u8)?;
             instance(write, target)?;
             write.u32(*region)?;
             optional_number(write, *arm)
@@ -169,36 +199,36 @@ fn change(write: &mut Writer, change: &Change) -> Result<()> {
             before,
             item,
         } => {
-            write.byte(4)?;
+            write.byte(Tag::ListInsert as u8)?;
             list_ref(write, list)?;
             write.bytes(key.as_bytes())?;
             optional_id(write, before)?;
             write.u32(*item)
         }
         Change::ListMove { list, key, before } => {
-            write.byte(5)?;
+            write.byte(Tag::ListMove as u8)?;
             list_ref(write, list)?;
             write.bytes(key.as_bytes())?;
             optional_id(write, before)
         }
         Change::ListRemove { list, key } => {
-            write.byte(6)?;
+            write.byte(Tag::ListRemove as u8)?;
             list_ref(write, list)?;
             write.bytes(key.as_bytes())
         }
         Change::Rekey { list, from, to } => {
-            write.byte(7)?;
+            write.byte(Tag::Rekey as u8)?;
             list_ref(write, list)?;
             write.bytes(from.as_bytes())?;
             write.bytes(to.as_bytes())
         }
         Change::ListReason { list, reason } => {
-            write.byte(14)?;
+            write.byte(Tag::ListReason as u8)?;
             list_ref(write, list)?;
             super::optional_reason(write, *reason)
         }
         Change::Refused { event } => {
-            write.byte(8)?;
+            write.byte(Tag::Refused as u8)?;
             write.byte(u8::from(event.is_some()))?;
             if let Some(event) = event {
                 super::blob_out(write, event)?;
@@ -206,11 +236,16 @@ fn change(write: &mut Writer, change: &Change) -> Result<()> {
             Ok(())
         }
         Change::Threw { text } => {
-            write.byte(11)?;
+            write.byte(Tag::Threw as u8)?;
             write.text(&text.to_utf16())
         }
-        Change::Outdated => write.byte(12),
-        Change::Baseline => write.byte(13),
+        Change::Outdated => write.byte(Tag::Outdated as u8),
+        Change::Baseline => write.byte(Tag::Baseline as u8),
+        Change::TextLost => write.byte(Tag::TextLost as u8),
+        Change::ViewRefused { subscription } => {
+            write.byte(Tag::ViewRefused as u8)?;
+            write.u32(*subscription)
+        }
     }
 }
 
