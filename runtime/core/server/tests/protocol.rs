@@ -220,6 +220,7 @@ fn call_29_every_bound_round_trips_with_its_value() {
         "hops",
         "call-depth",
         "value-depth",
+        "daily-calls",
     ];
     assert_eq!(call::Limit::ALL.map(call::Limit::name), names);
     for (code, limit) in call::Limit::ALL.into_iter().enumerate() {
@@ -242,10 +243,10 @@ fn call_29_every_bound_round_trips_with_its_value() {
 #[test]
 fn call_29_observations_follow_wire_details_even_for_future_limits() {
     let vectors: Vec<_> = include_str!("limits.hex").lines().map(hex).collect();
-    assert_eq!(vectors.len(), 13);
+    assert_eq!(vectors.len(), call::Limit::ALL.len() + 4);
     for (i, bytes) in vectors.iter().enumerate() {
         let response = call::Response::decode(None, bytes);
-        if i >= 11 {
+        if i >= call::Limit::ALL.len() + 2 {
             assert_eq!(response, None);
             continue;
         }
@@ -256,7 +257,7 @@ fn call_29_observations_follow_wire_details_even_for_future_limits() {
             panic!()
         };
         assert_eq!(reason.class(), call::ReasonClass::Budget);
-        if i < 9 {
+        if i < call::Limit::ALL.len() {
             assert_eq!(
                 reason.detail(),
                 Some(&call::Detail::Limit {

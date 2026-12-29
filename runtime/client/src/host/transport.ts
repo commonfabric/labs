@@ -1079,6 +1079,7 @@ export class WebSocketRowTransport implements RowTransport {
           });
         }
       } else if (request.kind === "unsubscribe") {
+        this.#view?.forget(request.subId);
         this.#subscriptions.delete(request.subId);
         this.#lastRequest.delete(request.subId);
         this.#positions.delete(request.subId);

@@ -5,11 +5,11 @@ switch to the Rust runtime removed 111 benchmark files. The
 [catalog](../history/development/performance/2026-12-22-removed-benchmarks.md)
 lists them and what exists today.
 
-The Topics page and some server operations are timed every night, and the work of
-a list of pages is compared every four hours. A test compares how the work of a
-press grows in small patterns. Other tests limit what single requests read, and
-check that some views of the Topics app use an index. On a pull request, no check
-compares the work of an action in a shipped app with an accepted number.
+`deno task work-limits` fails a pull request that makes a main action in one of
+four apps do more work. The Topics page and some server operations are timed
+every night, and the work of a list of pages is compared every four hours. A test
+compares how the work of a press grows in small patterns. Other tests limit what
+single requests read, and check that some views of the Topics app use an index.
 
 ## Goals
 
@@ -46,15 +46,19 @@ So a pull request is judged by work and not by time:
 1. A test starts the real server with a shipped app and a fixed, generated data
    set.
 2. It performs each measured action once and records the rows read, rows
-   decoded, database steps, syncs, messages and bytes on the socket.
+   decoded, database steps, transactions, syncs, messages and bytes on the
+   socket.
 3. It compares each number with a limit in a file in the repository. A number
    above its limit fails the test, and the failure names the action, the old
    number and the new one.
 4. A change that needs more work raises the limit in the same pull request, so a
    reviewer sees it. A change that needs less work lowers it.
 
-Rows, steps, syncs and messages have exact limits. Bytes have a margin of 2%,
-because identifiers and compression change them slightly. The browser's
+Transactions and messages have exact limits. Rows and steps can exceed theirs by
+10%, so that very small increases do not fail a pull request. Bytes have a margin
+of 2%, because identifiers and compression change them slightly. Syncs can exceed
+their limit by one for each transaction, because SQLite sometimes adds one when
+it restarts the write-ahead log. The browser's
 WebAssembly module also has its limit in a file
 (`runtime/core/wasm-size-ceiling.txt`), but a change does not raise that one to
 make itself pass. The owner sets it for planned work together (CORE-17).
@@ -70,6 +74,10 @@ do with the items has the number 0.
 
 What exists:
 
+- `deno task work-limits` compares the main actions of the four apps with their
+  limits at two sizes, on each pull request that changes the server, the compiler
+  or one of those apps. See
+  [Limits on the work of an action](../development/BENCHMARKS.md#limits-on-the-work-of-an-action).
 - `deno task bench-pages --check` compares bytes, rows, transactions and syncs of
   the pages in its list, at one size, on `main` every four hours.
 - The server test `work_of_a_press` compares how rows, projections, transactions
@@ -79,7 +87,6 @@ What exists:
 
 What is left:
 
-- The check of the shipped apps on every pull request, at two sizes.
 - That `work_of_a_press` runs on every pull request that changes the server.
 - The queries that a request evaluates over rows in memory. The server does not
   count them.
@@ -181,7 +188,7 @@ The order puts first what people use most and what nothing measures today.
 
 | | Benchmark | Why it is here | Who uses it | Cost |
 | ---: | --- | --- | --- | --- |
-| 1 | **Work limits for Topics, FabriChat, Lunch Poll and Home.** Actions: open, the main write, and search where the app has it, at two data sizes. | It catches a slowdown before the merge, which no timing in CI can do. Two sizes show when work grows with the data. | Authors of every runtime or app change | Medium: the server can already log the rows, pages, syncs and projections of each request (`CF_WORK_LOG`). Database steps and messages must be added. The growth of a press in small patterns is measured (see "Work limits"). |
+| 1 | **Work limits for Topics, FabriChat, Lunch Poll and Home.** Actions: open, the main write, and search where the app has it, at two data sizes. | It catches a slowdown before the merge, which no timing in CI can do. Two sizes show when work grows with the data. | Authors of every runtime or app change | Built: `deno task work-limits`, described in [Benchmarks](../development/BENCHMARKS.md#limits-on-the-work-of-an-action). |
 | 2 | **Nightly page timings for FabriChat, Lunch Poll and Home**, beside Topics. Actions: open, reload, the main write as seen by the author and by a second person. | These are the delays people feel. In a run of `bench-row-demos` on a busy laptop on December 15, a chat with 10,000 messages took 741 ms to show the author's own message ([record](../../runtime/core/workloads/demo-timings.jsonl)). The target is one frame. | Everyone; the speed work on these apps | Medium: it reuses the Topics check. About one machine for under an hour a night. |
 | 3 | **Nightly server timings.** The Topics engine timings that CI already takes, and single operations from `gate-a`. | They show which part became slower when a page did. CI charts some of the first set today, but no check reads it. | Runtime developers | Small: the programs exist. |
 | 4 | **Several people at once.** Ten people cast 100 votes, four people send eight messages, and one fixed steady load on a server. | Waiting in line appears only with several writers. In the same December 15 run, a burst of 100 votes took 5.2 s to reach a second person's page. | Runtime developers; whoever plans server capacity | Medium: the programs exist, but the steady load needs a Linux machine and a stable setting. |
@@ -214,8 +221,8 @@ Each step is one item. Steps on one line can be built at the same time.
 
 1. Let CI comment on the pull request that caused a slowdown. A comment on one of
    our own pull requests proves it.
-2. Work limits for the four apps (1). Nightly server timings (3). Compile and
-   install timings (6).
+2. Nightly server timings (3). Compile and install timings (6). The work limits
+   (1) of this step are built.
 3. Nightly page timings (2), after the Topics check lands. Information-flow
    growth (7).
 4. A person's first visit (5). Several people at once (4). Many watchers (8).

@@ -62,12 +62,26 @@ fn origin(readers: &[u8]) -> ExecutablePlan {
     send.effects.creates.clear();
     if !readers.is_empty() {
         // A generated prompt has a requester even without an authorship witness.
-        send.body.instructions[0] = instruction(
-            Some(text),
-            Operation::Constant {
-                constant: ConstantId(1),
-            },
-        );
+        // The handler reads the private list first, so the prompt is private too.
+        let rows = TypeId(p.types.len() as u32);
+        p.types.push(TypeDef::Array { element: REF });
+        send.effects.reads.relations.insert(REL);
+        send.body.instructions = vec![
+            instruction(Some(rows), Operation::RowScan { relation: REL }),
+            instruction(
+                Some(text),
+                Operation::Constant {
+                    constant: ConstantId(1),
+                },
+            ),
+            instruction(
+                None,
+                Operation::Enqueue {
+                    effect: EffectId(1),
+                    request: ValueId(2),
+                },
+            ),
+        ];
         // The receiver's status row must also accept the private response.
         let policy = PolicyId(7);
         p.policies.insert(
@@ -416,17 +430,13 @@ async fn listen_as(dir: &Path, readers: &[u8], authority: Option<String>) -> Lis
     };
     let spec = SinkSpec {
         sink_id: SINK,
-        ceiling: vec![],
         integrity: vec![stamp.clone()],
-        response_confidentiality: readers
-            .iter()
-            .map(|&n| vec![Atom::User(key(n).did().to_string())])
-            .collect(),
         repeatable: false,
         idempotent: true,
         max_retries: 0,
+        max_requests: 64,
         max_response_bytes: 4096,
-        recipient: Default::default(),
+        recipient: commonfabric_core_kernel::Recipient::Service,
     };
     let mut registry = Registry::default();
     let queue = Harness {
@@ -657,7 +667,7 @@ async fn delivery(readers: &[u8], stricter: &[u8]) {
     );
     let store = Store::open(installed::path(dir, 10)).unwrap();
     let id = commonfabric_core_client::fixed(id).unwrap();
-    let key = RelationKey {
+    let relation_key = RelationKey {
         lineage: REQUESTS.plan.header.lineage,
         relation: RelationId(
             REQUESTS.compiled.updated_lock.relations.active["entry#HarnessRequests.requests"],
@@ -666,11 +676,11 @@ async fn delivery(readers: &[u8], stricter: &[u8]) {
     let row = store
         .reader()
         .unwrap()
-        .read(|s| s.get(key, &id))
+        .read(|s| s.get(relation_key, &id))
         .unwrap()
         .unwrap();
     let labels = commonfabric_core_store::labels::LabelStore::open(&store).unwrap();
-    let columns = &REQUESTS.compiled.updated_lock.fields[&key.relation.0].active;
+    let columns = &REQUESTS.compiled.updated_lock.fields[&relation_key.relation.0].active;
     assert_eq!(row.fields[&columns["requester"]], principal_value(1));
     assert_eq!(row.fields[&columns["claimant"]], principal_value(successor));
     let Stored::Array(history) = &row.fields[&columns["claimants"]] else {
@@ -699,7 +709,10 @@ async fn delivery(readers: &[u8], stricter: &[u8]) {
                 .class_shape(row.field_labels[&columns[name]])
                 .unwrap()
                 .confidentiality(),
-            spec.response_confidentiality,
+            readers
+                .iter()
+                .map(|&n| vec![Atom::User(key(n).did().to_string())])
+                .collect::<Vec<_>>(),
             "{name}"
         );
     }

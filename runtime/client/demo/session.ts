@@ -14,6 +14,7 @@ import {
   authenticateSocket,
   bindBootstrapKey,
   directoryEndpoint,
+  type SessionOptions,
 } from "../src/host/transport.ts";
 import { SessionSockets } from "../src/host/session-sockets.ts";
 import { browserSupport } from "../src/boot/manifest.ts";
@@ -42,6 +43,7 @@ export async function connectDirectory(
   origin: string,
   viewer: number,
   signers: SessionSigners,
+  understands?: SessionOptions["understands"],
 ) {
   const { identity, keys } = signers;
   if (!keys[viewer]) throw new Error("Unknown viewer");
@@ -54,6 +56,7 @@ export async function connectDirectory(
       authority: base.host,
       key: keys[viewer],
       core: browserSupport,
+      understands,
     });
     const response = await fetch(origin + "/api/bootstrap", {
       headers: { authorization: "Bearer " + welcome.token.toHex() },
@@ -83,11 +86,13 @@ export async function openSession(
     root?: { hash: string; rootViewId?: number };
   },
   signers: SessionSigners,
+  understands?: SessionOptions["understands"],
 ) {
   const { socket, metadata, token } = await connectDirectory(
     origin,
     viewer,
     signers,
+    understands,
   );
   const viewers = metadata.viewers;
   try {

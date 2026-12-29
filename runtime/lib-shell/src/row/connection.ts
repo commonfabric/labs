@@ -28,6 +28,7 @@ import {
   issueDelegation,
   SigningKey,
 } from "../../../client/src/identity/mod.ts";
+import { pageFeatures } from "../../../client/src/trusted/interaction.ts";
 import {
   type DeviceIdentity,
   didFromDigest,
@@ -128,8 +129,7 @@ export async function connectDevice(
           message,
           browserSupport,
           [
-            "base",
-            "presence",
+            ...pageFeatures,
             "first-drawing",
             ...socketFeatures(socket),
             ...(firstView ? ["first-view" as const] : []),
