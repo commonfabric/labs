@@ -1072,12 +1072,10 @@ an outcome, a retry key, and a place in the batch log
   | `branch` | A position | An owner | Makes a branch (LIFE-21) and returns its identifier |
   | `merge`, `discard` | A branch | An owner | Replays the branch (LIFE-23), or drops it |
   | `undo` | A client event identifier | The principal that sent the event, or an owner | Undoes it (LIFE-18) |
-  | `recover` | A position | An owner, as a reviewed action | The recovery of LIFE-24 |
+  | `recover` | A position | An owner | The recovery of LIFE-24 |
 
-  `recover`, like the reviewed actions of
-  [SPACE-18](21-spaces-and-membership.md#the-space-instance), needs
-  evidence of a person's gesture, so no session that acts for another
-  principal runs it.
+  A recovery changes no member. An owner can run it without a gesture,
+  including through a delegation that admits the verb and role.
 - **LIFE-70.** A `subscribe`, an `event`, a `save`, a `describe`, and a
   `resolve` may name a branch of the space they name. The principal's
   role is its role in the space. A read on a branch is the read of
@@ -1435,8 +1433,8 @@ an outcome, a retry key, and a place in the batch log
   `writer` is refused `bind` and `remove` on it, and an owner is not. A
   second root is refused. `forget` is refused while an instance exists
   and commits after. A session that acts for an owner with the `owner`
-  role in scope saves, instantiates, and branches, and is refused
-  `recover`. `recover` without evidence is refused.
+  role in scope saves, instantiates, branches and recovers without
+  gesture evidence.
 - **T-LIFE-20. A lineage with no instance.** After a save and before any
   instance, `lineages` lists the lineage, an owner's `source` returns
   the bundle, and a `writer`'s `source` gets the uniform refusal. After

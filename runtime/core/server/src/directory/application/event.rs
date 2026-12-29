@@ -29,8 +29,7 @@ use crate::{
 };
 use commonfabric_core_compiler::PlanLock;
 use commonfabric_core_exec::{
-    Datum, Value,
-    client,
+    Datum, Value, client,
     eval::{Evaluator, EventOrigin, event_fields},
     outbox::{OutboxCheck, OutboxRequest, OutboxResponse, Recipient, ResponseEvent, page_request},
     roles::{self, SpaceRoles},
@@ -6074,6 +6073,7 @@ fn a_delivery_that_is_replaced_before_the_commit_bounds_the_press() -> HostResul
                     snapshot_digest: [0; 32],
                     discloses_digest: [0; 32],
                     inputs_digest: [0; 32],
+                    acts: vec![],
                 })),
             })),
         }),

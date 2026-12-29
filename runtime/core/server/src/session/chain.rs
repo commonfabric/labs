@@ -760,7 +760,12 @@ impl Verified {
     }
 
     pub(crate) fn permits(&self, lineage: LineageId, verb: &str) -> bool {
-        self.cap().can_write()
+        self.permits_role(lineage, verb, Role::Writer)
+    }
+
+    /// Checks the verb and its minimum role against this delegation.
+    pub(crate) fn permits_role(&self, lineage: LineageId, verb: &str, required: Role) -> bool {
+        self.cap() >= required
             && self
                 .authority
                 .scope

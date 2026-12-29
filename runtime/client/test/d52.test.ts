@@ -1289,6 +1289,7 @@ describe("D52 session-bound interactions", () => {
     expect(sent.map((b) => b[5])).toEqual([14, 20, 41]);
     const recovery = decodeSigned(sent[2]);
     if (recovery.kind !== "event") throw new Error("Expected recovery event");
+    expect(recovery.authority.kind).toBe("ordinary");
     expect(recovery.planHash.toHex()).toBe(plan);
     expect(recovery.target.instance.toHex()).toBe(instance);
     const id = bytes(32, 15).toHex();
@@ -1505,7 +1506,12 @@ describe("D52 session-bound interactions", () => {
         requestId: 1,
         spaceId: publicKey,
         target: { instance: space.instance, handler: 1 },
-        authority: { kind: "space", surface: 1 },
+        authority: {
+          kind: "space",
+          surface: 1,
+          untilMs: 86_400_042n,
+          act: { space: parseDid(key.did)!, verb: 1, terms: bytes(12) },
+        },
         createdAtMs: 42n,
         eventSeq: 1n,
         planHash: space.planHash,
@@ -1868,6 +1874,7 @@ describe("D52 session-bound interactions", () => {
       snapshotDigest: snapshotDigest(current),
       disclosesDigest: disclosesDigest(current),
       inputsDigest: bytes(),
+      acts: [],
     };
     const event = sign(
       {

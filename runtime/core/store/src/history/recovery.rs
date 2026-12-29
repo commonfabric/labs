@@ -56,9 +56,6 @@ pub fn recover_event(
     event: &crate::space::SpaceEvent<'_>,
     release: impl FnOnce(&RecoveryReport) -> crate::space::SpaceResult,
 ) -> Result<RecoveryReport> {
-    if event.review.is_none() {
-        return Err(crate::binding::Error::Format("Recovery requires review").into());
-    }
     let input = Input {
         actor: event.admission.principal(),
         ingress: event.admission.ingress(),

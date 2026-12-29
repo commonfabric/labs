@@ -704,7 +704,8 @@ impl Routing {
                         render.is_none()
                     } else {
                         event.evidence.is_some()
-                            && now.saturating_sub(event.created_at_ms as u64) > auth.validity
+                            && now.saturating_sub(event.created_at_ms as u64)
+                                > commonfabric_core_protocol::interaction::ACT_LIFETIME_MS
                     };
                 if stale || error == Some(BurstError::Expired) {
                     use commonfabric_core_protocol::interaction::{Failure, Reason};

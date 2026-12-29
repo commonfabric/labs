@@ -1862,17 +1862,26 @@ describe("Row shell browser", () => {
     const signed = await lease.signed();
     expect(signed.createdAtMs).toBe(1234n);
     expect(signed.arguments.toHex()).toBe("030405");
-    expect(signed.authority).toEqual({ kind: "space", surface: 1 });
+    expect(signed.authority).toEqual({
+      kind: "space",
+      surface: 1,
+      untilMs: 86_401_234n,
+      act: {
+        space: Uint8Array.fromHex(lease.space),
+        verb: 2,
+        terms: Uint8Array.of(3, 4, 5),
+      },
+    });
     expect(identity.prompts).toBe(1);
   });
 
-  it("requires the enrolled identity and confirmation for a reviewed recovery", async () => {
+  it("requires the enrolled identity and confirmation for a reviewed grant", async () => {
     const identity = await linked();
     const lease = directory(identity);
     const target = {
       instance: lease.instance,
       planHash: lease.planHash,
-      handler: 6 as const,
+      handler: 1 as const,
     };
     const args = Uint8Array.of(3, 4, 5);
     const owner = new SigningKey();
@@ -1888,9 +1897,12 @@ describe("Row shell browser", () => {
       .toBeUndefined();
     await lease.driver.reviewSpace(target, args, confirm);
     expect(confirmations).toBe(2);
-    expect((await lease.signed()).authority).toEqual({
+    const signed = await lease.signed();
+    expect(signed.authority).toEqual({
       kind: "space",
       surface: 1,
+      untilMs: signed.createdAtMs + 86_400_000n,
+      act: { space: Uint8Array.fromHex(lease.space), verb: 1, terms: args },
     });
   });
 

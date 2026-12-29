@@ -269,6 +269,10 @@ describe("Session interactions", () => {
             threshold: enc("changed"),
           }]),
         ).toEqual("invalid");
+        const shown = msg.authority.acts[0];
+        shown.terms[0] ^= 1;
+        expect(codec.verify(msg, session, key, space)).toBe(false);
+        shown.terms[0] ^= 1;
         msg.authority.renderSeq++;
         expect(codec.verify(msg, session, key, space)).toBe(false);
       }

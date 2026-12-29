@@ -637,16 +637,17 @@ export class RowDriver {
     });
   }
 
-  /** Signs a fresh shell review only after confirmation of the target. */
+  /** Confirms the chosen history position before sending an ordinary event. */
   async recover(position: bigint, confirm: ConfirmRecovery) {
     if (!this.#reserved) await this.spaceInstance();
     const { instance, planHash } = this.#reserved!;
-    const result = await this.reviewSpace(
-      { instance, planHash, handler: spaceVerbs.recover },
-      spacePosition(position),
-      (space) => Promise.resolve(confirm(space, position)),
+    if (!await confirm(this.#space, position)) return false;
+    const result = await this.invoke(
+      this.event(spaceVerbs.recover, spacePosition(position), undefined, {
+        instance,
+        planHash,
+      }),
     );
-    if (!result) return false;
     if (result.kind !== "committed") {
       throw new Error("Space recovery " + result.kind);
     }
@@ -844,7 +845,7 @@ export class RowDriver {
 
   /** SPACE-25. The trusted shell confirms the exact terms before signing. */
   async reviewSpace(
-    target: { instance: string; planHash: string; handler: 1 | 2 | 4 | 5 | 6 },
+    target: { instance: string; planHash: string; handler: 1 | 2 | 4 | 5 },
     args: Bytes,
     confirm: (space: string, handler: number, terms: Bytes) => Promise<boolean>,
     clientEventId?: string,
@@ -880,7 +881,7 @@ export class RowDriver {
   /** Signs the terms confirmed by the trusted shell against this space. */
   async invokeReviewed(action: {
     space: string;
-    handler: 1 | 2 | 4 | 5 | 6;
+    handler: 1 | 2 | 4 | 5;
     arguments: Bytes;
     createdAtMs: number;
     dispose(): void;

@@ -127,8 +127,8 @@ fn session(principal: PrincipalId) -> Session {
     }
 }
 
-fn signed(review: Review, actor: PrincipalId) -> ReviewEvidence {
-    ReviewEvidence {
+fn signed(review: Review, actor: PrincipalId) -> SignedReview {
+    SignedReview {
         review,
         key: vec![],
         signature: signature(
@@ -985,12 +985,7 @@ fn a_restored_row_gets_the_introduced_default_without_writer_evidence() {
             s.undo(session(WRITER), WRITER, &[20; 16], 120, None)
                 .unwrap();
         } else {
-            let proof = signed(
-                review(&mut s, OWNER, SpaceVerbId::Recover, recovery_digest(5)),
-                OWNER,
-            );
-            s.recover(&Crypto, session(OWNER), 5, Some(&proof), 110)
-                .unwrap();
+            s.recover(session(OWNER), 5, 110).unwrap();
         }
         let row = s.store().read(|r| r.get(REL, &[10; 32])).unwrap().unwrap();
         assert_eq!(row.fields[&F.0], Value::Int(10));
@@ -1038,10 +1033,7 @@ fn noted(n: i64) -> EventOverlay {
 
 /// Recovers the state after the first edit of `with_retired_field`.
 fn recover_first_edit(s: &mut SpaceInstance) -> Result<(), AdminError> {
-    let digest = recovery_digest(4);
-    let proof = signed(review(s, OWNER, SpaceVerbId::Recover, digest), OWNER);
-    s.recover(&Crypto, session(OWNER), 4, Some(&proof), 110)
-        .map(|_| ())
+    s.recover(session(OWNER), 4, 110).map(|_| ())
 }
 
 #[test]
@@ -1873,7 +1865,7 @@ fn main_value(store: &Store) -> Value {
 }
 
 #[test]
-fn recovery_requires_a_direct_owner_and_a_fresh_gesture_for_that_batch() {
+fn recovery_needs_the_owner_role_even_for_a_delegate() {
     let f = Fixture::new("recover");
     let mut s = populated(&f);
     let owner = session(OWNER);
@@ -1887,29 +1879,12 @@ fn recovery_requires_a_direct_owner_and_a_fresh_gesture_for_that_batch() {
         1, 0, 0, 0, 1, 0, 0, 0, 5, 8, 0, 0, 0, 5, 0, 0, 0, 0, 0, 0, 0,
     ];
     assert_eq!(recovery_digest(5), content_hash(&arguments));
-    let proof = signed(
-        review(&mut s, OWNER, SpaceVerbId::Recover, recovery_digest(5)),
-        OWNER,
-    );
-    needs(
-        Role::Owner,
-        s.recover(&Crypto, session(WRITER), 5, Some(&proof), 110),
-    );
-    assert!(matches!(
-        s.recover(&Crypto, agent, 5, Some(&proof), 110),
-        Err(AdminError::Refused(ReasonClass::Evidence))
-    ));
-    assert!(matches!(
-        s.recover(&Crypto, owner, 5, None, 110),
-        Err(AdminError::Refused(ReasonClass::Evidence))
-    ));
-    assert!(s.recover(&Crypto, owner, 6, Some(&proof), 110).is_err());
+    needs(Role::Owner, s.recover(session(WRITER), 5, 110));
     assert_eq!(s.history(OWNER).unwrap().len(), 8);
-    let report = s.recover(&Crypto, owner, 5, Some(&proof), 110).unwrap();
+    let report = s.recover(agent, 5, 110).unwrap();
     assert_eq!((report.batch, report.restored), (9, 1));
     drop(s);
-    let mut s = f.open();
-    assert!(s.recover(&Crypto, owner, 5, Some(&proof), 110).is_err());
+    let s = f.open();
     assert_eq!(main_value(&s.into_store().unwrap()), Value::Int(10));
 }
 
@@ -2473,32 +2448,18 @@ fn configured_genesis_is_listed_once_and_removed_ids_stay_retired() {
 }
 
 #[test]
-fn a_refused_recovery_leaves_the_review_unconsumed() {
+fn a_refused_recovery_leaves_history_unchanged() {
     let f = Fixture::new("refused");
     let mut s = f.create();
-    let proof = signed(
-        review(&mut s, OWNER, SpaceVerbId::Recover, recovery_digest(1)),
-        OWNER,
-    );
     assert!(matches!(
-        s.recover(&Crypto, session(OWNER), 1, Some(&proof), 110),
+        s.recover(session(OWNER), 1, 110),
         Err(AdminError::History(
             commonfabric_core_store::history::Error::OutsideHistory { .. }
         ))
     ));
     drop(s);
-    let mut s = f.open();
+    let s = f.open();
     assert!(s.history(OWNER).unwrap().is_empty());
-    s.reviews()
-        .verify_and_consume_evidence(
-            &Crypto,
-            session(OWNER),
-            SpaceVerbId::Recover,
-            recovery_digest(1),
-            Some(&proof),
-            111,
-        )
-        .unwrap();
 }
 
 #[test]

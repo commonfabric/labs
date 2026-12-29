@@ -724,6 +724,7 @@ mod tests {
             snapshot_digest: [0; 32],
             discloses_digest: [0; 32],
             inputs_digest: [0; 32],
+            acts: vec![],
         };
         (event, review)
     }

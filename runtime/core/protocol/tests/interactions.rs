@@ -255,6 +255,9 @@ fn c1_interactions() {
                     assert_eq!(check(r, 100, &b), Ok(()));
                     assert_eq!(check(r, 110, &b), Ok(()));
                     assert_eq!(check(r, 111, &b), Err(Refusal::StaleRender));
+                    let mut altered = r.clone();
+                    altered.acts[0].space[0] ^= 1;
+                    assert_eq!(check(&altered, 110, &b), Err(Refusal::Invalid));
                     let mut changed = r.clone();
                     changed.render_seq += 1;
                     assert_eq!(check(&changed, 110, &b), Err(Refusal::Invalid));

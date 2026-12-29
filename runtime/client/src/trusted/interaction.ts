@@ -21,6 +21,7 @@ import {
   FrameWriter,
   readEnvelope,
 } from "../protocol/binary.ts";
+import { inviteReview } from "../protocol/space.ts";
 import { statementTag } from "../protocol/codec.ts";
 import {
   editorOccurrence,
@@ -384,6 +385,29 @@ export interface ReplayBurst extends Burst {
   target: Target;
   coalescedArgument: Bytes;
 }
+/** Canonical terms drawn by a trusted control, including the destination. */
+export interface Act {
+  space: Bytes;
+  verb: number;
+  terms: Bytes;
+}
+
+function writeAct(w: FrameWriter, act: Act) {
+  w.bytes(fixed(act.space));
+  w.u32(act.verb);
+  w.blob(act.terms);
+}
+
+function readAct(r: FrameReader): Act {
+  return { space: r.bytes(32), verb: r.u32(), terms: r.blob() };
+}
+
+function readActs(r: FrameReader): Act[] {
+  const count = r.u32();
+  check(count <= 65536);
+  return Array.from({ length: count }, () => readAct(r));
+}
+
 export interface Review {
   kind: "review";
   templateHash: Bytes;
@@ -396,6 +420,7 @@ export interface Review {
   snapshotDigest: Bytes;
   disclosesDigest: Bytes;
   inputsDigest: Bytes;
+  acts: Act[];
 }
 interface Common {
   requestId: number;
@@ -421,7 +446,7 @@ export interface Event extends Stamp {
     | Review
     | { kind: "ordinary" }
     | { kind: "export" }
-    | { kind: "space"; surface: number }
+    | { kind: "space"; surface: number; untilMs: bigint; act: Act }
     | { kind: "guest"; taint: Bytes };
   /** What the core states with the event. The signature covers it. */
   statement?: Bytes;
@@ -537,6 +562,8 @@ function review(a: Review, signing: boolean) {
     w.bytes(fixed(a.snapshotDigest));
     w.bytes(fixed(a.disclosesDigest));
     w.bytes(fixed(a.inputsDigest));
+    w.u32(a.acts.length);
+    for (const act of a.acts) writeAct(w, act);
   });
 }
 function bundle(s: Save) {
@@ -609,6 +636,8 @@ function unsigned(i: Interaction) {
       );
       w.u8(2);
       w.u8(a.surface);
+      w.u64(a.untilMs);
+      writeAct(w, a.act);
       break;
     case "guest":
       w.u8(3);
@@ -655,9 +684,15 @@ function readAuthority(r: FrameReader): Event["authority"] {
         snapshotDigest: r.bytes(32),
         disclosesDigest: r.bytes(32),
         inputsDigest: r.bytes(32),
+        acts: readActs(r),
       };
     case 2:
-      return { kind: "space", surface: r.u8() };
+      return {
+        kind: "space",
+        surface: r.u8(),
+        untilMs: r.u64(),
+        act: readAct(r),
+      };
     case 3:
       return { kind: "guest", taint: r.blob() };
     case 4:
@@ -791,11 +826,12 @@ export function signingPayload(
   const a = i.authority;
   if (a.kind === "space") {
     return cat(
-      start("cf-space-gesture-v2"),
-      payload((w) => w.u32(i.target.handler)),
+      start("cf-space-gesture-v3"),
+      payload((w) => writeAct(w, a.act)),
       hash(i.arguments),
       stamp,
       Uint8Array.of(a.surface),
+      payload((w) => w.u64(a.untilMs)),
     );
   }
   const body = cat(
@@ -867,7 +903,9 @@ export function verify(
     const reserved = same(space.instance, i.target.instance);
     if (
       i.authority.kind === "space" &&
-      (!reserved || !same(space.planHash, i.planHash))
+      (!reserved || !same(space.planHash, i.planHash) ||
+        i.authority.act.verb !== i.target.handler ||
+        i.authority.untilMs !== i.createdAtMs + 86_400_000n)
     ) return false;
     if (reserved && i.sealedBurst) return false;
   }
@@ -1238,6 +1276,7 @@ export function templateEvidence(
     snapshotDigest: snapshotDigest(render.bindings),
     disclosesDigest: disclosesDigest(render.bindings),
     inputsDigest: disclosesDigest(inputs),
+    acts: [],
   };
   return payload((w) => {
     w.u8(2);
@@ -1264,7 +1303,18 @@ export function signInvocation<K extends SessionKey>(
       didFromDigest(Uint8Array.fromHex(request.space))
   ) throw new Error("Invalid signed event target");
   let authority: Event["authority"] = reviewedSpace
-    ? { kind: "space", surface: reviewedSpace === "terminal" ? 2 : 1 }
+    ? {
+      kind: "space",
+      surface: reviewedSpace === "terminal" ? 2 : 1,
+      untilMs: BigInt(request.createdAtMs) + 86_400_000n,
+      act: {
+        space: Uint8Array.fromHex(request.space),
+        verb: request.handler,
+        terms: request.handler === 5
+          ? inviteReview(request.arguments)
+          : request.arguments.slice(),
+      },
+    }
     : exported
     ? { kind: "export" }
     : { kind: "ordinary" };

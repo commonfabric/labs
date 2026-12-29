@@ -375,13 +375,12 @@ pub fn redeem_invitation(
     store: &mut Store,
     space_id: SpaceId,
     actor: PrincipalId,
-    acts_for: bool,
     id: InvitationId,
     secret: Option<&[u8]>,
     now_ms: i64,
 ) -> std::result::Result<Redeemed, RedeemFailure> {
     // RULING-PENDING(SHARE-9)
-    if acts_for || store.members().entries(actor).ok().flatten().is_none() {
+    if store.members().entries(actor).ok().flatten().is_none() {
         return Err(RedeemFailure::UniformNotFound);
     }
     let presented = secret.and_then(|s| PresentedDigest::new(space_id, id, s));

@@ -12,6 +12,22 @@ use commonfabric_core_kernel::trusted::interaction::{
     Digest, EventFields, Evidence, Hash, Review, Stamp,
 };
 
+pub use commonfabric_core_kernel::trusted::interaction::{ACT_LIFETIME_MS, Act, SignedAct};
+
+fn read_act(r: &mut Reader<'_>) -> Result<Act> {
+    Ok(Act {
+        space: r.fixed()?,
+        verb: r.u32()?,
+        terms: read_blob(r)?,
+    })
+}
+
+fn write_act(w: &mut Writer, act: &Act) -> Result<()> {
+    w.bytes(&act.space)?;
+    w.u32(act.verb)?;
+    blob(w, &act.terms)
+}
+
 pub type Id = [u8; 16];
 fn check(ok: bool) -> Result<()> {
     ok.then_some(()).ok_or(Error::Encoding)
@@ -291,7 +307,7 @@ pub enum Authority {
     /// A verb selected by export ID even when the caller mounted the instance.
     Export,
     Reviewed(Box<Review>),
-    Space(u8),
+    Space(Box<SignedAct>),
     Guest(Vec<u8>),
 }
 
@@ -397,8 +413,15 @@ impl Event {
                 snapshot_digest: r.fixed()?,
                 discloses_digest: r.fixed()?,
                 inputs_digest: r.fixed()?,
+                acts: (0..r.count(65536, 40)?)
+                    .map(|_| read_act(r))
+                    .collect::<Result<_>>()?,
             })),
-            2 => Authority::Space(r.byte()?),
+            2 => Authority::Space(Box::new(SignedAct {
+                surface: r.byte()?,
+                until_ms: r.u64()?,
+                act: read_act(r)?,
+            })),
             3 => Authority::Guest(read_blob(r)?),
             4 => Authority::Export,
             _ => return Err(Error::Encoding),
@@ -542,10 +565,15 @@ impl Signed {
                                 w.bytes(&r.snapshot_digest)?;
                                 w.bytes(&r.discloses_digest)?;
                                 w.bytes(&r.inputs_digest)?;
+                                w.len(r.acts.len())?;
+                                for act in &r.acts {
+                                    write_act(&mut w, act)?;
+                                }
                             }
-                            Authority::Space(surface) => {
+                            Authority::Space(signed) => {
                                 check(
-                                    (1..=3).contains(surface)
+                                    (1..=3).contains(&signed.surface)
+                                        && signed.act.verb == e.target.handler
                                         && i.branch.is_none()
                                         && e.sealed_burst.is_none()
                                         && e.after_burst_id.is_none()
@@ -555,7 +583,9 @@ impl Signed {
                                         && e.statement.is_empty(),
                                 )?;
                                 w.byte(2)?;
-                                w.byte(*surface)?
+                                w.byte(signed.surface)?;
+                                w.u64(signed.until_ms)?;
+                                write_act(&mut w, &signed.act)?
                             }
                             Authority::Guest(label) => {
                                 w.byte(3)?;
@@ -689,9 +719,9 @@ impl Signed {
                             Authority::Ordinary | Authority::Export => Evidence::Ordinary,
                             Authority::Reviewed(r) => Evidence::Reviewed(r),
                             Authority::Guest(label) => Evidence::Guest(label),
-                            Authority::Space(surface) => {
+                            Authority::Space(signed) => {
                                 return stamp
-                                    .space_gesture(e.target.handler, hash(&e.arguments), *surface)
+                                    .space_gesture(signed, hash(&e.arguments))
                                     .ok_or(Error::Encoding);
                             }
                         };

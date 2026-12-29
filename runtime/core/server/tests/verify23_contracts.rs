@@ -1122,9 +1122,7 @@ async fn t_search_5_searches_match_the_rows_after_a_recovery() {
     check_hits(&server, &mut owner, app, &desc, 2).await;
 
     let args = one(&position);
-    let challenge = nonce(&mut owner, space.0, SpaceVerbId::Recover).await;
-    let proof = evidence(1, space.0, SpaceVerbId::Recover, &args, challenge);
-    let recover = event(space, 24, SpaceVerbId::Recover, args, Some(proof));
+    let recover = event(space, 24, SpaceVerbId::Recover, args, None);
     receipt(&invoke(&mut owner, recover).await);
     check_hits(&server, &mut owner, app, &desc, 1).await;
 

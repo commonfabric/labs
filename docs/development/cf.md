@@ -970,7 +970,7 @@ and retry once within the server's retry window.
 `branch SPACE POSITION` creates one at a numeric history position and
 returns its `branch` number. `merge SPACE N` merges it and `discard SPACE N`
 drops it. `undo SPACE EVENT_ID [--sender DID]` targets an event.
-`recover SPACE POSITION` requests reviewed recovery at a history position.
+`recover SPACE POSITION` lets an owner restore state at a history position without a review prompt.
 Searches match the restored rows after either command. After `recover`, the
 server rebuilds a pattern's search indexes when someone next opens or writes
 to it, which takes longer for a large collection.
@@ -1034,10 +1034,10 @@ It cannot supply evidence.
 
 ## Membership and sharing
 
-For reviewed actions the client requests a nonce, displays the principal,
-target, exact action terms and expiry, and signs terminal evidence after
-you type `yes`. The server supplies the nonce and expiry. The client derives
-the displayed terms from the same canonical arguments it signs. Standard
+For a reviewed membership action the client displays the principal, target,
+exact terms and confirmation deadline. It uses the session's render validity
+interval for that deadline. After you type `yes`, the client signs the act
+with the same terms, valid for one day from that moment. Standard
 input must be a terminal. Use `--confirm-stdin` to confirm there when
 standard error is redirected. Piped input, a declined review or an expired
 confirmation prevents submission.

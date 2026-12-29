@@ -1466,12 +1466,7 @@ fn signed_directory_lifecycle() {
     s.ok(&["discard", space, &number]);
     let second = s.ok(&["branch", space, &instance["position"].to_string()]);
     s.ok(&["merge", space, &second["branch"].to_string()]);
-    s.ok(&[
-        "recover",
-        space,
-        &instance["position"].to_string(),
-        "--confirm-stdin",
-    ]);
+    s.ok(&["recover", space, &instance["position"].to_string()]);
     fs::write(
         dir.join("main.tsx"),
         format!("{MAIN}\n// Additional documentation.\n"),
