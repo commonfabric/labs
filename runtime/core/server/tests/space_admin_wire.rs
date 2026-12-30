@@ -2220,12 +2220,32 @@ export const Profile = pattern((s: PatternState<State>) => ({
             // Each session has a `PerSession` text of its own.
             invoke_unit(&mut full, app, "write", 5).await;
             let verb = unit_event(&mut limited, app, "write", 6).await;
+            let query = OutcomeQuery {
+                request_id: 9,
+                space_id: app.0,
+                target: verb.outcome_target().unwrap(),
+                client_event_id: [6; 32],
+            };
             let written = invoke(&mut limited, verb).await;
-            assert!(matches!(
-                &written.replies[0].kind,
-                Outcome::Receipt(outcome)
-                    if matches!(outcome.disposition, Disposition::Committed { .. })
-            ));
+            let Outcome::Receipt(receipt) = &written.replies[0].kind else {
+                panic!("{written:?}");
+            };
+            // Admission of a replacement depends on the private field. The
+            // limited session learns only that the event settled (CALL-16).
+            assert_eq!(
+                receipt.disposition,
+                Disposition::Undisclosed,
+                "{scope} {value} {receipt:?}"
+            );
+            assert!(receipt.observation.is_none());
+            let found = exchange(&mut full, query.encode().unwrap()).await;
+            let SettledState::Found(receipt) = Settled::decode(&found).unwrap().state else {
+                panic!("The write has no receipt");
+            };
+            assert!(
+                matches!(receipt.disposition, Disposition::Committed { .. }),
+                "{scope} {value} {receipt:?}"
+            );
             let after = read_bytes(&mut limited, app, view, vec![], None).await;
             // The two answers differ in their place in the connection, and in
             // the positions, which count the writes.

@@ -942,11 +942,19 @@ impl World {
 
     /// Retains row identity order within each occurrence position.
     pub(super) fn sort_keys(&self, keys: &mut [RowKey]) {
+        if self.row_order.is_empty() {
+            return;
+        }
         let position = |key: &RowKey| {
             self.row_order
                 .get(key)
                 .map_or((true, 0), |(position, _)| (false, *position))
         };
+        // Resolve each position once on the server. The browser shares a
+        // single stable sort across the different element types.
+        #[cfg(not(target_arch = "wasm32"))]
+        keys.sort_by_cached_key(position);
+        #[cfg(target_arch = "wasm32")]
         stable_sort_by(keys, |a, b| position(a).cmp(&position(b)));
     }
 

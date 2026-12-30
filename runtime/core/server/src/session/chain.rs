@@ -575,30 +575,18 @@ impl Verified {
         redact_for_viewer(label, self.issuer().as_str(), reader, &self.redaction)
     }
 
-    pub(crate) fn bind_observation<R: commonfabric_core_store::schema::outcome::Redact>(
+    pub(crate) fn bind_observation<R>(
         &self,
         receipt: &mut commonfabric_core_store::schema::outcome::Outcome<R>,
         label: Label,
     ) {
-        use commonfabric_core_store::schema::outcome::{Disposition, Shown};
-        receipt.observation = None;
-        match &mut receipt.disposition {
-            Disposition::Committed {
-                result: result @ Shown::Value(_),
-                ..
-            } => {
-                receipt.observation = self.entry(label).map(Box::new);
-                if receipt.observation.is_none() {
-                    *result = Shown::Withheld;
-                }
-            }
-            Disposition::Refused { reason } if reason.detail().is_some() => {
-                receipt.observation = self.entry(label).map(Box::new);
-                if receipt.observation.is_none() {
-                    *reason = reason.without_detail();
-                }
-            }
-            _ => {}
+        use commonfabric_core_store::schema::outcome::Disposition;
+        if matches!(receipt.disposition, Disposition::Undisclosed) {
+            receipt.observation = None;
+        } else if let Some(entry) = self.entry(label) {
+            receipt.observation = Some(Box::new(entry));
+        } else {
+            receipt.withhold();
         }
     }
 

@@ -662,13 +662,84 @@ pub enum Disposition<R = Reason> {
     Undisclosed,
 }
 
-/// A single session dictionary entry. Durable receipts retain the shape
-/// with identifier zero until the delivery check assigns a session ID.
+/// A single session dictionary entry. The log uses the same two fields
+/// before the session assigns its own ID.
 #[derive(Clone, Debug, Eq, PartialEq)]
 #[cfg_attr(feature = "server", derive(Serialize, Deserialize))]
 pub struct ObservationLabel {
     pub id: u32,
     pub label: commonfabric_core_kernel::Label,
+}
+
+impl ObservationLabel {
+    // A durable entry has ID zero for a single label. For a split label
+    // the low bits count the disposition clauses at the front of the
+    // kernel join. The full label still protects the result on rollback.
+    // Session entries start at 0x8000_0000 and never use this range.
+    const SPLIT: u32 = 0x4000_0000;
+
+    /// The disposition and result carry only their common hereditary
+    /// evidence. The result also carries every limit of the disposition.
+    pub fn with_result(&mut self, result: &commonfabric_core_kernel::Label) {
+        let mut joined = commonfabric_core_kernel::join_labels(&self.label, result);
+        // The kernel join starts with the disposition. Keep that prefix
+        // intact and omit repeated limits so a retry gets the same entry.
+        let prefix = &self.label.confidentiality;
+        let mut index = 0;
+        joined.confidentiality.retain(|clause| {
+            index += 1;
+            index <= prefix.len() || !prefix.contains(clause)
+        });
+        if joined.confidentiality.len() > prefix.len()
+            && let Ok(count) = u32::try_from(prefix.len())
+            && count < Self::SPLIT
+        {
+            self.id = Self::SPLIT | count;
+        }
+        self.label = joined;
+    }
+
+    /// Restricts a stored observation to the disposition (CALL-15). An
+    /// unrecognized boundary leaves all the limits in place.
+    pub fn disposition_label(&self) -> Option<commonfabric_core_kernel::Label> {
+        let count = self.id.checked_sub(Self::SPLIT)?;
+        if count >= Self::SPLIT {
+            return None;
+        }
+        Some(commonfabric_core_kernel::Label {
+            confidentiality: self.label.confidentiality.get(..count as usize)?.to_vec(),
+            integrity: self.label.integrity.clone(),
+        })
+    }
+
+    /// A forwarded call depends on the receiver's disposition. Only the
+    /// caller's result is returned, and its extra limits stay separate.
+    pub fn include_receiver(caller: &mut Option<Self>, receiver: Option<Self>) {
+        let Some(mut receiver) = receiver else {
+            return;
+        };
+        receiver.discard_result();
+        let Some(outer) = caller else {
+            *caller = Some(receiver);
+            return;
+        };
+        let result = outer.disposition_label().map(|decision| {
+            outer.id = 0;
+            std::mem::replace(&mut outer.label, decision)
+        });
+        outer.label = commonfabric_core_kernel::join_labels(&outer.label, &receiver.label);
+        if let Some(result) = result {
+            outer.with_result(&result);
+        }
+    }
+
+    /// A late refusal delivers no part of the provisional result.
+    pub fn discard_result(&mut self) {
+        if let Some(label) = self.disposition_label() {
+            self.label = label;
+            self.id = 0;
+        }
+    }
 }
 
 /// The most names that one reply gives for the fields whose value it lost.
@@ -707,7 +778,7 @@ pub struct Outcome<R = Reason> {
     /// unreadable for a server of the release before.
     #[cfg_attr(feature = "server", serde(skip))]
     pub not_kept: Vec<NotKept>,
-    /// The visible committed value or the visible refusal detail (CALL-28).
+    /// The disposition and any value or refusal detail shown with it (CALL-28).
     #[cfg_attr(
         feature = "server",
         serde(default, skip_serializing_if = "Option::is_none")
@@ -752,6 +823,95 @@ impl From<Outcome> for ReceivedOutcome {
             disposition,
             not_kept: receipt.not_kept,
             observation: receipt.observation,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_forwarded_call_keeps_both_decisions_and_only_the_callers_result() {
+        use commonfabric_core_kernel::{Atom, Label, join_labels};
+        let user = |name: &str| Label {
+            confidentiality: vec![vec![Atom::User(name.into())]],
+            ..Label::default()
+        };
+        let mut caller = ObservationLabel {
+            id: 0,
+            label: user("Ada"),
+        };
+        caller.with_result(&user("Bea"));
+        let mut receiver = ObservationLabel {
+            id: 0,
+            label: user("Cal"),
+        };
+        receiver.with_result(&user("Dan"));
+
+        let mut observed = Some(caller);
+        ObservationLabel::include_receiver(&mut observed, Some(receiver));
+        let mut observed = observed.unwrap();
+        let decision = join_labels(&user("Ada"), &user("Cal"));
+        assert_eq!(observed.label, join_labels(&decision, &user("Bea")));
+        observed.discard_result();
+        assert_eq!(observed.label, decision);
+        assert_eq!(observed.id, 0);
+    }
+
+    #[test]
+    fn a_refusal_names_only_the_cases_the_reader_knows() {
+        assert_eq!(
+            SessionReason::ALL.map(|reason| ReasonClass::Session(reason).case()),
+            ["ended", "scope"].map(Some)
+        );
+        assert_eq!(
+            Unsupported::ALL.map(|act| ReasonClass::Unsupported(act).case()),
+            [
+                "branch",
+                "call",
+                "argument",
+                "tab-value",
+                "file",
+                "linked",
+                "instance",
+                "tables",
+                "service",
+                "agent-queue",
+                "proposal"
+            ]
+            .map(Some)
+        );
+        assert_eq!(ReasonClass::Session(SessionReason::Other).case(), None);
+        assert_eq!(ReasonClass::Unsupported(Unsupported::Other).case(), None);
+    }
+
+    #[test]
+    fn a_refusal_without_detail_keeps_its_wire_code_and_display_name() {
+        use ReasonClass::*;
+        for (code, (class, name)) in [
+            (Invalid, "invalid"),
+            (NotFound, "not-found"),
+            (Expired, "expired"),
+            (Dependency, "dependency"),
+            (Handler, "handler"),
+            (Label, "label"),
+            (Guard, "guard"),
+            (Evidence, "evidence"),
+            (Budget, "budget"),
+            (Unavailable, "unavailable"),
+            (StaleRender, "stale-render"),
+            (Role(super::Role::Reader), "role"),
+            (Session(SessionReason::Ended), "session"),
+            (Unsupported(super::Unsupported::Call), "unsupported"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let reason = ReceivedReason::plain(class);
+            assert_eq!(reason.class().code() as usize, code);
+            assert_eq!(reason.class().name(), name);
+            assert!(reason.detail().is_none());
         }
     }
 }

@@ -102,13 +102,18 @@ impl Response {
         let mut r = Reader::payload(bytes);
         let mut skipped_detail = false;
         let mut response = Self::read(event, &mut r, &mut skipped_detail).ok()?;
+        let had_unknown_detail = skipped_detail;
         for _ in 0..r.count(65536, 5).ok()? {
             let tag = r.byte().ok()?;
             let data = blob(&mut r).ok()?;
-            if matches!(tag, 1 | 2) {
+            if matches!(tag, 1 | 2 | 5) {
                 let Self::Settled(receipt) = &mut response else {
                     return None;
                 };
+                // A skipped detail still owns the observation slot.
+                if tag == 5 && had_unknown_detail {
+                    return None;
+                }
                 if tag == 2 && std::mem::take(&mut skipped_detail) {
                     decode_label(data)?;
                     continue;
@@ -397,7 +402,10 @@ fn observation_tag(receipt: &ReceivedOutcome) -> Option<u8> {
             ..
         } => Some(1),
         Disposition::Refused { reason } if reason.detail().is_some() => Some(2),
-        _ => None,
+        Disposition::Undisclosed => None,
+        // A reader that only understands result and detail labels skips
+        // this extension and applies its fallback to the class.
+        _ => Some(5),
     }
 }
 

@@ -703,8 +703,8 @@ after the first ([VIEW-87](07-queries-views-and-rules.md)).
   not affected.
   A binding stays stored after one of its two instances is removed, because a
   branch from before the removal still shows that instance. An upgrade does
-  not check the binding of a removed consumer. For a removed provider, it
-  checks only that a consumer that is left keeps the input.
+  not check the binding of a removed consumer. If the provider is removed,
+  the consumer can drop the input. An input it keeps must keep its kind.
 - **XSPACE-38.** When a binding is made, fields are matched by exported
   name and type as [DATA-34](05-data-model.md) says, and the binding stores
   the match. After that a field is matched by its identifier. It is never

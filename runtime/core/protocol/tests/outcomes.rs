@@ -1,4 +1,4 @@
-//! What a reply says about the values that an event lost (CALL-31).
+//! The labels and omitted values that travel with an event reply (CALL-28, CALL-31).
 
 use commonfabric_core_protocol::outcome::*;
 
@@ -97,4 +97,32 @@ fn a_committed_reply_says_that_a_value_is_not_kept() {
     let hidden = encode(&receipt);
     receipt.not_kept.clear();
     assert_eq!(hidden, encode(&receipt));
+}
+
+#[test]
+fn a_refusal_without_detail_carries_only_the_disposition_label() {
+    let label = ObservationLabel {
+        id: 7,
+        label: Default::default(),
+    };
+    let size = encode_label(&label).unwrap().len();
+    let mut receipt = Outcome {
+        not_kept: vec![],
+        observation: Some(Box::new(label)),
+        event: None,
+        request: None,
+        generation: 2,
+        disposition: Disposition::Refused {
+            reason: ReceivedReason::plain(ReasonClass::Label),
+        },
+    };
+    let response = Response::Settled(receipt.clone());
+    let mut bytes = response.encode().unwrap();
+    let tag = bytes.len() - size - 5;
+    assert_eq!(bytes[tag], 5);
+    assert_eq!(Response::decode(None, &bytes), Some(response));
+    bytes[tag] = 2;
+    assert_eq!(Response::decode(None, &bytes), None);
+    receipt.disposition = Disposition::Undisclosed;
+    assert_eq!(Response::Settled(receipt).encode(), None);
 }

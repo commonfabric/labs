@@ -619,7 +619,7 @@ impl Transaction<'_, '_> {
         parent: Participant,
         run: Run,
         budget: u64,
-        result: &mut EventOverlay,
+        (result, observed): (&mut EventOverlay, &mut Option<call::ObservationLabel>),
     ) -> HostResult<Delivery> {
         let mut hidden = false;
         let host = self.host;
@@ -637,14 +637,11 @@ impl Transaction<'_, '_> {
             };
             let stopped = |error: commonfabric_core_exec::Refusal| {
                 let disposition = error.disposition();
-                Delivery::Stopped(
-                    if hidden {
-                        Disposition::Undisclosed
-                    } else {
-                        disposition
-                    },
-                    None,
-                )
+                Delivery::Stopped(if hidden {
+                    Disposition::Undisclosed
+                } else {
+                    disposition
+                })
             };
             let Value::Reference(Reference::Handle(instance)) = *target.value else {
                 return Ok(stopped(commonfabric_core_exec::Refusal::InvalidInput));
@@ -703,14 +700,11 @@ impl Transaction<'_, '_> {
             if definition.interface.owner_handlers.contains(&handler) && person != Some(Role::Owner)
             {
                 let class = ReasonClass::missing_role(person, Role::Owner);
-                return Ok(Delivery::Stopped(
-                    if hidden {
-                        Disposition::Undisclosed
-                    } else {
-                        refused(class)
-                    },
-                    None,
-                ));
+                return Ok(Delivery::Stopped(if hidden {
+                    Disposition::Undisclosed
+                } else {
+                    refused(class)
+                }));
             }
             let mut target = participants.remove(&destination).unwrap();
             let projection = &mut target.projection;
@@ -764,20 +758,18 @@ impl Transaction<'_, '_> {
                 fuel,
                 &display,
             );
+            call::ObservationLabel::include_receiver(observed, observation);
             let next = match execution {
                 Ok((next, disposition)) => {
                     hidden |= matches!(disposition, Disposition::Undisclosed);
                     next
                 }
                 Err(disposition) => {
-                    return Ok(Delivery::Stopped(
-                        if hidden {
-                            Disposition::Undisclosed
-                        } else {
-                            disposition
-                        },
-                        if hidden { None } else { observation },
-                    ));
+                    return Ok(Delivery::Stopped(if hidden {
+                        Disposition::Undisclosed
+                    } else {
+                        disposition
+                    }));
                 }
             };
             fuel = fuel
@@ -800,14 +792,11 @@ impl Transaction<'_, '_> {
             if let Some(disposition) =
                 next.refuse_foreign_files(space, definition, &display, dictionary)
             {
-                return Ok(Delivery::Stopped(
-                    if hidden {
-                        Disposition::Undisclosed
-                    } else {
-                        disposition
-                    },
-                    None,
-                ));
+                return Ok(Delivery::Stopped(if hidden {
+                    Disposition::Undisclosed
+                } else {
+                    disposition
+                }));
             }
             target.edits.apply(world, policy.partition, &next, None)?;
             participants.insert(destination, target);
@@ -830,7 +819,7 @@ impl Transaction<'_, '_> {
 
 pub(super) enum Delivery {
     Applied { hidden: bool },
-    Stopped(Disposition, Option<commonfabric_core_kernel::Label>),
+    Stopped(Disposition),
 }
 
 #[cfg(test)]

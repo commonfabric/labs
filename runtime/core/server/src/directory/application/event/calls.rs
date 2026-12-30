@@ -272,13 +272,13 @@ impl Delivery {
 }
 
 /// Whether the called verb committed and what the same person may learn
-/// about a refusal, with the label of any detail.
+/// about a refusal, with the dependencies of the receiver's decision.
 pub(in crate::directory) struct Answer {
     refusal: Option<Disposition>,
 
     /// Whether the verb can have run although the call was refused.
     unknown: bool,
-    observation: Option<Label>,
+    observation: Option<call::ObservationLabel>,
 }
 
 impl Answer {
@@ -928,7 +928,7 @@ impl Live {
     /// Whether an event could not read other spaces at one state, and this
     /// server serves all of those spaces.
     pub(super) fn missed_local_sources(&self) -> bool {
-        let busy = self.application.busy_sources.borrow();
+        let busy = self.notes.busy_sources.borrow();
         let directory = self.application.directory.upgrade();
         !busy.is_empty()
             && directory.is_some_and(|directory| {
@@ -1476,7 +1476,7 @@ impl Live {
         );
         let over_day = execution.over_day.get();
         // A busy space or conflicting cuts need a fresh evaluation.
-        let busy = self.application.busy_sources.borrow().first().copied();
+        let busy = self.notes.busy_sources.borrow().first().copied();
         if let Some(space) = busy {
             let served = self.missed_local_sources();
             self.application.reserved()?.release(&entry);
@@ -1560,18 +1560,13 @@ impl Live {
         target: &[u8],
         mut receipt: call::Outcome,
     ) -> HostResult<Answer> {
-        let observation = receipt.observation.as_ref().map(|o| o.label.clone());
+        let observation = receipt.observation.as_deref().cloned();
         self.application
             .receipts
             .deliver_to(self.core.store(), actor, target, &mut receipt)?;
-        // The label describes a result or a detail, so it goes only with one
-        // that this space shows the person, as for a direct call.
-        let shown = match &receipt.disposition {
-            Disposition::Committed { result, .. } => matches!(result, call::Shown::Value(_)),
-            Disposition::Refused { reason } => reason.detail().is_some(),
-            _ => false,
-        };
-        let observation = observation.filter(|_| shown);
+        // Even a refusal without detail can depend on a private row.
+        let observation =
+            observation.filter(|_| !matches!(receipt.disposition, Disposition::Undisclosed));
         Ok(match receipt.disposition {
             Disposition::Committed { .. } => Answer {
                 refusal: None,
@@ -1587,6 +1582,7 @@ impl Live {
             // so a changed plan does not say that it did not run.
             hidden => Answer {
                 unknown: hidden != Disposition::Fault,
+                observation,
                 ..Answer::unchanged(hidden)
             },
         })
@@ -1671,9 +1667,10 @@ impl Live {
                         }
                     }
                 }
-                let made = receipt.observation.take().map(|o| o.label);
+                let mut made = receipt.observation.take().map(|o| *o);
                 if !matches!(receipt.disposition, Disposition::Undisclosed) {
-                    outcome.record_observation(join(made, answer.observation)?);
+                    call::ObservationLabel::include_receiver(&mut made, answer.observation);
+                    outcome.record_invocation(made);
                 }
                 let queued = entry.queue(call.plan, call.arguments, call.evidence, time, call.seed);
                 let mut effects = Effects::default();
@@ -1860,19 +1857,6 @@ impl Live {
 fn consumed(store: &Store, id: [u8; 32]) -> HostResult<bool> {
     let labels = LabelStore::open(store).map_err(|_| "Cannot load claims")?;
     Ok(labels.is_consumed(&ConsumedClaim { class: 0, id }))
-}
-
-/// Labels an outcome that depends on what both handlers read.
-pub(super) fn join(first: Option<Label>, second: Option<Label>) -> HostResult<Option<Label>> {
-    let (Some(first), Some(second)) = (&first, &second) else {
-        return Ok(first.or(second));
-    };
-    let mut labels = LabelDictionary::new();
-    let first = labels.intern(first.clone())?;
-    let second = labels.intern(second.clone())?;
-    let joined = labels.join_ids(&first, &second)?;
-    let shape = labels.resolve(&joined)?;
-    Ok(bindings::portable(shape))
 }
 
 impl Shared {

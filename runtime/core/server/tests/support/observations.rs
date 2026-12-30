@@ -98,6 +98,10 @@ async fn t_ident_16() {
     .await;
     let mut bounded = agent(&server, true).await;
     let refused = invoke(&mut bounded, title(&app, 10, "publish")).await;
+    assert_eq!(
+        receipt(&refused).observation.as_ref().unwrap().label,
+        private()
+    );
     assert!(
         matches!(&receipt(&refused).disposition,Disposition::Refused{reason} if reason.class()==ReasonClass::Label),
         "{refused:?}"
@@ -215,13 +219,7 @@ async fn t_call_15() {
     let SettledState::Found(hidden) = Settled::decode(&bytes).unwrap().state else {
         panic!()
     };
-    assert!(matches!(
-        hidden.disposition,
-        Disposition::Committed {
-            result: Shown::Withheld,
-            ..
-        }
-    ));
+    assert!(matches!(hidden.disposition, Disposition::Undisclosed));
     assert!(hidden.observation.is_none());
     let bytes = exchange(&mut viewer, query).await;
     assert!(!bytes.windows(atom.len()).any(|b| b == atom));
@@ -229,7 +227,7 @@ async fn t_call_15() {
         panic!()
     };
     assert!(hidden.observation.is_none());
-    assert!(matches!(hidden.disposition,Disposition::Refused{reason} if reason.detail().is_none()));
+    assert!(matches!(hidden.disposition, Disposition::Undisclosed));
     server.stop().await;
 }
 

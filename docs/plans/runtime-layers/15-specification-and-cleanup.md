@@ -119,7 +119,6 @@ that CFC already forbids needs neither a ruling nor a marker.
    | 8.3 | FOLLOW-4 | The signature of the release decides, not the kind of session |
    | 8.7 | AGENT-33, AH-CFC-9 | No mode in which labels do not decide. Only an act outside the space needs a command |
    | 8.7 | AGENT-30, 39, 49 and 55, AH-TOOL-4, T-AGENT-4, 7 and 19 | As plan 8 says under Specification |
-   | 8.11 | TOOL-17 and 18 | Each outcome of a call has a label, also a refusal |
    | 8.12 | TOOL-20, TOOL-48 to 50 | An agent lists what its person sees. A skill belongs to the person |
    | 9.5 | EFFECT-58 | The receipt also holds in another space, which gets the bytes |
    | 10.4 | CLIENT-73, CLIENT-126 | A declared control in the pattern suffices, without a surface of the shell |

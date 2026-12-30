@@ -150,6 +150,13 @@ pub enum Check {
 pub enum Subject {
     /// A tool call, or its outcome.
     Call(CallId),
+    /// One part of the returned view, by position in the provider's list.
+    OutcomePart {
+        /// The call that returned this part.
+        call: CallId,
+        /// Index in the outcome's parts.
+        index: u32,
+    },
     /// The host's declaration for the whole prompt.
     Prompt,
     /// The prompt part at this position of the turn's or the message's
@@ -467,6 +474,11 @@ impl HeldValue {
     pub fn identity(call: &CallId) -> String {
         format!("held:{call}")
     }
+
+    /// A held part names only its call and position, never its content.
+    pub fn part_identity(call: &CallId, index: u32) -> String {
+        format!("part:{}:{call}:{index}", call.as_str().len())
+    }
 }
 
 /// An outcome as the model was shown it.
@@ -523,6 +535,9 @@ pub struct ToolCallRecord {
 /// RUN-10).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct ToolCallRaw {
+    /// The original structured view when its parts need more than the inline bound.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub part_view: Option<Content>,
     /// The whole input.
     pub input: Content,
     /// The outcome as the provider returned it. Absent where no provider was
@@ -632,8 +647,8 @@ pub struct ReportedSource {
     /// The source, and whether one of the calls showed the model all of it.
     #[serde(flatten)]
     pub read: SourceRead,
-    /// The label of the outcome that showed it. Absent where the outcome had
-    /// none.
+    /// The label of what the harness showed, including the visible parts.
+    /// Absent when neither the view nor any visible part has a label.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub label: Option<Label>,
     /// The calls, in the order of their outcomes.
@@ -664,7 +679,7 @@ impl ReportedSources {
 
     /// Adds the sources of `outcome`. One that was withheld showed the model
     /// nothing.
-    pub fn add(&mut self, outcome: &ToolCallOutcome) {
+    pub fn add(&mut self, outcome: &ToolCallOutcome, observed: Option<&Label>) {
         let shown = &outcome.record.outcome;
         let (Some(view), Some(raw)) = (&shown.view, &outcome.raw) else {
             return;
@@ -676,7 +691,14 @@ impl ReportedSources {
             return;
         }
         let attached = returned.view.as_ref().map_or(0, |v| v.attachments.len());
-        let whole = view.cut.is_none() && view.attachments.len() == attached;
+        let whole = view.cut.is_none()
+            && view.attachments.len() == attached
+            && !outcome
+                .record
+                .decisions
+                .iter()
+                .any(|d| d.verdict == Verdict::Withheld);
+        let label = observed.or(raw.label.as_ref());
         for source in &returned.sources {
             let read = SourceRead {
                 whole: source.whole && whole,
@@ -685,7 +707,7 @@ impl ReportedSources {
             let known = self
                 .listed
                 .iter_mut()
-                .find(|listed| listed.read.source == read.source && listed.label == raw.label);
+                .find(|listed| listed.read.source == read.source && listed.label.as_ref() == label);
             if let Some(known) = known {
                 known.read.whole |= read.whole;
                 if known.calls.last() != Some(&outcome.record.call) {
@@ -694,7 +716,7 @@ impl ReportedSources {
             } else if self.listed.len() < REPORTED_SOURCES {
                 self.listed.push(ReportedSource {
                     read,
-                    label: raw.label.clone(),
+                    label: label.cloned(),
                     calls: vec![outcome.record.call.clone()],
                 });
             } else {

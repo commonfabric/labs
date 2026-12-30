@@ -559,6 +559,28 @@ impl std::fmt::Debug for AttachmentData {
     }
 }
 
+/// A JSON Pointer into the fields or the position of a span in the text.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "kebab-case")]
+pub enum PartPlace {
+    /// A whole field, including the fields inside it.
+    Field(String),
+    /// One span, before substitution and cutting.
+    Text(u32),
+}
+
+/// A part whose content can be withheld without hiding its existence.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct OutcomePart {
+    /// Where this part appears.
+    pub at: PartPlace,
+    /// Index in the outcome's label table.
+    pub label: u32,
+    /// The source of this part, when it differs from the enclosing source.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin: Option<StatedOrigin>,
+}
+
 /// The outcome of a tool call, as a provider returns it (TOOL-6).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct ToolOutcome {
@@ -588,6 +610,12 @@ pub struct ToolOutcome {
     /// provider's trust kind (TOOL-8).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub label: Option<Label>,
+    /// Labels shared by the parts of this result.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub labels: Vec<Label>,
+    /// The outer label covers the order, count and existence of these parts.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub parts: Vec<OutcomePart>,
     /// The things the view names.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub referents: Vec<Referent>,
@@ -627,6 +655,8 @@ impl ToolOutcome {
             attachment_data: Vec::new(),
             raw: None,
             label: None,
+            labels: Vec::new(),
+            parts: Vec::new(),
             referents: Vec::new(),
             usage: None,
             resources: Vec::new(),

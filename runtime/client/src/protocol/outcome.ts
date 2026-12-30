@@ -338,6 +338,8 @@ export type Disposition =
 
 /** A receipt released in a frame or a successful installation response. */
 export type Outcome = Disposition & {
+  /** The observation when the reply has no visible result or detail. */
+  readonly dispositionLabel?: ObservationLabel;
   readonly generation: bigint;
   readonly requestId?: number;
 };
@@ -654,6 +656,7 @@ export function readResponse(frame: FrameReader): Response {
         throw new TypeError("Invalid event outcome tag");
     }
   }
+  const hadDetail = pendingDetail;
   r.endMessage((tag, bytes) => {
     if (
       tag === 1 && reply.kind === "committed" &&
@@ -688,11 +691,24 @@ export function readResponse(frame: FrameReader): Response {
         throw new TypeError("Unexpected notice of a dropped value");
       }
       reply = { ...reply, notKept: readNotKept(bytes) };
+    } else if (tag === 5) {
+      if (
+        !hasDispositionOnly(reply) || reply.dispositionLabel || hadDetail
+      ) {
+        throw new TypeError("Unexpected disposition label");
+      }
+      reply = { ...reply, dispositionLabel: readObservation(bytes) };
     } else if (tag === 1 || tag === 2) {
       throw new TypeError("Unexpected observation label");
     }
   });
   return reply;
+}
+
+function hasDispositionOnly(reply: Response): reply is Outcome {
+  return reply.kind === "fault" || reply.kind === "plan-changed" ||
+    (reply.kind === "refused" && reply.reason.detail === undefined) ||
+    (reply.kind === "committed" && reply.result.kind === "withheld");
 }
 
 /** Writes a length-delimited reply with room for tagged extensions. */
@@ -741,9 +757,22 @@ export function writeResponse(
     : reply.kind === "refused"
     ? reply.detailLabel
     : undefined;
+  const disposition = "generation" in reply
+    ? reply.dispositionLabel
+    : undefined;
+  if (disposition && (entry || !hasDispositionOnly(reply))) {
+    throw new TypeError("Unexpected disposition label");
+  }
   const opened = reply.kind === "committed" ? reply.opened : undefined;
   const notKept = reply.kind === "committed" ? reply.notKept : undefined;
-  w.u32(Number(!!entry) + Number(opened !== undefined) + Number(!!notKept));
+  w.u32(
+    Number(!!entry || !!disposition) + Number(opened !== undefined) +
+      Number(!!notKept),
+  );
+  if (disposition) {
+    w.u8(5);
+    w.blob(writeObservation(disposition));
+  }
   if (notKept) {
     w.u8(4);
     w.blob(writeNotKept(notKept));

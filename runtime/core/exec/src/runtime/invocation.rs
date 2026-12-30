@@ -61,6 +61,22 @@ impl Evaluator<'_> {
         budget: u64,
         viewer: &Clearance,
     ) -> Result<(Run, Disposition), Disposition> {
+        self.invoke_observing(handler, args, ingress, labels, budget, viewer, |_, _| {})
+    }
+
+    /// The receipt needs the dependencies of a failed trace as well as a
+    /// successful one. Observe it before converting a fault to a reason.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn invoke_observing(
+        &self,
+        handler: HandlerId,
+        args: Vec<Datum>,
+        ingress: u64,
+        labels: &mut LabelDictionary,
+        budget: u64,
+        viewer: &Clearance,
+        observe: impl FnOnce(&Run, &mut LabelDictionary),
+    ) -> Result<(Run, Disposition), Disposition> {
         let plan = self.plan().executable();
         let definition = plan
             .handlers
@@ -90,6 +106,7 @@ impl Evaluator<'_> {
         let run = self
             .trace_handler(handler, args, ingress, labels, budget)
             .map_err(Refusal::disposition)?;
+        observe(&run, labels);
         let disclosed = labels
             .can_access_id(viewer, &run.branch_label)
             .map_err(|fault| Refusal::from(fault).disposition())?;

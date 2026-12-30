@@ -9,7 +9,7 @@ use commonfabric_core_exec::{
     runtime::{Destination, Run, WritePolicy, collaborative::TextState},
 };
 use commonfabric_core_kernel::{Clearance, Label, LabelDictionary, MemoPosition};
-use commonfabric_core_store::schema::outcome::Disposition;
+use commonfabric_core_store::schema::outcome::{Disposition, ObservationLabel};
 use commonfabric_core_verify::upgrade::Arguments;
 
 mod members;
@@ -716,7 +716,10 @@ impl Frame {
         (handler, event): (HandlerId, Datum),
         ingress: u64,
         viewer: &Clearance,
-    ) -> (Result<(Run, Disposition), Disposition>, Option<Label>) {
+    ) -> (
+        Result<(Run, Disposition), Disposition>,
+        Option<ObservationLabel>,
+    ) {
         self.with_handler(
             decl,
             identity,
@@ -1129,35 +1132,9 @@ impl Declaration<'_> {
             &self.plan,
             local,
             |field, other| {
-                if field.requires_integrity.is_some() || other.requires_integrity.is_some() {
-                    return false;
-                }
-                match (
-                    &self.plan.types[field.ty.0 as usize],
-                    &source.plan.types[other.ty.0 as usize],
-                ) {
-                    (
-                        TypeDef::Reference {
-                            kind: RefKind::Instance { interface: a },
-                        },
-                        TypeDef::Reference {
-                            kind: RefKind::Instance { interface: b },
-                        },
-                    )
-                    | (
-                        TypeDef::Reference {
-                            kind: RefKind::PatternRef { interface: a },
-                        },
-                        TypeDef::Reference {
-                            kind: RefKind::PatternRef { interface: b },
-                        },
-                    ) => self.lock.exports.active.iter().any(|(path, &i)| {
-                        path.starts_with("interface:")
-                            && i == a.0
-                            && source.lock.exports.active.get(path) == Some(&b.0)
-                    }),
-                    _ => self.plan.accepts_export(field.ty, &source.plan, other.ty),
-                }
+                field.requires_integrity.is_none()
+                    && other.requires_integrity.is_none()
+                    && self.plan.accepts_argument(field.ty, &source.plan, other.ty)
             },
         )
     }

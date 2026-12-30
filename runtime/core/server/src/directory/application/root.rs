@@ -248,13 +248,13 @@ impl Live {
         };
         // A read without rows tells first whether the peer may read the root's
         // inputs.
-        let earlier = self.application.busy_sources.take();
+        let earlier = self.notes.busy_sources.take();
         let readable = read(&[], &mut LabelDictionary::new()).is_some();
-        let busy = self.application.busy_sources.replace(earlier);
+        let busy = self.notes.busy_sources.replace(earlier);
         if !busy.is_empty() {
             // The read runs again when the spaces that the root reads are free.
             reading.dependencies.extend(&busy);
-            self.application.busy_sources.borrow_mut().extend(busy);
+            self.notes.busy_sources.borrow_mut().extend(busy);
             reading.found = Found::Failed(ReasonClass::Unavailable);
             return reading;
         }

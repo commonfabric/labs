@@ -166,7 +166,7 @@ current person can be undone and shown on a branch. The undo leaves its readers
 as they were. On a branch, a value that is declared for somebody else withholds
 only itself, as on the main line. Not built: labels that name the people of an
 input, and an event on a branch that creates an instance, which is refused as
-`policy`.
+`unsupported` with the case `branch`.
 
 **8. Later: a version that cannot be read takes only its own pattern from a
 branch.** Opening a branch replays its events in order. If one of them saved a
