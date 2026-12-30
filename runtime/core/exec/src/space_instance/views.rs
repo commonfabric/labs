@@ -82,6 +82,7 @@ pub struct MembershipChange {
     pub cause: ChangeCause,
     pub evidence_digest: Option<[u8; 32]>,
     pub surface: Option<ReviewSurface>,
+    pub pattern: Option<[u8; 32]>,
 }
 
 impl SpaceInstance {

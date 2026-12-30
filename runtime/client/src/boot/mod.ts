@@ -229,6 +229,7 @@ export function firstTransport(
   let pending: Bytes[] | undefined = [];
   let listener: RowTransportListener;
   return {
+    requiresStoredOwner: live.requiresStoredOwner,
     get welcome() {
       return live.welcome;
     },

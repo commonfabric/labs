@@ -102,6 +102,8 @@ export type Change =
   | { readonly kind: "ViewRefused"; readonly subId: number }
   /** The subscription ended. The host reports the server's reason. */
   | { readonly kind: "Ended"; readonly subId: number }
+  /** An event was saved, but the page does not know what it changed in the tab. */
+  | { readonly kind: "Unreturned"; readonly event: string }
   /** The batch paints the new baseline of a view that the page already showed. */
   | { readonly kind: "Baseline" };
 

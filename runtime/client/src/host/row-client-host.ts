@@ -183,13 +183,19 @@ export interface RowClientHostOptions {
   readonly recoverSaves?: () => boolean;
 
   /**
-   * Recovers events accepted by a transport that journals its own sends.
+   * Recovers events accepted by a transport that journals its own sends. It asks
+   * for no outcome before `subscribed` resolves, because the server gives what an
+   * event left in the tab only to a page that shows the instance (CLIENT-144).
    * `newSession` is false while the session goes on, as after a gap.
    */
   readonly recoverEvents?: (
     recovered: (outcome: EventOutcome, problem?: RecoveryProblem) => void,
     newSession: boolean,
+    subscribed: Promise<void>,
   ) => Promise<void>;
+
+  /** The journal can send an event again after a lookup found no receipt. */
+  readonly awaitingOutcome?: (id: string) => boolean;
 
   /** Wakes the host when journal recovery settles without a view frame. */
   readonly hasPendingReplay?: (wake: () => void) => boolean;
@@ -200,6 +206,12 @@ export interface RowClientHostOptions {
     madeAtMs: number,
     controlName?: string,
   ) => void;
+
+  /**
+   * Says that an event was saved whose answer got lost, and that the page could
+   * not get what the event changed in the tab.
+   */
+  readonly onUnreturned?: () => void;
 
   /** Reports the caller-visible receipt after the frame has been applied. */
   readonly onOutcome?: (reply: EventOutcome) => void;
@@ -343,6 +355,8 @@ interface Subscription {
    * if the view reads such values and none of them can be sent.
    */
   sessionValues?: Bytes;
+  /** An answer arrived after the page had asked for this view. */
+  needsValues?: boolean;
   /** What the core states about the origin of `sessionValues`. */
   provenance?: Bytes;
 }
@@ -498,6 +512,12 @@ export class RowClientHost {
     { subId: number; mounted: () => boolean }
   >();
 
+  /** How many items the renderer had inserted before each unanswered event. */
+  readonly #insertionsBeforeEvent = new Map<
+    string,
+    { before: number; space: string; instance: string | undefined }
+  >();
+
   /** Gestures from the first press on that waits for an answer. */
   readonly #line = new GestureLine();
 
@@ -507,6 +527,18 @@ export class RowClientHost {
   /** How many gestures the person made. */
   #gestures = 0;
   #recoveryEpoch = 0;
+
+  /** A busy reply leaves the view waiting until its retry opens or ends. */
+  readonly #opening = new Set<Subscription>();
+  #subscribed = Promise.withResolvers<void>();
+
+  /**
+   * Committed events whose outcome the page had to ask for. One stays here until
+   * the core says that its values are unknown, which can come after the next
+   * connection, because a hidden page paints late.
+   */
+  readonly #askedFor = new Set<string>();
+  readonly #answers = new WeakSet<EventOutcome>();
   #awaitingRecoveryAnchor = false;
   readonly #reviews = new Map<
     number,
@@ -999,6 +1031,7 @@ export class RowClientHost {
               positions,
               gesturePayload(review, values, time),
               target.path,
+              target.acts,
             );
           };
           const waits = () =>
@@ -1070,6 +1103,7 @@ export class RowClientHost {
             positions,
             proof.payload,
             target.path,
+            target.acts,
           )
           : encodeSignedGestureEvidence(proof);
         submitted = true;
@@ -1352,6 +1386,14 @@ export class RowClientHost {
           sub.positions?.generation ?? 0n,
           independentOf,
         );
+        if (this.#options.transport.requiresStoredOwner) {
+          const { space, instance } = sub.view;
+          this.#insertionsBeforeEvent.set(invocation.clientEventId, {
+            before: this.#renderer.insertions,
+            space,
+            instance,
+          });
+        }
         signs.sent(event, invocation.clientEventId);
         if (epoch === this.#recoveryEpoch && this.#connected) {
           if (displays.start(event, invocation.clientEventId)) {
@@ -1432,9 +1474,29 @@ export class RowClientHost {
       }
       return reply;
     };
+    // A filter can first show a predicted row well after the press that
+    // created it. The signed target needs its stored ID (CLIENT-39). Wait
+    // only for events of this instance that preceded the item's appearance.
+    const inserted = this.#insertionsBeforeEvent.size
+      ? this.#renderer.insertedAt(event.instance)
+      : undefined;
+    const waitsForItem = () => {
+      if (inserted === undefined) return false;
+      const view = this.#subscriptions.get(event.subId)?.view;
+      if (!view) return false;
+      for (
+        const { before, space, instance } of this.#insertionsBeforeEvent
+          .values()
+      ) {
+        if (before >= inserted) break;
+        if (space === view.space && instance === view.instance) return true;
+      }
+      return false;
+    };
+    const predictedItem = waitsForItem();
     const gesture: Gesture = {
       waits: () =>
-        this.#drawing !== undefined ||
+        this.#drawing !== undefined || predictedItem && waitsForItem() ||
         press !== undefined && epoch === this.#recoveryEpoch &&
           (this.#awaits(repeated()) || press.waits()),
       run: () => {
@@ -1446,7 +1508,9 @@ export class RowClientHost {
         // The reply to a gesture also contains what the core has yet to
         // paint. Paint that first, so that it cannot pass for the gesture's
         // result. A press then also names a new row as the server does.
-        const painted = edits.open || press ? this.#tick() : undefined;
+        const painted = edits.open || press || predictedItem
+          ? this.#tick()
+          : undefined;
         const entered = painted ? painted.then(submit) : submit();
         // The sign of a gesture that made no event ends here.
         if (entered) return entered.finally(() => signs.finish(event));
@@ -1543,6 +1607,7 @@ export class RowClientHost {
   async #releaseSession(): Promise<void> {
     const { releaseCore, onError } = this.#options;
     try {
+      this.#subscribed.resolve();
       this.#removeTransportListener();
       this.#cancelTurn?.();
       this.#cancelFrame?.();
@@ -1814,7 +1879,7 @@ export class RowClientHost {
     this.#markShown();
     this.#activations.clear();
     this.#renderer.pendingDisplays.clear();
-    this.#recoveryEpoch++;
+    this.#startRecovery();
     const interruptedDrain = !connected && this.#drainingDeferredFrame;
     const recovering = this.#recoveringSubs.size > 0 || interruptedDrain;
     this.#recoveringSubs.clear();
@@ -1864,10 +1929,7 @@ export class RowClientHost {
       this.#recoverJournal(reason !== "positionReset");
     }
     this.#enqueue(() => {
-      for (const sub of this.#subscriptions.values()) {
-        this.#request(sub, "subscribe");
-      }
-      this.#connectEditors();
+      this.#subscribeAgain();
       this.#recoverPending();
       this.#restoringConnection = false;
       return this.#resumeAfterBaseline(this.#recoveryEpoch);
@@ -1909,6 +1971,23 @@ export class RowClientHost {
     );
   }
 
+  /** Ends what the last recovery still waits for. */
+  #startRecovery() {
+    this.#recoveryEpoch++;
+    this.#subscribed.resolve();
+    this.#opening.clear();
+    this.#subscribed = Promise.withResolvers();
+  }
+
+  #subscribeAgain() {
+    for (const sub of this.#subscriptions.values()) this.#opening.add(sub);
+    if (!this.#opening.size) this.#subscribed.resolve();
+    for (const sub of this.#subscriptions.values()) {
+      this.#request(sub, "subscribe");
+    }
+    this.#connectEditors();
+  }
+
   #recoverPending() {
     this.#queries.clear();
     for (const [id, pending] of this.#sourceRequests) {
@@ -1934,9 +2013,13 @@ export class RowClientHost {
   /** Fences journal retries immediately, even while a worker call delays resubscription. */
   #recoverJournal(newSession: boolean) {
     const epoch = this.#recoveryEpoch;
-    void this.#options.recoverEvents?.((outcome, problem) => {
-      this.#recovered(outcome, problem, true);
-    }, newSession).catch((error) => {
+    void this.#options.recoverEvents?.(
+      (outcome, problem) => {
+        this.#recovered(outcome, problem, true);
+      },
+      newSession,
+      this.#subscribed.promise,
+    ).catch((error) => {
       if (epoch === this.#recoveryEpoch) this.#fail(error);
     });
   }
@@ -1964,6 +2047,7 @@ export class RowClientHost {
       outcomes: [outcome],
     };
     const bytes = encodeMessage(frame);
+    this.#answers.add(outcome);
     this.#receiveView(frame, bytes, bytes.byteLength, journaled);
     // The core may be awaiting a baseline. Release the host queue before
     // reporting a failure to a handler that can throw.
@@ -1977,7 +2061,10 @@ export class RowClientHost {
 
   async #queryOutcome(event: EventMessage, epoch: number) {
     const requestId = this.#requestId();
-    const query = await outcomeQuery(requestId, event);
+    const [query] = await Promise.all([
+      outcomeQuery(requestId, event),
+      this.#subscribed.promise,
+    ]);
     if (this.#closing || epoch !== this.#recoveryEpoch) return;
     this.#lookup(query, event);
   }
@@ -2159,6 +2246,16 @@ export class RowClientHost {
     deliveryBytes: number,
     journaled = false,
   ): void {
+    // The journal can settle while this frame waits for another view. Keep
+    // the answer with the outcome through any partition of the frame.
+    if (message.kind === "frame") {
+      for (const outcome of message.outcomes) {
+        const id = outcome.clientEventId;
+        if (this.#options.awaitingOutcome?.(id) ?? this.#pending.isHeld(id)) {
+          this.#answers.add(outcome);
+        }
+      }
+    }
     const live = message.kind === "first" && baselineMode.get(bytes) === "live";
     const response =
       !live && (message.kind === "first" || message.kind === "refusal")
@@ -2219,7 +2316,7 @@ export class RowClientHost {
       }
     }
     if (message.kind === "frame" && this.#awaitingRecoveryAnchor) {
-      this.#deferFrame({ ...message, deltas: [] }, deliveryBytes, journaled);
+      this.#deferFrame(this.#receiptsOnly(message), deliveryBytes, journaled);
       return;
     }
     const epoch = this.#recoveryEpoch;
@@ -2349,6 +2446,7 @@ export class RowClientHost {
     const recoveringSpaces = new Set(this.#recoveringSubs.values());
     const deltas: SubscriptionDelta[] = [];
     const deferredDeltas: SubscriptionDelta[] = [];
+    const covered = new Set<number>();
     for (const delta of message.deltas) {
       const sub = this.#subscriptions.get(delta.subId);
       // A replacement baseline covers deltas for its view up to that point.
@@ -2357,7 +2455,10 @@ export class RowClientHost {
         deltas.push(delta);
         continue;
       }
-      if (this.#recoveringSubs.has(delta.subId)) continue;
+      if (this.#recoveringSubs.has(delta.subId)) {
+        covered.add(delta.subId);
+        continue;
+      }
       if (
         delta.requestId !== undefined &&
         (sub.request?.kind !== "window" ||
@@ -2371,6 +2472,14 @@ export class RowClientHost {
     const outcomes: EventOutcome[] = [];
     const deferredOutcomes: EventOutcome[] = [];
     for (const outcome of message.outcomes) {
+      // The recovery frame can settle a press while its plain receipt
+      // waits for the worker. Only the first reports the commit.
+      if (
+        outcome.kind === "committed" && this.#answers.has(outcome) &&
+        this.#pending.spaceFor(outcome.clientEventId) === undefined
+      ) continue;
+      const sub = this.#pending.subscriptionOf(outcome.clientEventId);
+      if (sub !== undefined && covered.has(sub)) this.#answers.add(outcome);
       const space = outcomeSpaces?.get(outcome.clientEventId) ??
         this.#pending.spaceFor(outcome.clientEventId);
       const target = space !== undefined && recoveringSpaces.has(space)
@@ -2425,20 +2534,25 @@ export class RowClientHost {
     const { core, codec } = this.#options;
     if (delivery.kind === "frame") this.#deliveringOutcomes = delivery.outcomes;
     const ordinal = this.#applied + 1n;
-    const mode =
-      mountReuse && delivery.kind === "frame" && delivery.deltas.length === 1 &&
-        epoch === this.#recoveryEpoch &&
-        this.#subscriptions.get(delivery.deltas[0]!.subId)?.policyEpoch ===
-          epoch
-        ? "mountReuse"
-        : action === "replay"
-        ? "replay"
-        : delivery.kind === "refusal" &&
-            this.#subscriptions.get(delivery.subId)?.request?.kind === "window"
-        ? "windowRefusal"
-        : delivery.kind === "first" && this.#recoveringSubs.has(delivery.subId)
-        ? "replacement"
-        : "live";
+    const answer = delivery.kind === "frame" &&
+        delivery.outcomes.some((outcome) => this.#answers.has(outcome))
+      ? delivery.outcomes.map((outcome) => this.#answers.has(outcome))
+      : undefined;
+    const reuse = mountReuse && delivery.kind === "frame" &&
+      delivery.deltas.length === 1 && epoch === this.#recoveryEpoch &&
+      this.#subscriptions.get(delivery.deltas[0]!.subId)?.policyEpoch === epoch;
+    const mode = reuse
+      ? answer ? "answerWithMounts" : "mountReuse"
+      : answer
+      ? "answer"
+      : action === "replay"
+      ? "replay"
+      : delivery.kind === "refusal" &&
+          this.#subscriptions.get(delivery.subId)?.request?.kind === "window"
+      ? "windowRefusal"
+      : delivery.kind === "first" && this.#recoveringSubs.has(delivery.subId)
+      ? "replacement"
+      : "live";
     // Receipts can survive a replacement baseline. Their discarded deltas
     // may refer to child windows that no longer exist in this core.
     if (
@@ -2460,7 +2574,7 @@ export class RowClientHost {
         if (kept) baselineMode.set(passed, kept);
       }
     }
-    const fragment = codec.encodeDelivery(passed, ordinal, mode);
+    const fragment = codec.encodeDelivery(passed, ordinal, mode, answer);
     const accept = (payload: Bytes) => {
       this.#heldPlanHashes = [
         ...codec.decodeDelivery(
@@ -2580,12 +2694,23 @@ export class RowClientHost {
     this.#deferredDeliveryBytes -= frame.deliveryBytes;
   }
 
+  /** The page keeps the receipt of a press even when a baseline replaces
+   * its delta during recovery of a sibling view. */
+  #coveredByBaseline(message: FrameMessage, subId: number) {
+    for (const outcome of message.outcomes) {
+      if (this.#pending.subscriptionOf(outcome.clientEventId) === subId) {
+        this.#answers.add(outcome);
+      }
+    }
+  }
+
   /** Discards older deltas covered by a live baseline during sibling recovery. */
   #discardDeferredDeltas(subId: number): void {
     for (const frame of this.#deferredFrames) {
       const { message } = frame;
       const deltas = message.deltas.filter((delta) => delta.subId !== subId);
       if (deltas.length === message.deltas.length) continue;
+      this.#coveredByBaseline(message, subId);
       // Any surviving fragment still retains the original delivery buffer.
       if (deltas.length || message.outcomes.length) {
         frame.message = { ...message, deltas };
@@ -2622,7 +2747,7 @@ export class RowClientHost {
     }
     this.#activations.clear();
     this.#renderer.pendingDisplays.clear();
-    this.#recoveryEpoch++;
+    this.#startRecovery();
     this.#lastSeq = gap.seq;
     this.#awaitingRecoveryAnchor = true;
     this.#restoringConnection = true;
@@ -2631,22 +2756,26 @@ export class RowClientHost {
     this.#discardQueuedDeliveries();
     if (gap.kind === "frame" && gap.outcomes.length) {
       if (!this.#checkDeliveryCapacity(deliveryBytes)) return;
-      this.#deferFrame({ ...gap, deltas: [] }, deliveryBytes);
+      this.#deferFrame(this.#receiptsOnly(gap), deliveryBytes);
     }
     for (const sub of this.#subscriptions.values()) {
       this.#recoveringSubs.set(sub.view.subId, sub.view.space);
       this.#cancelRequest(sub, true);
     }
     this.#enqueue(() => {
-      for (const sub of this.#subscriptions.values()) {
-        this.#request(sub, "subscribe");
-      }
-      this.#connectEditors();
+      this.#subscribeAgain();
       this.#recoverPending();
       this.#restoringConnection = false;
       this.#flushEvents();
     }, true);
     this.#recoverJournal(false);
+  }
+
+  /** A replacement baseline can contain these presses. Without their deltas
+   * the tab has only their receipts, just as after an outcome query. */
+  #receiptsOnly(message: FrameMessage): FrameMessage {
+    for (const outcome of message.outcomes) this.#answers.add(outcome);
+    return { ...message, deltas: [] };
   }
 
   /** Discards deliveries from the old epoch and carries replies into recovery. */
@@ -2655,13 +2784,13 @@ export class RowClientHost {
     // survive until the host applies them after the replacement baseline.
     const outcomesOnly = (
       { message, journaled }: RecoveryFrame,
-    ): FrameMessage => ({
-      ...message,
-      deltas: [],
-      outcomes: interruptedDrain && !journaled
-        ? message.outcomes.filter(({ kind }) => kind !== "committed")
-        : message.outcomes,
-    });
+    ): FrameMessage =>
+      this.#receiptsOnly({
+        ...message,
+        outcomes: interruptedDrain && !journaled
+          ? message.outcomes.filter(({ kind }) => kind !== "committed")
+          : message.outcomes,
+      });
     for (const frame of this.#deferredFrames) {
       const message = outcomesOnly(frame);
       if (message.outcomes.length) frame.message = message;
@@ -2782,6 +2911,7 @@ export class RowClientHost {
           }
         }
         this.#deliveringOutcomes = [];
+        const restored = new Set<Subscription>();
         for (const outcome of message.outcomes) {
           if (outcome.kind === "undisclosed" || outcome.kind === "unknown") {
             this.#renderer.sentTexts.forget(outcome.clientEventId);
@@ -2790,10 +2920,17 @@ export class RowClientHost {
           const { clientEventId: id, positions } = outcome;
           if (outcome.notKept) this.#renderer.pendingEdits.notKept(id);
           this.#renderer.sentTexts.forget(id);
+          if (this.#answers.has(outcome)) this.#askedFor.add(id);
           const sub = this.#subscriptions.get(
             this.#pending.subscriptionOf(id) ?? 0,
           );
           if (!sub || sub.view.space !== this.#pending.spaceFor(id)) continue;
+          if (
+            this.#answers.has(outcome) &&
+            message.deltas.some((delta) => delta.subId === sub.view.subId)
+          ) {
+            restored.add(sub);
+          }
           this.#renderer.pendingEdits.committed(
             id,
             () =>
@@ -2807,6 +2944,14 @@ export class RowClientHost {
         );
         this.#clearInactiveDisplays();
         this.#reloadPlans(reloads);
+        // A server-computed view opened before the answer arrived. Restate
+        // the tab's final fields, including anything the person typed later.
+        for (const sub of restored) {
+          if (epoch === this.#recoveryEpoch) {
+            sub.needsValues = true;
+            this.#syncWindow(sub);
+          }
+        }
         for (const reply of message.outcomes) {
           if (this.#pressed?.id === reply.clientEventId) {
             // A committed press did what the person asked for. A refusal
@@ -2870,6 +3015,9 @@ export class RowClientHost {
 
   /** Helper for completing recovery, which releases a view from the fences. */
   #finishBaseline(sub: Subscription): void {
+    if (this.#opening.delete(sub) && !this.#opening.size) {
+      this.#subscribed.resolve();
+    }
     this.#options.renderer?.guests?.resume();
     sub.sessionValues = undefined;
     sub.provenance = undefined;
@@ -3127,6 +3275,7 @@ export class RowClientHost {
         this.#presence?.remove(message.subId);
         sub.positions = undefined;
         sub.heldPlanHashes = undefined;
+        sub.needsValues = false;
         sub.confirmedWindow = undefined;
         this.#journalUnsent();
         this.#pending.retire(message.subId);
@@ -3153,7 +3302,10 @@ export class RowClientHost {
           message.code,
         );
       }
-      if (request.kind === "window" && request.window !== sub.window) {
+      if (
+        request.kind === "window" &&
+        (request.window !== sub.window || sub.needsValues)
+      ) {
         this.#syncWindow(sub);
       }
       return;
@@ -3199,9 +3351,14 @@ export class RowClientHost {
     this.#syncWindow(sub);
   }
 
-  /** Helper for completing requests, which sends a deferred window change. */
+  /** Completes a request before sending a deferred change of values or window. */
   #syncWindow(sub: Subscription): void {
     if (sub.request || !sub.confirmedWindow) return;
+    if (sub.needsValues && !this.#recoveringSubs.size) {
+      sub.needsValues = false;
+      this.#request(sub, "subscribe");
+      return;
+    }
     if (sub.confirmedWindow === sub.window && !sub.request) {
       this.#setLoading(sub, false);
     } else if (
@@ -3307,6 +3464,7 @@ export class RowClientHost {
       this.#apply({ ...batch, changes: batch.changes.slice(1) });
       this.#options.onRedrawn?.();
     } else this.#apply(batch);
+    this.#askedFor.clear();
     this.#markShown();
     this.#options.onTick?.(batch.changes.length);
   }
@@ -3334,6 +3492,9 @@ export class RowClientHost {
       if (change.kind === "Refused" && typeof change.event === "string") {
         this.#cancel(change.event);
       }
+      if (change.kind === "Unreturned" && this.#askedFor.delete(change.event)) {
+        this.#options.onUnreturned?.();
+      }
     }
     const issues = this.#renderer.apply(batch.changes, gesture);
     if (issues.length) this.#options.onRenderIssues?.(issues);
@@ -3344,6 +3505,9 @@ export class RowClientHost {
     const waits = (id: string) => this.#pending.hasTransmission(id);
     this.#renderer.pendingDisplays.clear((id) => !waits(id));
     this.#renderer.pendingSigns.clear(waits);
+    for (const id of this.#insertionsBeforeEvent.keys()) {
+      if (!waits(id)) this.#insertionsBeforeEvent.delete(id);
+    }
   }
 
   #cancel(id: string): void {

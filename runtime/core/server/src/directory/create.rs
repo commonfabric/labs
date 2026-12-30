@@ -1047,6 +1047,8 @@ impl Drop for WriterLock {
 
 pub(crate) struct Shared {
     pub(super) columns: Arc<crate::exec_core::columns::Sessions>,
+    /// What the last events left in their tabs.
+    pub(super) answers: Arc<crate::exec_core::answers::Answers>,
     pub(super) plans: Arc<VerifiedPlans>,
     pub(super) weak: std::sync::Weak<Self>,
     /// Decides which spaces this host may write. Every turn answers to it.
@@ -1364,6 +1366,7 @@ impl Directory {
             followed: Default::default(),
             commits: Default::default(),
             columns: Default::default(),
+            answers: Default::default(),
             plans: Default::default(),
             withdrawal: Default::default(),
             authority: Default::default(),
@@ -2605,6 +2608,7 @@ impl Shared {
             })
             .collect();
         self.columns.sweep();
+        self.answers.sweep();
         self.plans.sweep();
         let mut parked = 0;
         let mut failure = None;
@@ -2812,6 +2816,28 @@ impl Shared {
             .or_insert_with(|| super::routing::Ingress::new(live.instance, &self.policy))
             .refresh(live);
         Ok(())
+    }
+
+    /// A press and a received call both run a handler under the space's
+    /// turn. Save its new authority before firing any insertion handlers.
+    pub(super) fn finish_membership(
+        &self,
+        id: SpaceId,
+        slot: &mut SpaceSlot,
+        previous: u64,
+    ) -> HostResult<()> {
+        let live = slot.live.as_ref().expect("live directory entry");
+        if live.core.deleted() {
+            return self.delete(id, slot);
+        }
+        if live.core.membership_position() == previous {
+            return Ok(());
+        }
+        if let Err(error) = checkpoint(&self.space_root(id), id, live.core.store()) {
+            slot.fence(&*error);
+            return Err(error);
+        }
+        slot.update(|live| live.inserted_members(previous, &self.policy))
     }
 
     pub(super) fn delete(&self, id: SpaceId, slot: &mut SpaceSlot) -> HostResult<()> {

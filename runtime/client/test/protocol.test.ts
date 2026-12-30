@@ -889,12 +889,14 @@ describe("browserCoreCodec.decodeChanges", () => {
   it("distinguishes lost text from a refusal of one view", () => {
     const write = new FrameWriter("payload");
     write.u32(0);
-    write.u32(4);
+    write.u32(5);
     write.u8(15);
     write.u8(16);
     write.u32(7);
     write.u8(17);
     write.u32(8);
+    write.u8(18);
+    write.identifier("020703");
     write.u8(8);
     write.bool(true);
     write.identifier("ab");
@@ -905,6 +907,7 @@ describe("browserCoreCodec.decodeChanges", () => {
       { kind: "Refused", event: undefined, reason: textLost },
       { kind: "ViewRefused", subId: 7 },
       { kind: "Ended", subId: 8 },
+      { kind: "Unreturned", event: "020703" },
       {
         kind: "Refused",
         event: "ab",

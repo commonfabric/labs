@@ -254,6 +254,19 @@ export const allAuthoringMatrix: readonly AuthoringCase[] = [
     `),
   },
   {
+    exports: "space",
+    test: typed(`
+      import { handler, type Principal, space } from "@commonfabric/pattern-language";
+      export const invite = handler<{ person: Principal }, object>(({ person }) => {
+        space().give(person, "writer");
+      });
+      export const remove = handler<{ person: Principal }, object>(({ person }) => {
+        space().take(person);
+      });
+      export const leave = handler<void, object>(() => space().leave());
+    `),
+  },
+  {
     exports: "sha256",
     test: typed(`
       import { sha256 } from "@commonfabric/pattern-language";
