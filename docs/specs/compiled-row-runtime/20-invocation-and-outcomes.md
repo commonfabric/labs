@@ -144,7 +144,8 @@ A client holds an event in one of these states:
 - **CALL-10.** A client that may need to find an outcome or resend (whether
   on the same session after a `busy` or `expired-burst` response or after a
   reconnect or process restart) retains the complete logical invocation of
-  CALL-2 until durable settlement: `client_event_id`, `target`,
+  CALL-2 until durable settlement, or until its person gives it up:
+  `client_event_id`, `target`,
   `created_at_ms`, `sent_generation: Option<u64>` (the space generation
   last observed on `first`, `frame`, `described`, or `settled` before
   sending, or `None` if none was observed), `plan` hash, `arguments`, any

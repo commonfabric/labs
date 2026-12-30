@@ -607,10 +607,19 @@ export type MountEnd =
   /**
    * The server ended the session and the mount opens no other: an
    * `authority` closing when the device's delegation expired or was revoked,
-   * or a refusal: `authentication` for a chain that does not hold, or
-   * `features`.
+   * a `protocol` closing when the server could not read a message, or a
+   * refusal: `authentication` for a chain that does not hold, or `features`.
+   * `unconfirmed` lists actions that are lost unless the server has run them.
+   * Actions restored from `journal` are not in it, because they are still
+   * saved there, and a mount with the same `journal` sends them again. After
+   * `protocol`, one of them can be the message that the server could not read.
+   * If the next mount ends in the same way, mount with a new `journal`.
    */
-  | { kind: "ended"; message: EndSession }
+  | {
+    kind: "ended";
+    message: EndSession;
+    unconfirmed: readonly UnconfirmedAction[];
+  }
   /**
    * The mount needs a newer build, which is verified here. The host
    * serves it and mounts again with `journal`, which sends the actions saved
@@ -791,7 +800,8 @@ export async function mountAddress(
     release();
     return session.end(message).then(
       (replacing) => {
-        if (!replacing) finish({ kind: "ended", message });
+        if (replacing) return;
+        finish({ kind: "ended", message, unconfirmed: session.unsaved });
       },
       (error) => finish({ kind: "failed", error }),
     );
