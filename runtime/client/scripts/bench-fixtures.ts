@@ -212,6 +212,8 @@ export async function prepare(
       ? scenario.users
       : kind === "readScale"
       ? Math.ceil(scenario.votes / 14) + 1
+      : name === "topics"
+      ? 3
       : 2;
     const rows = name === "home"
       ? home
