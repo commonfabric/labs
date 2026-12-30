@@ -1,6 +1,7 @@
 //! Typed collection instructions and run-local mutation.
 
 use commonfabric_core_ir::plan::*;
+use commonfabric_core_kernel::Observed;
 use commonfabric_core_oplib::{
     collections::{self, Data, MAX_ELEMENTS, MOVED_ELEMENTS},
     profile::BootstrapLibraryOp,
@@ -496,7 +497,7 @@ impl Machine<'_, '_, '_> {
                         args.push(Slot::of(a.clone()));
                         args.push(Slot::of(b.clone()));
                         args.extend_from_slice(captures);
-                        let result = vm.nested_call(compare, args, calls, None)?;
+                        let result = vm.nested_call(compare, args, calls, Observed::default())?;
                         vm.operand(&result.label)?;
                         vm.branch_on()?;
                         as_number(&result.value)? > 0.0
