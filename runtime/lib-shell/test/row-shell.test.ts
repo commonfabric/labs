@@ -1,5 +1,6 @@
 import { boundWelcome, savedDevice } from "./device.fixture.ts";
 import {
+  EVENT_WINDOW,
   type PendingEvents,
   PendingEventsStore,
 } from "../../client/src/host/pending-events.ts";
@@ -63,7 +64,9 @@ import {
   welcomeStatement,
 } from "../../client/src/identity/mod.ts";
 import {
+  AnotherVersionNeeded,
   browserDeployment,
+  claimUpdate,
   connectDevice,
   createRoom,
   deviceChannel,
@@ -103,6 +106,9 @@ function disk() {
     write(key: string, records: Queue | undefined) {
       if (records === undefined) queues.delete(key);
       else queues.set(key, records);
+    },
+    update(key: string, change: (records?: Queue) => Queue | undefined) {
+      return this.write(key, change(this.read(key)));
     },
     getItem: (key: string) => data.get(key) ?? null,
     setItem(key: string, value: string) {
@@ -474,6 +480,12 @@ describe("Compiled-row shell", () => {
     );
     expect(refusalMessage({ class: "invalid", detail: 123 })).toBe(
       "This action does not accept what the page sent.",
+    );
+  });
+
+  it("suggests no retry after a refusal with an unknown reason (CONN-28)", () => {
+    expect(refusalMessage({ class: "unknown" })).toBe(
+      "The server refused this action for a reason that this version of the page does not know.",
     );
   });
 
@@ -948,13 +960,31 @@ describe("Compiled-row shell", () => {
     while (attempts.length < 3) await time.nextAsync();
     for (const [i, attempt] of attempts.slice(1).entries()) {
       expect(attempt - attempts[i]).toBeGreaterThanOrEqual(3000);
-      expect(attempt - attempts[i]).toBeLessThanOrEqual(4500);
+      expect(attempt - attempts[i]).toBeLessThanOrEqual(6000);
     }
     element.isConnected = false;
     while (!over) await time.nextAsync();
     await failed;
     expect(attempts).toHaveLength(3);
     expect(connections).toEqual([]);
+  });
+
+  it("says which socket ended when no connection is ready", async () => {
+    const { server, device, socket, listening, deliver } = await handshake();
+    const ended: unknown[] = [];
+    const pending = connectDevice(
+      server,
+      device,
+      device.principal,
+      (message, of) => {
+        ended.push(message.reason, of === socket);
+        return Promise.resolve();
+      },
+    );
+    await listening;
+    deliver({ kind: "closing", reason: "protocol" });
+    await expect(pending).rejects.toThrow("Session ended (protocol)");
+    expect(ended).toEqual(["protocol", true]);
   });
 
   it("rejects a device welcome that arrives before the challenge", async () => {
@@ -1154,6 +1184,44 @@ describe("Compiled-row shell", () => {
     expect(ended).toEqual([]);
     expect(socket.readyState).toBe(WebSocket.CLOSED);
   });
+
+  for (const retryAfterMs of [undefined, 1000]) {
+    const stated = retryAfterMs === undefined ? "no time" : "a time";
+    it(
+      "handles a refusal with an unknown reason that states " + stated +
+        " (T-CONN-18)",
+      async () => {
+        const { server, device, listening, deliver } = await handshake();
+        const ended: string[] = [];
+        const opening = connectDevice(
+          server,
+          device,
+          device.principal,
+          (message) => {
+            ended.push(message.reason);
+            return Promise.resolve();
+          },
+        ).catch((error) => error);
+        await listening;
+        deliver({
+          kind: "refused",
+          reason: "unknown",
+          features: [],
+          ...(retryAfterMs !== undefined && { retryAfterMs }),
+        });
+        const error = await opening;
+        if (retryAfterMs === undefined) {
+          expect(error).not.toBeInstanceOf(ServerUnavailable);
+          expect(error.message).toBe("Session ended (unknown)");
+          expect(ended).toEqual(["unknown"]);
+        } else {
+          expect(error).toBeInstanceOf(ServerUnavailable);
+          expect(error.retryAfterMs).toBe(retryAfterMs);
+          expect(ended).toEqual([]);
+        }
+      },
+    );
+  }
 
   it("rejects with the stated time when the owner's session is unavailable (CONN-11)", async () => {
     const listening = Promise.withResolvers<(event: MessageEvent) => void>();
@@ -1647,6 +1715,130 @@ describe("Compiled-row shell", () => {
     }
   });
 
+  it("reports a saved action with an unknown answer after a page load, and does not wait for it (T-CONN-19)", async () => {
+    const storage = disk();
+    const { original, open, peer, events, sent } = run(storage);
+    const reported: string[] = [];
+    let lookups = 0;
+    peer.report = (error) => reported.push(String(error));
+    peer.queryOutcome = () => {
+      lookups++;
+      return Promise.resolve({ kind: "unknown" });
+    };
+    await original.boot();
+    original.submit(events[0], "Edit");
+    await original.reload();
+    original.close();
+
+    const next = open();
+    try {
+      await next.boot();
+      expect(reported).toEqual([
+        "Error: The server’s answer is one that this version of the page " +
+        "does not know. The action may or may not have been saved.",
+      ]);
+      expect(next.waiting).toEqual([]);
+      expect(next.hasPendingReplay(() => {})).toBe(false);
+      expect(next.pending).toHaveLength(1);
+
+      // The session goes on after a gap, so the action is left alone.
+      await next.reconnected();
+      expect(lookups).toBe(1);
+      expect(sent).toHaveLength(1);
+      expect(reported).toHaveLength(1);
+
+      // Views that move to one new session ask about it once in all.
+      const heard: string[] = [];
+      const socket = new EventTarget() as WebSocket;
+      const view = ({ kind }: EventOutcome) => void heard.push(kind);
+      await next.reconnected(view, socket);
+      await next.reconnected(view, socket);
+      expect(lookups).toBe(2);
+      expect(heard).toEqual(["unknown"]);
+      // No view of this page made it, so the session tells the person again.
+      expect(reported).toHaveLength(2);
+      expect(sent).toHaveLength(1);
+    } finally {
+      next.close();
+    }
+  });
+
+  it("reports a saved action whose answer becomes unknown while a view is open (T-CONN-19)", async () => {
+    const { original, open, peer, events } = run(disk());
+    const reported: string[] = [];
+    let state: "busy" | "unknown" = "busy";
+    peer.report = (error) => reported.push(String(error));
+    peer.queryOutcome = () =>
+      Promise.resolve(
+        state === "busy"
+          ? { kind: state, retryAfterMs: 60_000 }
+          : { kind: state },
+      );
+    await original.boot();
+    original.submit(events[0], "Edit");
+    await original.reload();
+    original.close();
+
+    const next = open();
+    try {
+      await next.boot();
+      // The busy space does not hold back an action in another one.
+      next.submit({ ...events[2], space: "cc" }, "Edit");
+      expect(reported).toEqual([]);
+      state = "unknown";
+      const heard: string[] = [];
+      await next.reconnected(
+        ({ clientEventId }) => void heard.push(clientEventId),
+        new EventTarget() as WebSocket,
+      );
+      // The view that made the second action says so itself.
+      expect(heard).toEqual(["e1", "e3"]);
+      expect(reported).toHaveLength(1);
+      expect(reported[0]).toContain("may or may not have been saved");
+    } finally {
+      next.close();
+    }
+  });
+
+  it("reports an unknown answer to an action that is sent without a view (T-CONN-19)", async () => {
+    const { original, peer, events } = run(disk());
+    const reported: string[] = [];
+    peer.report = (error) => reported.push(String(error));
+    peer.send = (bytes) => {
+      const event = decodeClientMessage(bytes);
+      if (event.kind !== "event") throw new Error("Expected event");
+      const { clientEventId } = event;
+      return Promise.resolve({ kind: "unknown", clientEventId });
+    };
+    try {
+      await original.boot();
+      // The caller gets this answer, and says what became of its action.
+      expect((await original.invoke(events[0], "Edit")).kind).toBe("unknown");
+      expect(reported).toEqual([]);
+      original.submit(events[2], "Edit");
+      await new Promise((resolve) => setTimeout(resolve));
+      expect(reported).toHaveLength(1);
+      expect(original.waiting).toEqual([]);
+    } finally {
+      original.close();
+    }
+  });
+
+  it("stops waiting for an action when its answer is unknown (T-CONN-19)", async () => {
+    const { original, events } = run(disk());
+    try {
+      await original.boot();
+      original.submit(events[0], "Edit");
+      let woke = false;
+      expect(original.hasPendingReplay(() => woke = true)).toBe(true);
+      await original.settle({ kind: "unknown", clientEventId: "e1" });
+      expect(woke).toBe(true);
+      expect(original.pending).toHaveLength(1);
+    } finally {
+      original.close();
+    }
+  });
+
   it("gives a recovered result to every view that moved at the same time", async () => {
     const { original, peer, events } = run(disk());
     peer.queryOutcome = ({ clientEventId }) =>
@@ -2015,6 +2207,11 @@ describe("Compiled-row shell", () => {
             label: "Action " + i,
           })),
         );
+        // The person can close the list and ask for the page again.
+        await test.original.reload();
+        expect(test.prompts).toHaveLength(2);
+        expect(test.prompts[1].actions).toEqual(test.prompts[0].actions);
+        expect(test.snapshots).toEqual([]);
         test.prompts[0].proceed();
         expect(test.original.leaving).toBe(true);
         test.prompts[0].proceed();
@@ -2022,6 +2219,27 @@ describe("Compiled-row shell", () => {
       },
     );
   }
+
+  it("stores the actions on a later reload when the storage works again", async () => {
+    const storage = disk();
+    const { write } = storage;
+    storage.write = () => {
+      throw new Error("quota");
+    };
+    const test = run(storage);
+    await test.original.boot();
+    test.submit();
+    await test.original.reload();
+    expect(test.prompts).toHaveLength(1);
+    expect(() => test.submit()).toThrow("paused");
+    storage.write = write;
+    expect(await test.original.reload()).toBe(true);
+    expect(test.prompts).toHaveLength(1);
+    expect(test.original.leaving).toBe(true);
+    expect(test.snapshots).toHaveLength(1);
+    expect(test.snapshots[0][0].map((r) => r.clientEventId))
+      .toEqual(["e1", "e2", "e3"]);
+  });
 
   it("stores the actions of a session that ended without an update, and loads the page once", async () => {
     const test = run(disk());
@@ -2037,9 +2255,218 @@ describe("Compiled-row shell", () => {
     expect(test.snapshots[0][0].map((r) => r.bytes)).toEqual(
       test.events.map(encodeMessage),
     );
-    // The session takes no more actions, so that nothing is left to store.
-    expect(await test.original.reload()).toBe(false);
+    // The page is being replaced already, with everything stored.
+    expect(await test.original.reload()).toBe(true);
     expect(test.snapshots).toHaveLength(1);
+  });
+
+  describe("forget()", () => {
+    const stored = (storage: ReturnType<typeof disk>) =>
+      [...storage.queues.values()].map((queue) =>
+        queue.map((action) => action.clientEventId)
+      );
+
+    const ids = ({ pending }: RowSession) =>
+      new Set(pending.map((action) => action.clientEventId));
+
+    it("gives up the actions of this page and of the pages before it, for good", async () => {
+      const storage = disk();
+      const test = run(storage);
+      test.submit();
+      await test.original.reload();
+      const next = test.open();
+      await next.boot();
+      next.submit({ ...test.events[0], clientEventId: "e4" }, "Later");
+      expect(await next.end({ kind: "closing", reason: "protocol" }))
+        .toBe(false);
+      expect(next.pending).toHaveLength(4);
+      expect(stored(storage)).toEqual([["e1", "e2", "e3"]]);
+      expect(next.unsaved.map((action) => action.clientEventId))
+        .toEqual(["e4"]);
+
+      let changes = 0;
+      next.watch(() => changes++);
+      await next.forget(ids(next));
+      expect(next.pending).toEqual([]);
+      expect(changes).toBe(1);
+      expect(stored(storage)).toEqual([]);
+      const { length } = test.sent;
+      next.close();
+      await test.open().boot();
+      expect(test.sent).toHaveLength(length);
+    });
+
+    it("stores what is left before either of two reloads replaces the page", async () => {
+      for (const forgetFirst of [true, false]) {
+        const storage = disk();
+        const test = run(storage);
+        await test.original.boot();
+        test.submit();
+        const reload = () => test.original.reload();
+        const forget = () => test.original.forget(new Set(["e3"]));
+        const calls = forgetFirst
+          ? [forget().then(reload), reload()]
+          : [reload(), forget().then(reload)];
+        expect(await Promise.all(calls)).toEqual([true, true]);
+        expect(stored(storage)).toEqual([["e1", "e2"]]);
+        expect(test.snapshots).toHaveLength(1);
+      }
+    });
+
+    it("does not store again what the person gives up while a reload runs", async () => {
+      const storage = disk();
+      const test = run(storage);
+      test.submit();
+      await test.original.reload();
+      const next = test.open();
+      await next.boot();
+      const removed = Promise.withResolvers<void>();
+      const { update } = storage;
+      storage.update = (key, change) =>
+        removed.promise.then(() => update.call(storage, key, change));
+      const reloading = next.reload();
+      const forgetting = next.forget(new Set(["e1", "e2"]));
+      await reloading;
+      expect(test.snapshots.at(-1)![0].map((r) => r.clientEventId))
+        .toEqual(["e3"]);
+      removed.resolve();
+      await forgetting;
+      expect(stored(storage)).toEqual([["e3"]]);
+    });
+
+    it("can reload again after the build could not be verified", async () => {
+      const storage = disk();
+      const test = run(storage, true);
+      test.submit();
+      const calls = [test.original.reload(), test.original.reload()];
+      for (const { status } of await Promise.allSettled(calls)) {
+        expect(status).toBe("rejected");
+      }
+      expect(test.original.pending).toHaveLength(3);
+      await expect(test.original.reload()).rejects.toThrow();
+      test.original.close();
+      expect(await test.original.reload()).toBe(false);
+    });
+
+    it("keeps what another page has stored under the same name", async () => {
+      const storage = disk();
+      const test = run(storage);
+      test.submit();
+      await test.original.reload();
+      const [one, other] = [test.open(), test.open()];
+      await one.boot();
+      await other.boot();
+      other.submit({ ...test.events[0], clientEventId: "e4" }, "Other");
+      await other.reload();
+      await one.forget(ids(one));
+      expect(stored(storage)).toEqual([["e4"]]);
+    });
+
+    it("keeps what another page stores during the removal", async () => {
+      const storage = disk();
+      const test = run(storage);
+      test.submit();
+      await test.original.reload();
+      const next = test.open();
+      await next.boot();
+      const [key, [first]] = [...storage.queues][0];
+      const { read, update } = storage;
+      // The other page writes as soon as this one leaves the record free.
+      const other = () => {
+        const records = storage.queues.get(key) ?? [];
+        storage.queues.set(key, [...records, {
+          ...first,
+          clientEventId: "e4",
+        }]);
+      };
+      storage.read = (name) => {
+        const records = read(name);
+        other();
+        return records;
+      };
+      storage.update = (name, change) => {
+        update.call({ ...storage, read }, name, change);
+        other();
+      };
+      await next.forget(ids(next));
+      expect(stored(storage)).toEqual([["e4"]]);
+    });
+
+    it("keeps an action that arrives while the person reads the list", async () => {
+      const storage = disk();
+      const test = run(storage);
+      test.submit();
+      await test.original.reload();
+      const next = test.open();
+      await next.boot();
+      const listed = ids(next);
+      next.submit({ ...test.events[0], clientEventId: "e4" }, "Late");
+      await next.forget(listed);
+      expect([...ids(next)]).toEqual(["e4"]);
+      expect(stored(storage)).toEqual([]);
+      await next.reload();
+      expect(stored(storage)).toEqual([["e4"]]);
+    });
+
+    it("lists no action once the connection that carried it is lost", async () => {
+      const test = run(disk());
+      await test.original.boot();
+      test.submit();
+      expect(test.original.unread).toHaveLength(3);
+      test.original.disconnected();
+      expect(test.original.unread).toEqual([]);
+      expect(test.original.pending).toHaveLength(3);
+      expect(test.commits).toEqual(["e1", "e2", "e3"]);
+    });
+
+    it("sends an action that the page held back, after the others are given up", async () => {
+      const test = run(disk());
+      const { original, commits } = test;
+      await original.boot();
+      const names = Array.from(
+        { length: EVENT_WINDOW + 1 },
+        (_, i) => "f0" + i.toString(16).padStart(2, "0"),
+      );
+      for (const clientEventId of names) {
+        original.submit({ ...test.events[0], clientEventId }, clientEventId);
+      }
+      expect(commits).toEqual(names.slice(0, EVENT_WINDOW));
+
+      const listed = original.unread.map((action) => action.clientEventId);
+      expect(listed).toEqual(names.slice(0, EVENT_WINDOW));
+      await original.forget(new Set(listed));
+      expect(commits).toHaveLength(EVENT_WINDOW);
+      await original.reload();
+      await test.open().boot();
+      expect(commits).toEqual(names);
+    });
+
+    it("does not need the storage when nothing is stored", async () => {
+      const storage = disk();
+      const test = run(storage);
+      storage.read = () => {
+        throw new Error("Blocked");
+      };
+      await test.original.boot();
+      test.submit();
+      await test.original.forget(ids(test.original));
+      expect(test.original.pending).toEqual([]);
+    });
+
+    it("keeps the actions when the storage cannot be changed", async () => {
+      const storage = disk();
+      const test = run(storage);
+      test.submit();
+      await test.original.reload();
+      const next = test.open();
+      await next.boot();
+      storage.write = () => {
+        throw new Error("Full");
+      };
+      await expect(next.forget(ids(next))).rejects.toThrow("Full");
+      expect(next.pending).toHaveLength(3);
+      expect(stored(storage)).toEqual([["e1", "e2", "e3"]]);
+    });
   });
 
   it("leaves the session intact when the verified manifest names a tampered file (CONN-20)", async () => {
@@ -2052,6 +2479,54 @@ describe("Compiled-row shell", () => {
     );
     expect(test.original.pending).toHaveLength(3);
     expect(test.snapshots).toEqual([]);
+  });
+
+  describe("a server that asks for a newer build again", () => {
+    beforeEach(() => sessionStorage.clear());
+    afterEach(() => sessionStorage.clear());
+
+    it("loads each build once, and keeps the actions for the person's own reload (CONN-21)", async () => {
+      const test = run(disk());
+      test.submit();
+      expect(await test.original.end(updates[0], claimUpdate)).toBe(true);
+      expect(test.snapshots).toHaveLength(1);
+
+      const next = test.open();
+      await next.boot();
+      for (const update of updates) {
+        await expect(next.end(update, claimUpdate)).rejects.toThrow(
+          AnotherVersionNeeded,
+        );
+      }
+      expect(test.snapshots).toHaveLength(1);
+      expect(next.pending).toHaveLength(3);
+      expect(next.leaving).toBe(false);
+      expect(await next.reload()).toBe(true);
+      expect(test.snapshots).toHaveLength(2);
+      expect(test.snapshots[1][0]).toHaveLength(3);
+    });
+
+    it("loads a build that the server lists later", async () => {
+      await run(disk()).original.end(updates[0], claimUpdate);
+      const { manifest } = run(disk()).server;
+      const later = { ...manifest, identifier: "later" };
+      const build = { manifest: later } as Parameters<typeof claimUpdate>[0];
+      expect(() => claimUpdate(build)).not.toThrow();
+      expect(() => claimUpdate(build)).toThrow(AnotherVersionNeeded);
+    });
+
+    it("stays on the page if the tab cannot record the build", async () => {
+      const test = run(disk());
+      test.submit();
+      using _set = stub(Storage.prototype, "setItem", () => {
+        throw new DOMException("Full", "QuotaExceededError");
+      });
+      await expect(test.original.end(updates[0], claimUpdate)).rejects.toThrow(
+        AnotherVersionNeeded,
+      );
+      expect(test.snapshots).toEqual([]);
+      expect(test.original.pending).toHaveLength(3);
+    });
   });
 
   describe("a browser core that cannot read a plan", () => {

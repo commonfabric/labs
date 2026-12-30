@@ -47,7 +47,7 @@ has been measured or run unless a plan says so.
 
 ## The first pull requests
 
-In this order: 1.5, 4.6, 11.4, 5.1, 12.1, 6.7. Then 12.3, 2.1, 3.1 and
+In this order: 1.5, 11.4, 5.1, 12.1, 6.7. Then 12.3, 2.1, 3.1 and
 3.2. None of them waits for a specification: code that carries out a ruling
 lands with a marker ([plan 15](15-specification-and-cleanup.md)).
 
@@ -56,7 +56,6 @@ These give people the most:
 | Change | A person notices | Needs first |
 | --- | --- | --- |
 | 1.5 | The shopping list opens, and one private price reads "Not shown to you" | nothing |
-| 4.6 | Bookmarks open in a private space | nothing |
 | 5.1 | Unfolding and filtering work in a list that they may only read | nothing |
 | 12.1 | A trusted button in a sub-pattern works. Today it is refused | nothing |
 | 12.3 | Parts from other spaces appear, and one that cannot be opened says why | 12.1 |
@@ -95,7 +94,6 @@ only a part of the change needs it.
 | Change | What | Needs | Specification | Until a later change |
 | --- | --- | --- | --- | --- |
 | 1.5 | A withheld field withholds itself |  | specs#161 (in part) | An argument of a click loses its limits until 3.5, as today |
-| 4.6 | A typed text keeps its mark through checks, loops and helpers |  | specs#172 (in part) | Topics opens its links with 4.3 |
 | 3.1 | Carry provenance |  |  | Pages loaded before it reload |
 | 4.1 | `Observed`, `computed`, `passed_on` |  |  |  |
 | 2.1 | The atom `Space` |  |  |  |
@@ -111,7 +109,7 @@ only a part of the change needs it.
 | 16.1, 16.2 | A label lets nobody into a space; servers read group entries |  | G |  |
 | 8.1 | The read limit moves into the clearance | [labs#11075](https://github.com/commonfabric/labs/pull/11075) |  |  |
 
-Changes 1.5, 4.6 and 13.1 edit `state.rs`. Land them in that order.
+Changes 1.5 and 13.1 edit `state.rs`. Land them in that order.
 
 ### Step 2
 
@@ -157,7 +155,6 @@ The changes to `protocol/src/interaction.rs` run in order, first 12.1, then
 | 1.6 | A withheld list withholds its place | 1.5 | E | Open pages reload (new feature name) |
 | 2.3a | Membership of any space on one server | 2.2 |  |  |
 | 3.11 | A cursor reaches whoever may read it | 3.1, 2.2 |  |  |
-| 5.12 | A reader can upload to their own draft | 5.1 |  | Decide the limit for each person first |
 | 8.12 | An agent finds what its person has | 8.2 |  |  |
 | 5.3 | Events that depend on earlier events | 5.2 |  |  |
 | 5.4a | Calls, on the server | 5.3, [labs#10985](https://github.com/commonfabric/labs/pull/10985) |  |  |

@@ -18,6 +18,7 @@ import {
   FrameWriter,
   type InterfaceExport,
   type SavePattern,
+  type SettledState,
   type SubscribeMessage,
 } from "@commonfabric/client/protocol";
 import { describe, it } from "@commonfabric/test-support/test";
@@ -165,6 +166,8 @@ function setup(
     code?: "not-found" | "no-view" | "unavailable" | "not-supported";
     links?: boolean;
     source?: boolean;
+    /** What the server answers to a query about an event. */
+    state?: SettledState;
   } = {},
 ) {
   const saves: SavePattern[] = [];
@@ -201,7 +204,7 @@ function setup(
     return list;
   };
   let seq = 0n;
-  let send: (bytes: Bytes) => void, close: () => void;
+  let send: (bytes: Bytes) => void, close: (error?: MountError) => void;
   const subscriptions = new Map<number, SubscribeMessage>();
   const sent = Promise.withResolvers<EventMessage>();
   const invalidated: string[] = [];
@@ -222,7 +225,7 @@ function setup(
           kind: "settled",
           requestId: request.requestId,
           seq: ++seq,
-          state: {
+          state: options.state ?? {
             kind: "found",
             outcome: {
               ...committed,
@@ -494,6 +497,7 @@ function setup(
       }));
     },
     invalidated,
+    end: (error: MountError) => close(error),
   };
 }
 const committed: EventOutcome = {
@@ -948,6 +952,41 @@ describe("RowMountVfs", () => {
     }
   });
 
+  it("keeps an event with an unknown outcome for the next session (T-CONN-19)", async () => {
+    const journalDirectory = await Deno.makeTempDir();
+    try {
+      const start = (state?: SettledState) =>
+        setup("owner", undefined, { journalDirectory, state });
+      const { mount, sent, settle, queries } = start();
+      const write = mount.write(verb, '{"title":"unclear"}');
+      const { clientEventId } = await sent;
+      settle({ kind: "unknown", clientEventId });
+      await expect(write).rejects.toThrow("EIO");
+      expect(mount.unsettled).toEqual([clientEventId]);
+
+      // This session neither asks about the event nor sends it again.
+      await mount.recover();
+      expect(queries).toEqual([]);
+      await expect(mount.retry(clientEventId)).rejects.toThrow("EIO");
+
+      const next = start({ kind: "unknown" });
+      expect(next.mount.unsettled).toEqual([clientEventId]);
+      await next.mount.recover();
+      await next.mount.recover();
+      expect(next.queries).toEqual([clientEventId]);
+      expect(next.mount.unsettled).toEqual([clientEventId]);
+
+      const replacement = start();
+      mount.reconnect(replacement.peer);
+      await mount.recover();
+      expect(replacement.queries).toEqual([clientEventId]);
+      expect(mount.unsettled).toEqual([]);
+      expect(start().mount.unsettled).toEqual([]);
+    } finally {
+      await Deno.remove(journalDirectory, { recursive: true });
+    }
+  });
+
   it("resends an interrupted event unchanged only under the same session binding", async () => {
     const { mount, sent, peer } = setup();
     const write = mount.write(verb, '{"title":"interrupted"}');
@@ -979,6 +1018,33 @@ describe("RowMountVfs", () => {
     replacement.settle(committed);
     expect(await write).toBe(input.length);
     expect(mount.unsettled).toEqual([]);
+  });
+
+  it("keeps an unsettled write in its journal for the next mount when the session ends for good", async () => {
+    const journalDirectory = await Deno.makeTempDir();
+    try {
+      let reopened = 0;
+      const { mount, sent, end } = setup("owner", () => {
+        reopened++;
+        return Promise.reject(new MountError("EAGAIN"));
+      }, { journalDirectory });
+      const write = mount.write(verb, '{"title":"kept"}');
+      const { clientEventId } = await sent;
+      end(new MountError("EACCES", undefined, "authority"));
+      await expect(write).rejects.toMatchObject({ code: "EACCES" });
+      await expect(mount.retry(clientEventId)).rejects.toThrow("authority");
+      expect(reopened).toBe(0);
+      expect(mount.unsettled).toEqual([clientEventId]);
+      mount.close();
+
+      const next = setup("owner", undefined, { journalDirectory });
+      expect(next.mount.unsettled).toEqual([clientEventId]);
+      await next.mount.recover();
+      expect(next.queries).toEqual([clientEventId]);
+      expect(next.mount.unsettled).toEqual([]);
+    } finally {
+      await Deno.remove(journalDirectory, { recursive: true });
+    }
   });
 
   it("handles links, refused verbs and chunked source writes through FUSE callbacks", async () => {

@@ -131,7 +131,12 @@ export class RowUnavailable extends Error {
    */
   constructor(
     message: string,
-    readonly code?: "unavailable" | "budget" | "no-view" | "not-supported",
+    readonly code?:
+      | "unavailable"
+      | "budget"
+      | "no-view"
+      | "not-supported"
+      | "unknown",
   ) {
     super(message);
   }
@@ -678,16 +683,22 @@ export class RowDriver {
     });
   }
 
-  /** Signs a fresh shell review only after confirmation of the target. */
+  /** Confirms the chosen history position before sending the recovery. */
   async recover(position: bigint, confirm: ConfirmRecovery) {
     if (!this.#reserved) await this.spaceInstance();
     const { instance, planHash } = this.#reserved!;
-    const result = await this.reviewSpace(
-      { instance, planHash, handler: spaceVerbs.recover },
+    if (!await confirm(this.#space, position)) return false;
+    const event = this.event(
+      spaceVerbs.recover,
       spacePosition(position),
-      (space) => Promise.resolve(confirm(space, position)),
+      undefined,
+      {
+        instance,
+        planHash,
+      },
     );
-    if (!result) return false;
+    const binding = this.#connection.interaction(this.session);
+    const result = await this.#invoke(event, binding?.signedActs === false);
     if (result.kind !== "committed") {
       if ("reason" in result) throw new ActionRefused(result.reason);
       throw new Error("Space recovery " + result.kind);
@@ -899,6 +910,10 @@ export class RowDriver {
 
   /** Returns the full receipt or admission response for this event. */
   invoke(event: EventMessage) {
+    return this.#invoke(event, false);
+  }
+
+  #invoke(event: EventMessage, reviewedSpace: boolean) {
     return this.#exchange(
       event,
       (message) =>
@@ -907,12 +922,13 @@ export class RowDriver {
             item.clientEventId === event.clientEventId
           )
           : undefined,
+      reviewedSpace,
     );
   }
 
   /** SPACE-25. The trusted shell confirms the exact terms before signing. */
   async reviewSpace(
-    target: { instance: string; planHash: string; handler: 1 | 2 | 4 | 5 | 6 },
+    target: { instance: string; planHash: string; handler: 1 | 2 | 4 | 5 },
     args: Bytes,
     confirm: (space: string, handler: number, terms: Bytes) => Promise<boolean>,
     clientEventId?: string,
@@ -933,22 +949,13 @@ export class RowDriver {
       instance,
       planHash,
     });
-    return this.#exchange(
-      event,
-      (message) =>
-        message.kind === "frame"
-          ? message.outcomes.find((item) =>
-            item.clientEventId === event.clientEventId
-          )
-          : undefined,
-      true,
-    );
+    return this.#invoke(event, true);
   }
 
   /** Signs the terms confirmed by the trusted shell against this space. */
   async invokeReviewed(action: {
     space: string;
-    handler: 1 | 2 | 4 | 5 | 6;
+    handler: 1 | 2 | 4 | 5;
     arguments: Bytes;
     createdAtMs: number;
     dispose(): void;
@@ -964,14 +971,7 @@ export class RowDriver {
         ...this.event(handler, args, clientEventId, { instance }),
         createdAtMs,
       };
-      return await this.#exchange(
-        event,
-        (m) =>
-          m.kind === "frame"
-            ? m.outcomes.find((o) => o.clientEventId === event.clientEventId)
-            : undefined,
-        true,
-      );
+      return await this.#invoke(event, true);
     } finally {
       args?.fill(0);
       action.dispose();
@@ -1043,6 +1043,7 @@ export class RowDriver {
               reason: { class: "not-found" },
             } as const;
           }
+          if (message.code === "unknown") return { kind: "unknown" } as const;
         }
         if (message.kind !== "settled" || message.requestId !== requestId) {
           return;

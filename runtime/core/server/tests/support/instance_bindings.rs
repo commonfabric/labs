@@ -9847,15 +9847,8 @@ export const Page = pattern((s:PatternState<State>)=>({
         event(target, n, SpaceVerbId::Bind, args, None)
     };
     let number = |n: u8, verb, value: u64| event(target, n, verb, one(value.to_le_bytes()), None);
-    let recover = async |owner: &mut Socket, n: u8| {
-        let args = one(2u64.to_le_bytes());
-        let challenge = nonce(owner, target.0, SpaceVerbId::Recover).await;
-        let proof = evidence(1, target.0, SpaceVerbId::Recover, &args, challenge);
-        event(target, n, SpaceVerbId::Recover, args, Some(proof))
-    };
-    // The proof of the recovery is valid for a minute, so that call comes first.
     let calls = [
-        recover(&mut owner, 36).await,
+        number(36, SpaceVerbId::Recover, 2),
         create(20),
         remove(30),
         undo(31),
@@ -9915,7 +9908,7 @@ export const Page = pattern((s:PatternState<State>)=>({
     }
     let merged = invoke(&mut owner, number(28, SpaceVerbId::Merge, branches[1])).await;
     assert_merge(result(&merged), &[]);
-    let recovery = recover(&mut owner, 40).await;
+    let recovery = number(40, SpaceVerbId::Recover, 2);
     let recovered = invoke(&mut owner, recovery).await;
     assert!(
         matches!(result(&recovered), Value::Record(_)),

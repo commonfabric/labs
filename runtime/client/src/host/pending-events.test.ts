@@ -30,6 +30,9 @@ function storage() {
       if (records === undefined) data.delete(key);
       else data.set(key, structuredClone(records));
     },
+    update(key: string, change: (records?: Queue) => Queue | undefined) {
+      return this.write(key, change(this.read(key)));
+    },
   };
 }
 
@@ -122,6 +125,113 @@ describe("pending-events", () => {
     expect(await sent(open())).toEqual([encodeMessage(again)]);
   });
 
+  it("keeps an event with an unknown answer until the next session, and sends the later ones (T-CONN-19)", () => {
+    const queue = new PendingEvents();
+    const [first, ...later] = events();
+    queue.add(1, first, labels[0]);
+    const wire: string[] = [];
+    const flush = () =>
+      queue.flush(1, new Map(), (bytes) => {
+        const message = decodeClientMessage(bytes);
+        if (message.kind === "event") wire.push(message.clientEventId);
+        return true;
+      });
+    flush();
+    const unknown = {
+      kind: "unknown",
+      clientEventId: first.clientEventId,
+    } as const;
+    expect(queue.waiting).toHaveLength(1);
+    queue.settle([unknown], 1);
+    expect(queue.pending).toBe(false);
+    expect(queue.waiting).toEqual([]);
+    expect(queue.actions).toHaveLength(1);
+    expect(queue.hasTransmission(first.clientEventId)).toBe(false);
+
+    for (const event of later) queue.add(1, event);
+    flush();
+    expect(wire).toEqual(events().map((e) => e.clientEventId));
+
+    // A gap or a position reset sends events again in the same session.
+    const again = () => {
+      wire.length = 0;
+      queue.disconnect([]);
+      const { events } = queue.uncertain();
+      expect(events).toEqual([]);
+      queue.resend();
+      flush();
+      return wire;
+    };
+    expect(again()).toEqual(later.map((e) => e.clientEventId));
+    queue.nextSession();
+    expect(again()).toEqual(events().map((e) => e.clientEventId));
+  });
+
+  for (const known of [true, false]) {
+    it(
+      (known ? "gives up" : "leaves to the server") +
+        " a later event whose dependency is refused after an " +
+        (known ? "answer that says busy" : "unknown answer (T-CONN-19)"),
+      () => {
+        const queue = new PendingEvents();
+        const [first] = events();
+        const clientEventId = first.clientEventId;
+        const later = {
+          ...first,
+          clientEventId: "09",
+          dependencies: [clientEventId],
+        };
+        queue.add(1, first);
+        queue.add(1, later);
+        const wire: EventMessage[] = [];
+        const flush = () =>
+          queue.flush(2, new Map(), (bytes) => {
+            const message = decodeClientMessage(bytes);
+            if (message.kind === "event") wire.push(message);
+            return true;
+          });
+        flush();
+        queue.settle([
+          known
+            ? { kind: "busy", clientEventId, retryAfterMs: 0 }
+            : { kind: "unknown", clientEventId },
+        ], 1);
+
+        queue.disconnect([]);
+        queue.nextSession();
+        queue.resend();
+        queue.settle([{
+          kind: "rejected",
+          clientEventId,
+          reason: { class: "unavailable" },
+        }], 1);
+        wire.length = 0;
+        flush();
+        // The server still learns what the event depends on.
+        expect(wire).toEqual(known ? [] : [later]);
+      },
+    );
+  }
+
+  it("keeps an event with an unknown answer in the journal (T-CONN-19)", async () => {
+    const disk = storage();
+    const open = () => new PendingEventsStore("server", "actor", "tab", disk);
+    const [event] = events();
+    const { clientEventId } = event;
+    const saved = async () => {
+      const store = open();
+      await store.load();
+      return store.actions.length;
+    };
+    const store = open();
+    store.track(event, labels[0]);
+    expect((await store.persist()).saved).toBe(true);
+    await store.settle({ kind: "unknown", clientEventId });
+    expect(await saved()).toBe(1);
+    await store.settle(committed(clientEventId));
+    expect(await saved()).toBe(0);
+  });
+
   describe("event window (T-CLIENT-38)", () => {
     const burst = Array.from({ length: 45 }, (_, i): EventMessage => ({
       ...events()[0],
@@ -157,6 +267,43 @@ describe("pending-events", () => {
         expect(flush().sent).toEqual(ids.slice(next, next + 1));
       });
       expect(queue.pending).toBe(false);
+    });
+
+    it("names the events that the server may not have read on this connection", () => {
+      const { queue, flush } = waiting();
+      expect(queue.unread).toEqual(new Set());
+      flush();
+      expect(queue.unread).toEqual(new Set(ids.slice(0, EVENT_WINDOW)));
+      // A reply shows that the server has read the events before it.
+      queue.settle([committed(ids[5])], 1);
+      expect(queue.unread).toEqual(new Set(ids.slice(6, EVENT_WINDOW)));
+      queue.disconnect([]);
+      queue.resend();
+      expect(queue.unread).toEqual(new Set());
+    });
+
+    it("names the later events that depend on one it may not have read", () => {
+      const { queue, flush } = waiting();
+      flush();
+      const later = (clientEventId: string, dependencies: string[]) =>
+        queue.add(0, {
+          kind: "event",
+          clientEventId,
+          space: "aa",
+          instance: "bb",
+          handler: 1,
+          createdAtMs: 100,
+          planHash: "10".repeat(32),
+          arguments: new Uint8Array(),
+          sessionValues: new Uint8Array(),
+          dependencies,
+        }, "Save");
+      later("e0", [ids[0]]);
+      later("e1", [ids[EVENT_WINDOW]]);
+      later("e2", ["e0"]);
+      expect(queue.unread).toEqual(
+        new Set([...ids.slice(0, EVENT_WINDOW), "e0", "e2"]),
+      );
     });
 
     it("sends no more than a window of the backlog on a new connection", () => {
@@ -506,6 +653,20 @@ describe("pending-events", () => {
         .toEqual({ kind: "not-applied" });
       expect(await sent(queue)).toEqual([encodeMessage(event)]);
       expect(await sent(open())).toEqual([encodeMessage(event)]);
+    });
+
+    it("neither sends nor drops an event whose lookup has an unknown answer (T-CONN-19)", async () => {
+      const { queue, event, open } = await restart();
+      const unknown = { kind: "unknown" } as const;
+      expect(
+        await queue.recover(
+          event.clientEventId,
+          () => Promise.resolve(unknown),
+        ),
+      ).toEqual(unknown);
+      expect(await sent(queue)).toEqual([]);
+      expect(await sent(open())).toEqual([]);
+      expect(queue.actions).toHaveLength(1);
     });
 
     it("keeps a query refusal distinct from an event refusal", async () => {

@@ -1450,10 +1450,9 @@ fn read_outcome(r: &mut Reader<'_>) -> Result<EventOutcome> {
     #[cfg(target_arch = "wasm32")]
     let kind = Outcome::Payload(bytes);
     #[cfg(not(target_arch = "wasm32"))]
-    let kind = Outcome::from_response(
-        call::Response::decode(Some(client_event_id.clone()), &bytes)
-            .ok_or(CodecError("Invalid event outcome"))?,
-    );
+    let kind = call::Response::decode(Some(client_event_id.clone()), &bytes)
+        .and_then(Outcome::from_response)
+        .ok_or(CodecError("Invalid event outcome"))?;
     Ok(EventOutcome {
         client_event_id,
         kind,
@@ -1498,12 +1497,13 @@ impl Outcome {
         }
     }
 
-    fn from_response(response: call::Response) -> Self {
-        match response {
+    fn from_response(response: call::Response) -> Option<Self> {
+        Some(match response {
             call::Response::Settled(receipt) => Self::Receipt(Box::new(receipt)),
             call::Response::Rejected { reason } => Self::Rejected { reason },
             call::Response::Busy { retry_after_ms } => Self::Busy { retry_after_ms },
-        }
+            call::Response::Unknown => return None,
+        })
     }
 
     fn response(self) -> call::Response {
@@ -1543,13 +1543,13 @@ impl FrameMessage {
         }
         self.replies = std::mem::take(&mut self.replies)
             .into_iter()
-            .map(|mut reply| {
+            .filter_map(|mut reply| {
                 let mut response = reply.kind.response();
                 if let call::Response::Settled(receipt) = &mut response {
                     receipt.event = Some(reply.client_event_id.clone());
                 }
-                reply.kind = Outcome::from_response(response);
-                reply
+                reply.kind = Outcome::from_response(response)?;
+                Some(reply)
             })
             .collect();
         self.outcomes = self.replies.iter().map(EventOutcome::summary).collect();

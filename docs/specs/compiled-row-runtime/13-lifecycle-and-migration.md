@@ -1077,12 +1077,10 @@ an outcome, a retry key, and a place in the batch log
   | `branch` | A position | An owner | Makes a branch (LIFE-21) and returns its identifier |
   | `merge`, `discard` | A branch | An owner | Replays the branch (LIFE-23), or drops it |
   | `undo` | A client event identifier | The principal that sent the event, or an owner | Undoes it (LIFE-18) |
-  | `recover` | A position | An owner, as a reviewed action | The recovery of LIFE-24 |
+  | `recover` | A position | An owner | The recovery of LIFE-24 |
 
-  `recover`, like the reviewed actions of
-  [SPACE-18](21-spaces-and-membership.md#the-space-instance), needs
-  evidence of a person's gesture, so no session that acts for another
-  principal runs it.
+  A recovery changes no member. An owner can run it without a gesture,
+  including through a delegation that admits the verb and role.
 - **LIFE-70.** A `subscribe`, an `event`, a `save`, a `describe`, and a
   `resolve` may name a branch of the space they name. The principal's
   role is its role in the space. A read on a branch is the read of
@@ -1105,8 +1103,8 @@ an outcome, a retry key, and a place in the batch log
 - **LIFE-72.** A space may hold a lineage with no instance: a pattern that
   was saved and not yet used, or one whose instances were removed. An
   owner reads its bundle with `source`, whether or not any subscription
-  carries the plan. This adds the owner to those
-  [LABEL-96](08-labels-and-policy.md) admits, and is a row of
+  carries the plan. This follows
+  [LABEL-96](08-labels-and-policy.md) and is a row of
   [Rulings needed](08-labels-and-policy.md#rulings-needed). Rows that
   the space holds for a lineage with no instance do not keep the space or
   its other instances from opening, also after the lineage is forgotten.
@@ -1440,8 +1438,8 @@ an outcome, a retry key, and a place in the batch log
   `writer` is refused `bind` and `remove` on it, and an owner is not. A
   second root is refused. `forget` is refused while an instance exists
   and commits after. A session that acts for an owner with the `owner`
-  role in scope saves, instantiates, and branches, and is refused
-  `recover`. `recover` without evidence is refused.
+  role in scope saves, instantiates, branches and recovers without
+  gesture evidence.
 - **T-LIFE-20. A lineage with no instance.** After a save and before any
   instance, `lineages` lists the lineage, an owner's `source` returns
   the bundle, and a `writer`'s `source` gets the uniform refusal. After
@@ -1518,7 +1516,7 @@ Every row is also in
 | Item | Why it needs a ruling |
 | --- | --- |
 | Declared-policy changes that are local to a branch | A rehearsal tests a tightened policy without changing the main line, while revocations stay global |
-| An owner reads the bundle of a lineage with no instance | LIFE-72 adds the owner to those who may read a plan's source |
+| An owner reads the bundle of a lineage with no instance | LIFE-72 and LABEL-96 allow an owner to read an unused pattern |
 | An owner reads the times of a space's positions | The `history` view of LIFE-68 shows when the space changed, which says when others acted |
 
 ## Open questions

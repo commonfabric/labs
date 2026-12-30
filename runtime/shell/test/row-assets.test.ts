@@ -1127,7 +1127,7 @@ it("T-LANG-26 and T-CLIENT-27 promote a writer on an open Chrome connection", ()
   }));
 
 it("T-SHARE-14 starts no run without a release or readable source", () =>
-  withPatterns(async ({ page, install, writer, open }) => {
+  withPatterns(async ({ page, cli, install, writer, open }) => {
     const file = await Deno.makeTempFile({ suffix: ".tsx" });
     try {
       await Deno.writeTextFile(
@@ -1138,7 +1138,29 @@ it("T-SHARE-14 starts no run without a release or readable source", () =>
         export default pattern((s:PatternState<Room>)=>({[UI]:<div>{s.title}</div>}));
       `,
       );
-      const source = await install(file, "root");
+      // The reader can see the root. Its space installed only the executable
+      // from another space and has no publication of its own.
+      const { address: publisher } = await cli("create");
+      const { lineage } = await cli("save", publisher, file, "--first");
+      await cli("publish", publisher, lineage, "--audience", "everyone");
+      const { address } = await cli("create", "--root", lineage);
+      const { did } = await cli("identity");
+      await cli(
+        "follow",
+        address,
+        lineage,
+        "--source",
+        publisher,
+        "--publisher",
+        did,
+        "--mode",
+        "review",
+        "--hold-ms",
+        "0",
+      );
+      await cli("apply", address, lineage, "1");
+      await cli("instantiate", address, lineage, "--root");
+      const source = address + "/~root";
       await Deno.writeTextFile(
         file,
         `

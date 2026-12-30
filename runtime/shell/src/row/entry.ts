@@ -1,8 +1,11 @@
 /** Browser entry for canonical row addresses and fragment-only invitations. */
 
 import {
+  AnotherVersionNeeded,
+  asksForUpdate,
   Backoff,
   browserDeployment,
+  claimUpdate,
   connectDevice,
   type Deployment,
   describeSettled,
@@ -22,6 +25,7 @@ import {
   type RowSession,
   ServerUnavailable,
   spaceDigest,
+  type UnconfirmedAction,
   verifiedBuild,
   whenAvailable,
 } from "@commonfabric/lib-shell/row";
@@ -39,6 +43,7 @@ import {
   type Bytes,
   decodeClientMessage,
   type EndSession,
+  invitesBack,
   type ResultValue,
   spaceArguments,
   spaceVerbs,
@@ -77,6 +82,7 @@ import { proposeSpaceAct } from "./space-act.ts";
 import { installTheme } from "./theme.ts";
 import {
   bootRowShell,
+  choosesToForget,
   type Runtime,
   startSession,
 } from "./update-controller.ts";
@@ -90,15 +96,26 @@ type ActionView = Pick<
   "send"
 >;
 
-/** Sends actions from the page and its parts through their shared view. */
+/**
+ * Sends actions from the page and its parts through their shared view. Once
+ * the page has `ended`, also because another of its sessions ended, it sends
+ * none, and they wait for the next page.
+ */
 export function sendRowAction(
   bytes: Bytes,
   pattern: ActionView | undefined,
-  driver: Pick<DeviceConnection["driver"], "invoke">,
+  connection: {
+    socket: { readyState: number };
+    driver: Pick<DeviceConnection["driver"], "invoke">;
+  } | undefined,
+  ended: boolean,
 ) {
+  // A view that closes hands over its unsent actions. They wait for the next
+  // connection.
+  if (ended || connection?.socket.readyState !== WebSocket.OPEN) return false;
   const event = decodeClientMessage(bytes);
   if (event.kind !== "event") throw new Error("Expected a journaled action");
-  return pattern ? pattern.send(bytes) : driver.invoke(event);
+  return pattern ? pattern.send(bytes) : connection.driver.invoke(event);
 }
 
 /** Returns the server identity pinned by the page, when present. */
@@ -370,6 +387,9 @@ async function browserRuntime(
     globalThis;
   let session: RowSession;
   let primary: DeviceConnection;
+  // The connection on which the server refused the page's view for a reason
+  // that the page does not know.
+  let refusedOn: DeviceConnection | undefined;
   let title: string | undefined;
   let pattern: Awaited<ReturnType<typeof mountPattern>>;
   const patternAssets = async (): Promise<PatternAssets> => ({
@@ -524,11 +544,13 @@ async function browserRuntime(
       }
     });
   }
-  async function end(message: EndSession) {
+  /** Handles the end of the session that `socket` carried. */
+  async function end(message: EndSession, socket: WebSocket) {
     if (ending || stopped) return;
     if (
       route && message.kind === "closing" &&
-      (message.reason === "restart" || message.reason === "expired")
+      (message.reason === "restart" || message.reason === "expired" ||
+        invitesBack(message))
     ) {
       // A directory rebind retires the server's engine. Recover as after a
       // lost connection. The session can end before `primary` is set.
@@ -539,10 +561,9 @@ async function browserRuntime(
     if (!session) {
       // Initial enrollment can require an update before a principal or
       // journal has been selected. No pending actions have been opened yet.
-      if (
-        message.reason === "update-required" || message.reason === "features"
-      ) {
+      if (asksForUpdate(message)) {
         const build = await verifiedBuild(server, "startup");
+        claimUpdate(build);
         history.replaceState({
           cfTab: history.state?.cfTab ?? crypto.randomUUID(),
           cfUpdate: build.manifest.identifier,
@@ -554,36 +575,49 @@ async function browserRuntime(
     ending = true;
     release();
     try {
-      if (!await session.end(message)) {
-        showEnd("Session ended (" + message.reason + ").");
+      if (!await session.end(message, claimUpdate)) {
+        showEnd(
+          "Session ended (" + message.reason + ").",
+          message.reason === "protocol" && socket === primary?.socket
+            ? session.unread
+            : [],
+        );
       }
-    } catch {
+    } catch (error) {
+      if (error instanceof AnotherVersionNeeded) reloadNewest();
       showEnd(
-        "Could not verify the replacement build. Your unconfirmed actions are still on this page.",
+        (error instanceof AnotherVersionNeeded
+          ? error.message
+          : "Could not verify the replacement build.") +
+          " Your unconfirmed actions are still on this page.",
       );
     }
   }
 
-  /** Replaces the page with why it ended and how to open it again. */
-  function showEnd(why: string) {
+  /** Loads the page again. The next page sends the actions that still wait. */
+  async function reopen() {
+    if (!current || !session?.pending.length || !await session.reload()) {
+      location.reload();
+    }
+  }
+
+  /**
+   * Replaces the page with why it ended and how to open it again. If the server
+   * could not read a message, `suspects` are the waiting actions that can be
+   * the cause. The person can then go on without them.
+   */
+  function showEnd(why: string, suspects: readonly UnconfirmedAction[] = []) {
     document.body.replaceChildren(element("p", why));
     // The tab keeps an open invitation, so a join page shows it again.
     if (current || hasPendingInvitation()) {
-      action(document.body, "Reconnect", async () => {
-        // The next page sends the actions that still wait on this one.
-        if (!current || !session?.pending.length) return location.reload();
-        let replaced;
-        try {
-          replaced = await session.reload();
-        } catch (cause) {
-          throw new Error(
-            (cause instanceof Error ? cause.message : "Action failed") +
-              " To open the page without these changes, reload it in the browser.",
-            { cause },
-          );
-        }
-        if (!replaced) location.reload();
-      });
+      action(document.body, "Reconnect", reopen);
+      if (current && suspects.length) {
+        action(document.body, "Reconnect without these changes", async () => {
+          if (!await choosesToForget(suspects)) return;
+          await session.forget(new Set(suspects.map((a) => a.clientEventId)));
+          await reopen();
+        });
+      }
     } else {
       document.body.append(
         element("p", "Reopen the invitation link to try again."),
@@ -595,6 +629,7 @@ async function browserRuntime(
   function recover() {
     const previous = primary;
     const turn = ++interruptions;
+    session.disconnected();
     const kept = movable();
     if (kept) kept.interrupted();
     else {
@@ -917,7 +952,13 @@ async function browserRuntime(
                 ),
                 onSubmit: history.preserve,
                 onCommit: history.changed,
-                onWithdrawn() {
+                onWithdrawn(code) {
+                  if (code === "unknown") {
+                    // The next session opens the address again.
+                    refusedOn = primary;
+                    closePattern()?.catch(report);
+                    return;
+                  }
                   // Open the address again, which says why it is refused.
                   release();
                   primary.socket.close();
@@ -1060,7 +1101,10 @@ async function browserRuntime(
       },
       report,
       send(bytes) {
-        return sendRowAction(bytes, pattern, primary.driver);
+        // The driver can send only calls of exported functions. An action of
+        // the refused view waits for the next view.
+        if (!pattern && refusedOn === primary) return false;
+        return sendRowAction(bytes, pattern, primary, ending);
       },
       discard() {
         release();
@@ -1090,6 +1134,14 @@ async function browserRuntime(
     },
   };
   return { runtime, connect, principal };
+}
+
+/**
+ * Makes the next reload of this history entry load the newest build, as an
+ * update does. The page that a server returns can be of an older one (CONN-25).
+ */
+function reloadNewest() {
+  history.replaceState({ ...history.state, cfUpdate: true }, "");
 }
 
 /** Preserves a pending-action dialog on a refused handshake. */
@@ -1239,5 +1291,13 @@ export async function startRowShell(
     login.discardPending();
     assets?.startedWorker?.()?.close();
     report(error);
+    // The page ended before it had a session, and so without waiting actions.
+    if (error instanceof AnotherVersionNeeded) {
+      reloadNewest();
+      action(document.body, "Reconnect", () => {
+        location.reload();
+        return Promise.resolve();
+      });
+    }
   }
 }

@@ -1516,6 +1516,10 @@ impl Runner<'_> {
             Cause::Verb => Some(self.labels.public()),
             Cause::Reviewed(_) | Cause::Rule(_) => None,
         };
+        let from_view = matches!(
+            &cause,
+            Cause::Page | Cause::Reviewed(gesture::Surface::Template { .. })
+        );
         let (review, firing) = match cause {
             Cause::Page | Cause::Verb => (None, None),
             Cause::Reviewed(review) => (Some(review), None),
@@ -1767,6 +1771,7 @@ impl Runner<'_> {
             plan.rules[&firing.rule].budget.fuel
         } else {
             eval.origin = EventOrigin::Session;
+            eval.from_view = from_view;
             FUEL
         };
         let mut args = vec![arg];

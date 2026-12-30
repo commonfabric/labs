@@ -490,7 +490,7 @@ fn reviewed(space: &mut SpaceInstance, actor: PrincipalId, event: &[u8], verb: S
             session(actor),
             event,
             verb,
-            Some(&ReviewEvidence { review, key, signature }),
+            Some(&SignedReview { review, key, signature }),
             10,
         )
         .unwrap();

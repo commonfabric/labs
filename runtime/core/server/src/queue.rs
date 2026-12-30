@@ -32,7 +32,9 @@ use crate::{
 
 use admission::{AdmissionState, event_target, send_outcome};
 pub use admission::{AdmittedRequest, BatchEnd, EventInput, EventPreparer};
-pub use worker::{BatchDelivery, CoreRead, FrameDelivery, SpaceCore, SpaceResources, ViewReply};
+pub use worker::{
+    BatchDelivery, CoreRead, FrameDelivery, Reopen, SpaceCore, SpaceResources, ViewReply,
+};
 
 /// Limits for the queue, network sessions, and each sequencing turn.
 #[derive(Clone, Debug, Deserialize, Serialize)]

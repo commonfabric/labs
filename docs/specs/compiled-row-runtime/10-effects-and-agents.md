@@ -879,8 +879,12 @@ to them.
   socket, to the server that holds the space, with the session's token
   in a header (CONN-13). The request names the space and the media type.
   The server admits it for a principal whose role in the space is
-  `writer` or higher, up to the size the deployment allows for one file
-  and the bytes it allows one principal to hold with no row. It refuses
+  `reader` or higher. Each space limits one file to `max_file_bytes` and
+  the pending uploads of one principal to `max_pending_file_bytes`. A
+  reader's uploads count against that limit while a row holds the receipt
+  too. A receipt that no row claims stops counting when it lapses. The
+  write of the reference needs the role of the destination. A storage
+  failure gives a server fault with its cause in the server log. The server refuses
   an upload over the size before it stores the bytes. The blob connector
   stores the bytes once under their hash, and the server returns a
   _receipt_: a keyed token (CLIENT-64) over the space, the principal,
@@ -1137,8 +1141,10 @@ what they receive. The harness connector runs inside the server (EFFECT-55).
   fetches the bytes through the row's view, whole and as a range. An
   event whose `BlobRef` argument carries no receipt, a lapsed one, one
   issued to another principal, or one issued for another space is
-  refused. An upload by a `reader` is refused, and one over the size
-  bound is refused before its bytes are stored. Two principals upload
+  refused. A reader uploads a picture to their draft and cannot store
+  it in a shared list. The limit applies separately to each person.
+  A full disk gives a server fault. An upload without a role or over
+  the size bound is refused before its bytes are stored. Two principals upload
   the same bytes: each response equals in bytes the response for bytes
   the store did not hold, and the store holds one copy. After the row is
   removed and the retention time has passed, the bytes are gone and a
