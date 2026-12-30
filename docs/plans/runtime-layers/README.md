@@ -83,7 +83,6 @@ only a part of the change needs it.
 | 8.5 | A press gives a command: land [labs#11150](https://github.com/commonfabric/labs/pull/11150) | review | specs#169 |  |
 | 9.1 | Fifth place and list of failures |  |  |  |
 | 9.10 | Delete the unused old protocol |  |  | Check [fact 4](#check-these-when-building) first |
-| 15.1 + 11.1 | Text and markers out of date |  |  |  |
 | 15.7 | Review rules |  |  |  |
 | 5.11 trial | Can `Live` open the store of a test? One day, no merge |  |  | Until 5.11, every change to a write or a role is also made in `workloads/src/pattern_test/execution.rs` |
 | 15.2 | The first specs pull requests: specs#172, specs#161, #157, #158, A, #166, B, F |  |  |  |
@@ -134,7 +133,7 @@ Changes 1.5 and 13.1 edit `state.rs`. Land them in that order.
 | 7.1 | Home takes questions | 11.3 |  |  |
 | 5.2 | Compare the two implementations | [labs#10959](https://github.com/commonfabric/labs/pull/10959) |  |  |
 | 12.7b, 12.7c, 12.7d | A sub-pattern writes a passed field; keeps state of its own; also in computed lists | branch `claude/child-session-state-66b773` |  | A trusted control inside such a part waits for 12.1 |
-| 15.3 | Requirements that contradict the guide | 15.1 |  |  |
+| 15.3 | Requirements that contradict the guide |  |  |  |
 | 8.6 | No setting names who may give a command | 8.5 | specs#169 | Fields that it removes stop a harness from starting, with their names |
 | 1.10 | A component says that a value is withheld | 1.5 |  | Until it lands, an input whose value is withheld looks empty, and typing replaces the value |
 | 7.7 | A name beside a text comes from the label | 7.1 |  |  |

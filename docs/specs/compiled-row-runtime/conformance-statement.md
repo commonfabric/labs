@@ -133,18 +133,20 @@ The following `RULING-PENDING` requirements await a decision in
 `commonfabric/specs`. Run `deno task check-ruling-markers` for the individual
 sites. A marker records an open question and confers no approval.
 
-| Area   | Requirement numbers    |
-| ------ | ---------------------- |
-| ADDR   | 15, 17                 |
-| CORE   | 102                    |
-| FOLLOW | 7, 28, 37, 43          |
-| IDENT  | 1–20, 22, 23, 26       |
-| LABEL  | 80, 92–95, 97, 100–102 |
-| LIFE   | 19, 22, 24, 72         |
-| READ   | 16                     |
-| SHARE  | 3, 4, 9, 11, 14, 16    |
-| SPACE  | 10–16, 18, 23, 25      |
-| XSPACE | 21, 22, 34             |
+| Area | Requirements with markers |
+| --- | --- |
+| ADDR | 17 |
+| CLIENT | 20, 89 |
+| CORE | 102 |
+| FOLLOW | 7, 28, 43 |
+| IDENT | 2, 3, 4, 5, 6, 7, 8, 10, 14, 15, 17, 18, 19, 20, 22, 26 |
+| LABEL | 80, 92, 93, 94, 95, 100, 101, 102, 104, 105 |
+| LANG | 122 |
+| LIFE | 22 |
+| READ | 16 |
+| SHARE | 3, 9, 11 |
+| SPACE | 11, 12, 13, 14, 15, 18, 25 |
+| XSPACE | 21, 22, 34 |
 
 ## Deviations and retirement
 
@@ -158,8 +160,9 @@ A command sink is a host commitment. The host checks the actual destination,
 stores the posted label with the value and returns it on reads. An incomplete
 label requires at least the join with the declared destination. A command
 granting lasting authority must declare an integrity requirement. The harness
-cannot establish these host properties. The exception to AGENT-30 below is
-provisional under §14.2.2 and never applies to external effects or strict mode.
+cannot establish these host properties. Under §14.2.2 the command sink can admit
+a change without a direct command in `enforce-explicit` mode. This does
+not apply to external effects or strict mode.
 
 | Deviation | Owner | Retirement condition |
 | --- | --- | --- |
@@ -177,4 +180,3 @@ provisional under §14.2.2 and never applies to external effects or strict mode.
 | LABEL-101 prompt binding | Kernel maintainers | Implement and test the ruled capture predicate. |
 | LABEL-102 external ingest | Kernel maintainers | Implement and test the ruled ingest predicate. |
 | IDENT-26 worker request binding | Harness worker maintainers | Verify the worker against the ruled request binding. |
-| [specs#131](https://github.com/commonfabric/specs/pull/131) admission of a change without a direct command under `enforce-explicit` | Harness maintainers | Align the gate and replay checks with the ruling and proof, or remove the exception if declined. |
