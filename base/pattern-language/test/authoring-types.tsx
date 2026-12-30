@@ -7,6 +7,7 @@ import {
   type AuthoredByCurrentUser,
   type AuthoredForCurrentUser,
   type Available,
+  type CfcCaveatAtom,
   type CfcExpiresAtom,
   type CfcPromptSlotBoundAtom,
   type CfcStamp,
@@ -90,6 +91,17 @@ export type HasTwoAlternatives = Assert<
 export type HasSeparateExpiry = Assert<Assignable<Confidentiality[1], Friday>>;
 // @ts-expect-error The expiry is a second clause, not a third alternative.
 export type ExpiryInOr = Assert<Assignable<Friday, Alternatives[number]>>;
+
+type Risk = {
+  type: "https://commonfabric.org/cfc/atom/Caveat";
+  kind: "prompt-injection-risk-unscreened";
+  source:
+    "cfrow1:2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a";
+};
+type Sheet = Confidential<AuthoredForCurrentUser<string>, readonly [Risk]>;
+export type SheetCaveat = Assert<
+  Assignable<Metadata<Sheet>["confidentiality"][0], CfcCaveatAtom>
+>;
 
 type Authored = AuthoredByCurrentUser<string>;
 type AuthoredFor = AuthoredForCurrentUser<string>;

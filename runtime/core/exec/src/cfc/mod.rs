@@ -42,7 +42,12 @@ impl Access {
                 None => own,
             }
         };
-        (resolve(&self.facts), resolve(&self.display))
+        // A projection checks both the session and its display. Both carry
+        // the label all the way to the receiving client.
+        (
+            resolve(&self.facts).for_labeled_delivery(),
+            resolve(&self.display).for_labeled_delivery(),
+        )
     }
 }
 
@@ -606,6 +611,9 @@ pub fn lower_atom(atom: ir::PolicyAtom) -> Result<Option<Atom>, Refusal> {
     }
     if !atom.guards.is_empty() || !atom.evidence.is_empty() {
         return Ok(None);
+    }
+    if let Some((kind, source)) = atom.caveat() {
+        return Ok(Atom::caveat(kind, source));
     }
     let atom = match (atom.kind, atom.parameters.as_slice()) {
         (

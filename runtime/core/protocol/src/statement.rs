@@ -174,7 +174,9 @@ impl Provenance {
     fn read(r: &mut Reader) -> Result<Self> {
         let clauses = entries(r, 8, |r| {
             let before = r.remaining().len();
-            let clause = evidence::decode(r).map_err(|_| Error::Encoding)?;
+            let clause: Clause = evidence::decode(r).map_err(|_| Error::Encoding)?;
+            commonfabric_core_kernel::validate_clauses(std::slice::from_ref(&clause))
+                .map_err(|_| Error::Encoding)?;
             Ok((clause, before - r.remaining().len()))
         })?;
         let mut clauses = Clauses {

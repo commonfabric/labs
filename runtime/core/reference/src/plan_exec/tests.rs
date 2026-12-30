@@ -1137,6 +1137,47 @@ fn a_pattern_reference_keeps_each_argument_with_its_label() {
 }
 
 #[test]
+fn a_caveat_survives_a_row_read_for_a_labeled_display() {
+    let mut fixture = Fixture::new();
+    let mut plan = plan();
+    let mut body = Body::new(&[OTHER]);
+    let read = body.add(
+        Operation::RowGet {
+            row: v(0),
+            field: FIELD,
+        },
+        Some(INT),
+    );
+    let main = handler(&mut plan, body.finish(ret(read.0)), &[]);
+    let risk = Atom::caveat(commonfabric_core_kernel::PROMPT_RISK, [42; 32]).unwrap();
+    let stored = fixture
+        .labels
+        .intern(Label {
+            confidentiality: vec![vec![risk]],
+            ..Label::default()
+        })
+        .unwrap();
+    fixture
+        .world
+        .rows
+        .get_mut(&fixture.row)
+        .unwrap()
+        .fields
+        .get_mut(&FIELD)
+        .unwrap()
+        .label = stored.clone();
+    fixture.reader = fixture.reader.for_labeled_delivery();
+    let run = fixture.run(&plan, main, vec![fixture.link()], 128);
+    assert_eq!(run.result.as_ref().unwrap().label, stored);
+    assert_eq!(fixture.view(&run).outcome, Visible::Refused);
+    fixture.viewer = fixture.viewer.for_labeled_delivery();
+    assert!(matches!(
+        fixture.view(&run).outcome,
+        Visible::Readable(Ok(_))
+    ));
+}
+
+#[test]
 fn kernel_refusals_discard_changes_and_enforce_integrity_and_deadlines() {
     use commonfabric_core_kernel::{IntegrityAtom, IntegrityPattern};
 

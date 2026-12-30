@@ -634,12 +634,41 @@ pub(super) fn inventory(
 
 fn atom(t: &Ty, inputs: &Map<String, InputId>) -> Option<PolicyAtom> {
     let fields = t.policy_fields()?;
-    if fields.len() != 2 {
-        return None;
-    }
     let Ty::Literal(name) = &fields.get("type")?.ty else {
         return None;
     };
+    if name.index_key() == b"https://commonfabric.org/cfc/atom/Caveat" && fields.len() == 3 {
+        let Ty::Literal(kind) = &fields.get("kind")?.ty else {
+            return None;
+        };
+        let Ty::Literal(source) = &fields.get("source")?.ty else {
+            return None;
+        };
+        let source: commonfabric_core_ir::identity::Id =
+            std::str::from_utf8(source.index_key()).ok()?.parse().ok()?;
+        use commonfabric_core_kernel::Atom;
+        let Atom::Caveat { kind, source } = Atom::caveat(
+            std::str::from_utf8(kind.index_key()).ok()?,
+            *source.as_bytes(),
+        )?
+        else {
+            return None;
+        };
+        return Some(PolicyAtom {
+            kind: atom_kind::CAVEAT,
+            parameters: vec![
+                AtomParameter::Text {
+                    value: kind.as_str().into(),
+                },
+                AtomParameter::Digest { bytes: source },
+            ],
+            guards: Default::default(),
+            evidence: Default::default(),
+        });
+    }
+    if fields.len() != 2 {
+        return None;
+    }
     let kind = match std::str::from_utf8(name.index_key())
         .ok()?
         .strip_prefix("https://commonfabric.org/cfc/atom/")?
@@ -699,6 +728,11 @@ fn policy_clauses(
             let Some(resolved) = resolve(term)? else {
                 return Ok(None);
             };
+            if resolved.kind == atom_kind::CAVEAT && matches!(item, Ty::AnyOf(_)) {
+                return Err(policy_error(
+                    "a caveat needs its own confidentiality clause",
+                ));
+            }
             alternatives.insert(resolved);
         }
         clauses.insert(PolicyClause { alternatives });
@@ -716,10 +750,10 @@ fn fixed_atom(
     let (Ty::Record(fields) | Ty::Row(_, fields)) = term else {
         return Ok(None);
     };
-    if fields.len() != 2 {
+    if !matches!(fields.len(), 2 | 3) {
         return Ok(None);
     }
-    budget.charge(entry, 128)?;
+    budget.charge(entry, 64 * fields.len())?;
     for field in fields.values() {
         let Ty::Literal(text) = &field.ty else {
             return Ok(None);

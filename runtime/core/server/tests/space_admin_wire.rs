@@ -4129,18 +4129,29 @@ async fn text_a_delegate_writes_never_holds_its_principals_authorship() {
     let source = r#"
 import {pattern, handler, principalOf, type PatternState, type Default,
     type AuthoredByCurrentUser, type AuthoredForCurrentUser,
-    type WriteAuthorizedBy} from '@commonfabric/pattern-language';
+    type PerSpace, type Confidential, type WriteAuthorizedBy} from '@commonfabric/pattern-language';
 type Text = Default<string, "">;
 type State = {
     direct: AuthoredByCurrentUser<WriteAuthorizedBy<Text, typeof write>>;
     either: AuthoredForCurrentUser<WriteAuthorizedBy<Text, typeof write>>;
+    shared: PerSpace<Confidential<AuthoredForCurrentUser<WriteAuthorizedBy<Text, typeof write>>, readonly [{
+        type: "https://commonfabric.org/cfc/atom/Caveat";
+        kind: "prompt-injection-risk-unscreened";
+        source: "cfrow1:2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a";
+    }]>>;
 };
 const write = handler<{text:string},State>(({text},s)=>{
     s.direct = text;
     s.either = text;
+    s.shared = text;
 });
 export const Page = pattern((s: PatternState<State>, {viewer}) => ({
     write: write(s),
+    original: s.shared,
+    derived: "title: " + s.shared,
+    authorship: "shared"
+        + (principalOf(s.shared, "authored-by") === viewer ? " direct" : "")
+        + (principalOf(s.shared, "authored-for") === viewer ? " for" : ""),
     claims: "claims"
         + (principalOf(s.direct, "authored-by") === viewer ? " direct-by" : "")
         + (principalOf(s.direct, "authored-for") === viewer ? " direct-for" : "")
@@ -4221,6 +4232,38 @@ export const Page = pattern((s: PatternState<State>, {viewer}) => ({
                 &rows(other, app, view, None).await,
                 Value::text(&"claims".into()),
             );
+            let authorship = lock.views.active["entry#Page.authorship"];
+            let shared = if delegated {
+                "shared for"
+            } else {
+                "shared direct for"
+            };
+            assert_value(
+                &rows(writer, app, authorship, None).await,
+                Value::text(&shared.into()),
+            );
+            for (name, expected) in [("original", "words"), ("derived", "title: words")] {
+                use commonfabric_core_kernel::{Atom, PROMPT_RISK};
+                use commonfabric_core_protocol::payload::{Edit, decode_projection};
+                let id = lock.views.active[&format!("entry#Page.{name}")];
+                let shown = rows(other, app, id, None).await;
+                assert_value(&shown, Value::text(&expected.into()));
+                let edits = decode_projection(&shown, false).unwrap();
+                assert!(
+                    edits.values().flatten().any(|edit| {
+                        let Edit::Update { fields, .. } = edit else {
+                            return false;
+                        };
+                        fields.values().flatten().flat_map(|f| &f.labels).any(|l| {
+                            l.confidentiality.contains(&vec![Atom::Caveat {
+                                kind: PROMPT_RISK.into(),
+                                source: [42; 32],
+                            }])
+                        })
+                    }),
+                    "{name}: {edits:?}"
+                );
+            }
         }
     }
     drop((owner, bea));

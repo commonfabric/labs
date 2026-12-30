@@ -1959,6 +1959,23 @@ outside `Confidential` and `Default` innermost. For a private note use
 Protect the collection itself if even the existence of an entry is private.
 A label on a field alone can leave the count visible.
 
+For text that someone else supplied, give the field a caveat clause.
+Use a type such as
+`type Risk = { type: "https://commonfabric.org/cfc/atom/Caveat"; kind: "prompt-injection-risk-unscreened"; source: "cfrow1:2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a" }`.
+Use the public reference of the source entry for `source`. It is a
+literal in the published pattern and travels with the value. Keep private
+row identifiers, messages and addresses out of it. The compiler expands
+standard prompt names to concept URIs. A different kind needs a full URI.
+
+Put the acting person's `User` clause and `Risk` in separate positions of
+the same tuple for a personal field. Use
+`PerSpace<Confidential<AuthoredForCurrentUser<string>, readonly [Risk]>>`
+for text supplied for the room. The latter accepts a person or a delegate.
+A reader can still require direct authorship. A caveat follows a computed
+title, and an agent quotes the title even when it works for the writer.
+A caveat releases no private data. A copy into a room still needs the
+release of each private clause.
+
 For an audience supplied as a principal or roster input named `participants`,
 use `Confidential<string, readonly [UserRole<"participants">]>`.
 Each listed principal can satisfy that clause. Everyone must be able to read who

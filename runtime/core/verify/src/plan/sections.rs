@@ -2892,6 +2892,10 @@ impl Schema<'_> {
         for clause in &value.clauses {
             for atom in &clause.alternatives {
                 require(crate::reader_parameters(atom), InvalidPolicy)?;
+                if atom.kind == atom_kind::CAVEAT {
+                    require(clause.alternatives.len() == 1, InvalidPolicy)?;
+                    continue;
+                }
                 if let Some((module, symbol, digest)) = atom.module_reference() {
                     require(
                         self.plan

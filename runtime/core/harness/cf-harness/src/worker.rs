@@ -433,6 +433,16 @@ fn narrow(profile: &Label, declared: Option<&Label>) -> Label {
     let clauses = &mut result.0.confidentiality;
     for left in &profile.0.confidentiality {
         for right in &declared.0.confidentiality {
+            // A caveat is a conjunct of its own (§3.1.8). Only a caveat
+            // admitted by both declarations belongs to their common bound.
+            if left != right
+                && left
+                    .iter()
+                    .chain(right)
+                    .any(|atom| matches!(atom, commonfabric_core_kernel::Atom::Caveat { .. }))
+            {
+                continue;
+            }
             let mut union = left.clone();
             union.extend_from_slice(right);
             union.sort();
@@ -742,6 +752,9 @@ fn request(field: &TypedField, issuer: &str, signer: &str, connector: bool) -> O
 /// The command that `subject` gave with the text `prompt` by pressing a
 /// control, as the server's label of the text records it (RUN-15).
 fn command(label: &Label, subject: &str, prompt: &str) -> Option<PromptEvidence> {
+    if label.0.has_caveat() {
+        return None;
+    }
     let digest = Digest::of(prompt.as_bytes()).to_bytes();
     let capture = label.0.integrity.iter().find_map(|atom| match atom {
         IntegrityAtom::PromptSlotBound(capture) if capture.commands(subject, digest) => {
@@ -817,7 +830,7 @@ fn role(label: &Label, subject: &str) -> PromptRole {
         IntegrityAtom::PromptSlotBound(capture) => capture.subject != subject,
         _ => false,
     });
-    if another {
+    if another || label.0.has_caveat() {
         PromptRole::Quote
     } else {
         PromptRole::Context
@@ -1346,7 +1359,7 @@ impl Worker {
         if task.parts.is_empty() {
             return Err((Configuration, "Missing prompt parts"));
         }
-        let above = |label: &Label| !can_write(&label.0, &self.ceiling.0);
+        let above = |label: &Label| !label.0.within_observation(&self.ceiling.0);
         if task.parts.iter().any(|(_, label)| above(&self.held(label))) {
             return Err((Refused, TEXT_ABOVE_CEILING));
         }
@@ -2970,6 +2983,13 @@ mod stock_tests {
                 ..Default::default()
             });
             assert_eq!(role(&label, "did:ada"), expected, "{label:?}");
+            let mut stored = label;
+            stored.0.confidentiality.push(vec![Atom::Caveat {
+                kind: commonfabric_core_kernel::PROMPT_RISK.into(),
+                source: [42; 32],
+            }]);
+            assert_eq!(role(&stored, "did:ada"), PromptRole::Quote);
+            assert!(command(&stored, "did:ada", "Order rye").is_none());
         }
     }
 
@@ -3076,6 +3096,24 @@ mod stock_tests {
                     .contains(&governed.0.confidentiality[0])
             );
         }
+
+        let risk = Atom::caveat(commonfabric_core_kernel::PROMPT_RISK, [42; 32]).unwrap();
+        request.task.as_mut().unwrap().parts[1]
+            .1
+            .0
+            .confidentiality
+            .push(vec![risk]);
+        let tainted = Worker::parts(&request, "Ada", &governed);
+        let order = |text: &str| {
+            tainted
+                .iter()
+                .find(|part| part.content.as_text() == Some(text))
+                .unwrap()
+        };
+        assert_eq!(order("Order rye").role, PromptRole::Quote);
+        assert!(order("Order rye").evidence.is_none());
+        assert!(order("Order rye").label.as_ref().unwrap().0.has_caveat());
+        assert_eq!(order("Order oat").role, PromptRole::DirectCommand);
 
         // A plain queue can still hold the words and label of an earlier press.
         request.task = None;
@@ -3241,6 +3279,13 @@ mod stock_tests {
         assert_eq!(narrow(&profile, Some(&Label::default())), Label::default());
         assert_eq!(output_bound(&Label::default(), &profile), profile);
         assert!(output_bound(&Label::default(), &Label::default()).is_public());
+
+        let risk = vec![Atom::caveat(commonfabric_core_kernel::PROMPT_RISK, [42; 32]).unwrap()];
+        profile.0.confidentiality.push(risk.clone());
+        assert_eq!(narrow(&profile, Some(&declared)), expected);
+        declared.0.confidentiality.push(risk.clone());
+        expected.0.confidentiality.push(risk);
+        assert_eq!(narrow(&profile, Some(&declared)), expected);
     }
 
     fn queue(profiles: serde_json::Value) -> std::result::Result<Queue, serde_json::Error> {

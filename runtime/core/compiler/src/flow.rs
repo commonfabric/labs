@@ -251,6 +251,10 @@ fn lower_bound(policy: &PolicyDef, public_destination: bool) -> Option<kernel::L
     for clause in &policy.confidentiality.clauses {
         let mut alternatives = vec![];
         for atom in &clause.alternatives {
+            if let Some((kind, source)) = atom.caveat() {
+                alternatives.push(kernel::Atom::caveat(kind, source)?);
+                continue;
+            }
             let name = match atom.parameters.as_slice() {
                 [AtomParameter::Principal { value }] => {
                     std::str::from_utf8(value.index_key()).ok()?.to_owned()

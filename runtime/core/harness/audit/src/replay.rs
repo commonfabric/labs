@@ -193,7 +193,7 @@ impl Records {
             assumed = labels.label_assumed;
             let current = &labels.conversation;
             require(
-                !enforcing(mode) || within(current, &profile.ceiling),
+                !enforcing(mode) || current.0.within_observation(&profile.ceiling.0),
                 "AGENT-26: conversation above ceiling",
             )?;
             if let Some(before) = prior {
@@ -281,7 +281,8 @@ impl Records {
                                     .stated_label
                                     .as_ref()
                                     .is_none_or(|l| within(l, &raw.label))
-                                && (!enforcing(mode) || within(&raw.label, &profile.ceiling)),
+                                && (!enforcing(mode)
+                                    || raw.label.0.within_observation(&profile.ceiling.0)),
                             "AGENT-26: prompt label",
                         )?;
                         if let Some(image) = part.content.as_image() {
@@ -291,6 +292,10 @@ impl Records {
                             || raw.label.clone(),
                             |l| Label(kernel::join_labels(&l.0, &raw.label.0)),
                         ));
+                        require(
+                            part.role == PromptRole::Quote || !raw.label.0.has_caveat(),
+                            "AUD-22: caveated prompt outside a quote",
+                        )?;
                         require(
                             part.role != PromptRole::DirectCommand || raw.evidence.is_some(),
                             "AUD-22: command without evidence",
@@ -305,6 +310,8 @@ impl Records {
                             require(
                                 raw.stated_role == part.role
                                     && influence.role == part.role.into()
+                                    && (part.role == PromptRole::Quote
+                                        || !binding.label.0.has_caveat())
                                     && [
                                         &binding.source,
                                         &influence.kernel_name,
@@ -786,7 +793,13 @@ impl Records {
                         "AGENT-26: substituted ceiling",
                     )?;
                 }
-                compared(d, LabelRole::Value).is_some_and(|value| within(value, ceiling))
+                compared(d, LabelRole::Value).is_some_and(|value| match d.subject {
+                    Subject::Call(_)
+                    | Subject::OutcomePart { .. }
+                    | Subject::Prompt
+                    | Subject::PromptPart(_) => value.0.within_observation(&ceiling.0),
+                    _ => within(value, ceiling),
+                })
             }
         };
         let expected = if allowed {

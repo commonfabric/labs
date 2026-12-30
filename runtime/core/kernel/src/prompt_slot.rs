@@ -57,6 +57,7 @@ pub fn verify_prompt_slot_bound(
     let slot = &presented.influence;
     let valid = |s: &str| !s.trim().is_empty() && !s.contains(char::is_control);
     capture == Some(presented)
+        && (!presented.label.has_caveat() || required_role == PromptSlotRole::Quote)
         && slot.role == required_role
         && valid(&presented.source)
         && valid(&slot.kernel_name)
@@ -129,6 +130,21 @@ mod tests {
             }
             assert!(!check(role, &Label::default(), "ada"));
             assert!(!check(role, &record.label, "bea"));
+        }
+    }
+
+    #[test]
+    fn a_matching_command_capture_cannot_authorize_caveated_text() {
+        for role in [DirectCommand, Context, Quote] {
+            let mut record = bound(role);
+            record.label.confidentiality.push(vec![Atom::Caveat {
+                kind: crate::PROMPT_RISK.into(),
+                source: [42; 32],
+            }]);
+            assert_eq!(
+                verify_prompt_slot_bound(&record, Some(&record), role, &record.label, &[]),
+                role == Quote
+            );
         }
     }
 

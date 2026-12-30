@@ -42,9 +42,9 @@ impl ExchangeUnit {
         lower_ceiling: Confidentiality,
         release_condition: Confidentiality,
     ) -> Result<Self, KernelFault> {
-        validate_expiry_clauses(&default_ceiling)?;
-        validate_expiry_clauses(&lower_ceiling)?;
-        validate_expiry_clauses(&release_condition)?;
+        validate_clauses(&default_ceiling)?;
+        validate_clauses(&lower_ceiling)?;
+        validate_clauses(&release_condition)?;
         Ok(Self::canonicalize(
             default_ceiling,
             lower_ceiling,
@@ -136,7 +136,7 @@ pub struct FactoredLabel {
 impl FactoredLabel {
     /// Validates and canonicalizes the plain part and keeps exchange units intact.
     pub fn new(plain: Label, exchange_units: Vec<ExchangeUnit>) -> Result<Self, KernelFault> {
-        validate_expiry_clauses(&plain.confidentiality)?;
+        validate_clauses(&plain.confidentiality)?;
         Ok(Self::canonicalize(plain, exchange_units))
     }
 
@@ -262,12 +262,15 @@ impl FactoredLabel {
         )
     }
 
-    pub(crate) fn allows(&self, principal: &Principal<'_>) -> bool {
-        can_access(principal, &self.plain)
-            && self
-                .exchange_units
-                .iter()
-                .all(|unit| unit.allows(principal))
+    pub(crate) fn allows(&self, principal: &Principal<'_>, labeled_delivery: bool) -> bool {
+        (if labeled_delivery {
+            self.plain.allows_delivery(principal)
+        } else {
+            can_access(principal, &self.plain)
+        }) && self
+            .exchange_units
+            .iter()
+            .all(|unit| unit.allows(principal))
     }
 
     pub(crate) fn has_module_policy(&self) -> bool {
@@ -358,8 +361,17 @@ impl TryFrom<Label> for FactoredLabel {
     }
 }
 
-/// Requires expiry to be a separate conjunct as specified by §3.1.8.
-fn validate_expiry_clauses(clauses: &[Clause]) -> Result<(), KernelFault> {
+/// Expiry and caveats are separate conjuncts (§3.1.8).
+pub fn validate_clauses(clauses: &[Clause]) -> Result<(), KernelFault> {
+    for clause in clauses {
+        for atom in clause {
+            if let Atom::Caveat { kind, .. } = atom
+                && (clause.len() != 1 || !crate::caveat::canonical(kind))
+            {
+                return Err(KernelFault::InvalidCaveatClause);
+            }
+        }
+    }
     if clauses.iter().any(|clause| {
         clause.len() > 1 && clause.iter().any(|atom| matches!(atom, Atom::Expires(_)))
     }) {

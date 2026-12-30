@@ -248,6 +248,13 @@ impl Engine {
                 proposal = Some(args);
             }
             None
+        } else if matches!(
+            name,
+            "fabric_save" | "fabric_instantiate" | "fabric_name" | "fabric_bind" | "fabric_remove"
+        ) && !read.0.fits_unlabeled_action()
+        {
+            // These operations carry the verified reader bound alone.
+            return Ok(Some(failed(Class::label(), false, &read)));
         } else if name == "fabric_save" {
             let base = space(&self.target)?;
             self.aim_at(call, name, id).await?;

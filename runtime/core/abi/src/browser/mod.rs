@@ -828,7 +828,7 @@ fn guest_write(bytes: &[u8]) -> Result<Writer> {
     fn label(read: &mut Reader) -> Result<Label> {
         let label: Label = decode_binary(read)?;
         for clause in &label.confidentiality {
-            if !matches!(clause.as_slice(), [Atom::Expires(_)])
+            if !matches!(clause.as_slice(), [Atom::Expires(_) | Atom::Caveat { .. }])
                 && (clause.is_empty()
                     || !clause
                         .iter()
