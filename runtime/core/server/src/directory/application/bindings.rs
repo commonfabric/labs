@@ -1878,9 +1878,9 @@ impl Browser {
                 .first_views(&first, &[], classes, paint, image.clone())
                 .ok()?;
             let encoded = checked.encode_with(|checked| {
-                commonfabric_core_abi::encode_first_for(checked, &|label| {
-                    peer.verified.redact(label.clone())
-                })
+                peer.verified
+                    .views
+                    .first(checked, &|label| peer.verified.redact(label.clone()))
             })?;
             let ServerMessage::First(first) = ServerMessage::decode(&encoded).ok()? else {
                 return None;
@@ -1937,9 +1937,10 @@ fn encode_delta(
 ) -> Option<Vec<u8>> {
     let releases = [(sub, release)].into();
     let checked = CheckedFrame::check_views(frame, classes, recipient, &releases, changes).ok()?;
-    let bytes = commonfabric_core_abi::encode_frame_for(&checked, &|label| {
-        peer.verified.redact(label.clone())
-    })?;
+    let bytes = peer
+        .verified
+        .views
+        .frame(&checked, &|label| peer.verified.redact(label.clone()))?;
     let ServerMessage::Frame(mut frame) = ServerMessage::decode(&bytes).ok()? else {
         return None;
     };
@@ -2018,6 +2019,7 @@ pub(in crate::directory) fn append_delta(
 /// Keeps the row bindings together and the mount ranges aligned with
 /// their browser deltas when one commit reaches both kinds of subscription.
 pub(in crate::directory) fn combine_deliveries(
+    encoding: commonfabric_core_abi::ViewEncoding,
     batch: &mut crate::protocol::FrameMessage,
     engine: Option<crate::queue::FrameDelivery>,
     mut rows: crate::queue::FrameDelivery,
@@ -2041,7 +2043,7 @@ pub(in crate::directory) fn combine_deliveries(
         let tables = [Some(directory), engine_policies.as_deref()];
         let tables = tables.into_iter().flatten().filter(|t| !t.is_empty());
         let (identifiers, ranges) =
-            commonfabric_core_abi::join_frame_identifiers(&tables.collect::<Vec<_>>(), &bindings)?;
+            encoding.join_frame_identifiers(&tables.collect::<Vec<_>>(), &bindings)?;
         batch.dictionaries.identifiers = identifiers;
         let table = &batch.dictionaries.identifiers;
         let range = |delta: &crate::protocol::SubscriptionDelta| {
@@ -4166,7 +4168,14 @@ export const Links=pattern((s:PatternState<State>)=>({
             replies: vec![],
         };
         let mut policies = Vec::from_iter([Default::default()]);
-        combine_deliveries(&mut batch, Some(engine), row, &mut policies).unwrap();
+        combine_deliveries(
+            Default::default(),
+            &mut batch,
+            Some(engine),
+            row,
+            &mut policies,
+        )
+        .unwrap();
         let [none, own, rows] = &policies[..] else {
             panic!("{policies:?}")
         };

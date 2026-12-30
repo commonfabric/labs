@@ -7020,8 +7020,14 @@ impl Live {
                 });
                 subscriber.refresh_presence(self.core.space_id(), &peer);
                 batch.replies.extend(outcome.into_iter().flatten());
-                if super::application::combine_deliveries(&mut batch, delivery, rows, &mut policies)
-                    .is_none()
+                if super::application::combine_deliveries(
+                    peer.verified.views,
+                    &mut batch,
+                    delivery,
+                    rows,
+                    &mut policies,
+                )
+                .is_none()
                 {
                     peer.closed.cancel();
                     return false;

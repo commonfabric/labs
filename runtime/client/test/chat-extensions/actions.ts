@@ -2,13 +2,11 @@
 import {
   encodeMessage,
   type FirstMessage,
-  FrameReader,
   FrameWriter,
   type ResultValue,
   spaceArguments,
 } from "../../src/protocol/mod.ts";
-import { readValue } from "../../src/protocol/outcome.ts";
-import { skipPredictionRow } from "../../src/protocol/rows.ts";
+import { projectionEdits } from "../../src/protocol/rows.ts";
 import type { RenderEvent } from "../../src/render/mod.ts";
 import type { RowDriver } from "../../src/driver/mod.ts";
 
@@ -64,18 +62,7 @@ export async function coldPaint(first: FirstMessage, wasm: WebAssembly.Module) {
 
 /** Reads the visible edits after any rows supplied for prediction. */
 export function visible(bytes: Uint8Array<ArrayBuffer>) {
-  const r = new FrameReader(bytes, "payload");
-  r.list(() => skipPredictionRow(r));
   const text: string[] = [], rows: string[] = [], refs: string[] = [];
-  let count = 0;
-  function label() {
-    const id = r.u32();
-    if (id > count) throw new Error("Missing label");
-    if (id === count) {
-      r.blob();
-      count++;
-    }
-  }
   function collect(v: ResultValue) {
     if (v.kind === "text") text.push(v.value);
     if (v.kind === "ref") refs.push(v.value);
@@ -84,32 +71,16 @@ export function visible(bytes: Uint8Array<ArrayBuffer>) {
       for (const item of v.items) if (item) collect(item);
     }
   }
-  r.list(() => {
-    r.u32();
-    r.u32();
-    r.list(() => {
-      const tag = r.u8();
-      if (tag === 3) return label();
-      const id = r.bytes(32).toHex();
-      if (tag === 1 || tag === 4) r.u32();
-      if (tag === 1) return;
-      if (tag !== 2 && tag !== 4) throw new Error("Unexpected initial edit");
-      rows.push(id);
-      if (r.bool()) label();
-      r.list(() => {
-        r.u32();
-        if (!r.bool()) return;
-        r.u8();
-        if (r.bool()) collect(readValue(r));
-        r.list(label);
-        r.list(() => {
-          refs.push(r.bytes(32).toHex());
-          r.u32();
-        });
-      });
-    });
-  });
-  r.end();
+  for (const window of projectionEdits(bytes, false, "review")) {
+    for (const edit of window.edits) {
+      if (edit.kind !== "update") continue;
+      rows.push(edit.id);
+      for (const column of edit.fields.values()) {
+        if (column?.value) collect(column.value);
+        for (const row of column?.references ?? []) refs.push(row.toHex());
+      }
+    }
+  }
   return { text, rows, refs };
 }
 

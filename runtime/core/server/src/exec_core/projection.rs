@@ -1954,11 +1954,12 @@ impl ExecSpaceCore {
                 projections,
             )
         }))?;
-        let bytes = commonfabric_core_abi::encode_frame_for(
-            &delivery,
-            &BrowserBindings::delivery_labels(&host.roots, &host.assets, peer, reader)?,
-        )
-        .ok_or("Invalid resume frame")?;
+        let bytes = view_encoding(&host.roots, peer)
+            .frame(
+                &delivery,
+                &BrowserBindings::delivery_labels(&host.roots, &host.assets, peer, reader)?,
+            )
+            .ok_or("Invalid resume frame")?;
         let ServerMessage::Frame(frame) = ServerMessage::decode(&bytes)? else {
             return Err("Expected resume frame".into());
         };

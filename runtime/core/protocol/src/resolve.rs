@@ -521,6 +521,7 @@ impl Identifiers {
     }
 
     fn views(&mut self, r: &mut Reader<'_>) -> Result<()> {
+        use crate::payload::{PLACED_UPDATE, SINGLE_LABEL, TEXT, WRAPPED_TEXT};
         let mut classes = 0;
         let mut label = |r: &mut Reader<'_>| -> Result<()> {
             let i = r.u32()?;
@@ -535,21 +536,28 @@ impl Identifiers {
         };
         for _ in 0..r.count(65536, 12)? {
             r.take(8)?;
+            let mut placed = None;
             for _ in 0..r.count(65536, 1)? {
                 let tag = r.byte()?;
+                let previous = placed.take();
                 if tag == 3 {
                     label(r)?;
                     continue;
                 }
-                let id = r.fixed()?;
+                let id = if tag == PLACED_UPDATE {
+                    previous.ok_or(Error::Encoding)?
+                } else {
+                    r.fixed()?
+                };
                 match tag {
                     0 => continue,
                     1 => {
                         r.u32()?;
                         self.0.push(id);
+                        placed = Some(id);
                         continue;
                     }
-                    2 | 4 => self.0.push(id),
+                    2 | 4 | PLACED_UPDATE => self.0.push(id),
                     _ => return Err(Error::Encoding),
                 }
                 if tag == 4 {
@@ -560,10 +568,21 @@ impl Identifiers {
                 }
                 for _ in 0..r.count(65536, 5)? {
                     r.u32()?;
-                    if r.byte()? == 0 {
-                        continue;
+                    match r.byte()? {
+                        0 => continue,
+                        1 => self.field(r)?,
+                        SINGLE_LABEL => {
+                            self.field(r)?;
+                            label(r)?;
+                            continue;
+                        }
+                        TEXT | WRAPPED_TEXT => {
+                            skip_blob(r)?;
+                            label(r)?;
+                            continue;
+                        }
+                        _ => return Err(Error::Encoding),
                     }
-                    self.field(r)?;
                     for _ in 0..r.count(65536, 4)? {
                         label(r)?;
                     }
