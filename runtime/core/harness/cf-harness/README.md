@@ -703,11 +703,11 @@ and GitHub limits how many one address may send in an hour.
 A skill that sets `disable-model-invocation: true` in `SKILL.md` can be
 acquired. It stays out of `list_skills`. To use it, send a direct command
 consisting of its name after a slash, such as `/starter` or
-`/baker/skills/bread`. Only that turn can read the skill or call its host
-scripts through the skills provider. The setting governs invocation through
-these tools. The sandbox can still read the files on its mounts. A missing skill
-returns `not-found`. A skill with `user-invocable: false` allows model selection
-alone.
+`/baker/skills/bread`. The skills provider allows reads only on that turn. For a
+local skill, the same command is required for an approved host script. An
+acquired skill can run scripts only inside the sandbox. The setting does not
+change which files the sandbox can read on its mounts. A missing skill returns
+`not-found`. A skill with `user-invocable: false` allows model selection alone.
 
 A skill's text is a stranger's. It reaches the model as quoted material with the
 label of its address, and it adds no tool. `run_skill_script`, which runs

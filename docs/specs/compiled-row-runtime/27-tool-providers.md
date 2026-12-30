@@ -362,7 +362,8 @@ tools. It is a mediator for what a process in the container read.
   stays out of the catalog. To use it, the person gives a direct command
   consisting of `/` followed by its name, including the owner and repository
   for an acquired skill. The skills provider matches that command in the
-  current turn on each resource read or script call. A missing skill gives
+  current turn on each resource read and each approved local script call.
+  Acquired scripts run only inside the sandbox. A missing skill gives
   `not-found`.
 - **TOOL-50.** Searching and acquiring are a provider entry of their own,
   labeled by origin and with a destination, and reading is another. A

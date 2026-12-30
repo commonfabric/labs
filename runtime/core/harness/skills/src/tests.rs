@@ -1124,3 +1124,43 @@ async fn t_tool_18_a_resource_names_its_file_and_whether_all_of_it_is_shown() {
         assert_eq!(outcome.sources, [read], "{path} at {max} bytes");
     }
 }
+
+#[tokio::test]
+async fn a_child_needs_its_own_command_to_read_an_explicit_skill() {
+    let registry = Registry::start().await;
+    let note = NOTE.replace(
+        "description: Bake bread",
+        "description: Bake bread\ndisable-model-invocation: true",
+    );
+    registry.repository(&[("bread/SKILL.md", note.as_bytes())]);
+    let place = Place::new();
+    let finder = place.open(&registry.entry(), "one", None).await;
+    let id = "baker/skills/bread";
+    let kept = called(&finder, "acquire_skill", json!({"id":id})).await;
+    assert_eq!(kept["view"]["fields"]["disable-model-invocation"], true);
+    let child = place.open(&place.reader(), "two", Some("one")).await;
+    let listed = called(&child, "list_skills", json!({})).await;
+    assert_eq!(
+        listed["view"]["fields"]["skills"].as_array().unwrap().len(),
+        1
+    );
+    let read = called(
+        &child,
+        "read_skill_resource",
+        json!({"skill":id,"path":"SKILL.md"}),
+    )
+    .await;
+    assert_eq!(read["disposition"]["class"], "not-found");
+}
+
+#[tokio::test]
+async fn a_missing_directory_in_a_large_repository_reports_not_found() {
+    let registry = Registry::start().await;
+    registry.repository(&[]);
+    registry.tree(
+        (0..65)
+            .map(|n| blob(&format!("other{n}/SKILL.md"), NOTE.as_bytes()))
+            .collect(),
+    );
+    assert_eq!(registry.refused("bread").await, "not-found");
+}
