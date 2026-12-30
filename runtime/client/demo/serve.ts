@@ -541,6 +541,11 @@ export async function provision(
       const settings = JSON.parse(
         await Deno.readTextFile(join(route.dir, "demo.json")),
       );
+      if (settings.source) {
+        settings.source.lock = await Deno.readTextFile(
+          join(route.dir, "instance.lock"),
+        );
+      }
       for (const row of settings.bootstrap?.rows ?? []) {
         if (typeof row.subject === "number") row.subject = viewers[row.subject];
       }
@@ -562,6 +567,9 @@ export async function provision(
         );
       }
     }
+    // Linked plans install with their root while the server is stopped.
+    const saves = (item: typeof installs[number]) =>
+      item.source && item.plans.length === 1;
     const load = async (seedRows: boolean) => {
       for (const [i, item] of installs.entries()) {
         const db = spaceDatabase(data, ids[i]);
@@ -569,7 +577,10 @@ export async function provision(
         const job = new Deno.Command(loader.fixture, {
           // Seed rows belong to the first installation. An online instantiate
           // would persist an empty descriptor before the fixture can supply them.
-          args: !seedRows && item.bootstrap?.rows?.length ? ["--import"] : [],
+          args: !seedRows &&
+              (item.bootstrap?.rows?.length || item.source && !saves(item))
+            ? ["--import"]
+            : [],
           stdin: "piped",
           stdout: "piped",
           stderr: "inherit",
@@ -583,7 +594,8 @@ export async function provision(
               item.libraries ?? [],
               item.owner === undefined ? viewers : [viewers[item.owner]],
               seedRows ? item.bootstrap : null,
-              !!item.source,
+              !!saves(item),
+              item.source ?? null,
             ]),
           ),
         );
@@ -608,8 +620,8 @@ export async function provision(
           ids[i],
         );
         try {
-          if (item.source) {
-            const { entry, modules, hash } = item.source;
+          if (saves(item)) {
+            const { entry, modules, hash, lock } = item.source;
             const encoder = new TextEncoder();
             const { result } = await driver.save(
               {
@@ -619,7 +631,7 @@ export async function provision(
                     [name, text],
                   ) => [name, encoder.encode(text)]),
                 ),
-                lock: await Deno.readFile(join(routes[i].dir, "instance.lock")),
+                lock: encoder.encode(lock),
               },
               "check",
               hash,

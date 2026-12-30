@@ -1109,17 +1109,7 @@ fn application_fields(plan: &ExecutablePlan, id: ViewId) -> PlanSet<FieldId> {
                             fields.insert(*field);
                         }
                         Binding::Compute { function } => {
-                            for instruction in
-                                &plan.functions[function.0 as usize].body.instructions
-                            {
-                                if let Operation::RowGet {
-                                    row: ValueId(0),
-                                    field,
-                                } = instruction.operation
-                                {
-                                    fields.insert(field);
-                                }
-                            }
+                            row_fields(plan, *function, &mut fields);
                         }
                         _ => {}
                     }
@@ -2251,12 +2241,186 @@ pub(super) fn overlay(
             }
         }
         if !drafts.copies.is_empty() {
+            let regions = regions_of(plan, *id);
+            let missing = if regions.is_empty() {
+                PlanSet::new()
+            } else {
+                drafts.computed(body, root)
+            };
             for row in output.iter_mut().flat_map(|o| &mut o.rows) {
+                let delivered = (!missing.is_empty()).then(|| row.record.clone());
                 replace(&drafts, body, root, &mut row.record, labels)?;
+                if let Some(delivered) = delivered {
+                    keep_regions(plan, &regions, &missing, &delivered, &mut row.record);
+                }
             }
         }
     }
     Ok(())
+}
+
+/// The regions in the templates that draw the rows of one query.
+fn regions_of(plan: &ExecutablePlan, query: QueryId) -> Vec<(FieldId, &TemplateNode)> {
+    let drawn = |t: &&PlanTemplate| plan.views[&t.view].query == query;
+    let templates = plan.templates.values().filter(drawn);
+    templates
+        .flat_map(|t| regions_and_lists(&t.root).map(move |node| (t, node)))
+        .filter_map(|(t, node)| match node {
+            TemplateNode::Region { selector, .. } => Some((t.holes[selector].field, node)),
+            _ => None,
+        })
+        .collect()
+}
+
+/// The server computes only the arm that it selects, and the columns of the
+/// other arm hold blank values. A region keeps its delivered arm until the
+/// server has computed what the arm of the tab's own value needs.
+fn keep_regions(
+    plan: &ExecutablePlan,
+    regions: &[(FieldId, &TemplateNode)],
+    missing: &PlanSet<FieldId>,
+    delivered: &Datum,
+    shown: &mut Datum,
+) {
+    let (Value::Record(before), Value::Record(after)) =
+        (&*delivered.value, Rc::make_mut(&mut shown.value))
+    else {
+        return;
+    };
+    let mut kept = Vec::new();
+    for &(field, region) in regions {
+        let old = before.get(&field.0);
+        let arm = selected_arm(region, after.get(&field.0));
+        if arm != selected_arm(region, old)
+            && arm.is_some_and(|arm| needs_any(plan, arm, missing, after))
+            && let Some(old) = old
+        {
+            kept.push((field.0, old.clone()));
+        }
+    }
+    for (field, old) in kept {
+        after.insert(field, old);
+    }
+}
+
+fn selected_arm(region: &TemplateNode, value: Option<&Datum>) -> Option<TemplateId> {
+    let TemplateNode::Region { arms, default, .. } = region else {
+        return None;
+    };
+    value.map_or(*default, |value| render::selected(value, arms, *default))
+}
+
+/// Whether a template, with the arms that its regions select, uses one of
+/// `columns`.
+fn needs_any(
+    plan: &ExecutablePlan,
+    template: TemplateId,
+    columns: &PlanSet<FieldId>,
+    values: &PlanTable<u32, Datum>,
+) -> bool {
+    let mut pending = vec![template];
+    let mut seen = PlanSet::new();
+    while let Some(id) = pending.pop() {
+        if !seen.insert(id) {
+            continue;
+        }
+        let template = &plan.templates[&id];
+        if template.holes.values().any(|h| columns.contains(&h.field))
+            || captured_fields(plan, &template.root)
+                .iter()
+                .any(|field| columns.contains(field))
+        {
+            return true;
+        }
+        for node in regions_and_lists(&template.root) {
+            if let TemplateNode::Region { selector, .. } = node {
+                let field = template.holes[selector].field;
+                pending.extend(selected_arm(node, values.get(&field.0)));
+            }
+        }
+    }
+    false
+}
+
+/// The columns that the events and the nested patterns of a template take.
+fn captured_fields(plan: &ExecutablePlan, root: &TemplateNode) -> PlanSet<FieldId> {
+    fn bound(plan: &ExecutablePlan, binding: &Binding, fields: &mut PlanSet<FieldId>) {
+        match binding {
+            Binding::Column { field } | Binding::FieldRef { row: field, .. } => {
+                fields.insert(*field);
+            }
+            Binding::Compute { function } => row_fields(plan, *function, fields),
+            Binding::Query { captured, .. }
+            | Binding::Verb {
+                state: captured, ..
+            } => captured.values().for_each(|b| bound(plan, b, fields)),
+            _ => {}
+        }
+    }
+    let mut fields = PlanSet::new();
+    let mut pending = vec![root];
+    while let Some(node) = pending.pop() {
+        let events = match node {
+            TemplateNode::Element {
+                events, children, ..
+            }
+            | TemplateNode::Component {
+                events, children, ..
+            } => {
+                pending.extend(children);
+                events
+            }
+            TemplateNode::Guest { events, .. } => events,
+            TemplateNode::Fragment { children } => {
+                pending.extend(children);
+                continue;
+            }
+            TemplateNode::Application { sub_plan, bindings } => {
+                let defaults = plan.sub_plans[sub_plan].bindings.values();
+                for binding in defaults.chain(bindings.values()) {
+                    bound(plan, binding, &mut fields);
+                }
+                continue;
+            }
+            _ => continue,
+        };
+        for event in events.values() {
+            if let EventBindingTarget::VerbRef { reference }
+            | EventBindingTarget::FieldRef { reference } = &event.target
+            {
+                bound(plan, reference, &mut fields);
+            }
+            let lookups = event.lookups.iter().flat_map(|l| l.parameters.values());
+            for argument in event.arguments.values().chain(lookups) {
+                match argument {
+                    EventArgument::Column { field }
+                    | EventArgument::GuestRow {
+                        collection: field, ..
+                    } => {
+                        fields.insert(*field);
+                    }
+                    EventArgument::Compute { function } => {
+                        row_fields(plan, *function, &mut fields);
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    fields
+}
+
+/// Adds the columns that a function reads from the row that it gets first.
+fn row_fields(plan: &ExecutablePlan, function: FunctionId, fields: &mut PlanSet<FieldId>) {
+    for instruction in &plan.functions[function.0 as usize].body.instructions {
+        if let Operation::RowGet {
+            row: ValueId(0),
+            field,
+        } = instruction.operation
+        {
+            fields.insert(field);
+        }
+    }
 }
 
 /// The session inputs a projection copies, by the parameter that holds each.
@@ -2266,6 +2430,53 @@ struct Drafts<'a> {
     /// Where another function made each value that the rows share. Its
     /// parameters are the leading parameters of the row's function.
     shared: PlanMap<ValueId, (&'a Block, ValueId)>,
+}
+
+impl Drafts<'_> {
+    /// The columns of a projection that it computes from the tab's own values,
+    /// and does not merely copy.
+    fn computed(&self, body: &Block, root: ValueId) -> PlanSet<FieldId> {
+        let Some((_, Operation::RecordNew { fields })) = producer(body, root) else {
+            return PlanSet::new();
+        };
+        let copies = self.copies.keys().copied().collect::<PlanSet<_>>();
+        let mut given = copies.clone();
+        if let Some(&(shared, _)) = self.shared.values().next() {
+            let used = dependents(shared, copies.clone());
+            let uses = self.shared.iter().filter(|(_, (_, v))| used.contains(v));
+            given.extend(uses.map(|(&slot, _)| slot));
+        }
+        let used = dependents(body, given);
+        let copied = |slot: ValueId| {
+            let made = self.shared.get(&slot).map(|&(_, value)| value);
+            copies.contains(&made.unwrap_or(slot))
+        };
+        fields
+            .iter()
+            .filter(|entry| used.contains(&entry.value) && !copied(entry.value))
+            .map(|entry| FieldId(entry.field))
+            .collect()
+    }
+}
+
+/// Adds to `slots` every value of a block that one of them can decide.
+fn dependents(body: &Block, mut slots: PlanSet<ValueId>) -> PlanSet<ValueId> {
+    let mut next = body.parameters.len() as u32;
+    // A statement can leave its result in a local variable.
+    let mut stated = false;
+    for instruction in &body.instructions {
+        let mut used = stated && matches!(instruction.operation, Operation::LocalGet { .. });
+        (instruction.operation.clone()).visit_operands(|slot| used |= slots.contains(slot));
+        if instruction.result.is_some() {
+            if used {
+                slots.insert(ValueId(next));
+            }
+            next += 1;
+        } else {
+            stated |= used;
+        }
+    }
+    slots
 }
 
 fn replace(

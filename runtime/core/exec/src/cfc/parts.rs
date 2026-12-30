@@ -198,6 +198,25 @@ impl PartPolicies {
         super::join(labels, floor, get(field.floor)?).ok()
     }
 
+    /// The declared labels of the fields that a person or a tab has in this part.
+    /// A text control compares its text with the label of the field that it edits.
+    /// A field whose policy does not resolve has no entry.
+    pub fn editor_labels(
+        &self,
+        part: &ir::ExecutablePlan,
+        labels: &mut LabelDictionary,
+    ) -> Versioned<ir::PlanTable<(ir::RelationId, ir::FieldId), TimedLabel>> {
+        let mut declared = ir::PlanTable::new();
+        let own = |(_, def): &(_, &ir::RelationDef)| def.scope != ir::Scope::PerSpace;
+        for (&relation, def) in part.relations.iter().filter(own) {
+            for &field in def.fields.keys() {
+                let label = self.field_label(part, &ir::FieldUse { relation, field }, labels);
+                declared.extend(label.map(|label| ((relation, field), label)));
+            }
+        }
+        declared.into_iter().collect()
+    }
+
     /// Gives these policies to the world in which the part runs.
     pub fn enter(&self, world: &mut World) {
         world.policies = self.ceilings.clone();
@@ -347,8 +366,25 @@ mod tests {
         }
     }
 
-    #[test]
-    fn a_part_has_no_ceiling_for_a_policy_whose_floor_does_not_resolve() {
+    fn viewer(labels: &LabelDictionary) -> Session {
+        let user = [Atom::User("viewer".into())];
+        Session::authenticated(
+            "viewer".into(),
+            labels.public(),
+            Clearance::new(
+                &make_principal(0, &user),
+                &[],
+                MemoPosition::default(),
+                None,
+            ),
+            Vec::new(),
+            Vec::new(),
+            0,
+        )
+    }
+
+    /// A part with three policies. The floor of the last one does not resolve.
+    fn part() -> ir::ExecutablePlan {
         let required = |kind| IntegrityExpr::Atom {
             atom: PolicyAtom {
                 kind,
@@ -377,25 +413,48 @@ mod tests {
                 authorized_writers: None,
             }))
             .collect();
+        part
+    }
+
+    #[test]
+    fn a_part_has_no_ceiling_for_a_policy_whose_floor_does_not_resolve() {
+        let part = part();
         let mut labels = LabelDictionary::new();
-        let user = [Atom::User("viewer".into())];
-        let session = Session::authenticated(
-            "viewer".into(),
-            labels.public(),
-            Clearance::new(
-                &make_principal(0, &user),
-                &[],
-                MemoPosition::default(),
-                None,
-            ),
-            Vec::new(),
-            Vec::new(),
-            0,
-        );
+        let session = viewer(&labels);
         let own = PartPolicies::new(&part, &session, Some([7; 32]), &mut labels);
         let mut world = World::default();
         own.enter(&mut world);
         assert!(world.policies.keys().eq([&PolicyId(0), &PolicyId(1)]));
         assert!(world.integrity.keys().eq([&PolicyId(1)]));
+    }
+
+    #[test]
+    fn a_part_labels_the_fields_of_a_person_or_tab_whose_policy_resolves() {
+        let mut labels = LabelDictionary::new();
+        let session = viewer(&labels);
+        for (scope, floor, labeled) in [
+            (ir::Scope::PerUser, None, true),
+            (ir::Scope::PerUser, Some(PolicyId(1)), true),
+            (ir::Scope::PerSession, Some(PolicyId(1)), true),
+            (ir::Scope::PerUser, Some(PolicyId(2)), false),
+            (ir::Scope::PerSpace, None, false),
+        ] {
+            let mut part = part();
+            let (&relation, def) = part.relations.iter_mut().next().unwrap();
+            def.scope = scope;
+            def.policies.declared_floor = None;
+            let (&field, column) = def.fields.iter_mut().next().unwrap();
+            column.floor = floor;
+            let own = PartPolicies::new(&part, &session, Some([7; 32]), &mut labels);
+            let binding = ir::FieldUse { relation, field };
+            let declared = own.field_label(&part, &binding, &mut labels);
+            let given = own.editor_labels(&part, &mut labels);
+            assert_eq!(
+                given.get(&(relation, field)),
+                declared.as_ref().filter(|_| labeled),
+                "{scope:?} {floor:?}"
+            );
+            assert_eq!(given.contains_key(&(relation, field)), labeled);
+        }
     }
 }

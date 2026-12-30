@@ -278,9 +278,11 @@ export async function build(
     JSON.stringify(
       {
         lineage: lock.lineage,
-        source: plans.length === 1
-          ? { ...bundleSource, hash: plans[0].hash }
-          : undefined,
+        source: {
+          ...bundleSource,
+          export: plans[0].name,
+          hash: plans[0].hash,
+        },
         // Imports share the root lineage and install with the root plan.
         plans: plans.map(({ file }) => resolve(output, file)),
         libraries: [],
