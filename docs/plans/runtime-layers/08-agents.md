@@ -51,20 +51,23 @@ read limit is part of the `Clearance`, so the kernel applies it wherever it
 decides about a value. `admits_space` (`server/src/session/chain.rs`) applies it
 to data without a label. At admission, `Verified::read` also checks the scope of
 the profile or of the grant with `admits_label` or `admits_read_label`.
-The other tests ask for the kind of session:
+A session can open a page, read source and use controls within this access.
+A client calls a verb with `Authority::Export`. Without that mark the server
+uses the mount to distinguish a control from a verb with the same number.
+A list of verbs covers a control only through its own handler's export.
+An edit of shared text records the delegate on the submitted changes.
+
+The remaining tests ask for the kind of session:
 
 | Where | What an agent, or any narrowed session, is refused | Target |
 | --- | --- | --- |
-| `directory/routing.rs`: `prepare_view`, the tests beside `Editor`, `FetchSource` and `DesignateRoot`; `directory/create.rs`: `bootstrap`; `server/src/files/access.rs`: `plan_file` | Pages, shared text editing, pattern source, choosing a root, files of a plan | Goes: role and verbs |
-| `application/subscription.rs`: the test of `peer.engine`; `application/event.rs`: `authorize_mount`, `replay`; `directory/engine.rs`: `invocation` | A page with a template, and events from it | Goes: role and verbs |
-| `application/{mod,inputs,bindings}.rs`, `event/issues.rs`, `exec_core/roots.rs` | Composed instances, links in a template; an optional wish for the person's home is empty, as if nothing existed | Goes. A wish says `scope` if the space is not covered |
 | `event/calls.rs`: `limited` | A call into another space ends with the agent's connection | Goes: the call keeps its scope (plan 9) |
 | `directory/routing.rs`: the test of `preview` | Preview an invitation | Goes. The invitation, the space and the read limit decide |
 | `kernel/src/trusted/interaction.rs`: `Delivery.acts_for`; `verify_gesture` and `review_pattern` in `directory/gesture.rs`; events with evidence in `routing.rs`; `directory/review.rs`; `exec/src/space_instance/evidence.rs` | A press | **Stays**, as `Delivery.acts_for` alone. The last two go with the second kind of evidence (plan 10) |
 | `Peer::provenance`, `peer_protocol/evidence.rs`, `session/socket.rs`, `follow/`, `store/src/space/delegation.rs`; `acts_for_ms` in `server/src/launch.rs` and `cf/src/space.rs` | Nothing. They record who acted, and limit the lifetime of an agent's delegation | **Stays** |
 | `prepare_setter`, `Group::new`, `Peer::wait_for_tick`, `read_metadata`, `cached` in `routing.rs` | Nothing. A slower path | Compare clearances, not kinds |
 | `write_bound`, `requires_write_bound` in `client/src/session.rs` | A write that cannot take the read limit as its label | Goes with change 5 of plan 3 |
-| `client/src/calls.rs`; `runtime/lib-shell/src/row/device-identity.ts` | A verb that "requires a person"; a shell session with an agent's key | The server decides; the host supplies the chain |
+| `runtime/lib-shell/src/row/device-identity.ts` | A shell session with an agent's key | The host supplies the chain (change 4) |
 
 **A command.** `agent<Result>(request)` lowers to the sink `harness`
 (`compiler/src/lower/issue.rs`). A press gives a command in a field that
@@ -257,26 +260,12 @@ result, for example: "Invited Ben to Family. You wrote: 'Invite Ben to Family'."
 1. **The limit moves into the clearance.** Built (IDENT-17). `Clearance::new`
    and `clearance_at` (`server/src/describe/space.rs`) take the limit as a
    parameter without a default, so whoever builds one has to say it. A page
-   keeps its place for a value above the limit, and shows the rest. Not built:
-   `bounded` still refuses to save a pattern and to read its source, which goes
-   with row 1 of the table in change 2. Another instance that a handler reads is
+   keeps its place for a value above the limit, and shows the rest.
+   Another instance that a handler reads is
    under the limit of its session, although the handler acts with the person's
    access. After change 4 of plan 2, `Space(S)` replaces `admits_space`. Tests
    that are missing: search, a count, `cf` export, a backup, and another server
    (the limit is in the `chain` of plan 9).
-2. **Pages for every session.** _First, on its own:_ `Authority::Export` marks
-   an event that calls a verb, with or without an owning row. The native
-   client signs that mark for `cf` and the harness. Deploy both before the
-   server change. _Then_ remove the two
-   conditions on the session in `invocation`. An event without the mark is
-   classified by the mount test, as a person's is. The rest of `invocation`, and
-   `authorize` in `application/event.rs`, stay. Remove the tests in rows 1 to 3
-   and 11 of the table. Change 3 of plan 11 names the agent as the writer of a
-   row; this change does the same for shared text (`exec_core/editor.rs`).
-   _Tests,_ `server/tests/{ui_windows,engine_verb_routing,source}.rs`: the
-   person, their agent, their agent that only reads, and an agent of somebody
-   outside the space, who gets nothing. A control and a verb with the same
-   number. +550 −450. Depends on 1.
 4. **A browser that belongs to an agent.** `runtime/lib-shell` opens a session
    with a chain that its host supplies, and with the limits of the conversation,
    which it states for every value (plan 3). The browsing provider opens fabric
@@ -288,7 +277,7 @@ result, for example: "Invited Ben to Family. You wrote: 'Invite Ben to Family'."
    statement, with a question in Home, and accepted with one); a private note
    that it types into a shared list stays private unless it states a release. _A
    person notices:_ their agent can use the page they are looking at. +400 −50.
-   Depends on 2, change 5 of plan 3 and labs#10917.
+   Depends on change 5 of plan 3 and labs#10917.
 
 <!-- Changes keep their numbers for references from other plans. -->
 

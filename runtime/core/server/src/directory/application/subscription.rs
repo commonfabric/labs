@@ -268,10 +268,7 @@ impl Subscription {
                 .template
                 .is_some()
         {
-            if options.projection.is_some()
-                || !peer.verified.unrestricted()
-                || peer.session.acts_for
-            {
+            if options.projection.is_some() {
                 return None;
             }
             Some(super::bindings::Browser::new(request, options.once))

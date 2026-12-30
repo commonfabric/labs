@@ -72,6 +72,7 @@ use commonfabric_core_store::{
     sequencer::{EventOverlay, RowKey, SpacePositions},
 };
 use commonfabric_core_verify::VerifiedPlan;
+pub(crate) use event::permits_control;
 pub(super) use event::{ISSUE_SCANS, RuleKey, RuleRetry, Setter};
 use std::{
     cell::RefCell,
@@ -2259,10 +2260,7 @@ impl Execution<'_> {
                 // Keep that dictionary private to this projection.
                 publication = None;
                 let live = self.live?;
-                let peer = peer?;
-                if installed.branch.is_some()
-                    || !root_read && (peer.session.acts_for || !peer.verified.unrestricted())
-                {
+                if installed.branch.is_some() {
                     return None;
                 }
                 let mut reference = reader

@@ -1108,16 +1108,16 @@ impl Live {
             .collect()
     }
 
-    /// Source revisions have no recorded label. A read bound needs a known
-    /// label. A member reads through a visible instance in their own session.
+    /// The space governs an unlabeled revision. A member below owner also
+    /// needs an instance of the revision visible within the session's limit.
     pub(super) fn source_revision(&self, peer: &Peer, hash: PlanHash) -> HostResult<Option<Saved>> {
-        if peer.session.acts_for || peer.verified.bounded() || peer.closed.is_cancelled() {
+        if peer.closed.is_cancelled() {
             return Ok(None);
         }
         let Some(role) = peer.direct_read(self) else {
             return Ok(None);
         };
-        if !role.is_owner() && !peer.verified.unrestricted() {
+        if !role.can_read() {
             return Ok(None);
         }
         Ok(self.core.readable_revision(role, hash, |id| {

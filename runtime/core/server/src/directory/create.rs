@@ -3366,7 +3366,7 @@ impl Shared {
     ) -> Option<serde_json::Value> {
         turn.slot.wake(self, turn.id).ok()?;
         let live = turn.slot.live.as_ref()?;
-        if !peer.read_access(live)?.can_read() || !peer.verified.unrestricted() {
+        if !peer.read_access(live)?.can_read() {
             return None;
         }
         let root = live

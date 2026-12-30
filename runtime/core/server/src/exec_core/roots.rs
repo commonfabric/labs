@@ -276,7 +276,8 @@ impl Homes {
         // Only a directory lookup can establish that this principal has no
         // home yet. A missing snapshot or a refused export stays unavailable.
         if self.heads.get(actor.0).is_none()
-            && verified.is_some_and(|auth| auth.unrestricted() && !auth.has_read_grant())
+            && covered
+            && verified.is_some_and(|auth| auth.owner_metadata() && !auth.has_read_grant())
             && plan.inputs.values().any(|def| optional_home(plan, def))
             && matches!(
                 self.snapshots.read().expect("home snapshots").get(&actor.0),
@@ -337,7 +338,9 @@ impl Homes {
                 ..Default::default()
             };
         }
-        if nothing {
+        if !covered {
+            world.wishes.outside_scope(address);
+        } else if nothing {
             world.wishes.no_root(address);
         } else {
             world.wishes.unread(address);

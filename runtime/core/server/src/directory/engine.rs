@@ -1203,12 +1203,7 @@ pub(super) fn invocation(
     sender: bool,
 ) -> Option<Invocation> {
     let export = Invocation::Export(VerbId(event.handler));
-    if sender
-        || !peer.engine
-        || peer.session.acts_for
-        || !peer.verified.unrestricted()
-        || peer.verified.calls_export(event)
-    {
+    if sender || !peer.engine || peer.verified.calls_export(event) {
         return Some(export);
     }
     let Ok(instance) = event.instance.as_slice().try_into() else {
@@ -1489,6 +1484,18 @@ impl Connecting<'_> {
                 .core
                 .get_mut()
                 .prepare_writer(&mut store, paused.labels_mut(), actor)?;
+            if writing && let Some(proof) = peer.provenance() {
+                let mut classes = crate::exec_core::delegate_labels(actor, proof.delegate).to_vec();
+                if let Some(bound) = peer.verified.write_bound() {
+                    classes.push(crate::exec_core::submission_label(
+                        actor,
+                        proof.delegate,
+                        Some(&bound),
+                    ));
+                    classes.push(bound);
+                }
+                paused.labels_mut().intern_labels(&mut store, &classes)?;
+            }
         }
         let queue = &engine.queue;
         engine.clients.retain(|_, c| {

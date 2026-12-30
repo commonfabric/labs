@@ -229,6 +229,44 @@ pub(super) async fn open_with_features(
     (socket, token)
 }
 
+/// The instrument used by an agent on a browser connection.
+#[allow(dead_code)]
+pub(super) const AGENT: u8 = 59;
+
+/// Delegates to the browser's agent on the test deployment.
+#[allow(dead_code)]
+pub(super) fn delegation(person: u8, scope: commonfabric_core_identity::Scope) -> Vec<u8> {
+    use commonfabric_core_identity::{Delegation, Kind};
+    let start = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+        * 1000;
+    Delegation::issue(
+        &key(person),
+        key(AGENT).did().clone(),
+        Some(key(99).did().clone()),
+        Kind::ActsFor,
+        scope,
+        start,
+        Some(start + 55_000),
+    )
+    .unwrap()
+    .encode()
+    .unwrap()
+}
+
+/// Opens a browser using its own key and the specified part of a person's access.
+#[allow(dead_code)]
+pub(super) async fn agent(
+    addr: SocketAddr,
+    person: u8,
+    scope: commonfabric_core_identity::Scope,
+) -> (Socket, [u8; 32]) {
+    let url = format!("ws://{addr}/ws");
+    open_with_chain(url, AGENT, browser(), &[delegation(person, scope)]).await
+}
+
 /// Opens a session whose signer acts through the encoded delegations.
 #[allow(dead_code)]
 pub(super) async fn open_with_chain(

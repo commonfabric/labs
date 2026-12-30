@@ -67,6 +67,8 @@ type Matches = BTreeMap<(PlanHash, PlanHash, InputId), Result<Match, Unavailable
 #[derive(Clone)]
 enum Offers {
     Nothing,
+    /// The session does not cover this space.
+    OutsideScope,
     /// The reader may not read the space.
     Unread,
     /// This space, which has the root, cannot be opened now, so nobody knows.
@@ -121,6 +123,11 @@ impl Sources {
     /// [`Evaluator::withheld_wish`] gives it.
     pub fn withhold(&mut self, plan: PlanHash, input: InputId, label: TimedLabel) {
         self.withheld.insert((plan, input), label);
+    }
+
+    /// A wish for this space cannot tell whether a root exists.
+    pub fn outside_scope(&mut self, space: [u8; 32]) {
+        self.roots.insert(space, Offers::OutsideScope);
     }
 
     pub fn no_root(&mut self, space: [u8; 32]) {
@@ -299,6 +306,7 @@ impl Evaluator<'_> {
             Some(Offers::From(root)) => root,
             Some(Offers::Nothing) => return Err(Unavailable::Root),
             Some(Offers::Unread) => return Err(Unavailable::Withheld),
+            Some(Offers::OutsideScope) => return Err(Unavailable::Refused),
             Some(Offers::Closed(holder)) => return Err(Unavailable::Closed(*holder)),
             None if sources.absent.contains(&(self.plan.hash(), id)) => {
                 return Err(Unavailable::Export);
@@ -354,6 +362,14 @@ impl Evaluator<'_> {
     /// the event may read it (LABEL-50).
     pub fn wish_refusal(&self, id: InputId) -> Option<Disposition> {
         let wish = self.plan.inputs.get(&id)?.wish.as_ref()?;
+        let sources = &self.world.wishes;
+        if let Some(space) = sources.space(wish, self.session)
+            && matches!(sources.roots.get(&space), Some(Offers::OutsideScope))
+        {
+            return Some(Disposition::Refused {
+                reason: Reason::new(commonfabric_core_store::schema::outcome::ReasonClass::SCOPE),
+            });
+        }
         let message = format!("The wish \"{}\" is not available.", name(wish));
         Some(Disposition::Refused {
             reason: Reason::detailed(Detail::Handler(message.encode_utf16().collect())),

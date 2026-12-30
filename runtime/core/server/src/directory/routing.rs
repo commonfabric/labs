@@ -560,7 +560,11 @@ impl Peer {
     }
 
     pub(super) fn permits_save(&self) -> bool {
-        !self.verified.bounded() && self.verified.permits(views::LINEAGE.0, "save")
+        self.verified.owner_metadata()
+            && self.verified.write_bound().is_none()
+            && self
+                .verified
+                .permits_role(views::LINEAGE.0, "save", Role::Owner)
     }
 
     pub(super) fn permits_follow(&self, name: &str) -> bool {
@@ -5083,7 +5087,8 @@ impl Shared {
 
         let branch = extensions.branch;
         let membership = match &request {
-            Request::Describe(_)
+            Request::Editor(_)
+            | Request::Describe(_)
             | Request::Resolve(..)
             | Request::View(
                 ClientMessage::Subscribe(_)
@@ -5214,15 +5219,17 @@ impl Shared {
                 .and_then(|bytes| SpaceId::try_from(bytes).ok());
             if branch.is_none()
                 && access.is_owner()
-                && peer.verified.unrestricted()
-                && !peer.session.acts_for
+                && peer.verified.all_verbs()
+                && peer.verified.owner_metadata()
+                && peer.verified.write_bound().is_none()
                 && peer.verified.live(crate::lifecycle::now()).is_ok()
                 && let Some(target) = target
                 && live.inspect_plan(peer, target, |_, _| ()).is_some()
-                && live.core.designate_root(
+                && live.core.designate_root_with_provenance(
                     actor,
                     client_event_id,
                     commonfabric_core_ir::identity::Id::from_bytes(target),
+                    peer.provenance(),
                 )?
             {
                 let mut frames = BTreeMap::new();
@@ -5257,12 +5264,7 @@ impl Shared {
             return Ok(());
         }
         if let Request::Editor(control) = &request {
-            if peer.engine
-                && branch.is_none()
-                && access.can_read()
-                && peer.verified.unrestricted()
-                && !peer.session.acts_for
-            {
+            if peer.engine && branch.is_none() && access.can_read() {
                 let mut refused = None;
                 slot.update(|live| {
                     live.editor_turn(peer, control.clone(), &self.policy, permit, &mut refused)
@@ -5313,6 +5315,42 @@ impl Shared {
                         && !live.readers(instance)?.is_empty()
                     {
                         invocation = Some(super::engine::Invocation::Action);
+                    }
+                    if invocation.is_none() && !crate::exec_core::is_refresh(event) {
+                        let edit = event.handler == commonfabric_core_abi::collaborative::EDIT;
+                        let handler = commonfabric_core_ir::plan::HandlerId(event.handler);
+                        let refusal = if edit && !access.can_write() {
+                            Some(peer.missing_role(live, Role::Writer))
+                        } else if peer.verified.all_verbs() {
+                            None
+                        } else if edit {
+                            Some(ReasonClass::SCOPE)
+                        } else {
+                            let permitted = event
+                                .instance
+                                .as_slice()
+                                .try_into()
+                                .ok()
+                                .and_then(|id| live.instance_plan(peer, id, None))
+                                .is_some_and(|installed| {
+                                    super::application::permits_control(
+                                        &peer.verified,
+                                        &installed.plan,
+                                        handler,
+                                        Some(&live.core),
+                                    )
+                                });
+                            (!permitted).then_some(ReasonClass::SCOPE)
+                        };
+                        if let Some(class) = refusal {
+                            let mut batch = frame();
+                            batch.outcomes.push(EventOutcome {
+                                client_event_id: event.client_event_id.clone(),
+                                kind: crate::queue::rejected(class),
+                            });
+                            peer.send(batch.encode_batch(live.generation, &[])?);
+                            return Ok(());
+                        }
                     }
                     // Only dispatch diverts a press. The check for a Home
                     // dependency can classify it again before it runs.
@@ -5393,7 +5431,7 @@ impl Shared {
                 _ => false,
             };
             if session {
-                if !access.can_read() || !peer.verified.unrestricted() || peer.session.acts_for {
+                if !access.can_read() {
                     peer.refuse(&request);
                     return Ok(());
                 }
@@ -5524,7 +5562,6 @@ impl Shared {
         // classes, including on the first one-shot read by a new member.
         if branch.is_none()
             && access.can_read()
-            && !peer.session.acts_for
             && let Request::View(ClientMessage::Subscribe(m), _) = &request
             && m.instance != live.instance
             && let Ok(instance) = m.instance.as_slice().try_into()
@@ -7631,12 +7668,7 @@ impl Peer {
     }
 
     pub(crate) fn provenance(&self) -> Option<commonfabric_core_store::space::Provenance> {
-        self.verified
-            .provenance()
-            .map(|p| commonfabric_core_store::space::Provenance {
-                delegate: PrincipalId(self.verified.principal().digest()),
-                delegation_ids: p.delegations,
-            })
+        self.verified.stored_provenance()
     }
 }
 
@@ -14804,14 +14836,36 @@ export const Consumer = pattern((s: PatternState<ConsumerState>) => {
             )?;
             Ok(output.try_recv()?.0)
         };
-        for (case, principal) in [
-            (AuthorityCase::UnboundedDelegate, 5),
-            (AuthorityCase::UnboundedDelegate, 2),
-            (AuthorityCase::Bound(&[2]), 2),
-            (AuthorityCase::Direct, 6),
+        for (case, permitted) in [
+            (AuthorityCase::UnboundedDelegate, true),
+            (AuthorityCase::Bound(&[2]), true),
+            (AuthorityCase::Bound(&[]), false),
+            (AuthorityCase::DelegateWriter, false),
+        ] {
+            let (_lease, peer, _) = connect_as(&host, case, 2);
+            assert_eq!(peer.permits_save(), permitted);
+        }
+        for (case, principal, visible) in [
+            (AuthorityCase::UnboundedDelegate, 5, true),
+            (AuthorityCase::UnboundedDelegate, 2, true),
+            (AuthorityCase::Bound(&[2]), 2, true),
+            (AuthorityCase::Bound(&[]), 2, false),
+            (AuthorityCase::UnboundedDelegate, 6, false),
+            (AuthorityCase::Direct, 6, false),
         ] {
             let (_lease, peer, mut denied) = connect_as(&host, case, principal);
             for plan_hash in [hash, [0; 32]] {
+                if visible && plan_hash == hash {
+                    let reply = request(&mut turn, &peer, &mut denied, 8, plan_hash)?;
+                    assert!(matches!(
+                        SourceMessage::decode(&reply),
+                        Some(SourceMessage::SourceReply {
+                            result: SourceResult::Found { .. },
+                            ..
+                        })
+                    ));
+                    continue;
+                }
                 assert_eq!(
                     request(&mut turn, &peer, &mut denied, 8, plan_hash)?,
                     SourceMessage::SourceReply {

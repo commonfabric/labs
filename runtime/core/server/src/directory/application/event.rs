@@ -868,6 +868,12 @@ impl Live {
             let class = peer.missing_role(&self, required);
             return Ok((self, Some(rejected(class)), None));
         }
+        if installed.ui.is_some()
+            && !crate::exec_core::is_refresh(message)
+            && !permits_control(&peer.verified, &installed.plan, handler, Some(&self.core))
+        {
+            return Ok((self, Some(rejected(ReasonClass::SCOPE)), None));
+        }
         let mut staged_issues = false;
         let opened = peer.engine && installed.plan.interface.opened_handlers.contains(&handler);
         let proposals = settings.supplied.proposals(installed.hash);
@@ -1054,11 +1060,15 @@ impl Live {
                 });
         let mut argument_class = self.application.public;
         let mut capture_class = None;
-        if branch.is_none()
-            && (home || direct_prompt || !certificates.is_empty() || bound.is_some())
+        let submission = ui
+            .and_then(|_| peer.provenance())
+            .map(|proof| crate::exec_core::submission_label(actor, proof.delegate, bound.as_ref()));
+        if submission.is_some()
+            || branch.is_none()
+                && (home || direct_prompt || !certificates.is_empty() || bound.is_some())
         {
             let (mut store, resume) = self.core.pause_rows()?;
-            if home {
+            if home && branch.is_none() {
                 self.application
                     .homes
                     .prepare_labels(actor, Some(&peer.verified), &mut store)?;
@@ -1066,17 +1076,15 @@ impl Live {
             let mut labels = LabelStore::open(&store)?;
             if let Some(floor) = &bound {
                 certificates.push(floor.clone());
-                if ui.is_some() {
-                    let mut capture = authored(actor);
-                    capture.confidentiality = floor.confidentiality.clone();
-                    certificates.push(capture);
-                }
+            }
+            if let Some(label) = &submission {
+                certificates.push(label.clone());
             }
             if direct_prompt {
                 certificates.push(authored(actor));
             }
             let mut ids = labels.intern_labels(&mut store, &certificates)?;
-            if bound.is_some() && ui.is_some() {
+            if submission.is_some() {
                 capture_class = ids.pop();
             }
             if bound.is_some() || direct_prompt {
@@ -1315,19 +1323,18 @@ impl Live {
                 // A browser invocation retains its session captures for replay.
                 // The last argument in either form holds overlay candidate keys.
                 if let Some(ui) = ui {
-                    let Some(label) = ui.supplied(self.core.store(), actor) else {
+                    let Some(label) =
+                        capture_class.or_else(|| ui.supplied(self.core.store(), actor))
+                    else {
                         release(&mut self.application)?;
                         return Ok((self, Some(rejected(ReasonClass::Policy)), None));
                     };
                     // RULING-PENDING(LABEL-92) The same authenticated session
                     // supplies the arguments and session inputs (CLIENT-53).
-                    // IDENT-26 floors and delegate provenance remain separate.
-                    if bound.is_none() && !peer.session.acts_for {
-                        arguments[0].label = label;
-                    }
+                    arguments[0].label = label;
                     arguments.push(LoggedArgument {
                         value: message.session_values.clone(),
-                        label: capture_class.unwrap_or(label),
+                        label,
                     });
                 }
                 // Merge admits the branch input under a 32-byte retry key.
@@ -2318,8 +2325,6 @@ impl Live {
         mut installed: InstancePlan,
     ) -> Option<(SpaceId, InstancePlan, HandlerId, Role)> {
         if !peer.engine
-            || !peer.verified.unrestricted()
-            || peer.session.acts_for
             || message.plan != Some(installed.hash.0)
             || !self.has_presentation(peer, branch.unwrap_or(0), instance, &installed)
         {
@@ -2548,7 +2553,7 @@ impl ExecSpaceCore {
                 if message.plan.is_some_and(|hash| hash != installed.hash.0)
                     && live.has_presentation(peer, 0, instance, &installed)
                 {
-                    if !peer.engine || !peer.verified.unrestricted() || peer.session.acts_for {
+                    if !peer.engine {
                         None
                     } else if let Some(applied) = live.applied_action(peer, message, None) {
                         let handler = HandlerId(message.handler);
@@ -2646,6 +2651,28 @@ fn causes_rules(overlay: &EventOverlay, requests: &[OutboxRequest], effects: &Ef
         || !requests.is_empty()
         || effects.call.is_some()
         || effects.child.is_some()
+}
+
+/// A scope lists verbs. Match the handler's own export, even where another
+/// verb has the same number as the control.
+pub(crate) fn permits_control(
+    session: &crate::lifecycle::chain::Verified,
+    plan: &ExecutablePlan,
+    handler: HandlerId,
+    core: Option<&SpaceInstance>,
+) -> bool {
+    session.all_verbs()
+        || plan
+            .handlers
+            .get(&handler)
+            .and_then(|h| h.exported_verb)
+            .is_some_and(|verb| {
+                plan.interface
+                    .verbs
+                    .get(&verb)
+                    .is_some_and(|v| v.handler == handler)
+                    && crate::directory::follow::permits(core, session, plan, verb)
+            })
 }
 
 /// Returns the handler of a verb and the role that it needs, if the access that
@@ -6985,7 +7012,9 @@ impl super::Worker {
         };
         let (handler, required) = if event.arguments.len() == 4 {
             let handler = HandlerId(verb);
-            if !peer.verified.unrestricted() || peer.session.acts_for {
+            if !peer.verified.cap().is_owner()
+                || !permits_control(&peer.verified, &installed.plan, handler, None)
+            {
                 return Err(ReasonClass::SCOPE.into());
             }
             // A merge has only the values of the tab that merges.

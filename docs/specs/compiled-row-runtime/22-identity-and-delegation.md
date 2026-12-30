@@ -464,7 +464,8 @@ to enter on a device, and IDENT-10 alone would let them link none.
   record is, and no policy of a pattern reads it. A label shows the
   difference in one place: a value the delegate wrote lacks the issuer's
   `AuthoredBy`, and holds `AuthoredFor` on fields that declare authorship
-  (LABEL-112).
+  (LABEL-112). For collaborative text the submitted edit names its writer.
+  Text from earlier edits can have other authors.
 - **IDENT-17.** A session may narrow itself. When it opens, a client may
   state a scope for the session
   ([CONN-8](17-connection-and-compatibility.md#opening-a-session)), and

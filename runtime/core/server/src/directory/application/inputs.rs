@@ -340,9 +340,7 @@ impl Inputs {
                 // the caller choose a relation, reinterpret roles, or forward
                 // another borrow as if it owned the underlying rows.
                 if let Value::Ref(instance) = value {
-                    if peer.session.acts_for
-                        || !peer.verified.unrestricted()
-                        || !peer.access(live).is_some_and(|role| role.can_read())
+                    if !peer.direct_read(live).is_some_and(|role| role.can_read())
                         || !matches!(&def.kind, InputKind::Reference{writes,..} if writes.is_empty())
                         || rel.policies.authorship.is_some()
                         || rel.policies.represented_principal.is_some()

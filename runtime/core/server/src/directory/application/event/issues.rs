@@ -1795,8 +1795,8 @@ impl Live {
                 let can_request = cause_role != Some(Role::Reader)
                     && self.core.role(actor).is_some_and(Role::can_write);
                 let writer = RuleWriter::new(actor, peer);
-                // Some inputs load only for a session that acts as the person alone.
-                let full = peer.is_some_and(|p| !p.session.acts_for && p.verified.unrestricted());
+                // Only a complete read can retire dependencies from a previous run.
+                let full = peer.is_some_and(|p| p.verified.reads_every_space());
                 let turn_of = cause_for(actor);
                 let listed = lists.entry(id);
                 let listed = listed.or_insert_with(|| RowSteps::new(plan, id).map(Listed::new));
@@ -1989,7 +1989,7 @@ impl Live {
                     let cause = if full {
                         "the rows could not be loaded for the principal it runs as"
                     } else {
-                        "the rows could not be loaded without the person's own session"
+                        "the rows could not be loaded within the available access"
                     };
                     failed(&mut self, &cause);
                     continue;

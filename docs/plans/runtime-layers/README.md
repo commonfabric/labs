@@ -62,7 +62,7 @@ These give people the most:
 | 9.3a | A long list gets done after the tab was closed | labs#11154, labs#11168 |
 | 3.4 | "Post" publishes a private draft with one press | 2.1, 3.2, 12.1; specs#157, specs#158 |
 | 2.5 with 3.5 | A private price in a shared list. Private text in menus, forms and charts | 2.3a, 2.5b, 3.1, 3.4, 4.2 |
-| 8.9 | "Invite Ben to Family", said to an agent, is done. So is "add my note to the shared list" | 3.1, 3.2, 8.2, 10.2 |
+| 8.9 | "Invite Ben to Family", said to an agent, is done. So is "add my note to the shared list" | 3.1, 3.2, 10.2 |
 | 10.3 | "Invite" and "Remove" are one press, in any pattern | labs#11033, 3.1, 5.4a, 10.2 |
 | 11.4 | One incomplete entry no longer hides the chat | nothing |
 
@@ -121,7 +121,6 @@ Changes 1.5 and 13.1 edit `state.rs`. Land them in that order.
 | 3.2 | The kernel's release | 2.1 | specs#157, specs#158 | No caller |
 | 4.2 | Values of other instances keep their author |  | specs#50 (in part) |  |
 | 4.7 | One's own words can be edited | 13.1, because both edit `state.rs` |  |  |
-| 8.2 | Pages for every session | 8.1, 11.3 |  | Its first part alone first: a server with the second part needs the `cf` and the harness of the first |
 | 10.2 | One check for an act | 3.1 | B | An agent cannot invite until 8.9, as today. It can leave a space. Pages reload |
 | 13.2 | One text for each refusal |  |  | Its first text lands with 3.4, because it names `ReleasedByAction`. The check for a wished collection goes only after 1.6 |
 | 11.5b, 11.5c | `commonfabric/infra` removes both keys, then the fields go | 11.5a on every host | | 11.5a is the oldest build to go back to |
@@ -132,8 +131,8 @@ Changes 1.5 and 13.1 edit `state.rs`. Land them in that order.
 | 1.10 | A component says that a value is withheld | 1.5 |  | Until it lands, an input whose value is withheld looks empty, and typing replaces the value |
 | 7.7 | A name beside a text comes from the label | 7.1 |  |  |
 
-One after the other, because they edit the same file: `event.rs`: 5.1, 1.3 and
-8.2. `protocol/src/interaction.rs`: 12.1, 8.2, 10.2. `state.rs`: 4.7, then 1.3.
+One after the other, because they edit the same file: `event.rs`: 5.1, then
+1.3. `protocol/src/interaction.rs`: 12.1, then 10.2. `state.rs`: 4.7, then 1.3.
 
 ### Step 3
 
@@ -145,11 +144,11 @@ One after the other, because they edit the same file: `event.rs`: 5.1, 1.3 and
 | 1.6 | A withheld list withholds its place | 1.5 | E | Open pages reload (new feature name) |
 | 2.3a | Membership of any space on one server | 2.2 |  |  |
 | 3.11 | A cursor reaches whoever may read it | 3.1, 2.2 |  |  |
-| 8.12 | An agent finds what its person has | 8.2 |  |  |
+| 8.12 | An agent finds what its person has |  |  |  |
 | 5.4a | Calls, on the server | [labs#10985](https://github.com/commonfabric/labs/pull/10985) |  |  |
 | 6.5 | The harness states services |  | specs#166 | Whoever runs a harness changes its configuration |
 | 10.5 | `sender` ends | 2.1, 2.2, 5.1, 13.1, 11.5a | B | A space that admits senders stops receiving from strangers until its pattern is updated, and then receives from everybody |
-| 8.9 | An agent states what it releases or whom it invites | 3.1, 3.2, 8.2, 10.2 | F | From here on, an agent that read something private needs a reason to create, rename or remove something that people see who may not read what it read. A text that a connected agent read can talk it into a release. Each one is recorded with its reason. In a run of `agent()`, one command covers every act of the run until 8.10. A released argument can go wherever the handler sends it, as typed text can |
+| 8.9 | An agent states what it releases or whom it invites | 3.1, 3.2, 10.2 | F | From here on, an agent that read something private needs a reason to create, rename or remove something that people see who may not read what it read. A text that a connected agent read can talk it into a release. Each one is recorded with its reason. In a run of `agent()`, one command covers every act of the run until 8.10. A released argument can go wherever the handler sends it, as typed text can |
 | 14.3 | The address is shown | 2.1, 2.2, 3.2 | specs#172 | A private value in a Markdown link leaves unseen until this change. Open pages reload |
 
 One after the other, because they edit the same file: `event.rs`: 5.4a,
@@ -172,7 +171,7 @@ One after the other, because they edit the same file: `event.rs`: 5.4a,
 | 13.8 | The compiler says what it can see | 13.2, 1.5, 1.6 |  | Read the notes of all patterns before it lands |
 | 7.2 | The harness asks | 7.1, 3.4, 2.2, 13.1 | specs#158 | Delegations that name `propose` need `ask` and `withdraw` |
 | 8.7 | One gate in the harness | [labs#11075](https://github.com/commonfabric/labs/pull/11075), 6.5 | specs#166 | Its last test changes with 2.5, with 8.9 and again with 6.6 |
-| 11.8 | Revisions have a label | 11.7, 2.1, 3.1, 8.1, 8.2 | D | A save that would close a pattern for somebody who can open it is refused with `label` until 11.9 |
+| 11.8 | Revisions have a label | 11.7, 2.1, 3.1, 8.1 | D | A save that would close a pattern for somebody who can open it is refused with `label` until 11.9 |
 | 14.4 | A private map draws no background | 14.3 | specs#172 | No pattern in the repository uses `cf-map` |
 
 One after the other, because they edit the same file: `event.rs`: 5.6, 10.3,
@@ -211,7 +210,7 @@ One after the other, because they edit the same file: `calls.rs`: 3.6, 9.3b,
 | 7.3 | Remove the proposals pattern | 7.2 | specs#158 | Drop the proposals in existing Homes; none ever ran. Removes the case of this pattern in `follow/recompile.rs` (LIFE-99) |
 | 7.4 | Remove the rest of the recognition | 7.3 | specs#158 |  |
 | 11.6b | Remove `Surface` and the endorsements | 7.3 | specs#158 |  |
-| 8.4 | A browser that belongs to an agent | 8.2, 3.5, [labs#10917](https://github.com/commonfabric/labs/pull/10917) |  |  |
+| 8.4 | A browser that belongs to an agent | 3.5, [labs#10917](https://github.com/commonfabric/labs/pull/10917) |  |  |
 | 8.8 | Standing instructions | 8.7, 7.2 | specs#169 |  |
 | 8.10 | `agent()` checks that the words ask for the act | 8.7, 8.9, 7.2 | F | Measure how often it asks without need |
 | 3.9 | No lookup of a host name in WebKit | 3.7 |  | Try to get around it from a guest before it lands |

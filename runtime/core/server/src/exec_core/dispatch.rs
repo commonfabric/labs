@@ -660,13 +660,19 @@ impl Transaction<'_, '_> {
                 .verified();
             let definition = provider.executable();
             let destination = (*instance.as_bytes(), plan);
+            // IDENT-17 applies the session's read limit to other instances.
+            let limit = if destination == root {
+                None
+            } else {
+                host.roots.limit(actor)
+            };
             let policy = host.policy(
                 destination.0,
                 definition,
                 self.labels,
                 actor,
                 self.request.admitted_at_ms(),
-                None,
+                limit.as_ref(),
             )?;
             if let std::collections::btree_map::Entry::Vacant(slot) =
                 participants.entry(destination)
@@ -692,9 +698,18 @@ impl Transaction<'_, '_> {
             let (handler, argument) = checked(
                 Member { instance, plan }.resolve_send(&reader, &provider, &entry, source),
             )?;
-            let person = role(actor.principal, &host.roots.roles);
-            if definition.interface.owner_handlers.contains(&handler) && person != Some(Role::Owner)
+            let owner = definition.interface.owner_handlers.contains(&handler);
+            if let Some(session) = host.roots.sessions.get(&actor.id)
+                && (owner && !session.cap().is_owner()
+                    || self.request.rule.is_none()
+                        && !crate::directory::application::permits_control(
+                            session, definition, handler, None,
+                        ))
             {
+                return Ok(Some(refused(ReasonClass::SCOPE)));
+            }
+            let person = role(actor.principal, &host.roots.roles);
+            if owner && person != Some(Role::Owner) {
                 let class = ReasonClass::missing_role(person, Role::Owner);
                 return Ok(Some(refused(class)));
             }

@@ -6,6 +6,22 @@ use commonfabric_core_abi::collaborative::{Editor, End, Update};
 use commonfabric_core_exec::runtime::collaborative::may_read_text;
 use commonfabric_core_store::sequencer::text::{self as history, Field};
 
+/// A submission belongs to its writer. The resulting text may also contain
+/// edits by other writers, so its contents do not inherit that claim.
+pub(super) fn writer<'a>(
+    editor: &mut Evaluator<'a>,
+    delegate: Option<&'a str>,
+    trigger: Option<&'a commonfabric_core_kernel::TimedLabel>,
+) {
+    editor.origin = if delegate.is_some() {
+        EventOrigin::Delegate
+    } else {
+        EventOrigin::Session
+    };
+    editor.delegate = delegate;
+    editor.trigger = trigger;
+}
+
 impl Demand {
     /// Keeps the column out of ordinary confirmed-row patches. All views of
     /// this subscription use checked projections from the complete image.

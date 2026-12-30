@@ -430,6 +430,20 @@ pub(crate) fn delegate_labels(principal: PrincipalId, delegate: PrincipalId) -> 
     ]
 }
 
+/// A delegate supplies an event's arguments, including the changes in a text
+/// submission. The conversation can impose a further limit on their readers.
+pub(crate) fn submission_label(
+    actor: PrincipalId,
+    delegate: PrincipalId,
+    bound: Option<&Label>,
+) -> Label {
+    let [mut supplied, _] = delegate_labels(actor, delegate);
+    if let Some(bound) = bound {
+        supplied.confidentiality.clone_from(&bound.confidentiality);
+    }
+    supplied
+}
+
 /// Reserve the shapes alongside the writer's other classes. Only the
 /// executor attaches a witness after checking the writer and its evidence.
 pub(crate) fn certification_labels(
@@ -1249,9 +1263,30 @@ impl BrowserBindings {
         {
             return decline(ReasonClass::ENDED);
         }
+        let authority = self.roots.sessions.get(&actor.id);
+        let author = if repeatable {
+            self.submission(actor)
+        } else {
+            None
+        };
+        let delegate = author.as_ref().map(|(proof, _)| subject(proof.delegate));
+        let bound = authority
+            .filter(|_| repeatable)
+            .and_then(|auth| auth.write_bound());
         let refresh = request.rule.is_none() && is_refresh(&request.message);
         let required = if refresh { Role::Reader } else { Role::Writer };
         let person = role(actor.principal, &self.roots.roles);
+        if let Some(auth) = authority
+            && (!auth.covers(&self.roots.space)
+                || auth.cap() < required
+                || plan
+                    .interface
+                    .owner_handlers
+                    .contains(&HandlerId(request.target.handler))
+                    && !auth.cap().is_owner())
+        {
+            return decline(ReasonClass::SCOPE);
+        }
         if person.is_none_or(|r| r < required) {
             let handler = match request.rule {
                 Some(id) => plan.rules[&id].handler.0,
@@ -1505,8 +1540,12 @@ impl BrowserBindings {
                 }
             };
             let dictionary = &mut projection.dictionary;
+            let mut editor =
+                Evaluator::new(verified, world, session, identity, &bindings, &authority);
+            let trigger = bound.map(|label| dictionary.intern(label)).transpose()?;
+            editor::writer(&mut editor, delegate.as_deref(), trigger.as_ref());
             let version = match dispatch::edit_text(
-                &Evaluator::new(verified, world, session, identity, &bindings, &authority),
+                &editor,
                 dictionary,
                 labels,
                 overlay,
@@ -1601,7 +1640,10 @@ impl BrowserBindings {
         } else {
             None
         };
-        let supplied = dictionary.intern(client::supplied_label(subject(actor.principal)))?;
+        let supplied = dictionary.intern(author.map_or_else(
+            || client::supplied_label(subject(actor.principal)),
+            |(_, label)| label,
+        ))?;
         let argument = if let Some((event, source)) = &upload {
             Some(checked(commonfabric_core_exec::across::transfer(
                 event, source, dictionary,
@@ -1655,8 +1697,15 @@ impl BrowserBindings {
         {
             return decline(ReasonClass::NotFound);
         }
+        let trigger = bound.map(|label| dictionary.intern(label)).transpose()?;
         if rule.is_none() {
-            evaluator.origin = EventOrigin::Session;
+            evaluator.origin = if delegate.is_some() {
+                EventOrigin::Delegate
+            } else {
+                EventOrigin::Session
+            };
+            evaluator.delegate = delegate.as_deref();
+            evaluator.trigger = trigger.as_ref();
             evaluator.from_view = from_view;
         }
         evaluator.allocations = Some(&allocations);
@@ -2974,6 +3023,20 @@ impl BrowserBindings {
 }
 
 impl Bindings for BrowserBindings {
+    fn submission(
+        &self,
+        actor: ActingSession,
+    ) -> Option<(commonfabric_core_store::space::Provenance, Label)> {
+        let authority = self.roots.sessions.get(&actor.id)?;
+        let proof = authority.stored_provenance()?;
+        let label = submission_label(
+            actor.principal,
+            proof.delegate,
+            authority.write_bound().as_ref(),
+        );
+        Some((proof, label))
+    }
+
     fn unsettled(&self, session: SessionId) -> Option<Outcome> {
         let space = (*self.unread.lock().unwrap())?;
         let links = self.directory_links.get(&session);
@@ -3402,7 +3465,11 @@ impl Bindings for BrowserBindings {
         } else {
             let mut labels = commonfabric_core_kernel::LabelDictionary::new();
             let actor = request.session.principal;
-            let supplied = labels.intern(client::supplied_label(subject(actor)))?;
+            let author = self.submission(request.session).map_or_else(
+                || client::supplied_label(subject(actor)),
+                |(_, label)| label,
+            );
+            let supplied = labels.intern(author.clone())?;
             let Some(mut event) =
                 commonfabric_core_abi::Core::pending_arguments(&message.arguments, &supplied)
                     .filter(crate::resolve::valid_principals)
@@ -3420,10 +3487,7 @@ impl Bindings for BrowserBindings {
             if external(&event)
                 || crate::directory::files::admit(
                     &mut event,
-                    (
-                        actor,
-                        client::supplied_label(subject(actor)).integrity.first(),
-                    ),
+                    (actor, author.integrity.first()),
                     Some(read.store()),
                     &mut labels,
                 )
@@ -4190,6 +4254,14 @@ impl BrowserBindings {
 /// A binding supplies the host environment for a verified plan. The space
 /// owns admission, executable selection, ordered overlays and durable commit.
 pub trait Bindings {
+    /// The authenticated writer of a queued submission, when acting for a person.
+    fn submission(
+        &self,
+        _actor: ActingSession,
+    ) -> Option<(commonfabric_core_store::space::Provenance, Label)> {
+        None
+    }
+
     /// Rebuilds the active viewer set after the worker discards its cache.
     fn restore_subscriptions(&self, _worlds: &mut Worlds) {}
 
@@ -5155,6 +5227,26 @@ impl<B: Bindings> SpaceCore for ExecSpaceCore<B> {
             )
         };
         let mut provisional = None;
+        let mut proofs = Vec::new();
+        let mut queued = Vec::new();
+        for event in events
+            .iter()
+            .filter(|event| !rejected.contains_key(&event.ingress()))
+        {
+            let mut entry = event.queued();
+            if event.rule.is_none()
+                && let Some((proof, supplied)) = self.bindings.submission(event.session)
+            {
+                if !entry.arguments.is_empty() {
+                    let writer = class(resources.labels, supplied)?;
+                    for argument in &mut entry.arguments {
+                        argument.label = writer;
+                    }
+                }
+                proofs.push((event.ingress(), proof));
+            }
+            queued.push(entry);
+        }
         let mut run = |queued: &QueuedEvent, overlay: &mut OverlayView<'_>| {
             let request = requests[&queued.ingress];
             #[cfg(test)]
@@ -5255,11 +5347,6 @@ impl<B: Bindings> SpaceCore for ExecSpaceCore<B> {
             }
             Ok(result)
         };
-        let queued = events
-            .iter()
-            .filter(|event| !rejected.contains_key(&event.ingress()))
-            .map(AdmittedRequest::queued)
-            .collect();
         let mut options = BatchOptions {
             signatures: events
                 .iter()
@@ -5274,6 +5361,17 @@ impl<B: Bindings> SpaceCore for ExecSpaceCore<B> {
             coarse_time_ms: events.last().ok_or("Empty turn")?.admitted_at_ms(),
             ..Default::default()
         };
+        if !proofs.is_empty() {
+            options.write_plane = Some(Box::new(move |writer, records| {
+                if !records.is_empty() {
+                    return Err(binding::Error::Format("Missing space plane writer"));
+                }
+                for (ingress, proof) in proofs {
+                    writer.record_provenance(ingress, &proof)?;
+                }
+                Ok(())
+            }));
+        }
         if indexed {
             options.derive = Some(&mut prepare);
         }

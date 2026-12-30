@@ -2823,6 +2823,17 @@ impl SpaceInstance {
         event: &[u8],
         id: Id,
     ) -> binding::Result<bool> {
+        self.designate_root_with_provenance(actor, event, id, None)
+    }
+
+    /// The root event records the delegate who submitted it, like a save.
+    pub fn designate_root_with_provenance(
+        &mut self,
+        actor: PrincipalId,
+        event: &[u8],
+        id: Id,
+        provenance: Option<Provenance>,
+    ) -> binding::Result<bool> {
         if self.owner(actor).is_err() || event.len() != 32 {
             return Ok(false);
         }
@@ -2842,13 +2853,14 @@ impl SpaceInstance {
             return Ok(matches);
         }
         let founder = self.founder;
-        let call = self.handler_invocation(
+        let mut call = self.handler_invocation(
             actor,
             DESIGNATE_ROOT_HANDLER,
             Some(event),
             content_hash(id.as_bytes()),
             0,
         )?;
+        call.set_proof(None, provenance);
         let outcome = call.submit(&mut self.store, None, None, |tx| {
             tx.writer.initialize_root(Some(founder))?;
             if !tx.writer.root_event(actor, event, Some(id))? {
