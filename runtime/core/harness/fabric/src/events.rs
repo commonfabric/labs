@@ -656,6 +656,17 @@ mod tests {
             outcome(refused, &ceiling, false, None).unwrap().label,
             Some(Label::default())
         );
+        for json in [
+            json!({"status":"refused","class":"unknown","number":200}),
+            json!({"status":"uncertain","number":200}),
+        ] {
+            let reply = LabeledOutcome {
+                json,
+                ..Default::default()
+            };
+            let out = outcome(reply, &ceiling, false, None).unwrap();
+            assert_eq!(out.label.as_ref(), Some(&ceiling));
+        }
         assert!(outcome(LabeledOutcome::default(), &ceiling, false, None).is_err());
     }
 
