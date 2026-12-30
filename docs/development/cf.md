@@ -87,15 +87,16 @@ deployment carried the request to an answer: it was refused, reset or timed
 out. When a call ends with either status, whether its event committed is
 unknown, and `cf outcome ID` finds out. The status `uncertain` (exit 16) means
 that the deployment answered something that this `cf` does not know, so the
-event may have taken effect. `cf` does not send it again. A refusal for a reason
-that this `cf` does not know has the `class` `unknown`. Both give the number of
-the unknown answer in `number`. `error` covers failures without a status of their
-own. A committed call has `not_kept` in its result if the instance runs an
-earlier version of its pattern and wrote a value for a field that the installed
-version no longer has. That value is lost, and the rest is saved. A value that
-the caller may not read, or that equals the field's default, is not reported.
-The result names the field when the caller can read the source of the
-instance's version and its lock gives the name. No open page is needed.
+event may have taken effect. `cf` does not send it again in the same session. A
+refusal for a reason that this `cf` does not know has the `class` `unknown`. Both
+give the number of the unknown answer in `number`. `error` covers failures
+without a status of their own. A committed call has `not_kept` in its result if
+the instance runs an earlier version of its pattern and wrote a value for a
+field that the installed version no longer has. That value is lost, and the rest
+is saved. A value that the caller may not read, or that equals the field's
+default, is not reported. The result names the field when the caller can read
+the source of the instance's version and its lock gives the name. No open page
+is needed.
 
 ### Configure services
 
@@ -1232,5 +1233,6 @@ succeeds.
 | 13 | Unknowable |
 | 14 | Fresh gesture required |
 | 15 | Incomplete: `wake-followers` left a follower that is not `current` |
+| 16 | Uncertain: the deployment gave an answer that this `cf` does not know, and the event may have taken effect |
 | 20–29 | Classified refusal, in order from 20 through 29, `invalid`, `not-found`, `expired`, `dependency`, `handler`, `policy`, `guard`, `evidence`, `budget`, `unavailable` |
 | 30–32 | Classified refusal, in order from 30 through 32, `role`, `session`, `unsupported`. The `detail` states the needed role, `ended` or `scope`, or what the server cannot do yet |

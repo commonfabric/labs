@@ -530,6 +530,8 @@ impl Session {
     /// was refused. An update then brings a window of its new plan, and the
     /// other two are refused again. Comparing plans bounds the attempts when a
     /// view is refused after each first window although nothing changed.
+    /// A refusal for a reason that this client does not know ends the follow
+    /// (CONN-28).
     async fn follow(&self, id: u64, message: &Value) -> Result<()> {
         let requested = requested_view(message)?;
         if !self.options.recover {
