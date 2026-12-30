@@ -125,6 +125,7 @@ globalThis.host = {
     mounts.set(id, mount);
     mount.ended.then((end) => {
       const reason = end.message?.reason;
+      element.dataset.lost = end.unconfirmed?.map((a) => a.label).join() ?? "";
       element.dataset.ended = end.kind + (reason ? " " + reason : "");
     });
   },
@@ -242,6 +243,9 @@ interface Network {
    */
   lost?: string;
 
+  /** Called for each signed action that the page sends. */
+  onAction?: () => void;
+
   /** Called for each socket that closed because the network was down. */
   onRefused?: () => void;
 
@@ -337,6 +341,7 @@ async function routeSessions(page: Page, server: string, network: Network) {
           session.chain = control.chain[0]?.toHex() ?? "";
         }
       }
+      if (message[5] === 41) network.onAction?.();
       upstream.send(message);
     });
     upstream.onMessage((message) => {
@@ -815,9 +820,35 @@ async function drive(page: Page) {
         expect((await page.evaluate(() => host.errors.splice(0))).length)
           .toBeGreaterThan(0);
 
+        // A message that the server could not read ends the mount. The page
+        // does not connect again, and names the action that had no answer.
+        network.silent = detached(barred);
+        const acted = Promise.withResolvers<void>();
+        network.onAction = acted.resolve;
+        await counter("first", 7).click();
+        await acted.promise;
+        const opened = sessions.length;
+        for (const session of sessions.filter((s) => s.open)) {
+          session.page.send(Buffer.from(encodeControl({
+            kind: "closing",
+            reason: "protocol",
+          })));
+          session.page.close();
+        }
+        await endedAs("first", "ended protocol");
+        const unconfirmed = () =>
+          page.locator("#first").evaluate((element) => element.dataset.lost);
+        expect(await unconfirmed()).toBe("7");
+        expect(await page.locator("#first").innerHTML()).toBe("");
+        expect(sessions).toHaveLength(opened);
+        network.silent = undefined;
+        await mount("first");
+        await counter("first", 8).waitFor();
+
         // A revocation ends the mount, and the host learns why.
         await revoke(deployment, owner, home, did);
         await endedAs("first", "ended authority");
+        expect(await unconfirmed()).toBe("");
         expect(await page.locator("#first").innerHTML()).toBe("");
 
         // A delegation that is not renewed ends the mount when it expires.
@@ -827,7 +858,7 @@ async function drive(page: Page) {
           [delegation(owner, brief, deployment.identity, 15_000n), owner.did],
         );
         await mount("third");
-        await counter("third", 7).waitFor();
+        await counter("third", 8).waitFor();
         await endedAs("third", "ended authority");
         expect(await page.locator("#third").innerHTML()).toBe("");
         expect(await page.evaluate(() => host.errors)).toEqual([]);
