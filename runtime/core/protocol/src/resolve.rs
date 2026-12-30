@@ -616,6 +616,64 @@ mod tests {
     }
 
     #[test]
+    fn only_the_placed_row_is_named_by_a_compact_text_update() {
+        use crate::payload::{self, Edit, Field, decode_projection_as};
+        use commonfabric_core_ir::plan::ViewId;
+        use commonfabric_core_kernel::Label;
+        use commonfabric_core_store::schema::Value as Stored;
+
+        let encode = |form, text: &[u8]| {
+            let mut out = Writer::payload();
+            // A delta containing a single window, placement and update.
+            out.u32(1).unwrap();
+            out.byte(3).unwrap();
+            for word in [1, 7, 0, 2] {
+                out.u32(word).unwrap();
+            }
+            out.byte(1).unwrap();
+            out.bytes(&[9; 32]).unwrap();
+            out.u32(0).unwrap();
+            out.byte(payload::PLACED_UPDATE).unwrap();
+            out.byte(0).unwrap();
+            out.u32(3).unwrap();
+            out.u32(1).unwrap();
+            out.byte(0).unwrap();
+            out.u32(2).unwrap();
+            out.byte(payload::SINGLE_LABEL).unwrap();
+            out.bytes(&[0, 1, 1, 1]).unwrap();
+            out.u32(0).unwrap();
+            payload::evidence::encode(&mut out, &Label::default()).unwrap();
+            out.u32(3).unwrap();
+            out.byte(form).unwrap();
+            payload::blob_out(&mut out, text).unwrap();
+            out.u32(0).unwrap();
+            out.finish()
+        };
+        let text = b"12345678901234567890123456789012";
+        for form in [payload::TEXT, payload::WRAPPED_TEXT] {
+            let bytes = encode(form, text);
+            assert_eq!(released_rows(&bytes, true).unwrap(), [[9; 32]; 2]);
+            let changes = decode_projection_as::<Field>(&bytes, true).unwrap();
+            let Edit::Update { id, fields, .. } = &changes[&(ViewId(7), 0)][1] else {
+                panic!("Expected an update")
+            };
+            assert_eq!(id.as_bytes(), &[9; 32]);
+            assert!(fields[&1].is_none());
+            assert_eq!(fields[&2].as_ref().unwrap().value, Some(Stored::Bool(true)));
+            let value = fields[&3].as_ref().unwrap();
+            assert_eq!(value.value, Some(Stored::Text(text.to_vec())));
+            assert_eq!(value.wrapped, form == payload::WRAPPED_TEXT);
+            assert_eq!(value.labels, [Label::default()]);
+        }
+        let unknown = encode(99, text);
+        assert!(released_rows(&unknown, true).is_none());
+        assert!(decode_projection_as::<Field>(&unknown, true).is_none());
+        for text in [vec![0xff], vec![b'x'; crate::MAX_STRING_UNITS + 1]] {
+            assert!(decode_projection_as::<Field>(&encode(payload::TEXT, &text), true).is_none());
+        }
+    }
+
+    #[test]
     fn a_session_table_names_rows_only_when_its_keys_ascend() {
         let mut fields = 2u32.to_le_bytes().to_vec();
         let mut kept = vec![0];

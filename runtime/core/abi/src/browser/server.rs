@@ -854,6 +854,15 @@ mod tests {
                 super::super::read_policy(&mut entry, None, &mut |_| {}).unwrap();
                 entry.finish().unwrap();
             }
+            let binding = [0; super::super::ROW_BINDING_BYTES];
+            let (mixed, offsets) = ViewEncoding::Compact
+                .join_frame_identifiers(&[&first, &second], &binding)
+                .unwrap();
+            let prefix = 8 + binding.len();
+            assert_eq!(&mixed[8..prefix], &binding);
+            assert_eq!(&mixed[prefix..], &joined);
+            assert_eq!(offsets[0].start, prefix + 4);
+            assert!(join_frame_identifiers(&[&first], &binding[1..]).is_none());
             assert!(join_frame_policies(&first, &first).is_none());
         }
         for delta in message.deltas {
@@ -934,6 +943,61 @@ mod tests {
             assert!(literal(&mut Reader::payload(&bytes), 0).is_err());
             assert!(stored(&mut Reader::payload(&bytes), 0).is_err());
         }
+    }
+
+    #[cfg(feature = "tooling")]
+    #[test]
+    fn the_first_window_and_its_delta_follow_the_session_encoding() {
+        use super::super::{Reader, blob, id_from_bytes};
+        use commonfabric_core_exec::client::views::{Edit, Field};
+        use commonfabric_core_ir::plan::ViewId;
+        use commonfabric_core_protocol::{payload::decode_projection_as, protocol::ServerMessage};
+
+        let id = id_from_bytes(&[7; 32]);
+        let changes = Changes::from([(
+            (ViewId(1), 0),
+            vec![
+                Edit::Place { id, at: 0 },
+                Edit::Update {
+                    id,
+                    support: None,
+                    label: Some(Label::default()),
+                    fields: Default::default(),
+                },
+            ],
+        )]);
+        let message = Frame {
+            sequence: 1,
+            plans: vec![],
+            deltas: vec![ConfirmedDelta {
+                session: vec![],
+                window: None,
+                policy: None,
+                request_id: None,
+                subscription: 7,
+                space_position: 2,
+                user_position: None,
+                edits: vec![],
+            }],
+            settlements: vec![],
+        };
+        let windows = Frames::from([(7, changes.clone())]);
+        let sizes = |encoding| {
+            let mut table = Writer::payload();
+            rows(&mut table, &[], &changes, &Label::clone, encoding).unwrap();
+            let first = table.finish();
+            let body = blob(&mut Reader::payload(&first)).unwrap();
+            let bytes = frame(&message, &[], &windows, &Label::clone, encoding).unwrap();
+            let ServerMessage::Frame(decoded) = ServerMessage::decode(&bytes).unwrap() else {
+                panic!("Expected a frame")
+            };
+            let delta = &decoded.deltas[0].delta;
+            assert_eq!(decode_projection_as::<Field>(body, false).unwrap(), changes);
+            assert_eq!(decode_projection_as::<Field>(delta, true).unwrap(), changes);
+            [body.len(), delta.len()]
+        };
+        let base = sizes(ViewEncoding::Base);
+        assert_eq!(sizes(ViewEncoding::Compact), base.map(|n| n - 32));
     }
 
     #[test]
