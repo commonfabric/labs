@@ -4472,8 +4472,9 @@ impl BrowserBindings {
             }
             jobs.push((id, replies.remove(&id).unwrap_or_default()));
         }
-        // Local views need no server projection. Keep the first projection
-        // on the space thread to reuse the engine's thread-local worlds.
+        // Local views need no server projection. The space thread has the
+        // engine's thread-local worlds, so it prepares each peer with a large
+        // kept copy, or else the first peer.
         let parallel = jobs.len() > 1
             && jobs
                 .iter()

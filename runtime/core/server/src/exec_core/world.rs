@@ -342,11 +342,13 @@ impl PageRows {
 /// The label classes that each decoded row uses. `check_local` checks every
 /// class of a projection, so a class has to leave the projection together with
 /// its last row. Most rows use one of a few sets of classes, so the rows share
-/// the sets, and each set has the number of its rows.
+/// the sets. `sets` has the number of rows of each set, and `classes` has the
+/// number of sets of each class.
 #[derive(Default)]
 struct ClassUses {
     rows: HashMap<[u8; 32], Rc<[u32]>>,
     sets: BTreeMap<Rc<[u32]>, usize>,
+    classes: BTreeMap<u32, usize>,
     scratch: Vec<u32>,
 }
 
@@ -362,7 +364,12 @@ impl ClassUses {
         self.scratch.dedup();
         let set = match self.sets.get_key_value(&self.scratch[..]) {
             Some((set, _)) => set.clone(),
-            None => Rc::from(&self.scratch[..]),
+            None => {
+                for &class in &self.scratch {
+                    *self.classes.entry(class).or_default() += 1;
+                }
+                Rc::from(&self.scratch[..])
+            }
         };
         *self.sets.entry(set.clone()).or_default() += 1;
         if let Some(old) = self.rows.insert(row.id, set) {
@@ -385,8 +392,17 @@ impl ClassUses {
             return vec![];
         }
         self.sets.remove(set);
-        let used = |class| self.sets.keys().any(|set| set.binary_search(class).is_ok());
-        set.iter().filter(|&class| !used(class)).copied().collect()
+        let mut unused = set.to_vec();
+        unused.retain(|class| {
+            let count = self.classes.get_mut(class).expect("counted class");
+            *count -= 1;
+            let last = *count == 0;
+            if last {
+                self.classes.remove(class);
+            }
+            last
+        });
+        unused
     }
 
     fn bytes(&self) -> usize {
@@ -394,6 +410,7 @@ impl ClassUses {
         // tree nodes.
         self.rows.capacity() * 64
             + self.scratch.capacity() * size_of::<u32>()
+            + self.classes.len() * 128
             + self
                 .sets
                 .keys()
@@ -2539,7 +2556,7 @@ export const Links = pattern((s: PatternState<State>) => ({
         // A new version of a row replaces the classes of the old one.
         uses.record(&row(3, &[9]));
         assert_eq!(uses.release(&[3; 32]), [9]);
-        assert!(uses.sets.is_empty());
+        assert!(uses.sets.is_empty() && uses.classes.is_empty());
     }
 
     #[test]
@@ -2555,7 +2572,7 @@ export const Links = pattern((s: PatternState<State>) => ({
         assert!(scratch >= classes);
         assert_eq!(
             bytes,
-            uses.rows.capacity() * 64 + 128 + (classes + scratch) * 4
+            uses.rows.capacity() * 64 + (1 + classes) * 128 + (classes + scratch) * 4
         );
         uses.record(&row);
         assert_eq!(uses.bytes(), bytes);
