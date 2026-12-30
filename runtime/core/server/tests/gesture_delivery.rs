@@ -105,6 +105,68 @@ async fn check_counter(source: &str, public: bool) {
     assert_eq!(reloaded, "1");
 }
 
+#[tokio::test]
+async fn a_child_writes_a_passed_field_in_the_pages_scope() {
+    let source = r#"
+import {pattern, handler, UI, type PatternState, type Default, type PerSpace, type PerUser} from "@commonfabric/pattern-language";
+interface Props { value: PerSpace<number> }
+const bump = handler<void, Props>((_, s) => { s.value = s.value + 1; });
+const Card = pattern((s: PatternState<Props>) => ({
+  [UI]: <button onClick={bump(s)}>Bump</button>
+}));
+interface State { count: PerSpace<Default<number, 0>> }
+export default pattern((s: PatternState<State>) => ({
+  [UI]: <div><span>{s.count}</span><Card value={s.count} /></div>
+}));"#;
+    for (scope, second) in [("PerSpace", "1"), ("PerUser", "0")] {
+        let source = source.replace("PerSpace<", &format!("{scope}<"));
+        let compiled = compile(&source);
+        let dir = tempfile::tempdir().unwrap();
+        install_source(dir.path(), &source, &compiled);
+        installed::writer(dir.path(), 7, 2);
+        use commonfabric_core_store::{binding::Store, members::Subject};
+        Store::open(installed::path(dir.path(), 7))
+            .unwrap()
+            .set_member(Subject::Everyone, Some(Role::Reader))
+            .unwrap();
+        let mut app = Harness::start(dir, compiled, &[1, 2, 3]).await;
+        assert_eq!(texts(app.view(0), "span"), ["0"]);
+        let press = app.fire(0, click("Bump")).await;
+        assert!(
+            matches!(press.outcome, Some(Outcome::Committed { .. })),
+            "{scope}: {:?}",
+            press.outcome
+        );
+        assert_eq!(texts(app.view(0), "span"), ["1"]);
+        assert_eq!(texts(app.view(1), "span"), [second]);
+        let shared = scope == "PerSpace";
+        if shared {
+            let refused = app.fire(2, click("Bump")).await;
+            assert!(
+                matches!(refused.outcome, Some(Outcome::Refused { .. })),
+                "{:?}",
+                refused.outcome
+            );
+            assert_eq!(texts(app.view(0), "span"), ["1"]);
+        }
+        let other = app.fire(1, click("Bump")).await;
+        assert!(
+            matches!(other.outcome, Some(Outcome::Committed { .. })),
+            "{:?}",
+            other.outcome
+        );
+        app.reload(0).await;
+        app.reload(1).await;
+        for viewer in [0, 1] {
+            assert_eq!(
+                texts(app.view(viewer), "span"),
+                [if shared { "2" } else { "1" }]
+            );
+        }
+        app.shutdown().await;
+    }
+}
+
 /// The page can show a static child before and after it obtains a list.
 /// The child's button needs no output row to supply its arguments.
 #[tokio::test]
@@ -779,6 +841,91 @@ export default pattern((s: PatternState<State>) => ({
         assert_eq!(texts(app.view(viewer), "p"), ["shown7"]);
         assert!(app.receives(signer, "shown7").await);
         assert!(!app.receives(signer, "secret7").await);
+    }
+    app.shutdown().await;
+}
+
+/// A person moves a row to a zone in another part of the page. The page of the
+/// second person shows the rows only after they ask for them.
+#[tokio::test]
+async fn a_drop_takes_only_a_row_that_this_page_shows() {
+    let source = r#"
+import {
+  type Default, handler, pattern, type PatternState, type PerSession, type PerSpace, UI,
+} from "@commonfabric/pattern-language";
+interface Thing { name: string; moved: Default<number, 0> }
+interface Note { name: string; moved: Default<number, 0> }
+interface State {
+  things: PerSpace<Default<Thing[], []>>;
+  notes: PerSpace<Default<Note[], []>>;
+  all: PerSession<Default<boolean, false>>;
+}
+const add = handler<void, State>((_, s) => {
+  s.things.push({ name: "Pear" });
+  s.notes.push({ name: "Letter" });
+});
+const show = handler<void, State>((_, s) => { s.all = !s.all; });
+const move = handler<{ detail: { sourceCell: Thing } }, State>(({ detail }) => {
+  detail.sourceCell.moved = detail.sourceCell.moved + 1;
+});
+export default pattern((s: PatternState<State>) => ({
+  [UI]: <main>
+    <button onClick={add(s)}>Add</button>
+    <button onClick={show(s)}>All</button>
+    <h2>{s.things.map((thing) => <b>{thing.name} {thing.moved}</b>)}</h2>
+    {s.all && <section>
+      {s.things.map((thing) => <cf-drag-source $cell={thing}>{thing.name}</cf-drag-source>)}
+      {s.notes.map((note) => <cf-drag-source $cell={note}>{note.name}</cf-drag-source>)}
+    </section>}
+    {s.things.map((thing) => <cf-drop-zone oncf-drop={move(s)}>{thing.name}</cf-drop-zone>)}
+  </main>,
+}));"#;
+    let mut app = Harness::install(compile(source), &[1, 2]).await;
+    app.fire(0, click("Add")).await;
+    app.fire(0, click("All")).await;
+    let cells: Vec<_> = app
+        .view(0)
+        .all("cf-drag-source")
+        .map(|source| (source.text.clone(), source.cell.clone()))
+        .collect();
+    let [(pear, thing), (letter, note)] = cells.as_slice() else {
+        panic!("{cells:?}")
+    };
+    assert_eq!([pear, letter], ["Pear", "Letter"]);
+    let drop = |row: &serde_json::Value| on("cf-drop-zone", "cf-drop", json!({"sourceCell": row}));
+
+    let result = app.fire(0, drop(thing)).await;
+    assert!(
+        matches!(result.outcome, Some(Outcome::Committed { .. })),
+        "{:?}",
+        result.outcome
+    );
+    assert_eq!(app.view(1).one("b").text, "Pear 1");
+
+    // The same answer to a row that is there and one that never was.
+    let mut unknown = thing.clone();
+    unknown["id"] = "ab".repeat(32).into();
+    for (viewer, row) in [
+        (0, note),
+        (0, &unknown),
+        (1, thing),
+        (1, note),
+        (1, &unknown),
+    ] {
+        let result = app.fire(viewer, drop(row)).await;
+        assert!(result.submission.predicted.refused, "{viewer} {row}");
+        assert!(result.submission.event.is_none(), "{viewer} {row}");
+    }
+    app.fire(1, click("All")).await;
+    let result = app.fire(1, drop(thing)).await;
+    assert!(matches!(result.outcome, Some(Outcome::Committed { .. })));
+    // Without the list, the page shows the name and not the row.
+    app.fire(0, click("All")).await;
+    let result = app.fire(0, drop(thing)).await;
+    assert!(result.submission.predicted.refused);
+    for viewer in [0, 1] {
+        app.reload(viewer).await;
+        assert_eq!(app.view(viewer).one("b").text, "Pear 2");
     }
     app.shutdown().await;
 }
@@ -4259,6 +4406,57 @@ async fn a_rule_stores_an_answer_for_each_row_with_no_viewer() {
     assert_eq!(prompts.len(), COUNT + 1);
     assert_eq!(prompts.iter().collect::<BTreeSet<_>>().len(), COUNT + 1);
     assert_eq!(request_commits(dir.path(), &site), [4, 2, 1]);
+}
+
+/// EFFECT-86. All rows ask with the same prompt, so only the keys tell their
+/// requests apart.
+#[tokio::test]
+async fn a_changed_key_asks_again_for_its_own_row_only() {
+    // Two rows share a text, and the reference of the row tells them apart.
+    for (key, counts) in [
+        ("review.text", [2, 3, 4]),
+        ("{of: review, text: review.text}", [3, 4, 5]),
+    ] {
+        keyed_requests(key, counts).await;
+    }
+}
+
+/// Asks for three rows with the key, edits the text of one and adds a row.
+/// `counts` has the number of requests after each step.
+async fn keyed_requests(key: &str, counts: [usize; 3]) {
+    use commonfabric_core_server::launch;
+
+    let texts = ["slow", "same", "same"].map(String::from);
+    let request = format!(r#"{{prompt: "topic", key: {key}}}"#);
+    let keyed = STORE_TOPICS.replace("{prompt: review.text}", &request);
+    let source = reviews(&texts, &keyed);
+    let compiled = compile(&source);
+    let dir = tempfile::tempdir().unwrap();
+    let DemandServer {
+        ready,
+        task,
+        service,
+        site,
+        ..
+    } = serve_demand(dir.path(), &source, &compiled, "model").await;
+    let launch::Ready {
+        address: addr,
+        stop,
+        ..
+    } = ready;
+    let prompts = std::sync::Arc::<std::sync::Mutex<Vec<String>>>::default();
+    let service = tokio::spawn(answer_prompts(service, prompts.clone(), Default::default()));
+    for (nonce, (verb, count)) in (1..).zip(["fill", "edit", "fill"].into_iter().zip(counts)) {
+        run_verb(addr, &compiled, verb, nonce).await;
+        wait_for_prompts(&prompts, count).await;
+        wait_for_texts(addr, &compiled, &["<topic>".into()]).await;
+    }
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+    service.abort();
+    assert_eq!(*prompts.lock().unwrap(), vec!["topic"; counts[2]]);
+    let commits = [counts[0], counts[1] - counts[0], counts[2] - counts[1]];
+    assert_eq!(request_commits(dir.path(), &site), commits);
 }
 
 #[tokio::test]

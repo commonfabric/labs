@@ -17,8 +17,10 @@ impl Evaluator<'_> {
         counts: &mut EvalCounters,
     ) -> Result<QueryOutput, Refusal> {
         let query = self.plan.views.get(&view).ok_or(Refusal::Missing)?.query;
+        let editors = self.editor_display(view, &self.plan.queries[&query], display, labels)?;
         evaluate(
             &Evaluator {
+                world: editors.as_ref().unwrap_or(self.world),
                 slice_view: Some(query),
                 ..self.as_view()
             },
@@ -29,6 +31,102 @@ impl Evaluator<'_> {
             counts,
             None,
         )
+    }
+
+    /// A shared editor receives its text through the checked stream. A
+    /// conditional editor can dereference the field inside an arm of the
+    /// projection. Give that arm an empty baseline only when the text cannot
+    /// affect any other column, the row count, or the choice of arm on screen.
+    fn editor_display(
+        &self,
+        view: ViewId,
+        query: &QueryDef,
+        display: &Clearance,
+        labels: &mut LabelDictionary,
+    ) -> Result<Option<crate::runtime::World>, Refusal> {
+        let [node] = query.nodes.as_slice() else {
+            return Ok(None);
+        };
+        let Operator::ApplyWithArguments {
+            arguments,
+            sources,
+            function,
+            ..
+        } = &node.operator
+        else {
+            return Ok(None);
+        };
+        if !sources.is_empty() {
+            return Ok(None);
+        }
+        let mut editors = std::collections::BTreeSet::new();
+        let mut bindings = std::collections::BTreeSet::new();
+        for (id, hole, input) in self.plan.shared_editors() {
+            let template = &self.plan.templates[&id];
+            if template.view == view
+                && let Some(binding) = self.world.inputs.get(&input)
+            {
+                editors.insert(template.holes[&hole].field.0);
+                bindings.insert(binding);
+            }
+        }
+        if editors.is_empty() {
+            return Ok(None);
+        }
+        let mut denied = BTreeMap::new();
+        for p in &query.parameters {
+            let ParameterSource::Input { input } = p.source else {
+                continue;
+            };
+            let Some((key, field)) = self
+                .world
+                .inputs
+                .get(&input)
+                .filter(|b| bindings.contains(*b))
+            else {
+                continue;
+            };
+            let Some(value) = self
+                .world
+                .rows
+                .get(key)
+                .and_then(|row| row.fields.get(field))
+            else {
+                continue;
+            };
+            if matches!(*value.value, Value::Text(_))
+                && (!cfc::readable(value, self.session.clearance(), labels)
+                    .map_err(|_| Refusal::Refused)?
+                    || !cfc::readable(value, display, labels).map_err(|_| Refusal::Refused)?)
+            {
+                denied.insert(p.id, (key, field));
+            }
+        }
+        if denied.is_empty() {
+            return Ok(None);
+        }
+        let mut hidden = Vec::with_capacity(arguments.len());
+        for arg in arguments {
+            hidden.push(match arg {
+                QueryArgument::Parameter { id } => denied.contains_key(id),
+                QueryArgument::Constant { .. } => false,
+                _ => return Ok(None),
+            });
+        }
+        let body = &self.plan.functions[function.0 as usize].body;
+        let Ok(fields) = masked_fields(body, hidden, true) else {
+            return Ok(None);
+        };
+        if fields.is_empty() || fields.iter().any(|id| !editors.contains(id)) {
+            return Ok(None);
+        }
+        let mut world = self.world.clone();
+        for (key, field) in denied.into_values() {
+            let row = world.rows.get_mut(key).ok_or(Refusal::Missing)?;
+            row.fields
+                .insert(*field, Datum::new(Value::Text("".into()), labels.public()));
+        }
+        Ok(Some(world))
     }
 }
 
@@ -196,7 +294,7 @@ impl Read<'_, '_> {
         }
         let body = &plan.functions[function.0 as usize].body;
         self.charge(body.instructions.len())?;
-        mask.fields = masked_fields(body, hidden)?;
+        mask.fields = masked_fields(body, hidden, false)?;
         if mask.fields.iter().any(|id| !holes.contains(id)) {
             return Err(Refusal::Refused);
         }
@@ -206,7 +304,7 @@ impl Read<'_, '_> {
 
 // Follow only pure scalar expressions into the final single-record literal.
 // An unsupported instruction or another result shape fails closed.
-fn masked_fields(body: &Block, mut hidden: Vec<bool>) -> Result<Vec<u32>, Refusal> {
+fn masked_fields(body: &Block, mut hidden: Vec<bool>, editors: bool) -> Result<Vec<u32>, Refusal> {
     use Operation::*;
     if hidden.len() != body.parameters.len() {
         return Err(Refusal::InvalidInput);
@@ -217,6 +315,8 @@ fn masked_fields(body: &Block, mut hidden: Vec<bool>) -> Result<Vec<u32>, Refusa
     for instr in prefix {
         let denied = |id: &ValueId| hidden.get(id.0 as usize).copied().unwrap_or(true);
         let affected = match &instr.operation {
+            FieldGet { reference } if editors => denied(reference),
+            RecordGet { record, .. } if editors => denied(record),
             Constant { .. } | OptionalNone | Null => false,
             Library { arguments, .. } => arguments.iter().any(denied),
             If { condition, yes, no } => {

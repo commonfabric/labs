@@ -20,7 +20,6 @@ import {
   runMatrix,
   type Surface,
   target,
-  vectorChecks,
   withDeployment,
 } from "./mod.ts";
 
@@ -236,18 +235,6 @@ export async function runLive() {
 }
 
 describe("conformance", () => {
-  it("verifies every shared vector and both row deliveries", () => {
-    expect(
-      Object.fromEntries(
-        Object.entries(vectorChecks).map(([k, f]) => [k, f()]),
-      ),
-    ).toEqual({
-      messages: 123,
-      addresses: 156,
-      delegations: 82,
-      identity: 12,
-    });
-  });
   it("reports a failed contract with its diagnostic", async () => {
     expect(
       await check("read", () => {

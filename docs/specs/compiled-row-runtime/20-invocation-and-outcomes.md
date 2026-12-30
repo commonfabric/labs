@@ -144,7 +144,8 @@ A client holds an event in one of these states:
 - **CALL-10.** A client that may need to find an outcome or resend (whether
   on the same session after a `busy` or `expired-burst` response or after a
   reconnect or process restart) retains the complete logical invocation of
-  CALL-2 until durable settlement: `client_event_id`, `target`,
+  CALL-2 until durable settlement, or until its person gives it up:
+  `client_event_id`, `target`,
   `created_at_ms`, `sent_generation: Option<u64>` (the space generation
   last observed on `first`, `frame`, `described`, or `settled` before
   sending, or `None` if none was observed), `plan` hash, `arguments`, any
@@ -265,7 +266,7 @@ enum Shown<T> { Value(T), Withheld }
   | `file` | Store a file that belongs to another space |
   | `linked` | Change a field or a collection that belongs to another instance, or link an input to a field in the user or the session scope (DATA-23) |
   | `instance` | Create an instance from a rule or a response, or more than one in an event |
-  | `tables` | Create an instance of a pattern whose tables the space holds in an earlier layout, or write a row that does not fit its table (STORE-23) |
+  | `tables` | Create an instance whose plan has a field that the space's table lacks or stores with another type (LIFE-15), or write a row that does not fit its table (STORE-23) |
   | `service` | Send a request to a service that the server does not offer |
   | `agent-queue` | Send this event to the queue of agent requests |
   | `proposal` | Send this event to the pattern for proposals |

@@ -469,6 +469,8 @@ async fn a_save_can_delete_a_field_that_only_a_removed_instance_was_given() {
     let shorter = next(
         LENDER,
         &[
+            ("export const Lent =", "export const NextLent ="),
+            ("= Lent({", "= NextLent({"),
             ("rank:number;text:string", "rank:number"),
             ("${line.rank} ${line.text}", "rank ${line.rank}"),
             (",text:`line ${s.lines.length}`", ""),
@@ -485,15 +487,20 @@ async fn a_save_can_delete_a_field_that_only_a_removed_instance_was_given() {
         let piece = after.into_iter().find(|id| !before.contains(id)).unwrap();
         let piece = (space.0, piece);
         let branch = Some(fork_now(&mut desk.server.connect(1).await, space, 24).await);
-        assert!(!desk.accepts(&shorter, &lock).await);
+        // Keep the lent piece on its earlier version so it still needs the field.
+        let saved =
+            super::instance_bindings::retiring(&mut desk.owner, space, &shorter, &lock, 25).await;
+        assert!(matches!(saved, SaveResult::Rejected { .. }), "{saved:?}");
 
         desk.drop_instance(if remove_piece { piece } else { lender })
             .await;
         if restart {
             desk = desk.restart().await;
         }
+        let saved =
+            super::instance_bindings::retiring(&mut desk.owner, space, &shorter, &lock, 26).await;
         assert!(
-            desk.accepts(&shorter, &lock).await,
+            matches!(saved, SaveResult::Accepted { .. }),
             "{remove_piece} {restart}"
         );
         desk = desk.restart().await;

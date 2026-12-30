@@ -589,6 +589,7 @@ impl Inputs {
         let stamp = |id| raised.get(&id).copied().unwrap_or(id);
         let declared = |id: PolicyId| stamp(stored[&id]);
         let mut rows = vec![];
+        let mut seeded = vec![];
         for (&relation, seeds) in &self.collections {
             let key = RelationKey {
                 lineage: instance.lineage,
@@ -596,6 +597,16 @@ impl Inputs {
             };
             let indexes = store.indexes(key)?;
             let rel = &plan.relations[&relation];
+            // The table can have the fields and the indexes of a later version.
+            let layout = if store.read(|s| Ok(s.follows(key, rel)))? {
+                None
+            } else {
+                let plans = crate::plans::verified::SpacePlans::default();
+                let writer = (plan, instance.plan);
+                let layout =
+                    super::layout::Layout::load(&mut store.reader()?, Some(&plans), key, writer);
+                Some(layout.map_err(AdminError::Refused)?)
+            };
             let label = rel.policies.existence.map_or(stamp(0), declared);
             let mut field_labels = BTreeMap::new();
             for (&id, column) in &rel.fields {
@@ -626,13 +637,25 @@ impl Inputs {
                     label,
                 );
                 row.field_labels.extend(&field_labels);
+                let mut own = row.clone();
+                let mut table = rel;
+                if let Some(layout) = &layout {
+                    table = layout
+                        .fit(rel, &mut row, |_| None, &Default::default())
+                        .map_err(AdminError::Refused)?;
+                }
                 for &index in &indexes {
                     let shape = row
-                        .index_label(rel, index, |id| classes.class_shape(id))
+                        .index_label(table, index, |id| classes.class_shape(id))
                         .ok_or_else(invalid)?;
                     let id = stored_class(store, &mut classes, &shape)?;
                     row.visibility.insert(index, id);
                 }
+                own.visibility.clone_from(&row.visibility);
+                seeded.push(ConfirmedRow {
+                    relation,
+                    row: own.into(),
+                });
                 rows.push((key, row));
             }
         }
@@ -647,11 +670,7 @@ impl Inputs {
                 .ok_or_else(invalid)?;
             map.insert(class, labels.intern(shape).map_err(|_| invalid())?);
         }
-        let seeds = rows.iter().map(|(key, r)| ConfirmedRow {
-            relation: key.relation,
-            row: r.clone().into(),
-        });
-        client::materialize(&policy, plan, seeds, &mut labels, &map).map_err(|_| invalid())?;
+        client::materialize(&policy, plan, seeded, &mut labels, &map).map_err(|_| invalid())?;
         Ok(InitialState {
             external: self.external.clone(),
             descriptor: None,

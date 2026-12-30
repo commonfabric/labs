@@ -774,8 +774,19 @@ async function main() {
       const urlOf = (local: string, name: string) =>
         `http://${local}/` +
         encodeURIComponent("cf://" + local + installed[name].path);
+      const devtools = await page.context().newCDPSession(page);
       const signIn = async (local: string) => {
-        await page.goto("http://" + local);
+        const origin = "http://" + local;
+        // A server can get the port of an earlier one, for which Chrome still
+        // holds a sign-in and files. The page of that server is closed first,
+        // because it could store them again.
+        await page.goto("about:blank");
+        await devtools.send("Storage.clearDataForOrigin", {
+          origin,
+          storageTypes: "all",
+        });
+        await devtools.send("Network.clearBrowserCache");
+        await page.goto(origin);
         const file = page.getByLabel("Identity key file");
         await file.setInputFiles(person.file);
         await file.waitFor({ state: "detached" });

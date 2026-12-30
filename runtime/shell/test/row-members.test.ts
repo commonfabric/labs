@@ -11,7 +11,7 @@ import type { Bytes, ResultValue } from "@commonfabric/client/protocol";
 import { describe, it } from "@commonfabric/test-support/test";
 
 import { directoryPeople } from "../src/row/directory.ts";
-import { membersPanel } from "../src/row/members.ts";
+import { committed, membersPanel } from "../src/row/members.ts";
 import { openDirectory, rootTitle } from "../src/row/membership.ts";
 import { installGlobals } from "./browser-globals.ts";
 
@@ -165,6 +165,15 @@ async function review(
 }
 
 describe("rootTitle()", () => {
+  it("says that a change with an unknown answer may have been saved (T-CONN-19)", () => {
+    const clientEventId = "aa";
+    expect(() => committed({ kind: "unknown", clientEventId })).toThrow(
+      "The action may or may not have been saved.",
+    );
+    expect(() => committed({ kind: "fault", clientEventId, generation: 1n }))
+      .toThrow("Something went wrong on this server.");
+  });
+
   it("prefers a delegated title and never substitutes a name for a withheld title", async () => {
     const restore = installGlobals({ location: { host: "example.org" } });
     try {

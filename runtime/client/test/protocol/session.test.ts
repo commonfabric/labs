@@ -16,6 +16,7 @@ import {
   coseToBeSigned,
   decodeControl,
   encodeControl,
+  invitesBack,
   type Open,
   readCoseSign1,
 } from "../../src/protocol/mod.ts";
@@ -109,9 +110,31 @@ describe("session", () => {
         .toEqual(keyThumbprint(key.publicKey));
       expect(keyThumbprint(key.publicKey).toHex()).toBe(vectors.thumbprint);
     });
+
+    it('returns "unknown" given a `closing` with a number that no reason has', () => {
+      const bytes = encodeControl({ kind: "closing", reason: "protocol" });
+      bytes[bytes.length - 1]++;
+      expect(decodeControl(bytes))
+        .toEqual({ kind: "closing", reason: "unknown" });
+    });
   });
 
   describe("encodeControl()", () => {
+    it("returns a `closing` whose last byte is the number of its reason", () => {
+      const reasons = [
+        "restart",
+        "expired",
+        "authority",
+        "features",
+        "protocol",
+      ] as const;
+      for (const [number, reason] of reasons.entries()) {
+        const bytes = encodeControl({ kind: "closing", reason });
+        expect(bytes.at(-1)).toBe(number);
+        expect(decodeControl(bytes)).toEqual({ kind: "closing", reason });
+      }
+    });
+
     it("returns the bytes an `open` was decoded from", () => {
       expect(encodeControl(decodeOpen(vectors.valid)).toHex())
         .toBe(vectors.valid);
@@ -124,6 +147,43 @@ describe("session", () => {
       expect(() => encodeControl({ ...open, keys })).toThrow(
         "Invalid session keys",
       );
+    });
+  });
+
+  describe("an end of the session with an unknown reason (CONN-27)", () => {
+    for (
+      const end of [
+        { kind: "refused", reason: "unknown", features: [] },
+        { kind: "closing", reason: "unknown" },
+      ] as const
+    ) {
+      it(
+        "decodes a `" + end.kind + "`, and invites back only with a time",
+        () => {
+          const read = (retryAfterMs?: number) => {
+            const message = decodeControl(encodeControl({
+              ...end,
+              ...(retryAfterMs !== undefined && { retryAfterMs }),
+            }));
+            if (message.kind !== "refused" && message.kind !== "closing") {
+              throw new Error("Unexpected control");
+            }
+            return message;
+          };
+          expect(read().reason).toBe("unknown");
+          expect(invitesBack(read())).toBe(false);
+          expect(read(0).retryAfterMs).toBe(0);
+          expect(invitesBack(read(0))).toBe(true);
+        },
+      );
+    }
+
+    it("does not invite back after a known reason that states a time", () => {
+      expect(invitesBack({
+        kind: "closing",
+        reason: "features",
+        retryAfterMs: 5,
+      })).toBe(false);
     });
   });
 

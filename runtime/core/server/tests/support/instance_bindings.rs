@@ -5,7 +5,7 @@ use super::{
     cross_space_verbs::{described, holds, plan_changed, refused, reply},
     observations::created,
 };
-use commonfabric_core_abi::source::Diagnostic;
+use commonfabric_core_abi::{administration::LockEdit, source::Diagnostic};
 use commonfabric_core_compiler::PlanLock;
 use commonfabric_core_ir::{
     identity::Id,
@@ -1814,9 +1814,10 @@ export const Page = pattern((s:PatternState<State>)=>({add:add(s), items:s.items
     server.stop().await;
 }
 
-/// A child that a handler creates with the list of its parent keeps the plan it was
-/// created with. An update cannot give each person a value of a field that this plan
-/// reads as shared.
+/// A child that a handler creates with the list of its parent takes the new version of
+/// its pattern together with the parent. A child whose pattern has left the source keeps
+/// its plan. An update cannot give each person a value of a field that this plan reads as
+/// shared.
 #[tokio::test]
 async fn an_update_cannot_make_a_field_of_a_lent_list_personal() {
     let dir = tempfile::tempdir().unwrap();
@@ -1840,19 +1841,29 @@ export const Page = pattern((s:PatternState<State>)=>({
 }));
 "#;
     let personal = source.replace("{text:string}", "{text:PerUser<Default<string,\"none\">>}");
-    for (nonce, lent) in [(1, true), (11, false)] {
+    let renamed = personal
+        .replace("export const Note =", "export const Memo =")
+        .replace("= Note({", "= Memo({");
+    for (nonce, next, lent) in [
+        (1, &renamed, true),
+        (11, &renamed, false),
+        (21, &personal, true),
+    ] {
         let page = pattern(&mut owner, target, source, nonce).await;
         let app = instance(&mut owner, target, &page, nonce + 1, &[]).await;
         invoke_unit(&mut owner, app, "add", nonce + 2).await;
         if lent {
             invoke_unit(&mut owner, app, "lend", nonce + 3).await;
         }
-        let updated = upgrade(&mut owner, target, &personal, &page, nonce + 4, 1).await;
+        let updated = retiring(&mut owner, target, next, &page, nonce + 4).await;
         match updated {
-            SaveResult::Rejected { diagnostics } if lent => {
-                assert!(diagnostics[0].message.starts_with("ConsumerContractBroken"));
+            SaveResult::Rejected { diagnostics } if lent && next == &renamed => {
+                let told = &diagnostics[0].message;
+                for part in ["`Note`", "the list `entries`"] {
+                    assert!(told.contains(part), "{told}");
+                }
             }
-            SaveResult::Accepted { .. } if !lent => {}
+            SaveResult::Accepted { .. } if !lent || next == &personal => {}
             _ => panic!("{lent}: {updated:?}"),
         }
     }
@@ -1955,6 +1966,9 @@ async fn linked_page(items: &str, private: bool) -> LinkedPage {
     linked_page_with_lender(items, private, false).await.0
 }
 
+const WRITERS_ITEMS: &str =
+    "Default<{title: Confidential<string, Person<CurrentPrincipal>>}[], []>";
+
 /// A second instance can supply a collection whose role also limits the linked field.
 async fn linked_page_with_lender(
     items: &str,
@@ -2001,13 +2015,19 @@ async fn linked_page_with_lender(
     let [row] = &store.read(|s| s.scan_relation(key)).unwrap()[..] else {
         panic!("one row")
     };
-    assert!(stored_open(&store, row), "{items}: {row:?}");
     let field = FieldSource {
         instance: app.1,
         relation,
         row: row.id,
         field: page.fields[&relation].active["title"],
     };
+    if items == WRITERS_ITEMS {
+        let classes = LabelStore::open(&store).unwrap();
+        let title = classes.class_shape(row.field_labels[&field.field]).unwrap();
+        assert_eq!(title.confidentiality(), &[vec![Atom::User(did(&id(1)))]]);
+    } else {
+        assert!(stored_open(&store, row), "{items}: {row:?}");
+    }
     if private {
         let label = Label {
             confidentiality: vec![vec![Atom::User(did(&id(1)))]],
@@ -2037,8 +2057,8 @@ async fn linked_page_with_lender(
     (linked, lender)
 }
 
-/// A row stores the labels that its values brought along, and not what its pattern
-/// declares. A link to a field joins the declaration, as a direct read does.
+/// A link keeps the stored readers and joins the declaration, as a direct read
+/// does. The current principal in the stored label is the writer.
 ///
 /// For each declaration, the test tells which of three people read the value
 /// through the link, and which of them can copy it into a list without readers.
@@ -2065,12 +2085,7 @@ async fn a_linked_field_has_the_readers_that_its_pattern_declares() {
             only(2),
             none,
         ),
-        (
-            title("Confidential<string, Person<CurrentPrincipal>>"),
-            false,
-            all,
-            none,
-        ),
+        (WRITERS_ITEMS.to_owned(), false, only(1), none),
         (
             format!("Confidential<{list}, {first}>"),
             false,
@@ -3252,15 +3267,13 @@ async fn main_page_with_linked_text(server: &Server, owner: &mut Socket, items: 
     space
 }
 
-/// The member reads this space directly. A grant to read for the owner
-/// does not change whom CurrentPrincipal names on the linked field.
+/// A grant bounded to the member cannot disclose the writer's private text.
 #[tokio::test]
 async fn a_linked_text_of_the_main_page_names_the_member_even_with_a_grant() {
     let dir = tempfile::tempdir().unwrap();
     let server = Server::start(dir.path(), 99).await;
     let mut owner = server.connect(1).await;
-    let items = "Default<{title: Confidential<string, Person<CurrentPrincipal>>}[], []>";
-    let space = main_page_with_linked_text(&server, &mut owner, items).await;
+    let space = main_page_with_linked_text(&server, &mut owner, WRITERS_ITEMS).await;
     let page = pattern(&mut owner, space, SHOWS_PRIVATE_TEXTS, 18).await;
     let app = instance(&mut owner, space, &page, 19, &[]).await;
     let view = page.views.active["entry#Page.[UI]"];
@@ -3269,7 +3282,10 @@ async fn a_linked_text_of_the_main_page_names_the_member_even_with_a_grant() {
     let (mut tab, _) =
         socket::open_with_reader(url.clone(), 2, socket::browser(), Some(&grant)).await;
     let reply = open_view(&mut tab, subscription(space.0, app.1, view)).await;
-    assert_eq!(private_texts(&reply), "shared secret absent absent");
+    assert_eq!(private_texts(&reply), "shared withheld absent absent");
+    let mut writer = socket::authenticate_url(url.clone(), 1).await;
+    let own = open_view(&mut writer, subscription(space.0, app.1, view)).await;
+    assert_eq!(private_texts(&own), "shared secret absent absent");
 
     let source = EXPORTS_PRIVATE_TEXTS.replace("OWNER", &did(&id(2)));
     let page = pattern(&mut owner, space, &source, 20).await;
@@ -3277,7 +3293,8 @@ async fn a_linked_text_of_the_main_page_names_the_member_even_with_a_grant() {
     let view = page.views.active["entry#Page.written"];
     let (mut row, _) = socket::open_with_reader(url, 2, ClientKind::Row, Some(&grant)).await;
     let reply = open_view(&mut row, subscription(space.0, app.1, view)).await;
-    assert!(carries(&reply, "written secret-1"), "{reply:?}");
+    assert!(carries(&reply, "written withheld"), "{reply:?}");
+    assert!(!carries(&reply, "secret-1"), "{reply:?}");
     server.stop().await;
 }
 
@@ -7970,6 +7987,32 @@ pub(super) async fn upgrade(
     save_next(owner, target, source, lock, options).await.0
 }
 
+/// Saves the second version and retires names that it does not use.
+pub(super) async fn retiring(
+    owner: &mut Socket,
+    target: Space,
+    source: &str,
+    lock: &PlanLock,
+    nonce: u8,
+) -> SaveResult {
+    let mut edits = vec![];
+    loop {
+        let options = Options {
+            edits: edits.clone(),
+            ..options(nonce, Condition::ExpectedRevision(1))
+        };
+        let (saved, _) = save_next(owner, target, source, lock, options).await;
+        let Some((section, names)) = super::created_upgrades::missing_names(&saved) else {
+            return saved;
+        };
+        edits.extend(names.into_iter().map(|name| LockEdit {
+            section: section.clone(),
+            rename_to: None,
+            name,
+        }));
+    }
+}
+
 /// Saves a pattern's second version and its third. One save cannot remove a field
 /// of a list that has rows and add another one with a default.
 async fn save_two(owner: &mut Socket, target: Space, sources: [&str; 2], lock: &PlanLock) {
@@ -10650,7 +10693,10 @@ const lend = handler<void,State>((_,s)=>{const piece:InstanceRef<Bare> = Lent({l
 export const Page = pattern((s:PatternState<State>)=>({add:add(s),lend:lend(s)}));
 "#
     .replace("OWNER", &did(&id(1)));
-    let stricter = lender.replace("Words<T> = T;", "Words<T> = Confidential<T,Owner>;");
+    let stricter = lender
+        .replace("Words<T> = T;", "Words<T> = Confidential<T,Owner>;")
+        .replace("export const Lent =", "export const NextLent =")
+        .replace("= Lent({", "= NextLent({");
     for editing in [false, true] {
         each_front(|rooted, elsewhere| {
             let (lender, stricter) = (lender.clone(), stricter.clone());
@@ -10672,7 +10718,7 @@ export const Page = pattern((s:PatternState<State>)=>({add:add(s),lend:lend(s)})
                     if contains_value(&first.rows, text("line 0")))
                 };
                 let before = [has(&front.open(1).await), has(&front.open(2).await)];
-                let saved = upgrade(&mut owner, place, &stricter, &lock, 34, 1).await;
+                let saved = retiring(&mut owner, place, &stricter, &lock, 34).await;
                 assert!(matches!(saved, SaveResult::Accepted { .. }), "{saved:?}");
                 let after = [has(&front.open(1).await), has(&front.open(2).await)];
                 // A root and a page with an editor hold one version of each lineage in
@@ -11374,9 +11420,12 @@ async fn a_page_shows_a_card_on_an_earlier_version_after_saves_changed_its_lines
                 }
             };
             check(front.open(2).await, ["first", "turns 0"]);
-            let removed = listing("", "");
-            let later = listing(r#"; color:Default<string,"red">"#, "");
-            save_two(&mut owner, place, [&removed, &later], &front.card).await;
+            let next = |field| listing(field, "")
+                .replace("export const Card =", "export const NewCard =")
+                .replace("= Card({", "= NewCard({");
+            let removed = retiring(&mut owner, place, &next(""), &front.card, 30).await;
+            let later = next(r#"; color:Default<string,"red">"#);
+            accepted(upgrade(&mut owner, place, &later, &accepted(removed), 31, 2).await);
             check(front.open(2).await, ["first", "turns 0"]);
             invoke_unit(&mut owner, card, "add", 61).await;
             invoke_unit(&mut owner, card, "change", 62).await;
@@ -11587,8 +11636,8 @@ export const Page = pattern((s:PatternState<State>)=>({
     .await;
 }
 
-// The server evaluates a page only if the page shows a value of another
-// instance. A pattern that a handler makes is no part of the page.
+// Making a note in a handler does not make the note part of the page.
+// Reading its title or giving a part a field to write needs the server.
 #[tokio::test]
 async fn a_root_keeps_its_rows_unless_it_shows_a_value_of_another_instance() {
     let reads = FRONT
@@ -11611,8 +11660,14 @@ const make = handler<{title:string},{made?:InstanceRef<Titled>}>(({title},s)=>{
 const NewNote = pattern((s:PatternState<{made?:InstanceRef<Titled>}>)=>({make:make(s),[UI]:<b>new</b>}));
 export const Page"#,
         )
-        .replace("<p>Hello you</p>", "<NewNote made={s.shown}/>");
-    for (source, evaluated) in [(plain, false), (makes, false), (reads, true)] {
+        .replace("<p>Hello you</p>", "<NewNote/>");
+    let writes = makes.replace("<NewNote/>", "<NewNote made={s.shown}/>");
+    for (source, evaluated) in [
+        (plain, false),
+        (makes, false),
+        (writes, true),
+        (reads, true),
+    ] {
         let local = tokio::task::LocalSet::new();
         let read = async {
             let dir = tempfile::tempdir().unwrap();

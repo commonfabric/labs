@@ -17,14 +17,16 @@ describe("Backoff", () => {
       now += delay;
       return delay;
     };
-    expect(Array.from({ length: 8 }, attempt)).toEqual(
-      [0, 250, 500, 1000, 2000, 4000, 8000, 10_000],
+    expect(Array.from({ length: 7 }, attempt)).toEqual(
+      [250, 500, 1000, 2000, 4000, 8000, 10_000],
     );
     // A connection that closes soon continues the series.
     now += 5000;
     expect(attempt()).toBe(10_000);
     now += 30_000;
-    expect(attempt()).toBe(0);
+    expect(attempt()).toBe(10_000);
+    now += 30_001;
+    expect(attempt()).toBe(250);
   });
 
   it("goes on with a series of connections that opened nothing, however long each lasted", () => {
@@ -36,7 +38,7 @@ describe("Backoff", () => {
       delays.push(delay);
       now += delay + 60_000;
     }
-    expect(delays).toEqual([0, 250, 500, 0, 250]);
+    expect(delays).toEqual([250, 500, 1000, 250, 500]);
   });
 
   it("waits for the longest time that the ending sessions name", () => {
@@ -57,7 +59,7 @@ describe("Backoff", () => {
       return delay;
     };
     expect([attempt(40_000), attempt(), attempt(100), attempt()])
-      .toEqual([40_000, 250, 500, 1000]);
+      .toEqual([40_000, 500, 1000, 2000]);
   });
 
   it("stays within the longest delay of a timer", () => {
@@ -68,10 +70,17 @@ describe("Backoff", () => {
     }
   });
 
-  it("adds up to half of an interval at random", () => {
-    for (const [random, wait] of [[0, 1000], [0.5, 1250], [0.998, 1499]]) {
+  it("adds up to the length of an interval at random, and at most a minute (T-CONN-18)", () => {
+    for (
+      const [least, random, wait] of [
+        [1000, 0, 1000],
+        [1000, 0.5, 1500],
+        [1000, 0.999, 1999],
+        [600_000, 0.5, 630_000],
+      ]
+    ) {
       const backoff = new Backoff(() => 0, () => random);
-      backoff.postpone(1000);
+      backoff.postpone(least);
       expect(backoff.next()).toBe(wait);
     }
   });
