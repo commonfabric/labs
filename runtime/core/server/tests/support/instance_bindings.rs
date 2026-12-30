@@ -7098,10 +7098,10 @@ async fn a_button_does_not_write_a_field_that_needs_a_reviewed_press() {
     server.stop().await;
 }
 
-// SHARE-22. A reader can send a declared verb from a page. A session that acts
-// for that reader gets no page, and cannot send the page's event without one.
+// SHARE-22. The reader and the session acting for them can use the
+// declared sender verb from a page. Both need the control for a press.
 #[tokio::test]
-async fn a_session_that_acts_for_a_reader_presses_no_button() {
+async fn a_reader_and_their_agent_can_press_a_mounted_vote_button() {
     let source = r#"
 import {type AdmitsSender,handler,pattern,type Default,type PatternState,UI} from "@commonfabric/pattern-language";
 type State={votes:Default<{text:string}[],[]>};
@@ -7136,27 +7136,30 @@ export const Page=pattern((s:PatternState<State>)=>{
     assert!(matches!(control, Control::Welcome { .. }), "{control:?}");
     let reader = socket::authenticate_url(format!("ws://{}/ws", server.addr), 2).await;
     let view = lock.views.active["entry#Page.[UI]"];
-    assert_hidden(&mut agent, app, view).await;
-    let (space, instance) = (app.0.to_vec(), app.1.to_vec());
-    let (mut page, _) = socket::subscription(reader, space, instance, false, view).await;
-    let mut outcomes = vec![];
-    for (n, socket) in [(11, &mut agent), (12, &mut page)] {
+    let vote = |n| {
         let mut press = event(app, n, SpaceVerbId::Leave, vec![0; 4], None);
         press.plan = Some(plan.0);
         press.handler = lock.handlers.active["entry#vote"];
-        outcomes.push(invoke(socket, press).await.outcomes.remove(0).kind);
+        press
+    };
+    let unmounted = invoke(&mut agent, vote(10)).await;
+    assert!(
+        matches!(&unmounted.outcomes[0].kind, Outcome::Refused { reason }
+            if reason.class() == ReasonClass::NotFound),
+        "{unmounted:?}"
+    );
+    for (n, session) in [(11, agent), (12, reader)] {
+        let (mut tab, _) =
+            socket::subscription(session, app.0.to_vec(), app.1.to_vec(), false, view).await;
+        let reply = invoke(&mut tab, vote(n)).await;
+        assert!(
+            matches!(reply.outcomes[0].kind, Outcome::Committed { .. }),
+            "{reply:?}"
+        );
     }
-    assert!(
-        matches!(&outcomes[0], Outcome::Refused { reason } if reason.class() == ReasonClass::NotFound),
-        "{outcomes:?}"
-    );
-    assert!(
-        matches!(outcomes[1], Outcome::Committed { .. }),
-        "{outcomes:?}"
-    );
     let count = lock.views.active["entry#Page.count"];
     let count = rows(&mut owner, app, count, None).await;
-    assert_value(&count, Value::number(1.));
+    assert_value(&count, Value::number(2.));
     server.stop().await;
 }
 
