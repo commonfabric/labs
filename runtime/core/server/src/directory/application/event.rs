@@ -6371,6 +6371,19 @@ pub(super) fn record_classes(
     Ok(())
 }
 
+/// The home stopped answering during a rule evaluation. The sequencer must
+/// leave no outcome that a retry would take for a refusal.
+#[derive(Debug)]
+struct WaitingForHome;
+
+impl std::fmt::Display for WaitingForHome {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("The home cannot confirm the delegation")
+    }
+}
+
+impl std::error::Error for WaitingForHome {}
+
 /// Admission and evaluation run under the directory lock. The authority
 /// registry can also change independently between evaluation and commit.
 fn commit(
@@ -6590,10 +6603,20 @@ fn commit_batch(
         },
         |_, view| {
             let at = now().max(time as u64);
+            let active = |peer: &Peer| -> binding::Result<bool> {
+                let live = peer.verified.live_at_commit(at).ok_or_else(|| {
+                    binding::Error::Io(std::io::Error::new(
+                        std::io::ErrorKind::WouldBlock,
+                        WaitingForHome,
+                    ))
+                })?;
+                Ok(live && peer.active())
+            };
             if let Some(mut edit) = first.take() {
-                pair_expired = caller.is_none_or(|Caller { peer, .. }| {
-                    !peer.active() || peer.verified.live_at_commit(at).is_err()
-                });
+                pair_expired = match caller {
+                    Some(caller) => !active(caller.peer)?,
+                    None => true,
+                };
                 if pair_expired {
                     edit.commit_decision
                         .refuse(RefusalReason::class(ReasonClass::ENDED));
@@ -6608,7 +6631,7 @@ fn commit_batch(
                 ..
             }) = caller
                 && let Some(reason) = writer_refusal(
-                    !pair_expired && peer.active() && peer.verified.live_at_commit(at).is_ok(),
+                    !pair_expired && active(peer)?,
                     message.and_then(|m| crate::directory::gesture::deadline(peer, m)),
                     at,
                 )

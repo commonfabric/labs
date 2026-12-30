@@ -1049,16 +1049,18 @@ impl Verified {
 
     /// Restored work can begin on a connector answer or while a space opens.
     /// A revocation can arrive during either evaluation. Check the home record
-    /// again when the sequencer decides the write.
-    pub(crate) fn live_at_commit(&self, time: u64) -> Result<(), Closing> {
-        self.live(time)?;
+    /// again when the sequencer decides the write. None means the home
+    /// cannot answer and the event must wait.
+    pub(crate) fn live_at_commit(&self, time: u64) -> Option<bool> {
+        if self.live(time).is_err() {
+            return (!self.undecided(time)).then_some(false);
+        }
         if self.links.is_empty()
             && let Some(Some(limits)) = self.limits.get()
-            && limits.revoked(self.policy.as_ref()) != Some(false)
         {
-            return Err(Closing::Authority);
+            return limits.revoked(self.policy.as_ref()).map(|revoked| !revoked);
         }
-        Ok(())
+        Some(true)
     }
 
     /// Whether this stands for a session that has ended, and nobody can say now

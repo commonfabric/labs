@@ -568,6 +568,17 @@ impl Peer {
 
     pub(super) fn access(&self, live: &Live) -> Option<Role> {
         self.registry.principal(&self.token)?;
+        self.role_if_live(live)
+    }
+
+    /// Whether word about a delegation could still allow a rule to run.
+    /// A lost role or an excluded space is already decisive.
+    pub(super) fn awaits_access(&self, live: &Live) -> bool {
+        self.role_if_live(live).is_some_and(Role::can_read)
+            && self.verified.undecided(crate::lifecycle::now())
+    }
+
+    fn role_if_live(&self, live: &Live) -> Option<Role> {
         if !self.verified.covers(&live.core.space_id()) {
             return None;
         }
@@ -4329,7 +4340,6 @@ impl Shared {
             (peer, _) => peer,
         };
         let peer = peer.as_ref();
-        let undecided = peer.is_some_and(|p| p.verified.undecided(crate::lifecycle::now()));
         let before = self.last_cut(space)?;
         // The source can change while the rules wait for a turn.
         let current = turn.current && !self.catalog.superseded(&turn.cause)?;
@@ -4339,12 +4349,8 @@ impl Shared {
         // The requests that the rules send are part of the chain too, and can be
         // published before the first event.
         let _chain = RunningChain::start(self, space, cause.depth);
-        let (mut live, retry, busy) = if undecided {
-            live.fire_creator_issues(&cause, current, held, &self.policy)?
-        } else {
-            let peer = peer.map(|peer| &**peer);
-            live.fire_space_issues(&cause, peer, current, held, &self.policy)?
-        };
+        let (mut live, retry, busy) =
+            live.fire_space_issues(&cause, peer.map(Arc::as_ref), current, held, &self.policy)?;
         // The events can change what further spaces show, and what their rules
         // read. A later event or refusal can commit too, so those rules run for
         // the last commit.
@@ -4894,71 +4900,87 @@ impl Shared {
         self: &Arc<Self>,
         id: SpaceId,
         held: HeldBy,
-        mut at: u64,
+        at: u64,
         writer: Weak<Peer>,
     ) {
         let shared = self.clone();
         self.tasks.spawn(async move {
-            let mut delay = at.saturating_sub(crate::lifecycle::now());
-            loop {
-                let turn = tokio::select! {
-                    _ = shared.stop.cancelled() => return,
-                    turn = async {
-                        tokio::time::sleep(std::time::Duration::from_millis(delay)).await;
-                        shared.turn_once_admitted(id).await
-                    } => turn,
+            shared.retry_issue(id, held, at, writer, &shared.stop).await;
+        });
+    }
+
+    async fn retry_issue(
+        self: &Arc<Self>,
+        id: SpaceId,
+        held: HeldBy,
+        mut at: u64,
+        writer: Weak<Peer>,
+        cancelled: &CancellationToken,
+    ) {
+        let mut delay = at.saturating_sub(crate::lifecycle::now());
+        loop {
+            let turn = tokio::select! {
+                _ = cancelled.cancelled() => return,
+                turn = async {
+                    tokio::time::sleep(std::time::Duration::from_millis(delay)).await;
+                    self.turn_once_admitted(id).await
+                } => turn,
+            };
+            let Some(mut turn) = turn else {
+                self.update_read_timer(id, held, at, None);
+                return;
+            };
+            // A replacement takes the same turn. Check after acquiring
+            // it, even when the two waits have the same stored deadline.
+            if cancelled.is_cancelled() {
+                return;
+            }
+            let host = self.clone();
+            let session = writer.clone();
+            let retry = tokio::task::spawn_blocking(move || {
+                if !host.update_read_timer(id, held, at, Some(at)) {
+                    return Ok(HeldRetry::Done);
+                }
+                let retry = host.send_held(&mut turn, id, held, &session, at);
+                let next = match retry {
+                    Ok(HeldRetry::At(next)) => Some(next),
+                    Ok(HeldRetry::Busy | HeldRetry::Waits(_)) => Some(at),
+                    Ok(HeldRetry::Done) | Err(_) => None,
                 };
-                let Some(mut turn) = turn else {
-                    shared.update_read_timer(id, held, at, None);
-                    return;
-                };
-                let host = shared.clone();
-                let session = writer.clone();
-                let retry = tokio::task::spawn_blocking(move || {
-                    if !host.update_read_timer(id, held, at, Some(at)) {
-                        return Ok(HeldRetry::Done);
-                    }
-                    let retry = host.send_held(&mut turn, id, held, &session, at);
-                    let next = match retry {
-                        Ok(HeldRetry::At(next)) => Some(next),
-                        Ok(HeldRetry::Busy | HeldRetry::Waits(_)) => Some(at),
-                        Ok(HeldRetry::Done) | Err(_) => None,
-                    };
-                    host.update_read_timer(id, held, at, next);
-                    let live = turn.slot.live.as_ref();
-                    if live.is_some_and(|l| l.application.pending) {
-                        host.deliver(turn);
-                    }
-                    retry
-                })
-                .await;
-                match retry {
-                    Ok(Ok(HeldRetry::Done)) => return,
-                    Ok(Ok(HeldRetry::At(next))) => {
-                        at = next;
-                        delay = at.saturating_sub(crate::lifecycle::now());
-                    }
-                    // The stored deadline stays the scan identity. A space that
-                    // closes and opens meanwhile reads it from there.
-                    Ok(Ok(HeldRetry::Waits(next))) => {
-                        delay = next.saturating_sub(crate::lifecycle::now());
-                    }
-                    Ok(Ok(HeldRetry::Busy)) => {
-                        // Keep the original deadline as the scan identity.
-                        delay = 50;
-                        #[cfg(test)]
-                        shared.issue_busy.notify_one();
-                    }
-                    Ok(Err(error)) => {
-                        return crate::auth::log_error("Cannot retry deferred issue", error);
-                    }
-                    Err(error) => {
-                        shared.update_read_timer(id, held, at, None);
-                        return crate::auth::log_error("Deferred issue task failed", error);
-                    }
+                host.update_read_timer(id, held, at, next);
+                let live = turn.slot.live.as_ref();
+                if live.is_some_and(|l| l.application.pending) {
+                    host.deliver(turn);
+                }
+                retry
+            })
+            .await;
+            match retry {
+                Ok(Ok(HeldRetry::Done)) => return,
+                Ok(Ok(HeldRetry::At(next))) => {
+                    at = next;
+                    delay = at.saturating_sub(crate::lifecycle::now());
+                }
+                // The stored deadline stays the scan identity. A space that
+                // closes and opens meanwhile reads it from there.
+                Ok(Ok(HeldRetry::Waits(next))) => {
+                    delay = next.saturating_sub(crate::lifecycle::now());
+                }
+                Ok(Ok(HeldRetry::Busy)) => {
+                    // Keep the original deadline as the scan identity.
+                    delay = 50;
+                    #[cfg(test)]
+                    self.issue_busy.notify_one();
+                }
+                Ok(Err(error)) => {
+                    return crate::auth::log_error("Cannot retry deferred issue", error);
+                }
+                Err(error) => {
+                    self.update_read_timer(id, held, at, None);
+                    return crate::auth::log_error("Deferred issue task failed", error);
                 }
             }
-        });
+        }
     }
 
     fn send_held(
@@ -23828,6 +23850,22 @@ export const Tasks=pattern((s:PatternState<State>)=>{
     /// that changed the board ends. The server can still hold that session.
     #[tokio::test]
     async fn a_waiting_rule_runs_with_the_limits_of_a_session_that_has_ended() -> HostResult<()> {
+        waiting_rule(None).await
+    }
+
+    /// The home answers at evaluation but is away at commit. Its absence
+    /// neither authorizes a write nor consumes the rule's only call.
+    #[tokio::test]
+    async fn a_rule_waits_if_the_home_is_away_at_commit() -> HostResult<()> {
+        let later = Later {
+            first_known: true,
+            ..Default::default()
+        };
+        waiting_rule(Some(Arc::new(later))).await
+    }
+
+    async fn waiting_rule(later: Option<Arc<Later>>) -> HostResult<()> {
+        use std::time::Duration;
         let host = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
         let (_lease, person, _output) = connect(&host);
         let (lease, delegate, _replies) = connect_writer(&host, AuthorityCase::DelegateWriter);
@@ -23847,8 +23885,25 @@ export const Tasks=pattern((s:PatternState<State>)=>{
         drop(turn);
         drop(lease);
         assert!(!delegate.active());
+        if let Some(later) = &later {
+            let mut policy = host.config.delegations.clone().unwrap();
+            policy.revocations = later.clone();
+            *shared.delegations.lock().unwrap() = Some(policy);
+        }
         drop(occupied);
-        rules_have_run(shared).await?;
+        if let Some(later) = later {
+            // The initial evaluation, the commit and a new evaluation.
+            tokio::time::timeout(Duration::from_secs(30), async {
+                while later.asked() < 3 {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await?;
+            assert_eq!(watcher.sent_as(dir.path())?, [0, 0]);
+            assert!(!shared.catalog.pending_rules(None)?.is_empty());
+            later.tell();
+        }
+        tokio::time::timeout(Duration::from_secs(60), rules_have_run(shared)).await??;
         assert_eq!(watcher.sent_as(dir.path())?, [0, 1]);
         assert_eq!(watcher.agents(shared).await?, [person.session.principal]);
         let turn = shared.turn(watcher.id).await.unwrap();
@@ -23878,6 +23933,7 @@ export const Tasks=pattern((s:PatternState<State>)=>{
     /// Does not know whether a delegation was revoked until the test says so.
     #[derive(Default)]
     struct Later {
+        first_known: bool,
         asked: std::sync::atomic::AtomicUsize,
         known: std::sync::atomic::AtomicBool,
         revoked: std::sync::atomic::AtomicBool,
@@ -23900,9 +23956,11 @@ export const Tasks=pattern((s:PatternState<State>)=>{
             _: commonfabric_core_identity::DelegationId,
             _: &commonfabric_core_identity::MlDsa65Did,
         ) -> Option<bool> {
-            self.asked
+            let previous = self
+                .asked
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            let known = self.known.load(std::sync::atomic::Ordering::Relaxed);
+            let known = (self.first_known && previous == 0)
+                || self.known.load(std::sync::atomic::Ordering::Relaxed);
             known.then(|| self.revoked.load(std::sync::atomic::Ordering::Relaxed))
         }
 
@@ -23932,9 +23990,14 @@ export const Tasks=pattern((s:PatternState<State>)=>{
         let at = crate::lifecycle::now();
         assert!(restored.verified.live(at).is_ok());
         later
+            .known
+            .store(false, std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(restored.verified.live_at_commit(at), None);
+        later.tell();
+        later
             .revoked
             .store(true, std::sync::atomic::Ordering::Relaxed);
-        assert!(restored.verified.live_at_commit(at).is_err());
+        assert_eq!(restored.verified.live_at_commit(at), Some(false));
         Ok(())
     }
 
@@ -23985,6 +24048,28 @@ export const Tasks=pattern((s:PatternState<State>)=>{
         assert!(!word.is_finished());
         later.tell();
         word.await?;
+        Ok(())
+    }
+
+    /// Word can arrive while the stored deadline is still in the future.
+    /// Replacing that scan also cancels its scheduled retry.
+    #[tokio::test(start_paused = true)]
+    async fn replacing_a_wait_cancels_the_retry_that_already_has_word() -> HostResult<()> {
+        let host = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
+        let (_lease, delegate, _output) = connect_writer(&host, AuthorityCase::DelegateWriter);
+        let limits = delegate.verified.limits().unwrap().clone();
+        let dir = tempfile::tempdir()?;
+        let directory = open_watched(dir.path())?;
+        let shared = &directory.shared;
+        let scan = ([3; 32], 5, crate::lifecycle::now() + 60_000);
+        let key = (scan.0, scan.1);
+        shared.await_word(scan, limits.clone(), Some(0));
+        let earlier = shared.undecided_scans.lock().unwrap()[&key].clone();
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        shared.await_word(scan, limits, Some(0));
+        assert!(earlier.is_cancelled());
+        assert!(!shared.undecided_scans.lock().unwrap()[&key].is_cancelled());
+        directory.shutdown().await;
         Ok(())
     }
 
@@ -24061,6 +24146,22 @@ export const Tasks=pattern((s:PatternState<State>)=>({
         Ok(())
     }
 
+    #[tokio::test]
+    async fn an_answer_without_scans_removes_limits_of_a_failed_commit() -> HostResult<()> {
+        let host = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
+        let (_lease, delegate, _output) = connect_writer(&host, AuthorityCase::DelegateWriter);
+        let limits = delegate.verified.limits().unwrap().clone();
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("space.sqlite");
+        let mut store = Store::open(&path)?;
+        store.install_origins()?;
+        super::super::restore::record_scan_limits(&path, &[(1, limits)])?;
+        assert!(store.scan_limits(1)?.is_some());
+        super::super::restore::record_scan_limits(&path, &[])?;
+        assert!(store.scan_limits(1)?.is_none());
+        Ok(())
+    }
+
     /// A delegate changes a board, and then nobody can say whether they still have
     /// access. The rule of another space that runs as its creator does not wait.
     #[tokio::test]
@@ -24086,8 +24187,8 @@ export const Tasks=pattern((s:PatternState<State>)=>({
         drop(occupied);
         creator_has_sent(&watcher, dir.path()).await?;
         assert!(later.asked() > 0);
-        later.tell();
-        rules_have_run(shared).await?;
+        // The cause must settle while the home is still unavailable.
+        tokio::time::timeout(std::time::Duration::from_secs(60), rules_have_run(shared)).await??;
         assert_eq!(watcher.sent_as(dir.path())?, [1, 0]);
         Ok(())
     }

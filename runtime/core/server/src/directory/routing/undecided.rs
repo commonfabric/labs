@@ -71,6 +71,19 @@ impl Shared {
         }
     }
 
+    /// A scan that has its turn and can decide the event no longer waits,
+    /// even if it runs as part of reopening its space.
+    pub(in crate::directory) fn end_wait(&self, space: SpaceId, ingress: u64) {
+        if let Some(wait) = self
+            .undecided_scans
+            .lock()
+            .unwrap()
+            .remove(&(space, ingress))
+        {
+            wait.cancel();
+        }
+    }
+
     /// Evaluates the scan with this ingress in `space` again once there is word
     /// about the session with `limits`, or when an allowance `renews`. The scan has
     /// the deadline `at` until then. An earlier wait for the same scan ends.
@@ -81,7 +94,7 @@ impl Shared {
         renews: Option<u64>,
     ) {
         let shared = self.clone();
-        let replaced = CancellationToken::new();
+        let replaced = self.stop.child_token();
         {
             let mut scans = self.undecided_scans.lock().unwrap();
             if let Some(earlier) = scans.insert((space, ingress), replaced.clone()) {
@@ -89,19 +102,19 @@ impl Shared {
             }
         }
         self.tasks.spawn(async move {
+            // The same wait owns the retry until it has the turn of the
+            // space. A replacement can cancel either part.
             tokio::select! {
-                _ = shared.stop.cancelled() => return,
                 _ = replaced.cancelled() => return,
                 () = shared.time_or_word(renews, Some(&limits)) => (),
             }
-            {
-                let mut scans = shared.undecided_scans.lock().unwrap();
-                if replaced.is_cancelled() {
-                    return;
-                }
+            shared
+                .retry_issue(space, HeldBy::Commit(ingress), at, Weak::new(), &replaced)
+                .await;
+            let mut scans = shared.undecided_scans.lock().unwrap();
+            if !replaced.is_cancelled() {
                 scans.remove(&(space, ingress));
             }
-            shared.schedule_issue(space, HeldBy::Commit(ingress), at, Weak::new());
         });
     }
 }

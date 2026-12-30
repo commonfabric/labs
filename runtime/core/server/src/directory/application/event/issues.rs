@@ -493,7 +493,15 @@ impl Live {
                 Delayed::Refused => continue,
                 Delayed::Gone => None,
             };
-            if peer.is_some_and(|p| p.verified.undecided(now())) {
+            let readable = self.reads_instance(key, actor)?;
+            let same = cause.as_ref().is_none_or(|cause| *cause == writer);
+            if readable
+                && same
+                && installed
+                    .as_ref()
+                    .is_some_and(|i| runs(&i.plan, true, |_| true))
+                && peer.is_some_and(|p| p.awaits_access(&self))
+            {
                 // The stored scan stays as it is. The events of the instance's
                 // creator do not depend on the session (VIEW-90).
                 let mut own = LocalScan {
@@ -532,11 +540,15 @@ impl Live {
                 }
                 continue;
             }
-            let readable = self.reads_instance(key, actor)?;
+            if target.handler == RESTRICTED_SCAN
+                && let Some(directory) = self.directory()
+            {
+                directory.end_wait(self.core.space_id(), ingress);
+            }
             // The events of a person need that person's access. The other
             // events of the instance run as its creator.
             let admitted = readable
-                && cause.as_ref().is_none_or(|cause| *cause == writer)
+                && same
                 && (target.handler == ISSUE_SCAN
                     || peer.is_some_and(|p| {
                         p.access(&self).is_some_and(Role::can_read)
@@ -818,6 +830,8 @@ struct Evaluated {
     waiting: BTreeSet<[u8; 32]>,
     /// Whether a rule that runs as a person did not run.
     unrun: bool,
+    /// A rule for the person can still run once the home answers.
+    needs_word: bool,
 }
 
 impl Live {
@@ -861,7 +875,14 @@ impl Live {
             mut busy,
             mut waiting,
             unrun,
+            needs_word,
         } = evaluated;
+        if needs_word {
+            // Leave the person's events pending. The creators may have sent
+            // theirs, or still need an allowance or a Home.
+            let at = retry.into_iter().chain(opens).min();
+            return Ok((self, Some(RuleRetry::Undecided(at)), busy));
+        }
         // The events that the change made due use the allowance first. The rest is
         // for the refusals. A rule that waits for a turn has not said yet what is
         // due, and the allowance can have renewed since an event was held back.
@@ -955,21 +976,6 @@ impl Live {
         Ok((self, retry, busy))
     }
 
-    /// As [`Self::fire_space_issues`], while nobody can say whether the delegation
-    /// of the session that made the change was revoked. The events of a person wait
-    /// and are not refused. Those of the creators do not depend on that session.
-    pub(in crate::directory) fn fire_creator_issues(
-        self,
-        cause: &PendingRule,
-        current: bool,
-        held: &BTreeSet<SpaceId>,
-        settings: &CreationPolicy,
-    ) -> HostResult<(Self, Option<RuleRetry>, BTreeSet<SpaceId>)> {
-        let (live, evaluated) = self.evaluate_cause(cause, None, current, held, settings)?;
-        let retry = RuleRetry::Undecided(evaluated.retry.into_iter().chain(evaluated.opens).min());
-        Ok((live, Some(retry), evaluated.busy))
-    }
-
     /// Sends the events that `cause` made due, as far as the allowances of their
     /// rules permit.
     fn evaluate_cause(
@@ -992,6 +998,8 @@ impl Live {
         let mut retry = None;
         let served = self.application.served_causes.contains(&cause.id);
         let mut unrun = !current && !served;
+        let undecided = current && peer.is_some_and(|p| p.awaits_access(&self));
+        let mut needs_word = false;
         let mut waiting = BTreeSet::new();
         let mut busy = BTreeSet::new();
         let mut opens = None;
@@ -1015,6 +1023,7 @@ impl Live {
             let mut fires = |plan: &ExecutablePlan| {
                 let personal = personal(plan);
                 unrun |= personal && !admitted && !served;
+                needs_word |= personal && readable && undecided;
                 // A writer can be between its commit and the queue. This is
                 // certain with the turn of the source.
                 if personal && may_read && !current && !served && !held.contains(&cause.cut.source)
@@ -1091,6 +1100,7 @@ impl Live {
                 busy,
                 waiting,
                 unrun,
+                needs_word,
             },
         ))
     }
@@ -2513,7 +2523,26 @@ impl Live {
                                 signed: None,
                                 replay: None,
                             }),
-                        )?;
+                        );
+                        if let Err(binding::Error::Io(error)) = &report
+                            && error.get_ref().is_some_and(|e| e.is::<WaitingForHome>())
+                        {
+                            // The next evaluation asks with a fresh view of the
+                            // delegation. Keep this call and its allowance.
+                            self.core = SpaceInstance::open(store, settings.sender_role)?;
+                            settings.configure(&mut self.core);
+                            self.application.reserved()?.release(&entry);
+                            *used -= 1;
+                            if let Some(scan) = local.as_mut() {
+                                scan.deferred.insert(target.encode());
+                            }
+                            if let Some(listed) = listed {
+                                listed.held.extend(row_owner);
+                            }
+                            retry = Some(now());
+                            break;
+                        }
+                        let report = report?;
                         sent = true;
                         let applied = report.outcomes.iter().any(|(_, o)| o.applied());
                         if applied {

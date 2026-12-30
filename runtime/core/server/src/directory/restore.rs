@@ -1581,9 +1581,6 @@ pub(super) fn record_scan_limits(
     database: &Path,
     scans: &[(u64, Arc<SessionLimits>)],
 ) -> HostResult<()> {
-    if scans.is_empty() {
-        return Ok(());
-    }
     let mut db = space_writer(database)?;
     let tx = db.transaction()?;
     // An earlier commit with such a record can have failed.
