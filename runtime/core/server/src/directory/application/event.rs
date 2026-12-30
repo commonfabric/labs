@@ -6680,6 +6680,7 @@ fn unrecorded(error: &AdminError) -> Option<ReasonClass> {
         | HistoryError::Labels(_)
         | HistoryError::OutsideHistory { .. }
         | HistoryError::NoEventAtGenesis
+        | HistoryError::LayoutChanged(_)
         | HistoryError::RecoveryRefused(_) => None,
     }
 }
