@@ -945,9 +945,9 @@ mod tests {
         }
     }
 
-    #[cfg(feature = "tooling")]
+    #[cfg(all(feature = "tooling", not(target_arch = "wasm32")))]
     #[test]
-    fn the_first_window_and_its_delta_follow_the_session_encoding() {
+    fn the_native_decoder_reads_the_first_window_and_its_delta_in_both_encodings() {
         use super::super::{Reader, blob, id_from_bytes};
         use commonfabric_core_exec::client::views::{Edit, Field};
         use commonfabric_core_ir::plan::ViewId;
