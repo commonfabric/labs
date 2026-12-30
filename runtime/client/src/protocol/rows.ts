@@ -2,7 +2,12 @@
 
 import { utf8Compare } from "@commonfabric/text/utf8";
 
-import { type Bytes, FrameReader, MAX_TEXT_UNITS } from "./binary.ts";
+import {
+  type Bytes,
+  compareBytes,
+  FrameReader,
+  MAX_TEXT_UNITS,
+} from "./binary.ts";
 import type { PatternStep } from "./collaborative.ts";
 import type { Described, InterfaceField, StructuralType } from "./describe.ts";
 import type { FirstMessage, FrameMessage } from "./messages.ts";
@@ -247,9 +252,14 @@ export function readWindows(r: FrameReader) {
         if (unavailable && labels.length !== 1) {
           throw new TypeError("Expected the label of a reason");
         }
+        let previousRow: Bytes | undefined;
         const references = form === 1
           ? r.list(() => {
             const row = r.bytes(32);
+            if (previousRow && compareBytes(previousRow, row) >= 0) {
+              throw new TypeError("Row references must be strictly increasing");
+            }
+            previousRow = row;
             r.u32();
             return row;
           })

@@ -398,6 +398,39 @@ describe("row deliveries from the signed socket", () => {
     }
   });
 
+  it("orders references by the entire row ID within each field", () => {
+    const read = (last: number) => {
+      const w = new FrameWriter("payload");
+      w.u32(1);
+      w.u8(3);
+      for (const word of [1, 7, 0, 1]) w.u32(word);
+      w.u8(2);
+      w.bytes(new Uint8Array(32));
+      w.bool(false);
+      w.u32(2);
+      for (const field of [1, 2]) {
+        w.u32(field);
+        w.u8(1);
+        w.u8(0);
+        w.bool(false);
+        w.u32(1);
+        w.u32(0);
+        if (field === 1) w.blob(Uint8Array.of(1));
+        w.u32(2);
+        for (const id of [2, last]) {
+          w.bytes(new Uint8Array(32).fill(id, 31));
+          w.u32(7);
+        }
+      }
+      return projectionEdits(w.finish(), true, "review")[0].edits[0];
+    };
+    const edit = read(3);
+    if (edit.kind !== "update") throw new Error("Expected an update");
+    expect(edit.fields.get(2)?.references?.map((r) => r[31])).toEqual([2, 3]);
+    expect(() => read(2)).toThrow("strictly increasing");
+    expect(() => read(1)).toThrow("strictly increasing");
+  });
+
   it("requires a placement in the same window for a placed update", () => {
     const w = new FrameWriter("payload");
     w.u32(1);
