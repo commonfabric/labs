@@ -740,13 +740,19 @@ impl Client {
     /// Whether this event has a durable refusal, even after the replay
     /// window ends. An absent or ambiguous receipt cannot authorize a new ID.
     pub fn journaled_refusal(&self, id: Id) -> Result<bool> {
+        Ok(self.journaled_status(id)?.as_deref() == Some("refused"))
+    }
+
+    /// The status on a stored receipt, without its result or reason.
+    /// A missing receipt leaves the effect of the event uncertain.
+    pub fn journaled_status(&self, id: Id) -> Result<Option<String>> {
         let Some(entry) = self.optional_entry(id)? else {
-            return Ok(false);
+            return Ok(None);
         };
         Ok(self
             .journal
             .receipt(&entry)?
-            .is_some_and(|receipt| receipt["status"] == "refused"))
+            .and_then(|receipt| receipt["status"].as_str().map(str::to_owned)))
     }
 
     /// Checks for settlement before resending an uncertain invocation.

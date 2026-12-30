@@ -149,9 +149,19 @@ impl Invocation {
             Some(state) => Sequencer::resume(store, state),
             None => Sequencer::open(store, Default::default())?,
         };
+        self.submit_overlay(&mut seq, review, EventOverlay::new(decision), run)
+    }
+
+    pub(super) fn submit_overlay(
+        &self,
+        seq: &mut Sequencer<'_>,
+        review: Option<VerifiedReview>,
+        overlay: EventOverlay,
+        run: impl FnOnce(&SpaceTransaction<'_, '_>) -> binding::Result<Value>,
+    ) -> binding::Result<Outcome> {
         let report = seq.submit_space(
             &self.event(review),
-            EventOverlay::new(decision),
+            overlay,
             BatchOptions::default(),
             |tx| run(tx).map(SpaceResult::from),
         )?;

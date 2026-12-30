@@ -2179,60 +2179,6 @@ impl Live {
     }
 }
 
-pub(in crate::directory) struct Notice {
-    pub(in crate::directory) requester: [u8; 32],
-    source: [u8; 32],
-    queue: [u8; 32],
-    request: [u8; 32],
-    status: String,
-    ingress: u64,
-    batch: u64,
-}
-
-fn is_notice(target: EventTarget) -> bool {
-    matches!(
-        target.handler,
-        crate::connectors::NOTICE | crate::connectors::CANCEL_NOTICE
-    )
-}
-
-/// Finds the verb of a home that takes notices, and gives `texts` the numbers
-/// that its arguments have. A home can run another version of the server's
-/// pattern, or a pattern of its owner's, so the installed plan and its lock
-/// decide. A verb that needs a reviewed press takes no event from the server.
-fn notice_event(
-    plan: &ExecutablePlan,
-    lock: Option<&[u8]>,
-    texts: [(&str, String); 4],
-) -> Option<(VerbId, HandlerId, BTreeMap<u32, Value>)> {
-    let interface = &plan.interface;
-    let (&id, verb) = interface
-        .verbs
-        .iter()
-        .find(|(_, verb)| verb.name.current.index_key() == b"announceAgent")?;
-    if plan.needs_gesture(verb) {
-        return None;
-    }
-    let lock = PlanLock::parse(std::str::from_utf8(lock?).ok()?).ok()?;
-    let names = lock.verb_fields().remove(&id.0)?;
-    let TypeDef::Row { fields } = &plan.types[verb.argument_row_type.0 as usize] else {
-        return None;
-    };
-    let mut texts = BTreeMap::from(texts);
-    let mut values = BTreeMap::new();
-    for (&FieldId(slot), field) in fields {
-        let value = match texts.remove(names.get(slot as usize)?.as_str()) {
-            Some(text) if plan.types[field.ty.0 as usize] == TypeDef::String => {
-                Value::Text(text.as_str().into())
-            }
-            None if field.optional => Value::Undefined,
-            _ => return None,
-        };
-        values.insert(slot, value);
-    }
-    texts.is_empty().then_some((id, verb.handler, values))
-}
-
 impl Live {
     pub(super) fn stage_internal(
         &mut self,
@@ -2264,220 +2210,6 @@ impl Live {
                 });
         }
         Ok(())
-    }
-
-    /// The durable handoff names only the source row. Read its latest state
-    /// on redelivery so a delayed wake cannot revive a completed request. That
-    /// state makes the earlier notices of the request superfluous.
-    pub(in crate::directory) fn notices(&self) -> HostResult<Vec<Notice>> {
-        use crate::directory::system::REQUESTS;
-        let relation = crate::connectors::requests();
-        let fields = &REQUESTS.compiled.updated_lock.fields[&relation.relation.0].active;
-        let mut reader = self.reader.borrow_mut();
-        let mut notices = vec![];
-        let mut newer = BTreeSet::new();
-        for pending in reader.read(pending_internal)?.into_iter().rev() {
-            let e = pending.event;
-            let target = e.target();
-            if !is_notice(target)
-                || self
-                    .application
-                    .effects
-                    .harness_target(target.instance)
-                    .is_none()
-            {
-                continue;
-            }
-            let Some(request) = target.owning_row else {
-                continue;
-            };
-            if !newer.insert((target.instance, request)) {
-                continue;
-            }
-            let batch = pending.causing_batch.ok_or("Missing notice batch")?;
-            let notice = |status: String| Notice {
-                requester: e.principal().0,
-                source: self.core.space_id(),
-                queue: target.instance,
-                request,
-                status,
-                ingress: e.ingress(),
-                batch,
-            };
-            // A notice follows its row's insertion, so a missing row was removed.
-            let Some(row) = reader.read(|s| s.get(relation, &request))? else {
-                notices.push(notice("removed".into()));
-                continue;
-            };
-            if row.owner != target.instance
-                || row.fields.get(&fields["requester"])
-                    != Some(&Stored::Opaque(
-                        Text::from(did(&e.principal().0).as_str())
-                            .index_key()
-                            .to_vec(),
-                    ))
-            {
-                continue;
-            }
-            let Some(Stored::Text(state)) = row.fields.get(&fields["status"]) else {
-                continue;
-            };
-            notices.push(notice(
-                if target.handler == crate::connectors::CANCEL_NOTICE {
-                    "canceled".into()
-                } else {
-                    String::from_utf8(state.clone())?
-                },
-            ));
-        }
-        notices.reverse();
-        Ok(notices)
-    }
-
-    /// Completes the notice and the earlier ones of its request.
-    pub(in crate::directory) fn acknowledge_notice(
-        mut self,
-        notice: &Notice,
-        settings: &CreationPolicy,
-    ) -> HostResult<Self> {
-        let mut delivered = self.reader.borrow_mut().read(pending_internal)?;
-        delivered.retain(|record| {
-            let target = record.event.target();
-            is_notice(target)
-                && target.instance == notice.queue
-                && target.owning_row == Some(notice.request)
-                && record.event.ingress() <= notice.ingress
-        });
-        if delivered.is_empty() {
-            return Ok(self);
-        }
-        let mut store = self.core.into_store()?;
-        store.write(|w| {
-            for record in &delivered {
-                let batch = record.causing_batch.unwrap_or(notice.batch);
-                let ingress = record.event.ingress();
-                let outcome = b"delivered";
-                commonfabric_core_store::events::complete_internal(w, ingress, batch, outcome)?;
-            }
-            Ok(())
-        })?;
-        self.core = SpaceInstance::open(store, settings.sender_role)?;
-        settings.configure(&mut self.core);
-        Ok(self)
-    }
-
-    /// EFFECT-64. Sends the notice to the home's pattern. Clears `delivered`
-    /// where the notice stays and is sent again.
-    pub(in crate::directory) fn announce(
-        mut self,
-        n: &Notice,
-        delivered: &mut bool,
-        settings: &CreationPolicy,
-    ) -> HostResult<Self> {
-        use crate::auth::{hex, log_error, redacted_space};
-        let actor = PrincipalId(n.requester);
-        if !self.core.role(actor).is_some_and(Role::is_owner) {
-            return Ok(self);
-        }
-        let Some(root) = self.reader.borrow_mut().read(|s| s.root_instance())? else {
-            return Ok(self);
-        };
-        let installed = match self.delayed(root.id, actor, root.plan)? {
-            Delayed::Ready(installed) => installed,
-            Delayed::Refused => {
-                *delivered = false;
-                return Ok(self);
-            }
-            Delayed::Gone => return Ok(self),
-        };
-        let texts = [
-            ("queue", hex(&n.queue)),
-            ("requestId", hex(&n.request)),
-            ("space", did(&n.source)),
-            ("status", n.status.clone()),
-        ];
-        let lock = installed.lock.as_deref();
-        let event = notice_event(&installed.plan, lock, texts).filter(|(_, handler, _)| {
-            !settings.requires_review(installed.hash, &installed.plan, *handler)
-        });
-        let Some((verb, handler, values)) = event else {
-            log_error(
-                &format!("No agent notice for {}", redacted_space(&n.requester)),
-                "Its home has no verb announceAgent that the server can send one to",
-            );
-            return Ok(self);
-        };
-        self = self.prepare_actor(actor, *root.id.as_bytes(), &installed, settings)?;
-        let target = EventTarget {
-            instance: *root.id.as_bytes(),
-            handler: verb.0,
-            owning_row: None,
-        };
-        self = self.with_ingress()?;
-        let time = self.application.sequencing.event_time(self.core.store())?;
-        let retry = commonfabric_core_ir::bundle::content_hash(
-            &[n.source.as_slice(), &n.request, &n.ingress.to_be_bytes()].concat(),
-        );
-        let entry = match self.application.reserved()?.admit(
-            actor,
-            target,
-            Some(retry.to_vec()),
-            now() as i64,
-            now() as i64,
-        )? {
-            Some(Admission::New(entry)) => entry,
-            Some(Admission::Redelivery { .. }) => return Ok(self),
-            _ => {
-                *delivered = false;
-                return Ok(self);
-            }
-        };
-        let queued = entry.queue(root.plan.0, vec![], None, time, retry);
-        let prepared = self.execution().run(
-            Input::Notice(&values),
-            &installed,
-            target.instance,
-            handler,
-            &queued,
-            &self.application.effects,
-        );
-        let prepared = prepared.and_then(|value| match refusal(&value.0.commit_decision) {
-            Some(reason) => Err(reason),
-            None => Ok(value),
-        });
-        let prepared = match prepared {
-            Ok(value) => value,
-            Err(reason) => {
-                // The same event is admitted again at the next delivery.
-                self.application.reserved()?.release(&entry);
-                log_error(
-                    &format!("An agent notice waits for {}", redacted_space(&n.requester)),
-                    format!("Its home refused it as {}", reason.class().name()),
-                );
-                *delivered = false;
-                return Ok(self);
-            }
-        };
-        let mut store = self.core.into_store()?;
-        let report = commit(
-            &mut store,
-            &mut self.application.sequencing,
-            &self.application.effects,
-            Some(&installed.plan),
-            queued,
-            prepared,
-            None,
-        )?;
-        self.application.pending |= !report.outbox.is_empty();
-        let mut store =
-            Self::install_batch(&mut self.engine, &mut self.application, store, &report)?;
-        self.application.replenish(&mut store)?;
-        self.core = SpaceInstance::open(store, settings.sender_role)?;
-        settings.configure(&mut self.core);
-        if !report.changed.is_empty() {
-            self.publish_response(target.instance)?;
-        }
-        Ok(self)
     }
 }
 
@@ -2517,89 +2249,22 @@ fn marker_row(
 }
 
 impl Live {
-    /// Records what a verb of a request queue did for its request: progress
-    /// in the row that made the request, and a notice to the worker.
-    pub(super) fn stage_notice(
-        &mut self,
-        source: &QueuedEvent,
-        target: EventTarget,
-        id: [u8; 32],
-        overlay: &mut EventOverlay,
-        effects: &mut Effects,
-    ) -> HostResult<Option<[u8; 32]>> {
-        use crate::directory::system::REQUESTS;
-        if !overlay.commit_decision.applied() {
-            return Ok(None);
-        }
-        let is = |name| target.handler == REQUESTS.verb(name);
-        let marked = if is("claim") || is("reportProgress") || is("recordProgress") {
-            self.progress_marker(id, overlay, effects)?
-        } else {
-            None
-        };
-        if is("claim") || is("recordResult") || crate::connectors::ends_request(target.handler) {
-            self.stage_internal(
-                (source, PrincipalId(source.principal)),
-                target.instance,
-                id,
-                crate::connectors::NOTICE,
-                overlay,
-            )?;
-        }
-        Ok(marked)
-    }
-
-    fn progress_marker(
+    /// The pending call of this exact request, if its page still has it.
+    pub(in crate::directory) fn request_marker(
         &self,
-        id: [u8; 32],
-        overlay: &EventOverlay,
-        effects: &mut Effects,
-    ) -> HostResult<Option<[u8; 32]>> {
-        use crate::directory::system::REQUESTS;
-        let Some(request) = commonfabric_core_store::outbox::Outbox::lookup(self.core.store(), id)?
-        else {
-            return Ok(None);
-        };
+        request: &commonfabric_core_store::outbox::Request,
+    ) -> HostResult<Option<(RelationKey, Row)>> {
         if request.binding.owning_row.is_none() {
             return Ok(None);
         }
-        let origin = request.binding.instance;
-        let key = commonfabric_core_ir::identity::Id::from_bytes(origin);
+        let key = commonfabric_core_ir::identity::Id::from_bytes(request.binding.instance);
         let Some(source) = self.reader.borrow_mut().read(|s| s.instance(key))? else {
             return Ok(None);
         };
         let Some(installed) = self.installation(key, request.principal, source.plan)? else {
             return Ok(None);
         };
-        let Some((relation, mut row, _)) = marker_row(self, &installed.plan, &request) else {
-            return Ok(None);
-        };
-        let queue = crate::connectors::requests();
-        let Some((_, update)) = overlay
-            .upserts
-            .iter()
-            .find(|(r, v)| *r == queue && v.id == id)
-        else {
-            return Ok(None);
-        };
-        let milestone =
-            REQUESTS.compiled.updated_lock.fields[&queue.relation.0].active["milestone"];
-        let Some(Stored::Record(out)) = row.fields.get_mut(&11) else {
-            return Ok(None);
-        };
-        if let Some(v) = update.fields.get(&milestone) {
-            out.insert(2, v.clone());
-        } else {
-            out.remove(&2);
-        }
-        // RULING-PENDING(IDENT-26) Progress and result use the response bound.
-        let label = update
-            .field_labels
-            .get(&milestone)
-            .ok_or("Missing milestone label")?;
-        row.field_labels.insert(11, *label);
-        effects.progress = Some((relation, row));
-        Ok(Some(origin))
+        Ok(marker_row(self, &installed.plan, request).map(|(relation, row, _)| (relation, row)))
     }
 }
 
@@ -2615,234 +2280,61 @@ impl Response {
             .ok_or_else(|| Unprepared::fault("agent marker row"))?;
         let task = crate::connectors::AgentPayload::decode(&self.request.payload_bytes)
             .ok_or(ReasonClass::Invalid)?;
-        let source = task
-            .unbounded
-            .then(|| {
-                live.reader
-                    .borrow_mut()
-                    .read(|s| s.get(crate::connectors::requests(), &self.request.request_id))
-            })
-            .transpose()
-            .map_err(Unprepared::fault)?
-            .flatten();
+        let actual = if task.unbounded {
+            let lease = live
+                .core
+                .store()
+                .read(|s| s.lease(self.request.principal, self.request.request_id))
+                .map_err(Unprepared::fault)?;
+            lease.and_then(|lease| lease.label)
+        } else {
+            None
+        };
+        use commonfabric_core_store::outbox::Failure;
         let bytes = match &self.result.response {
-            // An unbounded result takes its label from the request's row.
-            OutboxResponse::Ok(bytes) if !lost && (!task.unbounded || source.is_some()) => {
+            OutboxResponse::Ok(bytes) if !lost && (!task.unbounded || actual.is_some()) => {
                 Some(bytes.as_slice())
+            }
+            OutboxResponse::Error(Failure::Expired) => {
+                Some(b"No agent answered this request within a day.".as_slice())
+            }
+            OutboxResponse::Error(Failure::Canceled) => {
+                Some(b"The agent request was canceled.".as_slice())
             }
             _ => None,
         };
         firing::answer(plan, output, &task.schema, bytes, &mut row)?;
         let mut effects = Effects::default();
         let mut class = self.result.label;
-        if task.unbounded {
-            use crate::directory::system::REQUESTS;
-            let queue = crate::connectors::requests();
-            let field = REQUESTS.compiled.updated_lock.fields[&queue.relation.0].active["result"];
-            if let Some(request) = source {
-                let labels = LabelStore::open(live.core.store()).map_err(Unprepared::fault)?;
-                let actual = *request
-                    .field_labels
-                    .get(&field)
-                    .ok_or_else(|| Unprepared::fault("request field label"))?;
-                let base = labels
-                    .class_shape(class)
-                    .ok_or_else(|| Unprepared::fault("response label"))?;
-                let output = labels
-                    .class_shape(actual)
-                    .ok_or_else(|| Unprepared::fault("result label"))?;
-                let prior = labels
-                    .class_shape(
-                        *row.field_labels
-                            .get(&11)
-                            .ok_or_else(|| Unprepared::fault("prior field label"))?,
-                    )
-                    .ok_or_else(|| Unprepared::fault("prior label"))?;
-                let shape = base.join(output).join(prior);
-                class = if let Some(id) = labels.find_class(&shape) {
-                    id
-                } else {
-                    let id = labels.next_class(0).map_err(Unprepared::fault)?;
-                    effects.staged_labels.push(shape);
-                    id
-                };
-            }
+        if let Some(actual) = actual {
+            let labels = LabelStore::open(live.core.store()).map_err(Unprepared::fault)?;
+            let base = labels
+                .class_shape(class)
+                .ok_or_else(|| Unprepared::fault("response label"))?;
+            let output = labels
+                .class_shape(actual)
+                .ok_or_else(|| Unprepared::fault("result label"))?;
+            let prior = labels
+                .class_shape(
+                    *row.field_labels
+                        .get(&11)
+                        .ok_or_else(|| Unprepared::fault("prior field label"))?,
+                )
+                .ok_or_else(|| Unprepared::fault("prior label"))?;
+            let shape = base.join(output).join(prior);
+            class = if let Some(id) = labels.find_class(&shape) {
+                id
+            } else {
+                let id = labels.next_class(0).map_err(Unprepared::fault)?;
+                effects.staged_labels.push(shape);
+                id
+            };
         }
         row.field_labels.insert(11, class);
         let mut overlay = EventOverlay::new(EventOutcome::Accepted(vec![]));
         overlay.upserts.push((relation, row));
         Ok((overlay, vec![], effects))
     }
-}
-
-/// EFFECT-64. A home takes a notice under the numbers of its own version, or
-/// not at all.
-#[cfg(test)]
-#[test]
-fn a_notice_fits_the_verb_of_the_installed_home() {
-    use crate::directory::system::{HOME_ROOT, Pattern};
-    let home = |edits: &[(&str, &str)]| {
-        let mut modules = HOME_ROOT.request.modules.clone();
-        for (from, to) in edits {
-            let mut texts = modules.values_mut();
-            let text = texts.find(|text| text.contains(from)).expect(from);
-            *text = text.replace(from, to);
-        }
-        let modules = modules.iter().map(|(name, text)| (&**name, &**text));
-        let lineage = HOME_ROOT.plan.header.lineage.0;
-        Pattern::compile(
-            &modules.collect::<Vec<_>>(),
-            Some(lineage),
-            Default::default(),
-        )
-    };
-    let event = |home: &Pattern, stored: bool| {
-        let texts = [
-            ("queue", "q".into()),
-            ("requestId", "r".into()),
-            ("space", "s".into()),
-            ("status", "t".into()),
-        ];
-        let lock = home.compiled.updated_lock.to_json().unwrap().into_bytes();
-        let (id, handler, values) =
-            notice_event(&home.plan, stored.then_some(lock.as_slice()), texts)?;
-        assert_eq!(home.plan.interface.verbs[&id].handler, handler);
-        Some(values.into_values().collect::<Vec<_>>())
-    };
-    let text = |text: &str| Value::Text(text.into());
-    let given = ["q", "r", "s", "t"].map(text);
-    assert_eq!(event(&HOME_ROOT, true).unwrap(), given);
-    assert_eq!(event(&HOME_ROOT, false), None);
-    let arguments = "{ requestId: string; space: string; queue: string; status: string }";
-    let with = |changed: &str| home(&[(arguments, changed)]);
-    let longer = with(&arguments.replace("{ ", "{ about?: string; "));
-    let mut later = given.to_vec();
-    later.insert(0, Value::Undefined);
-    assert_eq!(event(&longer, true).unwrap(), later);
-    for other in [
-        with(&arguments.replace("{ ", "{ about: string; ")),
-        with(&arguments.replace(
-            "status: string",
-            "status: \"pending\" | \"claimed\" | \"completed\" | \"canceled\" | \"removed\"",
-        )),
-    ] {
-        assert_eq!(event(&other, true), None);
-    }
-    let without = home(&[("    announceAgent: announceAgent(state),\n", "")]);
-    assert_eq!(event(&without, true), None);
-    let mut reviewed = home(&[]);
-    let mut verbs = reviewed.plan.interface.verbs.values();
-    let verb = verbs.find(|v| v.name.current.index_key() == b"announceAgent");
-    let handler = verb.unwrap().handler;
-    reviewed.plan.interface.reviewed_writers.insert(handler);
-    assert_eq!(event(&reviewed, true), None);
-}
-
-/// EFFECT-64, PLAN-87. A notice is private to the requester, and so is the fact
-/// that there is one. A list that other people may read takes neither, and the
-/// notice waits.
-#[cfg(test)]
-#[tokio::test]
-async fn a_notice_waits_where_other_people_may_read_its_list() -> HostResult<()> {
-    use crate::directory::{Directory, routing::tests::connect, system::Pattern};
-    use commonfabric_core_identity::SigningKey;
-    let key = SigningKey::from_seed(&[1; 32]);
-    let host = crate::lifecycle::Deployment::new(key, Default::default())?;
-    let (_lease, peer, _out) = connect(&host);
-    let policy = CreationPolicy {
-        default: Some(3),
-        ..Default::default()
-    };
-    let dir = tempfile::tempdir()?;
-    let directory = Directory::open(dir.path(), policy)?;
-    let shared = &directory.shared;
-    let public = "MaxConfidentiality<Default<{id:string}[],[]>,readonly []>";
-    for (seed, ty, value, taken) in [
-        (
-            3,
-            "Private<Default<{id:string}[],[]>>",
-            "notice.requestId",
-            true,
-        ),
-        (4, public, "notice.requestId", false),
-        (5, public, r#""one""#, false),
-    ] {
-        let code = r#"
-import {pattern,handler,type Confidential,type CurrentPrincipal,type Default,type MaxConfidentiality,type PatternState} from "@commonfabric/pattern-language";
-type Private<T> = Confidential<T,readonly [{type:"https://commonfabric.org/cfc/atom/User";subject:CurrentPrincipal}]>;
-interface State {asked:LIST}
-const announceAgent = handler<{requestId:string;space:string;queue:string;status:string},State>((notice,s)=>{
-    s.asked.push({id:VALUE});
-});
-export const Home = pattern((s:PatternState<State>)=>({
-    announceAgent:announceAgent(s),asked:s.asked.map((row)=>({id:row.id}))
-}));
-"#
-        .replace("LIST", ty)
-        .replace("VALUE", value);
-        let pattern =
-            Pattern::compile(&[("main.tsx", &code)], Some([seed; 32]), Default::default());
-        let lineage = pattern.plan.header.lineage;
-        let key = SigningKey::from_seed(&[seed; 32]);
-        let id = key.did().digest();
-        let mut genesis = commonfabric_core_abi::space::Genesis {
-            space_id: id,
-            first_owner: peer.session.principal.0,
-            root: Some(lineage),
-            created_at_ms: 0,
-            space_key: vec![],
-            signature: vec![],
-        };
-        genesis.sign(&key).unwrap();
-        directory.create(peer.session.principal, &genesis)?;
-        let mut turn = shared.turn(id).await?;
-        turn.slot.wake(shared, id)?;
-        let live = turn.slot.live.as_mut().unwrap();
-        let compiled = pattern.compiled.clone().into();
-        live.save_system(peer.session, lineage, pattern.request.clone(), compiled)?;
-        let operation = Some((&[33; 32][..], live.position + 1));
-        let inputs = Default::default();
-        live.core
-            .instantiate_event(
-                peer.session,
-                lineage,
-                &inputs,
-                true,
-                now() as i64,
-                operation,
-            )
-            .unwrap();
-        drop(turn);
-        directory.park_idle(std::time::Duration::ZERO)?;
-
-        let notice = Notice {
-            requester: peer.session.principal.0,
-            source: [5; 32],
-            queue: [6; 32],
-            request: [7; 32],
-            status: "pending".into(),
-            ingress: 1,
-            batch: 1,
-        };
-        let mut turn = shared.turn(id).await?;
-        turn.slot.wake(shared, id)?;
-        // The second attempt gives the same answer and adds nothing.
-        for _ in 0..2 {
-            let mut delivered = true;
-            turn.slot
-                .update(|live| live.announce(&notice, &mut delivered, &shared.policy))?;
-            assert_eq!(delivered, taken, "{ty} {value}");
-        }
-        let mut fields = pattern.compiled.updated_lock.fields.iter();
-        let (&list, _) = fields.find(|(_, f)| f.active.contains_key("id")).unwrap();
-        let rows = RelationKey {
-            lineage,
-            relation: RelationId(list),
-        };
-        let store = turn.slot.live.as_ref().unwrap().core.store();
-        assert_eq!(store.read(|s| s.scan_relation(rows))?.len(), taken as usize);
-    }
-    Ok(())
 }
 
 #[cfg(test)]

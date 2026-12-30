@@ -44,6 +44,7 @@ pub const CLAIM: u32 = 1;
 pub const RENEW: u32 = 2;
 pub const RESULT: u32 = 3;
 pub const PROGRESS: u32 = 4;
+const ANNOUNCE: u32 = 5;
 pub const PROMPT: &str = "Order two loaves.";
 /// The reason that ends a request whose profile may not see its space.
 pub const PRIVATE_SPACE: &str = "Your agent did not run. Not everyone can read this space, and \
@@ -84,6 +85,8 @@ pub struct Pattern {
     pub result: Option<String>,
     /// The requester has canceled the request.
     pub canceled: bool,
+    /// A server list names a source and a request without the prompt.
+    pub listing: Option<&'static str>,
 }
 
 impl Pattern {
@@ -106,6 +109,7 @@ impl Pattern {
             until: 0,
             result: None,
             canceled: false,
+            listing: None,
         }
     }
 
@@ -156,12 +160,16 @@ impl Pattern {
             )
             .unwrap(),
             Some(did(1)),
-            Some(Entity::Row(INSTANCE)),
+            Some(if self.listing.is_some() {
+                Entity::Root
+            } else {
+                Entity::Row(INSTANCE)
+            }),
             vec![],
         )
         .unwrap();
         let queue = json!({
-            "profile":self.profile,"lease_ms":lease,"progress_ms":1500,
+            "profile":self.profile,"home":self.listing.is_some(),"lease_ms":lease,"progress_ms":1500,
             "fabric":{"target":target.to_string(),"identity":path.join("agent"),"delegation":[path.join("link")],
                     "deployment":did(99),"journal":path.join("journal")}});
         let mut queues = vec![queue.clone()];
@@ -300,6 +308,25 @@ impl Pattern {
         w.byte(1).unwrap();
         w.u32(0).unwrap();
         evidence::encode(&mut w, &Label::default()).unwrap();
+        if let Some(status) = self.listing {
+            // A delta changes only the status, so the worker must retain
+            // the source space and the request ID from the baseline.
+            let mut columns = vec![(2, Data::text(&status.into()))];
+            if !delta {
+                columns.insert(0, (1, Data::Bytes(vec![24; 32])));
+                columns.push((21, Data::text(&did(3).as_str().into())));
+            }
+            w.u32(columns.len() as u32).unwrap();
+            for (column, value) in columns {
+                w.u32(column).unwrap();
+                w.bytes(&[1, 0, 1]).unwrap();
+                server::values(&mut w, &value, 0).unwrap();
+                for n in [1, 0, 0] {
+                    w.u32(n).unwrap();
+                }
+            }
+            return w.finish();
+        }
         w.u32(1).unwrap();
         w.u32(1).unwrap();
         w.bytes(&[1, 0, 1]).unwrap();
@@ -337,6 +364,34 @@ impl Pattern {
         }
         w.u32(0).unwrap();
         w.finish()
+    }
+
+    pub fn announcement(&self, worker: &mut Worker, status: &str) -> EventMessage {
+        let event = worker.event(ANNOUNCE);
+        let queue = Address::new(
+            Authority::new(
+                "127.0.0.1",
+                Some(self.listener.local_addr().unwrap().port()),
+            )
+            .unwrap(),
+            Some(did(3)),
+            Some(Entity::SpaceInstance),
+            vec![],
+        )
+        .unwrap();
+        let args = [
+            did(3),
+            hex::encode([24; 32]),
+            queue.to_string(),
+            status.to_owned(),
+        ];
+        let fields = args
+            .iter()
+            .enumerate()
+            .map(|(i, s)| (i as u32, Argument::Text(s.as_str().into())))
+            .collect();
+        assert_eq!(event.arguments, encode_arguments(&fields).unwrap());
+        event
     }
 
     pub fn check_arguments(&self, worker: &Worker, event: &EventMessage, text: &str) {
@@ -553,6 +608,11 @@ fn exports() -> Vec<Export> {
         verb(RENEW, "renew", &["requestId", "leaseMs"]),
         verb(RESULT, "recordResult", &["requestId", "result"]),
         verb(PROGRESS, "reportProgress", &["requestId", "message"]),
+        verb(
+            ANNOUNCE,
+            "announceAgent",
+            &["space", "requestId", "queue", "status"],
+        ),
     ]
 }
 
@@ -584,6 +644,14 @@ impl Worker {
         let ClientMessage::Subscribe(sub) = self.next() else {
             panic!("Expected a follow")
         };
+        if pattern.listing.is_some() {
+            assert_eq!(sub.instance, SPACE);
+            assert_eq!(sub.space, key(1).did().digest());
+            assert_eq!(
+                sub.parameters,
+                commonfabric_core_client::Read::request_history().parameters
+            );
+        }
         self.sub = sub.sub_id;
         self.first(sub, pattern.projection(false));
     }
@@ -826,7 +894,6 @@ impl Worker {
         );
     }
     pub fn reply(&mut self, event: &EventMessage, accepted: bool) {
-        self.seq += 1;
         let disposition = if accepted {
             Disposition::Committed {
                 positions: Default::default(),
@@ -838,6 +905,15 @@ impl Worker {
                 reason: outcome::ReceivedReason::plain(outcome::ReasonClass::Label),
             }
         };
+        self.receipt(event, disposition);
+    }
+
+    pub fn receipt(
+        &mut self,
+        event: &EventMessage,
+        disposition: Disposition<outcome::ReceivedReason>,
+    ) {
+        self.seq += 1;
         let kind = Outcome::Receipt(Box::new(outcome::Outcome {
             event: Some(event.client_event_id.clone()),
             request: None,

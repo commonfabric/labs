@@ -8,11 +8,13 @@ use commonfabric_core_store::{
     binding::{self, Error},
     events::EventTarget,
     labels::{self, LabelStore},
-    outbox::{Outbox, Request, RequestId},
+    log::EventOutcome,
+    outbox::{Outbox, Request, RequestId, State},
     schema::{
         Value,
         outcome::{Detail, Disposition, Outcome, Reason, Shown},
     },
+    sequencer::{EventOverlay, Sequencer},
 };
 
 pub use commonfabric_core_store::{
@@ -62,15 +64,15 @@ pub const VIEW: (u32, &str, Columns) = (
         ("requestId", "bytes"),
         ("state?", "text"),
         ("instance?", "bytes"),
-        ("askedAtMs", "int"),
-        ("expiresAtMs", "int"),
+        ("askedAtMs?", "int"),
+        ("expiresAtMs?", "int"),
         ("promptParts?", "text"),
         ("inputs?", "text"),
         ("tools?", "text"),
         ("profile?", "text"),
         ("resultSchema?", "text"),
         ("readCeiling?", "text"),
-        ("progress", "bool"),
+        ("progress?", "bool"),
         ("claims?", "int"),
         ("claimant?", "bytes"),
         ("claimedAtMs?", "int"),
@@ -79,6 +81,7 @@ pub const VIEW: (u32, &str, Columns) = (
         ("milestoneNumber?", "int"),
         ("milestoneAtMs?", "int"),
         ("result?", "text"),
+        ("space?", "text"),
     ],
 );
 
@@ -171,7 +174,10 @@ impl PersonRequest {
             Phase::Settled => "settled",
             Phase::Canceled => "canceled",
             Phase::Removed => "removed",
-            _ if self.request.expires_at_ms <= now_ms => "expired",
+            _ if self.request.canceled || self.request.state == State::Canceled => "canceled",
+            _ if self.request.expires_at_ms <= now_ms || self.request.state == State::Expired => {
+                "expired"
+            }
             Phase::Claimed if now_ms < self.lease.until_ms => "claimed",
             _ => "waiting",
         }
@@ -252,6 +258,7 @@ impl SpaceInstance {
         digest: [u8; 32],
         id: RequestId,
         step: Step,
+        marker: Option<(commonfabric_core_store::schema::RelationKey, binding::Row)>,
     ) -> binding::Result<Outcome> {
         const REFUSED: &str = "Refused step of a request";
         let actor = event.session.principal;
@@ -281,7 +288,40 @@ impl SpaceInstance {
         }
         let call =
             self.handler_invocation(actor, verb as u32, Some(event.key), digest, event.now_ms)?;
-        let result = call.submit(&mut self.store, None, None, |tx| {
+        // Put the marker in the same batch as the lease. The sequencer
+        // captures the prior row so that subscribers see each progress update.
+        let mut seq = Sequencer::open(&mut self.store, Default::default())?;
+        let now_ms = event.now_ms.max(seq.coarse_time_ms());
+        let mut overlay = EventOverlay::new(EventOutcome::Accepted(vec![]));
+        if let Some((relation, mut row)) = marker
+            && let Some(before) = seq.store().read(|s| s.lease(actor, id))?
+            && let Some(lease) = before.after(&step, now_ms)
+        {
+            let Some(Value::Record(fields)) = row.fields.get_mut(&11) else {
+                return Err(Error::Format("Missing agent result"));
+            };
+            match lease.report {
+                Some(report) => {
+                    let progress = Value::Record(
+                        [
+                            (0, Value::text(&report.message.as_str().into())),
+                            (1, Value::number(lease.reports as f64)),
+                            (2, Value::number(report.at_ms as f64 / 1000.0)),
+                        ]
+                        .into(),
+                    );
+                    fields.insert(2, progress);
+                }
+                None => {
+                    fields.remove(&2);
+                }
+            }
+            if let Some(class) = lease.label {
+                row.field_labels.insert(11, class);
+            }
+            overlay.upserts.push((relation, row));
+        }
+        let result = call.submit_overlay(&mut seq, None, overlay, |tx| {
             if tx.step_lease(id, step)? {
                 Ok(Value::Bytes(id.to_vec()))
             } else {
