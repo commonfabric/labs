@@ -6386,18 +6386,7 @@ impl Shared {
                     }
                     Ok(live)
                 })?;
-                let live = slot.live.as_mut().expect("live directory entry");
-                if live.core.deleted() {
-                    self.delete(id, slot)?;
-                } else if live.core.membership_position() > previous_members {
-                    if let Err(error) =
-                        super::create::checkpoint(&self.space_root(id), id, live.core.store())
-                    {
-                        slot.fence(&*error);
-                        return Err(error);
-                    }
-                    slot.update(|live| live.inserted_members(previous_members, &self.policy))?;
-                }
+                self.finish_membership(id, slot, previous_members)?;
                 if let Some((missing, aside)) = held.zip(admission.aside) {
                     *write = false;
                     *permit = None;

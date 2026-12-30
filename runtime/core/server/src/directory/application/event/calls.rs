@@ -1543,9 +1543,6 @@ impl Live {
                     Publication::Departed(caller.id, ended)
                 },
             )?;
-            if !self.core.deleted() {
-                self = self.inserted_members(previous_members, settings)?;
-            }
         }
         self.application.pending |= !report.outbox.is_empty();
         if !report.changed.is_empty() {

@@ -58,6 +58,7 @@ function interruptedLeave() {
   const state = {
     entry: membership as string | undefined,
     reachable: true,
+    unavailable: false,
     /** Whether the space refuses a leave, as for its last owner. */
     refuses: false,
     /** Whether the verb that a control names for its result can be reached. */
@@ -94,6 +95,7 @@ function interruptedLeave() {
     resolve(address: string) {
       if (state.silent) return new Promise(() => {});
       if (!state.reachable) throw new Error("Connection lost");
+      if (state.unavailable) return { kind: "unavailable", retryAfterMs: 10 };
       if (address.endsWith("~root") && !state.hasVerb) {
         return { kind: "notFound" };
       }
@@ -347,6 +349,14 @@ describe("reconcileMembership()", () => {
     page.state.reachable = false;
     await expect(reconcileMembership(page.connect, page.home, did)).rejects
       .toThrow();
+    expect(page.state).toMatchObject({ spaces: listed, runs: [], log: [] });
+  });
+
+  it("keeps the listing while the space is unavailable", async () => {
+    using page = interruptedLeave();
+    page.state.unavailable = true;
+    await expect(reconcileMembership(page.connect, page.home, did)).rejects
+      .toThrow("Space unavailable");
     expect(page.state).toMatchObject({ spaces: listed, runs: [], log: [] });
   });
 

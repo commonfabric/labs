@@ -1028,6 +1028,8 @@ async function askSpace(
   if (space.kind !== "found" && space.kind !== "notFound") {
     throw new Error("Space unavailable");
   }
+  // A former member can no longer resolve ~space. As in membershipTarget.me,
+  // notFound ends the listing, while an unavailable deployment leaves it alone.
   const instance = space.kind === "found" ? space.entity : "";
   const target = membershipTarget(
     driver,

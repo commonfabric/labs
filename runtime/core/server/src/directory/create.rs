@@ -2739,6 +2739,28 @@ impl Shared {
         Ok(())
     }
 
+    /// A press and a received call both run a handler under the space's
+    /// turn. Save its new authority before firing any insertion handlers.
+    pub(super) fn finish_membership(
+        &self,
+        id: SpaceId,
+        slot: &mut SpaceSlot,
+        previous: u64,
+    ) -> HostResult<()> {
+        let live = slot.live.as_ref().expect("live directory entry");
+        if live.core.deleted() {
+            return self.delete(id, slot);
+        }
+        if live.core.membership_position() == previous {
+            return Ok(());
+        }
+        if let Err(error) = checkpoint(&self.space_root(id), id, live.core.store()) {
+            slot.fence(&*error);
+            return Err(error);
+        }
+        slot.update(|live| live.inserted_members(previous, &self.policy))
+    }
+
     pub(super) fn delete(&self, id: SpaceId, slot: &mut SpaceSlot) -> HostResult<()> {
         slot.shut();
         let result = self.remove(id, slot);
