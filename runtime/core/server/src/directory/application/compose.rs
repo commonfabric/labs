@@ -4,12 +4,12 @@
 use super::*;
 use crate::{
     exec_core::composition::{
-        Declaration, Exported, Frame, MemberSelection, SpaceAccess, Unreadable, remove_windows,
-        transfer_export,
+        Declaration, Exported, Frame, MemberSelection, RowOrigin, SpaceAccess, Unreadable,
+        remove_windows, transfer_export,
     },
     http::PlanAssets,
 };
-use commonfabric_core_exec::{Datum, Reference, Value};
+use commonfabric_core_exec::{Reference, Value};
 
 use crate::directory::{
     remote::{ExportImage, ImageKey, RemoteLookup, SourceCut},
@@ -18,7 +18,9 @@ use crate::directory::{
 use crate::exec_core::{
     Handles, PublishedSpaceHead, columns::flag_key, readable_field, wished_handles,
 };
-use commonfabric_core_kernel::Label;
+#[cfg(test)]
+use commonfabric_core_kernel::Recipient;
+use commonfabric_core_kernel::{Label, ReadLimit};
 use std::sync::Weak;
 
 type Space = [u8; 32];
@@ -26,7 +28,7 @@ pub(in crate::directory) type ForeignReads =
     BTreeMap<(Space, Space, Id, PlanHash, InterfaceId), Foreign>;
 
 /// A provider that could be read itself, but not the spaces behind it.
-#[derive(Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub(in crate::directory) struct Blocked {
     /// Every space the provider asked for, also through another one.
     pub asked: std::collections::BTreeSet<Space>,
@@ -44,14 +46,11 @@ pub(in crate::directory) struct Attempt {
 }
 
 impl Attempt {
-    /// Exchanges this with what `worker` currently records.
-    pub fn swap(&mut self, worker: &Worker) {
-        std::mem::swap(
-            &mut self.asked,
-            &mut worker.remote_dependencies.borrow_mut(),
-        );
-        std::mem::swap(&mut self.busy, &mut worker.busy_sources.borrow_mut());
-        std::mem::swap(&mut self.blocked, &mut worker.blocked.borrow_mut());
+    /// Exchanges this with what `notes` currently records.
+    pub fn swap(&mut self, notes: &ReadNotes) {
+        std::mem::swap(&mut self.asked, &mut notes.remote_dependencies.borrow_mut());
+        std::mem::swap(&mut self.busy, &mut notes.busy_sources.borrow_mut());
+        std::mem::swap(&mut self.blocked, &mut notes.blocked.borrow_mut());
     }
 
     /// Every space asked for, also by a blocked provider.
@@ -121,19 +120,19 @@ impl Attempt {
 /// it in the same turn. A provider can be blocked for one viewer alone, for
 /// example by the space of the viewer's profile.
 pub(super) struct ViewRead<'a> {
-    worker: &'a Worker,
+    notes: &'a ReadNotes,
     earlier: Attempt,
 }
 
 impl<'a> ViewRead<'a> {
-    pub fn new(worker: &'a Worker) -> Self {
+    pub fn new(notes: &'a ReadNotes) -> Self {
         let mut earlier = Attempt::default();
-        earlier.swap(worker);
+        earlier.swap(notes);
         // A view can use what an earlier one has read, and depends on it too.
-        worker
+        notes
             .remote_dependencies
             .replace(std::mem::take(&mut earlier.asked));
-        Self { worker, earlier }
+        Self { notes, earlier }
     }
 }
 
@@ -141,17 +140,17 @@ impl Drop for ViewRead<'_> {
     fn drop(&mut self) {
         let mut turn = std::mem::take(&mut self.earlier);
         let mut read = Attempt::default();
-        read.swap(self.worker);
+        read.swap(self.notes);
         turn.merge(read);
-        turn.swap(self.worker);
+        turn.swap(self.notes);
     }
 }
 
 // A nested read can use the remaining reservations. It also learns which
 // spaces its callers hold, because it can never acquire their turns.
 struct SourceLoan<'a> {
-    consumer: &'a Worker,
-    provider: &'a Worker,
+    consumer: &'a ReadNotes,
+    provider: &'a ReadNotes,
     held: Vec<Space>,
     /// The remote spaces the consumer refers to by other edges.
     touched: std::collections::BTreeSet<Space>,
@@ -160,8 +159,9 @@ struct SourceLoan<'a> {
 }
 
 impl<'a> SourceLoan<'a> {
-    fn new(consumer: &'a Worker, space: Space, provider: &'a Worker) -> Self {
+    fn new(consumer: &'a ReadNotes, space: Space, provider: &'a ReadNotes) -> Self {
         consumer.sources.swap(&provider.sources);
+        consumer.checked_sources.swap(&provider.checked_sources);
         let touched = std::mem::take(&mut consumer.remote.borrow_mut().touched);
         consumer.remote.swap(&provider.remote);
         let mut held = consumer.held.borrow().clone();
@@ -193,6 +193,9 @@ impl<'a> SourceLoan<'a> {
 impl Drop for SourceLoan<'_> {
     fn drop(&mut self) {
         self.consumer.sources.swap(&self.provider.sources);
+        self.consumer
+            .checked_sources
+            .swap(&self.provider.checked_sources);
         self.consumer.remote.swap(&self.provider.remote);
         self.consumer
             .remote
@@ -213,6 +216,20 @@ pub(in crate::directory) struct Observation {
 }
 
 impl Worker {
+    /// Tells the operator, once, that an instance fails for those that refer to
+    /// it. They show it as unavailable, which does not say why.
+    fn unreadable(&self, id: Id, plan: PlanHash, reason: impl std::fmt::Display) {
+        // Nothing is wrong with an instance whose reader has left.
+        if !binding::is_unwanted() && self.unreadable.borrow_mut().insert((id, plan)) {
+            let [id, plan] = [id.as_bytes(), &plan.0].map(|bytes| crate::auth::hex(bytes));
+            let instance = format!("Instance {id} with plan {plan}");
+            let error = format!("The instances that refer to it cannot read it: {reason}");
+            crate::auth::log_error(&instance, error);
+        }
+    }
+}
+
+impl ReadNotes {
     /// XSPACE-59. An edge back into a space on the current path is unavailable
     /// at once. Its turn is held by a caller of this read, so waiting for it
     /// would never end. [`Trail`] limits how long the path is.
@@ -224,21 +241,10 @@ impl Worker {
         follows
     }
 
-    /// Tells the operator, once, that an instance fails for those that refer to
-    /// it. They show it as unavailable, which does not say why.
-    fn unreadable(&self, id: Id, plan: PlanHash, reason: impl std::fmt::Display) {
-        if self.unreadable.borrow_mut().insert((id, plan)) {
-            let [id, plan] = [id.as_bytes(), &plan.0].map(|bytes| crate::auth::hex(bytes));
-            let instance = format!("Instance {id} with plan {plan}");
-            let error = format!("The instances that refer to it cannot read it: {reason}");
-            crate::auth::log_error(&instance, error);
-        }
-    }
-
     /// Takes over the edges a provider's read could not follow. An edge back
-    /// into `space`, this worker's own, is cut on every path that reads the
-    /// provider from here. Returns whether another cut depends on the path,
-    /// so that the result cannot answer a different one.
+    /// into `space`, the space of these notes, is cut on every path that reads
+    /// the provider from here. Returns whether another cut depends on the
+    /// path, so that the result cannot answer a different one.
     fn absorb_cuts(&self, space: Space, mut cuts: std::collections::BTreeSet<Space>) -> bool {
         cuts.remove(&space);
         let depends = !cuts.is_empty();
@@ -248,7 +254,12 @@ impl Worker {
 
     // A diamond can reach the same space through two different providers.
     // Keep the first cut and retry through the edge the consumer watches.
-    fn record_observation(&self, provider: Space, observation: Observation) -> Option<()> {
+    fn record_observation(
+        &self,
+        directory: &Weak<crate::directory::Shared>,
+        provider: Space,
+        observation: Observation,
+    ) -> Option<()> {
         use std::collections::btree_map::Entry;
         match self.observed.borrow_mut().entry(observation.basis.space_id) {
             Entry::Vacant(entry) => {
@@ -257,7 +268,12 @@ impl Worker {
             Entry::Occupied(entry) => {
                 let first = entry.get();
                 if first.basis != observation.basis || !first.cut.same(&observation.cut) {
-                    self.disagree(provider, [&first.cut, &observation.cut]);
+                    if first.basis == observation.basis
+                        && let Some(check) = self.checked_sources.borrow_mut().as_mut()
+                    {
+                        check.republished = true;
+                    }
+                    self.disagree(directory, provider, [&first.cut, &observation.cut]);
                     return None;
                 }
             }
@@ -267,7 +283,7 @@ impl Worker {
 }
 
 /// Lets a render read remote values until it drops.
-pub(super) struct Display<'a>(&'a Worker);
+pub(super) struct Display<'a>(&'a ReadNotes);
 
 impl Drop for Display<'_> {
     fn drop(&mut self) {
@@ -275,7 +291,7 @@ impl Drop for Display<'_> {
     }
 }
 
-impl Worker {
+impl ReadNotes {
     /// Forgets the reads of a request that is answered `busy`. The turn would
     /// otherwise refresh the open views for them. A client repeats the request,
     /// and it would find its source in use by that refresh each time.
@@ -340,10 +356,15 @@ impl Worker {
 
     // A retry takes a local source at its latest cut. An image keeps its
     // cut until a newer one arrives, which also refreshes the view.
-    fn disagree(&self, provider: Space, cuts: [&SourceCut; 2]) {
+    fn disagree(
+        &self,
+        directory: &Weak<crate::directory::Shared>,
+        provider: Space,
+        cuts: [&SourceCut; 2],
+    ) {
         let mut remote = self.remote.borrow_mut();
         if remote.display
-            && let Some(directory) = self.directory.upgrade()
+            && let Some(directory) = directory.upgrade()
         {
             let mut images = cuts.into_iter().filter_map(SourceCut::image).peekable();
             if images.peek().is_some() {
@@ -355,11 +376,16 @@ impl Worker {
     }
 
     /// Records the image's own cut and every cut it was computed from.
-    fn record_image(&self, space: Space, image: &Arc<ExportImage>) -> Option<()> {
+    fn record_image(
+        &self,
+        directory: &Weak<crate::directory::Shared>,
+        space: Space,
+        image: &Arc<ExportImage>,
+    ) -> Option<()> {
         let cut = SourceCut::Remote(Arc::downgrade(image));
         for basis in std::iter::once(image.basis(space)).chain(image.sources.iter().cloned()) {
             let cut = cut.clone();
-            self.record_observation(space, Observation { cut, basis })?;
+            self.record_observation(directory, space, Observation { cut, basis })?;
         }
         Some(())
     }
@@ -407,9 +433,11 @@ struct PreparedExports {
 impl PreparedExports {
     // Preserve the exact cuts used to build the fields, even if a head
     // advances between validation and commit.
-    fn record_sources(&self, worker: &Worker, provider: Space) -> Option<()> {
+    fn record_sources(&self, live: &Live, provider: Space) -> Option<()> {
+        let directory = &live.application.directory;
         for source in self.sources.values() {
-            worker.record_observation(provider, source.clone())?;
+            live.notes
+                .record_observation(directory, provider, source.clone())?;
         }
         Some(())
     }
@@ -417,8 +445,8 @@ impl PreparedExports {
     /// A prepared value that read a space on the current path, or that has more
     /// levels than fit below `trail`, would answer an edge that a cold read
     /// cuts. Both must give the same result.
-    fn crosses(&self, worker: &Worker, trail: &Trail) -> bool {
-        let held = worker.held.borrow();
+    fn crosses(&self, notes: &ReadNotes, trail: &Trail) -> bool {
+        let held = notes.held.borrow();
         !trail.holds(self.levels) || held.iter().any(|space| self.sources.contains_key(space))
     }
 
@@ -559,7 +587,7 @@ impl commonfabric_core_exec::eval::member::SourcePlan for QueryPlan {
 }
 
 impl Program {
-    pub(super) fn query_plan(
+    pub(crate) fn query_plan(
         &self,
         identity: Option<&Arc<SpaceIdentity>>,
     ) -> std::rc::Rc<dyn commonfabric_core_exec::eval::member::SourcePlan> {
@@ -726,7 +754,7 @@ impl Program {
             || provider.query_plan(None),
             identity,
             labels,
-            source,
+            source.map(|labels| (labels, RowOrigin::Here)),
             world,
             session,
         )?;
@@ -821,11 +849,63 @@ impl Projection {
     }
 }
 
+/// The sources first requested during a load comparison.
+#[derive(Default)]
+pub(super) struct Comparison {
+    sources: BTreeMap<Space, CheckedSource>,
+    republished: bool,
+}
+
+/// What the first lookup found, including a turn kept in `ReadNotes::sources`.
+enum CheckedSource {
+    Reserved,
+    Busy,
+    Closed,
+}
+
+/// Keeps the same source turns for the narrow and full reads of a view or event.
+/// A source that was busy stays busy for this comparison. Turns that the
+/// caller lent the view belong to it after the comparison too.
+pub(super) struct CheckedSources<'a>(&'a ReadNotes);
+
+impl<'a> CheckedSources<'a> {
+    pub(super) fn new(notes: &'a ReadNotes) -> Self {
+        assert!(
+            notes
+                .checked_sources
+                .replace(Some(Default::default()))
+                .is_none()
+        );
+        Self(notes)
+    }
+
+    /// Loading a second relation can publish a new head at the same position.
+    /// The first read then saw two heads and the caller already owes a retry.
+    /// Compare both loads with the conflict visible from the first reference.
+    pub(super) fn republished(&self) -> bool {
+        self.0
+            .checked_sources
+            .borrow()
+            .as_ref()
+            .unwrap()
+            .republished
+    }
+}
+
+impl Drop for CheckedSources<'_> {
+    fn drop(&mut self) {
+        let mut sources = self.0.sources.borrow_mut();
+        for space in self.0.checked_sources.take().unwrap().sources.keys() {
+            sources.remove(space);
+        }
+    }
+}
+
 /// The turn of another space for one read. A turn that the evaluation was lent
 /// goes back to it, because a later read can need the same space.
 pub(super) struct SourceTurn<'a> {
     turn: Option<super::super::create::Turn>,
-    lender: Option<&'a Worker>,
+    lender: Option<&'a ReadNotes>,
 }
 
 impl std::ops::Deref for SourceTurn<'_> {
@@ -850,7 +930,7 @@ impl Drop for SourceTurn<'_> {
 /// reserved from the time all are open until its last read, so that no other
 /// work on the space can make it busy in between.
 struct OpenedSources<'a> {
-    worker: &'a Worker,
+    notes: &'a ReadNotes,
     /// How many reads of each space are still to come.
     reads: BTreeMap<Space, usize>,
 }
@@ -862,7 +942,7 @@ impl OpenedSources<'_> {
             *reads -= 1;
             if *reads == 0 {
                 self.reads.remove(&space);
-                self.worker.sources.borrow_mut().remove(&space);
+                self.notes.sources.borrow_mut().remove(&space);
             }
         }
     }
@@ -870,7 +950,7 @@ impl OpenedSources<'_> {
 
 impl Drop for OpenedSources<'_> {
     fn drop(&mut self) {
-        let mut sources = self.worker.sources.borrow_mut();
+        let mut sources = self.notes.sources.borrow_mut();
         for space in self.reads.keys() {
             sources.remove(space);
         }
@@ -887,76 +967,105 @@ impl Live {
     }
 
     pub(super) fn acquire_source(&self, space: Space) -> Option<SourceTurn<'_>> {
-        let worker = &self.application;
-        worker.remote_dependencies.borrow_mut().insert(space);
-        let directory = worker.directory.upgrade()?;
-        let reservation = worker.sources.borrow_mut().remove(&space);
-        let reserved = reservation.is_some();
-        let mut turn = match reservation {
-            Some(turn) => turn,
-            None => match directory.available(space) {
-                Ok(turn) => turn,
-                // Any refusal from an installed gate (including a space this
-                // host has no view of because it is hosted elsewhere or
-                // unmounted) marks the source unavailable/busy rather than
-                // silently reading it as absent and committing wrong state.
-                Err(_) => {
-                    worker.busy_sources.borrow_mut().insert(space);
-                    // An earlier read could still use it.
-                    if let Some(blocked) = worker.blocked.borrow_mut().get_mut(&space) {
-                        blocked.obstacles.insert(space);
-                    }
-                    worker.remote.borrow_mut().lacking.insert(space);
-                    return None;
+        let notes = &self.notes;
+        notes.remote_dependencies.borrow_mut().insert(space);
+        let directory = self.application.directory.upgrade()?;
+        let reservation = notes.sources.borrow_mut().remove(&space);
+        let mut comparison = notes.checked_sources.borrow_mut();
+        let mut checked = comparison.as_mut().map(|check| &mut check.sources);
+        let reserved = reservation.is_some() || checked.is_some();
+        let mut turn = if let Some(turn) = reservation {
+            turn
+        } else {
+            let previous = checked.as_ref().and_then(|sources| sources.get(&space));
+            if matches!(previous, Some(CheckedSource::Closed)) {
+                notes.remote.borrow_mut().closed.insert(space);
+                return None;
+            }
+            let Some(turn) = previous
+                .is_none()
+                .then(|| directory.available(space).ok())
+                .flatten()
+            else {
+                if let Some(sources) = checked.as_mut() {
+                    sources.insert(space, CheckedSource::Busy);
                 }
-            },
+                // A gate refusal also leaves the source unavailable. Treating
+                // it as absent would let a handler commit the wrong state.
+                notes.busy_sources.borrow_mut().insert(space);
+                if let Some(blocked) = notes.blocked.borrow_mut().get_mut(&space) {
+                    blocked.obstacles.insert(space);
+                }
+                notes.remote.borrow_mut().lacking.insert(space);
+                return None;
+            };
+            if let Some(sources) = checked.as_mut() {
+                sources.insert(space, CheckedSource::Reserved);
+            }
+            turn
         };
         if turn.slot.wake(&directory, space).is_err() {
-            worker.remote.borrow_mut().closed.insert(space);
+            if let Some(sources) = checked.as_mut() {
+                sources.insert(space, CheckedSource::Closed);
+            }
+            notes.remote.borrow_mut().closed.insert(space);
             return None;
         }
         Some(SourceTurn {
             turn: Some(turn),
-            lender: reserved.then_some(worker),
+            lender: reserved.then_some(notes),
         })
     }
 
     /// A commit in one of `spaces`, which a provider has read, changes what this
     /// space reads from the provider too.
     fn read_through(&self, spaces: &std::collections::BTreeSet<Space>) {
-        let mut asked = self.application.remote_dependencies.borrow_mut();
+        let mut asked = self.notes.remote_dependencies.borrow_mut();
         asked.extend(spaces);
     }
 
     /// Whether a view for `peer` has to open `space` here to read it.
     fn opens(&self, peer: &Peer, space: Space) -> bool {
-        let worker = &self.application;
+        let notes = &self.notes;
         space != self.core.space_id()
             && peer.verified.covers(&space)
-            && !worker.held.borrow().contains(&space)
-            && !worker.sources.borrow().contains_key(&space)
-            && worker.directory.upgrade().is_some_and(|directory| {
-                directory.heads.get(space).is_none() && !directory.elsewhere(space)
-            })
+            && !notes.held.borrow().contains(&space)
+            && !notes.sources.borrow().contains_key(&space)
+            && !notes
+                .checked_sources
+                .borrow()
+                .as_ref()
+                .is_some_and(|check| check.sources.contains_key(&space))
+            && self
+                .application
+                .directory
+                .upgrade()
+                .is_some_and(|directory| {
+                    directory.heads.get(space).is_none() && !directory.elsewhere(space)
+                })
     }
 
     /// Opens the spaces of `reads` at the same time if there are several. It
     /// decides nothing: a read opens a space that is missing here, and reports
     /// why it cannot.
     fn open_together(&self, reads: BTreeMap<Space, usize>) -> OpenedSources<'_> {
-        let worker = &self.application;
+        let notes = &self.notes;
         let mut opened = OpenedSources {
-            worker,
+            notes,
             reads: BTreeMap::new(),
         };
-        if worker.held.borrow().len() < super::super::wave::MAX_DERIVATION_HOPS
+        if notes.held.borrow().len() < super::super::wave::MAX_DERIVATION_HOPS
             && reads.len() > 1
-            && let Some(directory) = worker.directory.upgrade()
+            && let Some(directory) = self.application.directory.upgrade()
         {
             let spaces: Vec<_> = reads.keys().copied().collect();
             for turn in directory.wake_together(&spaces) {
-                opened.reads.insert(turn.id, reads[&turn.id]);
-                worker.sources.borrow_mut().insert(turn.id, turn);
+                if let Some(checked) = notes.checked_sources.borrow_mut().as_mut() {
+                    checked.sources.insert(turn.id, CheckedSource::Reserved);
+                } else {
+                    opened.reads.insert(turn.id, reads[&turn.id]);
+                }
+                notes.sources.borrow_mut().insert(turn.id, turn);
             }
         }
         opened
@@ -966,9 +1075,9 @@ impl Live {
     /// returns whether it did.
     fn blocked_by(&self, provider: Space, read: &Attempt) -> bool {
         let mut attempt = Attempt::default();
-        attempt.swap(&self.application);
+        attempt.swap(&self.notes);
         let blocked = attempt.add(self.core.space_id(), provider, read);
-        attempt.swap(&self.application);
+        attempt.swap(&self.notes);
         blocked
     }
 
@@ -983,7 +1092,8 @@ impl Live {
         space: Space,
         head: &Arc<PublishedSpaceHead>,
     ) -> Option<()> {
-        self.application.record_observation(
+        self.notes.record_observation(
+            &self.application.directory,
             space,
             Observation {
                 cut: SourceCut::local(head),
@@ -1008,17 +1118,14 @@ impl Live {
             if !peer.verified.covers(&address.space) || address.space == self.core.space_id() {
                 return None;
             }
-            let worker = &self.application;
-            if !worker.follows(address.space) {
+            let (worker, notes) = (&self.application, &self.notes);
+            if !notes.follows(address.space) {
                 return ended();
             }
             let Some(trail) = &trail.leave(*address.instance.as_bytes()) else {
                 return ended();
             };
-            worker
-                .remote_dependencies
-                .borrow_mut()
-                .insert(address.space);
+            notes.remote_dependencies.borrow_mut().insert(address.space);
             let key = (
                 peer.id,
                 address.space,
@@ -1040,12 +1147,12 @@ impl Live {
                     trail,
                 );
             }
-            if let Some(source) = worker.foreign.borrow().get(&key)
+            if let Some(source) = notes.foreign.borrow().get(&key)
                 && let Some(head) = directory.heads.get(address.space)
                 && source.current(Some(&head))
                 && source.exports.as_ref().is_none_or(|exports| {
                     !exports.dependencies_only
-                        && !exports.crosses(worker, trail)
+                        && !exports.crosses(notes, trail)
                         && exports.current(worker)
                 })
                 && (!reader.reads_space_members() || source.members.is_some())
@@ -1079,8 +1186,8 @@ impl Live {
                     access,
                 };
                 if let Some(exports) = &source.exports {
-                    exports.record_sources(worker, address.space)?;
-                    let mut dependencies = worker.remote_dependencies.borrow_mut();
+                    exports.record_sources(self, address.space)?;
+                    let mut dependencies = notes.remote_dependencies.borrow_mut();
                     dependencies.extend(&exports.read);
                     drop(dependencies);
                     trail.reach(exports.levels);
@@ -1098,7 +1205,7 @@ impl Live {
                         labels,
                         &mut host.world,
                         &host.session,
-                        |name, ty, shape, labels| {
+                        |name, ty, shape, _, labels| {
                             let schema = if shape.is_some() { reader } else { &pd.plan };
                             let (field, plain) =
                                 exports.fields.get(name).ok_or("Uncached member")?;
@@ -1107,6 +1214,7 @@ impl Live {
                                 .map_err(|error| format!("Invalid cached projection: {error:?}"))?;
                             Ok(Ok(Exported {
                                 value,
+                                rows: Default::default(),
                                 plain: *plain,
                             }))
                         },
@@ -1122,7 +1230,7 @@ impl Live {
                         || source.program.query_plan(Some(&source.identity)),
                         &source.identity,
                         labels,
-                        Some(&mut dictionary),
+                        Some((&mut dictionary, RowOrigin::Elsewhere(handle))),
                         &mut host.world,
                         &host.session,
                     ) {
@@ -1172,7 +1280,7 @@ impl Live {
 
     /// The spaces a read crosses before it leaves this server.
     fn remote_path(&self) -> Vec<Space> {
-        let mut path = self.application.held.borrow().clone();
+        let mut path = self.notes.held.borrow().clone();
         path.push(self.core.space_id());
         path
     }
@@ -1189,7 +1297,7 @@ impl Live {
         target: commonfabric_core_store::instances::ExternalInstance,
     ) -> Result<Option<Arc<ExportImage>>, crate::protocol::ReasonClass> {
         use crate::protocol::ReasonClass::{NotFound, Unavailable};
-        let worker = &self.application;
+        let notes = &self.notes;
         if !peer.verified.covers(&target.space) || target.space == self.core.space_id() {
             return Err(NotFound);
         }
@@ -1197,7 +1305,7 @@ impl Live {
         let path = self.remote_path();
         let above = path.len();
         let key = ImageKey::new(peer, target, reader, interface, path, above).ok_or(NotFound)?;
-        let mut remote = worker.remote.borrow_mut();
+        let mut remote = notes.remote.borrow_mut();
         match remote.read(directory.remote.as_ref(), &key) {
             RemoteLookup::Ready(image) if image.visible() => Ok(Some(image)),
             RemoteLookup::Pending => Ok(None),
@@ -1207,7 +1315,7 @@ impl Live {
                 Err(NotFound)
             }
             RemoteLookup::Unavailable => {
-                worker.busy_sources.borrow_mut().insert(target.space);
+                notes.busy_sources.borrow_mut().insert(target.space);
                 Err(Unavailable)
             }
         }
@@ -1233,8 +1341,9 @@ impl Live {
         // The handler reads the role and nothing the image was computed
         // from, so its receipt names this cut alone. A view that reads the
         // stored reference applies XSPACE-59 to the rest.
-        self.application
+        self.notes
             .record_observation(
+                &self.application.directory,
                 target.space,
                 Observation {
                     cut: SourceCut::Remote(Arc::downgrade(&image)),
@@ -1271,15 +1380,15 @@ impl Live {
         labels: &mut LabelDictionary,
         trail: &Trail,
     ) -> Option<HostResult<ProviderExpiry>> {
-        let worker = &self.application;
-        if !worker.remote.borrow().display {
-            worker.remote.borrow_mut().touched.insert(address.space);
+        let notes = &self.notes;
+        if !notes.remote.borrow().display {
+            notes.remote.borrow_mut().touched.insert(address.space);
             host.world.withheld.instance(handle, address.space);
             return Some(Ok(ProviderExpiry(None)));
         }
         let path = self.remote_path();
         let key = ImageKey::new(peer, address, reader, interface, path, trail.outer())?;
-        let lookup = worker
+        let lookup = notes
             .remote
             .borrow_mut()
             .read(directory.remote.as_ref(), &key);
@@ -1290,8 +1399,8 @@ impl Live {
         // image takes no stack here.
         trail.reach(image.levels);
         {
-            let held = worker.held.borrow();
-            let mut cuts = worker.cuts.borrow_mut();
+            let held = notes.held.borrow();
+            let mut cuts = notes.cuts.borrow_mut();
             let own = self.core.space_id();
             let mut cycles = image
                 .sources
@@ -1304,13 +1413,13 @@ impl Live {
                 return ended();
             }
         }
-        worker.record_image(address.space, &image)?;
+        notes.record_image(&self.application.directory, address.space, &image)?;
         image.project(
             peer,
             reader,
             &mut host.world,
             &host.session,
-            (handle, interface, known),
+            (address.space, handle, interface, known),
             labels,
         )?;
         Some(Ok(ProviderExpiry(None)))
@@ -1324,6 +1433,7 @@ impl Live {
         peer: &Peer,
         reader: &commonfabric_core_exec::VerifiedPlan,
         instance: Space,
+        origin: RowOrigin,
         wrapper: (
             &Frame,
             &mut LabelDictionary,
@@ -1427,7 +1537,13 @@ impl Live {
                 let trail = trail.apart();
                 let mut execution = self.execution();
                 execution.capture = Some(Capture::Member);
-                nested = execution.composed(peer, &installed, true, labels, &trail, None)?;
+                nested = execution.composed(
+                    peer,
+                    &installed,
+                    labels,
+                    &trail,
+                    ProjectionFor::View(peer.limit(self).as_ref()),
+                )?;
                 expiry.include(nested.provider_expiry);
                 wrapper.2.append(&mut nested.dependencies);
                 extra = nested.frame(installed.hash)?;
@@ -1447,7 +1563,7 @@ impl Live {
                 || program.query_plan(Some(&self.application.identity)),
                 &self.application.identity,
                 labels,
-                Some(source),
+                Some((source, origin)),
                 world,
                 session,
             ) {
@@ -1515,6 +1631,7 @@ impl Live {
             true,
             &mut LabelDictionary::new(),
             None,
+            peer.limit(self).as_ref(),
         )?;
         let Some(mut nested) = self.compose_projection(peer, &target, true, current, trail) else {
             return Some(Err("Provider composition failed".into()));
@@ -1534,6 +1651,7 @@ impl Live {
                 peer,
                 reader,
                 *address.instance.as_bytes(),
+                RowOrigin::Elsewhere(handle),
                 (&frame, &mut nested.labels, &mut nested.dependencies),
                 site,
                 world,
@@ -1551,7 +1669,7 @@ impl Live {
             || provider.query_plan(Some(&self.application.identity)),
             &self.application.identity,
             labels,
-            Some(&mut nested.labels),
+            Some((&mut nested.labels, RowOrigin::Elsewhere(handle))),
             world,
             session,
         ) {
@@ -1657,29 +1775,29 @@ impl Live {
                 true,
                 &mut LabelDictionary::new(),
                 None,
+                peer.limit(live).as_ref(),
             )?;
             // Isolate this composition's reads from the provider's own events.
-            let previous = live.application.observed.take();
-            let cuts = live.application.cuts.take();
+            let previous = live.notes.observed.take();
+            let cuts = live.notes.cuts.take();
             let ((projection, attempt), levels) = trail.levels_of(|| {
-                let loan =
-                    SourceLoan::new(&self.application, self.core.space_id(), &live.application);
+                let loan = SourceLoan::new(&self.notes, self.core.space_id(), &live.notes);
                 let projection = live.compose_projection(peer, &target, true, current, trail);
                 exports.remote = loan.touched();
                 (projection, loan.attempt())
             });
             exports.levels = levels;
-            let cuts = live.application.cuts.replace(cuts);
-            cacheable &= !self.application.absorb_cuts(self.core.space_id(), cuts);
+            let cuts = live.notes.cuts.replace(cuts);
+            cacheable &= !self.notes.absorb_cuts(self.core.space_id(), cuts);
             // Another read can reach what this one left out.
             cacheable &= !trail.full() && trail.holds(exports.levels);
-            exports.sources = live.application.observed.replace(previous);
+            exports.sources = live.notes.observed.replace(previous);
             exports.read.extend(attempt.all());
             self.read_through(&exports.read);
             if self.blocked_by(address.space, &attempt) {
                 return None;
             }
-            exports.record_sources(&self.application, address.space)?;
+            exports.record_sources(self, address.space)?;
             let Some(projection) = projection else {
                 return Some(Err("Provider composition failed".into()));
             };
@@ -1688,7 +1806,13 @@ impl Live {
             let labels = &mut LabelDictionary::new();
             let mut execution = live.execution();
             execution.capture = Some(Capture::Member);
-            execution.composed(peer, &target, true, labels, &trail.apart(), None)?
+            execution.composed(
+                peer,
+                &target,
+                labels,
+                &trail.apart(),
+                ProjectionFor::View(peer.limit(live).as_ref()),
+            )?
         };
         let frame = nested.frame(target.hash)?;
         let members = if external.is_some() && reader.reads_space_members() {
@@ -1729,6 +1853,7 @@ impl Live {
                 peer,
                 reader,
                 *id.as_bytes(),
+                RowOrigin::Here,
                 (&frame, &mut nested.labels, &mut nested.dependencies),
                 site(),
                 &mut host.world,
@@ -1741,15 +1866,15 @@ impl Live {
                 Err(error) => return Some(Err(error)),
             }
         } else if spread {
-            let previous = live.application.observed.take();
-            let cuts = live.application.cuts.take();
+            let previous = live.notes.observed.take();
+            let cuts = live.notes.cuts.take();
             let (result, attempt) = {
-                let loan =
-                    SourceLoan::new(&self.application, self.core.space_id(), &live.application);
+                let loan = SourceLoan::new(&self.notes, self.core.space_id(), &live.notes);
                 let inherited = live.project_inherited(
                     peer,
                     reader,
                     *id.as_bytes(),
+                    RowOrigin::Elsewhere(handle),
                     (&frame, &mut nested.labels, &mut nested.dependencies),
                     site(),
                     &mut host.world,
@@ -1760,18 +1885,18 @@ impl Live {
                 exports.remote.append(&mut loan.touched());
                 (inherited, loan.attempt())
             };
-            let cuts = live.application.cuts.replace(cuts);
-            self.application.absorb_cuts(self.core.space_id(), cuts);
+            let cuts = live.notes.cuts.replace(cuts);
+            self.notes.absorb_cuts(self.core.space_id(), cuts);
             exports.dependencies_only = true;
             exports
                 .sources
-                .extend(live.application.observed.replace(previous));
+                .extend(live.notes.observed.replace(previous));
             exports.read.extend(attempt.all());
             self.read_through(&exports.read);
             if self.blocked_by(live.core.space_id(), &attempt) {
                 return None;
             }
-            exports.record_sources(&self.application, live.core.space_id())?;
+            exports.record_sources(self, live.core.space_id())?;
             match result? {
                 Ok(expiry) => nested.provider_expiry.include(expiry),
                 Err(error) => return Some(Err(error)),
@@ -1787,7 +1912,7 @@ impl Live {
                 labels,
                 &mut host.world,
                 &host.session,
-                |name, ty, shape, labels| {
+                |name, ty, shape, _, labels| {
                     let export = frame.export_member(
                         &pd,
                         &identity,
@@ -1796,7 +1921,15 @@ impl Live {
                         shape,
                         &mut counters,
                     )?;
-                    let export = match transfer_export(export, &nested.labels, labels, &audience)? {
+                    let export =
+                        frame.with_rows(&pd, export, &identity, None, &mut nested.labels)?;
+                    let export = match transfer_export(
+                        export,
+                        RowOrigin::Elsewhere(handle),
+                        &nested.labels,
+                        labels,
+                        &audience,
+                    )? {
                         Ok(export) => export,
                         // The cache holds values. It has no reason labels.
                         Err(reason) => {
@@ -1805,8 +1938,8 @@ impl Live {
                         }
                     };
                     let schema = if shape.is_some() { reader } else { &pd.plan };
-                    // The scalar field cache does not encode occurrence IDs.
-                    if shape.is_some_and(|s| s.sequence) {
+                    // The scalar field cache does not encode occurrence IDs or rows.
+                    if shape.is_some_and(|s| s.sequence) || !export.rows.is_empty() {
                         cacheable = false;
                         return Ok(Ok(export));
                     }
@@ -1825,13 +1958,12 @@ impl Live {
         }
         // Only another read shows whether a space that could not be opened opens
         // now.
-        cacheable &= exports
-            .read
-            .is_disjoint(&self.application.remote.borrow().closed);
+        cacheable &= exports.read.is_disjoint(&self.notes.remote.borrow().closed);
         // Values that cannot be reused still record what they read, so that a
         // commit in a leaf space reaches this reader.
         exports.dependencies_only |= !cacheable;
         if (cacheable || prepared)
+            && !binding::is_unwanted()
             && let Some(address) = external
             && let Some(head) = self
                 .application
@@ -1865,7 +1997,7 @@ impl Live {
                 classes,
                 members: entries,
             };
-            self.application.foreign.borrow_mut().insert(
+            self.notes.foreign.borrow_mut().insert(
                 (peer.id, address.space, id, reader.hash(), interface),
                 cached,
             );
@@ -1879,7 +2011,14 @@ impl Live {
                 || provider.query_plan(Some(&identity)),
                 &identity,
                 labels,
-                Some(&mut nested.labels),
+                Some((
+                    &mut nested.labels,
+                    if external.is_some() {
+                        RowOrigin::Elsewhere(handle)
+                    } else {
+                        RowOrigin::Here
+                    },
+                )),
                 &mut host.world,
                 &host.session,
             )
@@ -2244,7 +2383,7 @@ impl Trail {
     }
 
     /// Goes to an instance of another space, where the same identifier names
-    /// another instance. [`Worker::follows`] ends a cycle of spaces.
+    /// another instance. [`ReadNotes::follows`] ends a cycle of spaces.
     pub fn leave(&self, instance: [u8; 32]) -> Option<Self> {
         self.count()?;
         self.fits().then(|| Self {
@@ -2294,6 +2433,13 @@ impl Trail {
         next.levels.push(instance);
         Some(next)
     }
+}
+
+/// A view may skip rows its session cannot read. A handler needs all
+/// rows and reads as the person who sent the event (CALL-15).
+pub(super) enum ProjectionFor<'a> {
+    View(Option<&'a ReadLimit>),
+    Handler(Option<[u8; 32]>),
 }
 
 impl Execution<'_> {
@@ -2353,7 +2499,13 @@ impl Execution<'_> {
             })
         };
         below.once(trail, &below.kept.by_instance, usable, fits, || {
-            let mut current = self.composed(peer, installed, true, labels, &below, None)?;
+            let mut current = self.composed(
+                peer,
+                installed,
+                labels,
+                &below,
+                ProjectionFor::View(peer.limit(self.live?).as_ref()),
+            )?;
             let mut frame = current.frame(installed.hash);
             *labels = current.labels;
             let bytes = frame.as_mut().map(|frame| frame.world.projection_bytes());
@@ -2372,11 +2524,14 @@ impl Execution<'_> {
         &self,
         peer: &Peer,
         installed: &InstancePlan,
-        skip: bool,
         labels: &mut LabelDictionary,
         trail: &Trail,
-        written: Option<[u8; 32]>,
+        purpose: ProjectionFor<'_>,
     ) -> Option<Projection> {
+        let (skip, written, limit) = match purpose {
+            ProjectionFor::View(limit) => (true, None, limit),
+            ProjectionFor::Handler(written) => (false, written, None),
+        };
         #[cfg(feature = "measure")]
         COMPOSITIONS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let mut current = self.project_with(
@@ -2387,13 +2542,14 @@ impl Execution<'_> {
             skip,
             labels,
             None,
+            limit,
         )?;
         let live = self.live?;
-        live.attach_exports(peer, installed, written, &mut current, &trail.root);
+        live.attach_exports(peer, installed, written, &mut current, &trail.root, limit);
         let composed = live.compose_handles(peer, installed, skip, &mut current, trail);
         if composed.is_none() {
             *labels = current.labels;
-            self.application.failed(current.dependencies);
+            self.notes.failed(current.dependencies);
             return None;
         }
         Some(current)
@@ -2900,7 +3056,7 @@ impl Live {
             Some(Err(error)) => {
                 crate::exec_core::diagnostics::provider(&*error);
                 if let Some(address) = external {
-                    self.application.cuts.borrow_mut().insert(address.space);
+                    self.notes.cuts.borrow_mut().insert(address.space);
                 }
             }
             None => {}
@@ -2989,7 +3145,7 @@ impl Live {
     ) {
         if let Some(address) = external
             && matches!(reason, UnavailableReason::Syncing)
-            && !self.application.remote.borrow().display
+            && !self.notes.remote.borrow().display
         {
             world.withheld.instance(id, address.space);
         }
@@ -3023,7 +3179,7 @@ impl Live {
         if let Some(address) = target
             && matches!(self.absence(target), UnavailableReason::Syncing)
         {
-            let mut busy = self.application.busy_sources.borrow_mut();
+            let mut busy = self.notes.busy_sources.borrow_mut();
             busy.insert(address.space);
             return crate::protocol::ReasonClass::Unavailable;
         }
@@ -3039,8 +3195,8 @@ impl Live {
         else {
             return UnavailableReason::Refused;
         };
-        let busy = self.application.busy_sources.borrow();
-        let remote = self.application.remote.borrow();
+        let busy = self.notes.busy_sources.borrow();
+        let remote = self.notes.remote.borrow();
         remote.absence(&directory, &target, &busy)
     }
 
@@ -3053,11 +3209,11 @@ impl Live {
         id: Id,
         external: Option<commonfabric_core_store::instances::ExternalInstance>,
     ) {
-        let worker = &self.application;
-        if !worker.remote.borrow().request {
+        let notes = &self.notes;
+        if !notes.remote.borrow().request {
             return;
         }
-        let busy = worker.busy_sources.borrow();
+        let busy = notes.busy_sources.borrow();
         let space = match external {
             Some(address) => busy.get(&address.space),
             None => busy.first(),
@@ -3077,7 +3233,15 @@ impl Live {
         mut current: Projection,
         trail: &Trail,
     ) -> Option<Projection> {
-        self.attach_exports(peer, installed, None, &mut current, &trail.root);
+        let limit = peer.limit(self);
+        self.attach_exports(
+            peer,
+            installed,
+            None,
+            &mut current,
+            &trail.root,
+            limit.as_ref(),
+        );
         self.compose_handles(peer, installed, skip, &mut current, trail)?;
         Some(current)
     }
@@ -3129,7 +3293,15 @@ impl Live {
         if targets.is_empty() && !has_wishes {
             return Some(());
         }
-        let program = Program::load(self, installed)?;
+        let program = if let Some(read) = &mut current.publication {
+            Program::installed(
+                read.imports(self, installed.hash)?,
+                installed.hash,
+                installed.lock.as_deref()?,
+            )?
+        } else {
+            Program::load(self, installed)?
+        };
         let d = program.declaration();
         let person = self.path_reader(peer, None);
         let mut host = current.frame(installed.hash)?;
@@ -3397,11 +3569,7 @@ impl Live {
                 current.omissions.insert((q, key.clone()), source);
                 Ok(())
             };
-            let mut options = crate::exec_core::composition::Listing {
-                skip_for_integrity: self.application.composition.skip_for_integrity,
-                audit: &mut audit,
-            };
-            host.listing(&d, query, via, &mut current.labels, &mut options, |id| {
+            host.listing(&d, query, via, &mut current.labels, &mut audit, |id| {
                 let Some(value) = exports.get(&(id, interface, field)) else {
                     return Ok(None);
                 };
@@ -3763,6 +3931,13 @@ impl Live {
                     shape.as_ref(),
                     counters,
                 )?;
+                let export_value = frame.with_rows(
+                    &pd,
+                    export_value,
+                    &self.application.identity,
+                    Some(&host.world),
+                    &mut current.labels,
+                )?;
                 let mut value = match export_value {
                     Ok(value) => value,
                     Err(Unreadable::Refused(reason)) => {
@@ -3797,6 +3972,14 @@ impl Live {
                 };
                 let label = &mut value.datum.label;
                 *label = current.labels.observe(label, existence)?;
+                commonfabric_core_exec::eval::member::receive(
+                    &mut host.world,
+                    &host.session,
+                    id,
+                    std::mem::take(&mut value.rows),
+                    &mut current.labels,
+                )
+                .map_err(refused)?;
                 match host.project(d, row, field, &pd, &value, &mut current.labels) {
                     Ok(true) => {
                         exports.insert((id, interface, export), value);
@@ -3833,11 +4016,19 @@ impl Live {
 
 use commonfabric_core_exec::runtime::{Change, Staged};
 use commonfabric_core_store::{
-    binding::{self, LayoutChange, Writer},
+    binding::{self, Writer},
     events::PrincipalId,
     instances::{Instance, InstanceSource, Labeled},
     space::AdminChange,
 };
+
+type PersonalColumn = (LineageId, SiteId, Id, Labeled);
+
+pub(super) struct PartText {
+    pub field: commonfabric_core_store::sequencer::text::Field,
+    pub plan: Arc<crate::plans::verified::PlanAsset>,
+    pub row: binding::Row,
+}
 
 #[derive(Default)]
 pub(super) struct Effects {
@@ -3845,8 +4036,6 @@ pub(super) struct Effects {
     pub writer: Option<commonfabric_core_store::space::Provenance>,
     /// Who created `child` for the person, if no session takes part.
     pub creator_delegate: Option<PrincipalId>,
-    /// Only the durable request binding may name this private response row.
-    pub progress: Option<(RelationKey, commonfabric_core_store::binding::Row)>,
     pub issue_result: Option<(
         Option<commonfabric_core_store::schema::Value>,
         commonfabric_core_kernel::FactoredLabel,
@@ -3860,10 +4049,23 @@ pub(super) struct Effects {
     pub session_columns: SessionColumns,
     pub child: Option<Child>,
     pub edits: Vec<commonfabric_core_exec::runtime::collaborative::durable::Write>,
+    pub part_text: Vec<PartText>,
     /// Full operation and value labels for the comparison of independent loads.
     pub edit_labels: Vec<commonfabric_core_kernel::FactoredLabel>,
     pub patterns: Vec<(LineageId, pattern::Configuration)>,
     pub destination: Option<([u8; 32], InstancePlan)>,
+    /// The other instances whose lists this event changes, with their plans.
+    pub lenders: Vec<([u8; 32], InstancePlan)>,
+
+    /// How many requests the event makes for a person, by the limit that they
+    /// count against.
+    pub asked: BTreeMap<
+        (
+            crate::connectors::Counted,
+            commonfabric_core_exec::roles::Payer,
+        ),
+        u32,
+    >,
     /// A call into another space, which is the event's only change.
     pub call: Option<super::event::calls::Outgoing>,
     /// The call whose outcome this event's batch records.
@@ -3873,7 +4075,10 @@ pub(super) struct Effects {
     pub positions: Vec<((RelationKey, [u8; 32]), u64)>,
     /// The former places of the stored rows that the event removes or moves.
     pub left: BTreeMap<RowKey, super::Place>,
-    flags: Vec<(LineageId, SiteId, Id, Labeled)>,
+    /// The instance that owns a list pays for its personal fields.
+    flags: BTreeMap<[u8; 32], Vec<PersonalColumn>>,
+    pub shared_state: Vec<PersonalColumn>,
+    pub parts: Vec<(Id, SiteId, LineageId, [u8; 32], LineageId)>,
 }
 
 /// A checked creation staged for the parent invocation's transaction.
@@ -3936,17 +4141,34 @@ impl Effects {
                 .as_ref()
                 .map(|(id, plan)| (*id, plan.hash))
         };
+        fn lenders(effects: &Effects) -> impl Iterator<Item = ([u8; 32], PlanHash)> {
+            effects.lenders.iter().map(|(id, plan)| (*id, plan.hash))
+        }
         self.left == other.left
             && self.removed_owners == other.removed_owners
             && self.staged_labels == other.staged_labels
             && self.session_columns == other.session_columns
             && self.child == other.child
             && self.edits == other.edits
+            && self.part_text.len() == other.part_text.len()
+            && self.part_text.iter().zip(&other.part_text).all(|(a, b)| {
+                a.field == b.field
+                    && a.row == b.row
+                    && a.plan.verified().hash() == b.plan.verified().hash()
+            })
             && self.edit_labels == other.edit_labels
             && self.patterns == other.patterns
             && self.flags == other.flags
+            && self.parts == other.parts
+            && self.shared_state == other.shared_state
             && self.call == other.call
             && destination(self) == destination(other)
+            && lenders(self).eq(lenders(other))
+    }
+
+    /// The instances beside the event's own that it changes.
+    pub(super) fn others(&self) -> impl Iterator<Item = &([u8; 32], InstancePlan)> {
+        self.destination.iter().chain(&self.lenders)
     }
 
     /// The instance that this event creates, with its plan.
@@ -3969,7 +4191,9 @@ impl Effects {
                 _ => None,
             });
         self.flags
-            .iter()
+            .values()
+            .flatten()
+            .chain(&self.shared_state)
             .map(|(.., value)| &value.value)
             .chain(arguments)
     }
@@ -3983,6 +4207,9 @@ impl Effects {
     ) -> binding::Result<()> {
         if self.external.is_empty()
             && self.flags.is_empty()
+            && self.shared_state.is_empty()
+            && self.part_text.is_empty()
+            && self.parts.is_empty()
             && self.removed_owners.is_empty()
             && self.child.is_none()
             && self.patterns.is_empty()
@@ -4001,7 +4228,21 @@ impl Effects {
         for (lineage, pattern) in &self.patterns {
             pattern.save(writer, *lineage)?;
         }
-        for (lineage, site, owner, value) in &self.flags {
+        for part in &self.part_text {
+            writer.own_text(Id::from_bytes(part.row.owner), part.field)?;
+        }
+        for &(owner, site, page, instance, child) in &self.parts {
+            writer.record_part(owner, site, page, instance, child)?;
+        }
+        for (lineage, site, owner, value) in &self.shared_state {
+            let key = StateKey {
+                lineage: *lineage,
+                site: *site,
+                partition: &[0],
+            };
+            writer.handle_state(key, *owner, value, |_, _| Ok(value.clone()))?;
+        }
+        for (lineage, site, owner, value) in self.flags.values().flatten() {
             let key = StateKey {
                 lineage: *lineage,
                 site: *site,
@@ -4238,36 +4479,32 @@ impl Child {
         Ok(())
     }
 
-    /// Whether the space can hold the new instance. A save changes only the
-    /// tables of the pattern itself. Those of a pattern that it creates keep
-    /// the layout that the first instance brought.
+    /// Whether the space can hold the new instance. A save gives the tables of a
+    /// created pattern the fields of the new version (LIFE-15). They keep an
+    /// earlier type if instances that cannot take that version use them.
     pub(super) fn fits(
         &self,
         store: &Store,
         reported: &mut std::collections::BTreeSet<PlanHash>,
     ) -> binding::Result<bool> {
-        let changes = store.layout_changes(&self.plan)?;
-        if changes.is_empty() {
+        let unfit = store.unfit_tables(&self.plan)?;
+        if unfit.is_empty() {
             return Ok(true);
         }
         if reported.insert(self.instance.plan) {
             // An author names the modules and the lists.
             const PATH: usize = 200;
-            let changes = changes.into_iter().map(|(relation, change)| {
+            let lists = unfit.into_iter().map(|relation| {
                 let path = self.paths.get(&relation).map_or("", String::as_str);
                 let path = path.chars().take(PATH).collect::<String>();
-                let what = match change {
-                    LayoutChange::Fields => "fields",
-                    LayoutChange::Indexes => "indexes",
-                };
-                format!("the {what} of {path} (relation {})", relation.0)
+                format!("{path} (relation {})", relation.0)
             });
             crate::auth::log_error(
                 "Refused a new instance",
                 format!(
-                    "The space holds tables of an earlier version of its pattern, and this one \
-                     changed {}",
-                    changes.collect::<Vec<_>>().join(", ")
+                    "The space holds tables of another version of its pattern, with other fields \
+                     in {}",
+                    lists.collect::<Vec<_>>().join(", ")
                 ),
             );
         }
@@ -4317,15 +4554,29 @@ use commonfabric_core_ir::identity::SiteId;
 use commonfabric_core_store::instances::StateKey;
 
 impl Effects {
+    /// Writes that spend the person's allowance in this instance.
+    pub(super) fn personal_columns(&self, instance: [u8; 32]) -> &[PersonalColumn] {
+        self.flags.get(&instance).map_or(&[], Vec::as_slice)
+    }
+
+    pub(super) fn personal_state(&mut self, instance: [u8; 32], value: PersonalColumn) {
+        self.flags.entry(instance).or_default().push(value);
+    }
+
     pub(super) fn flag(
         &mut self,
+        instance: [u8; 32],
         plan: &ExecutablePlan,
         key: &commonfabric_core_exec::RowKey,
         column: &FieldUse,
         value: Labeled,
     ) {
-        self.flags
-            .push((plan.header.lineage, flag_key(plan, column), key.id, value))
+        self.flags.entry(instance).or_default().push((
+            plan.header.lineage,
+            flag_key(plan, column),
+            key.id,
+            value,
+        ))
     }
 }
 
@@ -4339,8 +4590,8 @@ pub(super) fn capture(
     entry: &Staged,
     frame: &Frame,
     origins: &pattern::Origins,
-    labels: &LabelDictionary,
-    class: impl Fn(&Datum) -> Option<u32>,
+    labels: &mut LabelDictionary,
+    class: impl Fn(&commonfabric_core_kernel::FactoredLabel) -> Option<u32>,
 ) -> HostResult<Child> {
     let Change::CreateInstance { target, instance } = &entry.change else {
         return Err("Missing application".into());
@@ -4386,8 +4637,9 @@ pub(super) fn capture(
         let provider = live.instance_plan(peer, *id.as_bytes(), None);
         endpoints.insert(id, provider.ok_or("Missing provider")?.hash);
     }
-    let class =
-        |v: &Datum| -> HostResult<u32> { class(v).ok_or_else(|| "Missing capture label".into()) };
+    let class = |shape: &_| -> HostResult<u32> {
+        class(shape).ok_or_else(|| "Missing capture label".into())
+    };
     if target.label != entry.label || instance.label != entry.label {
         return Err("Inconsistent instance label".into());
     }
@@ -4400,7 +4652,11 @@ pub(super) fn capture(
         class,
     )?;
     Ok(Child {
-        label: class(instance)?,
+        label: class(
+            labels
+                .resolve(&instance.label)
+                .map_err(|_| "Missing instance label")?,
+        )?,
         plan: child.plan.executable().clone(),
         instance: captured.instance,
         bindings: captured.inputs,
@@ -4453,11 +4709,13 @@ export const Note = pattern((s: PatternState<State>) => ({{
     // Only the first rows of a sorted list need an index.
     let top = format!("{sorted}.slice(0, 5)");
     let wider = format!("{ranked}; done: Default<boolean, false>");
-    for (rows, view, what) in [
-        (ranked, "s.lines", None),
-        (wider.as_str(), "s.lines", Some("fields")),
-        (ranked, sorted, None),
-        (ranked, top.as_str(), Some("indexes")),
+    for (rows, view, fits) in [
+        (ranked, "s.lines", true),
+        (wider.as_str(), "s.lines", false),
+        // The table has a field that this version lacks.
+        ("text: string", "s.lines", true),
+        (ranked, sorted, true),
+        (ranked, top.as_str(), true),
     ] {
         let (plan, lock) = compile(rows, view, Some(lock.clone()));
         let hash = commonfabric_core_ir::plan::executable_hash(&plan)?;
@@ -4482,16 +4740,13 @@ export const Note = pattern((s: PatternState<State>) => ({{
         };
         let mut reported = Default::default();
         crate::auth::LOGGED.with_borrow_mut(Vec::clear);
-        let fits = child.fits(&store, &mut reported)?;
-        assert_eq!(fits, what.is_none(), "{rows} {view}");
+        assert_eq!(child.fits(&store, &mut reported)?, fits, "{rows} {view}");
         // A second press adds no line.
-        assert_eq!(child.fits(&store, &mut reported)?, what.is_none());
+        assert_eq!(child.fits(&store, &mut reported)?, fits);
         let lines = crate::auth::LOGGED.with_borrow_mut(std::mem::take);
-        assert_eq!(lines.len(), usize::from(what.is_some()), "{lines:?}");
-        if let Some(what) = what {
-            let change = format!("changed the {what} of entry#Note.lines (relation ");
-            assert!(lines[0].contains(&change), "{lines:?}");
-        }
+        assert_eq!(lines.len(), usize::from(!fits), "{lines:?}");
+        let named = "other fields in entry#Note.lines (relation ";
+        assert!(lines.iter().all(|line| line.contains(named)), "{lines:?}");
     }
     Ok(())
 }
@@ -4546,19 +4801,72 @@ async fn a_busy_provider_is_a_dependency_even_when_it_cannot_be_projected() {
     let held = directory.shared.turn(provider).await.unwrap();
     let live = turn.slot.live.as_mut().unwrap();
     assert!(live.source(provider).is_none());
-    assert!(live.application.busy_sources.borrow().contains(&provider));
-    assert!(
-        live.application
-            .remote_dependencies
-            .borrow()
-            .contains(&provider)
-    );
-    let worker = &live.application;
-    assert!(!worker.comparable(&[provider].into()));
-    assert!(worker.comparable(&[target].into()));
+    assert!(live.notes.busy_sources.borrow().contains(&provider));
+    assert!(live.notes.remote_dependencies.borrow().contains(&provider));
+    let notes = &live.notes;
+    assert!(!notes.comparable(&[provider].into()));
+    assert!(notes.comparable(&[target].into()));
     drop(held);
     assert_eq!(live.source(provider).unwrap().id, provider);
     assert!(directory.shared.available(provider).is_ok());
+}
+
+#[tokio::test]
+async fn both_loads_of_a_view_find_the_same_spaces_available() {
+    let root = tempfile::tempdir().unwrap();
+    let (directory, [page, free, busy, lent, closed]) = some_spaces(root.path(), [1, 2, 3, 4, 5]);
+    let shared = &directory.shared;
+    let turn = shared.turn(page).await.unwrap();
+    let live = turn.slot.live.as_ref().unwrap();
+    let notes = &live.notes;
+    notes
+        .sources
+        .borrow_mut()
+        .insert(lent, shared.available(lent).unwrap());
+    let held = shared.available(busy).unwrap();
+    shared
+        .hold_fences
+        .store(true, std::sync::atomic::Ordering::Relaxed);
+    shared
+        .turn(closed)
+        .await
+        .unwrap()
+        .slot
+        .fence(&std::fmt::Error);
+    let check = CheckedSources::new(notes);
+    assert!(live.source(closed).is_none());
+    assert!(live.source(busy).is_none());
+    assert!(live.source(free).is_some());
+    drop(held);
+    assert!(shared.available(free).is_err());
+    assert!(live.source(busy).is_none());
+    assert!(live.source(free).is_some());
+    assert!(live.source(lent).is_some());
+    assert!(live.source(closed).is_none());
+    assert!(notes.remote.borrow().closed.contains(&closed));
+    assert!(!notes.busy_sources.borrow().contains(&closed));
+    drop(check);
+    assert!(shared.available(free).is_ok());
+    assert!(live.source(busy).is_some());
+    assert!(shared.available(lent).is_err());
+    notes.sources.borrow_mut().clear();
+}
+
+#[tokio::test]
+async fn a_checked_read_detects_a_new_head_at_the_same_position() {
+    let root = tempfile::tempdir().unwrap();
+    let (directory, [page, provider]) = two_spaces(root.path());
+    let turn = directory.shared.turn(page).await.unwrap();
+    let live = turn.slot.live.as_ref().unwrap();
+    let check = CheckedSources::new(&live.notes);
+    drop(live.acquire_source(provider).unwrap());
+    let head = directory.shared.heads.get(provider).unwrap();
+    let earlier = Arc::new((*head).clone());
+    live.record_head(provider, &earlier).unwrap();
+    assert!(!check.republished());
+    assert!(live.source(provider).is_none());
+    assert!(check.republished());
+    assert!(live.source(provider).is_none());
 }
 
 #[tokio::test]
@@ -4674,7 +4982,7 @@ async fn a_view_reads_the_spaces_of_a_cold_chain_in_any_order() -> HostResult<()
             let live = turn.slot.live.as_ref().unwrap();
             // Each pass is a view of its own. One view refuses a space that it
             // finds at two heads, and these spaces have just reopened.
-            live.application.forget_reads();
+            live.notes.forget_reads();
             let reads = order.into_iter().chain(plain).map(|space| (space, 1));
             let mut opened = live.open_together(reads.collect());
             let together: Vec<_> = opened.reads.keys().copied().collect();
@@ -4717,12 +5025,12 @@ async fn a_read_gives_back_the_turn_it_was_lent() {
     let lent = directory.shared.turn(provider).await.unwrap();
     let mut turn = directory.shared.turn(target).await.unwrap();
     let live = turn.slot.live.as_mut().unwrap();
-    live.application.sources.get_mut().insert(provider, lent);
+    live.notes.sources.get_mut().insert(provider, lent);
     for _ in 0..2 {
         assert_eq!(live.source(provider).unwrap().id, provider);
         assert!(directory.shared.available(provider).is_err());
     }
-    live.application.sources.get_mut().clear();
+    live.notes.sources.get_mut().clear();
 }
 
 #[cfg(test)]
@@ -4813,8 +5121,13 @@ export const Note=pattern((s:PatternState<{name:Default<string,"Note">}>)=>{
     ).await
 }
 
-#[tokio::test]
-async fn configured_demand_refreshes_at_the_next_freshness_bucket() -> HostResult<()> {
+#[test]
+fn configured_demand_refreshes_at_the_next_freshness_bucket() {
+    crate::directory::on_directory_stack(check_freshness_bucket);
+}
+
+#[cfg(test)]
+async fn check_freshness_bucket() -> HostResult<()> {
     // The interval starts at time zero and ends a few seconds from now. A slow
     // host can reach the end before the page is open, or while the page reads
     // the answer again. The next attempt has more time for both.
@@ -4875,8 +5188,13 @@ export const Note=pattern((s:PatternState<State>)=>{
 }
 
 #[cfg(test)]
-async fn private_generation(scope: &str, viewer: u8, admitted: bool) -> HostResult<()> {
-    foreign_windows(&private_note(scope), Check::Private { viewer, admitted }).await
+async fn private_generation(scope: &str, viewer: u8, recipient: Recipient) -> HostResult<()> {
+    let check = Check::Private {
+        viewer,
+        recipient,
+        reader: None,
+    };
+    foreign_windows(&private_note(scope), check).await
 }
 
 #[tokio::test]
@@ -4887,15 +5205,48 @@ async fn changing_a_window_activates_a_newly_eligible_request() -> HostResult<()
 #[tokio::test]
 async fn private_generation_uses_the_request_class() -> HostResult<()> {
     for scope in ["PerSpace", "PerUser"] {
-        private_generation(scope, 1, true).await?;
+        private_generation(scope, 1, Recipient::Service).await?;
     }
     Ok(())
 }
 
-#[tokio::test]
-async fn private_generation_requires_both_sink_and_installer_clearance() -> HostResult<()> {
-    private_generation("PerSpace", 1, false).await?;
-    private_generation("PerUser", 2, true).await
+#[test]
+fn the_service_and_the_viewer_decide_about_private_generation() {
+    crate::directory::on_directory_stack(async || {
+        private_generation("PerSpace", 1, Recipient::Everyone).await?;
+        // Only this reader can see the note. The person who made the page cannot.
+        private_generation("PerUser", 2, Recipient::Service).await
+    });
+}
+
+/// A session can read for somebody else. The request then has the access of that
+/// person, also if the session may read the space itself.
+#[test]
+fn a_session_that_reads_for_a_person_asks_with_their_access() {
+    // Membership can make the delegate the current person. The note belongs
+    // to the issuer in both cases.
+    let note = r#"
+import {pattern,generateText,type PatternState,type Default,type Confidential,type Principal,type UserRole} from "@commonfabric/pattern-language";
+type State={
+    authors:Principal[];
+    name:Confidential<Default<string,"Note">,readonly [UserRole<"authors">]>;
+};
+export const Note=pattern((s:PatternState<State>)=>{
+    const answer=generateText({prompt:s.name});
+    return {title:answer.result??answer.error??"accepted"};
+});
+"#;
+    crate::directory::on_directory_stack(async || {
+        for member in [false, true] {
+            let check = Check::Private {
+                viewer: 1,
+                recipient: Recipient::Service,
+                reader: Some(member),
+            };
+            foreign_windows(note, check).await?;
+        }
+        Ok(())
+    });
 }
 
 #[tokio::test]
@@ -4918,9 +5269,7 @@ export const Note=pattern((s:PatternState<State>)=>{
 
 /// A model service that takes the prompts of these tests and nothing else.
 #[cfg(test)]
-pub(super) fn model_registry(
-    ceiling: commonfabric_core_kernel::Confidentiality,
-) -> HostResult<crate::connectors::Registry> {
+pub(super) fn model_registry(recipient: Recipient) -> HostResult<crate::connectors::Registry> {
     use crate::connectors::{Connector, Delivery, Registry, Reply, test_service};
     use commonfabric_core_exec::outbox::SinkSpec;
 
@@ -4954,7 +5303,7 @@ pub(super) fn model_registry(
     }
     let mut registry = Registry::default();
     let spec = SinkSpec {
-        ceiling,
+        recipient,
         ..test_service(7, true)
     };
     registry.register("model", std::time::Duration::from_secs(60), spec, Model(0))?;
@@ -5067,13 +5416,66 @@ async fn triangle_refresh_uses_the_reserved_leaf_through_the_first_provider() ->
     foreign_windows(SHELF, Check::Triangle).await
 }
 
+/// Lets `delegate` read `space` for the issuer.
+#[cfg(test)]
+fn read_grant(issuer: u8, delegate: u8, space: Space) -> Vec<u8> {
+    use commonfabric_core_identity::{Covered, ReadDelegation, ReadsFor, Role, Scope};
+    use socket::key;
+
+    let start = crate::lifecycle::now() / 1000 * 1000;
+    let scope = Scope {
+        spaces: Covered::Only(vec![crate::auth::did(&space).parse().unwrap()]),
+        role: Role::Reader,
+        further: false,
+        verbs: Covered::Only(vec![]),
+        reads: None,
+    };
+    let grant = ReadDelegation::issue(
+        &key(issuer),
+        key(delegate).did().clone(),
+        Some(key(99).did().clone()),
+        ReadsFor,
+        scope,
+        start,
+        Some(start + 60_000),
+    );
+    grant.unwrap().encode().unwrap()
+}
+
+/// A deployment in which nobody took a delegation back.
+#[cfg(test)]
+struct NoneRevoked;
+
+#[cfg(test)]
+impl crate::lifecycle::chain::Revocations for NoneRevoked {
+    fn revoked(
+        &self,
+        _: &commonfabric_core_identity::MlDsa65Did,
+        _: commonfabric_core_identity::DelegationId,
+        _: &commonfabric_core_identity::MlDsa65Did,
+    ) -> Option<bool> {
+        Some(false)
+    }
+
+    fn record(
+        &self,
+        _: &commonfabric_core_identity::MlDsa65Did,
+        _: &commonfabric_core_identity::Target,
+    ) -> HostResult<()> {
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 enum Check {
     Intersecting,
     WindowDemand,
     Private {
         viewer: u8,
-        admitted: bool,
+        recipient: Recipient,
+        /// Whether the second person opens the page for the viewer, and whether
+        /// they are a reader of the space.
+        reader: Option<bool>,
     },
     Sender,
     Wave,
@@ -5109,6 +5511,9 @@ enum Check {
     Home {
         verb: &'static str,
     },
+    /// Opens a root and a page with a text editor while the space of the title
+    /// that they show is in use.
+    Queued,
     /// Two people see an instance that shows each of them the name in their own
     /// profile, and the space of one profile moves away.
     Profiles,
@@ -5138,18 +5543,7 @@ export const Note=pattern((s:PatternState<State>)=>({rename:rename(s),title:s.na
 // with the outcome, so they do not wait with the title.
 #[test]
 fn a_busy_source_does_not_hold_back_what_a_press_left_in_the_tab() {
-    // The test runs the presses itself, which needs the stack of a server thread.
-    const STACK: usize = crate::launch::EVALUATION_STACK_BYTES;
-    let mut runtime = tokio::runtime::Builder::new_current_thread();
-    let runtime = runtime.enable_all().thread_stack_size(STACK).build();
-    let test = || {
-        let test = foreign_windows(RENAMED, Check::Press { rule: false });
-        runtime.unwrap().block_on(test).unwrap();
-    };
-    std::thread::scope(|scope| {
-        let thread = std::thread::Builder::new().stack_size(STACK);
-        thread.spawn_scoped(scope, test).unwrap().join().unwrap();
-    });
+    crate::directory::on_directory_stack(|| foreign_windows(RENAMED, Check::Press { rule: false }));
 }
 
 // The event of the rule reaches the page before the outcome of the press.
@@ -5178,8 +5572,13 @@ async fn a_page_follows_a_space_that_was_closed_when_the_page_opened() -> HostRe
 /// The prompt is the title of an instance in another space. A new title asks
 /// again, also if that space is in use when the request is to be sent. A person
 /// who may not read the title gets no page and causes no request.
-#[tokio::test]
-async fn a_request_can_read_an_instance_of_another_space() -> HostResult<()> {
+#[test]
+fn a_request_can_read_an_instance_of_another_space() {
+    crate::directory::on_directory_stack(check_request_across_spaces);
+}
+
+#[cfg(test)]
+async fn check_request_across_spaces() -> HostResult<()> {
     let leaf = r#"
 import {pattern, handler, type PatternState, type Default} from "@commonfabric/pattern-language";
 type State={name:Default<string,"Note">};
@@ -5232,6 +5631,18 @@ async fn a_home_in_use_defers_the_page_and_its_events() -> HostResult<()> {
 async fn a_home_in_use_defers_an_event_that_requires_its_value() -> HostResult<()> {
     let page = include_str!("../../../tests/fixtures/home-title.tsx");
     foreign_windows(page, Check::Home { verb: "sign" }).await
+}
+
+/// CLIENT-25. The browser asks for such a page again. A refusal would be final.
+#[test]
+fn a_root_and_a_page_with_an_editor_wait_for_a_space_in_use() {
+    let marked = r#"
+import {pattern, handler, type PatternState, type Default, type PerUser} from "@commonfabric/pattern-language";
+type State={name:Default<string,"Before">;mine:PerUser<Default<string,"nothing">>};
+const mark=handler<{text:string},State>(({text},s)=>{s.mine=text;});
+export const Note=pattern((s:PatternState<State>)=>({mark:mark(s),title:s.name+" "+s.mine}));
+"#;
+    crate::directory::on_directory_stack(|| foreign_windows(marked, Check::Queued));
 }
 
 #[tokio::test]
@@ -5295,6 +5706,7 @@ async fn foreign_windows(provider: &str, check: Check) -> HostResult<()> {
         auth::Auth,
         compile::{CompileConfig, CompileMode},
         directory::Directory,
+        lifecycle::{SessionConfig, chain::Policy},
         protocol::{
             ClientMessage, FrameMessage, Outcome, ReadOptions, Refusal, ServerMessage,
             SubscribeMessage, ViewWindow, WindowMessage,
@@ -5312,7 +5724,7 @@ async fn foreign_windows(provider: &str, check: Check) -> HostResult<()> {
     use tokio_tungstenite::tungstenite::Message;
 
     async fn install(client: &mut Client, n: u8, text: &str) -> HostResult<Address> {
-        install_with_bindings(client, n, text, false).await
+        install_with_bindings(client, n, text, None).await
     }
 
     // Saves a source in a space of its own, or as the root of the person's
@@ -5414,10 +5826,19 @@ export const Profile=pattern((s:PatternState<{title:Default<string,"NAME">}>)=>(
         client: &mut Client,
         n: u8,
         text: &str,
-        intersecting: bool,
+        check: Option<&Check>,
     ) -> HostResult<Address> {
         let (verb, saved) = save_source(client, false, n, text).await?;
-        let bindings = if intersecting {
+        let bindings = if let Some(Check::Private {
+            viewer,
+            reader: Some(_),
+            ..
+        }) = check
+        {
+            let lock = PlanLock::parse(saved["lock"].as_str().unwrap()).unwrap();
+            let authors = lock.exports.active["input:entry#Note.authors"].to_string();
+            json!({(authors): [key(*viewer).did().to_string()]})
+        } else if matches!(check, Some(Check::Intersecting)) {
             let lock = PlanLock::parse(saved["lock"].as_str().unwrap()).unwrap();
             let input =
                 |name: &str| lock.exports.active[&format!("input:entry#Note.{name}")].to_string();
@@ -5447,6 +5868,152 @@ export const Profile=pattern((s:PatternState<{title:Default<string,"NAME">}>)=>(
         Ok(parse_lenient(app["instance"].as_str().unwrap(), None)?)
     }
 
+    /// Waits for a change of an open page that `shows` accepts.
+    async fn follow(tab: &mut socket::Socket, shows: impl Fn(&[u8]) -> bool) {
+        let shown = async {
+            loop {
+                let ServerMessage::Frame(frame) = socket::receive(tab).await else {
+                    panic!("the page ended")
+                };
+                if frame.deltas.iter().any(|d| shows(&d.delta)) {
+                    return;
+                }
+            }
+        };
+        let limit = std::time::Duration::from_secs(20);
+        tokio::time::timeout(limit, shown)
+            .await
+            .expect("the page did not follow");
+    }
+
+    /// Opens pages that the queue delivers while the space of `note` is in use.
+    async fn open_queued(
+        client: &mut Client,
+        shared: &crate::directory::create::Shared,
+        endpoint: &str,
+        note: &Address,
+    ) -> HostResult<()> {
+        const SHOWING: &str = r#"
+import {pattern, handler, UI, type Default, type InstanceRef, type PatternState, type Text, type Wish} from "@commonfabric/pattern-language";
+type Card=InstanceRef<{title:string}>;
+type State={card?:Card;body:Default<Text,"">};
+const show=handler<{card:Card},Pick<State,"card">>(({card},s)=>{s.card=card;});
+export const Page=pattern((s:PatternState<State>)=>({
+    show:show(s),
+    [UI]:<main>EXTRA<p>{s.card===undefined?"none":s.card.title}</p></main>
+}));
+"#;
+        const EDITOR: &str = "<cf-code-editor $value={s.body}/>";
+        let wishing = SHOWING
+            .replace(
+                "type State={",
+                r#"type State={name:Wish<string,"space","title">;"#,
+            )
+            .replace("EXTRA", &format!("{EDITOR}<i>{{s.name}}</i>"));
+        // The first page is the root of the person's home. The space of the last
+        // page has no root, so nothing answers its wish, whichever space is in use.
+        // A page that tests the title opens at once and shows it later.
+        let testing = |extra: &str| {
+            SHOWING
+                .replace("EXTRA", extra)
+                .replace("import {", "import {isUnavailable, ")
+                .replace(
+                    ":s.card.title}",
+                    r#":isUnavailable(s.card.title)?"gone":s.card.title}"#,
+                )
+        };
+        let shows = |bytes: &[u8], title: &str| {
+            let title: Vec<_> = title.encode_utf16().flat_map(u16::to_le_bytes).collect();
+            bytes.windows(title.len()).any(|bytes| bytes == title)
+        };
+        let mut current = "Before nothing".to_string();
+        for (n, root, wishes, tests, source) in [
+            (20, true, false, false, SHOWING.replace("EXTRA", "")),
+            (30, false, false, false, SHOWING.replace("EXTRA", EDITOR)),
+            (40, false, true, false, wishing),
+            (50, false, false, true, testing(EDITOR)),
+        ] {
+            let (create, saved) = save_source(client, root, n, &source).await?;
+            let args = json!({"lineage":saved["lineage"], "bindings":{}, "root":root});
+            let made = client
+                .call(&create, args, [n + 2; 32], &mut |_| Ok(false))
+                .await?;
+            assert_eq!(made["status"], "committed", "{made}");
+            let page = parse_lenient(made["instance"].as_str().unwrap(), None)?;
+            let show = parse_lenient(&format!("{page}/show"), None)?;
+            let args = json!({"card":note.to_string()});
+            let shown = client
+                .call(&show, args, [n + 3; 32], &mut |_| Ok(false))
+                .await?;
+            assert_eq!(shown["status"], "committed", "{shown}");
+            let Some(Entity::Row(instance)) = page.entity() else {
+                panic!()
+            };
+            let lock = PlanLock::parse(saved["lock"].as_str().unwrap()).unwrap();
+            let subscribe = SubscribeMessage {
+                sub_id: 1,
+                request_id: 41,
+                space: space(&page)?.to_vec(),
+                instance: instance.to_vec(),
+                view: lock.views.active["entry#Page.[UI]"],
+                parameters: vec![],
+                window: ViewWindow {
+                    cursor: vec![],
+                    count: 1,
+                },
+                held_plan_hashes: vec![],
+                positions: None,
+                include_changes: false,
+                session_values: vec![],
+            }
+            .encode_read(&ReadOptions::default())
+            .unwrap();
+            let mut tab = socket::authenticate_url(format!("{endpoint}/ws"), 1).await;
+            let held = shared.turn(space(note)?).await?;
+            let reply = exchange(&mut tab, subscribe.clone()).await;
+            if tests {
+                assert!(
+                    matches!(&reply, ServerMessage::First(first) if shows(&first.rows, "gone")),
+                    "page {n}: {reply:?}"
+                );
+                drop(held);
+                follow(&mut tab, |delta| shows(delta, &current)).await;
+            } else {
+                let ServerMessage::Refusal(refusal) = &reply else {
+                    panic!("page {n}: {reply:?}")
+                };
+                assert_eq!((refusal.sub_id, refusal.request_id), (1, 41));
+                if wishes {
+                    assert_eq!(refusal.reason, Refusal::Refused);
+                    continue;
+                }
+                assert!(
+                    matches!(refusal.reason, Refusal::Busy { .. }),
+                    "page {n}: {reply:?}"
+                );
+                drop(held);
+
+                // The same request succeeds on the same connection.
+                let reply = exchange(&mut tab, subscribe).await;
+                assert!(
+                    matches!(&reply, ServerMessage::First(first) if shows(&first.rows, &current)),
+                    "page {n}: {reply:?}"
+                );
+            }
+
+            // From then on, the page follows what its reader stores there.
+            let mark = parse_lenient(&format!("{note}/mark"), None)?;
+            let args = json!({"text":format!("mark{n}")});
+            let marked = client
+                .call(&mark, args, [n + 4; 32], &mut |_| Ok(false))
+                .await?;
+            assert_eq!(marked["status"], "committed", "{marked}");
+            current = format!("Before mark{n}");
+            follow(&mut tab, |delta| shows(delta, &current)).await;
+        }
+        Ok(())
+    }
+
     let root = tempfile::tempdir()?;
     let gate =
         matches!(check, Check::Diamond | Check::Profiles).then(|| Arc::new(Served::default()));
@@ -5468,7 +6035,18 @@ export const Profile=pattern((s:PatternState<{title:Default<string,"NAME">}>)=>(
     let server = tokio::spawn(crate::http::serve(
         listener,
         public.path().into(),
-        Auth::new(key(99), Default::default())?,
+        Auth::new(
+            key(99),
+            SessionConfig {
+                delegations: Some(Policy {
+                    represents_ms: 0,
+                    acts_for_ms: 0,
+                    reads_for_ms: 60_000,
+                    revocations: Arc::new(NoneRevoked),
+                }),
+                ..Default::default()
+            },
+        )?,
         directory,
         CompileConfig {
             mode: CompileMode::InProcess,
@@ -5491,7 +6069,13 @@ export const Profile=pattern((s:PatternState<{title:Default<string,"NAME">}>)=>(
     };
     let mut client = connect(1, "journal").await?;
     let intersecting = matches!(check, Check::Intersecting);
-    let mut note = install_with_bindings(&mut client, 10, provider, intersecting).await?;
+    let mut note = install_with_bindings(&mut client, 10, provider, Some(&check)).await?;
+    if matches!(check, Check::Queued) {
+        Box::pin(open_queued(&mut client, &shared, &endpoint, &note)).await?;
+        stop.cancel();
+        server.await??;
+        return Ok(());
+    }
     if let Check::Home { verb } = check {
         let desc = client.describe_labeled(&note).await?;
         let Some(Entity::Row(id)) = note.entity() else {
@@ -5714,11 +6298,15 @@ export const Page=pattern((s:PatternState<State>)=>({shown:s.card?.title ?? "Non
         return Ok(());
     }
     let private = match check {
-        Check::Private { viewer, admitted } => Some((viewer, admitted)),
-        Check::Intersecting | Check::WindowDemand => Some((1, true)),
+        Check::Private {
+            viewer,
+            recipient,
+            reader,
+        } => Some((viewer, recipient, reader)),
+        Check::Intersecting | Check::WindowDemand => Some((1, Recipient::Service, None)),
         _ => None,
     };
-    if let Some((viewer, admitted)) = private {
+    if let Some((viewer, recipient, reader)) = private {
         use commonfabric_core_kernel::Atom;
         use commonfabric_core_store::{events::PrincipalId, members::Subject, schema::Role};
         let desc = client.describe_labeled(&note).await?;
@@ -5727,11 +6315,6 @@ export const Page=pattern((s:PatternState<State>)=>({shown:s.card?.title ?? "Non
         };
         let space = space(&note)?;
         let who = Atom::User(key(viewer).did().to_string());
-        let ceiling = if admitted {
-            vec![vec![who.clone()]]
-        } else {
-            vec![]
-        };
         let pair = |n| vec![who.clone(), Atom::User(key(n).did().to_string())];
         let joined = commonfabric_core_kernel::FactoredLabel::try_from(Label {
             confidentiality: vec![pair(2), pair(3)],
@@ -5740,10 +6323,10 @@ export const Page=pattern((s:PatternState<State>)=>({shown:s.card?.title ?? "Non
         let mut turn = shared.turn(space).await.unwrap();
         turn.slot.update(|mut live| {
             if !matches!(check, Check::WindowDemand) {
-                live.application.effects = Arc::new(model_registry(ceiling.clone())?);
+                live.application.effects = Arc::new(model_registry(recipient)?);
             }
             let mut store = live.core.into_store()?;
-            if viewer != 1 || intersecting {
+            if viewer != 1 || intersecting || reader == Some(true) {
                 store.set_member(
                     Subject::Principal(PrincipalId(key(2).did().digest())),
                     Some(Role::Reader),
@@ -5771,9 +6354,14 @@ export const Page=pattern((s:PatternState<State>)=>({shown:s.card?.title ?? "Non
             .store()
             .read(|s| s.image_positions())?;
         drop(turn);
-        let mut socket = socket::open_kind(format!("{endpoint}/ws"), viewer, ClientKind::Row)
-            .await
-            .0;
+        let grant = reader.map(|_| read_grant(viewer, 2, space));
+        let opener = if reader.is_some() { 2 } else { viewer };
+        let open = || async {
+            let url = format!("{endpoint}/ws");
+            let opened = socket::open_with_reader(url, opener, ClientKind::Row, grant.as_deref());
+            opened.await.0
+        };
+        let mut socket = open().await;
         let request = SubscribeMessage {
             sub_id: 1,
             request_id: 41,
@@ -5792,7 +6380,7 @@ export const Page=pattern((s:PatternState<State>)=>({shown:s.card?.title ?? "Non
         }
         .encode_read(&ReadOptions::default())
         .unwrap();
-        let issued = viewer == 1 && admitted;
+        let issued = recipient == Recipient::Service;
         let initial = titles(exchange(&mut socket, request.clone()).await);
         if matches!(check, Check::WindowDemand) {
             // Introduce a missing response between reads without waiting for
@@ -5800,7 +6388,7 @@ export const Page=pattern((s:PatternState<State>)=>({shown:s.card?.title ?? "Non
             assert_eq!(initial, ["MissingService"]);
             let mut turn = shared.turn(space).await.unwrap();
             let live = turn.slot.live.as_mut().unwrap();
-            live.application.effects = Arc::new(model_registry(ceiling)?);
+            live.application.effects = Arc::new(model_registry(recipient)?);
             drop(turn);
             let window = ClientMessage::Window(WindowMessage {
                 sub_id: 1,
@@ -5852,6 +6440,23 @@ export const Page=pattern((s:PatternState<State>)=>({shown:s.card?.title ?? "Non
                     Some(row.labels.existence)
                 );
             }
+            if reader.is_some() {
+                super::demand::check_recomputed_sender(
+                    live,
+                    *id,
+                    *rule,
+                    row.id,
+                    PrincipalId(key(viewer).did().digest()),
+                )?;
+                let audience = commonfabric_core_kernel::FactoredLabel::try_from(Label {
+                    confidentiality: vec![vec![Atom::User(key(viewer).did().to_string())]],
+                    ..Default::default()
+                })?;
+                assert_eq!(
+                    LabelStore::open(live.core.store())?.find_class(&audience),
+                    Some(row.labels.existence)
+                );
+            }
             assert_ne!(row.partition, 0);
             assert_eq!(row.issuer, Some(key(viewer).did().digest()));
             let after = live.core.store().read(|s| s.image_positions())?;
@@ -5860,9 +6465,7 @@ export const Page=pattern((s:PatternState<State>)=>({shown:s.card?.title ?? "Non
         }
         drop(turn);
         if issued {
-            let mut reader = socket::open_kind(format!("{endpoint}/ws"), viewer, ClientKind::Row)
-                .await
-                .0;
+            let mut reader = open().await;
             assert_eq!(
                 titles(exchange(&mut reader, request.clone()).await),
                 ["done"]
@@ -6020,10 +6623,9 @@ export const Page=pattern((s:PatternState<{card:InstanceRef<{title:string}>}>)=>
                 panic!()
             };
             let hash = client.describe_labeled(&page).await?.plan_hash;
-            let reader = commonfabric_core_kernel::Atom::User(key(1).did().to_string());
-            let ceiling = match private && admitted {
-                true => vec![vec![reader]],
-                false => vec![],
+            let recipient = match admitted {
+                true => Recipient::Service,
+                false => Recipient::Everyone,
             };
             shared.turn(space(&page)?).await?.slot.update(|mut live| {
                 let mut store = live.core.into_store()?;
@@ -6031,7 +6633,7 @@ export const Page=pattern((s:PatternState<{card:InstanceRef<{title:string}>}>)=>
                 live.core =
                     commonfabric_core_exec::space_instance::SpaceInstance::open(store, false)?;
                 if reads {
-                    live.application.effects = Arc::new(model_registry(ceiling)?);
+                    live.application.effects = Arc::new(model_registry(recipient)?);
                 }
                 Ok(live)
             })?;
@@ -6140,14 +6742,14 @@ export const Page=pattern((s:PatternState<{card:InstanceRef<{title:string}>}>)=>
             let source = shared.turn(leaf).await.unwrap();
             let mut held = None;
             consumer.slot.update(|mut live| {
-                live.application.sources.get_mut().insert(leaf, source);
+                live.notes.sources.get_mut().insert(leaf, source);
                 if !reads {
-                    live.application.effects = Arc::new(model_registry(vec![])?);
+                    live.application.effects = Arc::new(model_registry(recipient)?);
                 }
                 let mut live = live.refresh_home([leaf].into(), &shared.policy)?;
-                held = live.application.sources.get_mut().remove(&leaf);
+                held = live.notes.sources.get_mut().remove(&leaf);
                 shared.finish_sources(&mut live)?;
-                live.application.foreign.get_mut().clear();
+                live.notes.foreign.get_mut().clear();
                 Ok(live)
             })?;
             assert!(held.is_some());
@@ -6268,7 +6870,7 @@ export const Page=pattern((s:PatternState<State>)=>({
                 consumer.slot.update(|mut live| {
                     use crate::directory::routing::Publication;
                     let source = held.take().map(|turn| (leaf, turn));
-                    live.application.sources.get_mut().extend(source);
+                    live.notes.sources.get_mut().extend(source);
                     let effects = live.application.effects.clone();
                     let (mut live, kind, publication) =
                         live.application_event(&peer, message, &shared.policy, &effects, None)?;
@@ -6504,7 +7106,7 @@ export const Page=pattern((s:PatternState<{card:InstanceRef<{title:string}>}>)=>
         // Run the refresh here, so it meets the busy space every time.
         let source = shared.turn(leaf).await.unwrap();
         consumer.slot.update(|mut live| {
-            live.application.sources.get_mut().insert(leaf, source);
+            live.notes.sources.get_mut().insert(leaf, source);
             let mut live = live.refresh_home([leaf].into(), &shared.policy)?;
             shared.finish_sources(&mut live)?;
             Ok(live)
@@ -6523,7 +7125,7 @@ export const Page=pattern((s:PatternState<{card:InstanceRef<{title:string}>}>)=>
     if matches!(check, Check::Freshness { .. }) {
         let mut turn = shared.turn(space(&note)?).await.unwrap();
         let live = turn.slot.live.as_mut().unwrap();
-        live.application.effects = Arc::new(model_registry(vec![])?);
+        live.application.effects = Arc::new(model_registry(Recipient::Service)?);
     }
     let diamond = matches!(check, Check::Diamond | Check::Wave);
     let triangle = matches!(check, Check::Triangle);
@@ -6681,6 +7283,7 @@ export const Book = pattern((s:PatternState<State>)=>({
             session_values: vec![],
             owning_row: None,
             dependencies: vec![],
+            statement: vec![],
         }
     }
 
@@ -6904,18 +7507,18 @@ export const Book = pattern((s:PatternState<State>)=>({
         for source in [shelf, leaf] {
             let mut turn = shared.turn(source).await.unwrap();
             let live = turn.slot.live.as_mut().unwrap();
-            live.application.foreign.get_mut().clear();
+            live.notes.foreign.get_mut().clear();
             turns.insert(source, turn);
         }
         // Run one refresh synchronously so a deferred read fails here
         // before the directory can schedule another attempt.
         consumer.slot.update(|mut live| {
-            live.application.foreign.get_mut().clear();
-            *live.application.sources.get_mut() = turns;
+            live.notes.foreign.get_mut().clear();
+            *live.notes.sources.get_mut() = turns;
             let mut live = live.refresh_home([shelf].into(), &shared.policy)?;
-            assert!(live.application.busy_sources.get_mut().is_empty());
-            assert_eq!(live.application.observed.get_mut().len(), 2);
-            assert!(live.application.sources.get_mut().contains_key(&leaf));
+            assert!(live.notes.busy_sources.get_mut().is_empty());
+            assert_eq!(live.notes.observed.get_mut().len(), 2);
+            assert!(live.notes.sources.get_mut().contains_key(&leaf));
             shared.finish_sources(&mut live)?;
             Ok(live)
         })?;
@@ -6968,16 +7571,16 @@ export default Page;
                 (vec![[1; 32]], true, vec![]),
             ] {
                 if !warm {
-                    live.application.foreign.get_mut().clear();
+                    live.notes.foreign.get_mut().clear();
                 }
-                live.application.held.replace(path.clone());
+                live.notes.held.replace(path.clone());
                 live = live.refresh_home([shelf].into(), &shared.policy)?;
-                let cuts = live.application.cuts.take();
+                let cuts = live.notes.cuts.take();
                 assert_eq!(Vec::from_iter(cuts), cut, "{path:?} {warm}");
-                assert!(live.application.observed.get_mut().contains_key(&shelf));
+                assert!(live.notes.observed.get_mut().contains_key(&shelf));
                 shared.finish_sources(&mut live)?;
             }
-            live.application.held.take();
+            live.notes.held.take();
             Ok(live)
         })?;
         drop(consumer);
@@ -7003,7 +7606,7 @@ export default Page;
         let consumer = space(&book)?;
         let deadline = |turn: &super::super::create::Turn| {
             let live = turn.slot.live.as_ref().unwrap();
-            let cache = live.application.foreign.borrow();
+            let cache = live.notes.foreign.borrow();
             let provider = cache.values().next().unwrap();
             let last = provider.expiry.0.expect("configured demand deadline");
             (last + 1) as u64 * 1000
@@ -7115,7 +7718,7 @@ export default Page;
     {
         let turn = shared.turn(space(&book)?).await?;
         let live = turn.slot.live.as_ref().unwrap();
-        assert!(live.application.busy_sources.borrow().is_empty());
+        assert!(live.notes.busy_sources.borrow().is_empty());
     }
 
     // A live fallback receives a replacement as soon as the provider is free.
@@ -7154,7 +7757,7 @@ export default Page;
             for id in std::iter::once(space(&book)?).chain(sources.iter().copied()) {
                 let mut turn = shared.turn(id).await.unwrap();
                 let live = turn.slot.live.as_mut().unwrap();
-                live.application.foreign.get_mut().clear();
+                live.notes.foreign.get_mut().clear();
             }
         }
         let mut writers = Vec::new();
@@ -7187,7 +7790,7 @@ export default Page;
                 {
                     let mut turn = shared.turn(consumer).await.unwrap();
                     let live = turn.slot.live.as_mut().unwrap();
-                    let cached = live.application.foreign.get_mut();
+                    let cached = live.notes.foreign.get_mut();
                     assert_eq!(cached.len(), 2);
                     // Composition visits handles in key order. Advance the leaf
                     // after the first shelf contributes its cached position.
@@ -7277,7 +7880,7 @@ export const Label=pattern((s:PatternState<{piece:InstanceRef<{title:string}>}>)
                 for page in providers.iter().chain([&book]) {
                     let mut turn = shared.turn(space(page)?).await.unwrap();
                     let live = turn.slot.live.as_mut().unwrap();
-                    live.application.foreign.get_mut().clear();
+                    live.notes.foreign.get_mut().clear();
                     let demands = live.subscribers.values_mut().flat_map(|s| &mut s.demands);
                     for read in demands.filter_map(|(_, d)| d.application.as_mut()) {
                         read.upstream.clear();
@@ -7292,9 +7895,9 @@ export const Label=pattern((s:PatternState<{piece:InstanceRef<{title:string}>}>)
                 let live = turn.slot.live.as_mut().unwrap();
                 for page in shelves {
                     let shelf = space(page)?;
-                    let worker = &mut live.application;
-                    worker.remote_dependencies.get_mut().insert(shelf);
-                    worker.busy_sources.get_mut().insert(shelf);
+                    let notes = &mut live.notes;
+                    notes.remote_dependencies.get_mut().insert(shelf);
+                    notes.busy_sources.get_mut().insert(shelf);
                 }
                 shared.finish_sources(live)
             };
@@ -7327,7 +7930,7 @@ export const Label=pattern((s:PatternState<{piece:InstanceRef<{title:string}>}>)
             let shown = async || {
                 let mut turn = shared.turn(consumer).await.unwrap();
                 let live = turn.slot.live.as_mut().unwrap();
-                assert_eq!(live.application.foreign.get_mut().len(), 2);
+                assert_eq!(live.notes.foreign.get_mut().len(), 2);
             };
 
             // A request that finds the leaf in use does not refresh the page.

@@ -9,9 +9,8 @@ use crate::roles::SpaceRoles;
 /// Resolves the stronger of the two entries under one relation lock.
 /// RULING-PENDING(SPACE-11). RULING-PENDING(SPACE-12).
 /// RULING-PENDING(SPACE-14). RULING-PENDING(SPACE-15).
-pub fn role(members: &Members, principal: PrincipalId, sender_role_enabled: bool) -> Option<Role> {
+pub fn role(members: &Members, principal: PrincipalId) -> Option<Role> {
     crate::roles::role(principal, &SpaceRoles::new(members))
-        .filter(|&r| r != Role::Sender || sender_role_enabled)
 }
 
 /// Message classes grouped by the minimum role in SPACE-10.
@@ -31,17 +30,9 @@ pub enum SpaceMessageKind {
 }
 
 /// Checks message admission. Reads and writes still require label checks.
-/// RULING-PENDING(SPACE-10).
-pub fn admits_message(
-    role: Option<Role>,
-    kind: SpaceMessageKind,
-    sender_role_enabled: bool,
-) -> bool {
+pub fn admits_message(role: Option<Role>, kind: SpaceMessageKind) -> bool {
     use SpaceMessageKind::*;
     let Some(role) = role else { return false };
-    if role == Role::Sender && !sender_role_enabled {
-        return false;
-    }
     match kind {
         Open | DescribeVerbs | SendEvent | ReadOwnOutcome | ReadNamedRow | Me => true,
         Subscribe | Read => role.can_read(),
@@ -95,7 +86,6 @@ pub struct MembershipChange {
 
 impl SpaceInstance {
     /// Returns the caller's own effective role, including sender.
-    /// RULING-PENDING(SPACE-16).
     pub fn me(&self, actor: PrincipalId) -> Result<Me, ReasonClass> {
         let role = self.require_role(actor)?;
         let me = self

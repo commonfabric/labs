@@ -897,6 +897,17 @@ pub struct InterfaceDef {
     /// The text fields in which a press on a control leaves its evidence
     /// (LABEL-129).
     pub commands: PlanMap<CommandControl, PlanKeys<FieldUse>>,
+    /// The source states that a runtime update never loosens this pattern
+    /// (LIFE-91).
+    pub never_relax: bool,
+}
+
+impl InterfaceDef {
+    /// Whether a press on this control leaves its evidence in this field.
+    pub fn commands_in(&self, control: &CommandControl, column: &FieldUse) -> bool {
+        let columns = self.commands.get(control);
+        columns.is_some_and(|columns| columns.contains(column))
+    }
 }
 
 impl MinimumInterface {
@@ -943,6 +954,41 @@ pub fn is_plain_scalar(types: &[TypeDef], ty: TypeId) -> bool {
 }
 
 impl ExecutablePlan {
+    /// The policies that say who may write a field: its own, and the one of the
+    /// list that has it.
+    pub fn writer_policies(&self, column: &FieldUse) -> impl Iterator<Item = PolicyId> + use<> {
+        let relation = self.relations.get(&column.relation);
+        let field = relation.and_then(|relation| relation.fields.get(&column.field));
+        let own = field.and_then(|field| field.write_ceiling);
+        let rows = relation.and_then(|relation| relation.policies.authorized_writers);
+        own.into_iter().chain(rows)
+    }
+
+    /// Every shared editor, by the template and the hole of its value, with the
+    /// input that it edits.
+    pub fn shared_editors(&self) -> impl Iterator<Item = (TemplateId, HoleId, InputId)> {
+        let main = (self.interface.text_editors.iter())
+            .filter_map(|(view, holes)| Some((self.views.get(view)?.template?, holes)));
+        let parts = self.interface.region_editors.iter();
+        main.chain(parts.map(|(&template, holes)| (template, holes)))
+            .flat_map(|(template, holes)| holes.iter().map(move |(&h, &i)| (template, h, i)))
+    }
+
+    /// The input that the shared editor at one hole of a template edits.
+    pub fn shared_editor(&self, template: TemplateId, hole: HoleId) -> Option<InputId> {
+        let holes = match self.interface.region_editors.get(&template) {
+            Some(holes) => holes,
+            None => {
+                let view = self.templates.get(&template)?.view;
+                if self.views.get(&view)?.template != Some(template) {
+                    return None;
+                }
+                self.interface.text_editors.get(&view)?
+            }
+        };
+        holes.get(&hole).copied()
+    }
+
     /// Whether a value of the type can itself be a text.
     pub fn is_text(&self, ty: TypeId) -> bool {
         let mut seen = PlanKeys::new();
@@ -1174,6 +1220,9 @@ impl Wire for InterfaceDef {
             self.verb_arguments.write(writer)?;
             self.member_arguments.write(writer)?;
         }
+        if self.never_relax {
+            writer.tag(0xee)?;
+        }
         Ok(())
     }
 
@@ -1336,6 +1385,10 @@ impl Wire for InterfaceDef {
             if interface.verb_arguments.is_empty() && interface.member_arguments.is_empty() {
                 return Err(reader.fail(CodecError::InvalidInteger));
             }
+        }
+        if reader.peek_tag() == Some(0xee) {
+            reader.tag()?;
+            interface.never_relax = true;
         }
         Ok(interface)
     }
@@ -1558,35 +1611,6 @@ tagged! {
         0 => Value,
         1 => Destination,
         2 => Branch,
-    }
-}
-
-record! {
-    /// RULING-PENDING(LABEL-97). A principal's claim about one LIFE-62 upgrade.
-    /// A present bundle hash identifies the bundle shared by both plans.
-    Succession {
-        lineage: LineageId,
-        predecessor_plan_hash: PlanHash,
-        successor_plan_hash: PlanHash,
-        bundle_hash: Option<[u8; 32]>,
-        signer: [u8; 32],
-    }
-}
-
-/// An ML-DSA-65 signature, alone, on the portable succession wire.
-pub type SuccessionSignature = [u8; commonfabric_core_cose::SIGNATURE_BYTES];
-
-/// The ML-DSA-65 public key of the signer of a succession statement.
-pub type SuccessionKey = [u8; commonfabric_core_cose::KEY_BYTES];
-
-record! {
-    /// RULING-PENDING(LABEL-97). The signature covers the `Sig_structure` of
-    /// the canonical claim including its domain, and the signer's key
-    /// follows the `COSE_Sign1`. Decoding alone establishes no trust.
-    SuccessionStatement {
-        claim: Succession,
-        signature: SuccessionSignature,
-        key: SuccessionKey,
     }
 }
 

@@ -261,6 +261,7 @@ fn clearance(facts: &[Atom], required: &[IntegrityPattern]) -> Clearance {
         &make_principal(NOW, facts),
         required,
         MemoPosition::default(),
+        None,
     )
 }
 

@@ -125,7 +125,7 @@ fn t_label_43_point_facts_keep_the_stored_class_constant() -> HostResult<()> {
                 roles.role(viewer),
             ));
         }
-        let clearance = Clearance::new(&make_principal(0, &facts), &[], Default::default());
+        let clearance = Clearance::new(&make_principal(0, &facts), &[], Default::default(), None);
         dictionary.can_access_id(&clearance, &stored).unwrap()
     };
     let mut a = PublishedRoles::default();
@@ -366,6 +366,7 @@ fn t_view_28_row_turn_advances_all_active_windows_without_reset() -> HostResult<
             evidence: None,
             admitted_at_ms: 0,
             random_seed: [0; 32],
+            provenance: None,
         };
         let mut updated = row(1);
         updated.fields.insert(KEY.0, Value::Int(-(turn as i64)));
@@ -664,7 +665,7 @@ fn read_count(
     let viewer = Session::authenticated(
         did(&principal.0).as_str().into(),
         dictionary.public(),
-        Clearance::new(&make_principal(0, &[]), &[], Default::default()),
+        Clearance::new(&make_principal(0, &[]), &[], Default::default(), None),
         vec![],
         vec![],
         0,
@@ -743,6 +744,7 @@ fn check_producer(designated: bool) -> HostResult<()> {
             evidence: None,
             admitted_at_ms: 0,
             random_seed: [0; 32],
+            provenance: None,
         };
         let report = seq.submit(
             vec![event],
@@ -1220,6 +1222,7 @@ fn check_export_refusal(case: RefusalCase) -> HostResult<()> {
         evidence: None,
         admitted_at_ms: 0,
         random_seed: [0; 32],
+        provenance: None,
     };
     let mut prior = None;
     if dropped {
@@ -1628,6 +1631,7 @@ fn t_view_28_home_wish_reads_the_pinned_export_and_loses_access_on_revoke() -> H
                 evidence: None,
                 admitted_at_ms: 0,
                 random_seed: [0; 32],
+                provenance: None,
             };
             let (report, _) = client.row_batch(
                 SpaceResources {
@@ -1760,6 +1764,7 @@ fn t_view_28_home_wish_reads_the_pinned_export_and_loses_access_on_revoke() -> H
         )),
         admitted_at_ms: 0,
         random_seed: [0; 32],
+        provenance: None,
     };
     let mut labels = LabelStore::open(&db)?;
     let mut run = |_: &QueuedEvent, _: &mut OverlayView<'_>| {
@@ -2025,6 +2030,7 @@ fn a_home_wish_follows_a_producer_whose_count_is_below_the_loaded_batch() -> Hos
             evidence: None,
             admitted_at_ms: 0,
             random_seed: [0; 32],
+            provenance: None,
         };
         seq.submit(
             vec![event],
@@ -2195,6 +2201,7 @@ fn t_view_28_loaded_handle_leases_follow_committed_rows() -> HostResult<()> {
             evidence: None,
             admitted_at_ms: 0,
             random_seed: [0; 32],
+            provenance: None,
         };
         let mut run = |_: &QueuedEvent, _: &mut OverlayView<'_>| {
             let mut overlay = EventOverlay::new(EventOutcome::Accepted(vec![]));
@@ -2236,7 +2243,8 @@ fn space_reader_browser_applies_first_window_and_resume_frames() -> HostResult<(
     use commonfabric_core_server::protocol::{FrameMessage, ServerMessage, WindowMessage};
     let dir = tempfile::tempdir()?;
     let mut plan = fixture();
-    scan_template(&mut plan, REL, ROW);
+    // The click creates a row whose declared floor the server enforces.
+    scan_template(&mut plan, REL, ROW).prediction = Prediction::ConfirmedOnly;
     let module = [6; 32];
     let policy = ModulePolicy {
         module,
@@ -2382,6 +2390,7 @@ fn space_reader_browser_applies_first_window_and_resume_frames() -> HostResult<(
         evidence: None,
         admitted_at_ms: 0,
         random_seed: [0; 32],
+        provenance: None,
     };
     let (report, delivery) = engine.row_batch(
         SpaceResources {

@@ -21,7 +21,7 @@ use commonfabric_core_exec::outbox::{
 };
 use commonfabric_core_ir::identity::SiteId;
 use commonfabric_core_kernel::{
-    Atom, Clearance, IntegrityAtom, IntegrityPattern, Label, make_principal,
+    Atom, Clearance, IntegrityAtom, IntegrityPattern, Label, Recipient, make_principal,
 };
 use commonfabric_core_server::{
     auth::did,
@@ -157,11 +157,16 @@ impl Connector for TestSink {
     }
 }
 
-fn restricted() -> Label {
+/// The label of a value that only this person may read.
+fn private(reader: PrincipalId) -> Label {
     Label {
-        confidentiality: vec![vec![Atom::Service("restricted".into())]],
+        confidentiality: vec![vec![Atom::User(did(&reader.0))]],
         ..Default::default()
     }
+}
+
+fn restricted() -> Label {
+    private(WRITER)
 }
 
 fn stamp() -> IntegrityAtom {
@@ -174,14 +179,13 @@ fn stamp() -> IntegrityAtom {
 fn spec(idempotent: bool) -> SinkSpec {
     SinkSpec {
         sink_id: SINK,
-        ceiling: restricted().confidentiality,
         integrity: vec![stamp()],
-        response_confidentiality: vec![],
         repeatable: true,
         idempotent,
         max_retries: 0,
+        max_requests: 64,
         max_response_bytes: 4096,
-        recipient: Default::default(),
+        recipient: Recipient::Service,
     }
 }
 
@@ -211,7 +215,9 @@ fn setup(dir: &Path) {
                     message_id: None,
                 }],
                 ..restricted()
-            })
+            })?;
+            assert_eq!(tx.intern_class(private(OWNER))?, 3);
+            Ok(())
         })
         .unwrap();
     // Allocate the source events from the same space as response ingress.
@@ -234,12 +240,14 @@ fn setup(dir: &Path) {
 fn request() -> OutboxRequest {
     OutboxRequest {
         sink_id: SINK,
+        person: WRITER,
         site: SITE,
         ordinal: 0,
         payload_bytes: b"/value".to_vec(),
+        replay_key: vec![],
         request_label: 2,
-        branch_label: 0,
         expires_at_ms: DEADLINE,
+        response_role: None,
         response_target: EventTarget {
             instance: [6; 32],
             handler: 7,
@@ -259,6 +267,7 @@ fn event(ingress: u64) -> QueuedEvent {
         evidence: None,
         admitted_at_ms: 1000,
         random_seed: [8; 32],
+        provenance: None,
     }
 }
 
@@ -328,25 +337,32 @@ fn assert_settled(d: &OutboxDispatcher, id: RequestId, state: State, response: O
 }
 
 #[test]
-fn the_commit_refuses_the_whole_overlay_for_a_hidden_payload_or_branch() {
+fn the_commit_refuses_the_whole_overlay_for_a_value_that_the_person_may_not_send() {
     let dir = tempfile::tempdir().unwrap();
     setup(dir.path());
-    let mut public = spec(true);
-    public.ceiling.clear();
-    let mut d = open(dir.path(), public.clone());
+    let mut d = open(dir.path(), spec(true));
+    let everyone = Some(Role::Reader);
+    d.store_mut()
+        .set_member(Subject::Everyone, everyone)
+        .unwrap();
     let mut sink = TestSink::new(dir.path(), true);
-    for ingress in 1..=2 {
+    // The person may not read the first value, and may not publish the second.
+    let refused = [(1, Recipient::Service, 3), (2, Recipient::Everyone, 2)];
+    for (ingress, recipient, request_label) in refused {
         let visible = OutboxRequest {
             request_label: 0,
             ordinal: 1,
             ..request()
         };
-        let mut hidden = request();
-        if ingress == 2 {
-            hidden.request_label = 0;
-            hidden.branch_label = 1;
-        }
-        let report = submit(&mut d, public.clone(), ingress, vec![visible, hidden]);
+        let hidden = OutboxRequest {
+            request_label,
+            ..request()
+        };
+        let sent_to = SinkSpec {
+            recipient,
+            ..spec(true)
+        };
+        let report = submit(&mut d, sent_to, ingress, vec![visible, hidden]);
         assert_eq!(report.refused, 1);
         assert_eq!(
             report.outcomes[0].1,
@@ -405,9 +421,14 @@ fn stopped(change: impl FnOnce(&mut OutboxDispatcher, RequestId), at: i64, reaso
 }
 
 #[test]
-fn a_tightened_ceiling_stops_dispatch() {
+fn a_service_that_everyone_reads_from_now_on_stops_dispatch() {
     stopped(
-        |d, _| d.sinks_mut().get_mut(&SINK).unwrap().ceiling.clear(),
+        |d, _| {
+            d.store_mut()
+                .set_member(Subject::Everyone, Some(Role::Reader))
+                .unwrap();
+            d.sinks_mut().get_mut(&SINK).unwrap().recipient = Recipient::Everyone;
+        },
         1010,
         Failure::Denied,
     );
@@ -424,6 +445,38 @@ fn losing_the_writer_role_stops_dispatch() {
         1010,
         Failure::Canceled,
     );
+}
+
+#[test]
+fn a_personal_answer_needs_read_access_again_after_restart() {
+    for access in [Some(Role::Reader), None] {
+        let dir = tempfile::tempdir().unwrap();
+        setup(dir.path());
+        let mut d = open(dir.path(), spec(true));
+        let ask = OutboxRequest {
+            response_role: Some(Role::Reader),
+            ..request()
+        };
+        let id = submit(&mut d, spec(true), 1, vec![ask]).outbox[0].idempotency_key;
+        d.store_mut()
+            .set_member(Subject::Principal(WRITER), access)
+            .unwrap();
+        drop(d);
+        let mut d = open(dir.path(), spec(true));
+        let mut sink = TestSink::new(dir.path(), true);
+        d.dispatch(&mut sink, 1010).unwrap();
+        assert_eq!(sink.record().received.len(), usize::from(access.is_some()));
+        if access.is_some() {
+            assert_settled(&d, id, State::Completed, OutboxResponse::Ok(b"ok".to_vec()));
+        } else {
+            assert_settled(
+                &d,
+                id,
+                State::Canceled,
+                OutboxResponse::Error(Failure::Canceled),
+            );
+        }
+    }
 }
 
 #[test]
@@ -557,6 +610,7 @@ fn a_handler_requiring_author_integrity_refuses_a_write_from_the_response() {
             message_id: None,
         }],
         labels.position(),
+        None,
     );
     let allowed = |class| {
         labels
@@ -640,18 +694,16 @@ fn paired_worlds_send_identical_bytes_keys_and_ticks_to_the_sink() {
     setup(first.path());
     copy_space(first.path(), second.path());
     let world = |dir: &Path, secret: &[u8]| {
-        let mut public = spec(true);
-        public.ceiling.clear();
-        let mut d = open(dir, public.clone());
+        let mut d = open(dir, spec(true));
         let mut sink = TestSink::new(dir, true);
         let mut private_event = event(1);
         private_event
             .arguments
             .push(commonfabric_core_store::log::LoggedArgument {
                 value: secret.to_vec(),
-                label: 1,
+                label: 3,
             });
-        let sinks = BTreeMap::from([(SINK, public.clone())]);
+        let sinks = BTreeMap::from([(SINK, spec(true))]);
         let check = OutboxCheck { sinks: &sinks };
         let mut seq = Sequencer::open(d.store_mut(), BatchLimits::default()).unwrap();
         let report = check
@@ -693,7 +745,7 @@ fn paired_worlds_send_identical_bytes_keys_and_ticks_to_the_sink() {
             request_label: 0,
             ..request()
         };
-        assert_eq!(submit(&mut d, public, 2, vec![visible]).accepted, 1);
+        assert_eq!(submit(&mut d, spec(true), 2, vec![visible]).accepted, 1);
         d.dispatch(&mut sink, 1020).unwrap();
         sink.record().received
     };

@@ -18,9 +18,10 @@ const base = "cf://shop.example/" + did;
 const page = new URL(rowPath(base + "/~root", false, "shop.example"), origin);
 
 describe("controls", () => {
-  it("applies and resets clipboard text, profile records and instance handles", () => {
+  it("applies and resets authors, clipboard text, profile records and instance handles", () => {
     const { root, renderer } = fixture({ components: componentBindings });
     const properties = [
+      ["cf-author", "value", "value", "Your agent", ""],
       ["cf-copy-button", "text", "text", "one", ""],
       ["cf-profile-badge", "profile", "profile", { name: "Ada" }, undefined],
       ["cf-profile-badge", "$profile", "profile", "Grace", undefined],

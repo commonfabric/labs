@@ -143,10 +143,11 @@ export const roles=test("roles",t=>{
   const s=Tasting({title:"poll"});
   return [
     t.stranger("outside").sends(s.suggest,{flavor:"pear"}).refused("not-found"),
-    reader.sends(s.vote,{flavor:"pear"}).refused("role"),
+    reader.sends(s.vote,{flavor:"pear"}).refused("handler"),
     sender.sends(s.vote,{flavor:"fig"}).refused("not-found"),
     sender.sends(s.suggest,{flavor:"fig"}),
-    reader.sees(s.tally,including([{name:"fig"}])),
+    reader.sends(s.vote,{flavor:"fig"}).refused("role"),
+    reader.sees(s.tally,including([{name:"fig",votes:0}])),
     ada.sees(s.flavors,["fig"])
   ];
 });
@@ -574,21 +575,21 @@ export const chat=test("dialog",t=>{
 }
 
 #[test]
-fn native_private_prompt_does_not_send() {
+fn native_private_prompt_is_sent_for_its_reader() {
     let report = run(
         r#"import {pattern,generateText,type PatternState,type Confidential,type CurrentPrincipal} from "@commonfabric/pattern-language";
 type Private<T>=Confidential<T,readonly [{type:"https://commonfabric.org/cfc/atom/User";subject:CurrentPrincipal}]>;
 type State={secret:Private<string>};
-export default pattern((s:PatternState<State>):{error:Private<string>}=>{
+export default pattern((s:PatternState<State>):{answer:Private<string>}=>{
     const a=generateText({prompt:s.secret});
-    return {error:a.error ?? ""};
+    return {answer:a.result ?? ""};
 });"#,
         r#"import {test,mock,wait} from "@commonfabric/pattern-language/test";
 import P from "./main.tsx";
 export const check=test("private",t=>{
  const a=t.owner("ada");
  const p=P({secret:"private"});
- return [mock("model",{ok:"never sent"}),a.sees(p.error,"Denied"),wait(1),a.sees(p.error,"Denied")];
+ return [mock("model",{ok:"answered"}),a.sees(p.answer,""),wait(1),a.sees(p.answer,"answered")];
 });"#,
         1,
         None,
@@ -616,6 +617,53 @@ export const check=test("digest",t=>{
  a.sees(p.answer,""),wait(1),a.sees(p.answer,"A"),a.sees(p.answer,"A"),
  a.sends(p.edit,{value:"two"}),a.sees(p.answer,""),wait(1),a.sees(p.answer,"B"),
  a.sends(p.edit,{value:"one"}),a.sees(p.answer,"A"),wait(60000),a.sees(p.answer,""),wait(1),a.sees(p.answer,"C")];
+});"#,
+        1,
+        None,
+    );
+    assert_eq!(report.kind, ResultKind::Passed, "{report}");
+}
+
+#[test]
+fn a_changed_key_asks_the_model_again() {
+    let report = run(
+        r#"import {pattern,generateObject,handler,type PatternState} from "@commonfabric/pattern-language";
+type State={prompt:string;attempt:number};
+const edit=handler<{value:string},State>(({value},s)=>{s.prompt=value;});
+const retry=handler<{value:number},State>(({value},s)=>{s.attempt=value;});
+export default pattern((s:PatternState<State>)=>{
+ const a=generateObject<{topic:string}>({prompt:s.prompt,context:{all:true},key:s.attempt});
+ return {answer:a.result?.topic ?? "",edit:edit(s),retry:retry(s)};
+});"#,
+        r#"import {test,mock,wait} from "@commonfabric/pattern-language/test";
+import P from "./main.tsx";
+export const check=test("key",t=>{
+ const a=t.owner("ada");
+ const p=P({prompt:"one",attempt:1});
+ return [mock("model",{ok:'{"topic":"A"}'}),mock("model",{ok:'{"topic":"B"}'}),mock("model",{ok:'{"topic":"C"}'}),
+ a.sees(p.answer,""),wait(1),a.sees(p.answer,"A"),a.sees(p.answer,"A"),
+ a.sends(p.retry,{value:2}),a.sees(p.answer,""),wait(1),a.sees(p.answer,"B"),
+ a.sends(p.retry,{value:1}),a.sees(p.answer,"A"),
+ a.sends(p.edit,{value:"two"}),a.sees(p.answer,""),wait(1),a.sees(p.answer,"C")];
+});"#,
+        1,
+        None,
+    );
+    assert_eq!(report.kind, ResultKind::Passed, "{report}");
+    let report = run(
+        r#"import {pattern,generateText,type PatternState,type Confidential,type CurrentPrincipal} from "@commonfabric/pattern-language";
+type Private<T>=Confidential<T,readonly [{type:"https://commonfabric.org/cfc/atom/User";subject:CurrentPrincipal}]>;
+type State={secret:Private<string>};
+export default pattern((s:PatternState<State>):{answer:Private<string>}=>{
+    const a=generateText({prompt:"run",key:s.secret});
+    return {answer:a.result ?? ""};
+});"#,
+        r#"import {test,mock,wait} from "@commonfabric/pattern-language/test";
+import P from "./main.tsx";
+export const check=test("private key",t=>{
+ const a=t.owner("ada");
+ const p=P({secret:"private"});
+ return [mock("model",{ok:"answered"}),a.sees(p.answer,""),wait(1),a.sees(p.answer,"answered")];
 });"#,
         1,
         None,
@@ -963,16 +1011,16 @@ fn native_context_participates_in_identity_and_clearance() {
         r#"import {pattern,generateText,type PatternState,type Confidential,type CurrentPrincipal} from "@commonfabric/pattern-language";
 type Private<T>=Confidential<T,readonly [{type:"https://commonfabric.org/cfc/atom/User";subject:CurrentPrincipal}]>;
 type State={secret:Private<string>};
-export default pattern((s:PatternState<State>):{error:Private<string>}=>{
+export default pattern((s:PatternState<State>):{answer:Private<string>}=>{
     const a=generateText({prompt:"run",context:{nested:[{title:s.secret}]}});
-    return {error:a.error ?? ""};
+    return {answer:a.result ?? ""};
 });"#,
         r#"import {test,mock,wait} from "@commonfabric/pattern-language/test";
 import P from "./main.tsx";
 export const check=test("private context",t=>{
  const a=t.owner("ada");
  const p=P({secret:"private"});
- return [mock("model",{ok:"never sent"}),a.sees(p.error,"Denied"),wait(1),a.sees(p.error,"Denied")];
+ return [mock("model",{ok:"answered"}),a.sees(p.answer,""),wait(1),a.sees(p.answer,"answered")];
 });"#,
         1,
         None,
@@ -1096,6 +1144,53 @@ export const events=test("events",t=>{
         None,
     );
     assert_eq!(report.kind, ResultKind::Passed, "{report}");
+}
+
+#[test]
+fn a_page_goes_on_without_a_wish_that_nothing_answers() {
+    for (wished, shown, used) in [
+        ("string", "s.wished", "s.wished"),
+        ("string[]", "s.wished.join()", "`${s.wished.length}`"),
+        (
+            "Entry[]",
+            "s.wished.map((e) => e.name).join()",
+            "`${s.wished.length}`",
+        ),
+    ] {
+        let source = r#"import {pattern,handler,isReady,UI,type PatternState,type Default,type Wish} from "@commonfabric/pattern-language";
+interface Entry {name:string}
+type State={wished:Wish<WISHED,"space","none">;text:Wish<string,"space","none">;maybe?:Wish<string,"space","none">;home?:Wish<string,"home","none">;got:Default<string,"">};
+const keep=handler<{},State>((_,s)=>{s.got=s.maybe ?? s.home ?? "nothing";});
+const take=handler<{},State>((_,s)=>{s.got=s.text;});
+const count=handler<{},State>((_,s)=>{s.got=USED;});
+export default pattern((s:PatternState<State>)=>({
+ keep:keep(s),take:take(s),count:count(s),got:s.got,
+ [UI]:<main><p role="status">{isReady(s.wished) ? SHOWN : "none"}</p><b>{s.maybe ?? "no"}</b></main>
+}));"#;
+        let source = source
+            .replace("WISHED", wished)
+            .replace("SHOWN", shown)
+            .replace("USED", used);
+        let report = run(
+            &source,
+            r#"import {control,test} from "@commonfabric/pattern-language/test";
+import P from "./main.tsx";
+export const wishes=test("wishes",t=>{
+ const a=t.owner("ada");
+ const p=P({});
+ return [
+  a.fills(control("status","none"),""),
+  a.sends(p.keep,{}),
+  a.sends(p.take,{}).refused("handler"),
+  a.sends(p.count,{}).refused("handler"),
+  a.sees(p.got,"nothing"),
+ ];
+});"#,
+            1,
+            None,
+        );
+        assert_eq!(report.kind, ResultKind::Passed, "{wished}: {report}");
+    }
 }
 
 /// The rule of `once` runs without arguments, whether or not an export other

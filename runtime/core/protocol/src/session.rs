@@ -17,6 +17,10 @@ pub const FIRST_VIEW: &str = "first-view";
 /// The page draws the changes of a first message before its core has rendered.
 pub const FIRST_DRAWING: &str = "first-drawing";
 
+/// The server accepts, in field 17 of an engine open, the hashes of plans that
+/// the client kept. It leaves the bytes of those plans out of each `first`.
+pub const HELD_PLANS: &str = "held-plans";
+
 /// Requests one more challenge on an authenticated connection.
 pub const FURTHER: u8 = 30;
 
@@ -43,6 +47,10 @@ pub const RELEASE_SESSION: &str = "release-session";
 /// The page opens the instances that it shows with subscriptions of their own,
 /// so the server sends their addresses and draws none of them (CLIENT-41).
 pub const PARTS: &str = "parts";
+
+/// The feature name for the lists of a tab: an answer to an event states what
+/// the run changed in them (CLIENT-143).
+pub const TAB_LIST_CHANGES: &str = "tab-list-changes";
 
 /// Encodes a release with just its session route.
 pub fn release(session: u32) -> Option<Vec<u8>> {
@@ -166,6 +174,7 @@ pub enum Closing {
     Expired,
     Authority,
     Features,
+    Protocol,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -451,6 +460,7 @@ impl Control {
                     [1] => Closing::Expired,
                     [2] => Closing::Authority,
                     [3] => Closing::Features,
+                    [4] => Closing::Protocol,
                     _ => return Err(Error::Encoding),
                 },
                 retry_after_ms: f.optional_u32(2)?,

@@ -1,7 +1,7 @@
 /** Carries independently authenticated browser sessions over shared WebSockets. */
 
 import type { Bytes } from "../protocol/binary.ts";
-import { routeFrame } from "../protocol/codec.ts";
+import { hasRoute, routeFrame } from "../protocol/codec.ts";
 import {
   decodeControl,
   encodeControl,
@@ -113,6 +113,12 @@ export class SessionSockets {
     return channel;
   }
 
+  /** Whether a session is open, or waits for its handshake. */
+  get inUse(): boolean {
+    return [...this.#waiting].some(isLive) ||
+      [...this.#wires].some((wire) => wire.inUse);
+  }
+
   /**
    * Ends every session, including pending handshakes. A connection first sends
    * the messages its sessions are still signing: a page that is being left
@@ -164,6 +170,11 @@ export class SessionSockets {
       wire.open(channel);
     }
   }
+}
+
+/** Whether the caller of a session still uses it. */
+function isLive(channel: Channel) {
+  return channel.readyState < WebSocket.CLOSING;
 }
 
 /** A binary event stream with the property listeners used by the row driver. */
@@ -393,6 +404,12 @@ class Wire {
     return !!this.#opening;
   }
 
+  /** Whether this connection carries a session, or opens one. */
+  get inUse() {
+    return !!this.#opening && isLive(this.#opening) ||
+      [...this.#sessions.values()].some(isLive);
+  }
+
   /** Whether the physical socket is closing or closed. */
   get closing() {
     return this.#socket.readyState >= WebSocket.CLOSING;
@@ -559,7 +576,7 @@ class Wire {
       return;
     }
     // Unsupported message kinds have no known field list (CONN-6).
-    if (tag > 29 && (tag < 34 || tag > 38)) return;
+    if (!hasRoute(tag)) return;
     const frame = routeFrame(bytes);
     this.#sessions.get(frame.session)?.receive(frame.bytes);
   }

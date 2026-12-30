@@ -19,6 +19,7 @@ use commonfabric_core_ir::bundle::content_hash;
 use commonfabric_core_kernel::{IntegrityAtom, Label, LabelDictionary};
 use commonfabric_core_store::{
     binding::Store,
+    members::Role,
     schema::{BlobRef, Upload},
 };
 use hmac::Mac;
@@ -105,7 +106,8 @@ fn connector(store: &Store) -> HostResult<Connection> {
         CREATE TABLE IF NOT EXISTS pending(id BLOB PRIMARY KEY, principal BLOB NOT NULL,
         hash BLOB NOT NULL, size INTEGER NOT NULL, expires INTEGER NOT NULL) WITHOUT ROWID;
         CREATE INDEX IF NOT EXISTS pending_actor ON pending(principal);
-        CREATE INDEX IF NOT EXISTS pending_hash ON pending(hash);")?;
+        CREATE INDEX IF NOT EXISTS pending_hash ON pending(hash);
+        CREATE TABLE IF NOT EXISTS reader_uploads(id BLOB PRIMARY KEY) WITHOUT ROWID;")?;
     Ok(db)
 }
 
@@ -132,7 +134,7 @@ fn record(actor: PrincipalId, file: &BlobRef, dates: &[u8], from_address: bool) 
 fn store_file(
     store: &Store,
     policy: &CreationPolicy,
-    actor: PrincipalId,
+    (actor, role): (PrincipalId, Role),
     file: &BlobRef,
     bytes: &[u8],
     from_address: bool,
@@ -157,13 +159,26 @@ fn store_file(
     let tx = db.transaction()?;
     let mut total = file.size;
     {
-        let mut query =
-            tx.prepare("SELECT id,size FROM pending WHERE principal=? AND expires>? AND id<>?")?;
-        for item in query.query_map(params![actor.0, time, id], |r| {
-            Ok((r.get::<_, [u8; 32]>(0)?, r.get::<_, u64>(1)?))
+        // A reader's charge lasts while a row holds the receipt. Counting by
+        // receipt makes the answer independent of other people's copies.
+        let mut query = tx.prepare(
+            "SELECT id,size,expires,id IN reader_uploads FROM pending WHERE principal=? AND id<>?",
+        )?;
+        for item in query.query_map(params![actor.0, id], |r| {
+            Ok((
+                r.get::<_, [u8; 32]>(0)?,
+                r.get::<_, u64>(1)?,
+                r.get::<_, u64>(2)?,
+                r.get::<_, bool>(3)?,
+            ))
         })? {
-            let (claim, size) = item?;
-            if !store.file_claimed(&claim)? {
+            let (claim, size, until, reader) = item?;
+            let charge = if store.file_claimed(&claim)? {
+                reader && !store.file_retired(&claim)?
+            } else {
+                until > time
+            };
+            if charge {
                 total = total.saturating_add(size);
             }
         }
@@ -179,6 +194,9 @@ fn store_file(
         "INSERT OR IGNORE INTO pending VALUES(?,?,?,?,?)",
         params![id, actor.0, file.hash, file.size, expires],
     )?;
+    if !role.can_write() {
+        tx.execute("INSERT OR IGNORE INTO reader_uploads VALUES(?)", [id])?;
+    }
     tx.commit()?;
     Ok(Some(code))
 }
@@ -262,20 +280,24 @@ pub(crate) fn admit(
     }
 }
 
+fn upload_role(peer: &Peer, live: &Live) -> Option<Role> {
+    peer.verified.live(now()).ok()?;
+    peer.access(live).filter(|role| role.can_read())
+}
+
 impl Shared {
     /// Whether the server may download a file for `peer` from an address that
     /// `peer` gave. The address of an agent can hold what the agent has read.
     /// The server does not know that, and the agent's tool checks it, as it does
     /// for text (EFFECT-76, AGENT-56).
-    pub(crate) fn may_download(&self, mut turn: Turn, peer: &Peer) -> bool {
-        turn.slot.wake(self, turn.id).is_ok()
-            && peer.verified.live(now()).is_ok()
-            && turn
-                .slot
-                .live
-                .as_ref()
-                .and_then(|live| peer.access(live))
-                .is_some_and(|role| role.can_write())
+    pub(crate) fn may_download(&self, mut turn: Turn, peer: &Peer) -> HostResult<bool> {
+        turn.slot.wake(self, turn.id)?;
+        Ok(turn
+            .slot
+            .live
+            .as_ref()
+            .and_then(|live| upload_role(peer, live))
+            .is_some())
     }
 
     pub(crate) fn upload(
@@ -285,18 +307,14 @@ impl Shared {
         media_type: String,
         bytes: &[u8],
         from_address: bool,
-    ) -> Result<Option<Result<serde_json::Value, ()>>, crate::interconnect::GateRefusal> {
-        let Some(()) = turn.slot.wake(self, turn.id).ok() else {
-            return Ok(None);
-        };
+    ) -> HostResult<Option<Result<serde_json::Value, ()>>> {
+        turn.slot.wake(self, turn.id)?;
         let Some(live) = turn.slot.live.as_ref() else {
             return Ok(None);
         };
-        if peer.verified.live(now()).is_err()
-            || !peer.access(live).is_some_and(|role| role.can_write())
-        {
+        let Some(role) = upload_role(peer, live) else {
             return Ok(None);
-        }
+        };
         let file = BlobRef {
             space: turn.id,
             hash: content_hash(bytes),
@@ -305,31 +323,23 @@ impl Shared {
             upload: None,
         };
         let jobs = self.root.join("file-jobs");
-        if std::fs::create_dir_all(&jobs).is_err() {
-            return Ok(None);
-        }
+        std::fs::create_dir_all(&jobs)?;
         // The marker survives a restart. The live sweeper receives the
         // deadline directly while the writer still owns this space.
-        if std::fs::OpenOptions::new()
+        std::fs::OpenOptions::new()
             .create(true)
             .append(true)
-            .open(jobs.join(hex(&turn.id)))
-            .is_err()
-        {
-            return Ok(None);
-        }
+            .open(jobs.join(hex(&turn.id)))?;
         let staged = now();
-        let Ok(stored) = store_file(
+        let stored = store_file(
             live.core.store(),
             &self.policy,
-            peer.session.principal,
+            (peer.session.principal, role),
             &file,
             bytes,
             from_address,
             staged,
-        ) else {
-            return Ok(None);
-        };
+        )?;
         let Some(code) = stored else {
             return Ok(Some(Err(())));
         };
@@ -403,8 +413,8 @@ impl Shared {
         let Some(live) = turn.slot.live.as_deref() else {
             return Fetched::Refused;
         };
-        let _isolated = Isolated::new(&live.application, &[]);
-        live.application.sources.replace(sources);
+        let _isolated = Isolated::new(&live.notes, &[]);
+        live.notes.sources.replace(sources);
         self.fetch_from(live, id, peer, at)
     }
 
@@ -414,7 +424,7 @@ impl Shared {
         }
         // The evaluation and the read below use one turn of the file's space,
         // so no change of a role, a label or a row there can come between.
-        let worker = &live.application;
+        let notes = &live.notes;
         let mut readable = BTreeSet::new();
         let mut missing = BTreeSet::new();
         for space in sent_from(live, peer, at) {
@@ -426,7 +436,7 @@ impl Shared {
             if self.elsewhere(space) {
                 continue;
             }
-            let mut sources = worker.sources.borrow_mut();
+            let mut sources = notes.sources.borrow_mut();
             let turn = match sources.entry(space) {
                 Entry::Occupied(turn) => turn.into_mut(),
                 Entry::Vacant(place) => match self.available(space) {
@@ -457,8 +467,8 @@ impl Shared {
             return Fetched::Refused;
         }
         let Some(file) = self.evaluate(live, id, peer, at) else {
-            let mut lacking = worker.busy_sources.take();
-            let remote = worker.remote.borrow();
+            let mut lacking = notes.busy_sources.take();
+            let remote = notes.remote.borrow();
             lacking.extend(remote.lacking.union(&remote.closed));
             if lacking.is_empty() {
                 return Fetched::Refused;
@@ -478,7 +488,7 @@ impl Shared {
         let bytes = if file.space == id {
             stored(live, &file)
         } else {
-            let sources = worker.sources.borrow();
+            let sources = notes.sources.borrow();
             let Some(turn) = sources.get(&file.space) else {
                 return Fetched::Unavailable;
             };
@@ -604,23 +614,34 @@ fn collect(store: &Store, retention: u64, time: u64) -> HostResult<u64> {
     let mut db = connector(store)?;
     let tx = db.transaction()?;
     let cutoff = time.saturating_sub(retention);
+    let mut next = u64::MAX;
     {
-        let mut query = tx.prepare("SELECT id FROM pending")?;
-        let ids = query
-            .query_map([], |r| r.get::<_, [u8; 32]>(0))?
+        let mut query = tx.prepare("SELECT id,expires,id IN reader_uploads FROM pending")?;
+        let receipts = query
+            .query_map([], |r| {
+                Ok((
+                    r.get::<_, [u8; 32]>(0)?,
+                    r.get::<_, u64>(1)?,
+                    r.get::<_, bool>(2)?,
+                ))
+            })?
             .collect::<Result<Vec<_>, _>>()?;
-        for id in ids {
+        for (id, expires, reader) in receipts {
             if store.file_claimed(&id)? {
-                tx.execute("DELETE FROM pending WHERE id=?", [id])?;
+                if reader && !store.file_retired(&id)? {
+                    continue;
+                }
+            } else if expires > cutoff {
+                next = next.min(expires);
+                continue;
             }
+            tx.execute("DELETE FROM pending WHERE id=?", [id])?;
         }
+        tx.execute(
+            "DELETE FROM reader_uploads WHERE id NOT IN (SELECT id FROM pending)",
+            [],
+        )?;
     }
-    tx.execute("DELETE FROM pending WHERE expires<=?", [cutoff])?;
-    let mut next = tx
-        .query_row("SELECT MIN(expires) FROM pending", [], |r| {
-            r.get::<_, Option<u64>>(0)
-        })?
-        .unwrap_or(u64::MAX);
     {
         let mut query = tx.prepare("SELECT hash FROM files WHERE NOT EXISTS (SELECT 1 FROM pending WHERE pending.hash=files.hash)")?;
         let hashes = query
@@ -681,9 +702,17 @@ mod tests {
             media_type: "image/png".into(),
             upload: None,
         };
-        let code = store_file(&store, &policy, alice, &file, b"abc", false, now())
-            .unwrap()
-            .unwrap();
+        let code = store_file(
+            &store,
+            &policy,
+            (alice, Role::Writer),
+            &file,
+            b"abc",
+            false,
+            now(),
+        )
+        .unwrap()
+        .unwrap();
         let direct = IntegrityAtom::AuthoredBy {
             sender: "alice".into(),
             message_id: None,
@@ -742,9 +771,17 @@ mod tests {
         };
         let mut channel = |from_address| {
             let time = now();
-            let code = store_file(&store, &policy, alice, &file, b"abc", from_address, time)
-                .unwrap()
-                .unwrap();
+            let code = store_file(
+                &store,
+                &policy,
+                (alice, Role::Writer),
+                &file,
+                b"abc",
+                from_address,
+                time,
+            )
+            .unwrap()
+            .unwrap();
             let upload = verify(&store, alice, &file, &code, time).unwrap();
             assert_eq!(upload.from_address, from_address);
             file.upload = Some(Box::new(upload));
@@ -788,7 +825,18 @@ mod tests {
             media_type: "image/png".into(),
             upload: None,
         };
-        let upload = |who, at| store_file(&store, &policy, who, &file, b"abc", false, at).unwrap();
+        let upload = |who, at| {
+            store_file(
+                &store,
+                &policy,
+                (who, Role::Reader),
+                &file,
+                b"abc",
+                false,
+                at,
+            )
+            .unwrap()
+        };
         let db = connector(&store).unwrap();
         let count = || {
             db.query_row("SELECT count(*) FROM files", [], |r| r.get::<_, usize>(0))
@@ -859,6 +907,14 @@ mod tests {
             .unwrap();
         collect(&store, 5, 115).unwrap();
         assert_eq!(count(), 1);
+        // Changing roles leaves the receipt's charge with the uploader.
+        for role in [Role::Reader, Role::Writer] {
+            assert!(
+                store_file(&store, &policy, (alice, role), &file, b"abc", false, 116)
+                    .unwrap()
+                    .is_none()
+            );
+        }
         store.write(|w| w.remove_owned(owner)).unwrap();
         let removed = store.file_unheld_since(&file.hash).unwrap().unwrap();
         collect(&store, 5, removed + 4).unwrap();

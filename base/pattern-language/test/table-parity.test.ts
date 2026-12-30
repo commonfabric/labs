@@ -115,6 +115,7 @@ function declarations(ts: typeof TS) {
   register(registry);
   // Controls implemented by host bindings carry their declaration in JSX.
   const hostTags = new Set([
+    "cf-access",
     "cf-cell-link",
     "cf-code-editor",
     "cf-profile-badge",
@@ -130,7 +131,7 @@ function declarations(ts: typeof TS) {
     "cf-tab-list",
     "cf-tab",
     "cf-tab-panel",
-    "cf-cfc-authorship",
+    "cf-author",
     "cf-cfc-label",
     "cf-custody-answer",
     "cf-empty-state",
@@ -196,6 +197,7 @@ function declarations(ts: typeof TS) {
   // These controls are declared for compiled views alone, either as a type
   // literal or as one that replaces the host attributes it intersects with.
   const rowDeclared = [
+    "cf-access",
     "cf-principal",
     "cf-principal-input",
     "cf-person-input",
@@ -340,20 +342,9 @@ describe("T-LANG-20", () => {
           "data-authorship-card": "?string",
         },
       },
-      "cf-cfc-authorship": {
-        "element": "CFCFCAuthorship",
-        "attributes": {
-          "$author": "?CfcBinding",
-          "$value": "CfcBinding",
-          "data-authorship-surface": "?string",
-          "data-badge-placement": '?"start" | "end"',
-          "allowLiteralText": "?boolean",
-          "author": "?CfcBinding",
-          "authorName": "?string",
-          "badgePlacement": '?"start" | "end"',
-          "requiredTextIntegrity": "?AuthorshipClaim",
-          "verifyTextIntegrity": "?boolean",
-        },
+      "cf-author": {
+        "element": "CFAuthor",
+        "attributes": { "$value": "CfcBinding" },
       },
       "cf-cfc-label": {
         "element": "CFCFCLabel",
@@ -481,7 +472,7 @@ describe("T-LANG-20", () => {
       "cf-avatar": "CFAvatar",
       "cf-badge": "CFBadge",
       "cf-card": "CFCard",
-      "cf-cfc-authorship": "CFCFCAuthorship",
+      "cf-author": "CFAuthor",
       "cf-cfc-label": "CFCFCLabel",
       "cf-code-editor": "CFCodeEditor",
       "cf-custody-answer": "CFCustodyAnswer",

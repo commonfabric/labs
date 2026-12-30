@@ -130,14 +130,27 @@ describe("reload", { ignore: unitOnly }, () => {
           expect(original).toHaveLength(3);
           // CALL-10 checks every uncertain key before replaying the missed calls.
           for (const [index, bytes] of original.entries()) {
-            const event = decodeClientMessage(Uint8Array.fromBase64(bytes));
+            const frame = Uint8Array.fromBase64(bytes);
+            const event = decodeClientMessage(frame);
             if (event.kind !== "event") throw new Error("Expected event");
             const query = decodeOutcomeQuery(
               Uint8Array.fromBase64(sent[index]),
             );
             expect(query).toEqual(await outcomeQuery(query.requestId, event));
+
+            // CLIENT-140 scopes the shown delivery to the old connection.
+            // Every other byte must survive the update.
+            if (!event.statement) throw new Error("Missing event statement");
+            const delivery = new DataView(
+              frame.buffer,
+              event.statement.byteOffset,
+              8,
+            );
+            expect(delivery.getBigUint64(0, true)).not.toBe(0n);
+            delivery.setBigUint64(0, 0n, true);
+            expect(sent[index + 3]).toBe(frame.toBase64());
           }
-          expect(sent.slice(3)).toEqual(original);
+          expect(sent).toHaveLength(6);
           expect(
             await page.evaluate(() =>
               new Promise<string[]>((resolve, reject) => {

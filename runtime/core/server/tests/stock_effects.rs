@@ -29,6 +29,7 @@ use std::{
 
 use commonfabric_core_exec::outbox::State;
 use commonfabric_core_ir::plan::*;
+use commonfabric_core_protocol::payload::{Edit, decode_projection};
 use commonfabric_core_server::{
     connectors::{
         OutboxDispatcher,
@@ -79,6 +80,11 @@ fn payload() -> Vec<u8> {
 /// computes the same request from a single installed input row. Only the
 /// private receiver can create the row carrying the terminal status.
 fn application(demand: bool) -> ExecutablePlan {
+    application_with_answer(demand, None)
+}
+
+/// With an answer scope, only the receiver writes a row.
+fn application_with_answer(demand: bool, answer: Option<Scope>) -> ExecutablePlan {
     use fixture::*;
     let mut p = fixture();
     scan_template(&mut p, REL, ROW).prediction = Prediction::ConfirmedOnly;
@@ -169,9 +175,14 @@ fn application(demand: bool) -> ExecutablePlan {
     p.functions.push(request);
     let mut send = p.functions[1].clone();
     let mut handler = p.handlers[&HANDLER].clone();
-    if demand {
+    if let Some(scope) = answer {
+        p.relations.get_mut(&REL).unwrap().scope = scope;
+    }
+    if demand || answer.is_some() {
         send.body.instructions.clear();
         send.effects.creates.clear();
+    }
+    if demand {
         handler.exported_verb = None;
         handler.bound = false;
         p.rules.insert(
@@ -460,17 +471,18 @@ fn verify_compiled(path: &Path, relation: RelationKey, sink: &Sink) {
             Ok((second.events[0].ingress, rows.into_iter().next().unwrap()))
         })
         .unwrap();
-    let key = sink.request_id();
+    let id = sink.request_id();
     let dispatcher = OutboxDispatcher::open(store, Default::default()).unwrap();
     let outbox = dispatcher.outbox();
-    let request = outbox.request(key).unwrap().unwrap();
+    let request = outbox.request(id).unwrap().unwrap();
     assert_eq!(request.state, State::Completed);
     assert_eq!(request.payload_bytes, br#"{"prompt":"one"}"#);
-    assert_eq!(request.principal, principal());
+    // The person who has the page open asked, and not its creator.
+    assert_eq!(request.principal, PrincipalId(key(2).did().to_bytes()));
     assert_eq!(request.binding.owning_row, Some(row.id));
-    assert_eq!(row.fields[&5], Stored::Bytes(key.to_vec()));
+    assert_eq!(row.fields[&5], Stored::Bytes(id.to_vec()));
     assert_eq!(row.fields[&8], Stored::Int(1));
-    let response = outbox.response(key).unwrap().unwrap();
+    let response = outbox.response(id).unwrap().unwrap();
     assert_eq!(response.ingress, received);
     let OutboxResponse::Ok(bytes) = response.response else {
         panic!()
@@ -829,6 +841,140 @@ async fn overlapping_requests(retry: bool, single_thread: bool) {
     .unwrap();
 }
 
+#[test]
+fn the_answer_uses_the_scope_of_each_field_and_the_declared_role() {
+    use commonfabric_core_exec::space_instance::response_role;
+    use fixture::*;
+
+    let mut plan = application_with_answer(false, Some(Scope::PerSpace));
+    let effects = &mut plan.handlers.get_mut(&RECEIVER).unwrap().effects;
+    effects.creates.clear();
+    let column = FieldUse {
+        relation: REL,
+        field: COUNT,
+    };
+    effects.writes.insert(column.clone());
+    plan.interface.field_scopes.insert(column, Scope::PerUser);
+    assert_eq!(response_role(&plan, RECEIVER), Role::Reader);
+    plan.handlers
+        .get_mut(&RECEIVER)
+        .unwrap()
+        .effects
+        .writes
+        .insert(FieldUse {
+            relation: REL,
+            field: KEY,
+        });
+    assert_eq!(response_role(&plan, RECEIVER), Role::Writer);
+    plan.interface.owner_handlers.insert(RECEIVER);
+    assert_eq!(response_role(&plan, RECEIVER), Role::Owner);
+}
+
+#[test]
+fn the_answer_checks_every_possible_destination_of_a_reference() {
+    use commonfabric_core_exec::space_instance::response_role;
+    use fixture::*;
+
+    let mut plan = application_with_answer(false, Some(Scope::PerSpace));
+    let input = InputId(1);
+    plan.inputs.insert(
+        input,
+        InputDef {
+            ty: REF,
+            kind: InputKind::Reference {
+                reads: Default::default(),
+                writes: [KEY].into(),
+            },
+            default: None,
+            requires_integrity: None,
+            wish: None,
+            scope: None,
+        },
+    );
+    let handler = plan.handlers.get_mut(&RECEIVER).unwrap();
+    handler.effects.creates.clear();
+    handler.state.insert(ParameterId(1), input);
+    handler
+        .effects
+        .writes_through_parameters
+        .insert(ParameterId(1), [KEY].into());
+    plan.interface.field_scopes.insert(
+        FieldUse {
+            relation: REL,
+            field: KEY,
+        },
+        Scope::PerUser,
+    );
+    assert_eq!(response_role(&plan, RECEIVER), Role::Reader);
+    plan.relations
+        .insert(RelationId(99), plan.relations[&REL].clone());
+    assert_eq!(response_role(&plan, RECEIVER), Role::Writer);
+}
+
+#[tokio::test]
+async fn a_readers_press_sends_only_when_the_answer_is_theirs_to_write() {
+    timeout(LIMIT, async {
+        for scope in [Scope::PerSpace, Scope::PerUser] {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path();
+            let mut sink = Sink::new().await;
+            let hash = directory_plan(
+                root,
+                &sink,
+                &application_with_answer(false, Some(scope)),
+                false,
+            );
+            let path = installed::path(root, 10);
+            let mut store = Store::open(&path).unwrap();
+            let reader = PrincipalId(installed::id(2));
+            store
+                .set_member(Subject::Principal(reader), Some(Role::Reader))
+                .unwrap();
+            store.park().unwrap();
+
+            let (child, addr) = binary(root).await;
+            let (space, entity) = create_root(addr, 10).await;
+            let open = |signer| async move {
+                subscription(
+                    signed_socket(addr, signer).await,
+                    space.to_vec(),
+                    entity.to_vec(),
+                    false,
+                    fixture::VIEW.0,
+                )
+                .await
+            };
+            let (mut socket, empty) = open(2).await;
+            let event = browser_event(&socket, 10, hash, &[7; 32]);
+            let bytes = exchange(
+                &mut socket,
+                commonfabric_core_abi::Core::encode_event(&event).unwrap(),
+            )
+            .await;
+            let ServerMessage::Frame(frame) = ServerMessage::decode(&bytes).unwrap() else {
+                panic!("Missing event receipt")
+            };
+            assert!(matches!(frame.outcomes[0].kind, Outcome::Committed { .. }));
+            if scope == Scope::PerUser {
+                Sink::reply(sink.accept().await).await;
+                settled(&mut socket).await;
+                let (_, own) = open(2).await;
+                let (_, other) = open(1).await;
+                assert_ne!(own.rows, empty.rows);
+                assert_eq!(other.rows, empty.rows);
+            }
+            drop((socket, child));
+            let store = Store::open(path).unwrap();
+            let attempts = commonfabric_core_store::outbox::attempts(&store, 0).unwrap();
+            assert_eq!(attempts.len(), usize::from(scope == Scope::PerUser));
+            let dispatcher = OutboxDispatcher::open(store, Default::default()).unwrap();
+            assert!(dispatcher.outbox().ready().unwrap().is_empty());
+        }
+    })
+    .await
+    .unwrap();
+}
+
 #[tokio::test]
 async fn directory_publishes_a_live_reply_and_parks_before_the_next_read() {
     timeout(LIMIT, async {
@@ -1017,15 +1163,24 @@ async fn directory_demand(restart: bool) {
 
 #[tokio::test]
 async fn signed_branch_records_an_unsent_effect_and_dispatches_only_on_merge() {
-    timeout(LIMIT, branch_effect(true)).await.unwrap();
+    timeout(LIMIT, branch_effect(None)).await.unwrap();
 }
 
 #[tokio::test]
 async fn signed_branch_merge_rechecks_the_recipient_before_committing_rows() {
-    timeout(LIMIT, branch_effect(false)).await.unwrap();
+    timeout(LIMIT, branch_effect(Some(ReasonClass::Policy)))
+        .await
+        .unwrap();
 }
 
-async fn branch_effect(served: bool) {
+#[tokio::test]
+async fn signed_branch_merge_counts_paid_requests_at_the_time_of_the_merge() {
+    timeout(LIMIT, branch_effect(Some(ReasonClass::Budget)))
+        .await
+        .unwrap();
+}
+
+async fn branch_effect(refusal: Option<ReasonClass>) {
     use commonfabric_core_abi::space::arguments;
     use commonfabric_core_exec::space_instance::SpaceVerbId;
     use commonfabric_core_server::protocol::{Disposition, EventMessage, FrameMessage, Shown};
@@ -1058,6 +1213,7 @@ async fn branch_effect(served: bool) {
             session_values: vec![],
             dependencies: vec![],
             evidence: None,
+            statement: vec![],
         })
         .encode()
         .unwrap()
@@ -1109,7 +1265,14 @@ async fn branch_effect(served: bool) {
             .is_none()
     );
     dispatcher.into_store().park().unwrap();
-    if !served {
+    if refusal == Some(ReasonClass::Budget) {
+        let path = root.join("server.json");
+        let mut config: serde_json::Value =
+            serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        config["services"]["delivery"]["paid"] = json!(true);
+        config["daily_limits"] = json!({"people": 0});
+        fs::write(path, config.to_string()).unwrap();
+    } else if refusal == Some(ReasonClass::Policy) {
         // Not everybody may read this space.
         let mut services = delivery(sink.listener.local_addr().unwrap(), false);
         services["delivery"]["recipient"] = json!("everyone");
@@ -1132,9 +1295,9 @@ async fn branch_effect(served: bool) {
     let [Some(Stored::Record(fields))] = outcomes.as_slice() else {
         panic!("{outcomes:?}")
     };
-    if !served {
+    if let Some(reason) = refusal {
         assert_eq!(fields[&2], Stored::text(&"refused".into()));
-        assert_eq!(fields[&3], Stored::Enum(ReasonClass::Policy.code().into()));
+        assert_eq!(fields[&3], Stored::Enum(reason.code().into()));
         drop((owner, child));
         verify_refused(&data);
         assert!(sink.listener.accept().now_or_never().is_none());
@@ -1395,6 +1558,7 @@ async fn act_after_typing(source: &str) -> (Vec<Outcome>, u64) {
                 session_scope_values: vec![],
                 sealed_burst: Some(wire::SealedBurst::Replay(edit)),
                 after_burst_id: None,
+                statement: vec![],
             })),
         }),
     };
@@ -1485,10 +1649,22 @@ async fn answer_after(trim: impl FnOnce(Store) -> Store, applied: usize) {
         Sink::reply(sink.accept().await).await;
     }
     assert_eq!((sink.attempts.len(), sink.keys.len()), (4, 2));
-    // Another member sees each answer that runs and can still act.
-    for _ in 0..applied {
-        settled(&mut neighbor).await;
+    // Several answers can reach the neighbor in one publication (EFFECT-83).
+    let mut seen = BTreeSet::new();
+    while seen.len() < applied {
+        let delta = settled(&mut neighbor).await;
+        let changes = decode_projection(&delta, true).unwrap();
+        for edit in changes.values().flatten() {
+            if let Edit::Update { id, fields, .. } = edit {
+                assert_eq!(
+                    fields[&fixture::KEY.0].as_ref().unwrap().value,
+                    Some(Stored::Int(0))
+                );
+                assert!(seen.insert(*id));
+            }
+        }
     }
+    assert_eq!(seen.len(), applied);
     send_event(&mut neighbor, 10, hash, &[9; 32]).await;
     let sent = outcome(&mut neighbor, &[9; 32]).await;
     assert!(matches!(sent, Outcome::Committed { .. }), "{sent:?}");

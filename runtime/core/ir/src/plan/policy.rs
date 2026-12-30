@@ -57,6 +57,18 @@ record! {
     }
 }
 
+impl CommandControl {
+    pub fn new(handler: HandlerId, contract: &UiContract) -> Self {
+        let integrity = contract.required_event_integrity.iter();
+        Self {
+            handler,
+            action: contract.action.as_str().into(),
+            surface: contract.trusted_pattern.as_str().into(),
+            integrity: integrity.map(|name| name.as_str().into()).collect(),
+        }
+    }
+}
+
 impl PolicyDef {
     pub fn has_write_conditions(&self) -> bool {
         [
@@ -102,6 +114,14 @@ impl PolicyDef {
         }
         let (id, contract) = clause.alternatives.first()?.writer()?;
         contract.is_none().then_some(id)
+    }
+
+    /// The controls whose presses this policy names for a write. Each can be a
+    /// condition of its own or belong to one of the writers.
+    pub fn actions(&self) -> impl Iterator<Item = UiContract> {
+        let clauses = self.authorized_writers.iter().flat_map(|c| &c.clauses);
+        let atoms = clauses.flat_map(|clause| &clause.alternatives);
+        atoms.filter_map(|atom| atom.ui_contract().or_else(|| atom.writer()?.1))
     }
 
     /// Returns a mandatory write condition independently of handler alternatives.
@@ -401,8 +421,7 @@ impl ExecutablePlan {
             .filter(move |atom| atom.binds(handler))
     }
 
-    /// Returns true if the plan lets only a reviewed press of a person send this
-    /// verb. A deployment can require one for further verbs.
+    /// Whether the verb or a field it can write requires a reviewed press.
     pub fn needs_gesture(&self, verb: &ExportVerb) -> bool {
         let caller = verb.caller_requirements;
         self.interface.reviewed_writers.contains(&verb.handler)
@@ -411,8 +430,8 @@ impl ExecutablePlan {
             || self.field_actions(verb.handler).next().is_some()
     }
 
-    /// Adds bound field writers to the routing index. Export-only verbs use
-    /// their deployment's named review route.
+    /// Adds bound field writers to the routing index. An export alone
+    /// supplies no evidence of a press.
     pub fn bound_field_writers(&self) -> impl Iterator<Item = HandlerId> {
         let named = self
             .policies

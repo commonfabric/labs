@@ -379,7 +379,7 @@ fn t_label_3_reopens_exact_atoms_clauses_and_row_label_components() {
         assert_eq!(labels.dictionary().resolve(&bound), Ok(&timed));
         for (now, allowed) in [(55, true), (56, false)] {
             let principal = make_principal(now, &decision_facts[2]);
-            let clearance = Clearance::new(&principal, &[], labels.position());
+            let clearance = Clearance::new(&principal, &[], labels.position(), None);
             assert_eq!(
                 clearance.allows(labels.dictionary().resolve(&bound).unwrap()),
                 allowed
@@ -411,7 +411,7 @@ fn t_label_3_reopens_exact_atoms_clauses_and_row_label_components() {
                     .flat_map(|now| decision_facts.iter().map(move |facts| (now, facts)))
                 {
                     let clearance =
-                        Clearance::new(&make_principal(now, facts), &[], Default::default());
+                        Clearance::new(&make_principal(now, facts), &[], Default::default(), None);
                     output.push(checker.can_access_id(&clearance, &joined).unwrap());
                 }
             }
@@ -533,8 +533,8 @@ fn decision_matrix(
                 || grant_for(2, "release")
                 || (grant_for(3, "release") && !labels.is_consumed(claim));
             let endorsed = grant_for(4, "endorse");
-            let access = Clearance::new(&principal, &[], labels.position());
-            let mut integrity = Clearance::new(&principal, &floor, labels.position());
+            let access = Clearance::new(&principal, &[], labels.position(), None);
+            let mut integrity = Clearance::new(&principal, &floor, labels.position(), None);
             if endorsed {
                 integrity = integrity.with_trust_closure(
                     [IntegrityDerivation {
@@ -692,6 +692,64 @@ fn a_class_is_public_if_it_restricts_no_reader() {
         [true, true, false, false, false]
     );
     assert!(!public(&unknown));
+}
+
+#[test]
+fn a_reader_reuses_only_the_durable_dictionary_at_its_sqlite_version() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("dictionary");
+    let mut store = Store::open(&path).unwrap();
+    let mut labels = LabelStore::open(&store).unwrap();
+    let class = labels
+        .write(&mut store, |tx| tx.intern_class(private("owner")))
+        .unwrap();
+    let mut reader = store.reader().unwrap();
+    let load = |reader: &mut commonfabric_core_store::binding::Reader| {
+        reader.read(|s| Ok(LabelStore::load(s))).unwrap()
+    };
+    let mut first = load(&mut reader).unwrap();
+    let cold = reader.take_work().rows_read;
+    let staged = first
+        .stage_class(&private("transient").try_into().unwrap())
+        .unwrap();
+    let again = load(&mut reader).unwrap();
+    assert_eq!(again.class_shape(class), labels.class_shape(class));
+    assert!(!again.is_public(class));
+    assert!(again.class_shape(staged).is_none());
+    assert_ne!(first.label(class), again.label(class));
+    let warm = reader.take_work().rows_read;
+    assert!(warm < cold && warm <= 2, "{warm} of {cold}");
+    let other = Connection::open(path).unwrap();
+    other
+        .execute("UPDATE label_dict SET class=x'ff' WHERE id=?", [class])
+        .unwrap();
+    assert!(matches!(load(&mut reader), Err(Error::Decode(_))));
+}
+
+#[test]
+fn a_large_dictionary_reads_its_classes_once_per_snapshot() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = Store::open(dir.path().join("many")).unwrap();
+    let mut labels = LabelStore::open(&store).unwrap();
+    let last = labels
+        .write(&mut store, |tx| {
+            for i in 0..512 {
+                tx.intern_class(private(&format!("owner-{i}")))?;
+            }
+            tx.intern_class(private("last"))
+        })
+        .unwrap();
+    let mut reader = store.reader().unwrap();
+    for attempt in 0..3 {
+        let (loaded, rows) = load(&mut reader);
+        assert_eq!(loaded.class_shape(last), labels.class_shape(last));
+        assert!(!loaded.is_public(last));
+        if attempt == 0 {
+            assert!(rows >= 1024);
+        } else {
+            assert!(rows <= 2, "{rows}");
+        }
+    }
 }
 
 /// A projection looks classes up in the table while the store adds others.
@@ -954,7 +1012,8 @@ fn store_12_commits_metadata_and_the_first_row_with_one_sync_and_rolls_back_both
             let handle = labels.label(saved.labels.existence).unwrap();
             let shape = labels.dictionary().resolve(handle).unwrap();
             let owner = [user("owner")];
-            let clearance = Clearance::new(&make_principal(15, &owner), &[], labels.position());
+            let clearance =
+                Clearance::new(&make_principal(15, &owner), &[], labels.position(), None);
             assert!(clearance.allows(shape));
             let source = fixture_declaration(&labels.policies()[&(LINEAGE, PolicyId(0))]);
             assert!(can_write(
@@ -1601,7 +1660,8 @@ fn reopens_independent_exchange_deadlines_with_the_same_class_id() {
                         for (now, allowed) in [(last_allowed, true), (last_allowed + 1, false)] {
                             let principal = make_principal(now, &facts);
                             assert_eq!(
-                                Clearance::new(&principal, &[], labels.position()).allows(resolved),
+                                Clearance::new(&principal, &[], labels.position(), None)
+                                    .allows(resolved),
                                 allowed
                             );
                         }
@@ -2018,7 +2078,7 @@ fn t_label_3_persists_the_kernel_join_used_by_a_row() {
                 let clearance =
                     [vec![user("left"), user("right")], vec![user("left")]].map(|facts| {
                         let principal = make_principal(0, &facts);
-                        Clearance::new(&principal, &[], labels.position())
+                        Clearance::new(&principal, &[], labels.position(), None)
                             .allows(labels.dictionary().resolve(&stored).unwrap())
                     });
                 Ok((row, flows, clearance))

@@ -16,7 +16,12 @@ fn id(n: u32) -> Id {
 }
 
 fn viewer(facts: &[Atom]) -> Clearance {
-    Clearance::new(&make_principal(0, facts), &[], MemoPosition::default())
+    Clearance::new(
+        &make_principal(0, facts),
+        &[],
+        MemoPosition::default(),
+        None,
+    )
 }
 
 fn floor() -> Clearance {
@@ -27,6 +32,7 @@ fn floor() -> Clearance {
             message_id: None,
         }],
         MemoPosition::default(),
+        None,
     )
 }
 
@@ -717,6 +723,7 @@ mod durable {
             evidence: None,
             admitted_at_ms: 12,
             random_seed: [1; 32],
+            provenance: None,
         };
         let mut refresh = None;
         let report = Sequencer::open(&mut store, BatchLimits::default())?.submit(

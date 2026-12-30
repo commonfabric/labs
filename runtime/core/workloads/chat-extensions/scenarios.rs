@@ -914,8 +914,7 @@ fn installer_binds_before_open() {
             .unwrap();
         let f = space.read(&d, &lunch, "Ada");
         let capture = f
-            .capture(&d, &offer, op, &registry, &space.labels, |value| {
-                let shape = space.labels.resolve(&value.label)?;
+            .capture(&d, &offer, op, &registry, &mut space.labels, |shape| {
                 Ok(labels.write(&mut store, |tx| tx.intern_class_shape(shape))?)
             })
             .unwrap();
@@ -1240,7 +1239,7 @@ fn distinct_signers() {
     );
 }
 
-pub(super) fn run(enabled: bool) {
+pub(super) fn run() {
     participant_events();
     planner_posts_one_poll_twice();
     installer_binds_before_open();
@@ -1251,6 +1250,6 @@ pub(super) fn run(enabled: bool) {
     windows::bound_and_redirected_summaries();
     windows::writable_providers();
     windows::task_orders();
-    windows::mixed_labels(enabled);
+    windows::mixed_labels();
     windows::ordered_windows();
 }

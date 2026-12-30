@@ -5,15 +5,22 @@
 
 #[path = "support/bundle.rs"]
 mod bundle;
+#[path = "support/event_paths.rs"]
+mod event_paths;
 #[allow(dead_code)]
 #[path = "../../tests/browser/fixture.rs"]
 mod fixture;
+#[allow(dead_code)]
+#[path = "support/gesture.rs"]
+mod gesture;
 #[allow(dead_code)]
 #[path = "support/installed.rs"]
 mod installed;
 #[allow(dead_code)]
 #[path = "support/socket.rs"]
 mod socket;
+#[path = "support/stopped.rs"]
+mod stopped;
 
 use std::fs;
 
@@ -38,8 +45,8 @@ use commonfabric_core_server::{
     exec_core::Bootstrap,
     http::PlanAssets,
     protocol::{
-        ClientMessage, FirstMessage, FrameMessage, Outcome, Reason, ReasonClass, Refusal,
-        ServerMessage, SubscribeMessage, Unsupported, ViewWindow,
+        ClientMessage, FirstMessage, FrameMessage, Outcome, ReasonClass, Refusal, ServerMessage,
+        SubscribeMessage, Unsupported, ViewWindow,
     },
 };
 use commonfabric_core_store::{
@@ -269,67 +276,6 @@ async fn board_caller(addr: std::net::SocketAddr) -> socket::Socket {
 }
 
 #[tokio::test]
-async fn review_of_file_does_not_block_the_close_export_with_a_colliding_handler() {
-    let source = BOARD
-        .replace("file: file(s),", "file: file(s), close: close(s),")
-        .replace(
-            "<span>{s.title}",
-            "<button onClick={file(s)}>File</button><span>{s.title}",
-        );
-    let (dir, hash, lock, file_handler) = seed_source(&source, true);
-    let file = lock.handlers.active["entry#close"];
-    let close = lock.exports.active["verb:entry#Topics.close"];
-    let policy = serde_json::from_value(serde_json::json!({"reviewed_actions":[{
-        "plan": socket::hex(&hash.0), "verb": file, "template": socket::hex(&[1;32]),
-        "action":"confirm", "purpose":"file", "inputs":{}
-    }]}))
-    .unwrap();
-    let (addr, stop, task) = installed::serve_with_policy(dir.path(), policy).await;
-    let mut caller = board_caller(addr).await;
-    for (id, verb) in [(1, file), (2, close)] {
-        let mut event = socket::browser_event(&caller, 7, hash, &[id; 32]);
-        event.handler = HandlerId(verb);
-        event.arguments.clear();
-        send(&mut caller, &event).await;
-        let outcome = receipt(&mut caller, &event).await;
-        if verb == file {
-            assert!(
-                matches!(&outcome, Outcome::Refused { reason } if reason.class() == ReasonClass::Evidence),
-                "{outcome:?}"
-            );
-        } else {
-            assert!(matches!(outcome, Outcome::Committed { .. }), "{outcome:?}");
-        }
-    }
-    let (mut browser, _) = socket::connect_view(
-        addr,
-        7,
-        hash,
-        1,
-        false,
-        lock.views.active["entry#Topics.[UI]"],
-    )
-    .await;
-    let mut click = socket::browser_event(&browser, 7, hash, &[3; 32]);
-    click.handler = file_handler;
-    click.arguments.clear();
-    let mut stale = socket::browser_event(&browser, 7, PlanHash([0; 32]), &[4; 32]);
-    stale.handler = file_handler;
-    stale.arguments.clear();
-    send(&mut browser, &stale).await;
-    assert_eq!(receipt(&mut browser, &stale).await, Outcome::PlanChanged);
-    send(&mut browser, &click).await;
-    let outcome = receipt(&mut browser, &click).await;
-    assert!(
-        matches!(&outcome, Outcome::Refused { reason } if reason.class() == ReasonClass::Evidence),
-        "{outcome:?}"
-    );
-    drop((caller, browser));
-    stop.send(()).unwrap();
-    task.await.unwrap().unwrap();
-}
-
-#[tokio::test]
 async fn an_endless_loop_is_refused_and_the_next_event_runs() {
     let source = BOARD
         .replace("file: file(s),", "file: file(s), close: close(s),")
@@ -361,7 +307,7 @@ async fn an_endless_loop_is_refused_and_the_next_event_runs() {
 }
 
 #[tokio::test]
-async fn a_template_endorsement_does_not_review_a_colliding_export() {
+async fn a_template_writer_does_not_require_a_press_for_a_colliding_export() {
     let source = BOARD
         .replace("type BlobRef", "type TrustedActionWrite, type BlobRef")
         .replace(
@@ -380,18 +326,7 @@ async fn a_template_endorsement_does_not_review_a_colliding_export() {
     let (plan, _) = decode_hashed_executable(&bytes).unwrap();
     let file = lock.handlers.active["entry#close"];
     assert!(plan.interface.reviewed_writers.contains(&HandlerId(file)));
-    let template = plan
-        .templates
-        .values()
-        .find(|t| t.reviewed(0).is_some())
-        .unwrap();
-    let policy = serde_json::from_value(serde_json::json!({"reviewed_actions":[{
-        "plan": socket::hex(&hash.0), "kind":"template", "verb": file,
-        "template": socket::hex(&commonfabric_core_ir::plan::template_hash(template).unwrap()),
-        "action":"0", "purpose":"close", "inputs":{}
-    }]}))
-    .unwrap();
-    let (addr, stop, task) = installed::serve_with_policy(dir.path(), policy).await;
+    let (addr, stop, task) = installed::serve_with_policy(dir.path(), Default::default()).await;
     let mut caller = board_caller(addr).await;
     let mut call = socket::browser_event(&caller, 7, hash, &[1; 32]);
     call.handler = HandlerId(file);
@@ -482,6 +417,7 @@ async fn a_history_fork_after_the_last_unsubscribe_keeps_the_directory_session()
             session_values: vec![],
             owning_row: None,
             dependencies: vec![],
+            statement: vec![],
         }),
     ] {
         browser
@@ -540,6 +476,7 @@ async fn signed_export_and_handler_with_the_same_number_on_one_mount() {
                     dependencies: vec![],
                     after_burst_id: None,
                     sealed_burst: None,
+                    statement: vec![],
                 })),
             }),
             signature: vec![],
@@ -937,8 +874,11 @@ export const Inbox = pattern((s: PatternState<State>) => ({
         let space = installed::id(7).to_vec();
         let (tab, first) =
             socket::subscription(reader, space, instance.to_vec(), false, view).await;
-        assert!(contains(&first.rows, &format!("{rows} rows")));
-        tabs.push(tab);
+        let mut core = Core::default();
+        let first = ServerMessage::First(first).encode().unwrap();
+        let painted = socket::paint(&mut core, &first);
+        assert!(contains(&painted, &format!("{rows} rows")));
+        tabs.push((tab, core));
     }
     let [added, more] = [1, 2].map(|n| format!("{} rows", rows + n));
     for (id, name, shown) in [
@@ -947,13 +887,15 @@ export const Inbox = pattern((s: PatternState<State>) => ({
         (11, "add", more.as_str()),
         (12, "change", "Row changed changed"),
     ] {
-        let mut press = socket::browser_event(&tabs[0], 7, hash, &[id; 32]);
+        let mut press = socket::browser_event(&tabs[0].0, 7, hash, &[id; 32]);
         press.handler = HandlerId(lock.handlers.active[&format!("entry#{name}")]);
         press.arguments.clear();
-        send(&mut tabs[0], &press).await;
-        for (page, tab) in tabs.iter_mut().enumerate() {
+        send(&mut tabs[0].0, &press).await;
+        for (page, (tab, core)) in tabs.iter_mut().enumerate() {
             let frame = expect_frame(tab, &[1], (page == 0).then_some(id)).await;
-            assert!(contains(&frame.deltas[0].delta, shown), "{name}: {frame:?}");
+            let message = ServerMessage::Frame(frame).encode().unwrap();
+            let painted = socket::paint(core, &message);
+            assert!(contains(&painted, shown), "{name} on page {page}: {shown}");
         }
     }
     drop(tabs);
@@ -1783,10 +1725,8 @@ async fn a_click_that_creates_an_instance_runs_once_across_an_upgrade() {
     );
 }
 
-/// Creates an instance, saves the edited source, and creates another one. If
-/// that is refused, it saves the first source again and creates the instance.
-/// Returns the outcome of the creation after the edit.
-async fn create_after_an_edit(source: &str, edited: &str) -> Outcome {
+/// Creates an instance, saves the edited source, and creates another one.
+async fn create_after_an_edit(source: &str, edited: &str) {
     assert_ne!(edited, source);
     let (dir, hash, lock) = seed_pattern(source);
     let (addr, stop, task) = installed::serve(dir.path()).await;
@@ -1798,20 +1738,14 @@ async fn create_after_an_edit(source: &str, edited: &str) -> Outcome {
     assert!(matches!(made, Outcome::Committed { .. }), "{made:?}");
     drop(page);
     let saved = socket::save_pattern(addr, installed::id(7), &lock, revision, edited);
-    let (revision, edited_lock) = saved.await;
+    saved.await;
     let hash = current_plan(addr).await;
     let (mut page, _) = socket::connect_view(addr, 7, hash, 1, false, view).await;
     let (mut other, _) = socket::connect_view(addr, 7, hash, 2, false, view).await;
     let make = click(&page, hash, &lock, "make", 2);
     let second = settle(&mut page, &make).await;
-    let repeated = settle(&mut page, &make).await;
-    if let Outcome::Refused { reason } = &second {
-        // The stored refusal has a class that earlier releases read.
-        let recorded = Reason::new(reason.class().recorded());
-        assert_eq!(repeated, Outcome::Refused { reason: recorded });
-    } else {
-        assert_eq!(repeated, second);
-    }
+    assert!(matches!(second, Outcome::Committed { .. }), "{second:?}");
+    assert_eq!(settle(&mut page, &make).await, second);
     // Neither page loses its connection, and other buttons work.
     for (tab, id) in [(&mut other, 3), (&mut page, 4)] {
         let add = click(tab, hash, &lock, "add", id);
@@ -1819,21 +1753,10 @@ async fn create_after_an_edit(source: &str, edited: &str) -> Outcome {
         assert!(matches!(added, Outcome::Committed { .. }), "{added:?}");
     }
     drop((page, other));
-    if !matches!(second, Outcome::Committed { .. }) {
-        let restored = socket::save_pattern(addr, installed::id(7), &edited_lock, revision, source);
-        restored.await;
-        let hash = current_plan(addr).await;
-        let (mut page, _) = socket::connect_view(addr, 7, hash, 1, false, view).await;
-        let make = click(&page, hash, &lock, "make", 5);
-        let made = settle(&mut page, &make).await;
-        assert!(matches!(made, Outcome::Committed { .. }), "{made:?}");
-        drop(page);
-    }
     stop.send(()).unwrap();
     task.await.unwrap().unwrap();
     assert_eq!(stored(dir.path(), &lock, "count"), [number(2)]);
     assert_eq!(stored(dir.path(), &lock, "piece").len(), 2);
-    second
 }
 
 /// `Note` with a list, and a button that gives the list its first row.
@@ -1845,39 +1768,59 @@ fn noted_line() -> String {
     )
 }
 
-#[track_caller]
-fn expect_other_tables(outcome: &Outcome) {
-    assert!(
-        matches!(outcome, Outcome::Refused { reason, .. } if reason.class() == ReasonClass::Unsupported(Unsupported::Tables)),
-        "{outcome:?}"
-    );
-}
-
-/// The space keeps the tables that the first instance brought.
 #[tokio::test]
-async fn an_instance_whose_pattern_got_a_field_is_refused() {
+async fn an_instance_is_created_after_its_pattern_got_a_field() {
     let field = NOTES.replace(
         r#"type NoteInput = { title: Default<string, "Note"> };"#,
         r#"type NoteInput = { title: Default<string, "Note">; color: Default<string, "red"> };"#,
     );
-    expect_other_tables(&create_after_an_edit(NOTES, &field).await);
+    create_after_an_edit(NOTES, &field).await;
 }
 
 #[tokio::test]
-async fn an_instance_with_rows_whose_list_got_a_field_is_refused() {
+async fn an_instance_is_created_after_its_list_got_a_field() {
     let lines = noted_line();
     let column = lines.replace("by?: string };", "by?: string; tone?: string };");
-    expect_other_tables(&create_after_an_edit(&lines, &column).await);
+    create_after_an_edit(&lines, &column).await;
 }
 
 #[tokio::test]
-async fn an_instance_whose_list_got_another_index_is_refused() {
+async fn an_instance_is_created_after_its_list_got_another_index() {
     let ranked = noted_line().replace("text: string;", "text: string; rank: Default<number, 0>;");
     let sorted = ranked.replace(
         "s.lines.map(",
         "s.lines.toSorted((a, b) => b.rank - a.rank).slice(0, 5).map(",
     );
-    expect_other_tables(&create_after_an_edit(&ranked, &sorted).await);
+    create_after_an_edit(&ranked, &sorted).await;
+}
+
+/// The creator's plan declares the index too, so the save builds it.
+#[tokio::test]
+async fn an_instance_can_order_the_list_of_its_creator_in_another_way() {
+    let shares = NOTES
+        .replace(
+            r#"type NoteInput = { title: Default<string, "Note"> };"#,
+            r#"interface Mark { name: string; rank: number }
+type NoteInput = { title: Default<string, "Note">; marks: Mark[] };"#,
+        )
+        .replace(
+            "<p>{s.title}</p>\n",
+            "<p>{s.title}{s.marks.map(mark => <i>{mark.name}</i>)}</p>\n",
+        )
+        .replace("marks: Default<{ name: string }[], []>", "marks: Mark[]")
+        .replace(
+            r#"const make = handler<void, Pick<Board, "topics">>"#,
+            r#"const make = handler<void, Pick<Board, "topics" | "marks">>"#,
+        )
+        .replace(
+            r#"Note({ title: "New" })"#,
+            r#"Note({ title: "New", marks: s.marks })"#,
+        );
+    let sorted = shares.replace(
+        "{s.title}{s.marks.map(",
+        "{s.title}{s.marks.toSorted((a, b) => b.rank - a.rank).slice(0, 5).map(",
+    );
+    create_after_an_edit(&shares, &sorted).await;
 }
 
 #[tokio::test]
@@ -1891,8 +1834,7 @@ async fn an_instance_can_bring_another_table() {
             "<p>{s.title}</p>\n",
             "<p>{s.title}{s.tags.map(tag => <i>{tag.tag}</i>)}</p>\n",
         );
-    let second = create_after_an_edit(NOTES, &edited).await;
-    assert!(matches!(second, Outcome::Committed { .. }), "{second:?}");
+    create_after_an_edit(NOTES, &edited).await;
 }
 
 /// One member's button creates an instance, and both members keep working.
@@ -2404,7 +2346,7 @@ const grow = handler<{{ name: string }}, Pick<Board, "count" | "topics">>(({{ na
 
 // LANG-59. A collection passed by name stays the creator's: its rows are not
 // copied, and the new instance reads the ones added later as well.
-// LANG-59 also lets the new instance write them, which the server refuses.
+// The new instance can write them too, and the creator keeps the new row.
 // Another instance of the same pattern keeps the rows that its creation writes
 // out. Both kinds are rows of one relation and stay apart.
 #[tokio::test]
@@ -2483,26 +2425,154 @@ export const Note = pattern((s: PatternState<Shared>) => ({
         let mut append = click(&page, child, &lock, "append", call);
         append.handler = HandlerId(lock.exports.active["verb:entry#Note.append"]);
         let outcome = settle(&mut page, &append).await;
-        let expected = match &outcome {
-            Outcome::Committed { .. } => kind == "keeps",
-            Outcome::Refused { reason } => {
-                kind == "shares" && reason.class() == ReasonClass::Unsupported(Unsupported::Linked)
-            }
-            _ => false,
-        };
-        assert!(expected, "{kind}: {outcome:?}");
+        assert!(
+            matches!(outcome, Outcome::Committed { .. }),
+            "{kind}: {outcome:?}"
+        );
     }
     stop.send(()).unwrap();
     task.await.unwrap().unwrap();
     let stored = stored(dir.path(), &lock, "text");
-    let texts = ["entry 0", "entry 1", "own", "child"].map(|text| Value::Text(text.into()));
+    let texts =
+        ["entry 0", "entry 1", "own", "child", "child"].map(|text| Value::Text(text.into()));
     assert_eq!(stored.len(), texts.len(), "{stored:?}");
-    assert!(texts.iter().all(|text| stored.contains(text)), "{stored:?}");
+    for text in &texts {
+        assert_eq!(
+            stored.iter().filter(|v| *v == text).count(),
+            texts.iter().filter(|v| *v == text).count(),
+            "{stored:?}"
+        );
+    }
 }
 
+// PLAN-101 and STORE-73. The page and its cards keep their rows in one table.
+// Each finds rows by a field of its own and shows the list in its own order.
+// The list is long, so a view whose index lacked a row would not show it.
 #[tokio::test]
-async fn a_button_starts_an_event_that_a_pattern_sends_once() {
-    let source = NOTES
+async fn patterns_that_read_a_shared_list_in_different_ways_both_write_it() {
+    use commonfabric_core_store::schema::Value;
+    let source = notes_with(
+        r#"interface Shown { total: number }
+interface Entry { text: string; kind: string; rank: number }
+type Shared = { title: Default<string, "Note">; entries: Entry[] };
+const append = handler<void, Pick<Shared, "entries">>((_, s) => {
+  if (s.entries.some(entry => entry.rank === 2)) return;
+  s.entries.push({ text: "child", kind: "all", rank: 2 });
+});
+export const Note = pattern((s: PatternState<Shared>) => ({
+  append: append(s),
+  total: s.entries.length,
+  texts: s.entries.filter(entry => entry.kind === "all").toSorted((a, b) => a.rank - b.rank).slice(0, 3).map(entry => ({ text: entry.text })),
+  [UI]: <p>{s.title}</p>
+}));"#,
+        r#"  const piece: InstanceRef<Shown> = Note({ title: "New", entries: s.shared });
+  s.topics.push({ name: "shares", piece });
+"#,
+    )
+    .replace("interface Shown {}\n", "")
+    .replace("  draft: PerSession", "  shared: Entry[];\n  draft: PerSession")
+    .replace(r#""topics" | "marks""#, r#""topics" | "shared""#)
+    .replace(
+        r#""title">>((_, s) => { s.title = "Closed"; });"#,
+        r#""topics">>((_, s) => {
+  const piece: InstanceRef<Shown> = Note({ title: "New", entries: [{ text: "own", kind: "all", rank: 9 }] });
+  s.topics.push({ name: "keeps", piece });
+});"#,
+    )
+    .replace(
+        r#""count" | "topics">>((_, s) => {"#,
+        r#""count" | "shared">>((_, s) => {
+  for (let i = 0; i < 500; i++) {
+    const rank = s.count * 500 + i;
+    s.shared.push({ text: `entry ${rank}.`, kind: "all", rank });
+  }"#,
+    )
+    .replace(
+        r#""count">>((_, s) => { s.count = s.count + 10; });"#,
+        r#""shared">>((_, s) => {
+  for (const entry of s.shared.filter(entry => entry.text === "entry 700.")) entry.rank = 5000;
+});"#,
+    )
+    .replace(
+        "  count: s.count,\n",
+        r#"  last: s.shared.filter(entry => entry.kind === "all").toSorted((a, b) => b.rank - a.rank).slice(0, 3).map(entry => ({ text: entry.text })),
+"#,
+    );
+    let (dir, hash, lock) = seed_pattern(&source);
+    let child = PlanHash(compile_board(&source).links[0].plan_hash);
+    let (addr, stop, task) = installed::serve(dir.path()).await;
+    save(addr, &lock, 1, &source).await;
+    let view = lock.views.active["entry#Topics.[UI]"];
+    let (mut author, _) = socket::connect_view(addr, 7, hash, 1, false, view).await;
+    let presses = ["add", "make", "close", "add", "add", "add", "bump"];
+    for (id, handler) in (1..).zip(presses) {
+        let event = click(&author, hash, &lock, handler, id);
+        let outcome = settle(&mut author, &event).await;
+        assert!(
+            matches!(outcome, Outcome::Committed { .. }),
+            "{handler}: {outcome:?}"
+        );
+    }
+    drop(author);
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+    let (columns, topics) = stored_rows(dir.path(), &lock, "piece");
+    let (name, piece) = (columns["name"], columns["piece"]);
+    let card = |kind: &str| {
+        let topic = topics
+            .iter()
+            .find(|topic| topic.fields[&name] == Value::Text(kind.into()))
+            .unwrap();
+        let Value::Ref(instance) = topic.fields[&piece] else {
+            panic!("{topic:?}")
+        };
+        instance
+    };
+
+    // Each view is read again after a restart, from the stored indexes.
+    let (addr, stop, task) = installed::serve(dir.path()).await;
+    let texts = lock.views.active["entry#Note.texts"];
+    let last = lock.views.active["entry#Topics.last"];
+    let space = installed::id(7);
+    let shown = async |instance: [u8; 32], view: u32| {
+        let (page, _) = socket::open_engine(format!("ws://{addr}/ws"), 1).await;
+        socket::subscription(page, space.to_vec(), instance.to_vec(), false, view).await
+    };
+    let expect = |first: &FirstMessage, expected: &[&str]| {
+        for text in expected {
+            assert!(contains(&first.rows, text), "{text}: {first:?}");
+        }
+        let entry: Vec<_> = "entry ".encode_utf16().flat_map(u16::to_le_bytes).collect();
+        let entries = first
+            .rows
+            .windows(entry.len())
+            .filter(|part| *part == entry);
+        let all = expected.iter().filter(|text| text.starts_with("entry "));
+        assert_eq!(entries.count(), all.count(), "{first:?}");
+    };
+    let (_, first) = shown(card("shares"), texts).await;
+    expect(&first, &["entry 0.", "entry 1.", "entry 2."]);
+    let (_, first) = socket::connect_view(addr, 7, hash, 1, false, last).await;
+    expect(&first, &["entry 700.", "entry 1999.", "entry 1998."]);
+    let (mut page, first) = shown(card("keeps"), texts).await;
+    expect(&first, &["own"]);
+    let mut append = click(&page, child, &lock, "append", 20);
+    append.handler = HandlerId(lock.exports.active["verb:entry#Note.append"]);
+    // The second press finds the row that the first one wrote.
+    for id in [20, 21] {
+        append.id = vec![id; 32];
+        let outcome = settle(&mut page, &append).await;
+        assert!(matches!(outcome, Outcome::Committed { .. }), "{outcome:?}");
+    }
+    let (_, first) = shown(card("keeps"), texts).await;
+    expect(&first, &["child", "own"]);
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+    assert_eq!(stored(dir.path(), &lock, "rank").len(), 2002);
+}
+
+fn once_source() -> String {
+    NOTES
         .replace(
             "export const Topics = pattern((s: PatternState<Board>) => ({",
             r#"const note = handler<{ by: number }, Pick<Board, "count">>(({ by }, s) => {
@@ -2515,7 +2585,12 @@ export const Topics = pattern((s: PatternState<Board>) => {
   send,
   pending: sent.pending,"#,
         )
-        .replace("  </div>\n}));", "  </div>\n};});");
+        .replace("  </div>\n}));", "  </div>\n};});")
+}
+
+#[tokio::test]
+async fn a_button_starts_an_event_that_a_pattern_sends_once() {
+    let source = once_source();
     let (dir, hash, lock) = seed_pattern(&source);
     let (addr, stop, task) = installed::serve(dir.path()).await;
     save(addr, &lock, 1, &source).await;
@@ -2531,29 +2606,20 @@ export const Topics = pattern((s: PatternState<Board>) => {
     assert_eq!(stored(dir.path(), &lock, "count"), [number(100)]);
 }
 
-// T-SERVER-9. The last commit is an hour ahead, as if the clock had since been
-// set back.
-#[tokio::test]
-async fn an_event_is_never_earlier_than_the_last_commit() {
+/// A committed batch puts a lower bound on the event time of the next
+/// batch. This also fixes the time that DATA-17 puts in each new identifier.
+fn advance_clock(root: &std::path::Path, hash: PlanHash) -> i64 {
     use commonfabric_core_store::{
         log::EventOutcome,
         sequencer::{BatchLimits, BatchOptions, EventOverlay, OverlayView, QueuedEvent, Sequencer},
     };
 
-    // An event that creates an instance runs in the directory.
-    let source = NOTES.replace(
-        r#"make = handler<void, Pick<Board, "topics">>((_, s) => {"#,
-        r#"make = handler<void, Pick<Board, "count" | "topics">>((_, s, { time }) => {
-  s.count = time;"#,
-    );
-    assert_ne!(source, NOTES);
-    let (dir, hash, lock) = seed_pattern(&source);
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
         .as_secs();
     let ahead = now as i64 + 3600;
-    let mut store = Store::open(installed::path(dir.path(), 7)).unwrap();
+    let mut store = Store::open(installed::path(root, 7)).unwrap();
     let event = QueuedEvent {
         ingress: 1 << 40,
         principal: [1; 32],
@@ -2564,6 +2630,7 @@ async fn an_event_is_never_earlier_than_the_last_commit() {
         evidence: None,
         admitted_at_ms: ahead * 1000,
         random_seed: [0; 32],
+        provenance: None,
     };
     Sequencer::open(&mut store, BatchLimits::default())
         .unwrap()
@@ -2579,6 +2646,22 @@ async fn an_event_is_never_earlier_than_the_last_commit() {
         )
         .unwrap();
     drop(store);
+    ahead
+}
+
+// T-SERVER-9. The last commit is an hour ahead, as if the clock had since been
+// set back.
+#[tokio::test]
+async fn an_event_is_never_earlier_than_the_last_commit() {
+    // An event that creates an instance runs in the directory.
+    let source = NOTES.replace(
+        r#"make = handler<void, Pick<Board, "topics">>((_, s) => {"#,
+        r#"make = handler<void, Pick<Board, "count" | "topics">>((_, s, { time }) => {
+  s.count = time;"#,
+    );
+    assert_ne!(source, NOTES);
+    let (dir, hash, lock) = seed_pattern(&source);
+    let ahead = advance_clock(dir.path(), hash);
 
     let (addr, stop, task) = installed::serve(dir.path()).await;
     save(addr, &lock, 1, &source).await;
@@ -3068,6 +3151,8 @@ fn labeled_shelves() -> String {
         (
             "const tellFirst =",
             r#"const look = handler<void, Pick<Board, "open" | "marks">>((_, s) => {
+  // It can read the instance, and does so only after many presses.
+  if (s.marks.length > 99 && s.open !== undefined) s.marks.push({ mark: s.open.label });
   s.marks.push({ mark: s.open === undefined ? "None" : "Open" });
 });
 const forget = handler<void, Pick<Board, "shelf" | "shelves">>((_, s) => {
@@ -3128,6 +3213,51 @@ async fn a_button_reads_the_instance_that_its_page_holds() {
     assert_eq!(marks, [text.clone(), text]);
 }
 
+/// A tab can also keep a verb that it was given.
+#[tokio::test]
+async fn a_button_acts_beside_a_verb_that_its_page_keeps() {
+    use commonfabric_core_exec::Reference;
+    use commonfabric_core_ir::identity::Id;
+    let mut source = labeled_shelves();
+    for (from, to) in [
+        (
+            "  presses: PerSession<Default<number, 0>>;",
+            "  act?: PerSession<Verb<{ by: number }>>;\n  presses: PerSession<Default<number, 0>>;",
+        ),
+        (
+            "const forget =",
+            r#"const acts = handler<void, Pick<Board, "act" | "marks">>((_, s) => {
+  s.marks.push({ mark: s.act === undefined ? "None" : "Act" });
+});
+const forget ="#,
+        ),
+        (
+            "<button onClick={look(s)}>Look</button>",
+            "<button onClick={look(s)}>Look</button><button onClick={acts(s)}>Act</button>",
+        ),
+    ] {
+        assert_eq!(source.matches(from).count(), 1, "{from}");
+        source = source.replace(from, to);
+    }
+    let shelves = Shelves::new(&source).await;
+    let (addr, stop, task) = installed::serve(shelves.dir.path()).await;
+    let mut page = shelves.page(addr, 1).await;
+    let mut press = shelves.press(&page, "entry#acts", 1);
+    // The server accepts only an identifier that it sent to the page.
+    let act = Value::Reference(Reference::Handle(Id::from_bytes(shelves.shelf)));
+    shelves.with_session(&mut press, 1, "act", act);
+    let outcome = settle(&mut page, &press).await;
+    drop(page);
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+    assert!(matches!(outcome, Outcome::Committed { .. }), "{outcome:?}");
+    let marks = stored(shelves.dir.path(), &shelves.lock, "mark");
+    assert_eq!(
+        marks,
+        [commonfabric_core_store::schema::Value::text(&"Act".into())]
+    );
+}
+
 /// Only a read of the instance is refused, with the same answer whether the
 /// person may not read the instance, it was removed, or it never existed.
 #[tokio::test]
@@ -3142,8 +3272,25 @@ async fn a_button_does_not_read_an_instance_that_is_closed_to_the_person() {
     };
     use commonfabric_core_store::labels::LabelStore;
 
+    let source = labeled_shelves()
+        .replace("type PerUser,", "type PerUser, type Confidential, type CurrentPrincipal,")
+        .replace("type Board = {", r#"type Own = readonly [{ type: "https://commonfabric.org/cfc/atom/User"; subject: CurrentPrincipal }];
+type Board = {
+  secret: PerUser<Confidential<Default<string, "">, Own>>;"#)
+        .replace("const forget =", r#"const read = handler<void, Pick<Board, "open" | "secret">>((_, s) => {
+  const shelf = s.open;
+  if (shelf !== undefined) s.secret = shelf.label;
+});
+const remember = handler<void, Pick<Board, "open" | "shelves">>((_, s) => {
+  const shelf = s.open;
+  if (shelf !== undefined) s.shelves.push({ name: "Again", kept: shelf });
+});
+const forget ="#)
+        .replace("<button onClick={look(s)}>", r#"<button onClick={read(s)}>Read</button>
+      <button onClick={remember(s)}>Remember</button>
+      <button onClick={look(s)}>"#);
     for removed in [false, true] {
-        let shelves = Shelves::new(&labeled_shelves()).await;
+        let shelves = Shelves::new(&source).await;
         let mut store = Store::open(installed::path(shelves.dir.path(), 7)).unwrap();
         let reserved = space_instance(&store).unwrap();
         if !removed {
@@ -3165,8 +3312,8 @@ async fn a_button_does_not_read_an_instance_that_is_closed_to_the_person() {
         let (addr, stop, task) = installed::serve(shelves.dir.path()).await;
         // The page can only name an instance that the server showed to it.
         let mut page = shelves.page(addr, 2).await;
+        let mut owner = shelves.page(addr, 1).await;
         if removed {
-            let mut owner = shelves.page(addr, 1).await;
             let forget = shelves.press(&owner, "entry#forget", 80);
             settle(&mut owner, &forget).await;
             let shelf = call::Value::Bytes(shelves.shelf.to_vec());
@@ -3182,6 +3329,7 @@ async fn a_button_does_not_read_an_instance_that_is_closed_to_the_person() {
                 session_values: vec![],
                 owning_row: None,
                 dependencies: vec![],
+                statement: vec![],
             });
             owner
                 .send(Message::Binary(remove.encode().unwrap().into()))
@@ -3193,11 +3341,31 @@ async fn a_button_does_not_read_an_instance_that_is_closed_to_the_person() {
                 if matches!(frame.outcomes[0].kind, Outcome::Committed { .. })),
                 "{reply:?}"
             );
+        } else {
+            // The owner can read the title into a private field. Even without
+            // reading the title, the reference cannot go into a public list.
+            let read =
+                press_with_open(&shelves, &mut owner, ("entry#read", 82), 1, shelves.shelf).await;
+            assert!(matches!(read, Outcome::Committed { .. }), "{read:?}");
+            let public = press_with_open(
+                &shelves,
+                &mut owner,
+                ("entry#remember", 83),
+                1,
+                shelves.shelf,
+            )
+            .await;
+            assert!(
+                matches!(&public, Outcome::Refused { reason } if reason.class() == ReasonClass::Policy),
+                "{public:?}"
+            );
         }
+        drop(owner);
         let looked =
             press_with_open(&shelves, &mut page, ("entry#look", 1), 2, shelves.shelf).await;
         let closed =
             press_with_open(&shelves, &mut page, ("entry#tellOpen", 2), 2, shelves.shelf).await;
+        // The page never had this identifier.
         let unknown = press_with_open(&shelves, &mut page, ("entry#tellOpen", 3), 2, [9; 32]).await;
         drop(page);
         stop.send(()).unwrap();
@@ -3209,6 +3377,15 @@ async fn a_button_does_not_read_an_instance_that_is_closed_to_the_person() {
             "{closed:?}"
         );
         assert_eq!(closed, unknown);
+        if !removed {
+            let private = stored(shelves.dir.path(), &shelves.lock, "secret");
+            assert_eq!(
+                private,
+                [commonfabric_core_store::schema::Value::text(
+                    &"Empty".into()
+                )]
+            );
+        }
         let marks = stored(shelves.dir.path(), &shelves.lock, "mark");
         let text = commonfabric_core_store::schema::Value::text(&"Open".into());
         assert_eq!(marks, [text]);
@@ -3348,11 +3525,11 @@ async fn a_readers_button_sends_a_verb_that_admits_readers() {
             (2, "add", None),
             (2, "close", Some(ReasonClass::Role(Role::Owner))),
             (3, "vote", None),
-            (3, "hidden", Some(ReasonClass::Role(Role::Writer))),
+            (3, "hidden", None),
             (3, "add", Some(ReasonClass::Role(Role::Writer))),
             (3, "close", Some(ReasonClass::Role(Role::Owner))),
             (3, "vote", None),
-            (3, "hidden", Some(ReasonClass::Role(Role::Writer))),
+            (3, "hidden", None),
             (3, "vote", Some(ReasonClass::NotFound)),
         ]
     );
@@ -3376,6 +3553,8 @@ async fn a_readers_button_sends_a_verb_that_admits_readers() {
         (person(3), text("my reason")),
         (person(2), text("my reason")),
         (person(2), text("hidden")),
+        (person(3), text("hidden")),
+        (person(3), text("hidden")),
         (person(2), text("added")),
     ];
     expected.sort_by_key(|vote| format!("{vote:?}"));
@@ -3426,4 +3605,165 @@ async fn a_call_without_a_page_finds_no_list_of_a_tab() {
         let title = commonfabric_core_store::schema::Value::Text(title.index_key().to_vec());
         assert_eq!(stored, [title]);
     }
+}
+
+/// The same button reads a stored list, opens the selection in the tab and
+/// remembers it for the person. Saving the selection would change the list.
+#[tokio::test]
+async fn a_reader_unfolds_a_stored_list_and_changes_only_their_own_selection() {
+    let source = r#"
+import {type Default, handler, pattern, type PatternState, type PerSession,
+ type PerUser, UI} from "@commonfabric/pattern-language";
+type State = {
+  items: Default<{title:string}[], []>;
+  open: PerSession<Default<string, "">>;
+  filter: PerUser<Default<string, "">>;
+};
+const add = handler<void,State>((_,s)=>{s.items.push({title:"Lemon"});});
+const unfold = handler<void,State>((_,s)=>{
+  for (const item of s.items) s.open = item.title;
+});
+const select = handler<void,State>((_,s)=>{
+  for (const item of s.items) s.filter = item.title;
+});
+const save = handler<void,State>((_,s)=>{
+  s.filter = "Lost";
+  for (const item of s.items) item.title = "Lemon";
+});
+export const Topics = pattern((s: PatternState<State>) => ({
+  [UI]: <div>
+    <button onClick={add(s)}>Add</button>
+    <button onClick={unfold(s)}>Open</button>
+    <button onClick={select(s)}>Select</button>
+    <button onClick={save(s)}>Save</button>
+    <p>{s.open}</p><p>{s.filter}</p>
+    {s.items.map(item => <p>{item.title}</p>)}
+  </div>
+}));
+"#;
+    let (dir, hash, lock) = seed_pattern(source);
+    let view = lock.views.active["entry#Topics.[UI]"];
+    let mut store = Store::open(installed::path(dir.path(), 7)).unwrap();
+    for member in [3, 4] {
+        store
+            .set_member(
+                Subject::Principal(PrincipalId(installed::id(member))),
+                Some(Role::Reader),
+            )
+            .unwrap();
+    }
+    store.park().unwrap();
+    let (addr, stop, task) = installed::serve(dir.path()).await;
+    for (member, name, id) in [
+        (1, "add", 1),
+        (3, "unfold", 2),
+        (3, "select", 3),
+        (3, "save", 4),
+        (4, "select", 5),
+    ] {
+        let (mut tab, _) = socket::connect_view(addr, 7, hash, member, false, view).await;
+        let event = click(&tab, hash, &lock, name, id);
+        let answer = settle(&mut tab, &event).await;
+        if name == "save" {
+            assert!(
+                matches!(&answer, Outcome::Refused{reason} | Outcome::Rejected{reason} if reason.class()==ReasonClass::Role(Role::Writer)),
+                "{answer:?}"
+            );
+        } else {
+            assert!(
+                matches!(answer, Outcome::Committed { .. }),
+                "{name}: {answer:?}"
+            );
+        }
+    }
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+    let (fields, rows) = stored_rows(dir.path(), &lock, "filter");
+    assert_eq!(rows.len(), 2);
+    assert_ne!(rows[0].owner, rows[1].owner);
+    assert!(
+        rows.iter()
+            .all(|row| row.fields[&fields["filter"]] == shown("Lemon"))
+    );
+    assert_eq!(stored(dir.path(), &lock, "title"), [shown("Lemon")]);
+}
+
+#[tokio::test]
+async fn the_personal_row_limit_is_per_reader_and_charges_only_live_rows() {
+    let source = r#"
+import {type Default, handler, pattern, type PatternState, type PerUser, UI}
+ from "@commonfabric/pattern-language";
+type State = { notes: PerUser<Default<{note:string}[], []>> };
+const add = handler<void,State>((_,s)=>{s.notes.push({note:"a".repeat(80000)});});
+const clear = handler<void,State>((_,s)=>{for (const note of s.notes) s.notes.remove(note);});
+export const Topics = pattern((s: PatternState<State>) => ({
+  [UI]:<div><button onClick={add(s)}>Add</button><button onClick={clear(s)}>Clear</button><span>{s.notes.length}</span></div>
+}));
+"#;
+    let (dir, hash, lock) = seed_pattern(source);
+    let mut store = Store::open(installed::path(dir.path(), 7)).unwrap();
+    for member in [3, 4] {
+        store
+            .set_member(
+                Subject::Principal(PrincipalId(installed::id(member))),
+                Some(Role::Reader),
+            )
+            .unwrap();
+    }
+    store.park().unwrap();
+    let (addr, stop, task) = installed::serve(dir.path()).await;
+    let view = lock.views.active["entry#Topics.[UI]"];
+    let (mut tab, _) = socket::connect_view(addr, 7, hash, 3, false, view).await;
+    let mut written = 0;
+    for id in 1..=16 {
+        let event = click(&tab, hash, &lock, "add", id);
+        let answer = settle(&mut tab, &event).await;
+        if let Outcome::Refused { reason } = &answer {
+            use commonfabric_core_store::schema::outcome::{Detail, Limit};
+            assert_eq!(
+                reason.detail(),
+                Some(&Detail::Limit {
+                    limit: Limit::ValueBytes,
+                    value: 1_048_576
+                })
+            );
+            break;
+        }
+        assert!(matches!(answer, Outcome::Committed { .. }), "{answer:?}");
+        written += 1;
+    }
+    assert!((1..16).contains(&written), "{written}");
+    let (mut other, _) = socket::connect_view(addr, 7, hash, 4, false, view).await;
+    let event = click(&other, hash, &lock, "add", 20);
+    let answer = settle(&mut other, &event).await;
+    assert!(matches!(answer, Outcome::Committed { .. }), "{answer:?}");
+    drop((tab, other));
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+    let (_, rows) = stored_rows(dir.path(), &lock, "note");
+    assert_eq!(rows.len(), written + 1);
+    let foreign = rows
+        .iter()
+        .find(|row| row.owner == installed::id(3))
+        .unwrap();
+    let (addr, stop, task) = installed::serve(dir.path()).await;
+    let (mut other, _) = socket::connect_view(addr, 7, hash, 4, false, view).await;
+    let mut event = click(&other, hash, &lock, "clear", 21);
+    event.owning_row = Some(foreign.id);
+    let answer = settle(&mut other, &event).await;
+    assert!(
+        matches!(&answer, Outcome::Refused {reason} | Outcome::Rejected {reason}
+        if reason.class() == ReasonClass::NotFound),
+        "{answer:?}"
+    );
+    let (mut tab, _) = socket::connect_view(addr, 7, hash, 3, false, view).await;
+    for (name, id) in [("clear", 22), ("add", 23)] {
+        let event = click(&tab, hash, &lock, name, id);
+        let answer = settle(&mut tab, &event).await;
+        assert!(matches!(answer, Outcome::Committed { .. }), "{answer:?}");
+    }
+    drop((tab, other));
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+    assert_eq!(stored_rows(dir.path(), &lock, "note").1.len(), 2);
 }

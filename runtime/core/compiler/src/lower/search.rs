@@ -339,17 +339,17 @@ impl<'a> Lower<'a, '_> {
     pub(super) fn space_member_type(&mut self) -> TypeId {
         let role = self.ty(viewer_role_type());
         let subject = self.ty(TypeDef::Principal);
+        let group = self.ty(TypeDef::String);
+        let optional = |ty| FieldType {
+            optional: true,
+            ..field_type(ty)
+        };
         self.record_type(
-            vec!["role".into(), "subject".into()],
+            vec!["group".into(), "role".into(), "subject".into()],
             [
-                (0, field_type(role)),
-                (
-                    1,
-                    FieldType {
-                        optional: true,
-                        ..field_type(subject)
-                    },
-                ),
+                (0, optional(group)),
+                (1, field_type(role)),
+                (2, optional(subject)),
             ]
             .into(),
         )
@@ -686,6 +686,13 @@ impl<'a> Lower<'a, '_> {
         }
         if name == "decode" {
             return self.decode(f, c, args[0]);
+        }
+        if name == "parseMail" {
+            let raw = self.expr(f, args[0])?;
+            let mail = self.graph.checked(&f.file, c.span)?.clone();
+            let mail = self.scalar(&mail)?;
+            let mail = self.plan.types[mail.0 as usize].clone();
+            return Ok(self.library(f, Op::ParseMail, mail, vec![raw]));
         }
         if name == "toVector" {
             let numbers = self.expr(f, args[0])?;

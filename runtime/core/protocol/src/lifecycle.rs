@@ -34,6 +34,9 @@ impl Features {
     }
 }
 
+/// Space events carry signed membership acts and recovery needs only the role.
+pub const SIGNED_ACTS: &str = "signed-acts";
+
 impl Default for Features {
     fn default() -> Self {
         Self {
@@ -43,6 +46,10 @@ impl Default for Features {
                 LOCK_EDITS.into(),
                 D52_COMPACT.into(),
                 crate::session::FIRST_VIEW.into(),
+                crate::session::HELD_PLANS.into(),
+                crate::collaborative::FEATURE.into(),
+                crate::statement::FEATURE.into(),
+                SIGNED_ACTS.into(),
             ],
             requires: vec!["base".into()],
         }

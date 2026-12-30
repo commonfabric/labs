@@ -287,6 +287,115 @@ fn the_server_composes_a_page_whose_part_applies_a_provider_with_a_lookup() {
     }
 }
 
+/// A press that scans the list supplying a card's values needs the
+/// server's window. A button that only receives a verb can stay local.
+#[test]
+fn a_card_scanning_its_own_list_keeps_the_mounted_window() {
+    for (source, mounted) in [
+        (
+            include_str!("../../../../shell/test/reused-parts.fixture.tsx"),
+            true,
+        ),
+        (
+            include_str!("../../../../shell/test/child-verb.fixture.tsx"),
+            false,
+        ),
+    ] {
+        let compiled = compile(source);
+        let page = decode_executable(&compiled.plan_bytes).unwrap();
+        let [part] = compiled.links.as_slice() else {
+            panic!("Expected one embedded pattern");
+        };
+        let child = decode_executable(&part.plan_bytes).unwrap();
+        let verified = commonfabric_core_verify::verify_plan(&child).unwrap();
+        assert_eq!(
+            demand::needs_mounted_window(&PlanAssets::default(), &page, &verified),
+            mounted
+        );
+    }
+}
+
+/// A handler can make instances of a pattern that keeps fields. The page shows
+/// them through references, and they are no parts of it. So they do not decide
+/// whether the server composes the page, and it still follows what they look up.
+#[test]
+fn a_pattern_that_only_a_handler_makes_is_no_part_of_the_page() {
+    const PAGE: &str = r#"
+import {pattern,handler,UI,type Default,type InstanceRef,type PatternState,type PerSession,type Wish} from "@commonfabric/pattern-language";
+interface Shown {title:string}
+interface Marks {marks:Default<number,0>;WISH}
+const Form = pattern((s:PatternState<{text:PerSession<Default<string,"">>}>)=>({[UI]:<i>{s.text}</i>}));
+export const Extra = pattern((s:PatternState<{more:Default<number,0>}>)=>({title:"Extra",[UI]:<p>{s.more}</p>}));
+const copy = handler<void,{marks:number}>(()=>{const extra:InstanceRef<Shown>=Extra({});});
+export const Note = pattern((s:PatternState<Marks>)=>({title:"Note",COPY[UI]:<p>{s.marks}INNER</p>}));
+interface State {title:Default<string,"Notes">;notes:Default<{note:InstanceRef<Shown>}[],[]>}
+const make = handler<void,State>((_,s)=>{const note:InstanceRef<Shown>=Note({});s.notes.push({note});});
+const begin = handler<void,{title:string}>(()=>{const note:InstanceRef<Shown>=Note({});});
+const Maker = pattern((s:PatternState<{title:string}>)=>({[UI]:<button onClick={begin(s)}>{s.title}</button>}));
+const Page = pattern((s:PatternState<State>)=>({MAKE[UI]:<div>OUTER{s.notes.map(({note})=><section>{note}</section>)}</div>}));
+export default Page;
+"#;
+    let part = ("OUTER", "<Maker title={s.title}/>");
+    let composed = |parts: &[(&str, &str)]| {
+        let mut source = PAGE.to_owned();
+        for name in ["OUTER", "INNER", "WISH", "MAKE", "COPY"] {
+            let part = parts.iter().find(|(n, _)| *n == name);
+            source = source.replace(name, part.map_or("", |(_, code)| code));
+        }
+        let compiled = compile(&source);
+        let dir = tempfile::tempdir().unwrap();
+        for link in &compiled.links {
+            write(dir.path(), &decode_executable(&link.plan_bytes).unwrap());
+        }
+        let page = decode_executable(&compiled.plan_bytes).unwrap();
+        let hash = write(dir.path(), &page);
+        let assets = PlanAssets::catalog(dir.path(), hash, &[]).unwrap();
+        if parts == [part] {
+            // The mounted Maker can draw without the plan of the Note it makes.
+            let mut drawn = assets.part_hashes([hash]).unwrap();
+            drawn.remove(&hash);
+            let maker = drawn.pop_first().unwrap();
+            assert!(drawn.is_empty());
+            let maker = assets.entries[&maker].installed.verified();
+            assert!(!demand::needs_mounted_window(
+                &PlanAssets::default(),
+                &page,
+                &maker,
+            ));
+        }
+        let subscription = BrowserSubscription {
+            id: 1,
+            space: vec![1; 32],
+            instance: vec![2; 32],
+            plan: hash,
+            view: ViewId(compiled.updated_lock.views.active["entry#Page.[UI]"]),
+            params: vec![],
+            window: Default::default(),
+        };
+        let policy = BrowserPolicy::default();
+        let demand = Demand::new(&assets, &page, subscription, &policy, false, false).unwrap();
+        let asset = &assets.entries[&hash];
+        assert!(asset.parts.lookups.is_empty());
+        (demand.project_children, asset.wishes().count())
+    };
+    // The handler that makes them is in the page, in a part of the page, or in
+    // an instance that the page shows.
+    let page = ("MAKE", "make:make(s),");
+    let shown = ("COPY", "copy:copy(s),");
+    for parts in [&[page][..], &[part], &[shown], &[page, part, shown]] {
+        assert_eq!(composed(parts), (true, 0), "{parts:?}");
+    }
+    // What they show can have a part with a field, and they can have a wish.
+    let form = ("INNER", "<Form/>");
+    let wish = ("WISH", r#"name?:Wish<string,"space","name">"#);
+    for made_in in [page, part] {
+        assert_eq!(composed(&[made_in, form]), (true, 0), "{made_in:?}");
+        assert_eq!(composed(&[made_in, wish]), (true, 1), "{made_in:?}");
+    }
+    // Only the browser has what a part of the page keeps.
+    assert_eq!(composed(&[page, ("OUTER", "<Form/>")]), (false, 0));
+}
+
 pub(super) fn scan_request(instance: Id) -> SubscribeMessage {
     SubscribeMessage {
         sub_id: 1,
@@ -397,6 +506,7 @@ fn cold_bound_input_and_first_event_charge_external_reads_to_the_store() -> Host
                 evidence: None,
                 dependencies: vec![],
                 session_values: vec![],
+                statement: vec![],
             };
             queue.request(session, ClientMessage::Event(event), 1)?;
             Some(queue.take_step().unwrap().batch().unwrap())
@@ -404,15 +514,19 @@ fn cold_bound_input_and_first_event_charge_external_reads_to_the_store() -> Host
         store.take_work();
         let before = binding::thread_io();
         if let Some(batch) = batch {
-            core.bindings
-                .prepare_events(core.image.as_mut().unwrap(), &store, &batch.events)?;
+            core.bindings.prepare_events(
+                core.image.as_mut().unwrap(),
+                &store,
+                &Worlds::default(),
+                &batch.events,
+            )?;
         } else {
             core.prepare_view(&mut store, &labels, actor, &scan_request(instance))?;
         }
         let verified = core.assets.root(hash).unwrap().installed.verified();
         let policy = core
             .bindings
-            .policy(*instance.as_bytes(), &plan, &labels, actor, 0)?;
+            .policy(*instance.as_bytes(), &plan, &labels, actor, 0, None)?;
         let mut worlds = Worlds::default();
         let image = core.image.as_ref().unwrap();
         let projection = worlds.project(
@@ -628,7 +742,7 @@ fn prepared_plan(
     prepared_view(dir, plan, VIEW.0)
 }
 
-fn prepared_view(
+pub(super) fn prepared_view(
     dir: &std::path::Path,
     plan: &ExecutablePlan,
     view: u32,
@@ -666,7 +780,8 @@ fn prepared_view(
 #[test]
 fn a_directory_scan_activates_only_its_owner_and_reloads_after_a_write() -> HostResult<()> {
     let dir = tempfile::tempdir()?;
-    let (mut core, mut store, mut labels, actor, request) = prepared_scan(dir.path());
+    let (mut core, mut store, mut labels, actor, mut request) = prepared_scan(dir.path());
+    request.window.count = 50;
     let instance: [u8; 32] = request.instance.as_slice().try_into()?;
     let hash = store
         .read(|s| s.instance(Id::from_bytes(instance)))?
@@ -687,7 +802,9 @@ fn a_directory_scan_activates_only_its_owner_and_reloads_after_a_write() -> Host
         store.write(|w| w.upsert(relation, &row))?;
         Ok(())
     };
-    write(&mut store, 1, instance)?;
+    for id in 10..50 {
+        write(&mut store, id, instance)?;
+    }
     write(&mut store, 2, [3; 32])?;
     let mut worlds = Worlds::default();
     let count = |core: &ExecSpaceCore| {
@@ -697,6 +814,7 @@ fn a_directory_scan_activates_only_its_owner_and_reloads_after_a_write() -> Host
     };
     {
         let sequencer = Sequencer::open(&mut store, Default::default())?;
+        sequencer.store().take_work();
         let read = CoreRead {
             worlds: &mut worlds,
             sequencer: &sequencer,
@@ -706,7 +824,12 @@ fn a_directory_scan_activates_only_its_owner_and_reloads_after_a_write() -> Host
             core.subscribe(read, actor, request)?,
             ViewReply::Delivery(_)
         ));
-        assert_eq!(count(&core), 1);
+        assert_eq!(count(&core), 40);
+        let work = sequencer.store().take_work();
+        // The reference projection can read the rows a second time.
+        // Neither projection needs a separate scan for the IDs.
+        assert!(work.rows_decoded >= 40, "{work:?}");
+        assert!(work.rows_read < work.rows_decoded + 40, "{work:?}");
         assert!(
             core.image
                 .as_ref()
@@ -736,10 +859,71 @@ fn a_directory_scan_activates_only_its_owner_and_reloads_after_a_write() -> Host
         vec![],
         &changed,
         &mut worlds,
-        &mut vec![],
+        &mut BatchDelivery::default(),
     )?;
     assert_eq!(frame.deltas.len(), 1);
-    assert_eq!(count(&core), 2);
+    assert_eq!(count(&core), 41);
+    Ok(())
+}
+
+#[test]
+fn a_directory_row_can_reference_a_target_in_a_later_batch() -> HostResult<()> {
+    let mut plan = fixture();
+    scan_template(&mut plan, REL, ROW);
+    let link = FieldId(2);
+    let mut column = plan.relations[&REL].fields[&KEY].clone();
+    column.ty = field(REF);
+    column.ty.optional = true;
+    let TypeDef::Row { fields } = &mut plan.types[ROW.0 as usize] else {
+        unreachable!()
+    };
+    fields.insert(link, column.ty.clone());
+    plan.relations
+        .get_mut(&REL)
+        .unwrap()
+        .fields
+        .insert(link, column);
+
+    let dir = tempfile::tempdir()?;
+    let (mut core, mut store, mut labels, actor, request) = prepared_plan(dir.path(), &plan);
+    let instance: [u8; 32] = request.instance.as_slice().try_into()?;
+    let state = core.bindings.installations.get_mut(&instance).unwrap();
+    Arc::make_mut(&mut state.selection).directory = Some(install::DirectoryInputs::unbound(
+        instance,
+        actor.principal,
+        executable_hash(&plan).unwrap(),
+    ));
+    let relation = key(&plan, REL);
+    let indexes = store.indexes(relation)?;
+    let id = |n: u32| {
+        let mut bytes = [1; 32];
+        bytes[28..].copy_from_slice(&n.to_be_bytes());
+        bytes
+    };
+    store.write(|w| {
+        for n in 0..=512 {
+            let mut row = empty(id(n), instance, 0, &indexes);
+            row.version = 1;
+            row.fields.insert(KEY.0, Stored::Int(i64::from(n)));
+            if n == 0 {
+                row.fields.insert(link.0, Stored::Ref(id(512)));
+            }
+            w.upsert(relation, &row)?;
+        }
+        Ok(())
+    })?;
+    let sequencer = Sequencer::open(&mut store, Default::default())?;
+    let read = CoreRead {
+        worlds: &mut Worlds::default(),
+        sequencer: &sequencer,
+        labels: &mut labels,
+    };
+    assert!(matches!(
+        core.subscribe(read, actor, request)?,
+        ViewReply::Delivery(_)
+    ));
+    let views = core.bindings.peers[&actor.id].recipient.views(1).unwrap();
+    assert_eq!(views[&(VIEW, 0)].rows.len(), 10);
     Ok(())
 }
 
@@ -854,7 +1038,7 @@ fn a_kept_list_equals_a_loaded_one_after_each_change() -> HostResult<()> {
                 vec![],
                 &changed,
                 worlds,
-                &mut vec![],
+                &mut BatchDelivery::default(),
             )?;
             Ok((worlds.copies(), world::LOADS.get()))
         };
@@ -942,7 +1126,7 @@ fn a_page_takes_a_loaded_list_only_when_it_reads_it() -> HostResult<()> {
             vec![],
             &[(relation, [1; 32])],
             worlds,
-            &mut vec![],
+            &mut BatchDelivery::default(),
         )?;
         let counts = (world::LOADS.get(), store.take_work().rows_decoded);
         Ok((worlds.copies(), counts))
@@ -955,7 +1139,9 @@ fn a_page_takes_a_loaded_list_only_when_it_reads_it() -> HostResult<()> {
         assert_eq!((counts, copied), ((0, 0), (1, 0)));
     }
 
-    let policy = core.bindings.policy(instance, &plan, &labels, actor, now)?;
+    let policy = core
+        .bindings
+        .policy(instance, &plan, &labels, actor, now, None)?;
     let mut other = Worlds::default();
     let mut rows = |optional: &BTreeSet<_>| -> HostResult<_> {
         let projection = other.project_without(
@@ -987,6 +1173,17 @@ fn a_page_takes_a_loaded_list_only_when_it_reads_it() -> HostResult<()> {
 /// time has no position for that, so its page loads its rows at each change.
 #[test]
 fn a_page_loads_nothing_for_a_change_that_it_does_not_show() -> HostResult<()> {
+    counts_loads(false)
+}
+
+/// The same holds for a page with a place for another instance, as long as none
+/// is there.
+#[test]
+fn a_page_with_an_empty_place_loads_nothing_for_a_change_that_it_does_not_show() -> HostResult<()> {
+    counts_loads(true)
+}
+
+fn counts_loads(place: bool) -> HostResult<()> {
     #[derive(Clone, Copy, Debug)]
     enum Change {
         None,
@@ -1049,6 +1246,10 @@ fn a_page_loads_nothing_for_a_change_that_it_does_not_show() -> HostResult<()> {
         panic!("Missing delivery")
     };
     drop(sequencer);
+    let peer = core.bindings.peers.get_mut(&actor.id).unwrap();
+    let demand = peer.demand.get_mut(&1).unwrap();
+    demand.shows_exports = place;
+    demand.reads_members = place;
 
     let mut revision = 0;
     // The change, the seconds since the start, and what they cost and show. The
@@ -1119,7 +1320,7 @@ fn a_page_loads_nothing_for_a_change_that_it_does_not_show() -> HostResult<()> {
             &changed,
             // A worker of a batch starts without a copy.
             &mut Worlds::default(),
-            &mut vec![],
+            &mut BatchDelivery::default(),
         )?;
         let case = format!("{change:?} after {time} s");
         if !cursor::check_loads() {
@@ -1175,6 +1376,158 @@ fn refused_first_image_rolls_back_new_and_replacement_registrations() -> HostRes
     Ok(())
 }
 
+/// A change during the wait of a refused page is answered at once with the time
+/// that is left. After that time the page is evaluated, although nothing else
+/// changes and the server has forgotten that it refused the page.
+#[test]
+fn a_change_during_the_wait_of_a_refused_page_is_not_lost() -> HostResult<()> {
+    let dir = tempfile::tempdir()?;
+    let (mut core, mut store, mut labels, actor, request) = prepared_scan(dir.path());
+    let relation = key(&fixture(), REL);
+    let instance: [u8; 32] = request.instance.as_slice().try_into()?;
+    let indexes = store.indexes(relation)?;
+    for n in [1, 2] {
+        let mut row = empty([n; 32], instance, 0, &indexes);
+        row.version = 1;
+        row.fields.insert(KEY.0, Stored::Int(n.into()));
+        store.write(|w| w.upsert(relation, &row))?;
+    }
+    let mut worlds = Worlds::default();
+    let seconds = std::time::Duration::from_secs;
+    let refused = std::time::Instant::now();
+    let time = {
+        let sequencer = Sequencer::open(&mut store, Default::default())?;
+        let read = CoreRead {
+            worlds: &mut worlds,
+            sequencer: &sequencer,
+            labels: &mut labels,
+        };
+        let image = core.image.as_mut().unwrap();
+        core.bindings.keep_refused(image, &read, actor, &request)?;
+        policy_time(&sequencer)?
+    };
+    core.bindings
+        .begin_wait(actor.id, &request, refused, seconds(2));
+    let root = core.image.as_ref().unwrap().sequenced().clone();
+    core.bindings.publish(&root);
+
+    // The published image holds the short list with both rows, as the image
+    // before a commit does when the commit removes one of them.
+    let mut asked = vec![];
+    for n in [1, 2] {
+        let id = [n; 32];
+        store.write(|w| w.delete(relation, &id))?;
+        let now = refused + seconds(10 * u64::from(n));
+        let bindings = &mut core.bindings;
+        asked.extend(bindings.take_changed(&store, &labels, &[(relation, id)], time, now));
+    }
+    let reopen = crate::queue::Reopen {
+        session: actor.id,
+        sub_id: request.sub_id,
+        request_id: request.request_id,
+        wait: seconds(30),
+    };
+    assert_eq!(asked, [reopen]);
+
+    let again = SubscribeMessage {
+        request_id: request.request_id + 1,
+        ..request
+    };
+    let left = |second| core.wait_left(actor.id, &again, refused + seconds(second));
+    assert_eq!((left(39), left(40)), (Some(seconds(1)), None));
+    let sequencer = Sequencer::open(&mut store, Default::default())?;
+    let read = CoreRead {
+        worlds: &mut worlds,
+        sequencer: &sequencer,
+        labels: &mut labels,
+    };
+    let reply = core.subscribe(read, actor, again.clone())?;
+    assert!(matches!(reply, ViewReply::Delivery(_)));
+    // The page is within the limits, so no time is left even at the start.
+    assert_eq!(core.wait_left(actor.id, &again, refused), None);
+    Ok(())
+}
+
+/// The engine loads a list for a refused page up to a bound. It finds a new
+/// row of a longer list in the store, but no removed one.
+#[test]
+fn a_refused_page_loads_only_a_short_list() -> HostResult<()> {
+    for long in [false, true] {
+        let dir = tempfile::tempdir()?;
+        let (mut core, mut store, labels, actor, request) = prepared_scan(dir.path());
+        let instance: [u8; 32] = request.instance.as_slice().try_into()?;
+        let relation = key(&fixture(), REL);
+        let indexes = store.indexes(relation)?;
+        let row = |n: u32| {
+            let mut id = [0; 32];
+            id[..4].copy_from_slice(&n.to_be_bytes());
+            let mut row = empty(id, instance, 0, &indexes);
+            row.version = 1;
+            row.fields.insert(KEY.0, Stored::Int(i64::from(n)));
+            row
+        };
+        let rows = u32::try_from(refused::MAX_LOADED_ROWS)? + u32::from(long);
+        // One transaction with all the rows is over the limit of the write-ahead log.
+        for first in (1..=rows).step_by(1_000) {
+            let last = rows.min(first + 999);
+            store.write(|w| (first..=last).try_for_each(|n| w.upsert(relation, &row(n))))?;
+        }
+
+        let time = {
+            let (mut worlds, mut labels) = (Worlds::default(), LabelStore::open(&store)?);
+            let sequencer = Sequencer::open(&mut store, Default::default())?;
+            let read = CoreRead {
+                worlds: &mut worlds,
+                sequencer: &sequencer,
+                labels: &mut labels,
+            };
+            let image = core.image.as_mut().unwrap();
+            core.bindings.keep_refused(image, &read, actor, &request)?;
+            policy_time(&sequencer)?
+        };
+        let root = core.image.as_ref().unwrap().sequenced().clone();
+        assert_eq!(root.relation(relation).is_some(), !long);
+        core.bindings.publish(&root);
+
+        let now = std::time::Instant::now();
+        let asked = || {
+            vec![crate::queue::Reopen {
+                session: actor.id,
+                sub_id: request.sub_id,
+                request_id: request.request_id,
+                wait: refused::MIN_WAIT,
+            }]
+        };
+        let removed = row(1).id;
+        store.write(|w| w.delete(relation, &removed))?;
+        let changed = [(relation, removed)];
+        let ready = core
+            .bindings
+            .take_changed(&store, &labels, &changed, time, now);
+        assert_eq!(ready, if long { vec![] } else { asked() });
+        if long {
+            let added = row(rows + 1);
+            store.write(|w| w.upsert(relation, &added))?;
+            // The first group contains only removals from an unloaded list.
+            let mut changed = vec![];
+            store.write(|w| {
+                for n in 2..=1_001 {
+                    let id = row(n).id;
+                    w.delete(relation, &id)?;
+                    changed.push((relation, id));
+                }
+                Ok(())
+            })?;
+            changed.push((relation, added.id));
+            let ready = core
+                .bindings
+                .take_changed(&store, &labels, &changed, time, now);
+            assert_eq!(ready, asked());
+        }
+    }
+    Ok(())
+}
+
 #[test]
 fn projection_reset_registers_only_surviving_browser_demand() -> HostResult<()> {
     let dir = tempfile::tempdir()?;
@@ -1199,12 +1552,18 @@ fn projection_reset_registers_only_surviving_browser_demand() -> HostResult<()> 
 
     // A view can be withdrawn through a different worker-local cache.
     let sub = first.sub_id;
+    let demand = &core.bindings.peers[&actor.id].demand[&sub];
+    let instance = demand.subscription.instance.as_slice().try_into().unwrap();
+    let plan = demand.subscription.plan;
+    assert!(core.mounted(actor.id, instance, plan));
     let peer = core.bindings.peers.get_mut(&actor.id).unwrap();
     peer.demand.get_mut(&sub).unwrap().withdrawn = Some(Box::new(first));
+    assert!(!core.mounted(actor.id, instance, plan));
     worlds.reset(&core);
     assert!(worlds.active.is_empty());
     let peer = core.bindings.peers.get_mut(&actor.id).unwrap();
     peer.demand.get_mut(&sub).unwrap().withdrawn = None;
+    assert!(core.mounted(actor.id, instance, plan));
     worlds.reset(&core);
     assert_eq!(worlds.active, initial);
 
@@ -1549,6 +1908,7 @@ export const Board=pattern((s:PatternState<State>)=>({[UI]:<div><span>{s.title}<
             evidence: None,
             dependencies: vec![],
             session_values: vec![],
+            statement: vec![],
         };
         queue.request(session.clone(), ClientMessage::Event(event), 1)?;
         sessions.push((session, output));
@@ -1654,6 +2014,38 @@ export default pattern((s:PatternState<State>)=>({
         if let Ok((bound, rows)) = made {
             assert!(bound.is_empty() && rows.contains_key(&relation));
         }
+    }
+}
+
+// Only an event that can write the list of a role ends its batch. A message that
+// holds its author does not.
+#[test]
+fn an_event_that_can_change_a_role_ends_its_batch() {
+    use crate::directory::application::inputs::may_change_a_role;
+    let compiled = compile(
+        r#"
+import {handler,pattern,UI,type Confidential,type Default,type PatternState,type Principal,type UserRole} from "@commonfabric/pattern-language";
+type State={bakers:Principal[];title:Default<string,"">;
+ notes:Default<{author:Principal;text:Confidential<string,readonly [UserRole<"bakers">]>}[],[]>};
+const join=handler<void,State>((_,s,{issuer})=>{s.bakers=[...s.bakers,issuer];});
+const rename=handler<void,State>((_,s)=>{s.title="New";});
+const say=handler<void,State>((_,s,{issuer})=>{s.notes.push({author:issuer,text:"Hello"});});
+export const Page=pattern((s:PatternState<State>)=>({join:join(s),rename:rename(s),say:say(s),
+ [UI]:<div>{s.title}{s.notes.map(note=><p>{note.text}</p>)}</div>}));
+"#,
+    );
+    let plan = decode_executable(&compiled.plan_bytes).unwrap();
+    let lock = &compiled.updated_lock;
+    let relation = lock.relations.active["entry#Page/PerSpace"];
+    let place = FieldUse {
+        relation: RelationId(relation),
+        field: FieldId(lock.fields[&relation].active["bakers"]),
+    };
+    for (name, expected) in [("join", true), ("rename", false), ("say", false)] {
+        let handler = HandlerId(lock.handlers.active[&format!("entry#{name}")]);
+        let ends = may_change_a_role(&plan, handler, |field| field == place);
+        assert_eq!(ends, expected, "{name}");
+        assert!(!may_change_a_role(&plan, handler, |_| false), "{name}");
     }
 }
 
@@ -1838,6 +2230,77 @@ fn a_directory_refuses_an_installation_without_its_program_unless_it_was_removed
     Ok(())
 }
 
+/// The notice of a value that is not kept goes only with a committed outcome,
+/// and only to a receiver who may read the row (CALL-31).
+#[test]
+fn a_withheld_outcome_does_not_say_that_a_value_is_not_kept() -> HostResult<()> {
+    let dir = tempfile::tempdir()?;
+    let (core, mut store, _, actor, request) = prepared_scan(dir.path());
+    let plan = fixture();
+    let relation = key(&plan, REL);
+    let sender = PrincipalId([4; 32]);
+    let member = commonfabric_core_store::members::Subject::Principal(sender);
+    store.set_member(member, Some(Role::Sender))?;
+    let indexes = store.indexes(relation)?;
+    let row = [5; 32];
+    store.write(|w| {
+        let mut row = empty(row, actor.principal.0, 0, &indexes);
+        row.version = 1;
+        row.fields.insert(0, Stored::Int(42));
+        w.upsert(relation, &row)?;
+        Ok(())
+    })?;
+    let target = |instance| {
+        commonfabric_core_store::events::EventTarget {
+            instance,
+            handler: 1,
+            owning_row: None,
+        }
+        .encode()
+    };
+    let lost = |field, row| NotKept::Field {
+        plan: [1; 32],
+        relation: REL.0,
+        field,
+        row,
+    };
+    let instance: [u8; 32] = request.instance.as_slice().try_into()?;
+    let deliver = |core: &ExecSpaceCore, target: &[u8], receiver| -> HostResult<call::Outcome> {
+        let mut receipt = call::Outcome {
+            event: Some(vec![1; 32]),
+            request: None,
+            generation: 0,
+            disposition: Disposition::Committed {
+                positions: Default::default(),
+                result: Shown::Value(Stored::Unit),
+                minted: vec![],
+            },
+            not_kept: vec![lost(98, [6; 32]), lost(99, row), lost(99, row)],
+            observation: None,
+        };
+        Receipts::detached(&store, core)?.deliver_to(
+            &store,
+            (receiver, None),
+            target,
+            &mut receipt,
+        )?;
+        Ok(receipt)
+    };
+    // The first row is not there. The two others are one place.
+    let shown = deliver(&core, &target(instance), actor.principal)?;
+    assert_eq!(shown.not_kept, [lost(99, row)]);
+    // The row's label does not name the sender, who may still learn that the
+    // event committed.
+    let shown = deliver(&core, &target(instance), sender)?;
+    assert!(matches!(shown.disposition, Disposition::Committed { .. }));
+    assert_eq!(shown.not_kept, []);
+
+    let withheld = deliver(&core, &target([9; 32]), actor.principal)?;
+    assert_eq!(withheld.disposition, Disposition::Undisclosed);
+    assert_eq!(withheld.not_kept, []);
+    Ok(())
+}
+
 /// Two readers can see the same titles even when one may not read the
 /// notes beside them. Only the reader of the entire list gets stored rows.
 #[test]
@@ -1868,12 +2331,16 @@ export const Page = pattern((s: PatternState<State>) => ({
     let seed = tempfile::tempdir()?;
     let database = seed.path().join("db");
     Store::open(&database)?.park()?;
+    enum Page {
+        Added(bool),
+        Configured(bool),
+    }
     let subscribe =
         |hidden: Option<&str>,
          hidden_rows: u8,
          count: u8,
          added: u8,
-         siblings: bool|
+         page: Page|
          -> HostResult<_> {
             let dir = tempfile::tempdir()?;
             std::fs::copy(&database, dir.path().join("db"))?;
@@ -1886,6 +2353,18 @@ export const Page = pattern((s: PatternState<State>) => ({
             Arc::make_mut(&mut state.selection).directory = Some(
                 install::DirectoryInputs::unbound(instance, actor.principal, hash),
             );
+            let siblings = match page {
+                Page::Added(with_rows) => with_rows,
+                Page::Configured(with_rows) => {
+                    core.bindings.directory_instances = Some(BTreeSet::new());
+                    let selection = Arc::make_mut(&mut state.selection);
+                    selection.directory = None;
+                    if with_rows {
+                        selection.excluded.insert([3; 32]);
+                    }
+                    with_rows
+                }
+            };
             let private = labels.intern_labels(&mut store, &[private(&did(&[2; 32]))])?[0];
             let indexes = store.indexes(list)?;
             let write = |store: &mut Store, id, hidden: Option<&str>, withhold| {
@@ -1916,10 +2395,12 @@ export const Page = pattern((s: PatternState<State>) => ({
                 // Force the in-memory path with more than a page of rows
                 // from a sibling instance in the same relation.
                 store.write(|w| {
-                    for id in 150..210 {
-                        let mut row = empty([id; 32], [3; 32], 0, &indexes);
+                    for id in 0..300u16 {
+                        let mut key = [150; 32];
+                        key[..2].copy_from_slice(&id.to_be_bytes());
+                        let mut row = empty(key, [3; 32], 0, &indexes);
                         row.version = 1;
-                        row.occurrence = Some(vec![id]);
+                        row.occurrence = Some(id.to_be_bytes().to_vec());
                         row.fields
                             .insert(fields.active["title"], Stored::text(&"Other".into()));
                         w.upsert(list, &row)?;
@@ -1983,7 +2464,7 @@ export const Page = pattern((s: PatternState<State>) => ({
                     vec![],
                     &[],
                     &mut worlds,
-                    &mut vec![],
+                    &mut BatchDelivery::default(),
                 )?;
                 assert_eq!(delivery.deltas.len(), 1);
                 let peer = &core.bindings.peers[&actor.id];
@@ -2037,7 +2518,7 @@ export const Page = pattern((s: PatternState<State>) => ({
                         vec![],
                         &changed,
                         &mut worlds,
-                        &mut vec![],
+                        &mut BatchDelivery::default(),
                     )?;
                     if revision == 1 {
                         assert_eq!(delivery.deltas.len(), 1);
@@ -2067,9 +2548,17 @@ export const Page = pattern((s: PatternState<State>) => ({
             ))
         };
     let open = |hidden: Option<&str>, hidden_rows, count, added| {
-        subscribe(hidden, hidden_rows, count, added, false)
+        subscribe(hidden, hidden_rows, count, added, Page::Added(false))
     };
-    assert_eq!(open(None, 0, 2, 0)?, subscribe(None, 0, 2, 0, true)?);
+    assert_eq!(
+        open(None, 0, 2, 0)?,
+        subscribe(None, 0, 2, 0, Page::Added(true))?
+    );
+    // Sibling owners must not affect a configured root's choice of hold.
+    assert_eq!(
+        subscribe(None, 0, 2, 0, Page::Configured(false))?,
+        subscribe(None, 0, 2, 0, Page::Configured(true))?
+    );
     let hidden = open(Some("x"), 0, 2, 0)?;
     assert_eq!(hidden, open(Some("a longer secret"), 0, 2, 0)?);
     assert_eq!(hidden, open(Some(""), 0, 2, 0)?);

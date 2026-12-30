@@ -470,6 +470,7 @@ fn live(ingress: u64, hash: PlanHash) -> Vec<QueuedEvent> {
         evidence: None,
         admitted_at_ms: 10,
         random_seed: [0; 32],
+        provenance: None,
     }]
 }
 
@@ -2301,6 +2302,8 @@ fn retained_binding_blocks_followed_release_without_row_work() {
             LINEAGE
         )))
     ));
+    // The binding of an instance that the space has removed holds nothing back.
+    assert!(follow::Migration::begin(&mut store, &|_| true, &input).is_ok());
 }
 
 #[test]

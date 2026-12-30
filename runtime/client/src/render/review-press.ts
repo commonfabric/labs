@@ -86,8 +86,10 @@ const PRESSED =
  * phase so a component can keep its draft when the gesture is refused.
  */
 export class ReviewPresses {
+  static readonly #roots = new WeakSet<object>();
   readonly #controls = new Map<EventTarget, Control>();
   readonly #root: DomContainer;
+  readonly #onPress?: () => void;
   readonly #refuse: (refusal: PressRefusal) => void;
 
   /** Whether the document has a layout, as every document of a browser has. */
@@ -106,8 +108,14 @@ export class ReviewPresses {
     }
   }
 
-  constructor(root: DomContainer, refuse: (refusal: PressRefusal) => void) {
+  constructor(
+    root: DomContainer,
+    refuse: (refusal: PressRefusal) => void,
+    onPress?: () => void,
+  ) {
+    this.#onPress = onPress;
     this.#root = root;
+    ReviewPresses.#roots.add(root);
     this.#refuse = refuse;
     this.#hasLayout = "elementsFromPoint" in document;
     for (const type of events) root.addEventListener(type, this.#handle, true);
@@ -156,6 +164,7 @@ export class ReviewPresses {
 
   /** Releases the document listeners and any pending presses. */
   dispose() {
+    ReviewPresses.#roots.delete(this.#root);
     for (const type of events) {
       this.#root.removeEventListener(type, this.#handle, true);
     }
@@ -218,12 +227,30 @@ export class ReviewPresses {
   }
 
   #begin(event: Event): Press | undefined {
+    // An inline view also sends the press through its parent's capture
+    // listener. Only the innermost view dismisses its message.
+    if (this.#onPress) {
+      const view = event.composedPath().find((node) =>
+        ReviewPresses.#roots.has(node)
+      );
+      if (Object.is(view, this.#root)) this.#onPress();
+    }
     const control = this.#control(event);
     const unchanged = control?.capture();
     if (!control || !unchanged) return;
     if (!this.#hasLayout) return { control, unchanged, stale: false };
     const problem = this.#problem(control, event);
-    return { control, unchanged, stale: false, problem };
+    // A host can rename someone without a delivery from the template.
+    const displays = [...control.element.querySelectorAll("cf-access")].map(
+      (act) => act.shadowRoot?.querySelector("article"),
+    );
+    return {
+      control,
+      unchanged: () =>
+        unchanged() && displays.every((display) => display?.isConnected),
+      stale: false,
+      problem,
+    };
   }
 
   #finish(event: Event, press: Press | undefined) {

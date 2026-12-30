@@ -56,18 +56,22 @@ specification first
 ([the procedure](../../development/cfc-spec-correspondence.md)). That review is
 where a relaxation is argued. It does not happen again in each space.
 
-The recompiled plan keeps the write access and the endorsements of the plan it
-replaces, because the source is the same. A looser label also applies to rows
-that are already stored. Suppose the source says that members may read a note,
-and a compiler wrongly made that "only the author". A later build corrects it,
-and members can then read the old notes too. A note that was computed from the
-author's private data keeps the label it got from that data.
+The recompiled plan keeps write access because the lock keeps the identifiers
+of the handlers that may write each field. A signed gesture on a reviewed
+control (`data-ui-action`) covers the plan hash it names. If recompilation
+changes that hash, a person must press the control on the new plan. An
+ordinary press supplies no such proof.
+
+A looser label would also apply to stored rows. Suppose the source says that
+members may read a note, and a compiler wrongly made that "only the author".
+After a later build corrects it, members could read the old notes too. A note
+computed from the author's private data keeps the label it got from that data.
 
 This needs a server that compiled the source itself. The plan of a followed
 release comes from the publisher. Until our server has compiled that source with
-the same result, an update of a followed pattern relaxes nothing, and
-endorsements do not carry over. The server does that by itself after it installs
-a release, where the publisher offers the source and the follow keeps it.
+the same result, an update of a followed pattern relaxes nothing. The server
+compiles the source itself after it installs a release, where the publisher
+offers the source and the follow keeps it.
 [What is built](#what-is-built) names one exception.
 
 A page can look different after a recompile, without a save. Something that a
@@ -214,16 +218,17 @@ a browser gets the new build when it reloads.
 | Part | State |
 | --- | --- |
 | Changing the core's data | Works. The execution profile in the code is one fixed name that states no data version |
-| Follows, releases, and an owner taking over a followed pattern with `cf unfollow` and `cf save` | Works. Which signed statements carry an endorsement to new source is still open (LABEL-97) |
+| Follows, releases, and an owner taking over a followed pattern with `cf unfollow` and `cf save` | Works. A signed press stays with the plan hash it names. |
 | Checking that a followed release's source compiles to its plan | Works where the publisher offers the source (`cf publish --offer-source`) and the follow keeps it (`cf follow --keep-source`). The plan's source record names a compiler version once the server got the same plan (LIFE-97). A server that compiles in its own process (`--compile-mode in-process`) leaves out releases from other servers. A save by an owner who has taken over that release uses the result (LIFE-96). The server compiles a refused plan again only if its record names a version |
 | Keeping a space open when the core cannot run one of its plans | Works on a server that holds many spaces. Only the instances of that plan, and of plans that link it, are unavailable. Their data stays, and the server's log names the plan. A branch on which a version was saved that does not decode is unavailable as a whole. Change 8 of [this plan](../../plans/runtime-layers/01-reasons.md) removes that limit. A worker that serves one space does not start when a stored plan does not decode |
-| Recompiling an installed pattern on the server's own decision | Works for a plan that the core refuses, for one with an outdated form that the core names, and for one from before a fix the compiler lists for installed patterns (LIFE-99). An older compiler version must have made the plan from source that the space keeps. The server does it after it opens the space. It installs no result with a relaxed label or integrity floor yet, and none that needs stored rows rewritten. If recompilation fails, a refused plan stays unavailable until a later compiler succeeds or an owner saves a version that the space can take. An outdated plan or one that lacks a listed fix keeps running. A followed pattern gets listed fixes with its next release. The server does not recompile other plans. Where a publisher replaces a followed pattern by another one, a space whose plan the server recompiled does not take the replacement yet. The server replaces no plan where the operator's settings name plans by their hashes, and no release of the Proposals pattern. It also keeps a plan that still runs while the space offers a release of it |
-| Keeping write access and endorsements when a pattern is compiled again | Partly built. The rule is that both carry over without a new statement (LABEL-126). Write access does, because a pattern names its handlers by numbers that its lock keeps. An endorsement of the old plan does not cover the new one by itself yet |
+| Recompiling an installed pattern on the server's own decision | Works for a plan that the core refuses, for one with an outdated form that the core names, and for one from before a fix the compiler lists for installed patterns (LIFE-99). An older compiler version must have made the plan from source that the space keeps. The server does it after it opens the space. It installs no result with a relaxed label or integrity floor yet, and none that needs stored rows rewritten. If recompilation fails, a refused plan stays unavailable until a later compiler succeeds or an owner saves a version that the space can take. An outdated plan or one that lacks a listed fix keeps running. A followed pattern gets listed fixes with its next release. The server does not recompile other plans. A publisher’s replacement map also applies when the server recompiled the installed release. The server keeps releases of the Proposals pattern. It also keeps a plan that still runs while the space offers a release of it |
+| Keeping write access when a pattern is compiled again | Write access follows the handler identifiers in the lock. A gesture covers only the plan hash it names. |
 | Saving over a plan that an older compiler made | Works where the compiler relaxed a label or a check. Only what the new source loosens is refused (LIFE-96). A confidentiality label that the compiler tightened applies to stored rows without rewriting them. A raised integrity floor requires a check of the evidence for each stored value. A save is still refused where stored rows would have to be rewritten, for example for a new type. After a label was relaxed, a handler that reads a field and writes the result back to it, such as `s.done = !s.done`, is refused on rows where it had done so before. A compiler change that relaxes a label has to wait until that works |
 | Relaxing a label in a runtime update without a save, or in a release that a follow brings | Not built. The upgrade check refuses every loosened label there, whether the source or the compiler caused it |
 | Comparing plans between two compilers | Works for the patterns in this repository. A pull request that changes the compiler shows the differences by kind in its job summary, and a warning for each kind of relaxed label. A difference fails the pull request only where the compiler gets no new version, or where it is a looser label, another writer, a retired number, a refusal or a plan that only one compiler makes, and the file of the change does not name it. A comparison that cannot run fails it too. Generated patterns are not compared |
 | Checking that a server can update its own patterns | Works for Home, Proposals and Profile. `deno task check-system-patterns` fails a pull request where the update from the base commit's version is refused, by the deployment or by a space with rows that follows it. It names the pattern and the reason |
-| The blind run, notices to publishers, and the setting that forbids relaxations | Not built |
+| The setting that forbids relaxations | A pattern states it with `pattern(fn, { runtimeUpdates: "never-relax" })`, and an owner for a pattern in a space with `cf runtime-updates`. The server keeps the installed plan if compiling it again would loosen it. A save is refused if it keeps something that only a newer compiler relaxed, also in an embedded pattern, wherever the source puts it. The source can keep the stricter form itself. An owner can withdraw only the owner's statement. A statement in the source still holds. Where the server cannot compile the installed source again, only the labels of stored rows are judged, and the save says so. The statement holds back no release that a follow brings. `cf lineages` lists the owner's statement |
+| The blind run and notices to publishers | Not built |
 
 **The missing parts are not a reason to hold back a runtime update.** Until
 they exist:

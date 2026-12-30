@@ -6,11 +6,9 @@ mod css;
 pub use css::{refused_declaration, safe_style};
 
 mod plan;
+mod prediction;
+pub use prediction::{Needs, predictable};
 pub mod ref_writes;
-
-// RULING-PENDING(LABEL-97).
-pub mod succession;
-
 pub mod upgrade;
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -19,11 +17,11 @@ pub use plan::{StoredPlan, with_plan_imports};
 pub use plan::{
     BOOTSTRAP_EXECUTION_PROFILE, BootstrapLibraryOp, Equality, Filter, InstalledPlan, Lookup,
     MemberColumn, MemberQuery, MemberResult, Operand, PlanRejection, PlanSchema, ReferenceLookup,
-    Test, TextEditor, Translation, VerifiedPlan, computed_drawing_attribute, declared_lookup,
-    drawing_attribute, drawing_element, drawn_properties, emptied_property, member_lookup,
-    numeric_window_sort, plain_columns, plain_type, reference_lookup, row_field_sort, row_lookup,
-    safe_property, safe_url, sorted_window_key, url_parameter, verify_plan,
-    verify_plan_with_imports, viewer_property,
+    StoredRow, Test, TextEditor, Translation, VerifiedPlan, computed_drawing_attribute,
+    declared_lookup, drawing_attribute, drawing_element, drawn_properties, emptied_property,
+    member_lookup, numeric_window_sort, plain_columns, plain_type, reference_lookup,
+    row_field_sort, row_lookup, safe_property, safe_url, sorted_window_key, url_parameter,
+    verify_plan, verify_plan_with_imports, viewer_property,
 };
 #[cfg(feature = "measure")]
 pub use plan::{CHECKS, REFUSED, UNDECLARED};
@@ -404,6 +402,25 @@ fn require(types: &[Type], index: ValueId, expected: Type) -> Result<(), Rejecti
         return Err(Rejection::OperandType);
     }
     Ok(())
+}
+
+/// A plan's identity and bundle from the space's retained source records.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct PlanSource {
+    pub lineage: commonfabric_core_ir::plan::LineageId,
+    pub plan_hash: commonfabric_core_ir::plan::PlanHash,
+    pub bundle_hash: [u8; 32],
+}
+
+impl PlanSource {
+    /// Takes lineage and executable identity from the checked plan.
+    pub fn new(plan: &VerifiedPlan<'_>, bundle_hash: [u8; 32]) -> Self {
+        Self {
+            lineage: plan.header.lineage,
+            plan_hash: plan.hash(),
+            bundle_hash,
+        }
+    }
 }
 
 #[cfg(test)]

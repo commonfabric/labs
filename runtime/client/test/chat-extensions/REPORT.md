@@ -1,9 +1,9 @@
 # M8.10 Chat Extensions in Chrome
 
 **The local demo is playable. T-VERIFY-5 remains incomplete in both profiles.**
-Chrome 159.0.8154.58 used the browser Wasm core to vote through Planner. With
-both switches enabled, Bea also voted through the first Poll in Chat and Ada
-completed a Task through Chat.
+In the captured runs, Chrome 159.0.8154.58 used the browser Wasm core to vote
+through Planner. In the second run, Bea also voted through the first Poll in
+Chat and Ada completed a Task through Chat.
 
 [Captured JSONL](./records.jsonl) contains two signed browser runs, then the
 discovery and result records from the temporary demo. The runs identify the base
@@ -24,10 +24,12 @@ deno test -A --frozen runtime/client/test/chat-extensions/
 ```
 
 `CF_RELEASE_DIR` can select another binary directory with sibling `row-assets`.
-The harness starts a fresh signed deployment on 8381 per profile and four
-loopback relays on 8382–8385. Ada owns the space. Bea, Cy and Dan are writers.
-Garden includes all four. Lunch excludes Dan. Bea's relay applies 30, 60, 90 or
-120 ms of transport delay during the editor control and subsequent steps.
+The harness varies `release_by_gesture`. Both runs check that the listing omits
+a summary lacking evidence only if its provider allows it. Each run starts a
+fresh signed deployment on 8381 and four loopback relays on 8382–8385. Ada owns
+the space. Bea, Cy and Dan are writers. Garden includes all four. Lunch excludes
+Dan. Bea's relay applies 30, 60, 90 or 120 ms of transport delay during the
+editor control and subsequent steps.
 
 Each Chrome context authenticates directory and engine connections. Signed saves
 grow the catalog from one lineage to 22 while preserving Chat's hash. The test
@@ -40,10 +42,10 @@ demonstrate updates on a retained subscription.
 
 ## Results
 
-Off and on mean that both `release_by_gesture` and `skip_for_integrity` are
-false or both are true, respectively. Each run reads them back from
-`/api/composition-policy`. The integrity setting changes which listings can
-render. No live gesture release was exercised.
+In the captured records, off and on mean that both `release_by_gesture` and
+`skip_for_integrity` are false or both are true, respectively. The recorded runs
+read them back from `/api/composition-policy`. No live gesture release was
+exercised.
 
 A partial result covers only the checks in its row. Blocked means the probe
 stopped before the distinguishing action. Only a pass meets the full case.
@@ -88,10 +90,9 @@ reader list is refused for that borrow.
   contributes no content or event target. For example, the Image post can leave
   its slot empty while the neighboring bodies still render.
 - The integrity listing requires permission to omit an insufficiently certified
-  member. Off refuses populated Chat. On cannot skip a strict provider such as
-  Note. Protected annotation ranges stay withheld from the component. The
-  Announcement probe supplies plain words without the required ModeratorAuthored
-  evidence. Its summary is refused.
+  member. A strict provider such as Note prevents omission. Protected annotation
+  ranges stay withheld from the component. The Announcement probe supplies plain
+  words without the required ModeratorAuthored evidence. Its summary is refused.
 - TaskList with an explicit empty member collection renders three sort controls.
   WhisperSender with its chat and recipient bindings is created. The protected
   send combines creation and forwarding. The directory does not commit that
@@ -114,7 +115,7 @@ reader list is refused for that borrow.
 
 ## Local demo
 
-Against a disposable deployment with both settings on, run
+Against a disposable deployment, run
 
 ```sh
 deno run -A --frozen runtime/client/test/chat-extensions/deploy-demo.ts \

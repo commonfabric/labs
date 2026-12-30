@@ -178,6 +178,7 @@ impl Host {
             session_values: vec![],
             owning_row: None,
             dependencies: vec![],
+            statement: vec![],
         });
         let mut socket = socket::authenticate(self.addr, DEPLOYMENT, OWNER).await;
         let bytes = event.encode().unwrap();
@@ -344,7 +345,7 @@ async fn t_addr_15_a_withheld_a_deleted_and_an_unknown_space_look_alike() {
     watching.watch(1, &deleted, ["name"]).await;
     assert_eq!(text(&watching.image().await, "name"), "Ada");
     let reply = owner
-        .delete_unshared(&deleted.base, [30; 32])
+        .delete_unshared(&deleted.base, [30; 32], &mut |_| Ok(true))
         .await
         .unwrap()
         .json;
@@ -508,6 +509,7 @@ async fn an_owner_reads_as_a_reader_and_cannot_write() {
         session_values: vec![],
         owning_row: None,
         dependencies: vec![],
+        statement: vec![],
     })
     .encode()
     .unwrap();

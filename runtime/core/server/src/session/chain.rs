@@ -5,13 +5,16 @@ use std::sync::Arc;
 
 use commonfabric_core_abi::session::{Closing, Open, Refused};
 use commonfabric_core_abi::space::Genesis;
-use commonfabric_core_exec::roles::{Role, SpaceMembers, SpaceRoles, role};
+use commonfabric_core_exec::{
+    cfc::{Granted, reader_fact},
+    roles::{Role, SpaceMembers, SpaceRoles, role},
+};
 use commonfabric_core_identity::{
     Authority, Covered, Delegation, DelegationId, KeyOf, Kind, LineageId, MlDsa65Did, PublicKey,
     ReadAuthority, ReadDelegation, Revocation, Role as Ceiling, Scope, SpaceId, Target,
     verify_chain, verify_cose, verify_sign1,
 };
-use commonfabric_core_kernel::{Atom, Label, is_more_restrictive_cnf};
+use commonfabric_core_kernel::{Atom, Label, ReadLimit, is_more_restrictive_cnf};
 use commonfabric_core_store::events::PrincipalId;
 
 use crate::{HostResult, protocol::ReasonClass};
@@ -133,7 +136,7 @@ impl Policy {
     }
 }
 
-/// RULING-PENDING(IDENT-16) Public provenance of a write made for another.
+/// Public provenance of a write made for another.
 #[derive(Debug, Eq, PartialEq)]
 pub struct Provenance {
     pub issuer: PrincipalId,
@@ -161,7 +164,7 @@ pub struct Event<'a> {
     pub evidence: Option<Gesture<'a>>,
 }
 
-/// RULING-PENDING(IDENT-12) No serialization or diagnostic dump of the chain.
+/// No serialization or diagnostic dump of the chain.
 #[derive(Clone)]
 pub struct Verified {
     pub(crate) invocation: Arc<std::sync::Mutex<Option<super::interaction::Evidence>>>,
@@ -169,8 +172,11 @@ pub struct Verified {
     pub(crate) live_edits: bool,
     pub(crate) restore_gap: bool,
     pub(crate) mount_reuse: bool,
+    /// Whether the browser can show that a sub-pattern is not drawn.
+    pub(crate) failed_parts: bool,
     pub(crate) list_reason: bool,
     pub(crate) parts: bool,
+    pub(crate) tab_list_changes: bool,
     /// Bytes the transport appends after the directory encodes a description.
     pub(crate) description_suffix_bytes: usize,
     pub(crate) validity: u64,
@@ -233,7 +239,7 @@ impl Keys {
 }
 
 /// Verifies the challenge before doing any work on the presented chain.
-/// RULING-PENDING(IDENT-4) RULING-PENDING(IDENT-17) RULING-PENDING(IDENT-23)
+/// RULING-PENDING(IDENT-4) RULING-PENDING(IDENT-17)
 pub fn verify_open(
     host: &commonfabric_core_identity::SigningKey,
     open: &Open,
@@ -290,8 +296,10 @@ pub(crate) fn direct(
         live_edits: false,
         restore_gap: false,
         mount_reuse: false,
+        failed_parts: false,
         list_reason: false,
         parts: false,
+        tab_list_changes: false,
         description_suffix_bytes: 0,
         validity: 0,
         interaction: None,
@@ -486,8 +494,10 @@ pub(crate) fn verify_delegated(
         live_edits: false,
         restore_gap: false,
         mount_reuse: false,
+        failed_parts: false,
         list_reason: false,
         parts: false,
+        tab_list_changes: false,
         description_suffix_bytes: 0,
         validity: 0,
         interaction: None,
@@ -573,25 +583,13 @@ impl Verified {
         receipt: &mut commonfabric_core_store::schema::outcome::Outcome,
         label: Label,
     ) {
-        use commonfabric_core_store::schema::outcome::{Disposition, Reason, Shown};
-        receipt.observation = None;
-        match &mut receipt.disposition {
-            Disposition::Committed {
-                result: result @ Shown::Value(_),
-                ..
-            } => {
-                receipt.observation = self.entry(label).map(Box::new);
-                if receipt.observation.is_none() {
-                    *result = Shown::Withheld;
-                }
-            }
-            Disposition::Refused { reason } if reason.detail().is_some() => {
-                receipt.observation = self.entry(label).map(Box::new);
-                if receipt.observation.is_none() {
-                    *reason = Reason::new(reason.class());
-                }
-            }
-            _ => {}
+        use commonfabric_core_store::schema::outcome::Disposition;
+        if matches!(receipt.disposition, Disposition::Undisclosed) {
+            receipt.observation = None;
+        } else if let Some(entry) = self.entry(label) {
+            receipt.observation = Some(Box::new(entry));
+        } else {
+            receipt.withhold();
         }
     }
 
@@ -632,7 +630,7 @@ impl Verified {
             .collect()
     }
 
-    /// RULING-PENDING(IDENT-3) RULING-PENDING(IDENT-9) RULING-PENDING(IDENT-13)
+    /// RULING-PENDING(IDENT-3)
     /// Integrity subject. A represented device is only a signing instrument.
     pub fn principal(&self) -> &MlDsa65Did {
         &self.authority.principal
@@ -735,6 +733,23 @@ impl Verified {
         self.policy.as_ref().is_some_and(|p| p.accepts(link))
     }
 
+    /// What an answer tells this session of the lists of its tab.
+    pub(crate) fn told(&self) -> commonfabric_core_exec::client::Told {
+        use commonfabric_core_exec::client::Told;
+        match self.tab_list_changes {
+            true if self.unrestricted() && !self.has_read_grant() => Told::Places,
+            true => Told::Rows,
+            false => Told::Nothing,
+        }
+    }
+
+    /// Creating a space makes the principal its first owner. The new space
+    /// must already be in scope before it has a member list.
+    pub(crate) fn permits_creation(&self) -> bool {
+        let scope = &self.authority.scope;
+        scope.spaces == Covered::All && scope.role == Ceiling::Owner
+    }
+
     pub(crate) fn unrestricted(&self) -> bool {
         let scope = &self.authority.scope;
         !self.authority.acts_for
@@ -756,7 +771,12 @@ impl Verified {
     }
 
     pub(crate) fn permits(&self, lineage: LineageId, verb: &str) -> bool {
-        self.cap().can_write()
+        self.permits_role(lineage, verb, Role::Writer)
+    }
+
+    /// Checks the verb and its minimum role against this delegation.
+    pub(crate) fn permits_role(&self, lineage: LineageId, verb: &str, required: Role) -> bool {
+        self.cap() >= required
             && self
                 .authority
                 .scope
@@ -889,6 +909,70 @@ impl Verified {
         })
     }
 
+    /// The limit that the session states for what it reads in a space (IDENT-17):
+    /// what each person whom it names is there.
+    pub(crate) fn limit(&self, space: [u8; 32], members: &SpaceRoles) -> Option<ReadLimit> {
+        Self::named(&self.authority.scope, space, members)
+    }
+
+    /// The limit under which this session reads as `person`, who is its own person or
+    /// the one of its grant. It knows the persons by name only, which is all that a
+    /// label without a policy asks for.
+    pub(crate) fn limit_as(&self, person: PrincipalId) -> Option<ReadLimit> {
+        let scope = match &self.read {
+            Some((_, read))
+                if person != self.access_principal()
+                    && person == PrincipalId(read.reads_for_principal.digest()) =>
+            {
+                &read.scope
+            }
+            _ => &self.authority.scope,
+        };
+        let by_name = |person: &MlDsa65Did| {
+            let name = person.to_string();
+            vec![Atom::User(name.clone()), Atom::DisplayableToUser(name)]
+        };
+        Some(scope.reads.as_ref()?.iter().map(by_name).collect())
+    }
+
+    /// The person of this session's grant, with the limit of the grant (IDENT-24).
+    pub(crate) fn reading_as(
+        &self,
+        person: PrincipalId,
+        space: [u8; 32],
+        members: &SpaceRoles,
+    ) -> Granted {
+        let scope = self.read.as_ref().map(|(_, read)| &read.scope);
+        // A grant for a Home alone confers no membership in the space
+        // that consumes its wishes.
+        let here = self.reader(&space) == Some(person);
+        let facts = Self::reader_facts(person, space, here.then_some(members));
+        let limit = if here {
+            scope.map_or(Some(vec![]), |scope| Self::named(scope, space, members))
+        } else {
+            self.limit_as(person)
+        };
+        Granted { facts, limit }
+    }
+
+    fn reader_facts(
+        person: PrincipalId,
+        space: [u8; 32],
+        members: Option<&SpaceRoles>,
+    ) -> Vec<Atom> {
+        let name = crate::auth::did(&person.0);
+        let member = reader_fact(space, &name, members.and_then(|roles| role(person, roles)));
+        let person = [Atom::User(name.clone()), Atom::DisplayableToUser(name)];
+        person.into_iter().chain(member).collect()
+    }
+
+    fn named(scope: &Scope, space: [u8; 32], members: &SpaceRoles) -> Option<ReadLimit> {
+        let facts = |person: &MlDsa65Did| {
+            Self::reader_facts(PrincipalId(person.digest()), space, Some(members))
+        };
+        Some(scope.reads.as_ref()?.iter().map(facts).collect())
+    }
+
     pub(crate) fn admits_label(&self, label: &Label) -> bool {
         Self::within(&self.authority.scope, label)
     }
@@ -900,7 +984,7 @@ impl Verified {
         })
     }
 
-    /// RULING-PENDING(IDENT-15) RULING-PENDING(IDENT-16) Call at admission
+    /// RULING-PENDING(IDENT-15) Call at admission
     /// and again in batch order before commit. Store provenance only on success.
     pub fn event(
         &self,
@@ -910,7 +994,7 @@ impl Verified {
         event: &Event<'_>,
     ) -> Result<Option<Provenance>, ReasonClass> {
         self.live(time).map_err(|_| ReasonClass::ENDED)?;
-        // RULING-PENDING(IDENT-9) RULING-PENDING(IDENT-15)
+        // RULING-PENDING(IDENT-15)
         // Gesture evidence binds the instrument that opened this session.
         if let Some(gesture) = &event.evidence {
             let signer = self
@@ -927,7 +1011,7 @@ impl Verified {
             return Err(ReasonClass::Evidence);
         }
         let access = self.role(space, members).ok_or(ReasonClass::NotFound)?;
-        let required = event.requires.max(Role::Writer);
+        let required = event.requires;
         let person = role(self.access_principal(), members);
         if person.is_none_or(|role| role < required) {
             return Err(ReasonClass::missing_role(person, required));
@@ -959,4 +1043,41 @@ impl super::Lease {
             .ok()
             .map(Arc::unwrap_or_clone)
     }
+}
+
+#[test]
+fn a_read_grant_keeps_the_places_of_new_rows_private() {
+    use commonfabric_core_exec::client::Told;
+    use commonfabric_core_identity::{ReadsFor, SigningKey};
+
+    let signer = SigningKey::from_seed(&[1; 32]);
+    let principal = PrincipalId(signer.did().digest());
+    let mut session = direct(principal, None, 1, [0; 32]).unwrap();
+    assert_eq!(session.told(), Told::Nothing);
+    session.tab_list_changes = true;
+    assert_eq!(session.told(), Told::Places);
+
+    let grant = ReadDelegation::issue(
+        &SigningKey::from_seed(&[2; 32]),
+        signer.did().clone(),
+        Some(SigningKey::from_seed(&[3; 32]).did().clone()),
+        ReadsFor,
+        Scope {
+            spaces: Covered::All,
+            role: Ceiling::Reader,
+            further: false,
+            verbs: Covered::Only(vec![]),
+            reads: None,
+        },
+        0,
+        Some(100),
+    )
+    .unwrap();
+    let access = session
+        .authority
+        .verify_reads_for(&grant, 1, |_| false)
+        .unwrap();
+    session.read = Some((grant, access));
+    assert!(session.unrestricted());
+    assert_eq!(session.told(), Told::Rows);
 }

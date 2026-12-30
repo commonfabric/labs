@@ -13,7 +13,6 @@ use commonfabric_core_ir::bundle as ir_bundle;
 use commonfabric_core_ir::plan::{
     ExportFieldId, InputId, LineageId, TypeDef, decode_executable, executable_hash,
 };
-use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeMap,
     process::{Command, Stdio},
@@ -834,7 +833,7 @@ fn a_lock_finds_the_input_that_a_contract_names() {
         ..Default::default()
     });
     let number = |name: &str| {
-        let hash = Sha256::digest(name);
+        let hash = ir_bundle::content_hash(name.as_bytes());
         ExportFieldId(u32::from_be_bytes(hash[..4].try_into().unwrap()))
     };
     for input in inputs {

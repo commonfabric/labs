@@ -4,10 +4,9 @@
 use super::{Peer, application::inputs as arguments, create::Live};
 use crate::{
     lifecycle::now,
-    plans::ReviewCrypto,
     protocol::{EventMessage, ReasonClass, Unsupported},
 };
-use commonfabric_core_abi::space::{decode_evidence, read_arguments};
+use commonfabric_core_abi::space::read_arguments;
 use commonfabric_core_exec::space_instance::{AdminError, MergeVerdict, PrincipalId, Replay, Role};
 use commonfabric_core_ir::{
     identity::Id,
@@ -101,7 +100,12 @@ impl Live {
             if !classes.class_shape(label).is_some_and(|shape| {
                 shape.integrity().is_empty()
                     && shape.exchange_units().is_empty()
-                    && crate::describe::clearance(peer.session.principal, &classes).allows(shape)
+                    && crate::describe::clearance(
+                        peer.session.principal,
+                        &classes,
+                        peer.limit(self).as_ref(),
+                    )
+                    .allows(shape)
             }) {
                 return Err(ReasonClass::Policy.into());
             }
@@ -255,6 +259,7 @@ impl Live {
                 evidence: None,
                 admitted_at_ms: time,
                 random_seed: [0; 32],
+                provenance: None,
             };
             self.core.branch_event(
                 session,
@@ -263,6 +268,7 @@ impl Live {
                 EventOverlay::new(EventOutcome::Invocation {
                     applied: true,
                     receipt: Box::new(crate::protocol::call::Outcome {
+                        not_kept: vec![],
                         observation: None,
                         generation: self.generation,
                         event: Some(m.client_event_id.clone()),
@@ -293,10 +299,7 @@ impl Live {
         }
         match (m.handler, args.len()) {
             (6, 1) => {
-                let proof = m.evidence.as_deref().and_then(decode_evidence);
-                let report =
-                    self.core
-                        .recover(&ReviewCrypto, session, n()?, proof.as_ref(), time)?;
+                let report = self.core.recover(session, n()?, time)?;
                 return Ok(commonfabric_core_exec::space_instance::recovery_result(
                     &report,
                 ));
@@ -366,7 +369,7 @@ impl Live {
                     if !*root || actor.0 != self.core.space_id() {
                         return Err(invalid());
                     }
-                    if session.acts_for || !peer.verified.unrestricted() {
+                    if !peer.verified.permits_creation() {
                         return Err(ReasonClass::SCOPE.into());
                     }
                     Some(bytes(arg(4)?)?)
@@ -472,6 +475,14 @@ impl Live {
                 .core
                 .remove(session, Id::from_bytes(fixed(first)?), time)?,
             (12, 1) => self.core.forget(session, LineageId(fixed(first)?), time)?,
+            (34, 2) => {
+                let Value::Bool(never_relax) = arg(2)? else {
+                    return Err(invalid());
+                };
+                let lineage = LineageId(fixed(first)?);
+                self.core
+                    .set_runtime_updates(session, lineage, *never_relax, time)?;
+            }
             (13, 1) => {
                 let image = super::branch::Image::fork(self, actor)?;
                 let id = self.core.fork(
@@ -485,7 +496,9 @@ impl Live {
             (14, 1) => {
                 let id = n()?;
                 let view = self.branch(peer, id).ok_or(ReasonClass::NotFound)?;
-                if compiled.branch_len != Some(view.event_count) {
+                if compiled.branch_len != Some(view.event_count)
+                    || compiled.needs_retry(self.core.runtime_update_statements(actor)?)
+                {
                     return Err(ReasonClass::Guard.into());
                 }
                 super::branch::Image::load(self, view)?;
@@ -515,8 +528,14 @@ impl Live {
                         }
                         Replay::Event(store, e) => {
                             let policy = &directory.policy;
-                            self.application
-                                .replay(store, peer, e, id, self.generation, policy)
+                            self.application.replay(
+                                &self.notes,
+                                store,
+                                peer,
+                                e,
+                                (id, self.generation),
+                                policy,
+                            )
                         }
                     },
                 );

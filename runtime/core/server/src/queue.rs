@@ -21,6 +21,7 @@ use tokio::sync::{Semaphore, mpsc};
 
 use crate::{
     HostResult,
+    lifecycle::statement,
     protocol::{
         ClientMessage, EventMessage, Identifier, MAX_FRAME_BYTES, MAX_IDENTIFIER_BYTES, Outcome,
         Reason, ReasonClass, Refusal, RefusalMessage, ServerMessage,
@@ -30,8 +31,10 @@ use crate::{
 };
 
 use admission::{AdmissionState, event_target, send_outcome};
-pub use admission::{AdmittedRequest, EventInput, EventPreparer};
-pub use worker::{BatchDelivery, CoreRead, FrameDelivery, SpaceCore, SpaceResources, ViewReply};
+pub use admission::{AdmittedRequest, BatchEnd, EventInput, EventPreparer};
+pub use worker::{
+    BatchDelivery, CoreRead, FrameDelivery, Reopen, SpaceCore, SpaceResources, ViewReply,
+};
 
 /// Limits for the queue, network sessions, and each sequencing turn.
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -59,6 +62,13 @@ pub struct Limits {
     pub retry_after_ms: u32,
 }
 
+#[test]
+fn a_session_has_room_for_256_subscriptions() {
+    let limits = Limits::default();
+    limits.validate().unwrap();
+    assert_eq!(limits.max_subscriptions_per_session, 256);
+}
+
 impl Limits {
     pub(crate) fn batch_bytes(&self) -> usize {
         self.max_batch_bytes.min(self.max_sequencer_bytes)
@@ -75,7 +85,7 @@ impl Default for Limits {
             max_queued_requests: 1_024,
             max_queue_bytes: 4 * MAX_FRAME_BYTES,
             max_sessions: 64,
-            max_subscriptions_per_session: 64,
+            max_subscriptions_per_session: 256,
             max_outbound_messages: 256,
             max_outbound_bytes: 2 * MAX_FRAME_BYTES,
             events_per_principal_instance_per_second: 100,
@@ -475,6 +485,9 @@ impl Queue {
         let Some(target) = event_target(&event) else {
             return Ok(Some(rejected(ReasonClass::Invalid)));
         };
+        if let Err(reason) = statement::read(&event.statement) {
+            return Ok(Some(Outcome::Rejected { reason }));
+        }
         let admission = state.admission.as_mut().expect("active admission");
         let (decision, admitted_at_ms) = admission.admit(session.acting, &event, target)?;
         if admission.events.needs_ingress() {
@@ -509,11 +522,12 @@ impl Queue {
                 Ok(Some(rejected(ReasonClass::Expired)))
             }
             Some(Admission::New(entry)) => {
-                let input = match (admission.prepare)(session.acting, &event) {
+                let input = (admission.prepare)(session.acting, &event).map_err(Reason::new);
+                let input = match input {
                     Ok(input) => input,
-                    Err(class) => {
+                    Err(reason) => {
                         admission.events.release(&entry);
-                        return Ok(Some(rejected(class)));
+                        return Ok(Some(Outcome::Rejected { reason }));
                     }
                 };
                 let mut request =
@@ -687,7 +701,12 @@ impl Queue {
             };
             state.queued_bytes -= request.size;
             sessions.push(request.session);
+            let admission = state.admission.as_ref().expect("active admission");
+            let last = (admission.ends_batch)(&request.message.message);
             events.push(*request.message);
+            if last {
+                break;
+            }
         }
         let work = state
             .admission

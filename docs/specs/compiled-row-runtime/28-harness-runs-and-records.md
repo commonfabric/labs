@@ -232,9 +232,9 @@ and this section is built on its proposal.
 
 - **RUN-15.** With `serve --requests`, the harness holds a chain of
   delegations for each person it serves, opens an engine session for each, and
-  follows the notices in that person's home space
-  ([EFFECT-64](10-effects-and-agents.md)), which it finds from the person's
-  principal. It reaches each request through its notice's reference
+  follows that person's `requests` with `all` and `includeRemoved` on the server
+  ([EFFECT-85](10-effects-and-agents.md)). It reads the request from the
+  space that the list names
   ([READ-14](19-interface-and-reads.md)). It takes no request of a person it
   holds no chain for. The configuration lists the profiles that a person's
   requests may name. A request gets the one that it names, or the first where it
@@ -250,20 +250,35 @@ and this section is built on its proposal.
      derived from the request's key and the harness's key, so two
      harnesses that act for one person send two events and one of them
      commits.
-  2. It opens a session whose idempotency key is the request's key, and
-     starts the turn the request holds. A request delivered twice opens
-     one session. The worker captures no command, so it presents no
-     evidence with a part, and a request holds no direct command
-     (AGENT-50). A part whose label names another person or an outside
-     source is quoted material, and every other part is context. The labels
-     that a request states for its parts count only in the server's own
-     request pattern, where the connector wrote them (EFFECT-62). In a queue
-     of another pattern, every part of such a request, its schema and the
-     names of its inputs are quoted material with the label that the engine
-     gives the field. The schema
-     of the result is the pattern's text. It is a part of the prompt with
-     the request's response label, and none of its words are in a message
-     with the instructions' authority (AGENT-15).
+  2. It opens a session whose idempotency key is the request's key, and starts
+     the turn the request holds. A request delivered twice opens one session.
+     A part is a direct command where its label holds the evidence of a press
+     (LABEL-129) with the requester as its subject and the digest of this
+     part's bytes. The worker then presents its own evidence with the part
+     (AGENT-50): its own name as the kernel, the subject and the surface of
+     the press, and as the capture a digest of its subject, surface and event.
+     This request's session accepts evidence for these surfaces and for no
+     others. Before the command the worker puts a part of its own with the
+     names of the control and its surface, quoted and cut to 80 characters
+     each. It says that the requester did not give the texts without such a
+     part before them, because the pattern that asks for the run can be another
+     one than the pattern with the control. The server leaves out the evidence of a press that did
+     not start this request (LABEL-129). The capture authorizes one turn, so
+     only one of two requests that the same press started holds a command. A
+     harness knows only the captures in its own store, so where one press
+     starts two requests, two harnesses that serve one person can each start a
+     turn with it. The same holds for one request where a second harness claims
+     it after the lease of the first one has ended: the turn of the second one
+     holds the command too, and a part of its prompt says that an earlier run
+     may have acted. A part whose label names another person or an outside
+     source, or holds another person's evidence, is quoted material, and every
+     other part is context. The labels that a request states for its parts count
+     only on the space instance, where the engine stored them (EFFECT-85). In a queue of another pattern, every part of such a request,
+     its schema and the names of its inputs are quoted material with the label
+     that the engine gives the field, and none is a command. The schema of the
+     result is the pattern's text. It is a part of the prompt with the request's
+     response label, and none of its words are in a message with the
+     instructions' authority (AGENT-15).
   3. It renews the claim's lease while the run is in flight. Each renewal
      is a verb whose guard admits only the claimant the row names. A
      harness whose renewal is refused, or whose renewal has not committed
@@ -279,8 +294,7 @@ and this section is built on its proposal.
      row names, so a harness that has lost its claim cannot write a
      result, whether or not it has learned of the loss.
 
-  The claim, the lease, and the result are rows of a pattern, and the
-  harness holds no queue of its own.
+  The outbox in the space that asked holds the claim, lease and result.
 - **RUN-27.** A harness that restarts resumes the run of a request it had
   claimed (RUN-25), after it has read that its claim still holds. Where the
   requester has canceled the request, the run and its children end `cancelled`
@@ -290,9 +304,8 @@ and this section is built on its proposal.
   another claimant has held the request since, no provider is asked, and the
   record says that each such call was sent and that its effect is unknown. A
   harness learns this from the request's row while the row is within the view
-  it follows. A harness that was stopped when the notice was removed from the
-  home (EFFECT-64) does not visit the request again, and its stored run stays
-  in flight and does nothing. Where another
+  it follows. A harness that restarts also checks a canceled request on
+  the server list if its own run is still in flight. Where another
   claimant holds the request, the run fails with the class `superseded` and
   makes no further call. A second harness that takes a request whose lease has
   ended starts a new run from the request's prompt: it does not hold the first
@@ -417,8 +430,7 @@ and this section is built on its proposal.
 
   An export also cannot show the comparison that allowed a model request:
   the request's decision is recorded only where the request was refused or
-  is a gap, and the snapshot does not hold the label of the gateway's
-  service.
+  is a gap, and the snapshot lists native tools without their recipients.
 
   _Open question._ A direct command passes the gate on its authority alone
   (AGENT-30), whatever labels the call's input has, and AUD-21 then shows
@@ -607,6 +619,19 @@ Each test runs through
   provider is asked to cancel it, and an outcome it holds is recorded. Where the
   provider holds none, the record says that the effect is unknown, and so it
   does, without asking, where another worker has claimed the request since.
+- **T-RUN-18. A press gives a command.** A control with fixed words, one that
+  discloses a text, one that shows a disclosed value among its words and one
+  with a text field each start a run. The run makes a
+  changing call, also where the text goes through a list and a condition or
+  where the handler of a rule copies it. A second press of the same control
+  starts a second such run. The same pattern with an edited text, with a
+  part of what the control shows, with a field that does not declare a command,
+  with a request that a later event or the answer of the first run starts, with
+  a second request that the same press starts, and with a run for another person
+  makes no changing call. A command that one instance stores
+  and that a rule of another instance reads after a later event, in the same
+  space and in another space, is background for its run. The evidence arrives
+  unchanged at another server that reads the text.
 
 ## Interfaces to other modules
 
