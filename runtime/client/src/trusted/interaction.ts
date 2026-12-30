@@ -1034,6 +1034,7 @@ export const understoodFeatures = [
   "failed-parts",
   "list-reason",
   "tab-list-changes",
+  "drawn-parts",
   "first-view",
   editorOccurrence,
   "first-drawing",
@@ -1058,6 +1059,7 @@ const coreFeatures: readonly Feature[] = [
   "failed-parts",
   "list-reason",
   "tab-list-changes",
+  "drawn-parts",
 ];
 
 /**

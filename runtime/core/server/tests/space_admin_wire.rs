@@ -7130,6 +7130,8 @@ mod cross_space_verbs;
 
 #[path = "support/absent_instances.rs"]
 mod absent_instances;
+#[path = "support/drawn_parts.rs"]
+mod drawn_parts;
 #[path = "support/edited_roles.rs"]
 mod edited_roles;
 #[path = "support/editor_page_instances.rs"]

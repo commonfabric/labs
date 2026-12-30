@@ -641,6 +641,23 @@ pub fn release_parts(image: &mut Image, parts: &PartAddresses) {
     }
 }
 
+/// Empties each column that only parts read, on a page whose parts the server has
+/// drawn. The browser shows the drawing and needs no value for it. The checks of
+/// the page come first, because they read the values.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn release_captures(plan: &ExecutablePlan, image: &mut Image) {
+    for (&(view, _), output) in image {
+        let captures = captures(plan, view);
+        for row in &mut output.rows {
+            for (&column, field) in &mut row.fields {
+                if captures.contains(&FieldId(column)) && field.reason.is_none() {
+                    *field = withheld();
+                }
+            }
+        }
+    }
+}
+
 /// Withholds each released outside address whose label `admits` refuses. A
 /// session with a limit on its reads still gets the rest of the view.
 #[cfg(not(target_arch = "wasm32"))]
@@ -1134,6 +1151,85 @@ fn application_fields(plan: &ExecutablePlan, id: ViewId) -> PlanSet<FieldId> {
     fields
 }
 
+/// The columns of a view that only the inputs of parts read. A column is not one
+/// of them if a template shows it, if an event sends it, or if it holds a
+/// reference, by which the page finds a verb or the pattern of a part.
+fn captures(plan: &ExecutablePlan, id: ViewId) -> PlanSet<FieldId> {
+    let mut fields = application_fields(plan, id);
+    let Some(def) = plan.views.get(&id) else {
+        return PlanSet::new();
+    };
+    let Ok(types) = columns(plan, id) else {
+        return PlanSet::new();
+    };
+    fields.retain(|field| {
+        types.get(field).is_some_and(|column| {
+            let mut ty = column.ty;
+            while let TypeDef::Optional { value } = plan.types[ty.0 as usize] {
+                ty = value;
+            }
+            !matches!(plan.types[ty.0 as usize], TypeDef::Reference { .. })
+        })
+    });
+    // Views of one query share the rows that the browser keeps.
+    let templates = plan.templates.values();
+    for template in templates.filter(|t| plan.views[&t.view].query == def.query) {
+        for hole in template.holes.values() {
+            fields.remove(&hole.field);
+        }
+        let mut pending = vec![&template.root];
+        while let Some(node) = pending.pop() {
+            let events = match node {
+                TemplateNode::Element {
+                    children, events, ..
+                }
+                | TemplateNode::Component {
+                    children, events, ..
+                } => {
+                    pending.extend(children);
+                    events
+                }
+                TemplateNode::Fragment { children } => {
+                    pending.extend(children);
+                    continue;
+                }
+                TemplateNode::Guest { events, .. } => events,
+                _ => continue,
+            };
+            for event in events.values() {
+                if let EventBindingTarget::VerbRef { reference }
+                | EventBindingTarget::FieldRef { reference } = &event.target
+                {
+                    match reference {
+                        Binding::Column { field } | Binding::FieldRef { row: field, .. } => {
+                            fields.remove(field);
+                        }
+                        Binding::Compute { .. } => return PlanSet::new(),
+                        _ => {}
+                    }
+                }
+                let lookups = event.lookups.iter().flat_map(|l| l.parameters.values());
+                for argument in event.arguments.values().chain(lookups) {
+                    match argument {
+                        EventArgument::Column { field }
+                        | EventArgument::GuestRow {
+                            collection: field, ..
+                        } => {
+                            fields.remove(field);
+                        }
+                        // A function can read each column of the row.
+                        EventArgument::Compute { .. } => return PlanSet::new(),
+                        EventArgument::Handle { .. }
+                        | EventArgument::Constant { .. }
+                        | EventArgument::Payload { .. } => {}
+                    }
+                }
+            }
+        }
+    }
+    fields
+}
+
 /// Validate support separately from the projection. These rows may satisfy
 /// captured references but must never extend a parent scan or handler image.
 pub(super) fn restore_support(
@@ -1210,6 +1306,7 @@ pub(super) fn restore_delta(
     }
     for (&(id, window), rows) in image {
         let types = columns(plan, id)?;
+        let captures = captures(plan, id);
         let key = (plan.views[&id].query, window);
         let prior = previous.and_then(|(_, delivered, edits)| {
             if sources.get(&key) != Some(&Some(id)) {
@@ -1267,19 +1364,21 @@ pub(super) fn restore_delta(
             for (&key, field) in &row.fields {
                 let ty = types.get(&FieldId(key)).ok_or(Refusal::InvalidInput)?;
                 // Only the server may supply a display encoding, and only for a
-                // column that a link, a title or a part shows.
+                // column that a link, a title or a part shows. A column that
+                // only parts read can be empty.
                 if let Some(Stored::Opaque(bytes)) = &field.value
-                    && plan.templates.values().filter(|t| t.view == id).any(|t| {
-                        t.holes.values().any(|h| {
-                            h.field.0 == key
-                                && matches!(
-                                    h.sink,
-                                    SinkClass::InsideLink
-                                        | SinkClass::OutsideLink
-                                        | SinkClass::Title
-                                )
-                        }) || projected::member_holes(t).any(|h| t.holes[&h].field.0 == key)
-                    })
+                    && (bytes.is_empty() && captures.contains(&FieldId(key))
+                        || plan.templates.values().filter(|t| t.view == id).any(|t| {
+                            t.holes.values().any(|h| {
+                                h.field.0 == key
+                                    && matches!(
+                                        h.sink,
+                                        SinkClass::InsideLink
+                                            | SinkClass::OutsideLink
+                                            | SinkClass::Title
+                                    )
+                            }) || projected::member_holes(t).any(|h| t.holes[&h].field.0 == key)
+                        }))
                 {
                     let [label] = field.labels.as_slice() else {
                         return Err(Refusal::InvalidInput);

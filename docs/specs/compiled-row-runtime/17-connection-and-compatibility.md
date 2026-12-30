@@ -164,6 +164,11 @@ named features.
   ([CLIENT-143](09-client-and-rendering.md)). A page that does not list it
   keeps what its own run of the handler did. A server that does not offer it
   states no such changes, and the page does the same.
+  With `drawn-parts`, a row that comes with the drawings of its sub-patterns
+  has an empty value in each column that only their inputs read. The page shows
+  the drawings and needs no value there. A column keeps its value if a template
+  shows it, if an event sends it, or if it holds a reference. A session without
+  this feature gets every value.
   The optional `lock-edits` feature allows a client to confirm declaration
   renames and retirements on a source save or preview in lock update mode.
   The client checks the offers in `welcome` before sending those decisions,

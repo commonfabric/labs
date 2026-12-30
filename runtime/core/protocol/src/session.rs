@@ -52,6 +52,10 @@ pub const PARTS: &str = "parts";
 /// the run changed in them (CLIENT-143).
 pub const TAB_LIST_CHANGES: &str = "tab-list-changes";
 
+/// A browser draws a part from the drawing of the server when the row has no
+/// value for what only the part reads.
+pub const DRAWN_PARTS: &str = "drawn-parts";
+
 /// Encodes a release with just its session route.
 pub fn release(session: u32) -> Option<Vec<u8>> {
     Routing {

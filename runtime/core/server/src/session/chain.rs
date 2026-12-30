@@ -177,6 +177,8 @@ pub struct Verified {
     pub(crate) list_reason: bool,
     pub(crate) parts: bool,
     pub(crate) tab_list_changes: bool,
+    /// Whether the browser needs no value for a column that only parts read.
+    pub(crate) drawn_parts: bool,
     /// Bytes the transport appends after the directory encodes a description.
     pub(crate) description_suffix_bytes: usize,
     pub(crate) validity: u64,
@@ -300,6 +302,7 @@ pub(crate) fn direct(
         list_reason: false,
         parts: false,
         tab_list_changes: false,
+        drawn_parts: false,
         description_suffix_bytes: 0,
         validity: 0,
         interaction: None,
@@ -498,6 +501,7 @@ pub(crate) fn verify_delegated(
         list_reason: false,
         parts: false,
         tab_list_changes: false,
+        drawn_parts: false,
         description_suffix_bytes: 0,
         validity: 0,
         interaction: None,

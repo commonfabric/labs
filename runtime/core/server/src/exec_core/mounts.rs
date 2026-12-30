@@ -166,6 +166,8 @@ pub(crate) struct Places {
     /// Browsers without `failed-parts` understand an undrawn sub-pattern
     /// only at the depth limit (XSPACE-59).
     pub names_parts: bool,
+    /// Whether the browser needs no value for a column that only parts read.
+    pub drawn_parts: bool,
     /// Windows made, and places that could not be drawn.
     made: usize,
     /// The sub-patterns that the log already names.
@@ -173,9 +175,10 @@ pub(crate) struct Places {
 }
 
 impl Places {
-    pub(crate) fn naming_parts(names_parts: bool) -> Self {
+    pub(crate) fn for_browser(names_parts: bool, drawn_parts: bool) -> Self {
         Self {
             names_parts,
+            drawn_parts,
             ..Self::default()
         }
     }
@@ -1151,8 +1154,12 @@ fn mount(
     let addresses = walk(
         source, &child, &sub, display, &image, labels, ordinal, &next?, roster, nested, &selection,
     )?;
-    if !addresses.is_empty() {
+    let drawn = source.places().drawn_parts;
+    if drawn || !addresses.is_empty() {
         views::release_parts(&mut image, &addresses);
+        if drawn {
+            views::release_captures(child.plan(), &mut image);
+        }
         let mount = &mut source.places().mounts[ordinal as usize - 1];
         mount.changes = views::diff(&Default::default(), &image).into();
     }

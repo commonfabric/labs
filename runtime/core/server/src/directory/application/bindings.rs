@@ -1515,6 +1515,9 @@ impl Subscription {
             }
         }
         views::release_parts(&mut image, &parts);
+        if browser && project && peer.verified.drawn_parts {
+            views::release_captures(plan, &mut image);
+        }
         if browser && cursor::check_loads() && !projection.narrowed {
             // The reference read must not inherit cached destination decisions.
             live.release_links(peer, plan, &mut image, dependencies);

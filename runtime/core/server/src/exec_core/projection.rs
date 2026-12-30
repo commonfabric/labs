@@ -1380,6 +1380,7 @@ impl Read<'_> {
                     self.host.publication.role_revision,
                 );
                 let draws = demand.project_children;
+                let session = self.roots.sessions.get(&self.actor.id);
                 let opens = demand.opens_parts;
                 let collect = |part_targets: Option<&binding::Snapshot<'_>>| {
                     let mut children = mounts::Windows {
@@ -1391,11 +1392,9 @@ impl Read<'_> {
                         demand,
                         worlds,
                         applied: &mut applied,
-                        places: mounts::Places::naming_parts(
-                            self.roots
-                                .sessions
-                                .get(&self.actor.id)
-                                .is_none_or(|verified| verified.failed_parts),
+                        places: mounts::Places::for_browser(
+                            session.is_none_or(|verified| verified.failed_parts),
+                            draws && session.is_some_and(|verified| verified.drawn_parts),
                         ),
                     };
                     let parts = mounts::collect(
@@ -1425,6 +1424,9 @@ impl Read<'_> {
                 None
             };
             views::release_parts(&mut result, &parts);
+            if mounts.as_ref().is_some_and(|places| places.drawn_parts) {
+                views::release_captures(plan, &mut result);
+            }
             self.release_links(
                 plan,
                 &mut result,
