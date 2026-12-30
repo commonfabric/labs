@@ -172,14 +172,14 @@ async fn run_6_a_page_follows_only_the_socket_sessions_whose_keys_it_presents() 
 }
 
 #[tokio::test]
-async fn run_26_only_the_configured_entry_can_give_a_direct_command() {
+async fn run_26_every_console_entry_gives_context() {
     let world = World::new(vec![says("ok"), says("ok")], json!({}));
     world.configure(
-        &json!({"connections":{"socket":{"viewer":{},"author":{"commands":kit_commands()}}}}),
+        &json!({"connections":{"socket":{"viewer":{},"author":{"inline_profiles":true}}}}),
     );
     let (server, address) = console(&world);
     let mut captures = Captures::default();
-    for (entry, role) in [("viewer", "context"), ("author", "direct-command")] {
+    for (entry, role) in [("viewer", "context"), ("author", "context")] {
         let mut page = Page::open(address).await;
         page.request("connect", json!({"secret":server.secret(entry)}))
             .await;

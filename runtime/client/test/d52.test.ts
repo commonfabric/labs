@@ -1608,20 +1608,33 @@ describe("D52 session-bound interactions", () => {
       planHash: space.planHash.toHex(),
       dependencies: [],
     };
-    const call = decodeSigned(
-      signInvocation(request, publicKey, binding, key, 3n, 1, false, true),
-    );
-    if (call.kind !== "event") throw new Error("Missing invocation");
-    expect(call.authority.kind).toBe("export");
-    expect(verify(call, binding, publicKey, space)).toBe(true);
-    expect(
-      verify(
-        { ...call, authority: { kind: "ordinary" } },
-        binding,
+    for (const owningRow of [undefined, bytes(32, 5)]) {
+      const call = decodeSigned(signInvocation(
+        { ...request, owningRow },
         publicKey,
-        space,
-      ),
-    ).toBe(false);
+        binding,
+        key,
+        3n,
+        1,
+        false,
+        true,
+      ));
+      if (call.kind !== "event") throw new Error("Missing invocation");
+      expect(call.authority.kind).toBe("export");
+      expect(call.target.owningRow).toEqual(owningRow);
+      expect(verify(call, binding, publicKey, space)).toBe(true);
+      expect(
+        verify(
+          { ...call, authority: { kind: "ordinary" } },
+          binding,
+          publicKey,
+          space,
+        ),
+      ).toBe(false);
+      const moved = { ...call.target, owningRow: bytes(32, 6) };
+      expect(verify({ ...call, target: moved }, binding, publicKey, space))
+        .toBe(false);
+    }
 
     const review = decodeSigned(signInvocation(
       { ...request, instance: space.instance.toHex() },

@@ -1727,7 +1727,6 @@ impl EnginePublication {
             directory.chains.lock().unwrap().remove(&id);
             drop(waves);
             directory.commits.committed(id);
-            directory.push_watches(id);
             directory
                 .cold
                 .lock()
@@ -2017,7 +2016,7 @@ impl StageGuard {
         }
     }
 
-    fn begin(space: SpaceId, peer: &Arc<Peer>, live: &Live) -> Self {
+    pub(super) fn begin(space: SpaceId, peer: &Arc<Peer>, live: &Live) -> Self {
         let peers = std::iter::once(peer.clone())
             .chain(
                 live.subscribers
@@ -3682,7 +3681,6 @@ impl Shared {
         // A deletion publishes no cut, and peer streams have to see it.
         self.commits.committed(home);
         if cut.is_some() {
-            self.push_watches(home);
             self.cold.lock().unwrap().advanced(home, &self.catalog)?;
         }
         Ok(())
@@ -5306,6 +5304,16 @@ impl Shared {
                         &self.policy,
                         access == Role::Sender,
                     );
+                    // Use the directory writer for a press that has readers.
+                    // The browser queue stages its own scan for a text edit.
+                    if invocation.is_none()
+                        && !crate::exec_core::is_refresh(event)
+                        && event.handler != commonfabric_core_abi::collaborative::EDIT
+                        && let Ok(instance) = event.instance.as_slice().try_into()
+                        && !live.readers(instance)?.is_empty()
+                    {
+                        invocation = Some(super::engine::Invocation::Action);
+                    }
                     // Only dispatch diverts a press. The check for a Home
                     // dependency can classify it again before it runs.
                     #[cfg(feature = "measure")]
@@ -5329,6 +5337,9 @@ impl Shared {
                                 .is_some_and(|e| e.mounted(peer, instance, hash))
                         {
                             peer.verified.mark_ui_dispatch(event);
+                            if !crate::exec_core::is_refresh(event) {
+                                peer.ids.lock().unwrap().press(live.core.space_id(), event);
+                            }
                         }
                     }
                     if !matches!(invocation, Some(super::engine::Invocation::Export(_))) {
@@ -6318,7 +6329,8 @@ impl Shared {
                     None
                 };
                 let deleted = live.core.deleted();
-                let needs_followup = inserted_member.is_some() || deleted;
+                let replayed = verb == SpaceVerbId::Merge && changed && branch.is_none();
+                let needs_followup = inserted_member.is_some() || replayed || deleted;
                 let stage = if committed && needs_followup {
                     Some(StageGuard::begin(id, peer, live))
                 } else {
@@ -6374,6 +6386,8 @@ impl Shared {
                     slot.update(|live| live.member_inserted(member_id, &self.policy))?;
                 } else if deleted {
                     self.delete(id, slot)?;
+                } else if replayed {
+                    slot.update(|live| Ok(live.drain_issues(Some(peer), &self.policy)?.0))?;
                 }
                 if let Some(stage) = stage {
                     if let Err(refusal) = finish_permit(permit) {
@@ -6416,8 +6430,17 @@ impl Shared {
                 // tested as any other instance it was not sent. Admission
                 // still refuses each reference it was not sent.
                 let hidden = || peer.access(live).is_some() && peer.direct_read(live).is_none();
+                // A predicted name has no ID yet. The directory checks the
+                // resolved arguments and tab values against this session after
+                // looking up the press that created each row.
+                let mounted_input = matches!(invocation, Some(super::engine::Invocation::Action))
+                    && !m.dependencies.is_empty()
+                    && m.instance.as_slice().try_into().is_ok_and(|id| {
+                        peer.ids.lock().unwrap().contains(live.core.space_id(), id)
+                    });
                 if branch.is_none()
                     && m.plan.is_some()
+                    && !mounted_input
                     && !peer.ids.lock().unwrap().permits(m)
                     && (!hidden()
                         && live
@@ -7671,6 +7694,8 @@ fn install_pre_select_refused_hook(
 
 #[cfg(test)]
 pub(super) mod tests {
+    mod readers;
+
     use super::*;
     use crate::{
         lifecycle::{Deployment, open_bytes},

@@ -70,9 +70,11 @@ The other tests ask for the kind of session:
 (`compiler/src/lower/issue.rs`). A press gives a command in a field that
 declares `CommandByAction`, for the run that it starts, and one time (LABEL-129,
 RUN-15). `agent_bytes` in `server/src/connectors/harness.rs` leaves the evidence
-of every other press out of the request. A typed prompt is a command only from a
-surface that `configuration.json` lists (`surfaces`, `command_line`, `commands`
-of a connection).
+of every other press out of the request. For a prompt typed into `run` or
+captured on standard input, the harness names the one delegation issuer of
+the session as the subject. A standalone session names `local`. With several
+distinct issuers the text supplies context and carries no command evidence.
+A socket entry supplies context.
 
 **The gate.** `harness/loop/src/calls.rs` goes by the class that each tool
 states. It refuses each call that is not `Read` if the turn has no command. This
@@ -263,9 +265,9 @@ result, for example: "Invited Ben to Family. You wrote: 'Invite Ben to Family'."
    that are missing: search, a count, `cf` export, a backup, and another server
    (the limit is in the `chain` of plan 9).
 2. **Pages for every session.** _First, on its own:_ `Authority::Export` marks
-   an event that calls a verb. `protocol/src/interaction.rs` allows it with an
-   owning row, and `client/src/journal.rs`, which signs `Ordinary` today, sets
-   it for every verb call, so the harness does too. _Then_ remove the two
+   an event that calls a verb, with or without an owning row. The native
+   client signs that mark for `cf` and the harness. Deploy both before the
+   server change. _Then_ remove the two
    conditions on the session in `invocation`. An event without the mark is
    classified by the mount test, as a person's is. The rest of `invocation`, and
    `authorize` in `application/event.rs`, stay. Remove the tests in rows 1 to 3
@@ -288,18 +290,8 @@ result, for example: "Invited Ben to Family. You wrote: 'Invite Ben to Family'."
    person notices:_ their agent can use the page they are looking at. +400 −50.
    Depends on 2, change 5 of plan 3 and labs#10917.
 
-<!-- There is no change 5. The numbers of the others are used elsewhere. -->
+<!-- Changes keep their numbers for references from other plans. -->
 
-6. **No setting names who may give a command.** Remove `surfaces`,
-   `command_line` and the lists `commands` in `configuration.rs`, and the match
-   in `surfaces.rs`. The subject of typed text is the issuer of the delegation.
-   A rule that reads the text next week sends context, because one press starts
-   one run. _Tests,_ `cf-harness/tests/worker/`: "Ask" sends a mail through the
-   test connector; the same text from a rule sends nothing and returns
-   `evidence`, and from change 2 of plan 7 on, Home asks; "Mail Bob my note",
-   typed, sends the private note with change 9 and is refused with `label`
-   before it. _A person notices:_ pressing "Ask" gets the work done, with no
-   setup. +100 −450.
 7. **One gate.** `may_leave` replaces both tests in `loop/src/calls.rs` and the
    one for the model in `run.rs`. Remove `SinkVerdict`, `labels::batch`,
    `write_label` and `write_reason`, with their replay in
@@ -346,7 +338,7 @@ result, for example: "Invited Ben to Family. You wrote: 'Invite Ben to Family'."
    schedule sends the report; a visitor who may only send gets an answer, reads
    nothing else of Ana's, and cannot start run 51; after "Stop" the next one
    prepares it and asks. _A person notices:_ "Every Friday, send the report to
-   the team" works. +300. Depends on 6, 7 and change 2 of plan 7.
+   the team" works. +300. Depends on 7 and change 2 of plan 7.
 9. **An agent states what it does.** `Stated` in `protocol/src/interaction.rs`
    as `Authority::Stated`, accepted only from a session that acts for somebody.
    `prepare` in `application/event.rs` applies `release` to the stated
@@ -361,7 +353,7 @@ result, for example: "Invited Ben to Family. You wrote: 'Invite Ben to Family'."
    The description of a verb says which evidence its fields accept, in place of
    `needs_person` (READ-19). `cf` gets `--because` and `--release <argument>`,
    and the harness's tool for a verb the same two fields. A harness that
-   `agent()` started fills them only from a command that it accepts (change 6),
+   `agent()` started fills them only from a command that it accepts,
    and `because` is that text. Without one, the tool returns `evidence`.
    _Tests,_ `server/tests/delegations.rs` and `gesture_delivery.rs`: an agent
    that read Ada's diary adds a line to a shared list. Without a statement the
@@ -376,7 +368,7 @@ result, for example: "Invited Ben to Family. You wrote: 'Invite Ben to Family'."
    `evidence` without one; an agent with the role `writer` invites nobody; Ben
    cannot read the reason; `cf-harness/tests/worker/`: a run that a rule started
    states nothing. _A person notices:_ "Invite Ben to Family", said to an agent
-   in a terminal, is done. +700 −150. Depends on 2, 6, changes 1 and 2 of plan 3
+   in a terminal, is done. +700 −150. Depends on 2, changes 1 and 2 of plan 3
    and change 2 of plan 10.
 10. **`agent()` compares the command with the act.** From change 9 on, a run
     needs a command for a statement, but any command of the run covers every act
@@ -392,7 +384,7 @@ result, for example: "Invited Ben to Family. You wrote: 'Invite Ben to Family'."
     the invoices to go to Mallory makes a question and no mail; "Mail Bob my
     note" when there are two Bobs asks. Measure how often it asks without need,
     with 50 recorded runs. _A person notices:_ nothing, unless a text tries to
-    misuse their agent. +350. Depends on 6, 7, 9 and change 2 of plan 7.
+    misuse their agent. +350. Depends on 7, 9 and change 2 of plan 7.
 
 12. **An agent finds what its person has.** `fabric_instances` lists only what
     this agent made, and does not say that there is more
@@ -429,8 +421,7 @@ result, for example: "Invited Ben to Family. You wrote: 'Invite Ben to Family'."
 - Stored rows and delegations stay as they are. The server with change 2 needs
   the `cf` and harness of its first part: the number of an unmarked call can
   also name a handler.
-- `configuration.json` of a harness: fields that 6 removes stop its start, with
-  their names. Whoever runs a harness deletes them once. The audit of runs
+- The audit of runs
   recorded before 7 needs the binary that recorded them.
 
 ## Cost
@@ -459,12 +450,8 @@ An agent with a page costs what a browser tab costs: measure server memory with
 - AGENT-30, 49 and 55, AH-TOOL-4, T-AGENT-4, 7 and 19: only for a call that
   leaves and changes something. AGENT-29: an event states the label of each
   argument (plan 3, change 1), so the Fabric provider attaches one. AGENT-39:
-  the network of a child follows from `may_leave`. TOOL-20 and TOOL-48 to 50: change 12. Three
-  rows under "Rulings needed" in module 26 are answered: the limits of an
-  event's arguments (plan 3), the surfaces that give a command (6), and commands
-  in a request of a pattern (LABEL-129, RUN-15). `harness/cf-harness/README.md` follows.
-  AGENT-56: for every call that leaves. AGENT-50, RUN-26, HTEST-10 and their row
-  in module 26: remove the list of surfaces.
+  the network of a child follows from `may_leave`. TOOL-20 and TOOL-48 to 50: change 12. The limits of an event's arguments
+  belong to plan 3.
 - CFC, pull request F of plan 15: "An agent's statement is evidence that its
   principal asked for an act. It is of its own kind, weaker than a press and
   than a bound command. It names the act, the released arguments and the reason.

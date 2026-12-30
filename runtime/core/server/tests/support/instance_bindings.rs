@@ -8876,17 +8876,22 @@ async fn a_sender_resolves_only_the_verbs_that_admit_senders() {
 
 #[tokio::test]
 async fn a_rule_sends_its_event_after_an_instance_in_a_row_changes() {
-    check_rule_over_an_instance_in_a_row(1).await;
+    check_rule_over_an_instance_in_a_row(1, false).await;
+}
+
+#[tokio::test]
+async fn a_rule_sees_a_change_in_another_instance_when_the_branch_merges() {
+    check_rule_over_an_instance_in_a_row(1, true).await;
 }
 
 #[tokio::test]
 async fn a_rule_reads_an_instance_in_a_row_as_a_creator_who_is_not_connected() {
-    check_rule_over_an_instance_in_a_row(2).await;
+    check_rule_over_an_instance_in_a_row(2, false).await;
 }
 
 /// Person 1 creates both instances. `member` makes the changes that cause the
 /// event, after the sessions of person 1 have ended.
-async fn check_rule_over_an_instance_in_a_row(member: u8) {
+async fn check_rule_over_an_instance_in_a_row(member: u8, merge: bool) {
     use commonfabric_core_client::{Client, Credentials, Journal, Read, parse_lenient};
     use serde_json::json;
     let dir = tempfile::tempdir().unwrap();
@@ -8946,10 +8951,32 @@ export const List = pattern((s:PatternState<State>)=>{
         (list, "append", piece),
         (list, "touch", json!({})),
         (task, "finish", json!({})),
-        (list, "touch", json!({})),
     ]) {
         let rows = client.read_typed(&saved, Read::default()).await.unwrap();
         assert!(!contains(&rows, "finished"), "{verb}: {rows:?}");
+        if merge && verb == "finish" {
+            let mut owner = server.connect(member).await;
+            let data = sharded_path(&dir.path().join("directory/data"), space.0);
+            let read =
+                commonfabric_core_store::binding::ParkedRead::open(data.join("space.sqlite"));
+            let at = one(read.unwrap().head().batch.to_le_bytes());
+            let fork = invoke(&mut owner, event(space, 20, SpaceVerbId::Branch, at, None)).await;
+            let Value::Bytes(id) = result(&fork).clone() else {
+                panic!("{fork:?}")
+            };
+            let branch = u64::from_le_bytes(id.as_slice().try_into().unwrap());
+            let press = unit_event(&mut owner, target, verb, 21).await;
+            let press = ClientMessage::Event(press).encode_scoped(Some(branch));
+            let reply = exchange(&mut owner, press.unwrap()).await;
+            let (reply, _) = FrameMessage::decode_batch(&reply).unwrap();
+            assert_eq!(refused(&reply.outcomes[0].kind), None);
+            let before = client.read_typed(&saved, Read::default()).await.unwrap();
+            assert!(!contains(&before, "finished"), "{before:?}");
+            let merge = event(space, 22, SpaceVerbId::Merge, one(id), None);
+            let merged = invoke(&mut owner, merge).await;
+            assert_merge(result(&merged), &[None]);
+            continue;
+        }
         let reply = client
             .call(&at(target, &[verb]), args, [n; 32], &mut |_| Ok(false))
             .await
@@ -14745,5 +14772,59 @@ export const Page = pattern((s: PatternState<State>) => ({
         lengths.push(answers);
     }
     assert_eq!(lengths[0], lengths[1]);
+    server.stop().await;
+}
+
+/// A session that reads for the first person gets the private texts of a page: a field,
+/// the hits of a search, the drawn page and a single row. If the grant has a limit that
+/// leaves them out, it gets none of them (IDENT-24).
+#[tokio::test]
+async fn the_limit_of_a_read_grant_holds_for_each_read_of_a_page() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let mut owner = server.connect(1).await;
+    let space = space_for_root(&mut owner).await;
+    let member = SpaceVerb::Grant(person(2), Role::Reader);
+    commit(&mut owner, space, 10, member).await;
+    let source = r#"
+import {handler,pattern,searchText,type Confidential,type Default,type JSX,type PatternState,type Verb,UI} from "@commonfabric/pattern-language";
+type Private<T> = Confidential<T,readonly [{type:"https://commonfabric.org/cfc/atom/User";subject:"OWNER"}]>;
+interface Note {text:Private<string>}
+type State = {title:Private<Default<string,"">>;notes:Default<Note[],[]>};
+interface Shown {title:Private<string>;notes:Note[];found:Private<string>[];write:Verb<{}>;[UI]:JSX.Element}
+const write = handler<{},State>((_,s)=>{s.title="secret title";s.notes.push({text:"secret words"});});
+export const Page = pattern((s:PatternState<State>):Shown=>({
+    write:write(s), title:s.title, notes:s.notes,
+    found:searchText(s.notes,"secret",{fields:n=>[n.text]}).map(hit=>hit.row.text),
+    [UI]:<p>{s.title}</p>
+}));
+"#
+    .replace("OWNER", &did(&id(1)));
+    let page = pattern(&mut owner, space, &source, 1).await;
+    let app = instance(&mut owner, space, &page, 2, &[]).await;
+    invoke_unit(&mut owner, app, "write", 3).await;
+
+    let view = |name: &str| page.views.active[&format!("entry#Page.{name}")];
+    let address = format!("cf://{}/{}", server.addr, did(&space.0));
+    for (limited, private) in [(false, 4), (true, 0)] {
+        let limit = limited.then(|| vec![key(2).did().clone()]);
+        let grant = super::observations::read_grant_to(2, &[10], limit);
+        for kind in [ClientKind::Row, socket::browser()] {
+            let url = format!("ws://{}/ws", server.addr);
+            let opened = socket::open_with_reader(url, 2, kind.clone(), Some(&grant)).await;
+            let mut tab = opened.0;
+            let mut replies = vec![];
+            for name in ["title", "found", "[UI]"] {
+                replies.push(open_view(&mut tab, subscription(app.0, app.1, view(name))).await);
+            }
+            lookup_address(&mut tab, address.clone()).await;
+            for id in ids(&rows(&mut tab, app, view("notes"), None).await) {
+                let row = commonfabric_core_server::describe::ROW;
+                replies.push(read(&mut tab, space, row, preview_parameters(id, None), None).await);
+            }
+            let shown = replies.iter().filter(|r| carries(r, "secret")).count();
+            assert_eq!(shown, private, "{kind:?}, limited {limited}: {replies:?}");
+        }
+    }
     server.stop().await;
 }

@@ -1612,6 +1612,9 @@ impl BrowserBindings {
                 applied: true,
                 receipt: Box::new(receipt(request, head.generation, disposition)),
             };
+            if let Some(scan) = request.scan.as_deref() {
+                result.rule_firings.push(scan.clone());
+            }
             return Ok(result);
         }
         let mut home_inputs = homes.bind(
@@ -4518,6 +4521,27 @@ impl ExecSpaceCore {
 
     pub(crate) fn mounted(&self, id: SessionId, instance: [u8; 32], hash: PlanHash) -> bool {
         self.bindings.mounted(id, instance, hash)
+    }
+
+    pub(crate) fn mounted_controllers(
+        &self,
+        id: SessionId,
+        instance: [u8; 32],
+        hash: PlanHash,
+        plan: &ExecutablePlan,
+    ) -> commonfabric_core_ir::plan::PlanKeys<ViewId> {
+        self.bindings
+            .peers
+            .get(&id)
+            .into_iter()
+            .flat_map(|peer| peer.demand.values())
+            .filter(|d| {
+                d.subscription.instance == instance
+                    && d.subscription.plan == hash
+                    && d.withdrawn.is_none()
+            })
+            .flat_map(|d| views::controllers(plan, d.subscription.view, d.remote.iter().copied()))
+            .collect()
     }
 
     /// A review binds the root template and its session controls to the

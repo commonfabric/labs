@@ -440,17 +440,36 @@ async fn a_history_fork_after_the_last_unsubscribe_keeps_the_directory_session()
 
 #[tokio::test]
 async fn signed_export_and_handler_with_the_same_number_on_one_mount() {
+    signed_calls(true).await;
+}
+
+#[tokio::test]
+async fn both_ordinary_and_explicit_calls_reach_an_unambiguous_verb() {
+    signed_calls(false).await;
+}
+
+async fn signed_calls(collide: bool) {
     use commonfabric_core_identity::sha256;
     use commonfabric_core_protocol::interaction as wire;
 
-    let (dir, hash, lock, _) = seed_export(true);
+    let (dir, hash, lock, _) = seed_export(collide);
     let (addr, stop, task) = installed::serve(dir.path()).await;
     let (mut browser, session) =
         socket::signed_view(addr, 7, hash, 1, lock.views.active["entry#Topics.[UI]"]).await;
-    for (id, authority, title) in [
-        (1, wire::Authority::Export, "Filed"),
-        (2, wire::Authority::Ordinary, "Closed"),
-    ] {
+    let close = lock.handlers.active["entry#close"];
+    let file = if collide {
+        close
+    } else {
+        lock.exports.active["verb:entry#Topics.file"]
+    };
+    let mut actions = vec![
+        (1, wire::Authority::Export, file, "Filed"),
+        (2, wire::Authority::Ordinary, close, "Closed"),
+    ];
+    if !collide {
+        actions.push((3, wire::Authority::Ordinary, file, "Filed"));
+    }
+    for (id, authority, handler, title) in actions {
         let mut signed = wire::Signed {
             request_id: id.into(),
             session_slot: session.session_slot,
@@ -466,7 +485,7 @@ async fn signed_export_and_handler_with_the_same_number_on_one_mount() {
                 action: wire::Action::Event(Box::new(wire::Event {
                     target: wire::Target {
                         instance: browser.instance,
-                        handler: lock.handlers.active["entry#close"],
+                        handler,
                         owning_row: None,
                     },
                     plan_hash: hash.0,

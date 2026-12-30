@@ -153,12 +153,15 @@ pub struct Binding {
     pub allow_skip: bool,
 }
 
-/// Metadata for the last instance on a reader. The stored inputs are
-/// independent of the caller. Authentication still checks each endpoint.
-pub(crate) struct StoredInstance {
-    instance: Instance,
-    inputs: Option<BTreeMap<InputId, Binding>>,
+/// Physical metadata of one reader snapshot. Each endpoint still checks access.
+#[derive(Default)]
+pub(crate) struct StoredInstances {
+    rows: BTreeMap<Id, Instance>,
+    inputs: Option<(Id, BTreeMap<InputId, Binding>)>,
 }
+
+/// Bounds the fixed-size rows a reader retains across visits to the same page.
+const INSTANCE_CACHE_ROWS: usize = 256;
 
 /// A transferable reference carries its home and bound inputs only.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -814,17 +817,20 @@ impl Snapshot<'_> {
     /// Returns the installed identity without evaluating any input.
     pub fn instance(&self, id: Id) -> Result<Option<Instance>> {
         let db = self.db();
-        if let Some(saved) = db.instance.borrow().as_ref()
-            && saved.instance.id == id
-        {
-            return Ok(Some(saved.instance));
+        if let Some(row) = db.instances.borrow().rows.get(&id) {
+            return Ok(Some(*row));
         }
         let row = stored_instance(db, id)?;
-        if db.reader_snapshot() {
-            db.instance.replace(row.map(|instance| StoredInstance {
-                instance,
-                inputs: None,
-            }));
+        if db.reader_snapshot()
+            && let Some(instance) = row
+        {
+            // A projection can visit the same instances again in a different
+            // order. Keep their identities together until the snapshot changes.
+            let mut saved = db.instances.borrow_mut();
+            if saved.rows.len() == INSTANCE_CACHE_ROWS {
+                saved.rows.clear();
+            }
+            saved.rows.insert(id, instance);
         }
         Ok(row)
     }
@@ -849,9 +855,8 @@ impl Snapshot<'_> {
     /// Reads the installed inputs of one instance.
     pub fn bindings(&self, id: Id) -> Result<BTreeMap<InputId, Binding>> {
         let db = self.db();
-        if let Some(saved) = db.instance.borrow().as_ref()
-            && saved.instance.id == id
-            && let Some(inputs) = &saved.inputs
+        if let Some((owner, inputs)) = &db.instances.borrow().inputs
+            && *owner == id
         {
             crate::binding::check_wanted()?;
             return Ok(inputs.clone());
@@ -868,14 +873,10 @@ impl Snapshot<'_> {
                 Ok(true)
             },
         )?;
-        // Sibling subscriptions often plan the same instance. Keep only
-        // small maps alongside the identity that the reader already holds.
-        if bindings.len() <= 32
-            && bytes <= 4096
-            && let Some(saved) = db.instance.borrow_mut().as_mut()
-            && saved.instance.id == id
-        {
-            saved.inputs = Some(bindings.clone());
+        // Sibling subscriptions often plan the same instance. Retain at
+        // most one small input map, regardless of the number of identities.
+        if bindings.len() <= 32 && bytes <= 4096 && db.instances.borrow().rows.contains_key(&id) {
+            db.instances.borrow_mut().inputs = Some((id, bindings.clone()));
         }
         Ok(bindings)
     }

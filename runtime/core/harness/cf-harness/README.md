@@ -137,13 +137,10 @@ A configuration:
 ```json
 {
   "gateways": {},
-  "surfaces": { "desktop": ["did:key:z6MkAda"] },
-  "command_line": { "surface": "desktop", "subject": "did:key:z6MkAda" },
   "connections": {
     "standard_io": { "inline_profiles": true },
     "socket": {
       "desktop": {
-        "commands": { "desktop": ["did:key:z6MkAda"] },
         "credential_owners": ["ada"],
         "export_roots": ["/var/harness/exports"]
       },
@@ -302,19 +299,19 @@ name. The harness reads these settings from the profile alone.
 
 ## Who may give a command
 
-The right to give a direct command belongs to the connection (RUN-26).
+A prompt typed into `cf-harness run` gives one command. The process that starts
+`serve --stdio` supplies captures for direct commands too. The issuer of the
+session's Fabric delegation is the person who gave the command. The harness uses
+only the providers the session opened. With no delegation it records the local
+operator. With more than one distinct issuer the text is context.
 
-- The process that started `serve --stdio` may give the commands of every
-  surface and subject of `surfaces`. `run` gives its prompt as the command of
-  the person `command_line` names, and as context where it names nobody.
-- A connection of the socket presents a secret with `connect`, and the secret
-  says which entry of `connections.socket` it has. It may give the commands that
-  entry lists. An entry that states nothing lets a connection open sessions and
-  no more. With no entry stated there is one, `default`, that states nothing.
+A socket entry supplies context. A worker accepts the person's press for the run
+it starts (RUN-15). A later rule that reads the same text supplies context. A
+capture with a different digest or one that another turn used supplies no
+authority (AGENT-50).
 
-A part whose evidence names any other surface or subject is context, and the
-turn runs. So is a part whose evidence holds the digest of other bytes, and one
-whose capture another turn used (AGENT-50).
+A connection of the socket presents a secret with `connect` to select an entry
+of `connections.socket`. With no entry stated there is one, `default`.
 
 An entry also says whose stored model credentials the connection's sessions may
 use, in `credential_owners`. With none listed they use no stored credential: a
@@ -694,12 +691,20 @@ must not share it stores with different names.
 
 `acquire_skill` needs a person's direct command in the turn. It resolves the
 default branch of the skill's repository to a commit and downloads the skill's
-directory at that commit: at most 128 files, 256 KiB each and 4 MiB together. It
-refuses the whole skill, with the paths, if the directory holds a link, a
+directory at that commit: at most 256 files, 256 KiB each and 16 MiB together.
+It refuses the whole skill, with the paths, if the directory holds a link, a
 submodule, a hidden file or a name outside `A-Z a-z 0-9 . _ -`. It also refuses
-one with a file under `scripts/` that is not text, or whose `SKILL.md` sets
-`disable-model-invocation: true` or `user-invocable: false`. The requests are
-anonymous, and GitHub limits how many one address may send in an hour.
+one with a file under `scripts/` that is not text. The requests are anonymous,
+and GitHub limits how many one address may send in an hour.
+
+A skill that sets `disable-model-invocation: true` in `SKILL.md` can be
+acquired. It stays out of `list_skills`. To use it, send a direct command
+consisting of its name after a slash, such as `/starter` or
+`/baker/skills/bread`. The skills provider allows reads only on that turn. For a
+local skill, the same command is required for an approved host script. An
+acquired skill can run scripts only inside the sandbox. The setting does not
+change which files the sandbox can read on its mounts. A missing skill returns
+`not-found`. A skill with `user-invocable: false` allows model selection alone.
 
 A skill's text is a stranger's. It reaches the model as quoted material with the
 label of its address, and it adds no tool. `run_skill_script`, which runs
