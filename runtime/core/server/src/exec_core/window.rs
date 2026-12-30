@@ -255,8 +255,8 @@ impl Window {
                 }
                 let checked = checked.as_ref().unwrap_or(&full);
                 assert_eq!(
-                    result.1.as_ref().map(|f| &f.0),
-                    checked.1.as_ref().map(|f| &f.0),
+                    result.1.as_ref().map(|f| f.0.comparison()),
+                    checked.1.as_ref().map(|f| f.0.comparison()),
                     "CF_CHECK_LOADS: refusal {:?}",
                     self.slot
                 );
@@ -472,7 +472,23 @@ pub(crate) struct ReadFailure {
     pub bound: Option<(crate::protocol::call::Limit, u64)>,
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum ReadCause<'a> {
+    Denied(commonfabric_core_kernel::Check),
+    Other(&'a commonfabric_core_exec::Refusal),
+}
+
 impl ReadFailure {
+    // The index and the full scan each assign their own label IDs. The
+    // window keeps the failed check and the bound, and shows no label.
+    fn comparison(&self) -> (ReadCause<'_>, Option<(call::Limit, u64)>) {
+        let cause = match &self.cause {
+            commonfabric_core_exec::Refusal::Denied(denied) => ReadCause::Denied(denied.check()),
+            other => ReadCause::Other(other),
+        };
+        (cause, self.bound)
+    }
+
     // Which bound was reached depends on every row given to the evaluation.
     pub(crate) fn visible(
         &self,
