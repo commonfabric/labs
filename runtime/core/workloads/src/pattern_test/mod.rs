@@ -35,7 +35,7 @@ mod setup;
 mod value;
 
 const START: i64 = 1_700_000_000_000;
-/// The budget of a query. A handler has `HANDLER_BASE_FUEL`, as on the server.
+/// The budget of a query. A handler has the server's, `HANDLER_BASE_FUEL`.
 const QUERY_FUEL: u64 = 1_048_576;
 type Result<T> = std::result::Result<T, String>;
 fn debug(e: impl Debug) -> String {

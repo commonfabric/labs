@@ -1098,6 +1098,9 @@ impl Runner<'_> {
                         else {
                             return Ok(None);
                         };
+                        if client::tab_lists::leaves_row(&plan, &run) {
+                            return Ok(None);
+                        }
                         let Ok(returned) = &run.result else {
                             return Ok(None);
                         };
