@@ -1936,7 +1936,7 @@ async fn run(
 }
 
 fn end_message(reason: End) -> Option<Vec<u8>> {
-    let mut bytes = closing(match reason {
+    closing(match reason {
         End::Released => {
             return Control::Closing {
                 reason: Closing::Restart,
@@ -1946,15 +1946,10 @@ fn end_message(reason: End) -> Option<Vec<u8>> {
         }
         End::Session(c) => c,
         End::NotRun => Closing::Restart,
-        End::Protocol => Closing::Features,
+        End::Protocol => Closing::Protocol,
         End::Refused(_) => Closing::Authority,
     })
-    .encode()?;
-    if matches!(reason, End::Protocol) {
-        // The ABI reserves wire reason 4 for protocol errors.
-        *bytes.last_mut()? = 4;
-    }
-    Some(bytes)
+    .encode()
 }
 
 fn closing(reason: Closing) -> Control {

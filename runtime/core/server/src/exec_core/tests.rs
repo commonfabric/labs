@@ -1546,12 +1546,18 @@ fn projection_reset_registers_only_surviving_browser_demand() -> HostResult<()> 
 
     // A view can be withdrawn through a different worker-local cache.
     let sub = first.sub_id;
+    let demand = &core.bindings.peers[&actor.id].demand[&sub];
+    let instance = demand.subscription.instance.as_slice().try_into().unwrap();
+    let plan = demand.subscription.plan;
+    assert!(core.mounted(actor.id, instance, plan));
     let peer = core.bindings.peers.get_mut(&actor.id).unwrap();
     peer.demand.get_mut(&sub).unwrap().withdrawn = Some(Box::new(first));
+    assert!(!core.mounted(actor.id, instance, plan));
     worlds.reset(&core);
     assert!(worlds.active.is_empty());
     let peer = core.bindings.peers.get_mut(&actor.id).unwrap();
     peer.demand.get_mut(&sub).unwrap().withdrawn = None;
+    assert!(core.mounted(actor.id, instance, plan));
     worlds.reset(&core);
     assert_eq!(worlds.active, initial);
 
@@ -1868,6 +1874,16 @@ impl Pressed {
         let assets = Arc::new(PlanAssets::load(&paths)?);
         let mut core = ExecSpaceCore::new(assets, members.to_vec(), seed);
         core.bind_deployment(&SigningKey::from_seed(&[99; 32]));
+        // No table for a text holds what this makes of the text "unfit".
+        core.guard_for_test = Some(|overlay| {
+            for (_, row) in &mut overlay.upserts {
+                for value in row.fields.values_mut() {
+                    if *value == Stored::Text(b"unfit".to_vec()) {
+                        *value = Stored::Bool(true);
+                    }
+                }
+            }
+        });
         let config = SpaceConfig {
             id: vec![1; 32],
             database: dir.path().join("db"),
@@ -2156,6 +2172,57 @@ fn a_damaged_store_answers_no_event_of_the_batch() -> HostResult<()> {
         assert!(error.is::<binding::Error>(), "{error:?}");
         assert!(pressed.read("text")?.is_empty());
     }
+    Ok(())
+}
+
+/// A press needs a label that the space does not have yet, so it runs twice. The store
+/// refuses what the first one wrote. The same label serves the later presses.
+#[test]
+fn a_press_that_is_refused_after_its_second_run_leaves_no_label_behind() -> HostResult<()> {
+    let user = |n| {
+        let person = SigningKey::from_seed(&[n; 32]).did().to_string();
+        format!(r#"{{type:"https://commonfabric.org/cfc/atom/User";subject:"{person}"}}"#)
+    };
+    let people = |last| {
+        format!(
+            "readonly[AnyOf<readonly[{},{},{}]>]",
+            user(1),
+            user(2),
+            user(last)
+        )
+    };
+    let source = r#"
+import {handler,pattern,UI,type AnyOf,type Confidential,type CurrentPrincipal,type Default,type PatternState,type PerUser} from "@commonfabric/pattern-language";
+type Own=readonly[{type:"https://commonfabric.org/cfc/atom/User";subject:CurrentPrincipal}];
+type State={mine:PerUser<Confidential<Default<string,"">,Own>>;
+ one:Confidential<Default<{name:string}[],[]>,ONE>;
+ other:Confidential<Default<{name:string}[],[]>,OTHER>};
+const spoil=handler<void,State>((_,s)=>{ if (s.one.length<1 && s.other.length<1) s.mine="unfit"; });
+const mark=handler<void,State>((_,s)=>{ if (s.one.length<1 && s.other.length<1) s.mine="mark"; });
+export const Board=pattern((s:PatternState<State>)=>({[UI]:<div><span>{s.mine}</span>
+ <button onClick={spoil(s)}>Spoil</button><button onClick={mark(s)}>Mark</button>
+ {s.one.map(l=><p>{l.name}</p>)}{s.other.map(l=><p>{l.name}</p>)}</div>}));
+"#;
+    let source = source
+        .replace("ONE", &people(3))
+        .replace("OTHER", &people(4));
+    let presses = [(1, "spoil"), (0, "mark"), (1, "mark")];
+    let pressed = Pressed::new(&source, presses, |_, _, _| Ok(()))?;
+    let answers = pressed.answers.as_ref().unwrap();
+    let tables = ReasonClass::Unsupported(Unsupported::Tables);
+    assert!(
+        matches!(&answers[0], Disposition::Refused { reason } if reason.class() == tables),
+        "{answers:?}"
+    );
+    let stored = |d: &Disposition| matches!(d, Disposition::Committed { .. });
+    assert!(answers[1..].iter().all(stored), "{answers:?}");
+    let mark = vec![Stored::Text(b"mark".to_vec()); 2];
+    assert_eq!(pressed.read("mine")?, mark);
+    // The space has the label once.
+    let labels = LabelStore::open(&pressed.store)?;
+    let classes = (0..labels.next_class(0)?).filter_map(|id| labels.class_shape(id));
+    let both = classes.filter(|label| label.confidentiality().len() == 2);
+    assert_eq!(both.count(), 1);
     Ok(())
 }
 

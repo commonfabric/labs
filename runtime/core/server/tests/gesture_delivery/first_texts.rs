@@ -52,7 +52,8 @@ async fn commits(app: &mut Harness, person: usize, name: &str, when: &str) {
     );
 }
 
-/// Two people press. Both presses are stored, and each person has a text of their own. A position in the text stores it, too.
+/// Two people press. Both presses are stored, and each person has a text of their own.
+/// A position in the text stores it, too.
 #[tokio::test]
 async fn the_first_edit_of_a_persons_own_text_stores_it() {
     let name = format!(r#"s.name = "me"; {INSERT}"#);
@@ -149,6 +150,53 @@ async fn an_open_page_shows_a_position_in_a_text_of_another_tab() {
                     "{served} {person}"
                 );
             }
+        }
+        app.shutdown().await;
+    }
+}
+
+/// The label of a typed text that also names its author is new to the space, so the
+/// server runs the event twice. The edit and the position in the same event count once.
+#[tokio::test]
+async fn a_first_edit_beside_a_new_label_is_stored_once() {
+    let typed = format!(
+        r#"const type = handler<{{ value: string }}, State>((e, s) => {{
+  s.marks.push({{ word: "w", at: s.body.range(1, 2, 0) }}); {INSERT}
+  s.signed.push({{ word: e.value }});
+}});
+export default"#
+    );
+    let page = PAGE
+        .replace("{ type Confidential", "{ type AuthoredByCurrentUser, type Confidential")
+        .replace(
+            "body: SCOPE;",
+            "body: SCOPE; signed: Default<{ word: AuthoredByCurrentUser<string> }[], []>;",
+        )
+        .replace("export default", &typed)
+        .replace(
+            "<main>",
+            r#"<main><cf-input value="" oncf-input={type(s)}/>{s.signed.map((item) => <h3>{item.word}</h3>)}"#,
+        )
+        .replace("ANSWER", "")
+        .replace("ACT", INSERT);
+    for (scope, at, reloaded) in [
+        (OWN, "2 to 3", "!abc"),
+        (r#"PerSession<Default<Text, "abc">>"#, "1 to 2", "abc"),
+    ] {
+        let plan = compile(&page.replace("SCOPE", scope));
+        let mut app = Harness::everyone_writes(plan, &[1, 2]).await;
+        let gesture = on("cf-input", "cf-input", json!({"value": "typed"}));
+        let outcome = app.fire(0, gesture).await.outcome;
+        assert!(
+            matches!(outcome, Some(Outcome::Committed { .. })),
+            "{scope}: {outcome:?}"
+        );
+        shows(&app, 0, ["!abc", "nobody", "0"], scope);
+        for (person, text) in [(0, reloaded), (1, "abc")] {
+            app.reload(person).await;
+            shows(&app, person, [text, "nobody", "0"], scope);
+            assert_eq!(texts(app.view(person), "strong"), [at], "{scope} {person}");
+            assert_eq!(texts(app.view(person), "h3"), ["typed"], "{scope} {person}");
         }
         app.shutdown().await;
     }

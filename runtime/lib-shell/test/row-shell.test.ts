@@ -1,5 +1,6 @@
 import { boundWelcome, savedDevice } from "./device.fixture.ts";
 import {
+  EVENT_WINDOW,
   type PendingEvents,
   PendingEventsStore,
 } from "../../client/src/host/pending-events.ts";
@@ -105,6 +106,9 @@ function disk() {
     write(key: string, records: Queue | undefined) {
       if (records === undefined) queues.delete(key);
       else queues.set(key, records);
+    },
+    update(key: string, change: (records?: Queue) => Queue | undefined) {
+      return this.write(key, change(this.read(key)));
     },
     getItem: (key: string) => data.get(key) ?? null,
     setItem(key: string, value: string) {
@@ -957,6 +961,24 @@ describe("Compiled-row shell", () => {
     await failed;
     expect(attempts).toHaveLength(3);
     expect(connections).toEqual([]);
+  });
+
+  it("says which socket ended when no connection is ready", async () => {
+    const { server, device, socket, listening, deliver } = await handshake();
+    const ended: unknown[] = [];
+    const pending = connectDevice(
+      server,
+      device,
+      device.principal,
+      (message, of) => {
+        ended.push(message.reason, of === socket);
+        return Promise.resolve();
+      },
+    );
+    await listening;
+    deliver({ kind: "closing", reason: "protocol" });
+    await expect(pending).rejects.toThrow("Session ended (protocol)");
+    expect(ended).toEqual(["protocol", true]);
   });
 
   it("rejects a device welcome that arrives before the challenge", async () => {
@@ -2017,6 +2039,11 @@ describe("Compiled-row shell", () => {
             label: "Action " + i,
           })),
         );
+        // The person can close the list and ask for the page again.
+        await test.original.reload();
+        expect(test.prompts).toHaveLength(2);
+        expect(test.prompts[1].actions).toEqual(test.prompts[0].actions);
+        expect(test.snapshots).toEqual([]);
         test.prompts[0].proceed();
         expect(test.original.leaving).toBe(true);
         test.prompts[0].proceed();
@@ -2024,6 +2051,27 @@ describe("Compiled-row shell", () => {
       },
     );
   }
+
+  it("stores the actions on a later reload when the storage works again", async () => {
+    const storage = disk();
+    const { write } = storage;
+    storage.write = () => {
+      throw new Error("quota");
+    };
+    const test = run(storage);
+    await test.original.boot();
+    test.submit();
+    await test.original.reload();
+    expect(test.prompts).toHaveLength(1);
+    expect(() => test.submit()).toThrow("paused");
+    storage.write = write;
+    expect(await test.original.reload()).toBe(true);
+    expect(test.prompts).toHaveLength(1);
+    expect(test.original.leaving).toBe(true);
+    expect(test.snapshots).toHaveLength(1);
+    expect(test.snapshots[0][0].map((r) => r.clientEventId))
+      .toEqual(["e1", "e2", "e3"]);
+  });
 
   it("stores the actions of a session that ended without an update, and loads the page once", async () => {
     const test = run(disk());
@@ -2039,9 +2087,218 @@ describe("Compiled-row shell", () => {
     expect(test.snapshots[0][0].map((r) => r.bytes)).toEqual(
       test.events.map(encodeMessage),
     );
-    // The session takes no more actions, so that nothing is left to store.
-    expect(await test.original.reload()).toBe(false);
+    // The page is being replaced already, with everything stored.
+    expect(await test.original.reload()).toBe(true);
     expect(test.snapshots).toHaveLength(1);
+  });
+
+  describe("forget()", () => {
+    const stored = (storage: ReturnType<typeof disk>) =>
+      [...storage.queues.values()].map((queue) =>
+        queue.map((action) => action.clientEventId)
+      );
+
+    const ids = ({ pending }: RowSession) =>
+      new Set(pending.map((action) => action.clientEventId));
+
+    it("gives up the actions of this page and of the pages before it, for good", async () => {
+      const storage = disk();
+      const test = run(storage);
+      test.submit();
+      await test.original.reload();
+      const next = test.open();
+      await next.boot();
+      next.submit({ ...test.events[0], clientEventId: "e4" }, "Later");
+      expect(await next.end({ kind: "closing", reason: "protocol" }))
+        .toBe(false);
+      expect(next.pending).toHaveLength(4);
+      expect(stored(storage)).toEqual([["e1", "e2", "e3"]]);
+      expect(next.unsaved.map((action) => action.clientEventId))
+        .toEqual(["e4"]);
+
+      let changes = 0;
+      next.watch(() => changes++);
+      await next.forget(ids(next));
+      expect(next.pending).toEqual([]);
+      expect(changes).toBe(1);
+      expect(stored(storage)).toEqual([]);
+      const { length } = test.sent;
+      next.close();
+      await test.open().boot();
+      expect(test.sent).toHaveLength(length);
+    });
+
+    it("stores what is left before either of two reloads replaces the page", async () => {
+      for (const forgetFirst of [true, false]) {
+        const storage = disk();
+        const test = run(storage);
+        await test.original.boot();
+        test.submit();
+        const reload = () => test.original.reload();
+        const forget = () => test.original.forget(new Set(["e3"]));
+        const calls = forgetFirst
+          ? [forget().then(reload), reload()]
+          : [reload(), forget().then(reload)];
+        expect(await Promise.all(calls)).toEqual([true, true]);
+        expect(stored(storage)).toEqual([["e1", "e2"]]);
+        expect(test.snapshots).toHaveLength(1);
+      }
+    });
+
+    it("does not store again what the person gives up while a reload runs", async () => {
+      const storage = disk();
+      const test = run(storage);
+      test.submit();
+      await test.original.reload();
+      const next = test.open();
+      await next.boot();
+      const removed = Promise.withResolvers<void>();
+      const { update } = storage;
+      storage.update = (key, change) =>
+        removed.promise.then(() => update.call(storage, key, change));
+      const reloading = next.reload();
+      const forgetting = next.forget(new Set(["e1", "e2"]));
+      await reloading;
+      expect(test.snapshots.at(-1)![0].map((r) => r.clientEventId))
+        .toEqual(["e3"]);
+      removed.resolve();
+      await forgetting;
+      expect(stored(storage)).toEqual([["e3"]]);
+    });
+
+    it("can reload again after the build could not be verified", async () => {
+      const storage = disk();
+      const test = run(storage, true);
+      test.submit();
+      const calls = [test.original.reload(), test.original.reload()];
+      for (const { status } of await Promise.allSettled(calls)) {
+        expect(status).toBe("rejected");
+      }
+      expect(test.original.pending).toHaveLength(3);
+      await expect(test.original.reload()).rejects.toThrow();
+      test.original.close();
+      expect(await test.original.reload()).toBe(false);
+    });
+
+    it("keeps what another page has stored under the same name", async () => {
+      const storage = disk();
+      const test = run(storage);
+      test.submit();
+      await test.original.reload();
+      const [one, other] = [test.open(), test.open()];
+      await one.boot();
+      await other.boot();
+      other.submit({ ...test.events[0], clientEventId: "e4" }, "Other");
+      await other.reload();
+      await one.forget(ids(one));
+      expect(stored(storage)).toEqual([["e4"]]);
+    });
+
+    it("keeps what another page stores during the removal", async () => {
+      const storage = disk();
+      const test = run(storage);
+      test.submit();
+      await test.original.reload();
+      const next = test.open();
+      await next.boot();
+      const [key, [first]] = [...storage.queues][0];
+      const { read, update } = storage;
+      // The other page writes as soon as this one leaves the record free.
+      const other = () => {
+        const records = storage.queues.get(key) ?? [];
+        storage.queues.set(key, [...records, {
+          ...first,
+          clientEventId: "e4",
+        }]);
+      };
+      storage.read = (name) => {
+        const records = read(name);
+        other();
+        return records;
+      };
+      storage.update = (name, change) => {
+        update.call({ ...storage, read }, name, change);
+        other();
+      };
+      await next.forget(ids(next));
+      expect(stored(storage)).toEqual([["e4"]]);
+    });
+
+    it("keeps an action that arrives while the person reads the list", async () => {
+      const storage = disk();
+      const test = run(storage);
+      test.submit();
+      await test.original.reload();
+      const next = test.open();
+      await next.boot();
+      const listed = ids(next);
+      next.submit({ ...test.events[0], clientEventId: "e4" }, "Late");
+      await next.forget(listed);
+      expect([...ids(next)]).toEqual(["e4"]);
+      expect(stored(storage)).toEqual([]);
+      await next.reload();
+      expect(stored(storage)).toEqual([["e4"]]);
+    });
+
+    it("lists no action once the connection that carried it is lost", async () => {
+      const test = run(disk());
+      await test.original.boot();
+      test.submit();
+      expect(test.original.unread).toHaveLength(3);
+      test.original.disconnected();
+      expect(test.original.unread).toEqual([]);
+      expect(test.original.pending).toHaveLength(3);
+      expect(test.commits).toEqual(["e1", "e2", "e3"]);
+    });
+
+    it("sends an action that the page held back, after the others are given up", async () => {
+      const test = run(disk());
+      const { original, commits } = test;
+      await original.boot();
+      const names = Array.from(
+        { length: EVENT_WINDOW + 1 },
+        (_, i) => "f0" + i.toString(16).padStart(2, "0"),
+      );
+      for (const clientEventId of names) {
+        original.submit({ ...test.events[0], clientEventId }, clientEventId);
+      }
+      expect(commits).toEqual(names.slice(0, EVENT_WINDOW));
+
+      const listed = original.unread.map((action) => action.clientEventId);
+      expect(listed).toEqual(names.slice(0, EVENT_WINDOW));
+      await original.forget(new Set(listed));
+      expect(commits).toHaveLength(EVENT_WINDOW);
+      await original.reload();
+      await test.open().boot();
+      expect(commits).toEqual(names);
+    });
+
+    it("does not need the storage when nothing is stored", async () => {
+      const storage = disk();
+      const test = run(storage);
+      storage.read = () => {
+        throw new Error("Blocked");
+      };
+      await test.original.boot();
+      test.submit();
+      await test.original.forget(ids(test.original));
+      expect(test.original.pending).toEqual([]);
+    });
+
+    it("keeps the actions when the storage cannot be changed", async () => {
+      const storage = disk();
+      const test = run(storage);
+      test.submit();
+      await test.original.reload();
+      const next = test.open();
+      await next.boot();
+      storage.write = () => {
+        throw new Error("Full");
+      };
+      await expect(next.forget(ids(next))).rejects.toThrow("Full");
+      expect(next.pending).toHaveLength(3);
+      expect(stored(storage)).toEqual([["e1", "e2", "e3"]]);
+    });
   });
 
   it("leaves the session intact when the verified manifest names a tampered file (CONN-20)", async () => {
