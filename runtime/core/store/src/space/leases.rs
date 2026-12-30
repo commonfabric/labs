@@ -642,6 +642,7 @@ mod tests {
                 principal: PERSON.0,
                 binding: Binding {
                     idempotent: true,
+                    response_role: None,
                     response_label: Default::default(),
                     instance: [8; 32],
                     handler: 1,
