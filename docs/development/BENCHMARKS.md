@@ -201,8 +201,9 @@ results for 90 days.
   with a deployed server. The times of a save in a page run from the click to
   the comment on that page. In the test page, one or two other people have the
   same topic open, as the name of the time says. No time of a save includes the
-  first save on a new server, which also prepares the board for writing. The
-  benchmark starts the server anew for each sample.
+  first save on a new server, which also prepares the board for writing. The time
+  with two other people also leaves out the first save after the third person
+  arrives. The benchmark starts the server anew for each sample.
 
 - The job then opens pattern pages in the web shell and presses their controls
   with `deno task bench-pages`, and `tasks/add-page-benchmarks.ts` adds the times

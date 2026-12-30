@@ -560,17 +560,15 @@ export async function browserSample(
       event = "click",
     ) => {
       stage = key;
-      const peerTab = key === "thread" ||
-          (demo.name === "topics" &&
-            ![
-              "comment",
-              "commentNext",
-              "commentThird",
-              "add",
-              "reference",
-            ].includes(key))
-        ? undefined
-        : bob;
+      const peerTab = key !== "thread" && (demo.name !== "topics" || [
+          "comment",
+          "commentNext",
+          "commentThird",
+          "add",
+          "reference",
+        ].includes(key))
+        ? bob
+        : undefined;
       await page.evaluate(arm, { ...target, event });
       if (peerTab) await peerTab.page.evaluate(arm, target);
       const before = alice.bytes();
