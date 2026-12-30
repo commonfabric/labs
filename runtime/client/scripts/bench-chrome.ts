@@ -564,9 +564,11 @@ export async function browserSample(
   const samples: Samples = {};
   const prefix = demo.key + ".";
   const pages: Page[] = [];
+  const tabs: Awaited<ReturnType<typeof viewer>>[] = [];
   const open = async (i: number) => {
     const tab = await viewer(browser, demo, url, i, net, failed.reject);
     pages.push(tab.page);
+    tabs.push(tab);
     return tab;
   };
   async function exercise() {
@@ -816,6 +818,8 @@ export async function browserSample(
           await tab.evaluate(arm, target);
           await act();
           await tab.evaluate(() => document.rowBench.paint);
+          // Leaves nothing of this step for the count of the next one.
+          await Promise.all(tabs.map((tab) => tab.quiet()));
         };
         const mode = (tab: Page, name: string) =>
           go(
@@ -827,7 +831,6 @@ export async function browserSample(
           tab.locator('cf-input[aria-label="' + name + '"] input');
         stage = "search setup";
         await mode(page, "Words");
-        await alice.quiet();
         await measure(
           "search",
           { selector: sidebar, listing: demo.matches },
