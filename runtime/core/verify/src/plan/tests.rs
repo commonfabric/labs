@@ -8388,20 +8388,21 @@ fn what_a_reader_supplies_is_compared_the_other_way_round() {
     };
     let (reader, card, kind, peer, event, signature) = plan(&["title", "more"], None);
     let reader = verify_plan(&reader).unwrap();
-    for (fields, note, gives, takes) in [
+    for (fields, note, gives, takes_card) in [
         (&["title", "more"][..], None, true, true),
         (&["title"], None, false, true),
         (&["title", "more", "date"], None, true, false),
-        // The reader does not know the note, so it cannot give one.
         (&["title"], Some(true), false, true),
-        (&["title"], Some(false), false, false),
+        (&["title"], Some(false), false, true),
+        (&["title", "more", "date"], Some(true), true, false),
     ] {
         let (other, ..) = plan(fields, note);
         let other = verify_plan(&other).unwrap();
         let accepts = |ty| reader.accepts_export(ty, &other, ty);
         assert_eq!(accepts(card), gives, "{fields:?}");
-        assert_eq!(accepts(kind), takes, "{fields:?} {note:?}");
-        let takes_card = takes || note.is_some();
+        // Only the pattern asks for a note. The reader can omit an optional one.
+        let takes_pattern = takes_card && note != Some(false);
+        assert_eq!(accepts(kind), takes_pattern, "{fields:?} {note:?}");
         assert_eq!(accepts(peer), takes_card, "{fields:?}");
         assert_eq!(accepts(signature), takes_card, "{fields:?}");
 
