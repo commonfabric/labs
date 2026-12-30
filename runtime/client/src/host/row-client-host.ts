@@ -2537,12 +2537,15 @@ export class RowClientHost {
     // parts on the next frame. A slow part never holds up its siblings.
     if (
       opening !== undefined && this.#options.core.deliverAndTick &&
-      !this.#tickQueued && !this.#closing
+      !this.#closing
     ) {
-      // Once the parts on screen have arrived, let them paint before
-      // processing replies for the observer's margin.
+      // A tick queued by the frame can sit behind replies for the next
+      // screen. Paint the visible parts now. The queued tick will see only
+      // work received after this paint.
       const visible = this.#parts.openedOnScreen(opening);
-      if (!visible && this.#queue.length) return this.#requestPaint();
+      if (!visible && (this.#tickQueued || this.#queue.length)) {
+        return this.#requestPaint();
+      }
       for (const sub of this.#subscriptions.values()) {
         if (
           sub.view.page !== undefined && sub.opened === undefined &&

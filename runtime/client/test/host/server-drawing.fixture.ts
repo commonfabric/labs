@@ -56,14 +56,16 @@ const overBudget = location.pathname === "/limit";
 const limited = location.pathname === "/retry";
 let refused: number | undefined;
 export let reopened = false;
-const margin = location.pathname === "/margin";
+const queued = location.pathname === "/queued";
+const margin = location.pathname === "/margin" || queued;
 /** The worker starts checking the page before its parts mount. */
 export let dispatchedBeforeMount = false;
 /** The number of parts that requested their first view. */
 export let opened = 0;
-let receivedPart = false;
-/** Whether the worker painted after receiving the visible part. */
-export let paintedPart = false;
+/** How many part replies the worker has received. */
+export let receivedParts = 0;
+/** How many it had received at the first paint. */
+export let firstPaintAfter: number | undefined;
 const starting = margin || location.pathname === "/starting"
   ? Promise.withResolvers<Uint8Array<ArrayBuffer>>()
   : undefined;
@@ -185,7 +187,7 @@ const transport: RowTransport = {
     if (message.kind === "subscribe") {
       if (message.page) {
         opened++;
-        if (margin && opened === 2) return true;
+        if (margin && !queued && opened === 2) return true;
         part = message.subId;
       }
       if (limited && message.page && refused === undefined) {
@@ -205,7 +207,11 @@ const transport: RowTransport = {
       }
       const first: FirstMessage = {
         kind: "first",
-        seq: limited && message.page ? 4n : message.page ? 2n : 1n,
+        seq: limited && message.page
+          ? 4n
+          : message.page
+          ? BigInt(opened + 1)
+          : 1n,
         subId: message.subId,
         requestId: message.requestId,
         positions: { space: 1n, user: 1n },
@@ -258,7 +264,12 @@ const host = new RowClientHost({
         dispatchedBeforeMount = !root.querySelector("cf-part");
         return starting.promise;
       }
-      if (part) receivedPart = true;
+      if (part) {
+        receivedParts++;
+        // The frame comes while the worker is busy with the visible part.
+        // The second reply has already joined the queue.
+        if (queued && receivedParts === 1) paint!();
+      }
       if (!part || !overBudget) return reply();
       const writer = new FrameWriter();
       writer.u8(1);
@@ -271,7 +282,7 @@ const host = new RowClientHost({
       ? () => Promise.resolve([reply(), reply(staged)])
       : undefined,
     tick() {
-      paintedPart = receivedPart;
+      firstPaintAfter ??= receivedParts;
       return reply(staged);
     },
     unsubscribe: () => reply(),

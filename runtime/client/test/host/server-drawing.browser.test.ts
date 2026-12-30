@@ -119,26 +119,41 @@ describe("the server's drawing", { ignore: unitOnly }, () => {
       });
     }));
 
-  it("paints a visible part before the reply for the next screen", () =>
-    drawing(async (page) => {
-      await openDrawing(page, "margin");
-      await page.waitForFunction(() => {
-        const f: typeof fixture = Reflect.get(globalThis, "fixture");
-        return f.opened === 2;
-      });
-      expect(
-        await page.evaluate(() => {
-          const f: typeof fixture = Reflect.get(globalThis, "fixture");
-          f.startWorker();
-          return f.dispatchedBeforeMount;
-        }),
-      ).toBe(true);
-      // The fixture withholds both the second reply and animation frames.
-      await page.waitForFunction(() =>
-        Reflect.get(globalThis, "fixture").paintedPart
-      );
-      expect((await page.evaluate(state)).reports).toEqual([]);
-    }, "<style>cf-part + cf-part { margin-top: 100vh }</style><main></main>"));
+  for (
+    const [path, reply, count] of [
+      ["margin", "while the next screen waits", 1],
+      ["queued", "ahead of a queued reply for the next screen", 2],
+    ] as const
+  ) {
+    it("paints a visible part " + reply, () =>
+      drawing(
+        async (page) => {
+          await openDrawing(page, path);
+          await page.waitForFunction(() => {
+            const f: typeof fixture = Reflect.get(globalThis, "fixture");
+            return f.opened === 2;
+          });
+          expect(
+            await page.evaluate(() => {
+              const f: typeof fixture = Reflect.get(globalThis, "fixture");
+              f.startWorker();
+              return f.dispatchedBeforeMount;
+            }),
+          ).toBe(true);
+          await page.waitForFunction((count) => {
+            const f: typeof fixture = Reflect.get(globalThis, "fixture");
+            return f.receivedParts === count && f.firstPaintAfter !== undefined;
+          }, count);
+          expect(
+            await page.evaluate(() =>
+              Reflect.get(globalThis, "fixture").firstPaintAfter
+            ),
+          ).toBe(1);
+          expect((await page.evaluate(state)).reports).toEqual([]);
+        },
+        "<style>cf-part + cf-part { margin-top: 100vh }</style><main></main>",
+      ));
+  }
 
   it("keeps a plan limit in the place that reached it", () =>
     drawing(async (page) => {
