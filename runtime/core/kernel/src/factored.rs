@@ -79,10 +79,9 @@ impl ExchangeUnit {
         }
     }
 
-    fn allows(&self, principal: &Principal<'_>) -> bool {
-        can_access(principal, &self.parts.default_ceiling)
-            || (can_access(principal, &self.parts.lower_ceiling)
-                && can_access(principal, &self.parts.release_condition))
+    fn allows(&self, admits: &impl Fn(&Label) -> bool) -> bool {
+        admits(&self.parts.default_ceiling)
+            || (admits(&self.parts.lower_ceiling) && admits(&self.parts.release_condition))
     }
 
     fn class_shape(&self) -> Self {
@@ -263,14 +262,14 @@ impl FactoredLabel {
     }
 
     pub(crate) fn allows(&self, principal: &Principal<'_>, labeled_delivery: bool) -> bool {
-        (if labeled_delivery {
-            self.plain.allows_delivery(principal)
-        } else {
-            can_access(principal, &self.plain)
-        }) && self
-            .exchange_units
-            .iter()
-            .all(|unit| unit.allows(principal))
+        let admits = |label: &Label| {
+            if labeled_delivery {
+                label.allows_delivery(principal)
+            } else {
+                can_access(principal, label)
+            }
+        };
+        admits(&self.plain) && self.exchange_units.iter().all(|unit| unit.allows(&admits))
     }
 
     pub(crate) fn has_module_policy(&self) -> bool {

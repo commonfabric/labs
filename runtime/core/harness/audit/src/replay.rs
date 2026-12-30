@@ -310,8 +310,12 @@ impl Records {
                             require(
                                 raw.stated_role == part.role
                                     && influence.role == part.role.into()
-                                    && (part.role == PromptRole::Quote
-                                        || !binding.label.0.has_caveat())
+                                    && binding
+                                        .label
+                                        .0
+                                        .fits_prompt_slot(influence.role, &profile.ceiling.0)
+                                    && (!binding.label.0.has_caveat()
+                                        || within(&binding.label, &raw.label))
                                     && [
                                         &binding.source,
                                         &influence.kernel_name,
@@ -320,7 +324,6 @@ impl Records {
                                     ]
                                     .iter()
                                     .all(|s| !s.trim().is_empty() && !s.contains(char::is_control))
-                                    && within(&binding.label, &profile.ceiling)
                                     && influence.value_digest == part.content.digest().to_bytes()
                                     && *captures.entry(id).or_insert(owner) == owner,
                                 "AUD-22: prompt binding",

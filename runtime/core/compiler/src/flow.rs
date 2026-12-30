@@ -197,7 +197,7 @@ impl<'a> Batch<'a> {
 pub(crate) struct DeclaredLabel {
     pub(crate) fixed: Option<kernel::Label>,
     pub(crate) runtime: bool,
-    /// Number of clauses, alternatives and principal bytes in the fixed part.
+    /// Number of clauses, alternatives and parameter bytes in the fixed part.
     pub(crate) work: usize,
 }
 
@@ -217,6 +217,10 @@ impl DeclaredLabel {
         for clause in &policy.confidentiality.clauses {
             work += 1;
             for atom in &clause.alternatives {
+                if let Some((kind, source)) = atom.caveat() {
+                    work += 1 + kind.len() + source.len();
+                    continue;
+                }
                 let [AtomParameter::Principal { value }] = atom.parameters.as_slice() else {
                     return Self::RUNTIME;
                 };

@@ -7,7 +7,6 @@ import {
   type AuthoredByCurrentUser,
   type AuthoredForCurrentUser,
   type Available,
-  type CfcCaveatAtom,
   type CfcExpiresAtom,
   type CfcPromptSlotBoundAtom,
   type CfcStamp,
@@ -100,7 +99,7 @@ type Risk = {
 };
 type Sheet = Confidential<AuthoredForCurrentUser<string>, readonly [Risk]>;
 export type SheetCaveat = Assert<
-  Assignable<Metadata<Sheet>["confidentiality"][0], CfcCaveatAtom>
+  Assignable<Metadata<Sheet>["confidentiality"][0], Risk>
 >;
 
 type Authored = AuthoredByCurrentUser<string>;

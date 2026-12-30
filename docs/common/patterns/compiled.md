@@ -1977,7 +1977,7 @@ standard prompt names to concept URIs. A different kind needs a full URI.
 
 Put the acting person's `User` clause and `Risk` in separate positions of
 the same tuple for a personal field. Use
-`PerSpace<Confidential<AuthoredForCurrentUser<string>, readonly [Risk]>>`
+`PerSpace<Confidential<AuthoredForCurrentUser<WriteAuthorizedBy<string, typeof publish>>, readonly [Risk]>>`
 for text supplied for the room. The latter accepts a person or a delegate.
 A reader can still require direct authorship. A caveat follows a computed
 title, and an agent quotes the title even when it works for the writer.

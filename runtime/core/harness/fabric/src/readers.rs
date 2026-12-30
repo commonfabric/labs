@@ -2,7 +2,8 @@
 //! interfaces and outcomes. The server states that label for the space
 //! itself. The provider joins it to everything it reads there.
 //!
-//! The clause also holds the kernel's `SpaceReader` fact for the person. It
+//! A caveat keeps its own clause, even on a write back to this space.
+//! Each reader clause holds the kernel's `SpaceReader` fact for the person. It
 //! names a reader who is among the clause's alternatives already, so it admits
 //! nobody else. It tells what the space governs from a value whose own label
 //! names the same people. Only the first may be written back into the space
@@ -331,7 +332,7 @@ mod tests {
         let label = governed(source.clone(), space_id(&here).unwrap(), &person);
         assert_eq!(stated(&label), source.0.confidentiality);
         assert_eq!(floor(&label, &here).unwrap(), source);
-        let ceiling = label.join(&people(&[&person.to_string()]));
+        let ceiling = label.join(&people(&[person.as_ref()]));
         assert_eq!(reads(&ceiling).unwrap(), [person]);
     }
 

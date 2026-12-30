@@ -8980,6 +8980,12 @@ fn t_lang_25_and_t_client_25_principal_labels_and_controls() {
 }
 
 #[test]
+fn a_fixed_caveat_prevents_a_flow_to_an_uncaveated_field_at_compile_time() {
+    let source = SECRET.replace("atom/User';subject:'alice'", "atom/Caveat';kind:'prompt-injection-risk-unscreened';source:'cfrow1:2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a'");
+    refused(&request(&source), "D18");
+}
+
+#[test]
 fn a_connector_and_a_standing_share_declare_the_same_caveat() {
     use commonfabric_core_ir::plan::atom_kind;
     let source = r#"

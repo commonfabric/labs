@@ -132,7 +132,7 @@ mod tests {
     #[test]
     fn caveat_identity_includes_the_source_and_the_canonical_kind() {
         let atom = Atom::caveat(PROMPT_RISK, [7; 32]).unwrap();
-        assert_eq!(mail().confidentiality[1], [atom.clone()]);
+        assert_eq!(mail().confidentiality[1], std::slice::from_ref(&atom));
         let bytes = [7; 32];
         assert_eq!(
             serde_json::to_value(&atom).unwrap(),
@@ -202,6 +202,32 @@ mod tests {
         text.confidentiality.push(vec![review]);
         assert!(!text.within_observation(&readers));
         assert!(text.within_observation(&text));
+    }
+
+    #[test]
+    fn a_labeled_delivery_checks_every_component_of_an_exchange() {
+        let hidden = vec![vec![Atom::User("ben".into())]];
+        let required = mail().confidentiality;
+        let ada = Atom::User("ada".into());
+        let facts = [ada];
+        let reader = Clearance::new(
+            &make_principal(0, &facts),
+            &[],
+            MemoPosition::default(),
+            None,
+        );
+        let delivery = reader.clone().for_labeled_delivery();
+        for (default, lower, release, expected) in [
+            (required.clone(), hidden.clone(), vec![], true),
+            (hidden.clone(), required.clone(), vec![], true),
+            (hidden.clone(), vec![], required.clone(), true),
+            (hidden.clone(), required, hidden, false),
+        ] {
+            let unit = crate::ExchangeUnit::new(default, lower, release).unwrap();
+            let label = FactoredLabel::new(Label::default(), vec![unit]).unwrap();
+            assert!(!reader.allows(&label));
+            assert_eq!(delivery.allows(&label), expected);
+        }
     }
 
     #[test]
