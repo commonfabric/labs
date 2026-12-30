@@ -34,6 +34,8 @@ import {
   sessionSocket,
 } from "../../../client/src/host/transport.ts";
 
+import { unknownOutcomeMessage } from "./refusal.ts";
+
 export { RowDisconnected, sessionSocket };
 
 /** When to send an action again after an answer that names no delay. */
@@ -278,9 +280,13 @@ export class RowSession {
     string,
     Map<number, { baseline: Bytes; positions: Positions }>
   >();
+  /** The socket of the last new session that a view moved to. */
+  #opened?: WebSocket;
   #wake?: () => void;
   #paused = false;
+  #closed = false;
   #leaving = false;
+  #replacing?: Promise<boolean>;
   #connecting = false;
   #retry?: ReturnType<typeof setTimeout>;
 
@@ -313,7 +319,23 @@ export class RowSession {
     return this.#store.actions;
   }
 
-  /** The actions without a final answer, grouped by space, oldest first. */
+  /**
+   * The waiting actions that the server may not have read on the connection
+   * that the view uses, and the later ones that depend on them.
+   */
+  get unread() {
+    return this.#store.unread;
+  }
+
+  /** The waiting actions that are lost with this page. */
+  get unsaved() {
+    return this.#store.unsaved;
+  }
+
+  /**
+   * The actions that wait for an answer in this session, grouped by space,
+   * oldest first.
+   */
   get waiting() {
     return this.#store.waiting;
   }
@@ -363,6 +385,20 @@ export class RowSession {
     return count;
   }
 
+  /**
+   * Gives up the waiting actions `ids`, also in storage, so that no later page
+   * sends them. If the server has run an action already, its effect stays.
+   */
+  async forget(ids: ReadonlySet<string>) {
+    await this.#store.forget(ids);
+    this.#changed();
+  }
+
+  /** Records that the connection of the view is lost, and its sends with it. */
+  disconnected() {
+    this.#store.disconnected();
+  }
+
   /** Whether the person discarded the action, so that no reason is shown. */
   discarded(clientEventId: string) {
     return this.#discarded.has(clientEventId);
@@ -383,7 +419,7 @@ export class RowSession {
 
   /** Registers the mounted view's settlement check while receipts are pending. */
   hasPendingReplay(wake: () => void) {
-    if (!this.pending.length) return false;
+    if (!this.waiting.length) return false;
     this.#wake = wake;
     return true;
   }
@@ -402,6 +438,7 @@ export class RowSession {
       // The saved actions wait from now on, also while there is no connection.
       this.#changed();
       await this.#peer.connect(this.#principal);
+      this.#store.nextSession();
       await this.#peer.subscribeFresh();
       await this.#resume();
     } finally {
@@ -413,10 +450,15 @@ export class RowSession {
   /**
    * Checks uncertain events against the replacement connection. Several views
    * can move to it at once. The last check covers all of them, so each result
-   * goes to every view that has asked and is not released.
+   * goes to every view that has asked and is not released. `opened` is the
+   * socket of a new session, and is left out while the session goes on.
    */
-  async reconnected(recovered?: Recovered) {
+  async reconnected(recovered?: Recovered, opened?: WebSocket) {
     if (recovered) this.#recovered.add(recovered);
+    if (opened && opened !== this.#opened) {
+      this.#opened = opened;
+      this.#store.nextSession();
+    }
     this.#connecting = true;
     try {
       await this.#resume();
@@ -443,6 +485,7 @@ export class RowSession {
       this.#report(error);
     }
     this.#paused = true;
+    this.#closed = true;
     this.#store.stopRecovery();
     clearTimeout(this.#retry);
     for (const receipt of this.#receipts.values()) {
@@ -493,7 +536,13 @@ export class RowSession {
       (bytes) => {
         const sent = this.#peer.send(bytes);
         if (typeof sent === "boolean") return sent;
-        sent.then((outcome) => this.settle(outcome), (error) => {
+        sent.then((outcome) => {
+          // No view shows the answer to an action that is sent without one.
+          if (!this.#receipts.has(outcome.clientEventId)) {
+            this.#reportUnknown(outcome);
+          }
+          return this.settle(outcome);
+        }, (error) => {
           if (error instanceof RowDisconnected) return;
           const event = decodeClientMessage(bytes);
           if (event.kind !== "event") throw error;
@@ -654,11 +703,19 @@ export class RowSession {
    * Stores the unconfirmed actions and loads the newest build in place of the
    * page, which sends them again. Freezes submissions until replacement or a
    * failed verification. `accept` gets the verified build first, and the page
-   * stays if it throws. Returns false if the session has stopped taking
-   * actions.
+   * stays if it throws. If the actions cannot be stored, the person gets their
+   * list and decides, and a later call tries to store them again. A call while
+   * another one runs, or after the page began to leave, shares its result.
+   * Returns false, and does nothing, if the session is closed.
    */
-  async reload(accept?: (build: VerifiedBuild) => void) {
-    if (this.#paused) return false;
+  reload(accept?: (build: VerifiedBuild) => void): Promise<boolean> {
+    if (this.#replacing) return this.#replacing;
+    if (this.#leaving) return Promise.resolve(true);
+    if (this.#closed) return Promise.resolve(false);
+    return this.#replacing = this.#replace(accept);
+  }
+
+  async #replace(accept?: (build: VerifiedBuild) => void) {
     this.#paused = true;
     this.#store.stopRecovery();
     clearTimeout(this.#retry);
@@ -678,9 +735,11 @@ export class RowSession {
       );
       return true;
     } catch (error) {
-      this.#paused = false;
+      this.#paused = this.#closed;
       this.#leaving = false;
       throw error;
+    } finally {
+      this.#replacing = undefined;
     }
   }
 
@@ -690,7 +749,7 @@ export class RowSession {
 
   #notify(outcome: EventOutcome, problem?: string) {
     if (outcome.kind === "busy") return;
-    if (this.#wake && !this.pending.length) {
+    if (this.#wake && !this.waiting.length) {
       const wake = this.#wake;
       this.#wake = undefined;
       wake();
@@ -701,6 +760,12 @@ export class RowSession {
       receipt?.reject(error);
       this.#report(error);
     } else receipt?.resolve(outcome);
+  }
+
+  #reportUnknown(outcome: EventOutcome) {
+    if (outcome.kind === "unknown") {
+      this.#report(new Error(unknownOutcomeMessage));
+    }
   }
 
   #report(error: unknown) {
@@ -717,6 +782,11 @@ export class RowSession {
         try {
           this.#notify(outcome, problem);
           this.#changed();
+          // Only the view that made the action says this itself.
+          const { clientEventId } = outcome;
+          if (
+            !this.#recovered.size || this.#store.restored(clientEventId)
+          ) this.#reportUnknown(outcome);
         } finally {
           for (const recovered of this.#recovered) recovered(outcome, problem);
         }

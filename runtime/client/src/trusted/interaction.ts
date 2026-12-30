@@ -954,6 +954,8 @@ export type Failure =
   & (
     | { reason: "expired-burst"; burstId: Bytes }
     | { reason: "stale-render" }
+    /** A reason that this client does not know, without data of its own. */
+    | { reason: "unknown" }
     | {
       reason: "budget";
       bound: "batch-pair";
@@ -974,7 +976,7 @@ export function encodeFailure(f: Failure) {
   } else if (f.reason === "expired-burst") {
     w.u8(1);
     w.bytes(fixed(f.burstId, 16));
-  } else w.u8(2);
+  } else w.u8(f.reason === "unknown" ? 255 : 2);
   return w.finishMessage([], f.session);
 }
 export function decodeFailure(bytes: Bytes): Failure {
@@ -984,12 +986,12 @@ export function decodeFailure(bytes: Bytes): Failure {
   const f = { seq: r.u64(), requestId: r.u32(), clientEventId: r.blob() };
   check(f.seq > 0n);
   const tag = r.u8();
-  check(tag >= 1 && tag <= 3 && f.clientEventId.length >= 16);
+  check(tag >= 1 && f.clientEventId.length >= 16);
   const result: Failure = tag === 3
     ? { ...f, reason: "budget", bound: "batch-pair", value: r.u64() }
     : tag === 1
     ? { ...f, reason: "expired-burst", burstId: r.bytes(16) }
-    : { ...f, reason: "stale-render" };
+    : { ...f, reason: tag === 2 ? "stale-render" : "unknown" };
   return { ...result, ...r.endMessage((tag) => check(tag !== 6)) };
 }
 

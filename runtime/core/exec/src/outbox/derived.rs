@@ -77,9 +77,9 @@ pub struct DerivedRequestKey {
 
 impl DerivedRequestKey {
     /// Names the response that the same request stored under another sink.
-    pub fn with_sink(self, sink: SinkId, payload: &[u8]) -> Self {
+    pub fn with_sink(self, sink: SinkId, key: &[u8], payload: &[u8]) -> Self {
         Self {
-            digest: request_digest(sink, &[], payload),
+            digest: request_digest(sink, key, payload),
             ..self
         }
     }
@@ -490,6 +490,19 @@ impl DerivedRequests {
         now_ms: u64,
     ) {
         let digest = request_digest(self.binding.sink_id, &self.binding.parameters, &payload);
+        self.demand_answer(demand, asking, (class, digest), payload, now_ms);
+    }
+
+    /// As [`Self::demand`], with a digest that can also cover a key that the
+    /// destination does not get.
+    pub fn demand_answer(
+        &mut self,
+        demand: Demand,
+        asking: Asking,
+        (class, digest): (LabelClassId, [u8; 32]),
+        payload: Vec<u8>,
+        now_ms: u64,
+    ) {
         let fuel = request_fuel(&payload);
         self.track(
             demand,
@@ -790,6 +803,8 @@ impl DerivedRequests {
                         site: key.call_site,
                         ordinal,
                         payload_bytes: input.payload.clone(),
+                        // The row's key has the digest, which covers it.
+                        replay_key: Vec::new(),
                         request_label: input.class,
                         expires_at_ms: binding.expires_at_ms,
                         response_target: EventTarget {

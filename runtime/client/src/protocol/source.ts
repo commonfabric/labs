@@ -269,7 +269,10 @@ export function writeSaveResult(
 /** Requires a settled installation after a successful compile. */
 function readInstall(r: FrameReader, requestId: number) {
   const outcome = readResponse(r);
-  if (outcome.kind === "busy" || outcome.kind === "rejected") {
+  if (
+    outcome.kind === "busy" || outcome.kind === "rejected" ||
+    outcome.kind === "unknown"
+  ) {
     throw new TypeError("Missing installation receipt");
   }
   if (outcome.requestId !== requestId) {

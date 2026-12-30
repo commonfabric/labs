@@ -614,6 +614,17 @@ board with no activity returns an empty array. An optional field can be
 absent. A list of keyed rows is unavailable when its provider is on another
 server. Export a single array value for a reader there.
 
+A page can store rows of the type that its cards return, as `Line` in
+`InstanceRef<{ texts: Line[] }>` beside `lines: Line[]`. The page then reads the
+fields of each returned line, whether the card returns its list whole, sorted,
+filtered or cut. A handler of the page can change such a line if it is in a list
+of the page, which the page gave to the card. It cannot change a line that only
+the card stores. Call a verb of the card for that. A `map` can copy a line
+field for field. If it changes a value or renames a field, the result cannot
+stand for the stored line. The compiler refuses a mismatch it can see. A
+mismatch found when the page reads the result makes that result unavailable.
+Give changed records their own type, as in `{ texts: { text: string }[] }`.
+
 Match record fields by name. A provider can export more fields than the reader
 uses in a record, also inside a list, an optional value, a value that can be
 `null` or the values of a map. It can add a field later without a change to its
@@ -1718,18 +1729,30 @@ export default pattern((s: PatternState<State>) => {
 });
 ```
 
-- Adding a review sends one request. Rows with equal prompts share one
-  request and its answer if the same people can read them.
+- Adding a review sends one request. Rows with equal prompts, and equal keys if
+  you pass one, share one request and its answer if the same people can read
+  them.
 - Editing the text sends a new request. The third argument of `once` lets the
   new answer replace the stored topic. Without it, only the first answer is
   stored. An answer to the old text that arrives later is not stored.
-- A failed request is sent again only when the text changes, when the time in
-  `freshness_interval_ms` has passed if you set it, or after the server has
-  removed the stored answer. Store `answer.error` in the same way to show it.
-  The error is `Timeout` if the service did not answer in time. It is `Expired`
-  if the server did not send the request in time, for example because many others
-  waited in front of it, or if an update of the pattern replaced the request
-  before its answer was stored.
+- A failed request is sent again only when the text or its `key` changes, when
+  the time in `freshness_interval_ms` has passed if you set it, or after the
+  server has removed the stored answer. Store `answer.error` in the same way to
+  show it. The error is `Timeout` if the service did not answer in time. It is
+  `Expired` if the server did not send the request in time, for example because
+  many others waited in front of it, or if an update of the pattern replaced the
+  request before its answer was stored.
+- To ask again with the same text, pass a `key` and change it:
+  `generateText({ prompt: review.text, key: { of: review, attempt:
+  review.attempt } })`, where the handler of a "Try again" button adds one to
+  `review.attempt`. Only that review asks again. Without the row in the key, two
+  reviews with the same text and the same attempt share one answer. Always use a
+  value that the key did not have before: with an earlier key, the call shows
+  the answer that was stored for it and asks nobody. Pass the attempt also in the
+  third argument of `once`, as `` `${review.attempt} ${review.text}` ``, so that
+  the new answer is stored. The key can be a text, a number, a boolean, a
+  person, a row or a record of these. If the value can be missing, write what to
+  use then, as in `review.attempt ?? 0`. The model does not get the key.
 - Each call site sends at most 64 requests per second for one person, or
   `maxRequests` if you set it. The rest follow in the next seconds. The server
   can also have a limit for all requests of a person to a service. Visitors who
@@ -1837,20 +1860,23 @@ part has a `PerSession` field of its own. Pass the part the value, and pass a
 handler of the page as a `Verb` for its control.
 A part cannot store other data yet. If the page omits a `PerUser` or shared field, the part
 reads its declared default without storing it. Without a default, the place of
-the part shows "This page does not exist, or you cannot open it." and the rest of the page works.
-The same applies when a handler of the part reads or writes a field that the page
-passed, as in `<Rating stars={state.stars} />`. A part that fails for another
-reason shows the same text.
-One case still refuses the whole page: where the browser draws the parts, they
-share the limits of the page, and reaching one of these limits ends it. On a
-page that can show instances, a part whose handler writes a passed field is
-drawn, but its control changes nothing, and no message says so. A part can show
-a stored field that the page passes. Keep the field in the page, and put the
-control that writes it there too, or pass a handler of the page to the part as a
-`Verb`. The compiler gives a notice (`DATA-36`) where a page draws a part with a
-handler that uses a stored field, whether the page passes it or not, or a list
-or a `Verb` that the page passes. It gives none about a `PerSession` field that
-the page does not pass. A page can also show an
+the part shows "This page does not exist, or you cannot open it." The rest of
+the page works.
+A part that fails for another reason shows the same text. Where the browser
+draws the parts, they share the limits of the page. Reaching one of these
+limits ends the page.
+
+A page can pass a stored field to a part, as in
+`<Rating stars={state.stars} />`. When the server draws the part, its handler
+can read and write that field. Declare the same scope on both sides. A change
+to a `PerSpace` field appears for everyone who can read it. A change to a
+`PerUser` field updates the row for the person who pressed the control. The
+field's label and write rules still apply.
+
+If a part keeps a `PerSession` field, keep the writer of the stored field in
+the page and pass the handler as a `Verb`. The compiler gives a notice
+(`DATA-36`) for a handler that needs storage the part cannot use, including a
+field the part would store itself. A page can also show an
 [instance](#show-another-instances-view) of the pattern, which stores its own
 fields.
 
