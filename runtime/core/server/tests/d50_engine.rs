@@ -155,6 +155,7 @@ fn t_label_43_point_facts_keep_the_stored_class_constant() -> HostResult<()> {
                     after: Some(Role::Reader),
                     cause: Cause::Projection,
                     evidence: None,
+                    pattern: None,
                 })?;
                 records.push(serde_json::from_value(entry.clone())?);
             }

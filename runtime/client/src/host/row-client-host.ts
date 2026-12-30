@@ -1040,6 +1040,7 @@ export class RowClientHost {
               positions,
               gesturePayload(review, values, time),
               target.path,
+              target.acts,
             );
           };
           const waits = () =>
@@ -1111,6 +1112,7 @@ export class RowClientHost {
             positions,
             proof.payload,
             target.path,
+            target.acts,
           )
           : encodeSignedGestureEvidence(proof);
         submitted = true;

@@ -921,11 +921,15 @@ impl<'a> Sequencer<'a> {
                 prepared.space_record = prepared.plane_records.pop();
             }
         }
-        if settlement.is_some() && prepared.events[0].0.outcome.applied() {
+        let membership = prepared
+            .plane_records
+            .iter()
+            .any(|p| matches!(p, PlaneRecord::Membership { .. }));
+        if (settlement.is_some() || membership) && prepared.events[0].0.outcome.applied() {
             prepared.positions.space_position = next_version(&self.state.durable, 0)? as u64;
         }
         if let BatchMode::Replay(record, _) = mode
-            && settlement.is_some()
+            && (settlement.is_some() || membership)
         {
             let mut positions = prepared.positions.partition_positions.clone();
             positions.insert(0, prepared.positions.space_position);

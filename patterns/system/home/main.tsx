@@ -23,7 +23,12 @@ import {
   questionTitle,
   withdraw,
 } from "./asks.tsx";
-import { forgetPiece, savePiece, selectPiece } from "./saved-pieces.ts";
+import {
+  forgetPiece,
+  savePiece,
+  selectPiece,
+  setResources,
+} from "./saved-pieces.ts";
 import {
   agentRuns,
   InboxNotice,
@@ -80,6 +85,7 @@ import {
   blockSender,
   dismissOffer,
   listedOffers,
+  type Offer,
   offer,
   pruneOffers,
   unblockSender,
@@ -89,10 +95,11 @@ interface HomeInput extends DirectoryInput, Questions {}
 
 /** The owner sees the manager. Other viewers receive only an unavailable message. */
 export const Home = pattern((state: PatternState<HomeInput>, { viewer }) => {
+  const isOwner = viewer === state.owner;
   const dismissOne = dismiss(state);
   const dismissAll = dismissAsker(state);
   const pending = state.questions.filter((row) =>
-    viewer === state.owner && pendingQuestion(row, state.withdrawals)
+    pendingQuestion(row, state.withdrawals)
   );
   const newest = pending.slice(-20).toReversed();
   const choose = selectTab(state);
@@ -108,7 +115,7 @@ export const Home = pattern((state: PatternState<HomeInput>, { viewer }) => {
   const status = filterMembership(state);
   const kind = filterKind(state);
   const selectForSharing = selectPiece(state);
-  const selected = viewer === state.owner
+  const selected = isOwner
     ? state.selectedPiece ?? state.savedPieces.at(0)
     : undefined;
   const forget = forgetPiece(state);
@@ -129,31 +136,33 @@ export const Home = pattern((state: PatternState<HomeInput>, { viewer }) => {
     { id: "deleted", label: "Deleted" },
     { id: "other", label: "Other states" },
   ];
-  const listed = new Set(
-    listedOffers(state.offers, state.choices, state.blocked),
-  );
-  const activeOffers = state.offers.filter((row) =>
-    viewer === state.owner && listed.has(row)
-  );
+  // Only the owner may read the rows of a private list, so every output asks
+  // who reads before it reads one.
+  const listed = isOwner
+    ? new Set(listedOffers(state.offers, state.choices, state.blocked))
+    : new Set<Offer>();
+  const activeOffers = isOwner
+    ? state.offers.filter((row) => listed.has(row))
+    : [];
   const chosen = state.defaultProfile !== undefined &&
       !state.defaultProfile.retired &&
       state.profiles.includes(state.defaultProfile)
     ? state.defaultProfile
     : state.profiles.find((row) => !row.retired);
   return {
-    [TITLE]: viewer === state.owner ? homeTitle(pending) : undefined,
+    [TITLE]: isOwner ? homeTitle(pending) : undefined,
     ask: ask(state),
     withdraw: withdraw(state),
     pruneQuestions: pruneQuestions(state),
-    asks: questionsView(pending),
-    profile: viewer === state.owner ? chosen?.target : undefined,
+    asks: isOwner ? questionsView(pending) : [],
+    resources: isOwner ? state.resources : undefined,
+    setResources: setResources(state),
+    profile: isOwner ? chosen?.target : undefined,
     profileNames: profileNames(
-      state.profiles.filter((entry) =>
-        viewer === state.owner && !entry.retired
-      ),
+      state.profiles.filter((entry) => isOwner && !entry.retired),
       chosen,
     ),
-    profiles: state.profiles.filter(() => viewer === state.owner).map((
+    profiles: state.profiles.filter(() => isOwner).map((
       row,
     ) => ({
       target: row.target,
@@ -168,51 +177,55 @@ export const Home = pattern((state: PatternState<HomeInput>, { viewer }) => {
     addProfile: registerProfile,
     chooseProfile: selectProfile,
     setRetired: retire,
-    personas: state.personas.filter(() => viewer === state.owner).map((
-      row,
-    ) => ({
-      principal: row.principal,
-      control: row.control,
-      readsFor: row.readsFor,
-      profileAddress: row.profileAddress,
-      label: row.label,
-    })),
+    personas: isOwner
+      ? state.personas.map((row) => ({
+        principal: row.principal,
+        control: row.control,
+        readsFor: row.readsFor,
+        profileAddress: row.profileAddress,
+        label: row.label,
+      }))
+      : [],
     recordPersona: recordPersona(state),
     updatePersonaReadsFor: updatePersonaReadsFor(state),
     removePersona: removePersona(state),
-    spaces: state.spaces.filter((row) =>
-      viewer === state.owner && row.membershipId !== ""
-    ).map((row) => ({
-      did: row.did,
-      membershipId: row.membershipId,
-      name: row.name,
-      role: row.role,
-    })),
+    spaces: isOwner
+      ? state.spaces.filter((row) => row.membershipId !== "").map((row) => ({
+        did: row.did,
+        membershipId: row.membershipId,
+        name: row.name,
+        role: row.role,
+      }))
+      : [],
     announceAgent: announceAgent(state),
     // Keep the private view and its relation together across a server rollback.
-    agentNotices: state.agentNotices.map(
-      (r) => ({ queue: r.queue, requestId: r.requestId, space: r.space }),
-    ),
+    agentNotices: isOwner
+      ? state.agentNotices.map(
+        (r) => ({ queue: r.queue, requestId: r.requestId, space: r.space }),
+      )
+      : [],
     // Ended requests stay here until their requester removes them.
-    agentRuns: agentRuns(state.runs),
+    agentRuns: isOwner ? agentRuns(state.runs) : [],
     startSpaceAct: startSpaceAct(state),
     acknowledgeSpaceAct: acknowledgeSpaceAct(state),
-    pendingSpaceActs: state.spaceActs.filter((row) =>
-      viewer === state.owner && !row.complete
-    ).map((row) => ({ runId: row.runId, proposal: row.proposal })),
-    spaceActReceipts: state.receipts.filter(() => viewer === state.owner)
-      .map((row) => ({ runId: row.runId, step: row.step })),
-    pendingRuns: state.protocolRuns.filter((row) =>
-      viewer === state.owner && !row.complete
-    ).map((row) => ({
-      run: row,
-      kind: row.kind,
-      did: row.did,
-      instance: row.instance,
-      invitationId: row.invitationId,
-      membershipId: row.membershipId,
-      needsSecret: row.needsSecret,
-    })),
+    pendingSpaceActs: isOwner
+      ? state.spaceActs.filter((row) => !row.complete)
+        .map((row) => ({ runId: row.runId, proposal: row.proposal }))
+      : [],
+    spaceActReceipts: isOwner
+      ? state.receipts.map((row) => ({ runId: row.runId, step: row.step }))
+      : [],
+    pendingRuns: isOwner
+      ? state.protocolRuns.filter((row) => !row.complete).map((row) => ({
+        run: row,
+        kind: row.kind,
+        did: row.did,
+        instance: row.instance,
+        invitationId: row.invitationId,
+        membershipId: row.membershipId,
+        needsSecret: row.needsSecret,
+      }))
+      : [],
     activeOffers: activeOffers.map((row) => ({
       delivery: row,
       did: row.did,
@@ -224,9 +237,9 @@ export const Home = pattern((state: PatternState<HomeInput>, { viewer }) => {
       note: row.note,
       title: row.title,
     })),
-    blockedSenders: state.blocked.filter(() => viewer === state.owner).map((
-      row,
-    ) => ({ who: row.who })),
+    blockedSenders: isOwner
+      ? state.blocked.map((row) => ({ who: row.who }))
+      : [],
     acceptOffer: acceptOffer(state),
     dismissOffer: dismissOffer(state),
     blockSender: blockSender(state),
@@ -245,7 +258,7 @@ export const Home = pattern((state: PatternState<HomeInput>, { viewer }) => {
     adoptSpace: adoptSpace(state),
     // A list view opens only in the selected branch. Keep private counts
     // and searches there so the visitor's root query reads only the owner.
-    [UI]: viewer === state.owner
+    [UI]: isOwner
       ? (
         <div style="font-family:system-ui,sans-serif;color:#172f35;line-height:1.5;padding:12px">
           <section style="--home-accent:#17574f;--home-line:#dae6e4;--home-ink:#173f3b;max-width:900px;margin:0 auto 24px;background-color:white;color:var(--home-ink);border:1px solid var(--home-line);border-radius:18px;box-shadow:0 8px 32px #15393814;overflow-wrap:anywhere">

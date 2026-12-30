@@ -1,6 +1,8 @@
 import { parseDid } from "@commonfabric/identity/peer";
 import { takeActivation } from "@commonfabric/ui-handles";
 
+import { accessActs } from "./access.ts";
+import type { Act } from "../trusted/interaction.ts";
 import { eventPlace } from "./place.ts";
 import {
   ownsActivationPath,
@@ -357,6 +359,9 @@ export interface ReviewTarget {
 
   /** Key of the owning row. The server's answer can replace one made here. */
   readonly owningRow: string | undefined;
+
+  /** Membership changes drawn by this control. */
+  readonly acts?: Act[];
 
   /** What the page showed for each hole when it made this target. */
   disclosed: Record<string, string>;
@@ -1018,6 +1023,9 @@ export class Renderer {
         hole,
         targets.map(({ path, name, sink, component, shape }) => {
           const node = atPath(fragment, path);
+          if ((node as DomElement).localName === "cf-access") {
+            Reflect.set(node, "accessHere", this.#options.guestSpace?.(subId));
+          }
           const { write, dispose, refused }: ReturnType<typeof makeWriter> =
             (sink.kind === "InsideLink" || sink.kind === "OutsideLink") &&
               name === "href"
@@ -1189,6 +1197,18 @@ export class Renderer {
           get owningRow() {
             return owner?.item?.key.toString() ?? mounted.path.at(-1)?.row;
           },
+          acts: typeof Element !== "undefined" && element instanceof Element
+            ? accessActs(
+              element,
+              new Set(
+                review.discloses.flatMap((id) =>
+                  (holes.get(id) ?? []).flatMap(({ node }) =>
+                    node instanceof Element ? [node] : []
+                  )
+                ),
+              ),
+            )
+            : [],
           disclosed,
           view,
           columns,

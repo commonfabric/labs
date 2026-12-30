@@ -682,7 +682,7 @@ describe("parity-browser", { ignore: unitOnly }, () => {
           await alice.click("Send");
           expect(await alice.page.getByRole("dialog").count()).toBe(0);
           const message = async (page: Page, author: string) => {
-            const article = page.locator("article");
+            const article = page.locator("cf-vscroll article");
             await article.getByText(text, exact).waitFor();
             expect(await article.locator("strong").innerText()).toBe(author);
             const preview = page.getByRole("button", {
@@ -708,16 +708,17 @@ describe("parity-browser", { ignore: unitOnly }, () => {
           const next = "Also bring a watering can.";
           await alice.commit(() => draft.fill(next));
           await alice.commit(() => draft.press("Control+Enter"));
-          await bob.page.locator("article").getByText(next, exact).waitFor();
+          await bob.page.locator("cf-vscroll article").getByText(next, exact)
+            .waitFor();
           expect(await alice.page.getByRole("dialog").count()).toBe(0);
-          expect(await bob.page.locator("article").count()).toBe(2);
+          expect(await bob.page.locator("cf-vscroll article").count()).toBe(2);
           const last = (name: string) =>
             alice.page.getByRole("button", { name, exact: true }).last();
           await alice.commit(() => last("Edit").click());
           const revision = "Also bring a hose.";
           await alice.commit(() => draft.fill(revision));
           await alice.click("Save");
-          const edited = bob.page.locator("article").last();
+          const edited = bob.page.locator("cf-vscroll article").last();
           await edited.getByText(revision, exact).waitFor();
           expect(await edited.locator("small").innerText()).toContain(
             "(edited)",
@@ -737,7 +738,7 @@ describe("parity-browser", { ignore: unitOnly }, () => {
           await drawer.waitFor({ state: "detached" });
           await alice.commit(() => last("Delete").click());
           await alice.click("Delete message and keep author name");
-          const removed = bob.page.locator("article").last();
+          const removed = bob.page.locator("cf-vscroll article").last();
           await removed.getByText("Message deleted", exact).waitFor();
           expect(await removed.locator("strong").innerText()).toBe("Member 1");
           await alice.commit(() => last("Obliterate").click());
@@ -758,7 +759,7 @@ describe("parity-browser", { ignore: unitOnly }, () => {
           await alice.click("Delete message and keep author name");
           await composer.getByText("Replying to Message deleted").waitFor();
           for (const { page } of [alice, bob]) {
-            await page.locator("article").first()
+            await page.locator("cf-vscroll article").first()
               .getByText("Message deleted", exact).waitFor();
             await page.getByText("Toggle pin · Poll · Pinned", exact).waitFor({
               state: "detached",
@@ -769,7 +770,10 @@ describe("parity-browser", { ignore: unitOnly }, () => {
           const question = "Who has the ladder?";
           await alice.commit(() => draft.fill(question));
           await alice.click("Send");
-          await bob.page.locator("article").last().getByText(question, exact)
+          await bob.page.locator("cf-vscroll article").last().getByText(
+            question,
+            exact,
+          )
             .waitFor();
           await bob.commit(() =>
             bob.page.getByRole("button", { name: "Quote", exact: true }).last()
@@ -779,14 +783,16 @@ describe("parity-browser", { ignore: unitOnly }, () => {
             bob.page.locator("footer cf-textarea textarea").fill("I do.")
           );
           await bob.click("Send");
-          const answer = alice.page.locator("article").last();
+          const answer = alice.page.locator("cf-vscroll article").last();
           await answer.getByText("I do.", exact).waitFor();
           expect(await answer.locator("strong").innerText()).toBe("Member 2");
           expect(await answer.locator("blockquote").innerText()).toBe(question);
           await alice.commit(() => last("Delete").click());
           await alice.click("Delete message and keep author name");
           for (const viewer of [alice.page, bob.page]) {
-            await viewer.locator("article").last().locator("blockquote")
+            await viewer.locator("cf-vscroll article").last().locator(
+              "blockquote",
+            )
               .getByText("Message deleted", exact).waitFor();
           }
           const note = alice.input("New shared note");
