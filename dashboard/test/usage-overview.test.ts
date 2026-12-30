@@ -166,6 +166,19 @@ describe("usagePage()", () => {
     );
   });
 
+  it("says that it knows of no router when the last one has stopped", () => {
+    const [, ...rest] = report(A, HOUR, "everything", "requests");
+    const { body } = pageOf(readOf([[String(HOUR + 30 * 60_000), ...rest]]));
+    expect(body).toContain("No router is known to run.");
+    expect(body).toContain("No router says.");
+    const running = pageOf(readOf([
+      settingsLine(A, "applied", HOUR, { blocks_held: 0, blocks_until: [] }),
+      ...hourOf(A, HOUR, 3),
+    ])).body;
+    expect(running).toContain("1 router known to run.");
+    expect(running).not.toContain("No router");
+  });
+
   it("says how the AI counter and the reports stand", () => {
     const damaged: Rows = [[String(HOUR), "{}", "{"]];
     const lost = finalLines(NOW - 60_000, 2, ENDS, { loom: 1 }, {
