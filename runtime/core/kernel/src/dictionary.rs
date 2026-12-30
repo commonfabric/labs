@@ -1357,6 +1357,104 @@ mod tests {
     }
 
     #[test]
+    fn only_the_unchanged_value_answers_who_wrote_it() {
+        use crate::IntegrityAtom::{AuthoredBy, AuthoredFor, PolicyCertified};
+        let mut labels = LabelDictionary::new();
+        let alice = Atom::User("did:alice".into());
+        let clearance = Clearance::new(
+            &make_principal(0, std::slice::from_ref(&alice)),
+            &[],
+            MemoPosition::default(),
+        );
+        let public = labels.public();
+        let shape = Label {
+            integrity: vec![PolicyCertified {
+                policy_id: "checked".into(),
+                enforcer: None,
+            }],
+            ..readers(&[alice])
+        };
+        let expected = labels.intern(shape.clone()).unwrap();
+        for (writer, direct) in [
+            (
+                AuthoredBy {
+                    sender: "did:alice".into(),
+                    message_id: None,
+                },
+                true,
+            ),
+            (
+                AuthoredFor {
+                    principal: "did:alice".into(),
+                    delegate: "did:agent".into(),
+                },
+                false,
+            ),
+        ] {
+            let mut value = shape.clone();
+            value.integrity.push(writer);
+            let value = labels.intern(value).unwrap();
+            let mut inputs = Observed::default();
+            labels.depend(&mut inputs, &value).unwrap();
+            let passed = labels.passed_on(&[&value], LedBy::Data(&inputs)).unwrap();
+            let computed = labels.computed(&inputs);
+            assert_eq!(computed, expected);
+            assert_eq!(labels.without_authorship(&passed), Ok(expected.clone()));
+            assert_eq!(labels.without_authorship(&computed), Ok(expected.clone()));
+
+            let mut subject = |value: &TimedLabel, claim| {
+                labels
+                    .principal_of(&clearance, [value], &public, claim)
+                    .unwrap()
+                    .0
+            };
+            assert_eq!(
+                subject(&passed, PrincipalClaim::AuthoredFor).as_deref(),
+                Some("did:alice")
+            );
+            assert_eq!(
+                subject(&passed, PrincipalClaim::AuthoredBy).as_deref(),
+                direct.then_some("did:alice")
+            );
+            assert_eq!(subject(&computed, PrincipalClaim::AuthoredFor), None);
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn both_a_copy_and_a_new_value_require_the_reader_and_the_live_deadline() {
+        let mut labels = LabelDictionary::new();
+        let alice = Atom::User("did:alice".into());
+        let restricted = labels
+            .intern(readers(std::slice::from_ref(&alice)))
+            .unwrap();
+        let deadline = labels.intern(expires_at(20)).unwrap();
+        let mut inputs = Observed::default();
+        labels.depend(&mut inputs, &restricted).unwrap();
+        labels.depend(&mut inputs, &deadline).unwrap();
+        let public = labels.public();
+        let passed = labels.passed_on(&[&public], LedBy::Data(&inputs)).unwrap();
+        let computed = labels.computed(&inputs);
+        let reader = |now| {
+            Clearance::new(
+                &make_principal(now, std::slice::from_ref(&alice)),
+                &[],
+                MemoPosition::default(),
+            )
+        };
+        let live = reader(20);
+        let later = reader(21);
+        let unknown = live.knowing(vec![]);
+        assert!(live.same_except_time(&later));
+        assert!(!live.same_requirements(&unknown));
+        for label in [passed, computed] {
+            assert_eq!(labels.can_access_id(&live, &label), Ok(true));
+            assert_eq!(labels.can_access_id(&unknown, &label), Ok(false));
+            assert_eq!(labels.can_access_id(&later, &label), Ok(false));
+        }
+    }
+
+    #[test]
     fn a_public_input_drops_a_certificate_only_when_computing_a_new_value() {
         let mut labels = LabelDictionary::new();
         let certified = labels
