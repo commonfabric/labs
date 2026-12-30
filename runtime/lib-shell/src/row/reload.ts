@@ -288,6 +288,14 @@ export class RowSession {
   readonly #watchers = new Set<() => void>();
   readonly #views = new Set<(outcome: EventOutcome) => void>();
   readonly #discarded = new Set<string>();
+
+  /** One promise for each view that has to subscribe on the new connection. */
+  readonly #subscribing = new Set<Promise<void>>();
+  #joining?: Promise<void>;
+  #interrupted?: PromiseWithResolvers<void>;
+  /** Receipts that also belong to views joining during the check. */
+  #answers?: Parameters<Recovered>[];
+
   readonly #generations = new Map<string, bigint>();
   readonly #rows = new Map<
     string,
@@ -325,6 +333,11 @@ export class RowSession {
         this.#notify({ kind: "rejected", clientEventId, reason });
       },
     );
+  }
+
+  /** Whether the journal is asking for the outcome of this event. */
+  awaitingOutcome(id: string): boolean {
+    return this.#store.isHeld(id);
   }
 
   /** Actions still waiting for terminal receipts, in submission order. */
@@ -463,22 +476,77 @@ export class RowSession {
   /**
    * Checks uncertain events against the replacement connection. Several views
    * can move to it at once. The last check covers all of them, so each result
-   * goes to every view that has asked and is not released. `opened` is the
-   * socket of a new session, and is left out while the session goes on.
+   * goes to every view that has asked and is not released. It waits until each
+   * view has `subscribed`, since the answer can be for any of them.
+   * `opened` identifies a new session. A gap on the same socket leaves it out.
    */
-  async reconnected(recovered?: Recovered, opened?: WebSocket) {
+  reconnected(
+    recovered?: Recovered,
+    opened?: WebSocket,
+    subscribed?: Promise<void>,
+  ) {
     if (recovered) this.#recovered.add(recovered);
     if (opened && opened !== this.#opened) {
       this.#opened = opened;
       this.#store.nextSession();
     }
+    // With no receipt to look up, the connection can be ready while the
+    // worker still loads. A view joining a check can still get its answers
+    // after the last action has left the journal.
+    if (!this.#joining && !this.pending.length) {
+      this.#store.stopRecovery();
+      return Promise.resolve();
+    }
+    if (subscribed) this.#subscribing.add(subscribed);
+    return this.#joining ??= this.#resumeViews();
+  }
+
+  async #resumeViews() {
+    // A retry from the last connection must not ask while the views open.
+    this.#store.stopRecovery();
     this.#connecting = true;
+    this.#interrupted = Promise.withResolvers<void>();
+    if (this.#paused) this.#interrupted.resolve();
+    const answers: Parameters<Recovered>[] = [];
+    this.#answers = answers;
     try {
+      do {
+        await this.#waitForViews();
+      } while (this.#subscribing.size);
+      if (this.#paused) return;
       await this.#resume();
     } finally {
-      this.#connecting = false;
+      try {
+        // A view can join after the first receipt has left the journal.
+        while (this.#subscribing.size) await this.#waitForViews();
+        for (const answer of answers) {
+          for (const recovered of this.#recovered) recovered(...answer);
+        }
+      } finally {
+        this.#answers = undefined;
+        this.#interrupted = undefined;
+        this.#joining = undefined;
+        this.#connecting = false;
+      }
     }
     this.flush();
+  }
+
+  #waitForViews() {
+    const views = Promise.all(this.#subscribing);
+    this.#subscribing.clear();
+    // A paused connection may never finish subscribing. A failed reload
+    // needs to be able to flush the same session again.
+    return this.#interrupted
+      ? Promise.race([views, this.#interrupted.promise])
+      : views;
+  }
+
+  #pause() {
+    this.#paused = true;
+    this.#store.stopRecovery();
+    this.#interrupted?.resolve();
+    clearTimeout(this.#retry);
   }
 
   /** Stops forwarding recovered results to a view that has closed. */
@@ -497,10 +565,8 @@ export class RowSession {
     } catch (error) {
       this.#report(error);
     }
-    this.#paused = true;
     this.#closed = true;
-    this.#store.stopRecovery();
-    clearTimeout(this.#retry);
+    this.#pause();
     for (const receipt of this.#receipts.values()) {
       receipt.reject(new Error("Session closed"));
     }
@@ -729,9 +795,7 @@ export class RowSession {
   }
 
   async #replace(accept?: (build: VerifiedBuild) => void) {
-    this.#paused = true;
-    this.#store.stopRecovery();
-    clearTimeout(this.#retry);
+    this.#pause();
     try {
       const build = await verifiedBuild(
         this.#deployment,
@@ -801,11 +865,18 @@ export class RowSession {
             !this.#recovered.size || this.#store.restored(clientEventId)
           ) this.#reportUnknown(outcome);
         } finally {
-          for (const recovered of this.#recovered) recovered(outcome, problem);
+          if (this.#answers) {
+            this.#answers.push([outcome, problem]);
+          } else {
+            for (const recovered of this.#recovered) {
+              recovered(outcome, problem);
+            }
+          }
         }
       },
       () => this.flush(),
       (error) => this.#report(error),
+      () => this.#subscribing.size ? this.#waitForViews() : undefined,
     );
   }
 }

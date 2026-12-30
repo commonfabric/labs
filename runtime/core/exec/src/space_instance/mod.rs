@@ -1,6 +1,8 @@
 //! The reserved space instance. The directory opens it under the space
 //! writer lock before routing any messages or evaluating stored plans.
 
+mod access;
+pub use access::{HandlerMembership, access_acts, captured_principal};
 pub mod admin;
 mod collections;
 pub use collections::{collection_defaults, initial_occurrence};
@@ -297,6 +299,7 @@ impl From<commonfabric_core_store::members::Change> for MembershipChange {
                 Cause::Redemption(id) => ChangeCause::Redemption(id),
                 Cause::Projection => ChangeCause::Projection,
             },
+            pattern: c.pattern,
             surface: c.evidence.map(|e| e.surface),
             evidence_digest: c.evidence.map(|e| e.digest),
         }

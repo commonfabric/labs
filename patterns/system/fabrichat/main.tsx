@@ -7,12 +7,12 @@ import {
   handler,
   isReady,
   isUnavailable,
+  members,
   myRole,
   once,
   pattern,
   type PatternState,
-  type Principal,
-  type RequiresOwner,
+  TITLE,
   UI,
 } from "@commonfabric/pattern-language";
 
@@ -27,16 +27,22 @@ import {
   togglePiece,
   unshare,
 } from "./catalog.tsx";
-import { groupInvitation, removeMember, revokeAccess } from "./membership.ts";
+import {
+  deleteRoom,
+  inviteMember,
+  leaveRoom,
+  pickInvitee,
+  removeAccess,
+} from "./membership.ts";
 
 import {
   bubble,
-  cancelAction,
+  cancel,
   type Card,
   type Change,
   type Chat,
   type Conversation,
-  focusThread as openThread,
+  focus,
   joinAsViewer,
   memberName,
   type Message,
@@ -56,56 +62,12 @@ import {
   viewDisplayName,
 } from "./rows.tsx";
 
-const granted = handler<
-  RequiresOwner<{ role: string; subject: Principal }>,
-  Pick<Conversation, "invitations" | "direct">
->((event, s) => {
-  const old = groupInvitation(s, event.subject);
-  if (old !== undefined) old.role = event.role;
-  else s.invitations.push({ role: event.role, subject: event.subject });
-});
-
-const revoked = handler<
-  RequiresOwner<{ role: string; subject: Principal }>,
-  Pick<Conversation, "invitations" | "members" | "current">
->((event, s) => {
-  revokeAccess(s, event.subject);
-});
-
-const left = handler<
-  void,
-  Pick<Conversation, "departed" | "members" | "current">
->((_, s, { issuer }) => {
-  removeMember(s, issuer);
-  s.departed = true;
-});
-const deleted = handler<RequiresOwner<void>, Pick<Conversation, "deleted">>(
-  (_, s) => {
-    s.deleted = true;
-  },
-);
-
 /** Expands the current session’s timeline up to one hundred messages. */
 export const earlier = handler<{ count: number }, Pick<Chat, "count">>(
   ({ count }, s) => {
     s.count = count === 30 ? 60 : count === 60 ? 90 : 100;
   },
 );
-
-const cancel = handler<
-  void,
-  Pick<Chat, "quote" | "editing" | "revision" | "pending">
->(
-  (_, s) => {
-    cancelAction(s);
-  },
-);
-const focus = handler<
-  { target: Message; close: boolean },
-  Pick<Chat, "current" | "messages" | "thread">
->(({ target, close }, s) => {
-  openThread(s, target, close);
-});
 
 /** Picks a card from the current room. */
 export const choose = handler<
@@ -215,8 +177,21 @@ export const FabriChat = pattern(
     const remove = obliterate(s);
 
     const participants = s.members.filter((p) => p.room === current);
+    const revoke = removeAccess(s);
+    const admission = {
+      act: "give",
+      subject: s.invitee ?? viewer,
+      role: "writer",
+      space: "here",
+    } as const;
+    const deletion = {
+      act: "delete",
+      members: members().length,
+      space: "here",
+    } as const;
     const join = joinAsViewer(s);
     return {
+      [TITLE]: title,
       title,
       role,
       profileName: name,
@@ -228,10 +203,6 @@ export const FabriChat = pattern(
       invitations: s.invitations.length,
       retitle: retitle(s),
       retitleThread: retitleThread(s),
-      granted: granted(s),
-      revoked: revoked(s),
-      left: left(s),
-      deleted: deleted(s),
       obliterate: remove,
       submit: post,
       attach: attach(s),
@@ -269,26 +240,70 @@ export const FabriChat = pattern(
             <h4>Conversations</h4>
             <p>{title}</p>
             <h4>Participants · {participants.length}</h4>
-            {participants.map((person) => (
-              <p>
-                ● {memberName(person)} <cf-principal value={person.actor} />
-                {owner && !direct && person.actor !== viewer && (
-                  <cf-space-act
-                    act="revoke"
-                    subject={person.actor}
-                    verb="revoked"
-                  />
-                )}
-              </p>
-            ))}
+            {participants.map((person) => {
+              const removal = {
+                act: "take",
+                subject: person.actor,
+                space: "here",
+              } as const;
+              return (
+                <p>
+                  ● {memberName(person)} <cf-principal value={person.actor} />
+                  {owner && !direct && person.actor !== viewer && (
+                    <button
+                      type="button"
+                      data-ui-pattern="FabriChat"
+                      data-ui-event-integrity="FabriChat"
+                      data-ui-action="Remove"
+                      discloses={[removal]}
+                      onClick={() => revoke({ subject: removal.subject })}
+                    >
+                      <cf-access value={removal} />
+                    </button>
+                  )}
+                </p>
+              );
+            })}
             {!unavailable && writer &&
               !participants.some((p) => p.actor === viewer) && (
               <button type="button" onClick={join}>Join participants</button>
             )}
-            {owner && !direct && <p>Manage access in Members.</p>}
+            {owner && !direct && (
+              <details>
+                <summary>Invite a writer</summary>
+                <cf-person-input
+                  placeholder="Find a person"
+                  allowAddress={false}
+                  oncf-pick-principal={pickInvitee(s)}
+                />
+                {s.invitee !== undefined && (
+                  <button
+                    type="button"
+                    data-ui-pattern="FabriChat"
+                    data-ui-event-integrity="FabriChat"
+                    data-ui-action="Invite"
+                    discloses={[admission]}
+                    onClick={inviteMember(s)}
+                  >
+                    <cf-access value={admission} />
+                  </button>
+                )}
+              </details>
+            )}
             {owner
-              ? <cf-space-act act="delete" verb="deleted" />
-              : <cf-space-act act="leave" verb="left" />}
+              ? (
+                <button
+                  type="button"
+                  data-ui-pattern="FabriChat"
+                  data-ui-event-integrity="FabriChat"
+                  data-ui-action="DeleteRoom"
+                  discloses={[deletion]}
+                  onClick={deleteRoom(s)}
+                >
+                  <cf-access value={deletion} />
+                </button>
+              )
+              : <button type="button" onClick={leaveRoom(s)}>Leave</button>}
             <h4>Shared pieces</h4>
             {cards.length === 0 && <small>No pieces shared yet.</small>}
             {cards.map((card) => (

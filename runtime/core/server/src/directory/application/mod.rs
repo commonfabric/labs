@@ -19,7 +19,7 @@ mod layout;
 mod pattern;
 pub(super) use context::Edit;
 mod event;
-pub(super) use event::calls::{Answer, Delivered, Delivery};
+pub(super) use event::calls::{Answer, Delivered, Delivery, SentCalls};
 pub(crate) mod exports;
 mod member;
 pub(crate) mod owner_readers;
@@ -207,6 +207,9 @@ pub(super) struct Worker {
     #[cfg(test)]
     pub(super) between_rule_reads: Option<Box<dyn FnOnce() + Send>>,
     pub(super) issue_deadlines: BTreeMap<u64, u64>,
+    /// What the calls of each instance read, or `None` for an instance
+    /// without calls that can read another.
+    pub(super) call_reads: BTreeMap<[u8; 32], Option<event::CallReads>>,
     /// The instance whose rules the next round starts with, because the last one
     /// ended before it.
     next_instance: Option<commonfabric_core_ir::identity::Id>,
@@ -508,6 +511,21 @@ impl Worker {
         self.changed = None;
     }
 
+    /// Keeps what `message` left in its tab, for a page that asks again.
+    fn keep_answer(
+        &self,
+        peer: &super::Peer,
+        message: &crate::protocol::EventMessage,
+        kept: &crate::exec_core::answers::Kept,
+    ) {
+        use crate::exec_core::answers::Asked;
+        if let Some(directory) = self.directory.upgrade()
+            && let Some(asked) = Asked::by(&peer.verified, peer.session.principal, message)
+        {
+            directory.answers.keep(asked, kept.clone());
+        }
+    }
+
     /// Notes the presses that began the change at `at`, for the rules of other
     /// spaces that read this one. If the server stops before it has queued the
     /// change for them, their runs get the text as background.
@@ -781,6 +799,7 @@ impl Worker {
             supplied: policy.supplied.clone(),
             writer: Default::default(),
             issue_deadlines: Default::default(),
+            call_reads: Default::default(),
             creators: Default::default(),
             failed_triggers: Default::default(),
             unmatched: Default::default(),
@@ -851,6 +870,7 @@ impl Worker {
             response_turns: Default::default(),
             supplied: self.supplied.clone(),
             writer: Default::default(),
+            call_reads: Default::default(),
             issue_deadlines: Default::default(),
             creators: Default::default(),
             failed_triggers: Default::default(),

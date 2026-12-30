@@ -1651,6 +1651,14 @@ export const Greeting = pattern((s: PatternState<State>) => ({
 }));
 ```
 
+Home also offers the owner's registered resources instance. A consumer can
+declare `resources?: Wish<InstanceRef<Resources>, "home", "resources">` where
+`Resources` names the fields it reads from the interface in
+`patterns/system/home/cards.tsx`. The owner calls `setResources({ provider })`
+on Home to register the instance and `setResources({})` to clear it. Each viewer
+gets the offer from their own Home across spaces. The wish is absent when the
+viewer has no registration.
+
 In a handler, an optional wish also reads as `undefined` if the caller may not
 read the offer. For example, an agent that may use only this space cannot read
 the person's home. So `undefined` in a handler does not prove that the person has
@@ -2615,8 +2623,24 @@ An `Access` value describes one change. Use `give` or `invite` with a
 `subject` and a `role` of `reader`, `writer`, or `owner`. Use `take` with
 a `subject`, `delete` with the number of `members`, or `link` with a `role`,
 a positive `limit` on uses and an expiration time `until` in Unix milliseconds.
-Every act names its `space`. Each act in the press has its own display. The
-display itself changes no membership. Use `cf-space-act` for a space operation.
+Every act names its `space`. Each act in the press has its own display.
+
+For a one-press change in this space, use `space: "here"`. For example, show
+`{ act: "give", subject: guest, role: "writer", space: "here" } as const`
+on the button and call `space().give(guest, "writer")` in its handler.
+This grants access immediately. The `invite` act describes an invitation
+that the person can accept later. It cannot authorize an immediate grant.
+Use `space().take(guest)` to remove the person's entry. Either call can
+name the literal `"everyone"` instead of a principal. Its role can be
+`reader` or `writer`. Use `space().delete()` with a
+display that gives the current number of entries. The owner must press a
+control that shows the exact change. The membership change and any roster
+writes in the handler commit together. A different role or person in the
+handler prevents both writes.
+
+A person with a personal membership entry can call `space().leave()` without a
+reviewed control. The call removes only that entry. Access through
+`"everyone"` continues. The last owner cannot leave.
 
 In a list, the event can also send other fields of the item that the control is
 in. An example is `onClick={() => reserve({ price: slot.price })}` on a control
@@ -2750,12 +2774,20 @@ export default pattern((state: PatternState<State>) => {
         <button data-ui-action="Order" onClick={place(state)}>
           Order bread
         </button>
-        <p>{run.pending ? "Working" : state.baked}</p>
+        <p>{run.pending ? "Working" : run.error ?? state.baked}</p>
+        <p>{run.stopClass ?? ""}</p>
       </main>
     ),
   };
 });
 ```
+
+When a run fails, use `run.stopClass` to decide what to offer. For a model
+service failure (`gateway`), offer to try again. For a limit (`limit`), ask the
+person whether to continue. The other classes are `canceled`, `configuration`
+(including an unknown profile), `refused` and `other`. The class and the
+message in `run.error` have the same readers as the result. Both are absent
+while the request waits and when it succeeds.
 
 `CommandByAction` takes the same arguments as
 [`TrustedActionWrite`](#review-a-saved-copy) and protects the field in the same

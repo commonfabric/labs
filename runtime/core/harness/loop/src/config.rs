@@ -20,13 +20,9 @@ pub struct Capture {
     pub floor: Vec<kernel::IntegrityPattern>,
 }
 
-/// The surfaces the configuration names as able to give a command authority
-/// (RUN-26).
+/// Direct commands of the current request (RUN-26).
 pub trait Surfaces: Send + Sync {
-    /// The capture that the surface `evidence` names made of a direct
-    /// command, checked with the key the configuration gives that surface.
-    /// `None` where the configuration names no such surface, or the key
-    /// does not verify what the surface sent.
+    /// Returns the capture that matches this session and this evidence.
     fn capture(&self, session: &SessionId, evidence: &PromptEvidence) -> Option<Capture>;
 }
 

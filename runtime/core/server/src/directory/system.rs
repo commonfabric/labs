@@ -187,7 +187,13 @@ pub static PROFILE_ROOT: LazyLock<Pattern> = LazyLock::new(|| {
     Pattern::compile(
         &[("main.tsx", PROFILE_SOURCE)],
         Some(content_hash(br#"["Profile"]"#)),
-        BTreeMap::new(),
+        BTreeMap::from([(
+            "handlers".into(),
+            LockEdits {
+                retire: vec!["entry#visibilityChanged".into()],
+                ..Default::default()
+            },
+        )]),
     )
 });
 pub(crate) mod defaults;

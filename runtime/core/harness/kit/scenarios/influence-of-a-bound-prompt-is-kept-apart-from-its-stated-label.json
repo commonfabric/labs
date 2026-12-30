@@ -103,7 +103,7 @@
               },
               {
                 "pointer": "/body/parts/0/raw/evidence/influence/subject",
-                "equals": "did:key:z6MkKitOwner"
+                "equals": "local"
               },
               {
                 "pointer": "/body/parts/0/raw/evidence/influence/value_digest"
