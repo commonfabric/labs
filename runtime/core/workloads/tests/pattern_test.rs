@@ -994,12 +994,13 @@ fn private_values_refuse_the_first_rows() {
 }
 
 #[test]
-fn nested_instance_arguments_check_the_contract_even_when_the_handler_ignores_them() {
+fn a_handler_takes_an_instance_that_gives_less_than_it_declares() {
     let book = r#"import {handler, pattern, type InstanceRef, type PatternState, type Default} from "@commonfabric/pattern-language";
 type Card = { title:string };
 type State = {count:Default<number,0>};
 const append = handler<{items:{piece:InstanceRef<Card>}[]}, State>((_,s)=>{s.count++;});
-export const Book = pattern((s:PatternState<State>)=>({append:append(s),count:s.count}));"#;
+const read = handler<{piece:InstanceRef<Card>}, State>(({piece},s)=>{if(piece.title==="A")s.count+=10;});
+export const Book = pattern((s:PatternState<State>)=>({append:append(s),read:read(s),count:s.count}));"#;
     let test = r#"import {test} from "@commonfabric/pattern-language/test";
 import {Book} from "./book.tsx";
 import {Note} from "./note.tsx";
@@ -1008,9 +1009,12 @@ export const nested = test("nested providers", t=>{
     const note = Note({title:"A"});
     const book = Book({});
     return [
-        ada.sends(book.append, {items:[{piece:note},{piece:book}]}).refused("not-found"),
-        ada.sends(book.append, {items:[{piece:note}]}),
-        ada.sees(book.count, 1)
+        ada.sends(book.append, {items:[{piece:note},{piece:book}]}),
+        ada.sees(book.count, 1),
+        ada.sends(book.read, {piece:note}),
+        ada.sees(book.count, 11),
+        ada.sends(book.read, {piece:book}).refused("handler"),
+        ada.sees(book.count, 11)
     ];
 });"#;
     let plan = compile_test_bundle(&CompileRequest {
@@ -1187,6 +1191,47 @@ export const loops = test("loops", t => {
 }
 
 #[test]
+fn a_handler_reads_a_mail_message_and_stores_its_parts() {
+    let main = r##"import {decode, type Default, handler, parseMail, pattern, type PatternState} from "@commonfabric/pattern-language";
+interface Letter { from: string; subject: string; text: string; sent?: Temporal.Instant; file?: Uint8Array; name: string }
+type State = { letters: Default<Letter[], []>; problems: Default<string, ""> };
+const receive = handler<{ raw: string }, State>(({ raw }, s) => {
+  const mail = parseMail(new TextEncoder().encode(raw));
+  const file = mail.attachments[0];
+  const sent = decode<Temporal.Instant>(mail.date ?? "");
+  s.letters.push({
+    from: mail.from[0]?.address ?? "",
+    subject: mail.subject ?? "",
+    text: mail.text ?? "",
+    sent: sent.status === "fulfilled" ? sent.value : undefined,
+    file: file?.content,
+    name: file?.filename ?? "",
+  });
+  s.problems = mail.problems.join(" ");
+});
+export const App = pattern((s: PatternState<State>) => ({
+  shown: s.letters.map((l) => `${l.from}|${l.subject}|${l.text}|${l.sent?.epochMilliseconds ?? 0}|${l.name}|${l.file?.length ?? 0}`).join(";"),
+  problems: s.problems,
+  receive: receive(s),
+}));"##;
+    let tests = r##"import {test} from "@commonfabric/pattern-language/test";
+import {App} from "./main.tsx";
+export const reads = test("reads", t => {
+  const ada = t.owner("Ada");
+  const app = App({});
+  return [
+    ada.sends(app.receive, { raw: "From: Ann <ann@example.com>\nSubject: =?utf-8?Q?Gr=C3=BC=C3=9Fe?=\nDate: 1 Jan 1970 00:00:01 +0000\nContent-Type: multipart/mixed; boundary=b\n\n--b\n\nHello\n--b\nContent-Type: application/pdf; name=a.pdf\nContent-Transfer-Encoding: base64\n\nJVBERg==\n--b--\n" }),
+    ada.sees(app.shown, "ann@example.com|Gr\u00fc\u00dfe|Hello|1000|a.pdf|4"),
+    ada.sees(app.problems, ""),
+    ada.sends(app.receive, { raw: "Subject\n\n" }),
+    ada.sees(app.problems, "A line among the headers is not a header."),
+  ];
+});"##;
+    let report = list_test(main, tests);
+    assert_eq!(report.kind, ResultKind::Passed, "{report}");
+}
+
+#[test]
 fn a_view_calls_a_generic_function_with_several_type_arguments() {
     let main = r##"import {type Default, handler, pattern, type PatternState, UI} from "@commonfabric/pattern-language";
 type State = { items: Default<{ name: string | null; count: number }[], []> };
@@ -1290,6 +1335,49 @@ export const posts = test("posts", t => {
   ];
 });"##;
     let report = list_test(main, tests);
+    assert_eq!(report.kind, ResultKind::Passed, "{report}");
+}
+
+/// The same words reach the page twice, from different people. Only Ada's
+/// entry verifies a claim that she wrote the displayed text.
+#[test]
+fn a_page_checks_who_typed_the_trimmed_text_it_shows() {
+    let main = r#"import {handler, pattern, UI, type Principal, type AuthoredByCurrentUser,
+  type Default, type PatternState, type WriteAuthorizedBy} from "@commonfabric/pattern-language";
+type State = {
+  ada: Principal;
+  body: AuthoredByCurrentUser<WriteAuthorizedBy<Default<string, "">, typeof write>>;
+};
+const write = handler<{value:string}, State>(({value}, s) => { s.body = value.trim(); });
+export default pattern((s: PatternState<State>) => ({
+  ada: s.ada,
+  [UI]: <div>
+    <input aria-label="Note" onInput={write(s)}/>
+    <cf-cfc-authorship role="group" aria-label="Claim" $value={s.body} author={s.ada}
+      verifyTextIntegrity allowLiteralText={false}
+      requiredTextIntegrity={{kind:"authored-by", subject:s.ada}}>
+      <span>{s.body}</span>
+    </cf-cfc-authorship>
+  </div>,
+}));"#;
+    let test = r#"import {control, field, test} from "@commonfabric/pattern-language/test";
+import Note from "./main.tsx";
+export const claim = test("who typed the note", t => {
+  const ada = t.owner("Ada"), ben = t.writer("Ben");
+  const page = Note({ada});
+  return [
+    ada.sees(control("group", "Claim").authorshipState, "unknown"),
+    ada.fills(field("Note"), "  plum  "),
+    ben.sees(control("group", "Claim").textContent, "plum"),
+    ben.sees(control("group", "Claim").requiredTextIntegrity,
+      ({read}) => ({kind:"authored-by", subject:read(page.ada)})),
+    ben.sees(control("group", "Claim").authorshipState, "verified"),
+    ben.fills(field("Note"), "plum"),
+    ada.sees(control("group", "Claim").textContent, "plum"),
+    ada.sees(control("group", "Claim").authorshipState, "unverified"),
+  ];
+});"#;
+    let report = list_test(main, test);
     assert_eq!(report.kind, ResultKind::Passed, "{report}");
 }
 
@@ -3534,6 +3622,36 @@ fn removing_a_row_cancels_its_request() {
     mock("model", { ok: "taste" }),
     wait(1),
     ada.sees(app.reviews, [{ text: "sweet", topic: "taste" }])"#,
+    );
+    assert_eq!(report.kind, ResultKind::Passed, "{report}");
+}
+
+/// Removing a review as a reader releases its demand without replacing the
+/// writer who requested the other review.
+#[test]
+fn a_reader_can_release_a_rules_demand() {
+    let source = REVIEW_TOPICS
+        .replace("type Default,", "type AdmitsSender, type Default,")
+        .replace(
+            "handler<{ text: string },",
+            "handler<AdmitsSender<{ text: string }>,",
+        );
+    let report = list_test(
+        &source,
+        r#"import {mock, test, wait} from "@commonfabric/pattern-language/test";
+import Reviews from "./main.tsx";
+export const topics = test("topics", t => {
+  const ada = t.owner("Ada");
+  const lin = t.reader("Lin");
+  const app = Reviews({});
+  return [
+    ada.sends(app.add, { texts: ["cheap", "sweet"] }),
+    lin.sends(app.remove, { text: "cheap" }),
+    mock("model", { ok: "taste" }),
+    wait(1),
+    ada.sees(app.reviews, [{ text: "sweet", topic: "taste" }]),
+  ];
+});"#,
     );
     assert_eq!(report.kind, ResultKind::Passed, "{report}");
 }

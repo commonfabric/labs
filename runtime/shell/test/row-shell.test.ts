@@ -1,4 +1,11 @@
 import {
+  committed as requireCommit,
+  creationError,
+  installed,
+} from "../src/row/members.ts";
+import { ActionRefused } from "../../client/src/driver/mod.ts";
+import {
+  boundWelcome,
   deviceKeys,
   savedDevice,
 } from "../../lib-shell/test/device.fixture.ts";
@@ -11,19 +18,23 @@ import {
   DeviceIdentity,
   didFromDigest,
   DirectoryBusy,
+  generateRecoveryPhrase,
   hostChannel,
   hostProofBytes,
   RowDisconnected,
   type RowDriver,
   RowSession,
   RowUnavailable,
+  ServerUnavailable,
   spaceDigest,
+  whenAvailable,
 } from "@commonfabric/lib-shell/row";
 import { interaction, type SignedDescription } from "@commonfabric/client";
 import { binaryRecords } from "@commonfabric/client/host";
 import {
   type Bytes,
   coseToBeSigned,
+  decodeControl,
   decodeResolution,
   type Described,
   encodeControl,
@@ -47,6 +58,7 @@ import {
   SigningKey,
   verifyChain,
   verifySignature,
+  welcomeStatement,
 } from "../../client/src/identity/mod.ts";
 import {
   identityConnections,
@@ -62,11 +74,13 @@ import { hasPendingInvitation } from "../src/row/join-link.ts";
 import { openExternalUrl } from "../src/row/location.ts";
 import {
   bootRowShell,
+  choosesToForget,
   consumeRowJoin,
   type InvitationClient,
   joinRowSpace,
   pageParameters,
   readLocation,
+  resumeRun,
   rowLocation,
   showLocation,
   showUnconfirmed,
@@ -85,7 +99,12 @@ import {
 import { previewExport } from "../src/row/pattern-history.ts";
 import { appearanceControl } from "../src/row/theme.ts";
 import { proposalEvent } from "../src/row/proposals.ts";
-import { deviceLogin, openEnrolledConnection } from "../src/row/sign-in.ts";
+import { openWithNotice } from "../src/row/busy.ts";
+import {
+  deviceLogin,
+  openEnrolledConnection,
+  promptRoot,
+} from "../src/row/sign-in.ts";
 import { installGlobals } from "./browser-globals.ts";
 
 const space = "did:peer:3zQmYbQGZykuLvpX3kv1JUkSmhb2uf4eEHqzbN7m4uQnXJiL";
@@ -107,6 +126,7 @@ class Control {
   parentNode?: Control;
   disabled = false;
   onclick?: (e: { isTrusted: boolean }) => void;
+  onclose?: () => void;
 
   append(...children: Control[]) {
     for (const child of children) {
@@ -116,6 +136,7 @@ class Control {
   }
 
   replaceChildren(...children: Control[]) {
+    for (const child of this.children) child.parentNode = undefined;
     this.children = [];
     this.append(...children);
   }
@@ -126,6 +147,7 @@ class Control {
 
   close() {
     this.open = false;
+    this.onclose?.();
   }
 
   remove() {
@@ -146,10 +168,25 @@ class Control {
   }
 }
 
+/** A control of a dialog that asks for the person's key. */
+class DialogControl extends Control {
+  value = "";
+  files: File[] = [];
+  onchange?: () => Promise<void>;
+  prepend() {}
+  focus() {}
+  closest() {
+    return this;
+  }
+}
+
 /** Finds a button of the join page by its label. */
 function joinButton(body: Control, label: string) {
   return body.children.find((control) => control.textContent === label)!;
 }
+
+/** What a page says that needs more of a document than `browser()` has. */
+const undrawable = "document.createElementNS is not a function";
 
 /** Installs a top-level shell document and a single replaceable history entry. */
 function browser(
@@ -272,14 +309,19 @@ function recordStore(data: Map<string, unknown>) {
 
 /**
  * Opens a page for a signed-in device on a server that ends the page's
- * connections one after the other, without a message for `"cut"`.
+ * connections one after the other, without a message for `"cut"`. It admits a
+ * session for `"open"`, and the test ends that one through `sockets`.
  * `opening` resolves when the page has started, and `step()` runs the next
  * timer. `opened` holds the time at which each connection opened, from the
  * start of the page, `ended` counts the ones that have closed, and
  * `discoveries` counts the requests for the server's description.
  */
 async function endedPage(
-  ends: readonly (Extract<EndSession, { kind: "refused" }> | "cut")[],
+  ends: readonly (
+    | Extract<EndSession, { kind: "refused" }>
+    | "cut"
+    | "open"
+  )[],
 ) {
   const time = new FakeTime();
   const key = new SigningKey();
@@ -311,6 +353,9 @@ async function endedPage(
   const opened: number[] = [];
   let discoveries = 0;
   let ended = 0;
+  const sockets: Socket[] = [];
+  const principal = didFromDigest(parseDid(root.did)!);
+  const nonce = new Uint8Array(16);
   class Socket extends EventTarget {
     static readonly CONNECTING = 0;
     static readonly OPEN = 1;
@@ -318,18 +363,59 @@ async function endedPage(
     static readonly CLOSED = 3;
     readyState = Socket.OPEN;
     bufferedAmount = 0;
+    /** Whether the page has opened its session. */
+    opened = false;
     readonly #end = ends[opened.length];
     constructor(readonly url: string) {
       super();
       opened.push(Date.now() - start);
+      sockets.push(this);
       setTimeout(() => {
         if (this.#end === "cut") return this.close();
-        this.dispatchEvent(
-          new MessageEvent("message", {
-            data: encodeControl(this.#end).slice().buffer,
-          }),
+        this.deliver(
+          this.#end === "open"
+            ? {
+              kind: "challenge",
+              identity: key.did,
+              nonce,
+              time: BigInt(Date.now()),
+              offers: ["base"],
+              requires: [],
+            }
+            : this.#end,
         );
       });
+    }
+    deliver(message: Parameters<typeof encodeControl>[0]) {
+      this.dispatchEvent(
+        new MessageEvent("message", {
+          data: encodeControl(message).slice().buffer,
+        }),
+      );
+    }
+    send(bytes: Bytes) {
+      if (this.opened) return;
+      this.opened = true;
+      const open = decodeControl(bytes);
+      if (open.kind !== "open") throw new Error("Expected open");
+      this.deliver(boundWelcome(
+        {
+          kind: "welcome",
+          principal,
+          expires: BigInt(Date.now() + 3_600_000),
+          renewalNonce: nonce,
+          retryWindowMs: 1n,
+          limits: { message: 65536, window: 1, eventsPerSecond: 1 },
+          token: new Uint8Array(32),
+          serverKey: key.publicKey,
+          serverSignature: key.signCoseSign1(
+            welcomeStatement(open.clientNonce, principal),
+          ),
+        },
+        key.did,
+        nonce,
+        open,
+      ));
     }
     close() {
       if (this.readyState === Socket.CLOSED) return;
@@ -371,6 +457,7 @@ async function endedPage(
   return {
     opening,
     opened,
+    sockets,
     get ended() {
       return ended;
     },
@@ -563,6 +650,139 @@ function invitations() {
   };
   return { wire, buffers, terms, client };
 }
+
+describe("resumeRun()", () => {
+  const instance = "12".repeat(32);
+  const membershipId = "34".repeat(16);
+  const run = {
+    kind: "leave",
+    did: space,
+    instance,
+    invitationId: "",
+    needsSecret: false,
+    membershipId,
+    id: "23".repeat(32),
+  } as const;
+
+  /** A person who has asked to leave a space that Home still lists. */
+  function leaving(leaves: boolean, instanceOfSpace = instance) {
+    let runs = [run];
+    let saved = [{ did: space, name: "Garden", membershipId, role: "writer" }];
+    let member = true;
+    const sent: number[] = [];
+    const outcome = (clientEventId: string) => ({
+      kind: "committed",
+      generation: 0n,
+      clientEventId,
+      minted: [],
+      positions: { space: 1n },
+      result: { kind: "withheld" },
+    } as const);
+    const unexpected = () => {
+      throw new Error("Unexpected join");
+    };
+    return {
+      sent,
+      home: {
+        principal: "guest",
+        pending: () => Promise.resolve(runs),
+        spaces: () => Promise.resolve(saved),
+        join: unexpected,
+        record: unexpected,
+        remove(_run: unknown, clientEventId: string) {
+          runs = [];
+          saved = [];
+          return Promise.resolve(outcome(clientEventId));
+        },
+      },
+      target: {
+        principal: "guest",
+        did: space,
+        instance: instanceOfSpace,
+        me: () =>
+          Promise.resolve(
+            member ? { membershipId, role: "writer" } : undefined,
+          ),
+        send(handler: number, _args: Uint8Array, clientEventId: string) {
+          sent.push(handler);
+          member = !leaves;
+          return Promise.resolve(outcome(clientEventId));
+        },
+      },
+    };
+  }
+
+  it("removes a space from Home once the person is no longer a member", async () => {
+    const { home, target, sent } = leaving(true);
+    expect(await resumeRun(home, target, run.id)).toBe("complete");
+    expect(sent).toEqual([spaceVerbs.leave]);
+    expect(await home.spaces()).toEqual([]);
+    // A run that has finished sends nothing more.
+    expect(await resumeRun(home, target, run.id)).toBe("complete");
+    expect(sent).toHaveLength(1);
+  });
+
+  it("keeps a space in Home while the person is still a member", async () => {
+    const { home, target } = leaving(false);
+    await expect(resumeRun(home, target, run.id)).rejects.toThrow(
+      "Leave unconfirmed (committed)",
+    );
+    expect(await home.pending()).toEqual([run]);
+    expect(await home.spaces()).toHaveLength(1);
+  });
+
+  it("sends nothing to another instance than the one the person left", async () => {
+    const { home, target, sent } = leaving(true, "45".repeat(32));
+    await expect(resumeRun(home, target, run.id)).rejects.toThrow(
+      "Target instance unconfirmed",
+    );
+    expect(sent).toEqual([]);
+    expect(await home.spaces()).toHaveLength(1);
+  });
+});
+
+describe("Space operations", () => {
+  it("tells an unanswered operation from a refusal and a server fault", () => {
+    expect(() => requireCommit({ kind: "fault", generation: 1n })).toThrow(
+      "wrong on this server",
+    );
+    expect(() => requireCommit({ kind: "plan-changed", generation: 1n }))
+      .toThrow("changed at the same time");
+    expect(() =>
+      requireCommit({ kind: "busy", clientEventId: "ab", retryAfterMs: 10 })
+    ).toThrow("cannot be reached");
+    expect(() =>
+      requireCommit({
+        kind: "refused",
+        generation: 1n,
+        reason: { class: "handler", detail: "Enter a title" },
+      })
+    ).toThrow("Enter a title");
+    expect(creationError("busy").message).toContain("cannot be reached");
+    expect(creationError("refused").message).toContain("declined to create");
+  });
+
+  it("reports what prevented a pattern update", () => {
+    expect(() => installed({ kind: "rejected", diagnostics: [] })).toThrow(
+      "compiled",
+    );
+    expect(() =>
+      installed({
+        kind: "mismatch",
+        expectedPlanHash: "a",
+        planHash: "b",
+        compilerVersion: "test",
+      })
+    ).toThrow("differs");
+    expect(() => installed({ kind: "busy", retryAfterMs: 5 })).toThrow(
+      "cannot be reached",
+    );
+    expect(() => installed({ kind: "fault" })).toThrow("wrong on this server");
+    expect(() => installed({ kind: "refused" })).toThrow(
+      "declined this pattern update",
+    );
+  });
+});
 
 describe("joinRowSpace()", () => {
   const principal = "guest";
@@ -822,6 +1042,18 @@ describe("resolveOpening()", () => {
 });
 
 describe("describeRunnable()", () => {
+  it("preserves the same message for a missing or private page", async () => {
+    using _browser = browser();
+    const panel = new Control();
+    const message = "This page does not exist, or you cannot open it.";
+    await expect(describeRunnable(
+      panel as unknown as HTMLElement,
+      { describe: () => Promise.reject(new RowUnavailable(message)) },
+      "page",
+    )).rejects.toThrow(message);
+    expect(panel.children).toEqual([]);
+  });
+
   it("says so only for an instance that the server cannot run", async () => {
     using _browser = browser();
     const panel = new Control();
@@ -880,7 +1112,10 @@ describe("empty()", () => {
     Object.assign(page.location, { reload: () => opened++ });
     const lineage = { kind: "bytes", value: new Uint8Array(32).fill(7) };
     const calls: { verb: number; fields: Map<number, unknown> }[] = [];
-    const outcomes = ["refused", "committed"];
+    const outcomes = [{
+      kind: "refused",
+      reason: { class: "role", case: "owner" },
+    }, { kind: "committed" }];
     const driver = {
       describe: () => Promise.resolve({ exports: [{ name: "lineages" }] }),
       read: (view: number) =>
@@ -892,7 +1127,7 @@ describe("empty()", () => {
         }),
       call: (verb: number, args: Bytes) => {
         calls.push({ verb, fields: readSpaceArguments(args) });
-        return Promise.resolve({ kind: outcomes.shift() });
+        return Promise.resolve(outcomes.shift());
       },
     };
     const panel = new Control();
@@ -903,7 +1138,7 @@ describe("empty()", () => {
     );
     const [button, status] = panel.children.slice(-2);
     await button.onclick!({ isTrusted: true });
-    expect(status.textContent).toBe("Space action refused");
+    expect(status.textContent).toBe("Only an owner of this space can do this.");
     expect(opened).toBe(0);
     await button.onclick!({ isTrusted: true });
     expect(status.textContent).toBe("");
@@ -1536,6 +1771,26 @@ describe("identityConnections()", () => {
     expect(opens).toBe(3);
   });
 
+  it("opens again inside a wait for an unavailable server (CONN-11)", async () => {
+    const identity = await linked();
+    const lease = directory(identity);
+    let opens = 0;
+    const pool = identityConnections(
+      () =>
+        ++opens < 3
+          ? Promise.reject(new ServerUnavailable(1))
+          : Promise.resolve(lease),
+      () => false,
+    );
+    const conn = await whenAvailable(
+      () => pool.connect(identity.device.principal),
+      undefined,
+      () => Promise.resolve(),
+    );
+    expect(conn.socket).toBe(lease.socket);
+    expect(opens).toBe(3);
+  });
+
   it("retries failed opens and closes a late welcome after sign-out", async () => {
     const identity = await linked();
     const lease = directory(identity);
@@ -1587,7 +1842,12 @@ describe("Row shell browser", () => {
       "Reconnect",
     ]);
     const waits = run.opened.slice(1).map((time, i) => time - run.opened[i]);
-    expect(waits).toEqual([0, 250, 3000, 1000]);
+    expect(waits).toHaveLength(4);
+    // Each wait is up to half longer at random.
+    for (const [i, least] of [0, 250, 3000, 1000].entries()) {
+      expect(waits[i]).toBeGreaterThanOrEqual(least);
+      expect(waits[i]).toBeLessThanOrEqual(least * 1.5);
+    }
     expect(run.discoveries).toBe(5);
     expect(await run.step()).toBe(false);
   });
@@ -1608,6 +1868,36 @@ describe("Row shell browser", () => {
     globalThis.dispatchEvent(new Event("pagehide"));
     expect(await run.step()).toBe(false);
     expect([run.opened.length, run.discoveries]).toEqual([2, 2]);
+  });
+
+  it("does not offer to give up an action that an earlier connection carried", async () => {
+    // The page has its session once its first connection has failed.
+    using run = await endedPage(["cut", "open", "open"]);
+    let session: RowSession | undefined;
+    run.opening.then((opened) => session = opened);
+    // It cannot draw here, so its action goes to the connection without a view.
+    while (!run.text().includes(undrawable)) await run.step();
+    if (!session) throw new Error("Missing session");
+    session.submit({
+      kind: "event",
+      clientEventId: "01".repeat(16),
+      space: "aa".repeat(32),
+      instance: "bb".repeat(32),
+      handler: 7,
+      createdAtMs: Date.now(),
+      planHash: "10".repeat(32),
+      arguments: Uint8Array.of(3),
+      sessionValues: new Uint8Array(),
+      dependencies: [],
+    }, "Edit");
+    expect(session.unread).toHaveLength(1);
+    run.sockets[1].close();
+    while (!run.sockets[2]?.opened) await run.step();
+    run.sockets[2].deliver({ kind: "closing", reason: "protocol" });
+    while (!run.text()[0]?.startsWith("Session ended")) await run.step();
+    expect(run.text()).toContain("Reconnect");
+    expect(run.text()).not.toContain("Reconnect without these changes");
+    expect(session.pending).toHaveLength(1);
   });
 
   it("scrubs a device link while the initial description is in flight", async () => {
@@ -1862,17 +2152,26 @@ describe("Row shell browser", () => {
     const signed = await lease.signed();
     expect(signed.createdAtMs).toBe(1234n);
     expect(signed.arguments.toHex()).toBe("030405");
-    expect(signed.authority).toEqual({ kind: "space", surface: 1 });
+    expect(signed.authority).toEqual({
+      kind: "space",
+      surface: 1,
+      untilMs: 86_401_234n,
+      act: {
+        space: Uint8Array.fromHex(lease.space),
+        verb: 2,
+        terms: Uint8Array.of(3, 4, 5),
+      },
+    });
     expect(identity.prompts).toBe(1);
   });
 
-  it("requires the enrolled identity and confirmation for a reviewed recovery", async () => {
+  it("requires the enrolled identity and confirmation for a reviewed grant", async () => {
     const identity = await linked();
     const lease = directory(identity);
     const target = {
       instance: lease.instance,
       planHash: lease.planHash,
-      handler: 6 as const,
+      handler: 1 as const,
     };
     const args = Uint8Array.of(3, 4, 5);
     const owner = new SigningKey();
@@ -1888,9 +2187,12 @@ describe("Row shell browser", () => {
       .toBeUndefined();
     await lease.driver.reviewSpace(target, args, confirm);
     expect(confirmations).toBe(2);
-    expect((await lease.signed()).authority).toEqual({
+    const signed = await lease.signed();
+    expect(signed.authority).toEqual({
       kind: "space",
       surface: 1,
+      untilMs: signed.createdAtMs + 86_400_000n,
+      act: { space: Uint8Array.fromHex(lease.space), verb: 1, terms: args },
     });
   });
 
@@ -1905,9 +2207,65 @@ describe("Row shell browser", () => {
         return true;
       },
     };
-    expect(sendRowAction(bytes, page, lease.driver)).toBe(true);
+    const { driver } = lease;
+    const socket = { readyState: WebSocket.OPEN };
+    expect(sendRowAction(bytes, page, { driver, socket }, false)).toBe(true);
     expect(sent).toEqual([bytes]);
+    expect(sendRowAction(bytes, page, { driver, socket }, true)).toBe(false);
+    expect(sent).toHaveLength(1);
   });
+
+  for (const reason of ["authority", "protocol"] as const) {
+    it(`keeps the action that a view hands over after \`${reason}\`, and sends it on the next connection`, async () => {
+      const identity = await linked();
+      const lease = directory(identity);
+      const { driver } = lease;
+      const socket = { readyState: WebSocket.OPEN as number };
+      let ended = false;
+      const reported: unknown[] = [];
+      const session = new RowSession(
+        { base: new URL(origin), identity: space },
+        identity.device.principal,
+        "tab",
+        {
+          connect: () => Promise.resolve(),
+          subscribeFresh: () => Promise.resolve(),
+          discard() {},
+          replace() {},
+          warn() {},
+          report: (error) => reported.push(error),
+          send: (bytes) =>
+            sendRowAction(bytes, undefined, { driver, socket }, ended),
+        },
+        { read: () => undefined, write() {}, update() {} },
+      );
+      await session.boot();
+      // One is for a space that this connection has no key for.
+      const own = driver.event(7, Uint8Array.of(3), undefined, lease);
+      const other = {
+        ...own,
+        clientEventId: "ab".repeat(16),
+        space: "cd".repeat(32),
+      };
+      // Another session of the page ends, and then the one of this connection.
+      for (const event of [own, other]) {
+        ended = event === own;
+        socket.readyState = ended ? WebSocket.OPEN : WebSocket.CLOSING;
+        session.submit(event, "Edit");
+        await session.end({ kind: "closing", reason });
+      }
+      expect(session.pending.map((action) => action.clientEventId))
+        .toEqual([own.clientEventId, other.clientEventId]);
+      expect(session.unread).toEqual([]);
+      expect(reported).toEqual([]);
+
+      await session.forget(new Set([other.clientEventId]));
+      socket.readyState = WebSocket.OPEN;
+      session.flush();
+      expect((await lease.signed()).target.handler).toBe(7);
+      session.close();
+    });
+  }
 
   it("submits and settles a signed projected action without a mounted pattern", async () => {
     const identity = await linked();
@@ -1922,9 +2280,13 @@ describe("Row shell browser", () => {
         discard() {},
         replace() {},
         warn() {},
-        send: (bytes) => sendRowAction(bytes, undefined, lease.driver),
+        send: (bytes) =>
+          sendRowAction(bytes, undefined, {
+            driver: lease.driver,
+            socket: { readyState: WebSocket.OPEN },
+          }, false),
       },
-      { read: () => undefined, write() {} },
+      { read: () => undefined, write() {}, update() {} },
     );
     await session.boot();
     const event = lease.driver.event(7, Uint8Array.of(3), undefined, lease);
@@ -1933,6 +2295,7 @@ describe("Row shell browser", () => {
       kind: "undisclosed",
       clientEventId: event.clientEventId,
     });
+    expect(() => requireCommit(receipt)).toThrow("did not disclose");
     expect(session.pending).toEqual([]);
     expect((await lease.signed()).target.handler).toBe(7);
     session.close();
@@ -2064,6 +2427,24 @@ describe("Row shell browser", () => {
     expect(buffers[0]).toEqual(new Uint8Array(secret.length));
     await expect(join.join()).rejects.toThrow("Invitation unavailable");
     expect(page.logs).toEqual([]);
+  });
+
+  it("explains a signed-out join without losing the invitation", async () => {
+    using page = browser(link + "#" + fragment);
+    const { client } = invitations();
+    await bootRowShell({
+      ...client,
+      join: () =>
+        Promise.reject(new ActionRefused({ class: "session", case: "ended" })),
+    }, () => {
+      throw new Error("Unexpected runtime startup");
+    });
+    await joinButton(page.body, "Join")!.onclick!({ isTrusted: true });
+    expect(page.body.children.map((item) => item.textContent)).toContain(
+      "You were signed out. Sign in to continue.",
+    );
+    expect(hasPendingInvitation()).toBe(true);
+    await joinButton(page.body, "Cancel")!.onclick!({ isTrusted: true });
   });
 
   it("keeps the invitation when a preview or a join fails (SHARE-27)", async () => {
@@ -2503,12 +2884,202 @@ describe("Row shell browser", () => {
     showUnconfirmed(actions, () => reloads++);
     const dialog = page.body.children[0];
     expect(dialog.children[1].children.map((item) => item.textContent)).toEqual(
-      actions.map(({ clientEventId }) => "Save · aa · bb · " + clientEventId),
+      actions.map(({ label }) => label),
     );
     dialog.children[2].onclick!({ isTrusted: false });
     expect(reloads).toBe(0);
     dialog.children[2].onclick!({ isTrusted: true });
     expect(reloads).toBe(1);
+  });
+
+  it("lists the waiting actions, and gives them up only for the person's own click", async () => {
+    using page = browser();
+    const actions = ["e1", "e2"].map((clientEventId) => ({
+      clientEventId,
+      label: "Save",
+      space: "aa",
+      instance: "bb",
+    }));
+    const lines = actions.map(({ label }) => label);
+    const open = () => {
+      const chosen = choosesToForget(actions);
+      const dialog = page.body.children[0];
+      expect(dialog.children[0].textContent).toBe(
+        "2 changes are not confirmed.",
+      );
+      expect(dialog.children[1].children.map((item) => item.textContent))
+        .toEqual(lines);
+      return { chosen, dialog };
+    };
+    const kept = open();
+    kept.dialog.children[4].onclick!({ isTrusted: false });
+    expect(kept.dialog.open).toBe(true);
+    kept.dialog.children[3].onclick!({ isTrusted: true });
+    expect(await kept.chosen).toBe(false);
+    expect(page.body.children).toEqual([]);
+
+    const given = open();
+    given.dialog.children[4].onclick!({ isTrusted: true });
+    expect(await given.chosen).toBe(true);
+    expect(page.body.children).toEqual([]);
+  });
+
+  it("waits and says so when either session of a new person is unavailable (CONN-11)", async () => {
+    const body = new Control();
+    const restore = installGlobals({
+      document: { body, createElement: () => new Control() },
+    });
+    try {
+      const shown: string[] = [];
+      const waits: (number | undefined)[] = [];
+      const server: Deployment = {
+        base: new URL("https://server.invalid/"),
+        identity: new SigningKey().did,
+        channels: {
+          inUse: false,
+          open: () => Promise.reject(new Error("Unexpected socket")),
+          refresh(ms) {
+            shown.push(body.children.map((c) => c.textContent).join());
+            waits.push(ms);
+            return Promise.resolve();
+          },
+          close() {},
+        },
+      };
+      const root = new SigningKey();
+      const conn = {
+        socket: { close() {} },
+        welcome: { offers: [] },
+        driver: { resolve: () => Promise.resolve({ kind: "notFound" }) },
+      } as unknown as DeviceConnection;
+      const log: string[] = [];
+      const refusing = <T>(name: string, value: T) => {
+        let refused = false;
+        return () => {
+          log.push(name);
+          refused = !refused;
+          return refused
+            ? Promise.reject(new ServerUnavailable(1000))
+            : Promise.resolve(value);
+        };
+      };
+      const candidate = { principal: root.did } as unknown as DeviceIdentity;
+      const opened = await openEnrolledConnection(
+        server,
+        root,
+        candidate,
+        false,
+        {
+          connect: refusing("connect", conn),
+          establish: refusing("establish", undefined),
+        },
+      );
+      expect(opened).toBe(conn);
+      expect(log).toEqual([
+        "connect",
+        "connect",
+        "establish",
+        "establish",
+        "connect",
+        "connect",
+      ]);
+      expect(waits.every((ms) => ms! >= 1000 && ms! <= 1500)).toBe(true);
+      expect(shown).toEqual(
+        Array(3).fill("The server is busy. Trying again…"),
+      );
+      expect(body.children).toEqual([]);
+    } finally {
+      restore();
+    }
+  });
+
+  for (const end of ["opens", "refuses", "is no longer wanted"]) {
+    it(`takes the notice away when a wait ${end}, and keeps it on a page that is drawn again (CONN-11)`, async () => {
+      const body = new Control();
+      const restore = installGlobals({
+        document: { body, createElement: () => new Control() },
+      });
+      try {
+        const shown: string[] = [];
+        let attempts = 0;
+        const waiting = openWithNotice(
+          {
+            base: new URL("https://server.invalid/"),
+            identity: new SigningKey().did,
+            channels: {
+              inUse: false,
+              open: () => Promise.reject(new Error("Unexpected socket")),
+              refresh() {
+                shown.push(body.children.map((c) => c.textContent).join());
+                // The page is drawn again before the next attempt.
+                body.replaceChildren();
+                return Promise.resolve();
+              },
+              close() {},
+            },
+          },
+          () => {
+            if (++attempts < 3) return Promise.reject(new ServerUnavailable(1));
+            return end === "opens" ? Promise.resolve("opened") : Promise.reject(
+              end === "refuses"
+                ? new Error("authentication")
+                : new ServerUnavailable(1),
+            );
+          },
+          () => end !== "is no longer wanted" || attempts < 3,
+        );
+        if (end === "opens") expect(await waiting).toBe("opened");
+        else {
+          await expect(waiting).rejects.toThrow(
+            end === "refuses" ? "authentication" : "Server unavailable",
+          );
+        }
+        expect(attempts).toBe(3);
+        expect(shown).toEqual(
+          Array(2).fill("The server is busy. Trying again…"),
+        );
+        expect(body.children).toEqual([]);
+      } finally {
+        restore();
+      }
+    });
+  }
+
+  it("reads the server's address again only while the page has no session", async () => {
+    const body = new Control();
+    const restore = installGlobals({
+      document: { body, createElement: () => new Control() },
+    });
+    try {
+      for (const inUse of [true, false]) {
+        let refreshes = 0;
+        let attempts = 0;
+        const opened = await openWithNotice(
+          {
+            base: new URL("https://server.invalid/"),
+            identity: new SigningKey().did,
+            channels: {
+              inUse,
+              open: () => Promise.reject(new Error("Unexpected socket")),
+              refresh() {
+                refreshes++;
+                return Promise.resolve();
+              },
+              close() {},
+            },
+          },
+          () =>
+            attempts++
+              ? Promise.resolve("opened")
+              : Promise.reject(new ServerUnavailable(1)),
+        );
+        expect(opened).toBe("opened");
+        expect(attempts).toBe(2);
+        expect(refreshes).toBe(inUse ? 0 : 1);
+      }
+    } finally {
+      restore();
+    }
   });
 
   it("handles monolithic and distributed enrollment fallback in openEnrolledConnection", async () => {
@@ -2795,6 +3366,7 @@ describe("Row shell browser", () => {
           base: new URL("https://server.invalid/"),
           identity: new SigningKey().did,
           channels: {
+            inUse: false,
             open() {
               opened++;
               opening.resolve();
@@ -2865,6 +3437,98 @@ describe("Row shell browser", () => {
       }
     });
   }
+
+  it("cancels a request for the person's key when the page is drawn again", async () => {
+    const body = new DialogControl();
+    let changed = () => {};
+    const restore = installGlobals({
+      MutationObserver: class {
+        constructor(callback: () => void) {
+          changed = callback;
+        }
+        observe() {}
+        disconnect() {}
+      },
+      document: { body, createElement: () => new DialogControl() },
+    });
+    try {
+      let answered = false;
+      const answer = expect(promptRoot()).rejects
+        .toThrow("Authorization canceled").finally(() => answered = true);
+      const [dialog] = body.children;
+      expect(dialog.open).toBe(true);
+      // Another change of the page leaves the request as it is.
+      body.append(new DialogControl());
+      changed();
+      await new Promise((resolve) => setTimeout(resolve));
+      expect([dialog.open, answered]).toEqual([true, false]);
+
+      body.replaceChildren();
+      changed();
+      await answer;
+      expect(dialog.open).toBe(false);
+    } finally {
+      restore();
+    }
+  });
+
+  it("asks again after a wrong key file or recovery phrase, and accepts the right phrase", async () => {
+    const body = new DialogControl();
+    const input = new DialogControl();
+    const restore = installGlobals({
+      MutationObserver: class {
+        observe() {}
+        disconnect() {}
+      },
+      document: {
+        body,
+        createElement: (tag: string) =>
+          tag === "textarea" ? input : new DialogControl(),
+      },
+    });
+    try {
+      let answered = false;
+      const answer = promptRoot().finally(() => answered = true);
+      const [dialog] = body.children;
+      const text = () => dialog.children.map((c) => c.textContent);
+      const press = (label: string) =>
+        dialog.children.find((c) => c.onclick && c.textContent === label)!
+          .onclick!({ isTrusted: true });
+      expect(text()).toContain("Verify your identity");
+      expect(text()).not.toContain("Create New Identity");
+
+      const label = dialog.children.find((c) =>
+        c.textContent === "Import Key File"
+      )!;
+      const file = label.children[0] as DialogControl;
+      file.files = [new File([new Uint8Array(31)], "identity.key")];
+      await file.onchange!();
+      expect(text()).toContain("Choose a 32-byte identity key file.");
+
+      press("Use Passphrase");
+      expect(text()).not.toContain("Choose a 32-byte identity key file.");
+      const { phrase, did } = generateRecoveryPhrase();
+      const refusal = "Enter all 24 recovery words.";
+      expect(text()).not.toContain(refusal);
+      input.value = phrase.split(" ").slice(1).join(" ");
+      press("Sign in with passphrase");
+      await new Promise((resolve) => setTimeout(resolve));
+      expect(text()).toContain(refusal);
+      expect([dialog.open, answered]).toEqual([true, false]);
+
+      press("Back");
+      expect(text()).toContain("Verify your identity");
+      expect(input.value).toBe("");
+
+      press("Use Passphrase");
+      input.value = phrase;
+      press("Sign in with passphrase");
+      expect((await answer).did).toBe(did);
+      expect([dialog.open, input.value]).toEqual([false, ""]);
+    } finally {
+      restore();
+    }
+  });
 
   it("overwrites the key of a link that arrives in a frame", () => {
     const seed = new Uint8Array(32).fill(3);

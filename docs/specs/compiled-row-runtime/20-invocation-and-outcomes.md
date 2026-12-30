@@ -144,7 +144,8 @@ A client holds an event in one of these states:
 - **CALL-10.** A client that may need to find an outcome or resend (whether
   on the same session after a `busy` or `expired-burst` response or after a
   reconnect or process restart) retains the complete logical invocation of
-  CALL-2 until durable settlement: `client_event_id`, `target`,
+  CALL-2 until durable settlement, or until its person gives it up:
+  `client_event_id`, `target`,
   `created_at_ms`, `sent_generation: Option<u64>` (the space generation
   last observed on `first`, `frame`, `described`, or `settled` before
   sending, or `None` if none was observed), `plan` hash, `arguments`, any
@@ -240,7 +241,7 @@ enum Shown<T> { Value(T), Withheld }
   | `policy` | A commit check refused a write or a flow | The record of LABEL-88 | Refused |
   | `guard` | A guard on a row version failed (STORE-22), or a home already records the delegation (IDENT-19) | The row, where a guard on it failed | Refused, and `rejected` for a delegation |
   | `evidence` | A trusted action's evidence is absent or does not verify (CLIENT-66), or the event names a predicted row that the server's run did not create in the predicted place (CLIENT-46) | Which covered field, for a trusted action | Refused |
-  | `stale-render` | A reviewed action names a delivery that the server replaced by a later one more than `render_validity_ms` ago, or one that the session did not receive, so the shell must refresh and ask for a fresh gesture (CLIENT-68). An act on a space is created more than `render_validity_ms` ago (SPACE-25) | None | Refused |
+  | `stale-render` | A reviewed action names a delivery that the server replaced by a later one more than `render_validity_ms` ago, or one that the session did not receive, so the shell must refresh and ask for a fresh gesture (CLIENT-68). A signed space act is more than one day old (SPACE-25) | None | Refused |
   | `budget` | The handler used its fuel, the event passed the hop bound (SERVER-27), a run or its commit reached another bound of the server, or the message (or `sealed_burst` pair) is larger than one event or one batch may be | The bound and its value (CALL-29) | Refused, and `rejected` for a message or pair rejected before admission |
   | `unavailable` | The commit relied on state of another space or server that could not be confirmed in time (XSPACE-34), or the server cannot run the plan of the target, of the instance to create or of the instance that made a call (LIFE-98) | None | Refused, and `rejected` for an event to an instance whose plan cannot run |
   | `role` | The act needs a role that the person does not have, and the session may read the space | The role | `rejected`, and Refused for a verb of the space instance or a role lost before the commit |
@@ -451,9 +452,8 @@ event settles when its batch is durable. The request leaves afterward
 
   The tag names the lost fields for a session that may fetch the source of
   the instance's plan at that moment (LABEL-96), which contains the names.
-  That is a page that shows the instance to a person who may read the space.
-  An agent, a session with a limited delegation, and a program without a
-  page, such as `cf call`, get the tag without a name. The content is then
+  A program such as `cf call` gets the same names as a page in that session.
+  A session that may not read the source gets the tag without a name. The content is then
   empty. Otherwise it is a flag for a lost value that has no name here, and
   one to 8 names, each of one to 128 UTF-8 bytes. A decoder refuses any
   other content. The tag never holds the value.
@@ -694,8 +694,8 @@ identifier and the step, and it keeps no journal.
   detail's clearance receives neither the detail nor its label atoms. An
   instance on an earlier version writes to a field that a save removed. Only
   the reply to that event says that a value is not kept (CALL-31). It names
-  the field for a page that shows the instance, and not for a program or a
-  session with a limited delegation. A `sender` whose row does not name them
+  the field for a reader of that revision, including a program without an
+  open page. A session with a read bound gets no name. A `sender` whose row does not name them
   gets no such notice. Refuse too many names and names that are too long.
 
 ## Interfaces to other modules

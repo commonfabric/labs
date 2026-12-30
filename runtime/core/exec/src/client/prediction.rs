@@ -492,11 +492,12 @@ pub(super) fn dependencies(
 /// A tombstone records a known removal. A window can otherwise show
 /// the handle of a row without supplying the row to this recipient.
 pub(super) fn missing(run: &crate::runtime::Run, world: &World) -> bool {
-    run.observations.rows.iter().any(|key| {
-        !world.rows.contains_key(key)
-            && !world.tombstones.contains_key(key)
-            && !run.observations.allocations.contains_key(&key.id)
-    })
+    run.observations.missing_list
+        || run.observations.rows.iter().any(|key| {
+            !world.rows.contains_key(key)
+                && !world.tombstones.contains_key(key)
+                && !run.observations.allocations.contains_key(&key.id)
+        })
 }
 
 /// A shifted loop can no longer supply a provisional row to the next press.
@@ -533,6 +534,7 @@ impl Pending {
             &authority,
         );
         evaluator.origin = EventOrigin::Session;
+        evaluator.from_view = true;
         // Replay the session inputs the server received, even after another edit.
         // The lists are in `stated`.
         evaluator.session_inputs = Some(&self.session_values);

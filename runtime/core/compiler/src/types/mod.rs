@@ -867,6 +867,8 @@ pub(crate) struct Facts<'a> {
     /// The calls of `map` over groups that each have a first row (LANG-128).
     pub group_maps: Set<(String, u32)>,
     pub instance_writes: Map<(String, u32), (Key, String)>,
+    /// What an author should know about declarations that compile.
+    pub notices: Vec<Diagnostic>,
     /// The uses of each generic function. The fields above hold the types in
     /// its body for one use at a time.
     pub generic: Map<Key, Generic<'a>>,
@@ -968,6 +970,7 @@ impl<'a> Facts<'a> {
             owner_handlers: _,
             group_maps: _,
             instance_writes: _,
+            notices: _,
             generic: _,
         } = self;
         let names = (file.to_owned(), span.start)..(file.to_owned(), span.end);

@@ -757,12 +757,8 @@ async fn agent_37_a_referent_returned_again_with_a_higher_label_keeps_its_handle
         ],
         |config| {
             config.profiles.insert("helper".into(), helper);
-            config
-                .destinations
-                .insert("example.com".into(), Label::default());
         },
     );
-    world.script.support.lock().unwrap().service = secret("alice");
     world.script.push([
         calls(&[("find", json!({ "secret": false }))]),
         calls(&[("find", json!({ "secret": true }))]),
