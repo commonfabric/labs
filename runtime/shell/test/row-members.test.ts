@@ -464,6 +464,20 @@ describe("directoryPeople()", () => {
     expect(reads).toBe(0);
   });
 
+  it("can pick an exact identity when Home cannot answer a name search", async () => {
+    const guest = didFromDigest(new Uint8Array(32).fill(3));
+    const people = directoryPeople(
+      principal,
+      () => Promise.reject(new Error("Home unavailable")),
+      undefined,
+    );
+    expect(await people.search!(guest, {})).toEqual([{
+      reference: { principal: guest },
+      adds: guest,
+    }]);
+    await expect(people.search!("Ben", {})).rejects.toThrow("Home unavailable");
+  });
+
   it("keeps the viewer's name beside the chosen profile and excludes the viewer from a search", async () => {
     const guest = didFromDigest(new Uint8Array(32).fill(3));
     let label = "Ben";
@@ -502,6 +516,8 @@ describe("directoryPeople()", () => {
       adds: unknown,
     }]);
     expect(await people.search!(principal, {})).toEqual([]);
+    expect(await people.search!(unknown, { exclude: [{ address: unknown }] }))
+      .toEqual([]);
     expect(
       await people.search!(unknown, {
         exclude: [{ principal: unknown }],

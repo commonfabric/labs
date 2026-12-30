@@ -28,6 +28,7 @@ import {
   type RepresentsCurrentUser,
   type RequiresOwner,
   space,
+  TITLE,
   UI,
   type Wish,
 } from "@commonfabric/pattern-language";
@@ -250,7 +251,7 @@ const inviteMember = handler<
 >((_, state) => {
   const subject = state.invitee;
   if (subject === undefined) throw new Error("Pick a person first.");
-  space().give(subject, "owner");
+  space().give(subject, "writer");
   state.invitee = undefined;
 });
 
@@ -303,11 +304,12 @@ export const Loom = pattern((state: PatternState<LoomState>, { viewer }) => {
   const admission = {
     act: "give",
     subject: state.invitee ?? me,
-    role: "owner",
+    role: "writer",
     space: "here",
   } as const;
   const rename = retitle(state);
   return {
+    [TITLE]: state.title,
     title: state.title,
     style: state.style,
     role: myRole(),
@@ -397,7 +399,7 @@ export const Loom = pattern((state: PatternState<LoomState>, { viewer }) => {
         })}
         {myRole() === "owner" && (
           <details>
-            <summary>Add a member</summary>
+            <summary>Invite a writer</summary>
             <cf-person-input
               placeholder="Find a person"
               allowAddress={false}

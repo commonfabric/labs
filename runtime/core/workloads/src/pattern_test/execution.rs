@@ -1682,9 +1682,18 @@ impl Runner<'_> {
                         node,
                         owner,
                         contract,
-                        disclosed,
+                        mut disclosed,
                         acts,
                     } => {
+                        // The test session signs the disclosure map. Bind the
+                        // resolved acts too, including the identity of "here".
+                        for (index, act) in acts.iter().enumerate() {
+                            disclosed.insert(
+                                format!("act-{index}"),
+                                serde_json::to_string(&(act.space, act.verb, &act.terms))
+                                    .map_err(debug)?,
+                            );
+                        }
                         shown = acts;
                         (
                             gesture::ActionTarget {
@@ -2314,7 +2323,8 @@ impl Runner<'_> {
                 Ok(())
             }));
         }
-        self.rules.caused = durable_change || !requests.is_empty() || created.is_some();
+        self.rules.caused =
+            changes_members || durable_change || !requests.is_empty() || created.is_some();
         let mut pending = Some(overlay);
         let report = commonfabric_core_exec::outbox::OutboxCheck {
             sinks: &self.effects.sinks,

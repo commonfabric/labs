@@ -289,13 +289,13 @@ impl Machine<'_, '_, '_> {
                 Destination::Effect(effect),
                 Change::Enqueue(effect, self.payload(frame, request)?),
             ),
-            Space { action, subject } => (
-                Destination::Space,
-                Change::Space(
-                    action,
-                    subject.map(|id| self.payload(frame, id)).transpose()?,
-                ),
-            ),
+            Space { action, subject } => {
+                let subject = subject.map(|id| self.frozen_arg(frame, id)).transpose()?;
+                if let Some(value) = &subject {
+                    self.inspect(value, true)?;
+                }
+                (Destination::Space, Change::Space(action, subject))
+            }
             SendMember {
                 member,
                 interface,

@@ -30,8 +30,14 @@ export type Principal = { readonly [principal]: true };
 export type Access =
   | {
     act: "give" | "invite";
-    subject: Principal | "everyone";
+    subject: Principal;
     role: "reader" | "writer" | "owner";
+    space: string;
+  }
+  | {
+    act: "give";
+    subject: "everyone";
+    role: "reader" | "writer";
     space: string;
   }
   | { act: "take"; subject: Principal | "everyone"; space: string }
@@ -307,12 +313,14 @@ export type Verb<Event> =
 export declare function space(): {
   /** Gives the displayed person the displayed role. */
   give(
-    subject: Principal | "everyone",
+    subject: Principal,
     role: "reader" | "writer" | "owner",
   ): void;
+  give(subject: "everyone", role: "reader" | "writer"): void;
 
   /** Removes the displayed entry. */
-  take(subject: Principal | "everyone"): void;
+  take(subject: Principal): void;
+  take(subject: "everyone"): void;
 
   /** Removes the caller's own entry. */
   leave(): void;

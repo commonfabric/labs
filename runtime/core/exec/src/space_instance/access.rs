@@ -93,10 +93,15 @@ pub fn captured_principal(
     labels: &mut commonfabric_core_kernel::LabelDictionary,
 ) -> Option<crate::Datum> {
     let value = row.field(plan.captured_principal(function)?).ok()?;
-    let crate::Value::Some(inner) = &*value.value else {
-        return None;
+    // Like OptionalGet, accept a present column stored directly or with a
+    // separate presence label. A delivered list row can use the direct form.
+    let mut result = match &*value.value {
+        crate::Value::Principal(_) => return Some(value.clone()),
+        crate::Value::Some(inner) if matches!(&*inner.value, crate::Value::Principal(_)) => {
+            inner.clone()
+        }
+        _ => return None,
     };
-    let mut result = inner.clone();
     result.label = crate::cfc::observe(labels, &result.label, &value.label).ok()?;
     Some(result)
 }

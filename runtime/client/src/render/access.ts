@@ -52,8 +52,11 @@ export function recordAccess(
 }
 
 /** Preserve the order of the control's displays in the signed review. */
-export function accessActs(control: Element): Act[] {
+export function accessActs(
+  control: Element,
+  disclosed?: ReadonlySet<Node>,
+): Act[] {
   return [...control.querySelectorAll("cf-access")].flatMap((node) =>
-    drawn.get(node) ?? []
+    !disclosed || disclosed.has(node) ? drawn.get(node) ?? [] : []
   );
 }

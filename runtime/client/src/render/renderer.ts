@@ -1184,7 +1184,16 @@ export class Renderer {
             return owner?.item?.key.toString() ?? mounted.path.at(-1)?.row;
           },
           acts: typeof Element !== "undefined" && element instanceof Element
-            ? accessActs(element)
+            ? accessActs(
+              element,
+              new Set(
+                review.discloses.flatMap((id) =>
+                  (holes.get(id) ?? []).flatMap(({ node }) =>
+                    node instanceof Element ? [node] : []
+                  )
+                ),
+              ),
+            )
             : [],
           disclosed,
           view,

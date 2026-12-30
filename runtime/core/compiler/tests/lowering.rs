@@ -6556,6 +6556,10 @@ fn a_membership_press_keeps_the_subject_and_role_of_the_call() {
         assert_eq!(sends.len(), 1);
         assert!(sends.contains(&EventTarget::Space { action }));
     }
+    refused(
+        &request(&source.replace(r#"give(person, "reader""#, r#"give("everyone", "owner""#)),
+        "Type error",
+    );
     refused(&request(&source.replace("reader", "other")), "Type error");
 }
 

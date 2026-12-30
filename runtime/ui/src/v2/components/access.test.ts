@@ -165,6 +165,7 @@ describe("cf-access", () => {
     expect(accessActs(control)).toEqual([]);
     await settle();
     const acts = accessActs(control);
+    expect(accessActs(control, new Set([take]))).toEqual([acts[1]]);
     expect(acts.map((act) => act.verb)).toEqual([
       spaceVerbs.grant,
       spaceVerbs.revoke,
@@ -190,6 +191,8 @@ describe("cf-access", () => {
       kind: "enum",
       value: 3,
     });
+    Object.assign(give, { accessSubject: "not a person" });
+    expect(accessActs(control).length).toBe(2);
     Object.assign(give, { accessSubject: undefined });
     expect(accessActs(control).length).toBe(2);
   });

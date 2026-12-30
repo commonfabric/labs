@@ -1697,12 +1697,12 @@ impl Live {
                             return Err("Missing application receipt".into());
                         };
                         self.application.pending |= !report.outbox.is_empty();
-                        changed = alters_members || !report.changed.is_empty();
+                        let applied = matches!(receipt.disposition, Disposition::Committed { .. });
+                        changed = (alters_members && applied) || !report.changed.is_empty();
                         personal = resume_rows.is_some()
                             && others.iter().all(|&id| id == instance)
                             && !consumes_claim
                             && changes_one_person(&report, &installed.plan);
-                        let applied = matches!(receipt.disposition, Disposition::Committed { .. });
                         if applied {
                             // The answer to a paired edit is read from the log,
                             // which does not keep this notice (CALL-31).
@@ -3074,6 +3074,8 @@ impl Execution<'_> {
                     .map_err(|_| review_failure(peer, message))?
                     .ok_or_else(|| review_failure(peer, message))?;
                 let id = approval.id;
+                // Only the verified interaction review binds the act list in
+                // signed_slice. The legacy nonce signature covers no acts.
                 if approval.slice.is_some()
                     && let Some((_, action)) = &template
                 {
@@ -5574,6 +5576,25 @@ fn installed_plan(
 }
 
 impl Live {
+    /// A handler may grant and revoke several entries together. Fire only
+    /// for the insertions whose original entry is still present.
+    pub(in crate::directory) fn inserted_members(
+        mut self,
+        previous: u64,
+        settings: &CreationPolicy,
+    ) -> HostResult<Self> {
+        let changes = self.core.store().member_changes_after(previous)?;
+        for change in changes.iter().filter(|c| c.before.is_none()) {
+            if let Some(entry) = self.core.store().members().entry(change.subject)
+                && entry.id == change.entry_id
+            {
+                let id = commonfabric_core_exec::runtime::SpaceMember::from(entry).id;
+                self = self.member_inserted(id, settings)?;
+            }
+        }
+        Ok(self)
+    }
+
     /// Run insertion handlers from the durable membership transition. No
     /// subscriber or caller-provided argument participates in the firing.
     pub(in crate::directory) fn member_inserted(

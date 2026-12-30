@@ -1489,6 +1489,12 @@ impl<'a> Checker<'a, '_> {
                         self.checked(subject, &T::Principal)?;
                     }
                     if let [_, role] = args
+                        && matches!(subject.get_inner_expression(), Expression::StringLiteral(l) if l.value == "everyone")
+                        && matches!(role.get_inner_expression(), Expression::StringLiteral(l) if l.value == "owner")
+                    {
+                        return Err(self.error(s, "everyone cannot be an owner"));
+                    }
+                    if let [_, role] = args
                         && !matches!(role.get_inner_expression(), Expression::StringLiteral(l) if matches!(l.value.as_str(), "reader" | "writer" | "owner"))
                     {
                         return Err(self.error(s, "give expects a literal role"));

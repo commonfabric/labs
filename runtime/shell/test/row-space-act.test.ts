@@ -14,6 +14,7 @@ import { describe, it } from "@commonfabric/test-support/test";
 import type { PersonalDirectory } from "../src/row/directory.ts";
 import {
   endDismissal,
+  reconcileMembership,
   resumeInterrupted,
   resumeSpaceAct,
 } from "../src/row/space-act.ts";
@@ -278,6 +279,7 @@ function interruptedLeave() {
   return {
     state,
     home,
+    connect,
 
     /** Has Home begin to carry out the Leave, as the first attempt did. */
     begin: (attempt = "first attempt") =>
@@ -329,6 +331,37 @@ const notice = `Leaving a space was interrupted · ${did} `;
 const listed = [
   { did, name: "Orders", membershipId: membership, role: "writer" },
 ];
+
+describe("reconcileMembership()", () => {
+  it("removes a departed membership without sending another leave", async () => {
+    using page = interruptedLeave();
+    page.state.acts = [];
+    page.state.entry = undefined;
+    expect(await reconcileMembership(page.connect, page.home, did)).toBe(true);
+    expect(page.state).toMatchObject({ spaces: [], runs: [], log: [] });
+  });
+
+  it("keeps a membership on view withdrawal or a connection failure", async () => {
+    using page = interruptedLeave();
+    expect(await reconcileMembership(page.connect, page.home, did)).toBe(false);
+    page.state.reachable = false;
+    await expect(reconcileMembership(page.connect, page.home, did)).rejects
+      .toThrow();
+    expect(page.state).toMatchObject({ spaces: listed, runs: [], log: [] });
+  });
+
+  it("retains the name and new membership after rejoining", async () => {
+    using page = interruptedLeave();
+    const later = "08".repeat(16);
+    page.state.entry = later;
+    expect(await reconcileMembership(page.connect, page.home, did)).toBe(true);
+    expect(page.state).toMatchObject({
+      spaces: [{ ...listed[0], membershipId: later }],
+      runs: [],
+      log: [],
+    });
+  });
+});
 
 describe("resumeInterrupted()", () => {
   it("finishes a Leave that Home did not begin with one press", async () => {

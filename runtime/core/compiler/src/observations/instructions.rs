@@ -259,7 +259,7 @@ impl Recorder<'_> {
                 self.observe(Slot, Value(row))?;
                 self.observe(Payload, Value(value))
             }
-            Space { subject, .. } => self.values(Payload, subject.as_slice()),
+            Space { subject, .. } => self.values(Slot, subject.as_slice()),
             RowRemove { row } => self.observe(Slot, Value(row)),
             RowMoveAfter { row, previous } => {
                 self.observe(Slot, Value(row))?;

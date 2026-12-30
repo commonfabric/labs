@@ -6390,23 +6390,13 @@ impl Shared {
                 if live.core.deleted() {
                     self.delete(id, slot)?;
                 } else if live.core.membership_position() > previous_members {
-                    let changes = live.core.store().member_changes_after(previous_members)?;
-                    if changes.iter().any(|c| c.after.is_some()) {
-                        super::create::checkpoint(&self.space_root(id), id, live.core.store())?;
+                    if let Err(error) =
+                        super::create::checkpoint(&self.space_root(id), id, live.core.store())
+                    {
+                        slot.fence(&*error);
+                        return Err(error);
                     }
-                    let inserted = changes
-                        .iter()
-                        .filter(|c| c.before.is_none())
-                        .filter_map(|c| {
-                            let entry = live.core.store().members().entry(c.subject)?;
-                            (entry.id == c.entry_id).then(|| {
-                                commonfabric_core_exec::runtime::SpaceMember::from(entry).id
-                            })
-                        })
-                        .collect::<Vec<_>>();
-                    for member in inserted {
-                        slot.update(|live| live.member_inserted(member, &self.policy))?;
-                    }
+                    slot.update(|live| live.inserted_members(previous_members, &self.policy))?;
                 }
                 if let Some((missing, aside)) = held.zip(admission.aside) {
                     *write = false;

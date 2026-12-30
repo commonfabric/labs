@@ -1,6 +1,7 @@
 /** Membership changes for a FabriChat room. */
 
 import {
+  type AdmitsSender,
   handler,
   type PatternState,
   type Principal,
@@ -69,8 +70,9 @@ export const removeAccess = handler<
   revokeAccess(s, event.subject);
 });
 
+/** The caller can remove their own roster row even after losing write access. */
 export const leaveRoom = handler<
-  void,
+  AdmitsSender<void>,
   Pick<Conversation, "departed" | "members" | "current">
 >((_, s, { issuer }) => {
   removeMember(s, issuer);

@@ -32,6 +32,23 @@ export const participants =
     ];
   });
 
+export const leaveAsReader =
+  test("a reader can leave after joining the roster", (t) => {
+    const ada = t.owner("Ada");
+    const ben = t.reader("Ben");
+    const room = FabriChat({
+      attachments: [],
+      members: [
+        { room: "studio", actor: ben, name: "Ben" },
+        { room: "studio", actor: ada, name: "Ada" },
+      ],
+    });
+    return [
+      ben.presses(button("Leave", room)),
+      ada.sees(room.participants, [{ name: "Ada" }]),
+    ];
+  });
+
 /** A join accepts no supplied identity, and requires a verified Home profile. */
 export const join =
   test("leaves participants untouched on a missing or unverified profile", (t) => {

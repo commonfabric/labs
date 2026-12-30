@@ -1527,7 +1527,7 @@ impl Live {
             settings,
             None,
         )?;
-        if self.core.membership_position() > previous_members {
+        if self.core.membership_position() > previous_members || self.core.deleted() {
             let mut frames = BTreeMap::new();
             let mut ended = Vec::new();
             self =
@@ -1537,8 +1537,15 @@ impl Live {
                 frames,
                 true,
                 None,
-                Publication::Departed(caller.id, ended),
+                if ended.is_empty() {
+                    Publication::Merge
+                } else {
+                    Publication::Departed(caller.id, ended)
+                },
             )?;
+            if !self.core.deleted() {
+                self = self.inserted_members(previous_members, settings)?;
+            }
         }
         self.application.pending |= !report.outbox.is_empty();
         if !report.changed.is_empty() {

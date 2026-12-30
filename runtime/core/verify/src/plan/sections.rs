@@ -1665,10 +1665,16 @@ impl Schema<'_> {
                         require(
                             matches!(&slot.sink, SinkClass::ComponentProperty { property } if property == name)
                                 && match field {
-                                    b"accessSubject" => matches!(
-                                        ty,
-                                        TypeDef::Principal | TypeDef::String | TypeDef::Enum { .. }
-                                    ),
+                                    // Literal text lowers to String. The displayed
+                                    // value must be everyone or a principal when
+                                    // reconstructing the signed terms.
+                                    b"accessSubject" => match ty {
+                                        TypeDef::Principal | TypeDef::String => true,
+                                        TypeDef::Enum { cases } => {
+                                            cases.values().all(|s| s.index_key() == b"everyone")
+                                        }
+                                        _ => false,
+                                    },
                                     b"accessMembers" | b"accessUntil" | b"accessLimit" => {
                                         *ty == TypeDef::Number
                                     }

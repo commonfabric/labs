@@ -12,6 +12,7 @@ import {
   once,
   pattern,
   type PatternState,
+  TITLE,
   UI,
 } from "@commonfabric/pattern-language";
 
@@ -190,6 +191,7 @@ export const FabriChat = pattern(
     } as const;
     const join = joinAsViewer(s);
     return {
+      [TITLE]: title,
       title,
       role,
       profileName: name,

@@ -656,6 +656,8 @@ impl InstructionCheck<'_, '_, '_> {
                         InvalidBinding,
                     )?;
                     self.operand(*id, &TypeDef::Principal)?;
+                } else {
+                    require(*action != SpaceAction::GiveOwner, InvalidBinding)?;
                 }
                 self.exact_result(None)?;
                 require(
