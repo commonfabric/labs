@@ -111,8 +111,13 @@ impl Response {
                 let Self::Settled(receipt) = &mut response else {
                     return None;
                 };
-                // A skipped detail still owns the observation slot.
-                if tag == 5 && had_unknown_detail {
+                // A skipped detail still owns the observation slot. The data of
+                // an unknown class can be a detail or a case, so its one label
+                // can have either tag.
+                if tag == 5
+                    && had_unknown_detail
+                    && !(has_unknown_class(receipt) && std::mem::take(&mut skipped_detail))
+                {
                     return None;
                 }
                 if tag == 2 && std::mem::take(&mut skipped_detail) {
@@ -395,6 +400,11 @@ fn stated(code: u8, bytes: &[u8]) -> Option<ReasonClass> {
         }
         _ => None,
     }
+}
+
+fn has_unknown_class(receipt: &Outcome) -> bool {
+    matches!(&receipt.disposition, Disposition::Refused { reason }
+        if matches!(reason.class(), ReasonClass::Unknown(_)))
 }
 
 fn observation_tag(receipt: &Outcome) -> Option<u8> {

@@ -134,6 +134,54 @@ fn an_unknown_class_is_not_read_as_a_known_one() {
     }
 }
 
+/// A later class can state a case, as `role` does, or a detail. The label of the
+/// refusal then has the tag 5 or 2.
+#[test]
+fn an_unknown_class_with_data_is_read_with_either_label() {
+    use commonfabric_core_protocol::outcome::{Disposition, ObservationLabel, encode_label};
+    let label = ObservationLabel {
+        id: 7,
+        label: Default::default(),
+    };
+    let field = 5 + encode_label(&label).unwrap().len();
+    let known = Response::Settled(Receipt {
+        not_kept: vec![],
+        observation: Some(Box::new(label.clone())),
+        event: None,
+        request: None,
+        generation: 1,
+        disposition: Disposition::Refused {
+            reason: Reason::new(ReasonClass::ENDED),
+        },
+    });
+    let mut bytes = known.encode().unwrap();
+    let tag = bytes.len() - field;
+    // The class, the length of its data, the case and the count of fields.
+    let class = tag - 10;
+    assert_eq!((bytes[class], bytes[tag]), (12, 5));
+    bytes[class] = LATER;
+    for (sent, kept) in [(5, Some(label)), (2, None)] {
+        bytes[tag] = sent;
+        let Some(Response::Settled(receipt)) = Response::decode(None, &bytes) else {
+            panic!("Expected a refusal with the label {sent}")
+        };
+        let Disposition::Refused { reason } = receipt.disposition else {
+            panic!("Expected a refusal")
+        };
+        assert_eq!(reason.class(), ReasonClass::Unknown(LATER));
+        assert_eq!(receipt.observation.as_deref(), kept.as_ref());
+    }
+    let count = (tag - 4..tag).find(|&at| bytes[at] == 1).unwrap();
+    bytes[count] = 2;
+    for tags in [[5, 2], [2, 5], [5, 5]] {
+        let mut two = bytes.clone();
+        two[tag] = tags[0];
+        two.extend_from_slice(&bytes[tag..]);
+        two[tag + field] = tags[1];
+        assert_eq!(Response::decode(None, &two), None, "{tags:?}");
+    }
+}
+
 /// A frame that settles two events, the first with `first` as its reply.
 fn frame(first: &[u8]) -> Vec<u8> {
     let reply = |id: u8| EventOutcome {
