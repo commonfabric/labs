@@ -641,6 +641,162 @@ pub fn release_parts(image: &mut Image, parts: &PartAddresses) {
     }
 }
 
+/// Empties each column that only the parts of the page read, where the server
+/// draws the parts. A part's own window has the values that it shows. Returns
+/// whether a column changed.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn empty_captures(
+    plan: &ExecutablePlan,
+    image: &mut Image,
+    labels: &mut LabelDictionary,
+) -> Result<bool, Refusal> {
+    let mut changed = false;
+    let mut captures = PlanTable::new();
+    for (&(id, _), output) in image {
+        let types = columns(plan, id)?;
+        let captured = captures
+            .entry(id)
+            .or_insert_with(|| part_captures(plan, plan.views[&id].query));
+        for row in &mut output.rows {
+            for column in captured.iter() {
+                let Some(field) = row.fields.get_mut(&column.0) else {
+                    continue;
+                };
+                let ty = types.get(column).ok_or(Refusal::InvalidInput)?;
+                let value = field.restore(plan, ty, labels)?;
+                let empty = emptied(plan, ty.ty, ty.optional, &value);
+                if empty != value {
+                    *field = Field::pack(plan, ty, &empty, labels)?;
+                    changed = true;
+                }
+            }
+        }
+    }
+    Ok(changed)
+}
+
+/// The least value of a type, under the label of `value`. A value stays as it is
+/// if it holds a reference or a file, which a gesture or a fetch can name, or if
+/// its parts have different labels, or if its type has no empty value.
+#[cfg(not(target_arch = "wasm32"))]
+fn emptied(plan: &ExecutablePlan, ty: TypeId, optional: bool, value: &Datum) -> Datum {
+    fn plain(value: &Datum, label: &TimedLabel) -> bool {
+        let named = matches!(&*value.value, Value::Reference(_) | Value::Blob(_));
+        value.label == *label
+            && value.reason().is_none()
+            && !named
+            && value.children().all(|child| plain(child, label))
+    }
+    let empty = match (&plan.types[ty.0 as usize], &*value.value) {
+        _ if !plain(value, &value.label) => return value.clone(),
+        (TypeDef::Optional { .. }, _) => Value::Undefined,
+        _ if optional => Value::Undefined,
+        (TypeDef::Array { .. }, _) => Value::Array(vec![]),
+        (TypeDef::String, _) => Value::Text("".into()),
+        (TypeDef::Record { fields }, Value::Record(values)) => Value::Record(
+            values
+                .iter()
+                .map(|(&id, value)| match &fields[&id] {
+                    // `pack` joins the label of an absent member into the record's.
+                    member if member.optional => (id, value.clone()),
+                    member => (id, emptied(plan, member.ty, false, value)),
+                })
+                .collect(),
+        ),
+        _ => return value.clone(),
+    };
+    Datum::new(empty, value.label.clone())
+}
+
+/// The columns of `query` that applied patterns read and nothing else on the
+/// page does. A verb that the page passes to a part belongs to the page.
+#[cfg(not(target_arch = "wasm32"))]
+fn part_captures(plan: &ExecutablePlan, query: QueryId) -> PlanSet<FieldId> {
+    let mut fields = PlanSet::new();
+    let mut kept = PlanSet::new();
+    let mut functions = Vec::new();
+    let mut bindings = Vec::new();
+    // Views of one query share its rows in the browser.
+    let views = plan.views.iter().filter(|(_, view)| view.query == query);
+    for (&id, _) in views {
+        fields.extend(application_fields(plan, id));
+        for template in plan.templates.values().filter(|t| t.view == id) {
+            kept.extend(template.holes.values().map(|hole| hole.field));
+            let mut nodes = vec![&template.root];
+            while let Some(node) = nodes.pop() {
+                let (events, children) = match node {
+                    TemplateNode::Element {
+                        events, children, ..
+                    }
+                    | TemplateNode::Component {
+                        events, children, ..
+                    } => (Some(events), children.as_slice()),
+                    TemplateNode::Guest { events, .. } => (Some(events), &[][..]),
+                    TemplateNode::Fragment { children } => (None, children.as_slice()),
+                    TemplateNode::Application {
+                        sub_plan,
+                        bindings: own,
+                    } => {
+                        let site = &plan.sub_plans[sub_plan].bindings;
+                        let passed = site.values().chain(own.values());
+                        bindings.extend(passed.filter(|b| matches!(b, Binding::Verb { .. })));
+                        (None, &[][..])
+                    }
+                    _ => (None, &[][..]),
+                };
+                nodes.extend(children);
+                for event in events.into_iter().flat_map(|events| events.values()) {
+                    if event.lookups.iter().any(|lookup| lookup.query == query) {
+                        return PlanSet::new();
+                    }
+                    if let EventBindingTarget::VerbRef { reference }
+                    | EventBindingTarget::FieldRef { reference } = &event.target
+                    {
+                        bindings.push(reference);
+                    }
+                    let lookups = event.lookups.iter().flat_map(|l| l.parameters.values());
+                    for argument in event.arguments.values().chain(lookups) {
+                        match argument {
+                            EventArgument::Column { field }
+                            | EventArgument::GuestRow {
+                                collection: field, ..
+                            } => {
+                                kept.insert(*field);
+                            }
+                            EventArgument::Compute { function } => functions.push(*function),
+                            _ => {}
+                        }
+                    }
+                }
+            }
+        }
+    }
+    while let Some(binding) = bindings.pop() {
+        match binding {
+            Binding::Column { field } | Binding::FieldRef { row: field, .. } => {
+                kept.insert(*field);
+            }
+            Binding::Compute { function } => functions.push(*function),
+            Binding::Verb { state, .. } => bindings.extend(state.values()),
+            Binding::Query { captured, .. } => bindings.extend(captured.values()),
+            _ => {}
+        }
+    }
+    let Some(functions) = plan.reachable(functions) else {
+        return PlanSet::new();
+    };
+    for function in functions {
+        let body = &plan.functions[function.0 as usize].body;
+        body.operations(&mut |operation| {
+            if let Operation::RowGet { field, .. } = operation {
+                kept.insert(*field);
+            }
+        });
+    }
+    fields.retain(|field| !kept.contains(field));
+    fields
+}
+
 /// Withholds each released outside address whose label `admits` refuses. A
 /// session with a limit on its reads still gets the rest of the view.
 #[cfg(not(target_arch = "wasm32"))]
@@ -2468,6 +2624,155 @@ mod tests {
         let mut finished = Image::new();
         finished.insert((fixture::VIEW, 1), Output::default());
         assert!(held(finished).is_empty());
+    }
+
+    /// The page passes columns 10 to 17 to a part. Column 10 is also a hole of the
+    /// page, and its own events and the verb that it passes read the others up to 15.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn only_columns_that_nothing_but_a_part_reads_are_captures_of_the_part() {
+        use crate::browser_fixture as fixture;
+
+        let mut plan = fixture::fixture();
+        fixture::scan_template(&mut plan, fixture::REL, fixture::ROW);
+        let (query, sub_plan) = (plan.views[&fixture::VIEW].query, SubPlanUseId(0));
+        let mut reads = |field| {
+            let mut function = plan.functions[0].clone();
+            function.calls.clear();
+            function.body.instructions = vec![Instruction {
+                result: Some(TypeId(0)),
+                operation: Operation::RowGet {
+                    row: ValueId(0),
+                    field: FieldId(field),
+                },
+            }];
+            plan.functions.push(function);
+            FunctionId(plan.functions.len() as u32 - 1)
+        };
+        let [shared, own] = [15, 17].map(&mut reads);
+        let column = |field| Binding::Column {
+            field: FieldId(field),
+        };
+        plan.sub_plans.insert(
+            sub_plan,
+            SubPlanUse {
+                target: SubPlanTarget::Plan {
+                    hash: PlanHash([1; 32]),
+                },
+                mode: SubPlanMode::Once,
+                bindings: [(InputId(16), column(16))].into(),
+                site: SiteId([3; 32]),
+            },
+        );
+        let template = plan.templates.get_mut(&TemplateId(0)).unwrap();
+        template.holes.get_mut(&HoleId(0)).unwrap().field = FieldId(10);
+        let mut button = template.root.clone();
+        let TemplateNode::Element { events, .. } = &mut button else {
+            unreachable!()
+        };
+        let event = events.get_mut(&Text::from("click")).unwrap();
+        event.target = EventBindingTarget::VerbRef {
+            reference: column(12),
+        };
+        event.arguments = [
+            EventArgument::Column { field: FieldId(11) },
+            EventArgument::GuestRow {
+                name: "row".into(),
+                collection: FieldId(13),
+            },
+            EventArgument::Compute { function: shared },
+        ]
+        .into_iter()
+        .enumerate()
+        .map(|(at, argument)| (FieldId(at as u32), argument))
+        .collect();
+        let verb = Binding::Verb {
+            handler: fixture::HANDLER,
+            state: [(ParameterId(0), column(14))].into(),
+        };
+        let mut bindings: PlanTable<_, _> = (10..15)
+            .map(|field| (InputId(field), column(field)))
+            .collect();
+        bindings.insert(InputId(15), Binding::Compute { function: shared });
+        bindings.insert(InputId(17), Binding::Compute { function: own });
+        bindings.insert(InputId(18), verb);
+        template.root = TemplateNode::Fragment {
+            children: vec![button, TemplateNode::Application { sub_plan, bindings }],
+        };
+        let captures = |plan: &ExecutablePlan| part_captures(plan, query);
+        assert_eq!(captures(&plan), [FieldId(16), FieldId(17)].into());
+
+        // A handler that looks up the rows of the page reads all their columns.
+        let TemplateNode::Fragment { children } =
+            &mut plan.templates.get_mut(&TemplateId(0)).unwrap().root
+        else {
+            unreachable!()
+        };
+        let TemplateNode::Element { events, .. } = &mut children[0] else {
+            unreachable!()
+        };
+        let event = events.get_mut(&Text::from("click")).unwrap();
+        event.lookups = vec![EventLookup {
+            query,
+            parameters: Default::default(),
+        }];
+        assert_eq!(captures(&plan), PlanSet::new());
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_value_is_emptied_under_its_own_label_or_stays() {
+        use commonfabric_core_kernel::Atom;
+
+        let mut plan = crate::browser_fixture::fixture();
+        let mut add = |ty| {
+            plan.types.push(ty);
+            TypeId(plan.types.len() as u32 - 1)
+        };
+        let field = |ty, optional| FieldType {
+            ty,
+            optional,
+            requires_integrity: None,
+        };
+        let text = add(TypeDef::String);
+        let list = add(TypeDef::Array { element: text });
+        let record = add(TypeDef::Record {
+            fields: [(0, field(text, false)), (1, field(text, true))].into(),
+        });
+        let mut labels = LabelDictionary::new();
+        let mut private = |name: &str| {
+            let reader = Label {
+                confidentiality: vec![vec![Atom::User(name.into())]],
+                integrity: vec![],
+            };
+            labels.intern(reader).unwrap()
+        };
+        let [one, other] = ["one", "other"].map(&mut private);
+        let words = |label: &TimedLabel| Datum::new(Value::Text("words".into()), label.clone());
+        let blank = Datum::new(Value::Text("".into()), one.clone());
+        let all = |value| Datum::new(value, one.clone());
+        let emptied = |ty, optional, value: &Datum| emptied(&plan, ty, optional, value);
+
+        assert_eq!(emptied(text, false, &words(&one)), blank);
+        let some = all(Value::Some(words(&one)));
+        assert_eq!(emptied(text, true, &some), all(Value::Undefined));
+        let items = all(Value::Array(vec![words(&one), words(&one)]));
+        assert_eq!(emptied(list, false, &items), all(Value::Array(vec![])));
+        let parts = |first| all(Value::Record([(0, first), (1, words(&one))].into()));
+        assert_eq!(emptied(record, false, &parts(words(&one))), parts(blank));
+
+        // An empty list has no items to carry their labels.
+        for (ty, optional, mixed) in [
+            (
+                list,
+                false,
+                all(Value::Array(vec![words(&one), words(&other)])),
+            ),
+            (record, false, parts(words(&other))),
+            (text, true, all(Value::Some(words(&other)))),
+        ] {
+            assert_eq!(emptied(ty, optional, &mixed), mixed);
+        }
     }
 
     #[test]

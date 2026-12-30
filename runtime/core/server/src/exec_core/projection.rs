@@ -1425,6 +1425,11 @@ impl Read<'_> {
                 None
             };
             views::release_parts(&mut result, &parts);
+            // `prediction_rows` compares stored rows with these columns.
+            if mounts.is_some() && demand.prediction.is_empty() {
+                views::empty_captures(plan, &mut result, dictionary)
+                    .map_err(|e| Failure::new("part_inputs", e).at("projection", request.view))?;
+            }
             self.release_links(
                 plan,
                 &mut result,

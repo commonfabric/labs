@@ -1650,6 +1650,10 @@ impl Subscription {
             drop(admission);
             read.finish(projection.classes);
         }
+        // The choice of the confirmed rows above compares the full columns.
+        if windows.draws_parts {
+            views::empty_captures(plan, &mut image, labels).ok()?;
+        }
         let mut expiry = projection.provider_expiry;
         expiry.include(windows.expiry);
         expiry.include(ProviderExpiry::shown(plan, request.view, policy.time));
