@@ -988,7 +988,7 @@ impl Live {
     /// Whether an event could not read other spaces at one state, and this
     /// server serves all of those spaces.
     pub(super) fn missed_local_sources(&self) -> bool {
-        let busy = self.application.busy_sources.borrow();
+        let busy = self.notes.busy_sources.borrow();
         let directory = self.application.directory.upgrade();
         !busy.is_empty()
             && directory.is_some_and(|directory| {
@@ -1538,7 +1538,7 @@ impl Live {
         );
         let over_day = execution.over_day.get();
         // A busy space or conflicting cuts need a fresh evaluation.
-        let busy = self.application.busy_sources.borrow().first().copied();
+        let busy = self.notes.busy_sources.borrow().first().copied();
         if let Some(space) = busy {
             let served = self.missed_local_sources();
             self.application.reserved()?.release(&entry);

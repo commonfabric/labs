@@ -898,6 +898,37 @@ mod tests {
     }
 
     #[test]
+    fn an_answer_frame_requires_one_recovery_flag_per_outcome() {
+        use super::super::outcome::Response;
+
+        let answer = |tag, flags: &[u8]| {
+            let mut write = Writer::message(tag);
+            write.u64(1).unwrap();
+            blob_out(&mut write, flags).unwrap();
+            tables(&mut write, &[], &[], &[], &Label::clone).unwrap();
+            count(&mut write, 0).unwrap();
+            count(&mut write, 2).unwrap();
+            let busy = Response::Busy { retry_after_ms: 0 }.encode().unwrap();
+            for event in [1, 2] {
+                identifier(&mut write, &[event]).unwrap();
+                blob_out(&mut write, &busy).unwrap();
+            }
+            write.finish_message().unwrap()
+        };
+        for tag in [0x65, 0x75] {
+            let mut core = crate::Core::default();
+            for flags in [&[1][..], &[1, 0, 1], &[1, 2]] {
+                assert_eq!(core.deliver(&answer(tag, flags))[5], 1);
+            }
+            // Invalid frames leave the ordinal for the mixed answer.
+            assert_eq!(
+                core.deliver(&answer(tag, &[1, 0])),
+                b"CRAB\x01\0\x01\0\0\0\0\0\0\0\0\0\0\0"
+            );
+        }
+    }
+
+    #[test]
     fn t_conn_19_a_frame_with_an_unknown_kind_of_outcome_is_applied() {
         let settle = |outcome| {
             let message = Frame {
