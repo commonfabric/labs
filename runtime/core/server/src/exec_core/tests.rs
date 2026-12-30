@@ -514,8 +514,12 @@ fn cold_bound_input_and_first_event_charge_external_reads_to_the_store() -> Host
         store.take_work();
         let before = binding::thread_io();
         if let Some(batch) = batch {
-            core.bindings
-                .prepare_events(core.image.as_mut().unwrap(), &store, &batch.events)?;
+            core.bindings.prepare_events(
+                core.image.as_mut().unwrap(),
+                &store,
+                &Worlds::default(),
+                &batch.events,
+            )?;
         } else {
             core.prepare_view(&mut store, &labels, actor, &scan_request(instance))?;
         }

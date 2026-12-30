@@ -742,7 +742,11 @@ impl<'a> Checker<'a, '_> {
                     if k.starts_with("data-ui-")
                         && !matches!(&a.value,Some(JSXAttributeValue::StringLiteral(l)) if !l.value.trim().is_empty())
                     {
-                        return Err(c.error(a.span, "use literal trusted surface metadata"));
+                        let message = format!(
+                            "write `{k}` as a quoted text. A person reviews this control by its \
+                             name, so the pattern cannot compute it"
+                        );
+                        return Err(c.error(a.span, &message));
                     }
                     if tag == "cf-cfc-authorship" && k == "avatar" {
                         return Err(c.error(a.span, "remove avatar, which draws nothing"));

@@ -6185,28 +6185,12 @@ export default pattern((s:PatternState<State>)=>({title:s.title}));"#;
         r#"TrustedActionUiContract<string,"Save","Surface",[]>"#,
         r#"TrustedActionUiContract<string,"Save","Surface",["Rendered",string]>"#,
         r#"Cfc<string,{confidentiality:[];unknown:true}>"#,
+        r#"Cfc<string,{uiContract:{helper:"UiAction";action:"Save";trustedPattern:"Surface";requiredEventIntegrity:["Surface"];command:string}}>"#,
+        r#"Cfc<string,{uiContract:{helper:"UiAction";action:"Save";trustedPattern:"Surface";requiredEventIntegrity:["Surface"];command:"other"}}>"#,
         r#"Cfc<string,{uiContract:{helper:"UiAction";action:"Save";trustedPattern:"Surface"}}>"#,
     ] {
         refused(&request(&src.replace("POLICY", policy)), "PLAN-50");
     }
-}
-
-/// A plan lists the texts in which a press gives a command only once every
-/// server can read such a plan (LABEL-129).
-#[test]
-fn no_plan_lists_the_commands_of_a_press_yet() {
-    let src = r#"
-    import {handler,pattern,type PatternState,type NAME} from '@commonfabric/pattern-language';
-    const save=handler<void,{title:string}>((_,s)=>{s.title="ok"});
-    type State={title:NAME<string,typeof save,"Save","Surface">};
-    export const App=pattern((s:PatternState<State>)=>({save:save(s)}));"#;
-    let (_, plan) = accepted(&request(&src.replace("NAME", "TrustedActionWrite")));
-    assert!(plan.interface.commands.is_empty());
-    let declared = check_types(&request(&src.replace("NAME", "CommandByAction")));
-    assert!(
-        matches!(declared, CompileResponse::Rejected(_)),
-        "{declared:?}"
-    );
 }
 
 #[test]
@@ -7360,7 +7344,7 @@ fn component_properties_and_events_have_registered_types() {
         ),
         (
             "<p data-ui-pattern={s.text}/>",
-            "use literal trusted surface metadata",
+            "write `data-ui-pattern` as a quoted text",
         ),
         (
             "<p discloses={s.text}/>",

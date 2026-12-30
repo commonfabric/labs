@@ -1289,6 +1289,7 @@ impl IssueWriter {
             actor: self.actor,
             session: self.session,
             proof: self.proof.clone(),
+            presses: vec![],
         }
     }
 

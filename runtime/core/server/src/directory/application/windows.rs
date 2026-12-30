@@ -352,6 +352,8 @@ impl mounts::Source for DirectoryWindows<'_> {
 /// Rebuilds only bindings of a currently mounted control under the viewer's display ceiling.
 pub(in crate::directory) struct Action {
     pub contract: commonfabric_core_ir::plan::UiContract,
+    /// The whole text of the control, or the name of its action.
+    pub words: Option<String>,
     pub disclosed: BTreeMap<String, String>,
     pub acts: Vec<commonfabric_core_kernel::trusted::interaction::Act>,
     pub bindings: BTreeMap<String, (Vec<u8>, Vec<u8>)>,
@@ -1042,6 +1044,9 @@ fn action_for(
     }
     Some(Action {
         contract,
+        words: template.reviewed_words(action.action_node, &plan.constants, &|hole| {
+            disclosed.get(&hole.0.to_string()).cloned()
+        }),
         acts: commonfabric_core_exec::space_instance::access_acts(
             core.space_id(),
             || core.queue_roles().count(),
