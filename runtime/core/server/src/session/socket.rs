@@ -14,7 +14,7 @@ use crate::interconnect::{
 use crate::lifecycle::chain::{Keys, Verified};
 use crate::protocol::{Outcome, ReadOptions};
 use crate::{
-    lifecycle::{D52_COMPACT, Lease, refuse},
+    lifecycle::{D52_COMPACT, Lease, SIGNED_ACTS, refuse},
     protocol::{EventOutcome, FrameMessage, ReasonClass, Refusal, RefusalMessage, ServerMessage},
     resolve::RoutedSession,
 };
@@ -277,6 +277,9 @@ fn authenticate(
         }
         for (enabled, name) in [
             (lease.signed, "d52"),
+            // Every signed session needs the membership format, even with
+            // a custom deployment offer list.
+            (lease.signed, SIGNED_ACTS),
             (lease.live_edits, "live-edits"),
             (lease.restore_gap, "restore-gap"),
             (lease.mount_reuse, "mount-reuse"),
@@ -707,7 +710,8 @@ impl Routing {
                         render.is_none()
                     } else {
                         event.evidence.is_some()
-                            && now.saturating_sub(event.created_at_ms as u64) > auth.validity
+                            && now.saturating_sub(event.created_at_ms as u64)
+                                > commonfabric_core_protocol::interaction::ACT_LIFETIME_MS
                     };
                 if stale || error == Some(BurstError::Expired) {
                     use commonfabric_core_protocol::interaction::{Failure, Reason};
@@ -1932,7 +1936,7 @@ async fn run(
 }
 
 fn end_message(reason: End) -> Option<Vec<u8>> {
-    let mut bytes = closing(match reason {
+    closing(match reason {
         End::Released => {
             return Control::Closing {
                 reason: Closing::Restart,
@@ -1942,15 +1946,10 @@ fn end_message(reason: End) -> Option<Vec<u8>> {
         }
         End::Session(c) => c,
         End::NotRun => Closing::Restart,
-        End::Protocol => Closing::Features,
+        End::Protocol => Closing::Protocol,
         End::Refused(_) => Closing::Authority,
     })
-    .encode()?;
-    if matches!(reason, End::Protocol) {
-        // The ABI reserves wire reason 4 for protocol errors.
-        *bytes.last_mut()? = 4;
-    }
-    Some(bytes)
+    .encode()
 }
 
 fn closing(reason: Closing) -> Control {

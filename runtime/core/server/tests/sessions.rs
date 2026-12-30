@@ -358,6 +358,28 @@ async fn t_conn_2_negotiates_features_and_engine_support_independently_of_builds
 }
 
 #[tokio::test]
+async fn a_signed_session_learns_the_membership_format_even_with_custom_offers() {
+    use commonfabric_core_server::lifecycle::{D52_COMPACT, SIGNED_ACTS};
+    let server = Server::start().await;
+    for custom in [false, true] {
+        if custom {
+            server.sessions.set_features(Features {
+                offers: vec!["base".into(), D52_COMPACT.into()],
+                requires: vec!["base".into()],
+            });
+        }
+        let (mut socket, mut open) = server.challenge().await;
+        open.understands.push(SIGNED_ACTS.into());
+        open.requires.push(D52_COMPACT.into());
+        let Control::Welcome { offers, .. } = exchange(&mut socket, open).await else {
+            panic!("expected a signed session");
+        };
+        assert_eq!(offers.iter().filter(|name| *name == SIGNED_ACTS).count(), 1);
+    }
+    server.shutdown().await;
+}
+
+#[tokio::test]
 async fn compact_withdrawal_closes_signed_sessions_and_refuses_new_ones() {
     use commonfabric_core_server::lifecycle::D52_COMPACT;
     let server = Server::start().await;
@@ -947,7 +969,8 @@ async fn t_conn_12_description_is_signed_and_independent_of_spaces() {
                 "first-view",
                 "held-plans",
                 "editor-occurrence",
-                "event-provenance"
+                "event-provenance",
+                "signed-acts"
             ])
         );
         let (mut socket, welcome) = server.connect().await;

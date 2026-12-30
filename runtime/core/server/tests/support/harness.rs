@@ -561,6 +561,7 @@ fn confirmation(app: &Inbox, first: &FirstMessage, n: u8, decision: Decision<'_>
         snapshot_digest: snapshot_digest(&[], sha256).unwrap(),
         discloses_digest: discloses_digest(&[], sha256).unwrap(),
         inputs_digest: discloses_digest(&bindings, sha256).unwrap(),
+        acts: vec![],
     };
     wire::Signed {
         request_id: n.into(),

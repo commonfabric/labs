@@ -29,11 +29,11 @@ import { placeholder } from "./tiles/placeholder.ts";
 import { prodErrors } from "./tiles/prod-errors.ts";
 import { prodUptime } from "./tiles/prod-uptime.ts";
 import { recentCommits } from "./tiles/recent-commits.ts";
-import { routerUsage } from "./tiles/router-usage.ts";
 import {
   cfsSelectionTiles,
   labsSelectionTiles,
 } from "./tiles/test-selection.ts";
+import { usage } from "./tiles/usage.ts";
 
 const { flakes: labsFlakes, selection: labsSelection } = labsSelectionTiles;
 const { flakes: cfsFlakes, selection: cfsSelection } = cfsSelectionTiles;
@@ -51,7 +51,7 @@ const FOUR_ACROSS: Tile[][] = [
   [benchmark,     labsFlakes,       cfsFlakes,       githubCiSpend],
   [prodUptime,    labsSelection,    cfsSelection,    gcpSpend],
   [prodErrors,    labsCoverageDebt, cfsCoverageDebt, modelSpend],
-  [routerUsage,   placeholder,      placeholder,     placeholder],
+  [usage,         placeholder,      placeholder,     placeholder],
   [onboarding,    dau,              githubMembers,   discordOnline],
 ];
 
@@ -73,7 +73,7 @@ const THREE_ACROSS: Tile[][] = [
   [labsSelection,    cfsSelection,    dau],
   [labsCoverageDebt, cfsCoverageDebt, githubMembers],
   [placeholder,      placeholder,     discordOnline],
-  [prodUptime,       prodErrors,      routerUsage],
+  [prodUptime,       prodErrors,      usage],
   [githubCiSpend,    gcpSpend,        modelSpend],
 ];
 
@@ -82,7 +82,7 @@ const FIVE_ACROSS: Arrangement<Tile> = [
   [labsCiDuration,   cfsCiDuration,   weaverCiDuration, benchmark,     onboarding],
   [labsFlakes,       cfsFlakes,       prodUptime,       githubCiSpend, dau],
   [labsSelection,    cfsSelection,    prodErrors,       gcpSpend,      githubMembers],
-  [labsCoverageDebt, cfsCoverageDebt, routerUsage,      modelSpend,    discordOnline],
+  [labsCoverageDebt, cfsCoverageDebt, usage,            modelSpend,    discordOnline],
 ];
 
 /** Returns `rows` turned on its side: a row for each of its columns. */
@@ -117,7 +117,7 @@ const ONE_ACROSS: Arrangement<Tile> = [
   benchmark,
   prodUptime,
   prodErrors,
-  routerUsage,
+  usage,
   githubCiSpend,
   gcpSpend,
   modelSpend,

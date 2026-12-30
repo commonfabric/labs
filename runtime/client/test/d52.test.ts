@@ -258,6 +258,9 @@ describe("D52 session-bound interactions", () => {
         write: (_key, queue) => {
           records = queue;
         },
+        update: (_key, change) => {
+          records = change(records);
+        },
       });
     const store = open();
     store.track({
@@ -1425,53 +1428,60 @@ describe("D52 session-bound interactions", () => {
     expect(sent).toHaveLength(1);
   });
 
-  it("keeps the caller's SPACE-25 recovery ID even when the reply is lost", async () => {
-    const { opening, sent, key, deliver, socket } = welcomeDriver([
-      "base",
-      "d52",
-      "d52-compact",
-    ]);
-    const driver = await opening;
-    const resolving = driver.resolve("cf://localhost/" + key.did + "/~space");
-    const instance = bytes(32, 3).toHex();
-    const plan = bytes(32, 5).toHex();
-    deliver(encodeResolution({
-      kind: "resolved",
-      seq: 1n,
-      requestId: 1,
-      result: {
-        kind: "found",
-        entity: instance,
-        space: parseDid(key.did)!.toHex(),
-        canonical: "cf://localhost/" + key.did + "/~space",
-        target: { kind: "instance", lineage: bytes().toHex(), plan },
-      },
-    }));
-    expect((await resolving).kind).toBe("found");
-    expect(await driver.spaceInstance()).toBe(instance);
-    const recovering = driver.recover(10n, () => true);
-    await Promise.resolve();
-    expect(sent.map((b) => b[5])).toEqual([14, 20, 41]);
-    const recovery = decodeSigned(sent[2]);
-    if (recovery.kind !== "event") throw new Error("Expected recovery event");
-    expect(recovery.planHash.toHex()).toBe(plan);
-    expect(recovery.target.instance.toHex()).toBe(instance);
-    const id = bytes(32, 15).toHex();
-    const call = driver.reviewSpace(
-      { instance: bytes().toHex(), planHash: bytes().toHex(), handler: 1 },
-      bytes(8),
-      () => Promise.resolve(true),
-      id,
-    );
-    await Promise.resolve();
-    expect(sent).toHaveLength(4);
-    socket.onclose!(new CloseEvent("close"));
-    await expect(recovering).rejects.toThrow();
-    await expect(call).rejects.toThrow();
-    const signed = decodeSigned(sent[3]);
-    if (signed.kind !== "event") throw new Error("Missing review");
-    expect(signed.clientEventId.toHex()).toBe(id);
-  });
+  for (const acts of [false, true]) {
+    it(`signs recovery and grants ${acts ? "with" : "without"} signed-acts and keeps the caller's ID on a lost reply`, async () => {
+      const { opening, sent, key, deliver, socket } = welcomeDriver([
+        "base",
+        "d52",
+        "d52-compact",
+        ...(acts ? ["signed-acts"] : []),
+      ]);
+      const driver = await opening;
+      const resolving = driver.resolve("cf://localhost/" + key.did + "/~space");
+      const instance = bytes(32, 3).toHex();
+      const plan = bytes(32, 5).toHex();
+      deliver(encodeResolution({
+        kind: "resolved",
+        seq: 1n,
+        requestId: 1,
+        result: {
+          kind: "found",
+          entity: instance,
+          space: parseDid(key.did)!.toHex(),
+          canonical: "cf://localhost/" + key.did + "/~space",
+          target: { kind: "instance", lineage: bytes().toHex(), plan },
+        },
+      }));
+      expect((await resolving).kind).toBe("found");
+      expect(await driver.spaceInstance()).toBe(instance);
+      const recovering = driver.recover(10n, () => true);
+      await Promise.resolve();
+      expect(sent.map((b) => b[5])).toEqual([14, 20, 41]);
+      const recovery = decodeSigned(sent[2]);
+      if (recovery.kind !== "event") throw new Error("Expected recovery event");
+      expect(recovery.authority.kind).toBe(
+        acts ? "ordinary" : "spaceConfirmation",
+      );
+      expect(recovery.planHash.toHex()).toBe(plan);
+      expect(recovery.target.instance.toHex()).toBe(instance);
+      const id = bytes(32, 15).toHex();
+      const call = driver.reviewSpace(
+        { instance: bytes().toHex(), planHash: bytes().toHex(), handler: 1 },
+        bytes(8),
+        () => Promise.resolve(true),
+        id,
+      );
+      await Promise.resolve();
+      expect(sent).toHaveLength(4);
+      socket.onclose!(new CloseEvent("close"));
+      await expect(recovering).rejects.toThrow();
+      await expect(call).rejects.toThrow();
+      const signed = decodeSigned(sent[3]);
+      if (signed.kind !== "event") throw new Error("Missing review");
+      expect(signed.clientEventId.toHex()).toBe(id);
+      expect(signed.authority.kind).toBe(acts ? "space" : "spaceConfirmation");
+    });
+  }
 
   it("CONN-26 and CLIENT-112 sign immediately, rotate and retain the predecessor", () => {
     const { key, publicKey, binding, target, space } = fixture();
@@ -1670,7 +1680,12 @@ describe("D52 session-bound interactions", () => {
         requestId: 1,
         spaceId: publicKey,
         target: { instance: space.instance, handler: 1 },
-        authority: { kind: "space", surface: 1 },
+        authority: {
+          kind: "space",
+          surface: 1,
+          untilMs: 86_400_042n,
+          act: { space: parseDid(key.did)!, verb: 1, terms: bytes(12) },
+        },
         createdAtMs: 42n,
         eventSeq: 1n,
         planHash: space.planHash,
@@ -2033,6 +2048,7 @@ describe("D52 session-bound interactions", () => {
       snapshotDigest: snapshotDigest(current),
       disclosesDigest: disclosesDigest(current),
       inputsDigest: bytes(),
+      acts: [],
     };
     const event = sign(
       {
@@ -2086,6 +2102,7 @@ describe("D52 session-bound interactions", () => {
     const store = new PendingEventsStore("d52", "principal", "tab", {
       read: () => undefined,
       write: () => {},
+      update: () => {},
     });
     for (
       const [id, gen, kind] of [

@@ -2240,6 +2240,18 @@ async fn upload(State(state): State<Arc<HttpState>>, request: Request) -> Respon
     store_upload(&state, peer, space, media, bytes, false).await
 }
 
+fn upload_fault(
+    directory: &crate::directory::Shared,
+    space: [u8; 32],
+    error: Box<dyn std::error::Error + Send + Sync>,
+) -> Response {
+    if error.is::<crate::interconnect::GateRefusal>() || crate::directory::retryable_wake(&*error) {
+        return unavailable();
+    }
+    eprintln!("Could not store an upload: {error}");
+    without_space(directory, space, StatusCode::INTERNAL_SERVER_ERROR)
+}
+
 /// Stores one file and answers with the receipt that an event needs.
 async fn store_upload(
     state: &HttpState,
@@ -2262,8 +2274,8 @@ async fn store_upload(
             ([(header::CACHE_CONTROL, "no-store")], Json(result)).into_response()
         }
         Ok(Ok(Some(Err(())))) => StatusCode::TOO_MANY_REQUESTS.into_response(),
-        Ok(Err(_refusal)) => StatusCode::SERVICE_UNAVAILABLE.into_response(),
-        _ => without_space(&directory, space, StatusCode::FORBIDDEN),
+        Ok(Ok(None)) => without_space(&directory, space, StatusCode::FORBIDDEN),
+        Ok(Err(error)) | Err(error) => upload_fault(&directory, space, error),
     }
 }
 
@@ -2346,8 +2358,10 @@ async fn upload_address(State(state): State<Arc<HttpState>>, request: Request) -
             .lookup(move || directory.may_download(turn, &peer))
             .await
     };
-    if !matches!(checked, Ok(true)) {
-        return without_space(&directory, space, StatusCode::FORBIDDEN);
+    match checked {
+        Ok(Ok(true)) => {}
+        Ok(Ok(false)) => return without_space(&directory, space, StatusCode::FORBIDDEN),
+        Ok(Err(error)) | Err(error) => return upload_fault(&directory, space, error),
     }
     let Some(slot) = DownloadSlot::take(&state.downloads, peer.session.principal) else {
         return StatusCode::TOO_MANY_REQUESTS.into_response();

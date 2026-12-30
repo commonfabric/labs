@@ -353,6 +353,7 @@ impl mounts::Source for DirectoryWindows<'_> {
 pub(in crate::directory) struct Action {
     pub contract: commonfabric_core_ir::plan::UiContract,
     pub disclosed: BTreeMap<String, String>,
+    pub acts: Vec<commonfabric_core_kernel::trusted::interaction::Act>,
     pub bindings: BTreeMap<String, (Vec<u8>, Vec<u8>)>,
     pub inputs: BTreeMap<u32, String>,
     /// Optional numeric fields supplied by a pointer press.
@@ -1030,6 +1031,8 @@ fn action_for(
     }
     Some(Action {
         contract,
+        // Text disclosures cannot stand in for a typed access control.
+        acts: vec![],
         disclosed,
         bindings,
         inputs,
