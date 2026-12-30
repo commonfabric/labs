@@ -1,6 +1,6 @@
 //! Checks sender admission and private inbox decisions in the executable that the shell uses.
 
-use commonfabric_core_ir::plan::{ExportName, PlanKeys, RelationId, decode_hashed_executable};
+use commonfabric_core_ir::plan::{ExportName, RelationId, decode_hashed_executable};
 
 fn main() {
     let mut args = std::env::args().skip(1);
@@ -16,11 +16,10 @@ fn main() {
             .handler
     };
     let offer = handler("offer");
-    let mut senders = PlanKeys::from([offer]);
-    if api.outputs.values().any(|v| name(&v.name) == "asks") {
-        senders.extend([handler("ask"), handler("withdraw")]);
-    }
-    assert_eq!(api.sender_handlers, senders);
+    assert_eq!(
+        api.sender_handlers,
+        [offer, handler("ask"), handler("withdraw")].into()
+    );
     assert!(!api.outputs.values().any(|v| name(&v.name) == "verbRoles"));
     let mut relation = || {
         let id = RelationId(args.next().unwrap().parse().unwrap());
@@ -43,6 +42,8 @@ fn main() {
         assert_eq!(&plan.policies[&floor].confidentiality, owner);
         assert_eq!(private.existence, Some(floor));
     }
-    assert!(api.owner_handlers.contains(&handler("acceptOffer")));
+    for verb in ["acceptOffer", "pruneQuestions"] {
+        assert!(api.owner_handlers.contains(&handler(verb)), "{verb}");
+    }
     println!("{}", offer.0);
 }

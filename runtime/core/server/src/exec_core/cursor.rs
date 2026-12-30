@@ -1657,9 +1657,19 @@ fn portable_class(id: u32, shape: Option<&FactoredLabel>) -> bool {
     shape.exchange_units().is_empty() && (id != 0 || label == Label::default())
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Turns the check on for the tests of this thread.
+    pub(crate) static CHECKS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 /// Whether `CF_CHECK_LOADS` asks each read to be computed a second time
 /// from every relation and compared.
 pub(crate) fn check_loads() -> bool {
+    #[cfg(test)]
+    if CHECKS.get() {
+        return true;
+    }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("CF_CHECK_LOADS").is_some())
 }
