@@ -152,6 +152,7 @@ fn save_with_other_files(
         now_ms: 1,
     };
     let compiled = CompiledSave {
+        created: Default::default(),
         plans: &[SourcePlan {
             plan: &plan,
             entry: &stored.entry,
@@ -167,7 +168,7 @@ fn save_with_other_files(
         diagnostics: vec![],
     };
     let saved = space.save(session, request, || Ok(compiled)).unwrap();
-    let Kept::Saved(saved, _) = saved else {
+    let Kept::Saved { saved, .. } = saved else {
         panic!("{saved:?}")
     };
     App {

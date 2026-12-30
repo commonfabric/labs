@@ -93,7 +93,6 @@ describe("cargo", () => {
           "patterns/system/fabrichat/rows.tsx",
           "patterns/apps/lunch-poll/main.tsx",
           "patterns/system/home/model.ts",
-          "patterns/system/harness-requests/main.tsx",
           "patterns/system/proposals/main.tsx",
           "runtime/core/Cargo.lock",
           "runtime/client/bench/work-limits.json",

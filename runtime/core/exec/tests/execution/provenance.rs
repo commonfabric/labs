@@ -538,3 +538,122 @@ fn a_draft_has_the_limits_of_a_private_text_that_the_page_copied_into_it() {
     };
     assert_eq!(event.provenance.fields, [expected]);
 }
+
+/// CLIENT-143. The zone belongs to a different card from the one that the
+/// person dragged. The source's reference and label travel together.
+#[test]
+fn a_drop_carries_the_shown_row_and_its_label_into_the_zone() {
+    use commonfabric_core_exec::Reference;
+
+    let source = r#"
+import { handler, pattern, type PatternState, UI } from "@commonfabric/pattern-language";
+interface Card { text: string }
+interface State { cards: Card[] }
+const move = handler<INPUT, State>((e, s) => { ROW.text = "Moved"; });
+export const ListView = pattern((s: PatternState<State>) => ({
+  [UI]: <main>{s.cards.map(card => <section>
+    <cf-drag-source $cell={card}>{card.text}</cf-drag-source>
+    <cf-drop-zone oncf-drop={move(s)}>{card.text}</cf-drop-zone>
+  </section>)}</main>,
+}));"#;
+    for (input, access, nested) in [
+        ("{ sourceCell: Card }", "e.sourceCell", false),
+        (
+            "{ detail: { sourceCell: Card } }",
+            "e.detail.sourceCell",
+            true,
+        ),
+    ] {
+        let pattern = source.replace("INPUT", input).replace("ROW", access);
+        let (mut first, compiled) = session_draft::draft(&pattern, |_| {});
+        let lock = &compiled.updated_lock;
+        let relation = lock.relations.active["entry#ListView.cards"];
+        let text = lock.fields[&relation].active["text"];
+        for (id, name) in [(1, "Milk"), (2, "Bread")] {
+            let mut row = confirmed(id, 1);
+            row.relation = RelationId(relation);
+            row.row.occurrence = Some(u64::from(id).to_be_bytes().to_vec());
+            row.row.fields = [(text, Stored::text(&name.into()))].into();
+            if nested && id == 1 {
+                row.row.labels.existence = 1;
+            }
+            first.rows.push(row);
+        }
+        let label = Label {
+            integrity: vec![IntegrityAtom::AuthoredBy {
+                sender: "ben".into(),
+                message_id: None,
+            }],
+            ..Default::default()
+        };
+        let mut core = BrowserCore::default();
+        core.first_with_labels(first, vec![(1, label)]).unwrap();
+        let paint = core.tick(1.).unwrap();
+        let row = |id| {
+            Reference::Row(RowKey {
+                relation: RelationId(relation),
+                id: Id::from_bytes([id; 32]),
+            })
+        };
+        let shown = |id| {
+            paint
+                .changes
+                .iter()
+                .find_map(|change| match change {
+                    Change::SetHole {
+                        instance, value, ..
+                    } if *value.value == Value::Reference(row(id)) => {
+                        Some((instance.clone(), value))
+                    }
+                    _ => None,
+                })
+                .expect("the drag source shows the row")
+        };
+        let (_, dragged) = shown(1);
+        let (zone, _) = shown(2);
+        let drop_on_zone = |reference| Gesture {
+            event_type: "cf-drop".into(),
+            handles: [("sourceCell".into(), reference)].into(),
+            ..click_on(zone.clone())
+        };
+        assert!(matches!(
+            core.submit(drop_on_zone(row(3)), 2.),
+            Err(Refusal::Refused)
+        ));
+        let event = core
+            .submit(drop_on_zone(row(1)), 3.)
+            .unwrap()
+            .event
+            .unwrap();
+        let argument = &event.arguments[&0];
+        assert_eq!(argument.label, dragged.label);
+        let cell = if nested {
+            let Value::Record(detail) = &*argument.value else {
+                panic!("the drop sends a detail record");
+            };
+            &detail[&0]
+        } else {
+            argument
+        };
+        assert_eq!(*cell.value, Value::Reference(row(1)));
+        assert_eq!(cell.label, dragged.label);
+
+        // The server finds the same row in either form of the argument.
+        let plan = decode_executable(&compiled.plan_bytes).unwrap();
+        let ty = plan.handlers[&event.handler].argument_row_type;
+        let args = Datum::new(
+            Value::Record(event.arguments.clone()),
+            argument.label.clone(),
+        );
+        assert_eq!(
+            event_relations(&plan, ty, &args),
+            Some([RelationId(relation)].into())
+        );
+        let mut rows = Vec::new();
+        visit_event_rows(&plan, ty, &args, |key| {
+            rows.push(Reference::Row(key.clone()))
+        })
+        .unwrap();
+        assert_eq!(rows, [row(1)]);
+    }
+}

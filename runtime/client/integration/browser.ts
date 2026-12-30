@@ -79,8 +79,10 @@ export async function bindFixture(
 
 /** Builds the startup module with the same exports as the browser shell. */
 export async function browserWasm() {
-  const path = await Deno.makeTempFile({ suffix: ".wasm" });
+  // The build also writes the names of the functions beside the module.
+  const dir = await Deno.makeTempDir();
   try {
+    const path = join(dir, "browser.wasm");
     await run(
       "bash",
       ["wasm/build-browser.sh", path],
@@ -88,7 +90,7 @@ export async function browserWasm() {
     );
     return await Deno.readFile(path);
   } finally {
-    await Deno.remove(path);
+    await Deno.remove(dir, { recursive: true });
   }
 }
 
