@@ -110,9 +110,9 @@ enum RowOwner { Instance, Author }
 Tests are in `runtime/core/server/tests/`. Sizes are estimates. Pages keep the
 present choice until 7, so each change leaves `main` working. 1, 4c and 4e need
 nothing, 4d needs a ruling in `commonfabric/specs`, 4b and 5 need 2, 6 needs 5, 7
-needs 2, 4b, 5 and 6, 11 comes directly after 7, 8 and 9 follow in order, and 10
-comes at the end, because no person notices it. Open pull requests that come
-first: labs#10959 before 2, labs#11056 before 8.
+needs 2, 4b, 5 and 6, 11 comes directly after 7 if its trial succeeds, 8 and 9
+follow in order, and 10 comes at the end, because no person notices it. Open pull
+requests that come first: labs#10959 before 2, labs#11056 before 8.
 
 **1. A role belongs to a write.** (+650/-250) `describe::verb_role` returns
 `Option<Role>`, the declared role. `authorize_mount` and `verb_access` ask for
