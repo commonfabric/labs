@@ -123,9 +123,9 @@ pub(super) fn outcome(
             .cloned();
         }
         // The server's answer is one that this client does not know.
-        Some("uncertain") => out = failed(Class::unknown_effect(), false, bound),
-        Some("fault") => out = failed(Class::fault(), false, bound),
-        Some("plan-changed") => out = failed(Class::plan_changed(), false, bound),
+        Some("uncertain") => out = failed(Class::unknown_effect(), false, &label),
+        Some("fault") => out = failed(Class::fault(), false, &label),
+        Some("plan-changed") => out = failed(Class::plan_changed(), false, &label),
         _ => return Err("Unrecognized server outcome".into()),
     }
     view.field_referents = out.view.take().unwrap_or_default().field_referents;

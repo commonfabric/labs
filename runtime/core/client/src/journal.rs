@@ -58,7 +58,9 @@ impl LabeledOutcome {
         if let Some(entry) = &receipt.observation {
             match receipt.disposition {
                 Disposition::Committed { .. } => reply.result_label = Some(entry.label.clone()),
-                Disposition::Refused { .. } => reply.detail_label = Some(entry.label.clone()),
+                Disposition::Refused { .. } | Disposition::PlanChanged | Disposition::Fault => {
+                    reply.detail_label = Some(entry.label.clone())
+                }
                 _ => {}
             }
         }

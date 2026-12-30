@@ -3717,7 +3717,7 @@ impl Execution<'_> {
                 };
                 let mut prepared = declined(d)?;
                 prepared.2.issue_failure = failure;
-                prepared.0.commit_decision.record_observation(observation);
+                prepared.0.commit_decision.record_invocation(observation);
                 return Ok(prepared);
             }
         };
@@ -3855,7 +3855,7 @@ impl Execution<'_> {
                 let mut refused = declined(Disposition::Refused {
                     reason: call::Reason::new(ReasonClass::Policy),
                 })?;
-                refused.0.commit_decision.record_observation(observation);
+                refused.0.commit_decision.record_invocation(observation);
                 return Ok(refused);
             }
             let (Some(live), Some(peer)) = (self.live, peer) else {
@@ -3894,7 +3894,7 @@ impl Execution<'_> {
                 let mut refused = declined(Disposition::Refused {
                     reason: call::Reason::new(ReasonClass::Policy),
                 })?;
-                refused.0.commit_decision.record_observation(observation);
+                refused.0.commit_decision.record_invocation(observation);
                 return Ok(refused);
             }
             let (id, owner) = passed.owner.ok_or(ReasonClass::NotFound)?;
@@ -4105,7 +4105,7 @@ impl Execution<'_> {
             prepared
                 .0
                 .commit_decision
-                .record_observation(observation.clone());
+                .record_invocation(observation.clone());
             Ok(prepared)
         };
         let required = run
@@ -5098,13 +5098,13 @@ impl Execution<'_> {
                     .push(PlaneRecord::ConsumedClaim { claim });
             }
             overlay.commit_decision = invocation(self.generation, m, disposition, true);
-            overlay.commit_decision.record_observation(observation);
+            overlay.commit_decision.record_invocation(observation);
             if let EventOutcome::Invocation { receipt, .. } = &mut overlay.commit_decision {
                 receipt.not_kept = not_kept;
             }
         } else if let Input::Call(call) = input {
             overlay.commit_decision = calls::receipt(self.generation, call.key, disposition, true);
-            overlay.commit_decision.record_observation(observation);
+            overlay.commit_decision.record_invocation(observation);
         }
         if installed.branch.is_some() {
             for request in requests.drain(..) {

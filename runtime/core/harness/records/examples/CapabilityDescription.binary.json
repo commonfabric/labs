@@ -59,7 +59,7 @@
   "schemas": [
     {
       "name": "Message",
-      "revision": 10
+      "revision": 11
     },
     {
       "name": "Request",
@@ -71,7 +71,7 @@
     },
     {
       "name": "EventFrame",
-      "revision": 5
+      "revision": 6
     },
     {
       "name": "NoticeFrame",
@@ -131,7 +131,7 @@
     },
     {
       "name": "EventsReadResult",
-      "revision": 5
+      "revision": 6
     },
     {
       "name": "EventsFollowParams",
@@ -159,11 +159,11 @@
     },
     {
       "name": "Event",
-      "revision": 8
+      "revision": 9
     },
     {
       "name": "SentEvent",
-      "revision": 5
+      "revision": 6
     },
     {
       "name": "Notice",
@@ -219,7 +219,7 @@
     },
     {
       "name": "ToolOutcome",
-      "revision": 6
+      "revision": 7
     },
     {
       "name": "Health",
