@@ -271,7 +271,12 @@ async fn compare(
     let runs = async {
         let ordinary = board.run(dir.path(), None).await;
         let directory = board.run(other.path(), Some(count.clone())).await;
-        assert_eq!(count.load(Ordering::Relaxed) > 0, redirected);
+        // The dependency case sends the earlier press as well.
+        let earlier = usize::from(matches!(press, Press::Dependent));
+        assert_eq!(
+            count.load(Ordering::Relaxed),
+            usize::from(redirected) + earlier
+        );
         [ordinary, directory]
     };
     tokio::time::timeout(std::time::Duration::from_secs(60), runs)

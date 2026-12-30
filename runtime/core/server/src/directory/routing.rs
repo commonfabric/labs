@@ -5247,6 +5247,15 @@ impl Shared {
                         &self.policy,
                         access == Role::Sender,
                     );
+                    // Only dispatch diverts a press. The check for a Home
+                    // dependency can classify it again before it runs.
+                    #[cfg(feature = "measure")]
+                    if invocation.is_none()
+                        && let Some(count) = &self.policy.force_directory
+                    {
+                        count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        invocation = Some(super::engine::Invocation::Action);
+                    }
                     // A handler number may resolve to an exported verb even
                     // when the signed request did not explicitly name one.
                     if !matches!(invocation, Some(super::engine::Invocation::Export(_)))

@@ -1190,14 +1190,6 @@ pub(super) fn invocation(
     policy: &CreationPolicy,
     sender: bool,
 ) -> Option<Invocation> {
-    let queue = || {
-        #[cfg(feature = "measure")]
-        if let Some(count) = &policy.force_directory {
-            count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            return Some(Invocation::Action);
-        }
-        None
-    };
     let export = Invocation::Export(VerbId(event.handler));
     if sender
         || !peer.engine
@@ -1224,13 +1216,11 @@ pub(super) fn invocation(
         .application
         .directory_mount(peer, instance, installed.hash);
     if crate::exec_core::is_refresh(event) {
-        return directory_mounted
-            .then_some(Invocation::Action)
-            .or_else(queue);
+        return directory_mounted.then_some(Invocation::Action);
     }
     // Only the queue keeps the versions of a shared text.
     if event.handler == commonfabric_core_abi::collaborative::EDIT {
-        return queue();
+        return None;
     }
     if event.plan != Some(installed.hash.0) && applied_control(event).is_some() {
         return Some(Invocation::Action);
@@ -1311,7 +1301,6 @@ pub(super) fn invocation(
         || live.calls_elsewhere(peer, event, instance, &installed)
         || live.writes_elsewhere(peer, event, instance, &installed))
     .then_some(Invocation::Action)
-    .or_else(queue)
 }
 
 /// Whether a handler calls an instance through an interface that none of the
