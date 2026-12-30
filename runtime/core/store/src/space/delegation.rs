@@ -8,7 +8,6 @@ use super::{DelegationId, Error, PrincipalId, Result, SpaceTransaction, Store};
 
 impl SpaceTransaction<'_, '_> {
     fn issuer(&self, issuer: [u8; 32]) -> Result<u64> {
-        self.direct()?;
         if issuer != self.event.space || issuer != self.actor().0 {
             return Err(Error::Format("Issuer's home space required"));
         }

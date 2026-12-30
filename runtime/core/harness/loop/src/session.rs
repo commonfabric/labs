@@ -1983,7 +1983,6 @@ fn differing(current: &SnapshotProfile, snapshot: &SnapshotProfile) -> Option<&'
         ("enforcement", current.enforcement == snapshot.enforcement),
         (
             "prompt_confidentiality",
-            // SPEC-PENDING https://github.com/commonfabric/specs/pull/132
             labels::same_prompt(
                 &current.prompt_confidentiality,
                 &snapshot.prompt_confidentiality,

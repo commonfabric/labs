@@ -1445,7 +1445,7 @@ impl Reference {
             return false;
         };
         let nobody = make_principal(0, &[]);
-        let requirement = Clearance::new(&nobody, &floor, self.position);
+        let requirement = Clearance::new(&nobody, &floor, self.position, None);
         !floor.is_empty() && requirement.allows(&self.evidence)
     }
 

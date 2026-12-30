@@ -1338,43 +1338,37 @@ export const posts = test("posts", t => {
     assert_eq!(report.kind, ResultKind::Passed, "{report}");
 }
 
-/// The same words reach the page twice, from different people. Only Ada's
-/// entry verifies a claim that she wrote the displayed text.
+/// Trimming keeps the writer's name. Typing the same text changes the byline.
 #[test]
 fn a_page_checks_who_typed_the_trimmed_text_it_shows() {
-    let main = r#"import {handler, pattern, UI, type Principal, type AuthoredByCurrentUser,
+    let main = r#"import {handler, pattern, UI, type AuthoredByCurrentUser,
   type Default, type PatternState, type WriteAuthorizedBy} from "@commonfabric/pattern-language";
 type State = {
-  ada: Principal;
   body: AuthoredByCurrentUser<WriteAuthorizedBy<Default<string, "">, typeof write>>;
 };
 const write = handler<{value:string}, State>(({value}, s) => { s.body = value.trim(); });
 export default pattern((s: PatternState<State>) => ({
-  ada: s.ada,
   [UI]: <div>
     <input aria-label="Note" onInput={write(s)}/>
-    <cf-cfc-authorship role="group" aria-label="Claim" $value={s.body} author={s.ada}
-      verifyTextIntegrity allowLiteralText={false}
-      requiredTextIntegrity={{kind:"authored-by", subject:s.ada}}>
-      <span>{s.body}</span>
-    </cf-cfc-authorship>
+    <cf-author role="note" aria-label="Writer" $value={s.body}/>
+    <span role="note" aria-label="Body">{s.body}</span>
   </div>,
 }));"#;
     let test = r#"import {control, field, test} from "@commonfabric/pattern-language/test";
 import Note from "./main.tsx";
 export const claim = test("who typed the note", t => {
   const ada = t.owner("Ada"), ben = t.writer("Ben");
-  const page = Note({ada});
+  const page = Note({});
   return [
-    ada.sees(control("group", "Claim").authorshipState, "unknown"),
+    ada.sees(control("note", "Writer").textContent, "Unknown author"),
     ada.fills(field("Note"), "  plum  "),
-    ben.sees(control("group", "Claim").textContent, "plum"),
-    ben.sees(control("group", "Claim").requiredTextIntegrity,
-      ({read}) => ({kind:"authored-by", subject:read(page.ada)})),
-    ben.sees(control("group", "Claim").authorshipState, "verified"),
+    ben.sees(control("note", "Body").textContent, "plum"),
+    ada.sees(control("note", "Writer").textContent, "You"),
+    ben.sees(control("note", "Writer").textContent, name => name !== "You" && name !== "Unknown author"),
     ben.fills(field("Note"), "plum"),
-    ada.sees(control("group", "Claim").textContent, "plum"),
-    ada.sees(control("group", "Claim").authorshipState, "unverified"),
+    ada.sees(control("note", "Body").textContent, "plum"),
+    ben.sees(control("note", "Writer").textContent, "You"),
+    ada.sees(control("note", "Writer").textContent, name => name !== "You" && name !== "Unknown author"),
   ];
 });"#;
     let report = list_test(main, test);

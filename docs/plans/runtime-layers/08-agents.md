@@ -47,12 +47,11 @@ Paths are in `runtime/core/` unless they start with `patterns/` or `runtime/`.
 A delegation (`identity/src/delegation.rs`) states spaces, a highest role, verbs
 and a read limit. `Peer::access` in `server/src/directory/routing.rs` applies
 spaces and role on each use, so a revoked delegation ends at the next use. The
-read limit is applied by about 30 calls of `admits_label` and
-`admits_read_label` (`server/src/session/chain.rs`) beside `Clearance::allows`,
-in `resolve/mod.rs`, `exec_core.rs`, `exec_core/`,
-`directory/{views,receipts}.rs` and `directory/application/`. Data without a
-label passes every limit, which labs#11075 repairs. The other tests ask for the
-kind of session:
+read limit is part of the `Clearance`, so the kernel applies it wherever it
+decides about a value. `admits_space` (`server/src/session/chain.rs`) applies it
+to data without a label. At admission, `Verified::read` also checks the scope of
+the profile or of the grant with `admits_label` or `admits_read_label`.
+The other tests ask for the kind of session:
 
 | Where | What an agent, or any narrowed session, is refused | Target |
 | --- | --- | --- |
@@ -60,10 +59,7 @@ kind of session:
 | `application/subscription.rs`: the test of `peer.engine`; `application/event.rs`: `authorize_mount`, `replay`; `directory/engine.rs`: `invocation` | A page with a template, and events from it | Goes: role and verbs |
 | `application/{mod,inputs,bindings}.rs`, `event/issues.rs`, `exec_core/roots.rs` | Composed instances, links in a template; an optional wish for the person's home is empty, as if nothing existed | Goes. A wish says `scope` if the space is not covered |
 | `event/calls.rs`: `limited` | A call into another space ends with the agent's connection | Goes: the call keeps its scope (plan 9) |
-| `routing.rs`: `Peer::permits` with `needs_person`; `store/src/invitations/mod.rs`; `exec/src/space_instance/{verbs,invitations}.rs` | Leave, withdraw, redeem, preview an invitation | Goes with change 2 of plan 10. None of them needs evidence |
-| `permits_follow`; `RecordDelegation` and `RevokeDelegation` | Publish; record a delegation | Goes. `identity/src/{delegation,releases}.rs` already refuse the signature of an agent |
-| `routing.rs`: `Request::Create`; `directory/admin.rs`: initial arguments of a root | Create a space, even if the scope covers all spaces | Goes: all spaces, role owner |
-| `receipts.rs`: `Delete` without evidence, only from `Peer::direct` (SPACE-26) | Delete an unshared space | Goes: deleting needs evidence, whoever sends it |
+| `directory/routing.rs`: the test of `preview` | Preview an invitation | Goes. The invitation, the space and the read limit decide |
 | `kernel/src/trusted/interaction.rs`: `Delivery.acts_for`; `verify_gesture` and `review_pattern` in `directory/gesture.rs`; events with evidence in `routing.rs`; `directory/review.rs`; `exec/src/space_instance/evidence.rs` | A press | **Stays**, as `Delivery.acts_for` alone. The last two go with the second kind of evidence (plan 10) |
 | `Peer::provenance`, `peer_protocol/evidence.rs`, `session/socket.rs`, `follow/`, `store/src/space/delegation.rs`; `acts_for_ms` in `server/src/launch.rs` and `cf/src/space.rs` | Nothing. They record who acted, and limit the lifetime of an agent's delegation | **Stays** |
 | `prepare_setter`, `Group::new`, `Peer::wait_for_tick`, `read_metadata`, `cached` in `routing.rs` | Nothing. A slower path | Compare clearances, not kinds |
@@ -256,18 +252,16 @@ result, for example: "Invited Ben to Family. You wrote: 'Invite Ben to Family'."
 
 ## Changes
 
-1. **The limit moves into the clearance.** First labs#11075, all of it: the
-   server closes a leak, and the harness keeps working in private spaces. Then
-   `limit`, a parameter without a default of `Clearance::new` and `clearance_at`
-   (`server/src/describe/space.rs`), so the compiler lists every place that
-   builds one. Remove the calls listed above and `bounded`. After change 4 of
-   plan 2, `Space(S)` replaces `admits_space`. _Tests,_
-   `server/tests/delegations.rs`: an agent limited to public data learns nothing
-   of a private space by rows, the length of a list, a count, search, page,
-   file, receipt, reason text, the exports of another instance, a call from
-   another space, another server (the limit is in the `chain` of plan 9), `cf`
-   export, backup, or the description of the space. One limited to its person
-   sees all that the person sees. +400 −500.
+1. **The limit moves into the clearance.** Built (IDENT-17). `Clearance::new`
+   and `clearance_at` (`server/src/describe/space.rs`) take the limit as a
+   parameter without a default, so whoever builds one has to say it. A page
+   keeps its place for a value above the limit, and shows the rest. Not built:
+   `bounded` still refuses to save a pattern and to read its source, which goes
+   with row 1 of the table in change 2. Another instance that a handler reads is
+   under the limit of its session, although the handler acts with the person's
+   access. After change 4 of plan 2, `Space(S)` replaces `admits_space`. Tests
+   that are missing: search, a count, `cf` export, a backup, and another server
+   (the limit is in the `chain` of plan 9).
 2. **Pages for every session.** _First, on its own:_ `Authority::Export` marks
    an event that calls a verb. `protocol/src/interaction.rs` allows it with an
    owning row, and `client/src/journal.rs`, which signs `Ordinary` today, sets
@@ -281,13 +275,6 @@ result, for example: "Invited Ben to Family. You wrote: 'Invite Ben to Family'."
    person, their agent, their agent that only reads, and an agent of somebody
    outside the space, who gets nothing. A control and a verb with the same
    number. +550 −450. Depends on 1.
-3. **Evidence decides, not the session.** `Request::Create`, `permits_follow`,
-   the delegation records and `Delete` lose their tests, and SPACE-26 its
-   exception. _Tests,_ `server/tests/space_admin_wire.rs`: an agent whose scope
-   covers all spaces creates one, redeems an invitation and withdraws one;
-   nobody, person or agent, deletes an unshared space without evidence. _A
-   person notices:_ `cf space delete` asks "Type yes" for an empty space too.
-   +100 −250. Depends on change 2 of plan 10.
 4. **A browser that belongs to an agent.** `runtime/lib-shell` opens a session
    with a chain that its host supplies, and with the limits of the conversation,
    which it states for every value (plan 3). The browsing provider opens fabric
@@ -486,4 +473,4 @@ An agent with a page costs what a browser tab costs: measure server memory with
   a statement can take limits off an argument that the harness reported, and
   never off one that the host found itself.
 - IDENT-15 to 17 and 26, SPACE-18, SHARE-9, CLIENT-90: an agent's session brings
-  no press, and evidence decides. Remove SPACE-26. LABEL-112: no setting.
+  no press, and evidence decides. LABEL-112: no setting.

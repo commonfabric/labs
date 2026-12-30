@@ -1125,6 +1125,11 @@ impl ExecSpaceCore {
         }
         let report = BatchReport {
             durable: head.clone(),
+            parts: if advance {
+                report.parts.clone()
+            } else {
+                Default::default()
+            },
             changed: if advance {
                 report.changed.clone()
             } else {

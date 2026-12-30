@@ -2,7 +2,8 @@
 //! collections stay in the authenticated host world, including their order,
 //! membership labels and per-user columns.
 
-use super::*;
+use super::{compose::ProjectionFor, *};
+use crate::exec_core::part_state;
 use crate::{
     exec_core::{Handles, composition::Frame, mounts, wished_handles},
     http::{PlanAssets, root_view},
@@ -13,12 +14,15 @@ use commonfabric_core_exec::{
     client::{BrowserSubscription, projected, views},
     eval::Evaluator,
 };
+use commonfabric_core_kernel::FactoredLabel;
 use commonfabric_core_kernel::{Clearance, Label};
+use commonfabric_core_store::events::PrincipalId;
 use std::collections::BTreeSet;
 
 #[derive(Default)]
 pub(super) struct Windows {
     branch: Option<u64>,
+    classes: Option<LabelStore>,
     /// The stored pattern references of each instance on the page.
     origins: BTreeMap<[u8; 32], pattern::Origins>,
     patterns: pattern::Patterns,
@@ -42,9 +46,11 @@ pub(super) struct Windows {
 
 impl Windows {
     pub(super) fn new(installed: &InstancePlan, time: u64) -> Self {
+        let branch = installed.branch.as_ref().map(|(view, _)| view.branch_id);
         Self {
             time,
-            branch: installed.branch.as_ref().map(|(view, _)| view.branch_id),
+            branch,
+            patterns: pattern::Patterns::on(branch),
             ..Default::default()
         }
     }
@@ -139,13 +145,97 @@ impl DirectoryWindows<'_> {
         }
         let names = root::names(part.hash(), part, open.iter().copied(), world);
         let windows = &mut *self.windows;
-        live.read_exports(peer, names, None, world, labels, &windows.root)
-            .track(&mut windows.dependencies, &mut windows.expiry);
+        let limit = peer.limit(live);
+        live.read_exports(
+            peer,
+            names,
+            None,
+            world,
+            labels,
+            &windows.root,
+            limit.as_ref(),
+        )
+        .track(&mut windows.dependencies, &mut windows.expiry);
         Some(())
     }
 }
 
 impl mounts::Source for DirectoryWindows<'_> {
+    fn restore_part_text(
+        &mut self,
+        world: &mut commonfabric_core_exec::World,
+        plan: &ExecutablePlan,
+        field: commonfabric_core_store::sequencer::text::Field,
+        labels: &mut commonfabric_core_kernel::LabelDictionary,
+    ) -> Option<()> {
+        let store = self.live.core.store();
+        let classes = &mut self.windows.classes;
+        store
+            .read_accounted(|snapshot| {
+                if classes.is_none() {
+                    *classes = Some(LabelStore::load(snapshot).map_err(|_| {
+                        commonfabric_core_store::binding::Error::Format("Missing text labels")
+                    })?);
+                }
+                // A view needs the version and current offsets. A handler
+                // that names an older version loads its edits on demand.
+                crate::exec_core::collaborative::restore_field(
+                    world,
+                    plan,
+                    classes.as_ref().unwrap(),
+                    snapshot,
+                    field,
+                    labels,
+                    &mut None,
+                    false,
+                )
+            })
+            .ok()
+    }
+
+    fn reader(&self) -> Option<PrincipalId> {
+        Some(self.peer.session.principal)
+    }
+
+    fn field(
+        &mut self,
+        at: &part_state::Address,
+        scope: Scope,
+        field: &FieldUse,
+    ) -> Option<Option<(commonfabric_core_store::schema::Value, FactoredLabel)>> {
+        let store = self.live.core.store();
+        let value = if scope == Scope::PerSession {
+            let key = at.tab(self.live.core.space_id(), field);
+            self.peer
+                .columns
+                .lock()
+                .expect("session columns")
+                .get(&key)
+                .cloned()
+        } else {
+            store
+                .read_accounted(|s| at.read(s, self.peer.session.principal, scope, field))
+                .ok()?
+        };
+        let Some(value) = value else {
+            return Some(None);
+        };
+        if self.windows.classes.is_none() {
+            self.windows.classes = Some(
+                store
+                    .read_accounted(|s| Ok(LabelStore::load(s)))
+                    .ok()?
+                    .ok()?,
+            );
+        }
+        let classes = self.windows.classes.as_ref()?;
+        classes.label(value.label)?;
+        Some(Some((
+            value.value,
+            classes.class_shape(value.label)?.clone(),
+        )))
+    }
+
     fn opens_parts(&self) -> bool {
         self.peer.verified.parts
     }
@@ -158,7 +248,13 @@ impl mounts::Source for DirectoryWindows<'_> {
         let installed = self
             .live
             .instance_plan(self.peer, id, self.windows.branch)?;
-        let bytes = installed.lock.as_deref()?;
+        let Some(bytes) = installed.lock.as_deref() else {
+            return crate::exec_core::install::installed_lock(
+                self.live.core.store(),
+                installed.hash,
+            )
+            .ok()?;
+        };
         commonfabric_core_compiler::PlanLock::parse(std::str::from_utf8(bytes).ok()?).ok()
     }
 
@@ -207,7 +303,16 @@ impl mounts::Source for DirectoryWindows<'_> {
         execution.capture = Some(Capture::Member);
         // Its values are those of its own page, whichever page draws it.
         let trail = trail.restart(*id.as_bytes());
-        let projection = execution.composed(peer, &installed, true, labels, &trail, None)?;
+        let projection = {
+            let limit = peer.limit(live);
+            execution.composed(
+                peer,
+                &installed,
+                labels,
+                &trail,
+                ProjectionFor::View(limit.as_ref()),
+            )?
+        };
         self.windows.dependencies.extend(projection.dependencies);
         self.windows.expiry.include(projection.provider_expiry);
         self.windows.add_origins(*id.as_bytes(), projection.origins);
@@ -226,7 +331,13 @@ impl mounts::Source for DirectoryWindows<'_> {
             // The page is read again when one of these changes, also while the
             // reference cannot be used.
             self.windows.dependencies.extend(origin.instances());
-            return self.windows.patterns.find(self.live, origin);
+            let program = self.windows.patterns.find(self.live, self.peer, origin)?;
+            // The store has no plan that was saved on a branch only.
+            for (hash, assets) in program.plans() {
+                let known = self.windows.assets.entry(hash);
+                known.or_insert_with(|| assets.clone());
+            }
+            return Some(program);
         }
         self.windows.dependencies.insert(id);
         let source = self
@@ -239,6 +350,7 @@ impl mounts::Source for DirectoryWindows<'_> {
         &mut self,
         part: &VerifiedPlan,
         open: &BTreeSet<InputId>,
+        instances: &Handles,
         page: &Evaluator,
         world: &mut World,
         labels: &mut LabelDictionary,
@@ -264,7 +376,7 @@ impl mounts::Source for DirectoryWindows<'_> {
         let supplied = home
             .bind_selected(part, world, page.session, page.identity, labels, Some(open))
             .ok()?;
-        let mut handles = Handles::new();
+        let mut handles = instances.clone();
         {
             let bindings = BTreeMap::new();
             let authority = BTreeMap::new();
@@ -542,8 +654,16 @@ impl Live {
         let mut execution = self.execution();
         execution.render_positions = Some(action.positions);
         let labels = &mut LabelDictionary::new();
-        let mut original =
-            execution.composed(peer, installed, true, labels, &Trail::new(instance), None)?;
+        let mut original = {
+            let (trail, limit) = (Trail::new(instance), peer.limit(self));
+            execution.composed(
+                peer,
+                installed,
+                labels,
+                &trail,
+                ProjectionFor::View(limit.as_ref()),
+            )?
+        };
         self.review_action(
             peer,
             instance,
@@ -571,9 +691,13 @@ impl Live {
         let (projection, dictionary) = match source {
             Review::Fresh(dictionary) => {
                 let trail = Trail::new(instance);
-                fresh = self
-                    .execution()
-                    .composed(peer, &installed, true, dictionary, &trail, None)?;
+                fresh = self.execution().composed(
+                    peer,
+                    &installed,
+                    dictionary,
+                    &trail,
+                    ProjectionFor::View(peer.limit(self).as_ref()),
+                )?;
                 (&mut fresh, Some(dictionary))
             }
             Review::Shared(hash, projection) => {
@@ -725,6 +849,8 @@ impl Live {
 
 /// The view and execution inputs of the handler at an application site.
 pub(super) struct Application {
+    pub parent: (Arc<PlanAsset>, bool),
+    pub state: part_state::Rows,
     pub page: PlanHash,
     pub plan: Arc<PlanAsset>,
     pub projection: Projection,
@@ -759,10 +885,9 @@ impl Live {
         let mut projection = execution.composed(
             peer,
             &page,
-            true,
             &mut LabelDictionary::new(),
             &Trail::new(at.instance),
-            None,
+            ProjectionFor::View(peer.limit(self).as_ref()),
         )?;
         let mut windows = Windows::new(&page, projection.policy.time);
         windows.position = projection.positions.space;
@@ -890,8 +1015,11 @@ impl Live {
         projection.home_inputs = part.inputs;
         projection.external_fields.clear();
         projection.borrowed.clear();
+        let parent = (page.plan, projection.configured);
         projection.configured = false;
         Some(Application {
+            parent,
+            state: part.state,
             page: page.hash,
             plan: part.plan,
             projection,

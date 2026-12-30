@@ -23,7 +23,7 @@ use commonfabric_core_ir::{
     identity::{Cause, Id, Partition, SpaceIdentity, mint},
     plan::*,
 };
-use commonfabric_core_kernel::{Atom, Clearance, FactoredLabel, Label, make_principal};
+use commonfabric_core_kernel::{Atom, Clearance, FactoredLabel, Label, ReadLimit, make_principal};
 use commonfabric_core_store::{
     LabelClassId,
     binding::{Row, Store},
@@ -351,6 +351,19 @@ impl Resolver<'_> {
         Some(self.verified.map_or(role, |a| role.min(a.cap())))
     }
 
+    /// The bound on the address and its owner belongs to the person as
+    /// whom this resolver reads (IDENT-17, IDENT-24).
+    pub(crate) fn read_limit(&self) -> Option<ReadLimit> {
+        let verified = self.verified?;
+        if self.actor == verified.access_principal() {
+            verified.limit(self.space, self.roles)
+        } else {
+            verified
+                .reading_as(self.actor, self.space, self.roles)
+                .limit
+        }
+    }
+
     /// The role under which the session is sent what an address names. A bound
     /// below the space's readers leaves none (IDENT-17).
     pub(crate) fn access(&self, store: &Store) -> Option<Role> {
@@ -368,7 +381,7 @@ impl Resolver<'_> {
         admitted.then_some(role)
     }
 
-    /// RULING-PENDING(ADDR-15) All absent and unreadable designations have
+    /// All absent and unreadable designations have
     /// one wire result. Storage failure asks the caller to retry.
     pub fn resolve(&self, store: &Store, text: &str) -> Resolved {
         let Ok(address) = parse_strict(text) else {
@@ -534,7 +547,6 @@ impl Resolver<'_> {
             Box::new(|label, labels| {
                 FactoredLabel::try_from(label.clone())
                     .is_ok_and(|shape| self.clearance(labels).allows(&shape))
-                    && self.verified.is_none_or(|v| v.admits_label(label))
             }),
         )
     }
@@ -545,6 +557,7 @@ impl Resolver<'_> {
             &make_principal(crate::lifecycle::now() / 1000, &facts),
             &[],
             labels.position(),
+            self.read_limit().as_ref(),
         )
     }
 
@@ -578,14 +591,7 @@ impl Resolver<'_> {
             return Ok(false);
         };
         let shape = labels.dictionary().resolve(label)?;
-        Ok(shape.exchange_units().is_empty()
-            && self.clearance(&labels).allows(shape)
-            && self.verified.is_none_or(|authority| {
-                authority.admits_label(&Label {
-                    confidentiality: shape.confidentiality().to_vec(),
-                    integrity: shape.integrity().to_vec(),
-                })
-            }))
+        Ok(shape.exchange_units().is_empty() && self.clearance(&labels).allows(shape))
     }
 
     pub(crate) fn active_owner(&self, store: &Store, owner: Identifier) -> HostResult<bool> {

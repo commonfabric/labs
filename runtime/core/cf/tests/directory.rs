@@ -278,6 +278,16 @@ impl Server {
     }
 
     fn run_with_stderr(&self, n: u8, args: &[&str], code: i32) -> (Value, String) {
+        self.run_with_confirmations(n, args, code, 1)
+    }
+
+    fn run_with_confirmations(
+        &self,
+        n: u8,
+        args: &[&str],
+        code: i32,
+        confirmations: usize,
+    ) -> (Value, String) {
         let mut child = self
             .command(n, args)
             .stdin(Stdio::piped())
@@ -286,7 +296,12 @@ impl Server {
             .spawn()
             .unwrap();
         if args.contains(&"--confirm-stdin") {
-            child.stdin.take().unwrap().write_all(b"yes\n").unwrap();
+            child
+                .stdin
+                .take()
+                .unwrap()
+                .write_all(&b"yes\n".repeat(confirmations))
+                .unwrap();
         }
         let result = child.wait_with_output().unwrap();
         let stdout = String::from_utf8(result.stdout).unwrap();
@@ -1550,6 +1565,17 @@ export const Bound = pattern((s:PatternState<{title:string}>)=>({heading:s.title
 }
 
 #[test]
+fn deleting_an_empty_space_needs_confirmation() {
+    let s = Server::start();
+    let created = s.ok(&["create"]);
+    let space = created["address"].as_str().unwrap();
+    s.run(1, &["delete", space], 27);
+    s.ok(&["members", space]);
+    let (_, prompt) = s.run_with_stderr(1, &["delete", space, "--confirm-stdin"], 0);
+    assert!(prompt.contains("Type yes"));
+}
+
+#[test]
 fn piped_follow_discloses_the_terms_before_a_remote_refusal_without_prompting() {
     let server = Server::start();
     let created = server.ok(&["create"]);
@@ -2356,8 +2382,8 @@ fn t_ident_15_delegated_owner_may_follow_apply_and_unfollow() {
         "--out",
         "link",
     ]);
-    // Send the raw calls so the client-side prohibition on signing as
-    // an agent cannot stand in for the server's decision.
+    // The agent can deliver the publisher's statement. It cannot repeat
+    // a release or use that statement for a different verb.
     let statement = field(&s.ok(&["releases", &source, lineage]), "1");
     for verb in ["publish", "retract", "deprecate", "hand-over"] {
         let refusal = s.run(
@@ -2369,9 +2395,9 @@ fn t_ident_15_delegated_owner_may_follow_apply_and_unfollow() {
                 "--delegation",
                 "link",
             ],
-            4,
+            26,
         );
-        assert_eq!(refusal["class"], "session");
+        assert_eq!(refusal["class"], "guard");
     }
     s.run(
         2,
@@ -6266,8 +6292,21 @@ fn t_space_9_retirement_deletes_only_what_nobody_else_reads() {
     s.ok(&["members", &private]);
     s.ok(&["members", &home]);
 
-    // Standard input is a pipe, so no person confirms anything.
-    let retired = s.ok(&["identity", "retire", "--confirm", &did(1)]);
+    s.run(1, &["identity", "retire", "--confirm", &did(1)], 27);
+    s.ok(&["members", &private]);
+    let (retired, stderr) = s.run_with_confirmations(
+        1,
+        &[
+            "identity",
+            "retire",
+            "--confirm",
+            &did(1),
+            "--confirm-stdin",
+        ],
+        0,
+        3,
+    );
+    assert_eq!(stderr.matches("Type yes").count(), 3);
     assert_eq!(
         retired,
         json!({

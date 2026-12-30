@@ -244,18 +244,14 @@ fn a_home_with_notices_can_be_published_again_after_the_update() {
 fn a_home_in_use_takes_an_update_that_rewrites_its_private_rows() {
     let mut modules = home_with_notices();
     for (file, from, to) in [
-        ("model.ts", "  queue: Default<string, \"\">;\n}", "}"),
+        ("cards.tsx", "  queue: Default<string, \"\">;\n}", "}"),
         (
             "model.ts",
             "status: label, space, queue }",
             "status: label, space }",
         ),
         ("model.ts", "    run.queue = queue;\n", ""),
-        (
-            "main.tsx",
-            "queue: r.queue,\n        requestId: r.title,",
-            "queue: \"\",\n        requestId: r.title,",
-        ),
+        ("cards.tsx", "queue: r.queue,", "queue: \"\","),
     ] {
         let source = modules.get_mut(file).unwrap();
         assert_eq!(source.matches(from).count(), 1, "{from}");

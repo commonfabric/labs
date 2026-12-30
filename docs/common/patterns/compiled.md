@@ -613,16 +613,29 @@ A new instance starts with public data only:
 - A `PatternRef` takes no rows, because its caller does not know the columns of
   the pattern behind it.
 
-An instance can store a `PatternRef` that another instance gave it. Two such
-references are equal if they name the same pattern in the same version of the
-same source, bind the same instances, and the same person bound them. A stored
-reference does not need the instance that supplied it. After an update of the
-source that has the pattern, it gives the version that the space runs. If the
-updated source no longer has the pattern, if a bound instance is removed, or if
-a bound instance no longer gives what the pattern needs, a view paints nothing
-for the reference, and the server refuses an event that creates an instance from
-it with `policy`. The same refusal applies if the pattern now requires an input
-that nothing binds. The rest of the view and the other rows stay as they are.
+An instance can store a `PatternRef` that another instance gave it, or one that
+it binds itself, as in `state.offers.push({ kind: Card.bind({ team }) })`. It
+can also pass a stored reference on through a verb. Two such references are
+equal if they name the same pattern in the same version of the same source and
+bind the same inputs to the same values with the same labels. A stored
+reference does not need the instance that supplied it.
+
+On a branch of a space, an event can store only references that the space already
+had when the branch was made. It is refused with `unsupported` if it stores a new
+one. Store the reference in the space itself, and then make the branch.
+
+A handler creates an instance from a stored reference by calling it with the
+inputs that its type names, as in `entry.kind({ note })`. They can be values,
+instances, and verbs that are bound to one row. An instance with such a verb is
+removed together with that row.
+
+After an update of the source that has the pattern, a stored reference gives the
+version that the space runs. If the updated source no longer has the pattern, if
+a bound instance is removed, or if a bound instance no longer gives what the
+pattern needs, a view paints nothing for the reference, and the server refuses
+an event that creates an instance from it with `policy`. The same refusal
+applies if the pattern now requires an input that nothing binds. The rest of the
+view and the other rows stay as they are.
 
 `cf test` shows the values of an instance that a handler created. It does not run
 the events of that instance, so a test cannot call its verbs, and its `once` and
@@ -1859,9 +1872,9 @@ including its conditions and lists. The instance saves the text. Without that
 offer, the shown editor is read-only. Open the instance's own page if its
 main template has an editor for the field.
 
-An editor in a pattern that the view applies stays read-only. The server
-cannot yet open that text by its path. Put the editor in the view itself,
-or show an instance that has it.
+A part such as `<Note />` can keep its own shared text. The server follows
+the path from the open page to the editor before it sends the text or accepts
+an edit. Two places that apply `Note` each have their own text.
 
 One session can have 1,024 editors open in each space. An editor past that
 number shows the text that was there when it opened, does not show later
@@ -1874,20 +1887,26 @@ stored reference. If a person types a draft there, the text does not appear, and
 the instance's handlers do not save it. Keep the draft in a `PerUser` field if
 other pages show the instance.
 
-**Limitation for stored fields in a part.**
-A pattern that a page applies as an element, such as
-`<Rating recipe={recipe} />`, can keep `PerSession` fields of its own where the
-browser draws the parts. Where the server draws them, for example because the
+**Stored fields in a part.**
+A part such as `<Rating recipe={recipe} />` can keep a number of stars of
+its own. Give the field a default, for example `PerUser<Default<number, 0>>`.
+The first write stores it. Each place that applies the part has its own
+value. In a list of stored recipes the rating stays with its recipe when the
+list changes order or a filter hides it. Removing the recipe removes the
+rating. Use `PerSpace` for one value that everyone who can read it shares.
+`PerUser` gives each person a separate value. Declare who may read the
+value if it must stay private.
+
+A part can keep `PerSession` fields of its own where the browser draws the parts. Where the server draws them, for example because the
 page also shows the result of `generateText`, a part with such a field is
 missing. Where the browser draws them, a part can be missing if one part of the
 page has such a field and the page passes a list or a `Verb` to that part or to
 another one. To make it work everywhere, keep the field in the page, so that no
 part has a `PerSession` field of its own. Pass the part the value, and pass a
 handler of the page as a `Verb` for its control.
-A part cannot store other data yet. If the page omits a `PerUser` or shared field, the part
-reads its declared default without storing it. Without a default, the place of
-the part shows "This page does not exist, or you cannot open it." The rest of
-the page works.
+
+If the page omits a required input that has no default, the place of the part
+shows "This page does not exist, or you cannot open it." The rest of the page works.
 A part that fails for another reason shows the same text. Where the browser
 draws the parts, they share the limits of the page. Reaching one of these
 limits ends the page.
@@ -1902,7 +1921,7 @@ field's label and write rules still apply.
 If a part keeps a `PerSession` field, keep the writer of the stored field in
 the page and pass the handler as a `Verb`. The compiler gives a notice
 (`DATA-36`) for a handler that needs storage the part cannot use, including a
-field the part would store itself. A page can also show an
+list the part would store itself. A page can also show an
 [instance](#show-another-instances-view) of the pattern, which stores its own
 fields.
 
@@ -2355,25 +2374,35 @@ Write the callback so that this does not stop the other rows:
   its own. An order that the creator may not read, or whose text cannot be
   computed, sends no event, and every other order does. Once the order can be
   read and its text computed, the next change in the space sends the event.
-- **Keep other lists out of the callback.** A row that the order refers to, such
-  as `order.customer.name`, is fine. `s.orders.length`, the row's index, or a
-  list such as `s.cakes` inside the callback joins all rows. One row that the
+- **Read another list in a way that is the same for every row.** A row that the
+  order refers to, such as `order.customer.name`, is fine. So is
+  `s.orders.length` or a text such as `s.cakes.map((c) => c.name).join()`. The
+  server computes it once, before the rows. Every event depends on it: if the
+  creator may not read one of the cakes, or the text cannot be computed, no order
+  sends its event, and each event has the readers of all cakes. A change to
+  `s.cakes` evaluates all orders again.
+- **Do not search a list for each row.** The row's index, the array argument of
+  the callback, or a search that depends on the row, such as
+  `s.cakes.filter((c) => c.order === order)`, joins all rows. One row that the
   creator may not read then stops every event, and each event has the readers of
-  the whole list. Where each row needs a text made from another list, let the
-  handler that changes that list also store the text in a single field, and read
-  the field.
+  the whole list. Store a reference to the other row instead.
 - **Map the stored list itself, or a `filter` of it.** A sort, a `slice` or a
   `flatMap` before the call also joins all rows.
 - **Compute texts inside the callback.** In a list that the pattern returns, as
   `waiting` above, a constant that is computed before the `map` and used in the
   callback joins all rows too. A list on the page does not have this limit.
-- **Keep the work for one row small in a long list.** Each of up to eight
-  orders may do as much work as a call without a list. The orders of a longer
-  list divide the work of eight equally. With 1,000 orders, each can put
-  together a text of about 2,600 characters, and with 10,000 orders one of about
-  250. Orders that not every reader of the list may see are done last, with the
-  work that the others leave. An order that needs more sends nothing, and the server's log names the call. Pass
-  a long stored text unchanged instead of building a new one around it.
+- **Expect a long list to take several turns.** Each order may do as much work as
+  a call without a list. If all orders together need more than eight such calls,
+  the server does the rest in later turns, and other events of the space run in
+  between. A change to one order evaluates only that order. A change to
+  `s.greeting` evaluates all of them. An order that needs more work than one call
+  may do sends nothing, and the server's log names the call.
+
+One change can make the calls of many orders due. The server sends up to 64 of
+them right after a person's change and the others in groups, so that people can
+use the space in between. After a change in another space, it sends all of them
+in groups. An order whose event is `undefined` again when its turn comes sends
+nothing, so let the condition last as long as the calls need.
 
 One change can make the calls of many orders due. The server sends up to 64 of
 them right after a person's change and the others in groups, so that people can

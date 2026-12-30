@@ -1,0 +1,1 @@
+{"date": "2026-12-30", "from": {"k": "unit", "s": "core", "n": "runtime/core/server/tests/space_admin_wire.rs::instance_bindings::a_question_reference_requires_both_title_and_done_at_the_call"}, "to": {"k": "unit", "s": "core", "n": "runtime/core/server/tests/space_admin_wire.rs::instance_bindings::a_question_stays_in_home_until_its_target_reports_done"}}

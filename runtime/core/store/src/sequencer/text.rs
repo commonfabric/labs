@@ -5,7 +5,7 @@ use super::*;
 use crate::{binding::Database, schema::Value};
 use commonfabric_core_ir::{
     collaborative::{Change, Edit, Error as Invalid},
-    plan::{LineageId, RelationId, Text},
+    plan::{ExecutablePlan, FieldId, LineageId, RelationId, StorageClass, Text},
 };
 use commonfabric_core_kernel::text::{self as spans, Span, SpanToken, Unit};
 use rusqlite::params;
@@ -283,14 +283,26 @@ impl OverlayView<'_> {
         overlay: &EventOverlay,
         field: Field,
         base: Option<u64>,
+        part: Option<&ExecutablePlan>,
     ) -> Result<std::result::Result<(u64, Vec<KeptEdit>), Invalid>> {
         let snapshot = self.base.snapshot;
-        let schema = super::commit::load_schema(snapshot.db(), field.relation)?;
-        if !schema
-            .fields
-            .get(&field.field)
-            .is_some_and(|f| f.collaborative)
-        {
+        // A part has no table of its own. Its installed plan supplies the
+        // schema for the field that the page walk selected.
+        let collaborative = match part {
+            Some(plan) => {
+                plan.header.lineage == field.relation.lineage
+                    && plan
+                        .relations
+                        .get(&field.relation.relation)
+                        .and_then(|r| r.fields.get(&FieldId(field.field)))
+                        .is_some_and(|f| f.storage == StorageClass::CollaborativeText)
+            }
+            None => super::commit::load_schema(snapshot.db(), field.relation)?
+                .fields
+                .get(&field.field)
+                .is_some_and(|f| f.collaborative),
+        };
+        if !collaborative {
             return Ok(Err(Invalid::Invalid));
         }
         let durable = version(snapshot, field)?;
@@ -347,7 +359,19 @@ impl OverlayView<'_> {
         base: Option<u64>,
         changes: Vec<Change>,
     ) -> Result<std::result::Result<u64, Invalid>> {
-        let (head, edits) = match self.history(overlay, field, base)? {
+        self.edit_text_of(overlay, field, base, changes, None)
+    }
+
+    /// Stages an editor change against the installed schema of a page or part.
+    pub fn edit_text_of(
+        &self,
+        overlay: &mut EventOverlay,
+        field: Field,
+        base: Option<u64>,
+        changes: Vec<Change>,
+        part: Option<&ExecutablePlan>,
+    ) -> Result<std::result::Result<u64, Invalid>> {
+        let (head, edits) = match self.history(overlay, field, base, part)? {
             Ok(v) => v,
             Err(e) => return Ok(Err(e)),
         };
@@ -487,9 +511,21 @@ impl OverlayView<'_> {
         overlay: &mut EventOverlay,
         field: Field,
         base: Option<u64>,
-        mut anchor: Anchor,
+        anchor: Anchor,
     ) -> Result<std::result::Result<Anchor, Invalid>> {
-        let (_, edits) = match self.history(overlay, field, base)? {
+        self.anchor_text_of(overlay, field, base, anchor, None)
+    }
+
+    /// A position and an edit of a part use the same installed declaration.
+    pub fn anchor_text_of(
+        &self,
+        overlay: &mut EventOverlay,
+        field: Field,
+        base: Option<u64>,
+        mut anchor: Anchor,
+        part: Option<&ExecutablePlan>,
+    ) -> Result<std::result::Result<Anchor, Invalid>> {
+        let (_, edits) = match self.history(overlay, field, base, part)? {
             Ok(v) => v,
             Err(e) => return Ok(Err(e)),
         };
@@ -874,7 +910,7 @@ impl OverlayView<'_> {
         event: &QueuedEvent,
         spans: Vec<Span>,
     ) -> Result<std::result::Result<u64, Invalid>> {
-        let (head, history) = match self.history(overlay, field, Some(base))? {
+        let (head, history) = match self.history(overlay, field, Some(base), None)? {
             Ok(v) => v,
             Err(e) => return Ok(Err(e)),
         };
@@ -920,7 +956,7 @@ impl OverlayView<'_> {
         if p.ordinary || stored != field {
             return Err(Error::Format("Wrong replay field"));
         }
-        let (head, history) = match self.history(overlay, field, Some(p.base_version))? {
+        let (head, history) = match self.history(overlay, field, Some(p.base_version), None)? {
             Ok(h) => h,
             Err(e) => return Ok(Err(e)),
         };

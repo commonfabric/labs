@@ -229,7 +229,7 @@ impl SpaceInstance {
 
     /// Resolves each use, including commit, against the current relation.
     pub fn role(&self, principal: PrincipalId) -> Option<Role> {
-        // RULING-PENDING(SPACE-23). A tombstone hides even the former owner.
+        // A tombstone hides even the former owner.
         if self.metadata.deleted || self.fenced {
             return None;
         }
