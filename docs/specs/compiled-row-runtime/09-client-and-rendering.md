@@ -731,7 +731,10 @@ instance of the sub-pattern's template per item.
   An applied sub-pattern (LANG-54, LANG-89) that cannot be drawn for this
   viewer says "This page does not exist, or you cannot open it." at its own place. The server
   draws a sub-pattern with stored scalar fields of its own. Each application
-  reads the fields of its place and owning instance or row (DATA-36). A session
+  reads the fields of its place and owning instance or row (DATA-36). Where
+  the server draws the sub-patterns of a page, a value that only they read
+  can arrive in the sub-pattern's own window alone. The page's column is then
+  empty and keeps its label. A session
   field can appear beside the instances the page shows. The server draws its
   declared initial value when the page supplies none. A browser that
   draws the parts itself also cannot draw one with a handler that writes a stored

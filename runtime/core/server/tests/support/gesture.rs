@@ -258,8 +258,14 @@ struct Viewer {
 
 /// Whether `bytes` contain `text` in the encoding of rows and commands.
 fn holds(bytes: &[u8], text: &str) -> bool {
+    times(bytes, text) > 0
+}
+
+/// How often `bytes` contain `text` in the encoding of rows and commands.
+pub fn times(bytes: &[u8], text: &str) -> usize {
     let text: Vec<_> = text.encode_utf16().flat_map(u16::to_le_bytes).collect();
-    bytes.windows(text.len()).any(|part| part == text)
+    let parts = bytes.windows(text.len());
+    parts.filter(|part| *part == text).count()
 }
 
 fn success(bytes: &[u8]) -> &[u8] {
@@ -1358,6 +1364,12 @@ impl Harness {
     pub async fn first(&self, signer: u8) -> FirstMessage {
         let page = connect_view(self.addr, SPACE, self.hash, signer, false, self.root);
         page.await.1
+    }
+
+    /// How often the server sent `text` to an open page.
+    #[allow(dead_code)]
+    pub fn times_received(&self, index: usize, text: &str) -> usize {
+        times(&self.viewers[index].received, text)
     }
 
     /// Whether the server sent `text` to an open page.
