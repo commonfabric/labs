@@ -26,7 +26,7 @@ import {
   type RouterHour,
   usageKey,
 } from "./router-usage.ts";
-import { worstStatus } from "./tile-render-values.ts";
+import { STATUS_RANK } from "./tile-render-values.ts";
 import type { Status } from "./types.ts";
 
 /** What a refusal says of the system. */
@@ -52,9 +52,6 @@ export interface RefusalKind {
   id: string;
   resource: string;
   scope: "principal" | "address";
-
-  /** Whether only those count that had not signed in. */
-  beforeSignIn?: true;
   group: Group;
   name: string;
 
@@ -157,23 +154,6 @@ export const REFUSAL_KINDS: readonly RefusalKind[] = [
     },
   },
   {
-    id: "refused-before-sign-in",
-    resource: "refusals",
-    scope: "address",
-    beforeSignIn: true,
-    group: "unknown",
-    name: "Refused before sign-in",
-    did: "had requests refused before sign-in",
-    meaning: "The router refused a request of a client that had not signed in.",
-    right: "A stranger or a scanner tries the router.",
-    wrong: "Many addresses meet it, or nobody can sign in.",
-    todo:
-      "Read the reasons in the journal of a router's host, and see whether clients sign in.",
-    units: [DIRECTORY, LINK],
-    grep: "memory-router-placement|session-renew-refused",
-    link: { href: `${README}#usage-counts`, text: "what is counted" },
-  },
-  {
     id: "sign-ins-rate-limited",
     resource: "sign-ins-rate-limited",
     scope: "address",
@@ -220,30 +200,6 @@ export function refusedText(
   return `${count} ${count === 1 ? one : several}`;
 }
 
-/** What one router's report on an hour says of one kind of refusal. */
-export interface Met {
-  kind: RefusalKind;
-  router: string;
-  report: RouterHour;
-  count: Count;
-
-  /** The most by one client, or from one address. */
-  most: number;
-
-  /** Whether these were turned away. A limit may only say that it would have. */
-  acts: boolean;
-
-  /** The first of the hours in a row that all had some. */
-  since: number;
-
-  /** Whether the router reported the hour before that, which then had none. */
-  before: boolean;
-
-  /** What it says in this hour. One hour alone can be a space that moved. */
-  group: Group;
-  status: Status;
-}
-
 /** What several routers' reports on one hour say of refusals. */
 export interface Refusals {
   hour: number;
@@ -264,34 +220,67 @@ const scopesOf = ({ usage }: RouterHour, scope: string): number =>
     ),
   ]);
 
-type Counted = Pick<RefusalKind, "scope" | "resource" | "beforeSignIn">;
+type Counted = Pick<RefusalKind, "scope" | "resource">;
 
-function countIn(
-  { scope, resource, beforeSignIn }: Counted,
+const countIn = (
+  { scope, resource }: Counted,
   report: RouterHour,
-): Count & { most: number } {
-  const said = (of: string) => report.usage.get(usageKey(of, resource));
-  // A client that signed in counts for its address too.
-  const usage = beforeSignIn && (said("principal")?.scopes ?? 0) > 0
-    ? undefined
-    : said(scope);
-  return {
-    least: usage?.scopes ?? 0,
-    of: scopesOf(report, scope),
-    most: usage?.max ?? 0,
-  };
+): Count => ({
+  least: report.usage.get(usageKey(scope, resource))?.scopes ?? 0,
+  of: scopesOf(report, scope),
+});
+
+/** An hour in which a router had some of one kind, and those before it. */
+interface Run {
+  report: RouterHour;
+  count: Count;
+
+  /** The first of the hours in a row that all had some. */
+  since: number;
+
+  /** Whether the router reported the hour before that, which then had none. */
+  before: boolean;
+
+  /** The count of the hour before this one, if the router reported it. */
+  previous?: Count;
 }
 
-/** Since when `router` has had some of `kind` in every hour up to `report`. */
-export function runOf(kind: Counted, router: Router, report: RouterHour) {
-  const at = (hour: number) => router.hours.find((one) => one.hour === hour);
-  let since = report.hour;
-  let before = at(since - HOUR_MS);
-  while (before && countIn(kind, before).least > 0) {
-    since = before.hour;
-    before = at(since - HOUR_MS);
+/** The runs of `kind` in one router's `hours`, which are oldest first. */
+export function runsOf(kind: Counted, hours: readonly RouterHour[]): Run[] {
+  const runs: Run[] = [];
+  let last: Run | undefined;
+  for (const report of hours) {
+    const count = countIn(kind, report);
+    const next = last && last.report.hour + HOUR_MS === report.hour
+      ? last
+      : undefined;
+    const on = next && next.count.least > 0 ? next : undefined;
+    last = {
+      report,
+      count,
+      since: on?.since ?? report.hour,
+      before: on?.before ?? next !== undefined,
+      previous: next?.count,
+    };
+    if (count.least > 0) runs.push(last);
   }
-  return { since, before: before !== undefined };
+  return runs;
+}
+
+/** What one router's report on an hour says of one kind of refusal. */
+export interface Met extends Omit<Run, "previous"> {
+  kind: RefusalKind;
+  router: string;
+
+  /** The most by one client, or from one address. */
+  most: number;
+
+  /** Whether these were turned away. A limit may only say that it would have. */
+  acts: boolean;
+
+  /** What it says in this hour. One hour alone can be a space that moved. */
+  group: Group;
+  status: Status;
 }
 
 /** Whether the limits on connections of `router` refused at the time `at`. */
@@ -343,70 +332,64 @@ export function signInStatus(addresses: number, served: number): Status {
   return many ? "warn" : "good";
 }
 
-function metIn(
-  kind: RefusalKind,
-  router: Router,
-  report: RouterHour,
-  served: number,
-): Met[] {
-  const { least, of, most } = countIn(kind, report);
-  if (least === 0) return [];
-  const count = { least, of };
-  const acts = kind.resource !== "connections-past-limit" ||
-    connectionsRefuse(router, report.written);
-  const run = runOf(kind, router, report);
-  const previous = router.hours.find((one) =>
-    one.hour === report.hour - HOUR_MS
-  );
-  const lasts = previous !== undefined && reachesMany(countIn(kind, previous));
-  const group = kind.group === "ours" && run.since === report.hour
-    ? "moved"
-    : kind.group;
-  const status = !acts
-    ? "good"
-    : kind.scope === "address"
-    ? signInStatus(least, served)
-    : refusalStatus(group, count, lasts);
-  return [{
-    kind,
-    router: router.name,
-    report,
-    count,
-    most,
-    acts,
-    ...run,
-    group,
-    status,
-  }];
+/** What a router says of refusals in each of its reports. */
+type Seen = ReadonlyMap<RouterHour, readonly Met[]>;
+
+function seenBy(router: Router): Seen {
+  const seen = new Map<RouterHour, Met[]>();
+  for (const kind of REFUSAL_KINDS) {
+    for (const { previous, ...run } of runsOf(kind, router.hours)) {
+      const { report, count, since } = run;
+      const lasts = previous !== undefined && reachesMany(previous);
+      const group = kind.group === "ours" && since === report.hour
+        ? "moved"
+        : kind.group;
+      const met = {
+        ...run,
+        kind,
+        router: router.name,
+        most: report.usage.get(usageKey(kind.scope, kind.resource))?.max ?? 0,
+        acts: kind.resource !== "connections-past-limit" ||
+          connectionsRefuse(router, report.written),
+        group,
+        status: refusalStatus(group, count, lasts),
+      };
+      seen.set(report, [...seen.get(report) ?? [], met]);
+    }
+  }
+  return seen;
 }
 
 function refusalsIn(
   hour: number,
-  reports: readonly { router: Router; report: RouterHour }[],
+  reports: readonly { seen: Seen; report: RouterHour }[],
 ): Refusals {
   const served = maxOf([
     0,
     ...reports.map(({ report }) => scopesOf(report, "principal")),
   ]);
-  return {
-    hour,
-    served,
-    met: REFUSAL_KINDS.flatMap((kind) =>
-      reports.flatMap(({ router, report }) =>
-        metIn(kind, router, report, served)
-      )
-    ),
-  };
+  const met = reports.flatMap(({ seen, report }) =>
+    (seen.get(report) ?? []).map((one): Met => ({
+      ...one,
+      status: !one.acts
+        ? "good"
+        : one.kind.scope === "address"
+        ? signInStatus(one.count.least, served)
+        : one.status,
+    }))
+  );
+  return { hour, served, met };
 }
 
 /** The refusals in each hour that `routers` reported, oldest first. */
 export function refusalHours(routers: readonly Router[]): Refusals[] {
-  const hours = new Map<number, { router: Router; report: RouterHour }[]>();
+  const hours = new Map<number, { seen: Seen; report: RouterHour }[]>();
   for (const router of routers) {
+    const seen = seenBy(router);
     for (const report of router.hours) {
       hours.set(report.hour, [
         ...hours.get(report.hour) ?? [],
-        { router, report },
+        { seen, report },
       ]);
     }
   }
@@ -425,7 +408,7 @@ export function lastRefusals(
     maxOf(last.map(({ report }) => report.hour)),
     last.flatMap(({ router, report }) => {
       const of = routers.find(({ name }) => name === router);
-      return of ? [{ router: of, report }] : [];
+      return of ? [{ seen: seenBy(of), report }] : [];
     }),
   );
 }
@@ -438,6 +421,18 @@ export const highest = (met: readonly Met[]): Count | undefined =>
   met.map(({ count }) => count)
     .sort((a, b) => b.least - a.least || a.of - b.of)[0];
 
+/**
+ * The router that has the worst of `met`, which are of one kind: by its status,
+ * then by whether it is a fault, for how long it has lasted, and how many met it.
+ */
+export const worstOf = (met: readonly Met[]): Met | undefined =>
+  met.toSorted((a, b) =>
+    STATUS_RANK[b.status] - STATUS_RANK[a.status] ||
+    GROUPS.indexOf(a.group) - GROUPS.indexOf(b.group) ||
+    a.since - b.since ||
+    b.count.least - a.count.least
+  )[0];
+
 /** Those of `met` in which clients that had signed in were turned away. */
 export const ofClients = ({ met }: Refusals): Met[] =>
   met.filter(({ kind, acts }) => acts && kind.scope === "principal");
@@ -447,18 +442,26 @@ export function kindLast(
   kind: RefusalKind,
   last: Refusals | undefined,
   routers: readonly Router[],
-): { acts: boolean; count: number; most: number; status: Status } {
+): {
+  acts: boolean;
+  count: number;
+  most: number;
+  group?: Group;
+  status: Status;
+} {
   const all = last?.met.filter((one) => one.kind === kind) ?? [];
   const acting = all.filter(({ acts }) => acts);
   const acts = acting.length > 0 ||
     kind.resource !== "connections-past-limit" ||
     all.length === 0 && routers.some((router) => connectionsRefuse(router));
   const met = acting.length > 0 ? acting : all;
+  const worst = worstOf(met);
   return {
     acts,
     count: highest(met)?.least ?? 0,
     most: maxOf([0, ...met.map(({ most }) => most)]),
-    status: worstStatus(met.map(({ status }) => status)),
+    group: worst?.group,
+    status: worst?.status ?? "good",
   };
 }
 

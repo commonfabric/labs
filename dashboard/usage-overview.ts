@@ -98,6 +98,9 @@ function top(read: UsageRead, found: readonly Problem[], now: number): string {
   const age = last ? now - last.hour - HOUR_MS : 0;
   const refusals = lastRefusals(routersOf(read), now);
   const refused = refusals ? highest(ofClients(refusals))?.least ?? 0 : 0;
+  const signInsFail = refusals?.met.some(({ kind, status }) =>
+    kind.scope === "address" && status !== "good"
+  );
   return `<section class="verdict ${STATUS_DOT[status]}"><h1>${dot(status)}${
     escapeHtml(text)
   }</h1><p>${escapeHtml(about)}</p></section>
@@ -113,7 +116,9 @@ function top(read: UsageRead, found: readonly Problem[], now: number): string {
     )
   }${
     figure(
-      "had requests refused",
+      refused === 0 && signInsFail
+        ? "had requests refused after sign-in"
+        : "had requests refused",
       !last ? "—" : refused === 0 ? "none" : `at least ${groupDigits(refused)}`,
       !last
         ? ""
@@ -201,9 +206,11 @@ function spread(read: UsageRead, now: number): string {
   if (!last || last.clientMax === 0) return "";
   return ` In the last hour reported, half of the clients received ${
     humanBytes(last.clientMedian)
-  } or less, 99 of 100 received ${
-    humanBytes(last.clientP99)
-  } or less, and the busiest received ${
+  } or less${
+    last.clientsLeast < 100
+      ? ""
+      : `, 99 of 100 received ${humanBytes(last.clientP99)} or less`
+  }, and the busiest received ${
     humanBytes(last.clientMax)
   }. Response times are not measured yet.`;
 }
@@ -302,8 +309,7 @@ function kindRow(
 ): string {
   const routers = routersOf(read);
   const last = lastRefusals(routers, now);
-  const { acts, count, status } = kindLast(kind, last, routers);
-  const met = last?.met.find((one) => one.kind === kind);
+  const { acts, count, group, status } = kindLast(kind, last, routers);
   const counts = hours.map(({ met }) =>
     highest(met.filter((one) => one.kind === kind))?.least ?? 0
   );
@@ -314,8 +320,8 @@ function kindRow(
   }</a></td><td>${
     !acts
       ? "would have been refused"
-      : met
-      ? GROUP_NAMES[met.group]
+      : group
+      ? GROUP_NAMES[group]
       : groupName(kind.group)
   }</td><td>${
     count === 0 ? "none" : `at least ${refusedText(kind, count)}`

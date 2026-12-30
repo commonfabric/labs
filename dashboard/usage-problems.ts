@@ -38,7 +38,6 @@ import {
   type Topic,
   type Totals,
   totals,
-  usageKey,
 } from "./router-usage.ts";
 import {
   groupDigits,
@@ -58,7 +57,8 @@ import {
   REFUSAL_KINDS,
   type RefusalKind,
   refusedText,
-  runOf,
+  runsOf,
+  worstOf,
 } from "./usage-refusals.ts";
 
 /** The counter says its totals with the first call in each ten minutes. */
@@ -213,13 +213,6 @@ function placed(
   };
 }
 
-/** Of `met`, what is worst, and of that what reaches the most. */
-const worstOf = (met: readonly Met[]): Met | undefined =>
-  met.toSorted((a, b) =>
-    STATUS_RANK[b.status] - STATUS_RANK[a.status] ||
-    b.count.least - a.count.least
-  )[0];
-
 /** "at least 5 addresses had …", and whether anybody was served besides. */
 const signInText = ({ kind, count }: Met, served: number): string =>
   `${served === 0 ? "no client was served, and " : ""}at least ${
@@ -241,8 +234,6 @@ function clientProblems(read: UsageRead, now: number): Problem[] {
     const met = refusals.met.filter((one) => one.kind === kind);
     const worst = worstOf(met);
     if (!worst || worst.status === "good") return [];
-    // It may have begun at another router than the one with the most to tell.
-    const [first] = met.toSorted((a, b) => a.since - b.since);
     const clients = kind.scope === "principal";
     const count = highest(met.filter(({ acts }) => acts)) ?? worst.count;
     return [{
@@ -255,8 +246,12 @@ function clientProblems(read: UsageRead, now: number): Problem[] {
       ),
       clients: count.least,
       told: true,
-      cause: `${kind.meaning} ${REFUSED_BY[worst.group]}${besides(last)}`,
-      ...placed(kind, { ...worst, since: first.since, before: first.before }, project),
+      cause: `${kind.meaning} ${REFUSED_BY[worst.group]}${
+        worst.group === "ours" && worst.since === worst.report.hour - HOUR_MS
+          ? " A planned move from one full hour into the next looks the same."
+          : ""
+      }${besides(last)}`,
+      ...placed(kind, worst, project),
     }];
   });
   const { broken } = last;
@@ -266,10 +261,10 @@ function clientProblems(read: UsageRead, now: number): Problem[] {
   ) return refused;
   const [most] = lastReports(routers, now).flatMap(({ router, report }) => {
     const of = routers.find(({ name }) => name === router);
-    const count = report.usage.get(usageKey(BROKEN.scope, BROKEN.resource));
-    return of && count?.scopes === broken.least
-      ? [{ router, report, ...runOf(BROKEN, of, report) }]
-      : [];
+    return runsOf(BROKEN, of?.hours ?? [])
+      .filter((run) =>
+        run.report === report && run.count.least === broken.least
+      ).map((run) => ({ router, ...run }));
   });
   return [...refused, {
     status: "warn",

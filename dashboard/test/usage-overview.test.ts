@@ -6,6 +6,7 @@ import { DAY_MS, readAiUsage } from "../ai-usage.ts";
 import { type AllUsage, readUsage } from "../router-usage.ts";
 import { usagePage } from "../usage-overview.ts";
 import type { UsageRead } from "../usage-findings.ts";
+import { usageDetailsPage } from "../usage-page.ts";
 import { nearestLimit, problems, projections } from "../usage-problems.ts";
 import { refusalStatus, signInStatus, trend } from "../usage-refusals.ts";
 import { finalLines, soFarLine, startLine } from "./ai-usage-lines.ts";
@@ -309,11 +310,14 @@ describe("refusals on the page", () => {
         ...(clients > 0 ? hourOf(A, HOUR, clients) : []),
         report(A, HOUR, "address", resource, { scopes }),
       ]));
-    for (const resource of ["sign-ins-failed", "sign-ins-rate-limited", "refusals"]) {
+    for (const resource of ["sign-ins-failed", "sign-ins-rate-limited"]) {
       const out = failing(resource, 40, 0);
       expect(out.status).toBe("bad");
       expect(headline(out.body)).toMatch(
         /^No client was served, and at least 40 addresses had /,
+      );
+      expect(out.body).toContain(
+        "<small>had requests refused after sign-in</small><b>none</b>",
       );
       expect(failing(resource, 1, 0).status).toBe("warn");
       expect(failing(resource, 40, 9).status).toBe("warn");
@@ -321,6 +325,7 @@ describe("refusals on the page", () => {
         .toMatch(/^At least 40 addresses had /);
       const calm = failing(resource, 1, 9);
       expect(calm.status).toBe("good");
+      expect(calm.body).toContain("<small>had requests refused</small>");
       expect(headline(calm.body)).toBe("No client had requests refused");
     }
     expect(signInStatus(0, 0)).toBe("good");
@@ -336,12 +341,71 @@ describe("refusals on the page", () => {
     expect(pageOf(read)).toEqual(pageOf(readOf(rows)));
   });
 
-  it("does not take a client that signed in for one that did not", () => {
-    const { body } = pageOf(readOf([
-      ...hourOf(A, HOUR, 9, { refusals: 1 }),
-      report(A, HOUR, "address", "refusals", { scopes: 8 }),
-    ]));
-    expect(body).not.toContain("addresses had requests refused before");
+  it("takes what it says of one kind from the worst router", () => {
+    const met = (count: number) => ({ "streams-refused-by-host": count });
+    const row = (body: string) =>
+      body.split('#streams-refused-by-host">')[1].split("</tr>")[0];
+    const many = readOf([
+      ...hourOf(A, HOUR, 9, met(5)),
+      ...twice(B, HOUR, 9, met(4)),
+    ]);
+    expect(pageOf(many).status).toBe("bad");
+    expect(row(pageOf(many).body)).toContain("<td>our own fault</td>");
+
+    const few = readOf([
+      ...hourOf(A, HOUR, 9, met(9)),
+      ...twice(B, HOUR - HOUR_MS, 9, met(1)),
+      ...hourOf(B, HOUR, 9, met(1)),
+    ]);
+    const [card] = problems(few, NOW);
+    expect(card.todo).toContain("It has gone on for 3 hours.");
+    expect(card.cause).toContain("This is a fault of ours");
+    expect(card.cause).not.toContain("this ends by itself");
+    expect(card.commands![0]).toContain(B);
+  });
+
+  it("says that a move across a full hour looks like a fault", () => {
+    const cause = (hours: number) =>
+      problems(
+        readOf(
+          Array.from({ length: hours }, (_, back) =>
+            hourOf(A, HOUR - back * HOUR_MS, 9, {
+              "streams-refused-by-host": 3,
+            })).flat(),
+        ),
+        NOW,
+      )[0].cause;
+    const said = "from one full hour into the next looks the same";
+    expect([1, 2, 3].map((hours) => cause(hours).includes(said)))
+      .toEqual([false, true, false]);
+  });
+
+  it("reads each hour of a long history as often as of a short one", () => {
+    const work = (hours: number) => {
+      let reads = 0;
+      class Counted<K, V> extends Map<K, V> {
+        override get(key: K): V | undefined {
+          reads++;
+          return super.get(key);
+        }
+      }
+      const read = readOf(
+        Array.from({ length: hours }, (_, index) =>
+          hourOf(A, HOUR - (hours - 1 - index) * HOUR_MS, 9, {
+            refusals: 2,
+            "route-limit-refusals": 2,
+            "streams-refused-by-host": 2,
+          })).flat(),
+      );
+      const [router] = read.routers!.history.deployments[0].routers;
+      for (const hour of router.hours) hour.usage = new Counted(hour.usage);
+      pageOf(read);
+      usageDetailsPage(read, NOW);
+      return reads / hours;
+    };
+    const short = work(50);
+    expect(short).toBeGreaterThan(0);
+    expect(work(200)).toBeLessThan(1.1 * short);
   });
 
   it("gives the first sentence and the figure the same number", () => {
@@ -401,15 +465,19 @@ describe("refusals on the page", () => {
   });
 
   it("says what half of the clients and 99 of 100 received", () => {
-    const { body } = pageOf(readOf([
-      report(A, HOUR, "principal", "bytes-to-client", {
-        scopes: 9,
-        median: 2e6,
-        p99: 7e8,
-        max: 3e9,
-      }),
-    ]));
-    expect(body).toContain(
+    const of = (scopes: number) =>
+      pageOf(readOf([
+        report(A, HOUR, "principal", "bytes-to-client", {
+          scopes,
+          median: 2e6,
+          p99: 7e8,
+          max: 3e9,
+        }),
+      ])).body;
+    expect(of(99)).toContain(
+      "half of the clients received 2.0 MB or less, and the busiest received 3.0 GB.",
+    );
+    expect(of(100)).toContain(
       "half of the clients received 2.0 MB or less, 99 of 100 received 700 MB or less, and the busiest received 3.0 GB.",
     );
     expect(pageOf(readOf(hourOf(A, HOUR, 9, {}, 0))).body)
@@ -550,7 +618,7 @@ describe("problems()", () => {
     expect(found[0].who).toContain("09:00 to 10:00 UTC");
   });
 
-  it("says since when, and names the router that has the most to tell", () => {
+  it("says since when, and names the router where it has lasted longest", () => {
     const [one, first] = problems(
       readOf([
         ...hourOf(A, HOUR - 3 * HOUR_MS, 5, { refusals: 1 }),
@@ -565,7 +633,7 @@ describe("problems()", () => {
     expect(one.who).toContain("In every hour since 2026-12-22 08:00 UTC");
     expect(one.cause).not.toContain("one client received");
     const [login, read] = one.commands!;
-    expect(login).toContain(`gcloud compute ssh ${B} --project p `);
+    expect(login).toContain(`gcloud compute ssh ${A} --project p `);
     expect(read).toBe(
       "sudo journalctl -u memory-router-directory -u memory-router-link " +
         `--since @${HOUR / 1000} --until @${HOUR / 1000 + 3600} ` +

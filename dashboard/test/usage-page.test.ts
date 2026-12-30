@@ -595,7 +595,7 @@ describe("usageDetailsPage()", () => {
       report(A, HOUR, "principal", "refusals", { scopes: 2, max: 30 }),
     ]);
     const kinds = body.split("<article ").slice(1);
-    expect(kinds).toHaveLength(7);
+    expect(kinds).toHaveLength(6);
     const [met, ...others] = [
       ...kinds.filter((kind) => kind.startsWith('id="refusals"')),
       ...kinds.filter((kind) => !kind.startsWith('id="refusals"')),

@@ -81,12 +81,7 @@ const KINDS: Record<string, string> = {
   router: "routers",
 };
 
-/**
- * What the AI counter's totals say is near a ceiling now, or past one. The
- * counter compares a ceiling with its present run. A ceiling that an earlier run
- * reached today still counts, unless the day's tokens are below the present one.
- */
-export const dot = (status: Status) =>
+const dot = (status: Status) =>
   `<span class="dot ${STATUS_DOT[status]}"></span>`;
 
 const item = (status: Status, text: string) =>
