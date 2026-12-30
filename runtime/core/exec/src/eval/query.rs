@@ -2554,12 +2554,21 @@ impl Read<'_, '_> {
         if let Some(tombstone) = self.evaluator.world.tombstones.get(key) {
             self.observe(tombstone)?;
         }
-        self.evaluator
+        match self
+            .evaluator
             .world
-            .rows
-            .get(key)
-            .map(|row| self.scan_row(key, row, false))
-            .transpose()
+            .lookup_reference(self.evaluator.session, key)
+        {
+            Ok(row) => row.map(|row| self.scan_row(key, row, false)).transpose(),
+            Err(label) => {
+                self.observe(label)?;
+                let reason = Value::Reason(UnavailableReason::Syncing);
+                Ok(Some(OutputRow {
+                    record: Datum::new(reason, self.shared.clone()),
+                    ..self.no_match(key.id)
+                }))
+            }
+        }
     }
 
     fn argument(

@@ -1003,7 +1003,10 @@ pub(super) fn support_row(
     for c in clearances {
         Refusal::checked(labels.check_read(c, &base)?)?;
     }
-    let target = evaluator.world.rows.get(key).ok_or(Refusal::Unavailable)?;
+    let target = evaluator
+        .world
+        .referenced(evaluator.session, key)
+        .ok_or(Refusal::Unavailable)?;
     let existence = labels.join_ids(&base, &target.existence)?;
     for c in clearances {
         Refusal::checked(labels.check_read(c, &existence)?)?;

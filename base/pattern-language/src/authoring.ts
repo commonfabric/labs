@@ -821,6 +821,13 @@ interface Generation extends DemandOptions {
 
   /** The length of the answer, 16,384 tokens if left out. */
   maxTokens?: number;
+
+  /**
+   * A value that was not used before asks again, also with the same prompt. An
+   * earlier value shows the answer that was stored for it. The model does not
+   * get the key.
+   */
+  key?: IssueKey;
 }
 
 /** Requests the text field of a model response. */

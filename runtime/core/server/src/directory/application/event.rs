@@ -4531,6 +4531,7 @@ impl Execution<'_> {
                         }
                     }
                     let ordinal = ordinals.entry(*id).or_default();
+                    let mut replay_key = Vec::new();
                     requests.push(OutboxRequest {
                         sink_id: sink.sink_id,
                         person: actor,
@@ -4585,6 +4586,7 @@ impl Execution<'_> {
                                         payload,
                                     )
                                     .ok_or(ReasonClass::Invalid)?
+                                    .bytes
                                 }
                                 Value::Record(_) => {
                                     let Input::Demand(_, activation) = input else {
@@ -4599,7 +4601,9 @@ impl Execution<'_> {
                                     {
                                         return Err(ReasonClass::Invalid.into());
                                     }
-                                    activation.payload(payload, &labels)?
+                                    let bytes;
+                                    (bytes, replay_key) = activation.payload(payload, &labels)?;
+                                    bytes
                                 }
                                 _ if matches!(input, Input::Demand(..)) => {
                                     return Err(ReasonClass::Invalid.into());
@@ -4609,6 +4613,7 @@ impl Execution<'_> {
                                 _ => return Err(ReasonClass::Invalid.into()),
                             }
                         },
+                        replay_key,
                         // RULING-PENDING(IDENT-26) A declared read bound
                         // must admit the payload before it can bound writes.
                         request_label: if let Input::Issue(_, rule, ..) = input

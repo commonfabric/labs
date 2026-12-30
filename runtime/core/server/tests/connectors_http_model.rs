@@ -119,6 +119,7 @@ impl Effect {
             site: SiteId([5; 32]),
             ordinal: 0,
             payload_bytes: payload,
+            replay_key: vec![],
             request_label,
             expires_at_ms: END,
             response_target: target,

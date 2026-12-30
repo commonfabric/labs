@@ -1947,6 +1947,7 @@ impl Runner<'_> {
                     let req = commonfabric_core_exec::outbox::native::Request::encode(
                         payload,
                         &mut self.labels,
+                        None,
                     )
                     .ok_or("invalid fetch payload")?;
                     let label = self
@@ -1997,6 +1998,7 @@ impl Runner<'_> {
                 site: commonfabric_core_ir::identity::SiteId(content_hash(&id.0.to_le_bytes())),
                 ordinal: requests.len() as u64,
                 payload_bytes: bytes,
+                replay_key: Vec::new(),
                 request_label: class(&label)?,
                 expires_at_ms: i64::MAX,
                 response_target: EventTarget {
