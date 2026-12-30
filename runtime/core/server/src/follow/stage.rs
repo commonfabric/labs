@@ -37,7 +37,7 @@ impl<'a> OwnerApply<'a> {
         Event {
             permitted: self.event.permitted
                 && self.peer.active()
-                && self.peer.permits_follow("apply", api::Verb::Apply),
+                && self.peer.permits_follow("apply"),
             ..self.event
         }
     }

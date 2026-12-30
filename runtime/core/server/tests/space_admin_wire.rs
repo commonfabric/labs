@@ -422,7 +422,7 @@ async fn t_space_12_native_client_requires_confirmation_and_records_membership_a
 }
 
 #[tokio::test]
-async fn t_space_9_an_owner_deletes_without_evidence_only_what_nobody_else_reads() {
+async fn t_space_9_even_an_empty_space_needs_evidence_to_delete() {
     use commonfabric_core_client::{
         Client, ClientError, Credentials, Journal, Surface, parse_lenient,
     };
@@ -436,6 +436,7 @@ async fn t_space_9_an_owner_deletes_without_evidence_only_what_nobody_else_reads
         matches!(&f.outcomes[0].kind, Outcome::Refused { reason } | Outcome::Rejected { reason }
             if reason.class() == ReasonClass::Evidence)
     };
+    assert!(evidence(invoke(&mut owner, delete(29, None)).await));
     // Another owner reads the space.
     commit(
         &mut owner,
@@ -451,7 +452,15 @@ async fn t_space_9_an_owner_deletes_without_evidence_only_what_nobody_else_reads
         invoke(&mut owner, delete(36, Some(vec![1, 2, 3]))).await
     ));
     drop(owner);
-    // A device's session holds a delegation, not the principal's own key.
+    let bound = Scope {
+        spaces: commonfabric_core_identity::Covered::Only(vec![did(&target.0).parse().unwrap()]),
+        ..Scope::ALL
+    };
+    let (mut scoped, _) = server
+        .scoped(1, vec![], Some(bound.encode().unwrap()))
+        .await;
+    assert!(evidence(invoke(&mut scoped, delete(50, None)).await));
+    drop(scoped);
     let start = now() / 1000 * 1000;
     for (n, kind) in [(37, Kind::Represents), (38, Kind::ActsFor)] {
         let link = Delegation::issue(
@@ -485,16 +494,7 @@ async fn t_space_9_an_owner_deletes_without_evidence_only_what_nobody_else_reads
     let space = parse_lenient(&base, None).unwrap();
     let outcome = |reply: serde_json::Value| (reply["status"].clone(), reply["class"].clone());
     let committed = (json!("committed"), serde_json::Value::Null);
-    let refused = (json!("refused"), json!("evidence"));
-    // A session of the principal's own key with a scope deletes nothing.
-    let bound = Scope {
-        spaces: commonfabric_core_identity::Covered::Only(vec![did(&target.0).parse().unwrap()]),
-        ..Scope::ALL
-    };
-    let mut bounded = connect(Some(bound)).await.unwrap();
-    let reply = bounded.delete_unshared(&space, [50; 32]).await.unwrap();
-    assert_eq!(outcome(reply.json), refused);
-    drop(bounded);
+    let kept = (json!("refused"), json!("guard"));
     let mut client = connect(None).await.unwrap();
     let verb = |name: &str| parse_lenient(&format!("{base}/~space/{name}"), None).unwrap();
     // An open invitation lets its addressee read the space's preview.
@@ -517,8 +517,11 @@ async fn t_space_9_an_owner_deletes_without_evidence_only_what_nobody_else_reads
         .await
         .unwrap();
     assert_eq!(outcome(reply.json), committed);
-    let reply = client.delete_unshared(&space, [61; 32]).await.unwrap();
-    assert_eq!(outcome(reply.json), refused);
+    let reply = client
+        .delete_unshared(&space, [61; 32], &mut |_| Ok(true))
+        .await
+        .unwrap();
+    assert_eq!(outcome(reply.json), kept);
     let withdraw = json!({"id": hex::encode([7; 16])});
     let reply = client
         .call(&verb("withdraw"), withdraw, [62; 32], &mut |_| Ok(false))
@@ -538,8 +541,11 @@ async fn t_space_9_an_owner_deletes_without_evidence_only_what_nobody_else_reads
             .await
             .unwrap();
         assert_eq!(outcome(reply.json), committed);
-        let reply = client.delete_unshared(&space, [n + 10; 32]).await.unwrap();
-        assert_eq!(outcome(reply.json), refused);
+        let reply = client
+            .delete_unshared(&space, [n + 10; 32], &mut |_| Ok(true))
+            .await
+            .unwrap();
+        assert_eq!(outcome(reply.json), kept);
         let revoke = json!({"subject": subject});
         let reply = client
             .call_reviewed(
@@ -553,12 +559,249 @@ async fn t_space_9_an_owner_deletes_without_evidence_only_what_nobody_else_reads
             .unwrap();
         assert_eq!(outcome(reply.json), committed);
     }
-    let reply = client.delete_unshared(&space, [20; 32]).await.unwrap();
+    let reply = client
+        .delete_unshared(&space, [20; 32], &mut |_| Ok(true))
+        .await
+        .unwrap();
     assert_eq!(outcome(reply.json), committed);
     let gone = client.read(&verb("me"), Default::default()).await;
     let gone = ClientError::classify(gone.unwrap_err());
     assert!(matches!(gone, ClientError::NotFound(_)), "{gone:?}");
     drop(client);
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn an_agent_creates_with_owner_scope_and_uses_invitations_for_its_person() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let (mut owner, target) = setup(&server).await;
+    let start = now() / 1000 * 1000;
+    let open = |scope| {
+        let link = Delegation::issue(
+            &key(1),
+            key(4).did().clone(),
+            Some(key(99).did().clone()),
+            Kind::ActsFor,
+            scope,
+            start,
+            Some(start + 55000),
+        )
+        .unwrap();
+        server.open(4, vec![link.encode().unwrap()])
+    };
+    let second = genesis(11, 1, 8);
+    for scope in [
+        Scope {
+            role: Ceiling::Writer,
+            ..Scope::ALL
+        },
+        Scope {
+            spaces: commonfabric_core_identity::Covered::Only(vec![key(11).did().clone()]),
+            ..Scope::ALL
+        },
+    ] {
+        let (mut limited, _) = open(scope).await;
+        let bytes = exchange(&mut limited, second.encode().unwrap()).await;
+        assert!(matches!(
+            Created::decode(&bytes).unwrap().result,
+            CreateResult::Refused
+        ));
+    }
+    let (mut agent, _) = open(Scope::ALL).await;
+    let board = (id(11), create(&mut agent, &second).await);
+    let issue = |n: u8, guest| {
+        SpaceVerb::Invite(core::Invite {
+            id: [n; 16],
+            role: Role::Reader,
+            addressee: Some(PrincipalId(id(guest))),
+            max_uses: 1,
+            expires_at_ms: now() as i64 + 50000,
+            note: "Join",
+            space_name: None,
+            inviter_name: None,
+            secret: None,
+        })
+    };
+    let gift = issue(7, 3);
+    let challenge = nonce(&mut owner, board.0, gift.id()).await;
+    let proof = evidence(1, board.0, gift.id(), &gift.arguments(), challenge);
+    let invitation = event(
+        board,
+        1,
+        gift.id(),
+        invitation_arguments(gift).unwrap(),
+        Some(proof),
+    );
+    assert_eq!(result(&invoke(&mut owner, invitation).await), &Value::Unit);
+    let withdraw = event(board, 2, SpaceVerbId::Withdraw, one([7; 16]), None);
+    assert_eq!(result(&invoke(&mut agent, withdraw).await), &Value::Unit);
+
+    commit(
+        &mut owner,
+        target,
+        3,
+        SpaceVerb::Grant(person(3), Role::Owner),
+    )
+    .await;
+    commit(&mut owner, target, 4, SpaceVerb::Leave).await;
+    let mut other = server.connect(3).await;
+    let gift = issue(8, 1);
+    let challenge = nonce(&mut other, target.0, gift.id()).await;
+    let proof = evidence(3, target.0, gift.id(), &gift.arguments(), challenge);
+    let invitation = event(
+        target,
+        5,
+        gift.id(),
+        invitation_arguments(gift).unwrap(),
+        Some(proof),
+    );
+    assert_eq!(result(&invoke(&mut other, invitation).await), &Value::Unit);
+    let join = event(target, 6, SpaceVerbId::Redeem, one([8; 16]), None);
+    assert!(matches!(
+        result(&invoke(&mut agent, join).await),
+        Value::Record(_)
+    ));
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn an_agent_can_record_what_its_principal_signed() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let mut owner = server.connect(1).await;
+    let home = (id(1), create(&mut owner, &genesis(1, 1, 7)).await);
+    let start = now() / 1000 * 1000;
+    let link = |n| {
+        Delegation::issue(
+            &key(1),
+            key(n).did().clone(),
+            Some(key(99).did().clone()),
+            Kind::ActsFor,
+            Scope::ALL,
+            start,
+            Some(start + 55000),
+        )
+        .unwrap()
+    };
+    let (mut agent, _) = server.open(4, vec![link(4).encode().unwrap()]).await;
+    let signed = link(5);
+    let mut corrupt = signed.encode().unwrap();
+    *corrupt.last_mut().unwrap() ^= 1;
+    let invalid = event(home, 3, SpaceVerbId::RecordDelegation, one(corrupt), None);
+    assert!(!matches!(
+        invoke(&mut agent, invalid).await.outcomes[0].kind,
+        Outcome::Committed { .. }
+    ));
+    let record = event(
+        home,
+        1,
+        SpaceVerbId::RecordDelegation,
+        one(signed.encode().unwrap()),
+        None,
+    );
+    assert_eq!(result(&invoke(&mut agent, record).await), &Value::Unit);
+    let revoke = commonfabric_core_identity::Revocation::sign(
+        &key(1),
+        key(1).did().clone(),
+        Target::Id(signed.id),
+    )
+    .unwrap();
+    let event = event(
+        home,
+        2,
+        SpaceVerbId::RevokeDelegation,
+        one(revoke.encode().unwrap()),
+        None,
+    );
+    assert_eq!(result(&invoke(&mut agent, event).await), &Value::Unit);
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn an_agent_delivers_a_release_only_with_a_live_signing_chain() {
+    use self::core::following::Verb;
+    use commonfabric_core_identity::releases::{Action, PublicationStatement, Statement};
+
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let (mut owner, source) = setup(&server).await;
+    let home = (id(1), create(&mut owner, &genesis(1, 1, 7)).await);
+    let (lock, plan) = install(&mut owner, source).await;
+    let lineage = commonfabric_core_compiler::PlanLock::parse(std::str::from_utf8(&lock).unwrap())
+        .unwrap()
+        .lineage;
+    let start = now() / 1000 * 1000;
+    let link = |n, kind| {
+        Delegation::issue(
+            &key(1),
+            key(n).did().clone(),
+            Some(key(99).did().clone()),
+            kind,
+            Scope::ALL,
+            start,
+            Some(start + 55000),
+        )
+        .unwrap()
+    };
+    let (mut agent, _) = server
+        .open(4, vec![link(4, Kind::ActsFor).encode().unwrap()])
+        .await;
+    let revoked = link(5, Kind::Represents);
+    let revoke = commonfabric_core_identity::Revocation::sign(
+        &key(1),
+        key(1).did().clone(),
+        Target::Id(revoked.id),
+    )
+    .unwrap();
+    let record = event(
+        home,
+        2,
+        SpaceVerbId::RevokeDelegation,
+        one(revoke.encode().unwrap()),
+        None,
+    );
+    assert_eq!(result(&invoke(&mut owner, record).await), &Value::Unit);
+
+    let publish = |device, delegation| {
+        let statement = Statement::Publication(PublicationStatement {
+            publisher: key(1).did().clone(),
+            source_space: MlDsa65Did::from_digest(source.0),
+            lineage: hex::decode(&lineage).unwrap().try_into().unwrap(),
+            number: 1,
+            previous: None,
+            chain: vec![delegation],
+            action: Action::Release {
+                plan,
+                subplans: vec![],
+                lock: content_hash(&lock),
+                bundle: None,
+                revision: 1,
+                base: 0,
+                issued_at_ms: start,
+            },
+        })
+        .sign(&key(device))
+        .unwrap();
+        let args = arguments(
+            &[
+                (1, Value::Bytes(statement.encode().unwrap())),
+                (2, Value::Enum(0)),
+            ]
+            .into(),
+        )
+        .unwrap();
+        EventMessage {
+            handler: Verb::Publish as u32,
+            ..event(source, device, SpaceVerbId::Leave, args, None)
+        }
+    };
+    let refusal = invoke(&mut agent, publish(5, revoked)).await;
+    assert!(
+        matches!(&refusal.outcomes[0].kind, Outcome::Refused { reason } if reason.class() == ReasonClass::Guard)
+    );
+    let accepted = invoke(&mut agent, publish(6, link(6, Kind::Represents))).await;
+    assert_eq!(result(&accepted), &Value::Unit);
     server.stop().await;
 }
 

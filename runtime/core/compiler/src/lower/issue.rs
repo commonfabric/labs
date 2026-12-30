@@ -15,6 +15,15 @@ impl<'a> Lower<'a, '_> {
                     i.scope = Some(self.plan.relations[&slot.relation].scope);
                 }
             }
+            // What an instance in a field shows has the scope of the field.
+            for ((name, _), input) in &self.projections {
+                let Some(slot) = self.state.get(name) else {
+                    continue;
+                };
+                if let Some(i) = self.plan.inputs.get_mut(input) {
+                    i.scope = Some(self.plan.relations[&slot.relation].scope);
+                }
+            }
         }
 
         for id in self.plan.rules.keys().copied().collect::<Vec<_>>() {
@@ -42,17 +51,9 @@ impl<'a> Lower<'a, '_> {
                 Error::error("", "PLAN-105", "Use the issued value in a projection")
             })?;
             if !self.plan.issue_scope_allows(q, scope) {
-                let message = match self.instance_field(q) {
-                    Some(field) => format!(
-                        "`once` and `agent` cannot read `{field}`, because it belongs to another \
-                         instance. Copy the value into a field of this pattern in a handler, and \
-                         read that field."
-                    ),
-                    None => "`once` and `agent` cannot read session or presence fields. They read \
-                             a user field only with `PerUser` around their result type."
-                        .into(),
-                };
-                return Err(self.issue_error(id, &message));
+                let message = "`once` and `agent` cannot read session or presence fields. They read \
+                               a user field only with `PerUser` around their result type.";
+                return Err(self.issue_error(id, message));
             }
             self.plan.rules.get_mut(&id).unwrap().query = query;
             if let Some((file, span)) = self.issue_site(id).filter(|_| silent) {
@@ -69,17 +70,6 @@ impl<'a> Lower<'a, '_> {
             Some((file, span)) => self.graph.error(&file, span, "LANG-136", message),
             None => Error::error("", "LANG-136", message),
         }
-    }
-
-    /// A field that `query` reads from an instance that the pattern was given,
-    /// as `source.title`.
-    fn instance_field(&self, query: &QueryDef) -> Option<String> {
-        self.projections.iter().find_map(|((name, label), &input)| {
-            query
-                .inputs
-                .contains(&ViewInput::Binding { input })
-                .then(|| format!("{name}.{label}"))
-        })
     }
 
     /// Where the request of `rule` is in the source.

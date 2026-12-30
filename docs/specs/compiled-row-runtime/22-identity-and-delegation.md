@@ -451,10 +451,11 @@ to enter on a device, and IDENT-10 alone would let them link none.
   ([SPACE-18](21-spaces-and-membership.md#the-space-instance)), issues no
   invitation that a gesture must review
   ([SHARE-5](23-sharing-and-invitations.md#an-invitation)), deletes no
-  space, and publishes no release
-  ([FOLLOW-4](25-releases-and-following.md#publishing)). It issues no
-  delegation for its issuer and records no revocation for it. Within its
-  scope it may do everything else, which with the `owner` role includes a
+  space. It may deliver a delegation or revocation that the issuer signed,
+  or a release that the publisher signed
+  ([FOLLOW-4](25-releases-and-following.md#publishing)). It cannot sign
+  those statements on their behalf. Within its scope it may take other
+  actions, which with the `owner` role includes a
   save ([LIFE-59](13-lifecycle-and-migration.md)) and a follow
   ([FOLLOW-10](25-releases-and-following.md#following)).
 - **IDENT-16.** Every event of a session with an `acts-for` link records,
@@ -583,8 +584,8 @@ to enter on a device, and IDENT-10 alone would let them link none.
   it. A release statement is signed as a session's key signs evidence
   (IDENT-9): by the signing key, with a chain of `represents` links whose
   first issuer is the publisher. A session with an `acts-for` link
-  publishes no release (IDENT-15), and records a follow where its scope
-  holds the verb (FOLLOW-10).
+  may deliver that statement and record a follow where its scope holds
+  the corresponding verb and role (FOLLOW-4, FOLLOW-10).
 
 ### Which principal acts
 
@@ -677,7 +678,7 @@ social space, and a profile exists so that it does not.
   principal changes none of these results.
 - **T-IDENT-5. No reviewed action.** A session with an `acts-for` link and
   the widest scope sends an event with evidence copied from the person's
-  session, a `grant`, a `delete`, a `revoke-delegation`, and an invitation
+  session, a `grant`, a `delete`, and an invitation
   that needs review: each is refused. The same session saves a pattern in
   a space where its issuer is an owner, and the save commits.
 - **T-IDENT-6. Ending.** A device session holds a subscription and has an
@@ -748,8 +749,8 @@ social space, and a profile exists so that it does not.
   `open` as a link of a chain, and as a `reads-for` delegation: each is
   refused. The publisher's own key opens a session and names the
   following space: it has no role there. A session with an `acts-for`
-  link and the `owner` role in scope sends `publish`, which is refused,
-  while its `follow` and its `save` commit.
+  link and the `owner` role in scope publishes a statement signed by
+  the publisher. Its own signature fails. Its `follow` and `save` commit.
 - **T-IDENT-12. Races.** A revocation and an event from the revoked
   session are admitted to one batch in each order: the event commits only
   when it precedes the revocation in the batch, and the outcome is the

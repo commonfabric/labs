@@ -86,6 +86,7 @@ fn columns(view: u32) -> Option<&'static [(&'static str, &'static str)]> {
             ("cause", "enum"),
             ("evidenceDigest?", "bytes"),
             ("surface?", "enum"),
+            ("pattern?", "bytes"),
         ],
         5 => &[
             ("note", "bytes"),
@@ -235,9 +236,7 @@ pub(super) fn space_label(live: &Live, peer: &super::Peer) -> Label {
 
 pub(super) fn describe(request_id: u32, role: Role, peer: &super::Peer, live: &Live) -> Described {
     let space = live.core.space_id();
-    let home = peer.session.principal.0 == space
-        && !peer.session.acts_for
-        && peer.verified.owner_metadata();
+    let home = peer.session.principal.0 == space && peer.verified.owner_metadata();
     // A read delegation alone covers rows, and of the space's own views only
     // `row` and the two that need no role.
     let direct = peer.direct_read(live).is_some();
@@ -280,11 +279,11 @@ pub(super) fn describe(request_id: u32, role: Role, peer: &super::Peer, live: &L
             continue;
         }
         let mut e = export(verb as u32, name, ExportKind::Verb);
-        e.needs_person = super::routing::needs_person(verb);
+        e.needs_person = verb.reviewed();
         e.event = Some(fields(match verb {
             Grant => &[("subject", "bytes"), ("role", "enum")],
             Revoke => &[("subject", "bytes")],
-            Delete => &[("space", "bytes")],
+            Delete => &[("space", "bytes"), ("onlyIfUnshared?", "bool")],
             Invite => &[
                 ("id", "bytes"),
                 ("role", "enum"),
@@ -407,9 +406,8 @@ pub(super) fn describe(request_id: u32, role: Role, peer: &super::Peer, live: &L
             } else {
                 Type::Scalar("unit".into())
             });
-            e.needs_person = (verb as u32) < 25;
             e.requirements.push("owner".into());
-            e.callable = Some(if role.is_owner() && peer.permits_follow(name, verb) {
+            e.callable = Some(if role.is_owner() && peer.permits_follow(name) {
                 Callable::AtCommit
             } else {
                 Callable::DoesNotMeet
@@ -1470,7 +1468,6 @@ impl Demand {
             }
             14 => {
                 if actor.0 != live.core.space_id()
-                    || peer.session.acts_for
                     || !peer.verified.owner_metadata()
                     || branch.is_some()
                 {
@@ -1547,6 +1544,7 @@ impl Demand {
                             Some(cause(c.cause)),
                             c.evidence_digest.map(|b| Value::Bytes(b.to_vec())),
                             c.surface.map(|s| Value::Enum(s as u32)),
+                            c.pattern.map(|hash| Value::Bytes(hash.to_vec())),
                         ],
                     );
                 }

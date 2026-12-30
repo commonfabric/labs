@@ -648,9 +648,8 @@ fn config(arguments: Arguments) -> Result<u8, End> {
             crate::service::gateways(&home, &configuration)?;
             let profiles = home.profiles()?;
             println!(
-                "{} gateways, {} surfaces, and {} profiles can be used.",
+                "{} gateways and {} profiles can be used.",
                 configuration.gateways.len(),
-                configuration.surfaces.0.len(),
                 profiles.len()
             );
         }
@@ -680,13 +679,6 @@ fn whoami(arguments: Arguments) -> Result<u8, End> {
     println!("home: {}", home.path().display());
     for line in sign_in::credentials(&gateways, &configuration)? {
         println!("{line}");
-    }
-    match &configuration.command_line {
-        Some(stated) => println!(
-            "a prompt of `run` is a command of `{}`, given on the surface `{}`",
-            stated.subject, stated.surface
-        ),
-        None => println!("a prompt of `run` authorizes nothing"),
     }
     Ok(0)
 }
