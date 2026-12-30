@@ -393,6 +393,7 @@ impl ClassUses {
         // Include an allowance for the empty slots of the table and for the
         // tree nodes.
         self.rows.capacity() * 64
+            + self.scratch.capacity() * size_of::<u32>()
             + self
                 .sets
                 .keys()
@@ -2550,7 +2551,12 @@ export const Links = pattern((s: PatternState<State>) => ({
         let classes = uses.rows[&row.id].len();
         assert!(classes >= 1000);
         let bytes = uses.bytes();
-        assert_eq!(bytes, uses.rows.capacity() * 64 + 128 + classes * 4);
+        let scratch = uses.scratch.capacity();
+        assert!(scratch >= classes);
+        assert_eq!(
+            bytes,
+            uses.rows.capacity() * 64 + 128 + (classes + scratch) * 4
+        );
         uses.record(&row);
         assert_eq!(uses.bytes(), bytes);
     }
