@@ -15,6 +15,8 @@ mod release_cli;
 #[allow(dead_code)]
 #[path = "support/socket.rs"]
 mod socket;
+#[path = "support/stopped.rs"]
+mod stopped;
 
 use commonfabric_core_abi::{
     administration::{Condition, LockEdit, Options},
@@ -2187,9 +2189,10 @@ type State = {draft: SCOPE<Confidential<string, readonly [{
     type: "https://commonfabric.org/cfc/atom/User"; subject: CurrentPrincipal;
 }]> | undefined>};
 const edit = handler<{detail: {value: string}},State>(({detail},s)=>{s.draft=detail.value;});
+const start = handler<void,State>((_,s)=>{s.draft="first draft";});
 const write = handler<void,State>((_,s)=>{s.draft="unpublished";});
 export const Profile = pattern((s: PatternState<State>) => ({
-    write: write(s), [UI]: <cf-input value={VALUE} oncf-input={edit(s)} />
+    start: start(s), write: write(s), [UI]: <cf-input value={VALUE} oncf-input={edit(s)} />
 }));
 "#
             .replace("SCOPE", scope)
@@ -2218,7 +2221,7 @@ export const Profile = pattern((s: PatternState<State>) => ({
             commit(&mut full, space, 4, open).await;
             let before = read_bytes(&mut limited, app, view, vec![], None).await;
             // Each session has a `PerSession` text of its own.
-            invoke_unit(&mut full, app, "write", 5).await;
+            invoke_unit(&mut full, app, "start", 5).await;
             let verb = unit_event(&mut limited, app, "write", 6).await;
             let query = OutcomeQuery {
                 request_id: 9,
@@ -2238,6 +2241,12 @@ export const Profile = pattern((s: PatternState<State>) => ({
                 "{scope} {value} {receipt:?}"
             );
             assert!(receipt.observation.is_none());
+            let found = exchange(&mut limited, query.encode().unwrap()).await;
+            let SettledState::Found(hidden) = Settled::decode(&found).unwrap().state else {
+                panic!("The limited session lost its receipt");
+            };
+            assert_eq!(hidden.disposition, Disposition::Undisclosed);
+            assert!(hidden.observation.is_none());
             let found = exchange(&mut full, query.encode().unwrap()).await;
             let SettledState::Found(receipt) = Settled::decode(&found).unwrap().state else {
                 panic!("The write has no receipt");
@@ -2265,6 +2274,7 @@ export const Profile = pattern((s: PatternState<State>) => ({
             assert!(!contains_value(&after, Value::text(&"unpublished".into())));
             // The control reads the field, which comes beside the rows of the view.
             // The tab keeps a `PerSession` text, and the server has none to send.
+            // The full session sees the second text only for a shared draft.
             let own = read_bytes(&mut full, app, view, vec![], None).await;
             let text = Value::text(&"unpublished".into());
             assert_eq!(contains_value(&own, text), scope == "PerUser", "{value}");
@@ -2304,6 +2314,55 @@ export const Profile = pattern((s: PatternState<State>) => ({
         &rows(&mut owner, app, draft, None).await,
         Value::text(&"unpublished".into()),
     );
+    server.stop().await;
+}
+
+/// The page gets a complete input for prediction. Neither the initial value
+/// nor the committed count of a second reader uses the first reader's row.
+#[tokio::test]
+async fn a_directory_page_holds_only_its_readers_personal_count() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let source = r#"
+import {type Default, handler, pattern, type PatternState, type PerUser, UI} from "@commonfabric/pattern-language";
+type State = { count: PerUser<Default<number, 41>> };
+const count = handler<void, State>((_, s) => { s.count += 1; });
+export const Page = pattern((s: PatternState<State>) => ({count: count(s), [UI]: <main>
+  <button onClick={count(s)}>Count</button>
+  <b>{s.count}</b>
+</main>}));"#;
+    let (frame, lock, target) =
+        instantiate_bound_root(&server, "main.tsx", &[("main.tsx", source)], |_| {
+            Default::default()
+        })
+        .await;
+    let Value::Bytes(instance) = result(&frame) else {
+        panic!("{frame:?}")
+    };
+    let app = (target.0, instance.as_slice().try_into().unwrap());
+    let view = lock.views.active["entry#Page.[UI]"];
+    commit(
+        &mut server.connect(1).await,
+        target,
+        4,
+        SpaceVerb::Grant(Subject::Everyone, Role::Reader),
+    )
+    .await;
+    for (actor, expected) in [(1, 41.0f64), (1, 42.0), (3, 41.0)] {
+        let browser = socket::authenticate_url(format!("ws://{}/ws", server.addr), actor).await;
+        let (mut socket, first) =
+            socket::subscription(browser, app.0.to_vec(), instance.clone(), true, view).await;
+        // The first word counts the stored rows ahead of any finished windows.
+        assert_eq!(&first.rows[..4], &1u32.to_le_bytes());
+        assert_value(&first.rows, Value::Number(expected.to_bits()));
+        if actor == 1 && expected == 41.0 {
+            let mut edit = event(app, 5, SpaceVerbId::Leave, vec![0; 4], None);
+            edit.plan = Some(first.dictionaries.plans[4..36].try_into().unwrap());
+            edit.handler = *lock.handlers.active.values().next().unwrap();
+            let frame = invoke(&mut socket, edit).await;
+            assert_eq!(result(&frame), &Value::Unit);
+        }
+    }
     server.stop().await;
 }
 
@@ -4407,7 +4466,7 @@ export const List = pattern((s: PatternState<State>) => ({
     assert_eq!(labels.class_shape(main.visibility[&index]), Some(&joined));
     let actor = PrincipalId(id(1));
     let reopened = Branch::open(&store, actor, branch).unwrap();
-    let clearance = Clearance::new(&make_principal(0, &[user(1)]), &[], labels.position());
+    let clearance = Clearance::new(&make_principal(0, &[user(1)]), &[], labels.position(), None);
     let saved = reopened
         .get(&store, actor, &clearance, relation, &row.id)
         .unwrap()

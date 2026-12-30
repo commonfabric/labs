@@ -667,7 +667,7 @@ mod tests {
             .filter(|line| line.starts_with('|'))
             .skip(2)
             .collect();
-        for pending in ["LABEL-101", "LABEL-102", "IDENT-26", "specs#131"] {
+        for pending in ["LABEL-101", "LABEL-102", "IDENT-26", "specs#169"] {
             assert!(rows.iter().any(|row| row.contains(pending)), "{pending}");
         }
         assert_eq!(failures(&inputs), Vec::<String>::new());

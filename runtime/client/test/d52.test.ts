@@ -95,6 +95,7 @@ function recoveryHost(
     "recoverEvents" | "onOutcome" | "onUnreturned" | "awaitingOutcome"
   >,
   changes: () => Change[] = () => [],
+  delivery?: (bytes: Bytes) => Promise<void> | void,
 ) {
   const { document, root } = testDom();
   const sent: Bytes[] = [];
@@ -171,7 +172,7 @@ function recoveryHost(
       close() {},
     },
     core: {
-      deliver: success,
+      deliver: (bytes) => delivery?.(bytes)?.then(success) ?? success(),
       submit: success,
       tick: success,
       unsubscribe: success,
@@ -353,6 +354,75 @@ describe("D52 session-bound interactions", () => {
     generation: 1n,
     clientEventId: bytes(32, 4).toHex(),
   } as const;
+
+  it("reports a commit once when its plain receipt arrives while the worker applies the frame", async () => {
+    const applied = Promise.withResolvers<void>();
+    const drained = Promise.withResolvers<void>();
+    const outcomes: EventOutcome[] = [];
+    const {
+      host,
+      listener,
+      event,
+      subscribe,
+      click,
+      baseline,
+      queried,
+      errors,
+    } = recoveryHost(
+      false,
+      {
+        onOutcome: (reply) => outcomes.push(reply),
+      },
+      undefined,
+      (bytes) => {
+        const message = decodeServerMessage(bytes);
+        if (message.kind !== "frame") return;
+        if (message.seq === 4n) drained.resolve();
+        else return applied.promise;
+      },
+    );
+    try {
+      subscribe();
+      host.submit(click);
+      listener.connected(false);
+      listener.connected(true);
+      baseline();
+      const query = decodeOutcomeQuery(await queried.promise);
+      const outcome = {
+        kind: "committed",
+        clientEventId: event.clientEventId,
+        generation: 1n,
+        positions: { space: 1n },
+        minted: [],
+        result: { kind: "value", value: { kind: "unit" } },
+      } as const;
+      const frame = {
+        kind: "frame" as const,
+        deltas: [],
+        plans: bytes(0),
+        identifiers: bytes(0),
+        labels: bytes(0),
+      };
+      listener.receive(
+        encodeMessage({ ...frame, seq: 2n, outcomes: [outcome] }),
+      );
+      listener.receive(encodeSettled({
+        kind: "settled",
+        seq: 3n,
+        requestId: query.requestId,
+        state: { kind: "found", outcome },
+      }));
+      listener.receive(encodeMessage({ ...frame, seq: 4n, outcomes: [] }));
+      applied.resolve();
+      await drained.promise;
+      expect(errors).toEqual([]);
+      expect(outcomes).toHaveLength(1);
+      expect(outcomes[0]).toMatchObject(outcome);
+    } finally {
+      applied.resolve();
+      await host.close();
+    }
+  });
 
   for (const path of ["live", "query", "retry", "gap"]) {
     const lost = path === "query" || path === "gap";

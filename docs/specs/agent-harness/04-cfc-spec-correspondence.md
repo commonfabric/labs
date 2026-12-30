@@ -127,6 +127,19 @@ the five bound fields, the split between the two paths, and the refusal for a
 surface that can supply neither. The render-replay steps themselves stay in
 §18.3.1; a harness implementing a UI surface reads them there.
 
+A harness that serves a pattern host never sees the page. The host verifies the
+person's press and stores `PromptSlotBound` evidence with the text that the
+press wrote. The harness worker takes this evidence as the capture record that
+`AH-CFC-3` asks of a surface without a page. It compares the digest with the
+bytes of the prompt part, compares the subject with the person the run is for,
+and then binds the slot itself. This also meets `AH-CFC-5`, because the
+authority of the run comes from the worker's own binding and not from the copy
+of the text. [specs#169](https://github.com/commonfabric/specs/pull/169)
+proposes the rule that lets stored evidence serve in this way. The rules of the
+pattern host are in
+[`LABEL-129`](../compiled-row-runtime/08-labels-and-policy.md) and
+[`RUN-15`](../compiled-row-runtime/28-harness-runs-and-records.md).
+
 ### `AH-CFC-12` and `AH-CFC-12a` split attenuation in two
 
 §18.2.4.3 attenuates a delegation along two axes at once, and separating them

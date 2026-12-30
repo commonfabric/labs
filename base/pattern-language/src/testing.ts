@@ -46,20 +46,8 @@ type Properties<All extends boolean> = {
   /** Link preview destination. */
   readonly url: Property<string, All>;
 
-  /** Text claim on an authorship component. */
-  readonly requiredTextIntegrity: Property<{
-    kind: "authored-by";
-    subject: string | Principal;
-  }, All>;
-
   /** Confidentiality ceiling of a render boundary. */
   readonly maxConfidentiality: Property<readonly unknown[], All>;
-
-  /** Verdict for the projected text and its labels. */
-  readonly authorshipState: Property<
-    "verified" | "unverified" | "unknown",
-    All
-  >;
 } & {
   /** Other attributes carry scalar values. */
   readonly [attribute: string]: Property<string | number | boolean, All>;

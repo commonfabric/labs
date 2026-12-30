@@ -408,9 +408,6 @@ states that the verb admits a principal whose role is `sender`, and
 - **LANG-23.** A policy declaration is structured. An atom is an object with
   typed parameters, and a clause is a list of alternatives. No policy is
   given as a string or a list of strings.
-- **LANG-24.** A confidentiality clause keeps its alternatives. "Either of
-  two tasters, until Friday" is written as one clause with two alternative
-  principals and a separate expiry clause.
 - **LANG-25.** Authorship, the principal a row represents, and the
   principals authorized to write a field are three separate declarations. A
   tasting note written by one taster on behalf of another declares each.
@@ -462,6 +459,16 @@ states that the verb admits a principal whose role is `sender`, and
   a fifth argument, the ordered tuple of required certifications.
   `TrustedActionUiContract<T, "AddNote", "TastingRoom">` places the
   gesture condition on a field independently of its handler restrictions.
+  `CommandByAction<T, typeof h, "Ask", "Bakery">` is a `TrustedActionWrite`
+  whose press also gives a command: a text that the handler stores in this
+  field can start an agent run that may change something (LABEL-129). It takes
+  the same optional fifth argument. `T` is a text, or a list of rows with at
+  least one text field. Every other `T` is a compile error, because a stored
+  value has one label for everything in it (LABEL-90). Where a part of a prompt
+  is a field that a reviewed control writes without this declaration, the
+  compiler gives a notice. For a declared control without a typed payload, the
+  compiler also gives a notice if the control's full text cannot be a command.
+  A value listed in `discloses` can still be a command on its own (LABEL-129).
   A named review needs a single target. Use `TrustedActionWrite` to
   pair a collection row's field with a handler and its control.
   Under `WritePolicyAnyOf` each writer and its contract form one
@@ -1459,7 +1466,9 @@ const add = handler<{ kind: CardKind; flavor: Flavor }, { cards: Card[] }>(
 - **LANG-151.** A pattern used as an element of another pattern's view makes
   no request. Using a pattern that calls a function of LANG-65 as an element
   is a compile error. The outer pattern makes the request and passes the
-  answer as an input.
+  answer as an input. This is a limit for now. The [feature
+  plan](../../plans/language-and-runtime-features.md#after-the-cutover) lists
+  requests in sub-patterns.
 - **LANG-136.** `once(verb, event)` in a derived position sends `event` to
   `verb` at most once. `verb` is a reference to a verb that the pattern
   returns (LANG-111), and `event` is an expression over the pattern's values.
@@ -1546,10 +1555,14 @@ const add = handler<{ kind: CardKind; flavor: Flavor }, { cards: Card[] }>(
   label allows. `agent<PerUser<Result>>` is in the user scope: each user has a
   run and a result of their own, done by their own harness, started by their
   own write or their first read. The request is evaluated then, and a later
-  change of it under the same key starts no second run. A request carries no
-  direct command, whoever wrote its words and whatever they say. The run
-  reads, reports progress and gives its result, and the request gives it no
-  authority to change anything ([AGENT-30](26-agent-harness.md)). A part whose
+  change of it under the same key starts no second run. A part of the prompt
+  is a direct command where the person the run is for gave exactly this text by
+  the press that started the run, in a field that declares it (LABEL-129). The
+  run may then change something ([AGENT-30](26-agent-harness.md)). No other text
+  is a command, whoever wrote its words and whatever they say, and the request
+  then gives the run no authority to change anything. The command is a part of
+  its own: a text that the pattern puts together from it and other words is
+  none. A part whose
   label names another person or an outside source reaches the model marked as
   quoted material, and every other part is context. An author who quotes
   somebody stores that person's words in a field that declares authorship,

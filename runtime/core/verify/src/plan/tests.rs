@@ -229,6 +229,66 @@ fn mutation(
     assert_rejection(verify_plan(&changed).unwrap_err(), expected);
 }
 
+#[test]
+fn replacing_a_required_record_field_needs_a_present_value_of_the_right_case() {
+    let mut plan = fixture();
+    let choice = TypeId(plan.types.len() as u32);
+    let optional = TypeId(choice.0 + 1);
+    let object = TypeId(choice.0 + 2);
+    plan.types.extend([
+        TypeDef::Union {
+            cases: PlanTable::from([(0, INT), (1, BOOL)]),
+        },
+        TypeDef::Optional { value: INT },
+        TypeDef::Record {
+            fields: PlanTable::from([(0, field(INT))]),
+        },
+    ]);
+    let read = |tag| {
+        instruction(
+            Some(INT),
+            Operation::UnionGet {
+                union: ValueId(4),
+                tag,
+            },
+        )
+    };
+    let replace = |value| {
+        instruction(
+            Some(object),
+            Operation::RecordWith {
+                record: ValueId(6),
+                fields: vec![RecordEntry { field: 0, value }],
+            },
+        )
+    };
+    plan.functions[0].body.instructions = vec![
+        instruction(
+            Some(INT),
+            Operation::Constant {
+                constant: ConstantId(0),
+            },
+        ),
+        instruction(
+            Some(choice),
+            Operation::UnionNew {
+                tag: 0,
+                value: ValueId(3),
+            },
+        ),
+        read(0),
+        instruction(Some(object), record(0, ValueId(3))),
+        instruction(Some(optional), Operation::OptionalNone),
+        replace(ValueId(5)),
+    ];
+    mutation(&plan, UnprovenProjection, |plan| {
+        plan.functions[0].body.instructions[2] = read(1);
+    });
+    mutation(&plan, OperandType, |plan| {
+        plan.functions[0].body.instructions[5] = replace(ValueId(7));
+    });
+}
+
 /// The runtime fills in the declared default of a field that a new row's
 /// record leaves out. Nothing else can use such a record.
 #[test]
@@ -258,6 +318,36 @@ fn a_new_row_can_leave_out_a_field_with_a_default() {
         let instructions = &mut plan.functions[0].body.instructions;
         instructions[1] = instruction(Some(ROW), Operation::Copy { value: ValueId(3) });
         instructions.push(creation(ValueId(4)));
+    });
+
+    // An optional operand also needs a default and cannot pass for a
+    // complete row even though the field occurs in the record.
+    let mut conditional = plan.clone();
+    let optional = TypeId(conditional.types.len() as u32);
+    conditional.types.push(TypeDef::Optional { value: INT });
+    conditional.functions[0].body.instructions = vec![
+        instruction(Some(optional), Operation::OptionalNone),
+        instruction(
+            Some(ROW),
+            Operation::RecordNew {
+                fields: vec![RecordEntry {
+                    field: FIELD.0,
+                    value: ValueId(3),
+                }],
+            },
+        ),
+        creation(ValueId(4)),
+    ];
+    mutation(&conditional, OperandType, |plan| {
+        let relation = plan.relations.get_mut(&RELATION).unwrap();
+        relation.fields.get_mut(&FIELD).unwrap().default = None;
+    });
+    mutation(&conditional, OperandType, |plan| {
+        plan.functions[0].body.instructions[2] =
+            instruction(Some(ROW), Operation::Copy { value: ValueId(4) });
+    });
+    mutation(&conditional, OperandType, |plan| {
+        plan.types[optional.0 as usize] = TypeDef::Optional { value: BOOL };
     });
 
     // A nested block receives the record too, and can only create the row.
@@ -7944,6 +8034,47 @@ fn t_client_26_a_plan_cannot_set_the_address_field_of_a_file_picker() {
     }
 }
 
+#[test]
+fn an_author_uses_a_different_hole_from_a_displayed_value() {
+    let hole = HoleId(0);
+    let component = |tag: &str, id| TemplateNode::Component {
+        component: tag.into(),
+        children: vec![],
+        events: PlanTable::new(),
+        properties: [(Text::from("value"), Attribute::Hole { hole: id })].into(),
+    };
+    let mut plan = plan_with_constants(&[], |_| component("cf-author", hole));
+    let slot = Hole {
+        field: FIELD,
+        ty: INT,
+        sink: SinkClass::ComponentProperty {
+            property: "value".into(),
+        },
+    };
+    let template = plan.templates.get_mut(&TEMPLATE).unwrap();
+    template.holes.insert(hole, slot.clone());
+    template.root = TemplateNode::Fragment {
+        children: vec![component("cf-author", hole), component("cf-input", hole)],
+    };
+    assert!(matches!(verify_plan(&plan), Err(InvalidTemplate)));
+    let template = plan.templates.get_mut(&TEMPLATE).unwrap();
+    let second = HoleId(1);
+    template.holes.insert(second, slot);
+    template.root = TemplateNode::Fragment {
+        children: vec![component("cf-author", hole), component("cf-input", second)],
+    };
+    verify_plan(&plan).unwrap().admit_new().unwrap();
+    let template = plan.templates.get_mut(&TEMPLATE).unwrap();
+    let TemplateNode::Fragment { children } = &mut template.root else {
+        unreachable!()
+    };
+    let TemplateNode::Component { properties, .. } = &mut children[0] else {
+        unreachable!()
+    };
+    properties.insert("author".into(), Attribute::Hole { hole: second });
+    assert!(matches!(verify_plan(&plan), Err(InvalidTemplate)));
+}
+
 /// A space verifies its stored plans whenever it opens, so a plan from an
 /// earlier compiler must verify even where a new one is refused.
 #[test]
@@ -7974,7 +8105,7 @@ fn a_stored_plan_verifies_with_attributes_that_a_new_plan_may_not_set() {
             &["value", "author", "avatar"][..],
             false,
         ),
-        ("cf-cfc-authorship", &["value", "author"][..], true),
+        ("cf-cfc-authorship", &["value", "author"][..], false),
     ] {
         let mut plan = plan_with_constants(&[], |_| TemplateNode::Component {
             component: tag.into(),

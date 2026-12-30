@@ -122,13 +122,11 @@ row it belongs to ([State owned by a row](#state-owned-by-a-row)).
   a row at an identifier a caller chooses, so a create cannot replace a row
   that exists. Creating and updating are separate operations, and an update
   names a row the handler read or was given.
-- **DATA-57.** A statement is changed only by its issuer. It is removed by
-  its issuer, or by the owner of the space that holds it. Removal by the
-  owner is the rule for now and may be withdrawn, so no pattern's meaning
-  depends on it: it is an act of the owner through the space's tools and
-  not a verb a pattern can declare. Two
-  issuers who state the same thing about the same entities never share a
-  row, whatever the statement's fields hold.
+- **DATA-57.** Only the issuer of a statement may change it. The issuer
+  may remove it. The owner of the space that holds it may also remove it
+  if the pattern declares that the owner may do so. Two issuers who state
+  the same thing about the same entities never share a row, whatever the
+  statement's fields hold.
 - **DATA-58.** The system derives the identifiers of relations and fields
   from the row types. An author writes none. The role a column has, such as
   owner, issuer, or the reference a statement is about, is declared by its
@@ -889,7 +887,10 @@ they typed.
   plans is read with five plan evaluations. A plan installed after the reader
   appears in the list through the reader's minimum interface. A member
   whose plan's shape does not match the interface is refused when it is
-  added. A write to a relation of one member's plan changes the reader's
+  added to the collection (DATA-69). A separate list of rows can store
+  references to instances that lack a required field. For those rows only
+  the missing field is unavailable (XSPACE-37). A write to a relation of
+  one member's plan changes the reader's
   view, and a window ordered by an interface field that the plans supply
   differently reads the window's rows and not every member. With one
   member the viewer may not read, that member shows as unavailable and the

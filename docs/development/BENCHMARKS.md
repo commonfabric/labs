@@ -215,6 +215,11 @@ results for 90 days.
   same report under `match=bench-apps`. "Opening FabriChat, Lunch Poll and Home"
   below describes the task.
 
+- The job then times a new person's first visit with `deno task
+  bench-first-visit`, and `tasks/add-first-visit-benchmarks.ts` adds the times to
+  the same report under `match=bench-first-visit`. "A person's first visit" below
+  describes the task.
+
 The dashboard reads only `bench-results`. The job saves its Rust dependencies in
 a build cache for later runs.
 
@@ -291,6 +296,9 @@ page's first view.
 `runtime/client/bench/pages.work.json` holds the accepted counts. `--check` fails
 when bytes or rows grow by more than 10%, when a page or press needs another
 transaction or sync, or when a press that did not wait for the server now does.
+For each press, `rows` is the median over all rounds. When `firstRows` is
+present, the same 10% limit also applies separately to the row count from
+the first round alone. Later presses can reuse rows in memory.
 After an intended change, or after a gain, write the new counts with `--accept`
 and commit the file. A page without accepted counts also fails the check, which
 prints the page's counts.
@@ -331,6 +339,42 @@ The generated messages are invented. Their lengths are not measured from a real
 room. When you change the data or a size, change `dataName` in
 `runtime/client/scripts/bench-apps.ts` too, so that the new times are not compared
 with the earlier ones. `--quick` checks in a short time that the benchmark works.
+
+## A person's first visit
+
+`deno task bench-first-visit` times what a new person waits for. Each visit starts
+with an empty browser: no stored identity and no cached files. The visits share one
+new local server, and the first visit is discarded, so the server has already
+started and has made a Home and a room before. The connection has a 28 ms round
+trip and 15 Mbit/s, which also limits the download of the site's files.
+
+| Step | From | Until the page draws |
+| --- | --- | --- |
+| Open | The navigation to the site | The button "Create New Identity" |
+| Home | The click on "Create identity & sign in" | The tabs of the new Home |
+| Profile | The click that asks for a profile, and the one that confirms it | What each click leads to: the question, and the field for the name |
+| Name | The click on "Save name" | The name in the list of profiles |
+| Room | The clicks that prepare, ask for and confirm a FabriChat room | What each click leads to, the last being the link to the room |
+| Enter | The navigation to the room | The field for a message |
+
+A step with several clicks has the sum of its waits. The time that a person needs
+to read and to type is left out. The person clicks "Create New Identity" only when
+the rest of the site's files have arrived, because saving the recovery phrase takes
+longer than that download.
+
+The page offers a new person no list of rooms. Between "Name" and "Room", the
+benchmark installs FabriChat's list of rooms for the person with `cf`, and that is
+not timed. The new room uses the pattern of a room that the server already has and
+that everyone can open.
+
+"Home" is near the target "First-time Home creation" in
+[Targets and measurement](../specs/compiled-row-runtime/01-targets-and-measurement.md),
+but it starts at the click and not at the navigation, and it runs on another
+machine and connection. Do not compare the two directly.
+
+When a step does something else, change `visitData` in
+`runtime/client/scripts/bench-first-visit.ts`, so that the new times are not
+compared with the earlier ones.
 
 ## How the work of a press grows
 
@@ -528,16 +572,21 @@ When `main` can use the patterns of no commit, nothing is compared. The run then
 fails, also with `--report-only`, so that missing timings are noticed. A
 replaced baseline does not fail a run.
 
-## The nightly comparison of FabriChat, Lunch Poll and Home
+## The nightly comparison of the apps and a first visit
 
 The Apps timing workflow (`.github/workflows/apps-timing.yml`) compares the times
-of `deno task bench-apps`, and the bytes that each step moves over the page's
-socket. `deno task bench-apps-guard` runs it locally. It orders the runs, repeats
-a failure and searches for the cause as the comparison of the server does.
+of `deno task bench-apps` and `deno task bench-first-visit`, and the bytes that
+each step moves. These are the bytes of the page's socket, and for opening the
+site in an empty browser those of its files. A page goes on loading in the
+background after it has drawn what a person waits for. The time of a step ends
+when that is drawn, and its bytes are counted until the page's socket has been
+quiet for a second. `deno task bench-apps-guard` runs the comparison locally.
+It orders the runs, repeats a failure and searches for the cause as the comparison
+of the server does.
 `runtime/client/bench/apps-timing-baseline.json` names its baseline commit and its
 limits. Its workflow passes `--report-only`, so a slowdown does not fail it.
 
-The `bench-apps.ts` of this checkout times both versions. Each version runs its own
+The `bench-apps.ts` and `bench-first-visit.ts` of this checkout time both versions. Each version runs its own
 `cf`, web shell and patterns, so an app that does more work also counts as slower.
 The baseline can therefore be older than the benchmark, as long as its pages have
 the same controls.
