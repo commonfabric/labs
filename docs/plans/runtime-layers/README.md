@@ -80,7 +80,6 @@ only a part of the change needs it.
 | Change | What | Needs | Specification | Until a later change |
 | --- | --- | --- | --- | --- |
 | open PRs | Land [labs#11075](https://github.com/commonfabric/labs/pull/11075), [labs#11033](https://github.com/commonfabric/labs/pull/11033) | review | specs#166 for the first | After labs#11075, an agent with the default profile opens nothing in a private space until its profile names the person |
-| 9.1 | Fifth place and list of failures |  |  |  |
 | 9.10 | Delete the unused old protocol |  |  | Check [fact 4](#check-these-when-building) first |
 | 15.7 | Review rules |  |  |  |
 | 5.11 trial | Can `Live` open the store of a test? One day, no merge |  |  | Until 5.11, every change to a write or a role is also made in `workloads/src/pattern_test/execution.rs` |
