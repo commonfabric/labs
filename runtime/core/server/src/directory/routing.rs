@@ -5141,6 +5141,10 @@ impl Shared {
             peer.refuse(&request);
             return Ok(());
         }
+        // View selection, routing and preparation share the instance lookup
+        // under this space's turn. Preparation can write, so the subscription
+        // itself reads the instance again in its projection snapshot.
+        let mut opening = None;
         // The page that shows an instance does not know its plan, so the server
         // chooses the view (CLIENT-41).
         if let Request::View(ClientMessage::Subscribe(m), options) = &mut request
@@ -5160,6 +5164,7 @@ impl Shared {
             m.view = view.0;
             let mut renders = peer.verified.renders.lock().expect("renders");
             renders.page(m.sub_id, view.0, choice);
+            opening = Some(instance);
         }
         let access = membership.unwrap_or(Role::Sender);
         if let Request::View(ClientMessage::Event(m), _) = &request {
@@ -5348,34 +5353,37 @@ impl Shared {
                 ClientMessage::Subscribe(m)
                     if peer.engine && !options.rows && m.instance != live.instance =>
                 {
-                    m.instance
-                        .as_slice()
-                        .try_into()
-                        .ok()
-                        .and_then(|instance| live.instance_plan(peer, instance, None))
-                        .is_none_or(|installed| {
-                            use crate::exec_core::{install, window::DeliveryKind};
-                            let store = live.core.store();
-                            let lineage = installed.plan.header.lineage;
-                            install::primary(&live.core, lineage, installed.hash)
-                                && match live.application.delivery_kind(store, &installed, m) {
-                                    DeliveryKind::Session => true,
-                                    // A configured root gets its member inputs and
-                                    // editor state from the installed descriptor.
-                                    DeliveryKind::Directory => {
-                                        install::configured(live.core.store(), lineage).is_ok_and(
-                                            |owner| {
-                                                owner.is_some_and(|row| {
-                                                    row.id.as_bytes().as_slice() == m.instance
-                                                })
-                                            },
-                                        )
-                                    }
-                                    DeliveryKind::Indexed
-                                    | DeliveryKind::Rows
-                                    | DeliveryKind::Demand => false,
+                    if opening.is_none() {
+                        opening = m
+                            .instance
+                            .as_slice()
+                            .try_into()
+                            .ok()
+                            .and_then(|instance| live.instance_plan(peer, instance, None));
+                    }
+                    opening.as_ref().is_none_or(|installed| {
+                        use crate::exec_core::{install, window::DeliveryKind};
+                        let store = live.core.store();
+                        let lineage = installed.plan.header.lineage;
+                        install::primary(&live.core, lineage, installed.hash)
+                            && match live.application.delivery_kind(store, installed, m) {
+                                DeliveryKind::Session => true,
+                                // A configured root gets its member inputs and
+                                // editor state from the installed descriptor.
+                                DeliveryKind::Directory => {
+                                    install::configured(live.core.store(), lineage).is_ok_and(
+                                        |owner| {
+                                            owner.is_some_and(|row| {
+                                                row.id.as_bytes().as_slice() == m.instance
+                                            })
+                                        },
+                                    )
                                 }
-                        })
+                                DeliveryKind::Indexed
+                                | DeliveryKind::Rows
+                                | DeliveryKind::Demand => false,
+                            }
+                    })
                 }
                 ClientMessage::Window(m) => peer.engine && queued(m.sub_id),
                 ClientMessage::Unsubscribe(m) => peer.engine && queued(m.sub_id),
@@ -5418,9 +5426,11 @@ impl Shared {
                 let read = match &message {
                     ClientMessage::Subscribe(m) if admitted(&m.sub_id) => {
                         let view = commonfabric_core_ir::plan::ViewId(m.view);
-                        let instance = m.instance.as_slice().try_into().ok();
-                        instance
-                            .and_then(|i| Some((i, live.instance_plan(peer, i, None)?)))
+                        m.instance
+                            .as_slice()
+                            .try_into()
+                            .ok()
+                            .zip(opening)
                             .filter(|(_, installed)| installed.sends_on_read(view))
                             .map(|(instance, installed)| (m.sub_id, instance, installed, view))
                     }
@@ -5515,8 +5525,9 @@ impl Shared {
             && let Request::View(ClientMessage::Subscribe(m), _) = &request
             && m.instance != live.instance
             && let Ok(instance) = m.instance.as_slice().try_into()
+            && let Some(plan) = opening.or_else(|| live.instance_plan(peer, instance, None))
         {
-            slot.update(|live| live.prepare_view(peer, instance, &self.policy))?;
+            slot.update(|live| live.prepare_view(peer, instance, &plan, &self.policy))?;
         }
         let live = slot.live.as_mut().expect("live directory entry");
         if let Request::View(ClientMessage::Event(m), _) = &request
@@ -13138,22 +13149,23 @@ export const Page = pattern((s: PatternState<PageState>) => ({{
         Ok(())
     }
 
-    /// Subscribes to a view and returns the bytes of its first message.
+    /// Subscribes to a numbered view or asks for the instance's page as a part.
     fn open_view(
         shared: &Shared,
         turn: &mut Turn,
         peer: &Arc<Peer>,
         inbox: &mut DeliveryQueue,
         instance: SpaceId,
-        view: u32,
+        view: impl Into<Option<u32>>,
         sub_id: u32,
     ) -> HostResult<Vec<u8>> {
+        let view = view.into();
         let request = ClientMessage::Subscribe(SubscribeMessage {
             sub_id,
             request_id: sub_id,
             space: turn.id.to_vec(),
             instance: instance.to_vec(),
-            view,
+            view: view.unwrap_or_default(),
             parameters: vec![],
             window: ViewWindow {
                 cursor: vec![],
@@ -13167,7 +13179,13 @@ export const Page = pattern((s: PatternState<PageState>) => ({{
         shared.serve(
             &mut turn.slot,
             peer,
-            Request::View(request, Default::default()),
+            Request::View(
+                request,
+                crate::protocol::ReadOptions {
+                    page: view.is_none().then_some(crate::protocol::Choice::Public),
+                    ..Default::default()
+                },
+            ),
             Default::default(),
             Default::default(),
             Default::default(),
@@ -14524,14 +14542,16 @@ export const Consumer = pattern((s: PatternState<ConsumerState>) => {
                 close_view(shared, turn, owner, inbox, 1)?;
                 let work =
                     |turn: &Turn| turn.slot.live.as_ref().unwrap().reader.borrow().take_work();
-                work(turn);
-                open_view(shared, turn, owner, inbox, page.instance, view, 2)?;
-                let rows = work(turn).rows_read;
-                let live = turn.slot.live.as_ref().unwrap();
-                assert!(live.subscribers[&owner.id].demands.contains_key(&2));
-                // Reopening the installed page includes one read of the
-                // snapshot versions for all the application lookups.
-                assert!((1..=5).contains(&rows), "read {rows} rows");
+                for (sub, number) in [(2, Some(view)), (3, None)] {
+                    work(turn);
+                    open_view(shared, turn, owner, inbox, page.instance, number, sub)?;
+                    let rows = work(turn).rows_read;
+                    let live = turn.slot.live.as_ref().unwrap();
+                    assert!(live.subscribers[&owner.id].demands.contains_key(&sub));
+                    // Choosing the view for a part shares the routing lookup.
+                    assert!((1..=4).contains(&rows), "view {number:?} read {rows} rows");
+                    close_view(shared, turn, owner, inbox, sub)?;
+                }
                 Ok(())
             },
         )

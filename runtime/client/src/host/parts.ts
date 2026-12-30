@@ -254,6 +254,11 @@ export class Parts {
     });
   }
 
+  /** Whether the subscription still occupies a place in this parent. */
+  belongsTo(subId: number, parent: number): boolean {
+    return this.#opened.get(subId)?.parent === parent;
+  }
+
   /** Whether a hit on the screen started this subscription. */
   openedOnScreen(subId: number): boolean {
     return this.#opened.get(subId)?.onScreen === true;
