@@ -53,7 +53,8 @@ An explicit snapshot always uses the entire board. One demo warmup is discarded.
 --with-rtt measures both 0 and 50 ms in separate browser contexts. --mbps
 limits the download rate of the page's socket in megabits a second. Its files
 are not limited. Without it, the size of a message costs almost no time.
---shell also opens each generated Topics board in the web shell.`;
+--shell also opens each generated Topics board in the web shell, saves comments
+on it without a page, and opens it again after 33 quiet seconds.`;
 
 /** Validates mode, sample counts and the dedicated loopback port before spawning. */
 function options() {
