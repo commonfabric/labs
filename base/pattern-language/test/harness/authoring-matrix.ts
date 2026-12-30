@@ -351,6 +351,22 @@ export const allAuthoringMatrix: readonly AuthoringCase[] = [
       }
     `),
   },
+  {
+    exports: "Principal space",
+    test: typed(`
+      import { type Principal, space } from "@commonfabric/pattern-language";
+      export function probe(person: Principal) {
+        space().give(person, "owner");
+        space().give("everyone", "reader");
+        // @ts-expect-error Everyone cannot be an owner.
+        space().give("everyone", "owner");
+        space().take(person);
+        space().take("everyone");
+        space().leave();
+        space().delete();
+      }
+    `),
+  },
 ];
 
 /** Declarations that need host support or a separate fixture context. */
