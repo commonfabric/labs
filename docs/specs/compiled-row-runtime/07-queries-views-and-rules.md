@@ -66,7 +66,7 @@ labels, and an existence label.
   that depends on nothing but the value. Where the witnesses of a value
   have different labels, distinct keeps a partial per contribution class,
   as an aggregate does, and a viewer's row is combined from the classes
-  the viewer may read (VIEW-28).
+  the viewer may read (LABEL-39 to LABEL-42).
 - **VIEW-2.** Every ordered output has a total order: the stated order
   keys, each in its type's order, then the order the input had, and last
   the row identifier (CORE-91). The order the input had is the occurrence
@@ -268,10 +268,6 @@ declares one only where the author asks.
 - **VIEW-27.** Each partial holds its count of contributors, so removing the
   last contributor of a class removes the class's row and with it the
   clause it carried (LABEL-42).
-- **VIEW-28.** A viewer's aggregate combines the partials of the classes the
-  viewer may read. A strict read is refused when a class the viewer may not
-  read has a contributor. A `skip` read combines the readable classes and
-  writes its audit record (LABEL-41).
 - **VIEW-29.** Minimum and maximum are answered by an index on group, class,
   and value over the source relation, and store nothing.
 - **VIEW-30.** A window ordered by an aggregate reads the derived relation's
@@ -299,8 +295,8 @@ declares one only where the author asks.
   is answered as VIEW-29 answers a minimum, by one seek for each class the
   viewer may read in the index on the grouping field and the order keys
   (PLAN-101), and it stores nothing. Its rows contribute as an
-  aggregate's do, so VIEW-28 decides what a strict read and a `skip` read
-  are given.
+  aggregate's do. LABEL-39 to LABEL-42 determine what a strict read and
+  a `skip` read return.
 - **VIEW-89.** A window over the first rows of the groups of one field, in
   the order that chose them, where the groups are the distinct values of
   that field in the same relation, is answered by walking the relation's

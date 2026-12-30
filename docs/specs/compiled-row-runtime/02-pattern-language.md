@@ -408,9 +408,6 @@ states that the verb admits a principal whose role is `sender`, and
 - **LANG-23.** A policy declaration is structured. An atom is an object with
   typed parameters, and a clause is a list of alternatives. No policy is
   given as a string or a list of strings.
-- **LANG-24.** A confidentiality clause keeps its alternatives. "Either of
-  two tasters, until Friday" is written as one clause with two alternative
-  principals and a separate expiry clause.
 - **LANG-25.** Authorship, the principal a row represents, and the
   principals authorized to write a field are three separate declarations. A
   tasting note written by one taster on behalf of another declares each.
