@@ -289,10 +289,13 @@ export class Writer implements Disposable {
     PromiseWithResolvers<Receipt> & { bytes: Bytes }
   >();
   readonly #opened = Promise.withResolvers<void>();
+
+  /** The number of changes that `received()` waits for. */
+  #awaited?: PromiseWithResolvers<void> & { count: number };
+
   #bytes = 0;
 
-  /** When each change of the page arrived, and the size of its message. */
-  readonly changes: Timed[] = [];
+  readonly #changes: Timed[] = [];
 
   private constructor(socket: WebSocket, target: Target) {
     this.#socket = socket;
@@ -301,6 +304,11 @@ export class Writer implements Disposable {
     this.#opened.promise.catch(() => {});
     socket.onmessage = ({ data }) => this.#receive(new Uint8Array(data));
     socket.onclose = () => this.#fail(new Error("A writer was disconnected"));
+  }
+
+  /** When each change of the page arrived, and the size of its message. */
+  get changes(): readonly Timed[] {
+    return this.#changes;
   }
 
   /** The bytes of the messages so far, in both directions. */
@@ -345,15 +353,22 @@ export class Writer implements Disposable {
     return within("the receipt of a call", receipt.promise);
   }
 
-  #transmit(bytes: Bytes) {
-    this.#bytes += bytes.length;
-    this.#socket.send(bytes);
+  /** Waits until `count` changes of the page have arrived. */
+  received(count: number): Promise<void> {
+    if (this.#changes.length >= count) return Promise.resolve();
+    this.#awaited = { ...Promise.withResolvers<void>(), count };
+    return within(`${count} changes of a page`, this.#awaited.promise);
   }
 
   [Symbol.dispose]() {
     this.#waiting.clear();
     this.#socket.onclose = null;
     this.#socket.close();
+  }
+
+  #transmit(bytes: Bytes) {
+    this.#bytes += bytes.length;
+    this.#socket.send(bytes);
   }
 
   #receive(data: Bytes) {
@@ -365,7 +380,10 @@ export class Writer implements Disposable {
       return this.#fail(new Error("Unexpected message " + message.kind));
     }
     if (message.deltas.some(({ delta }) => delta.length)) {
-      this.changes.push({ ms: at, bytes: data.length });
+      this.#changes.push({ ms: at, bytes: data.length });
+      if (this.#changes.length === this.#awaited?.count) {
+        this.#awaited.resolve();
+      }
     }
     for (const outcome of message.outcomes) {
       const id = outcome.clientEventId;
@@ -391,6 +409,7 @@ export class Writer implements Disposable {
 
   #fail(error: Error) {
     this.#opened.reject(error);
+    this.#awaited?.reject(error);
     for (const receipt of this.#waiting.values()) receipt.reject(error);
     this.#waiting.clear();
   }
@@ -453,7 +472,10 @@ async function castAll(
   );
 }
 
-/** Adds a poll, the notes and the profiles of the senders to a copy of a filled server. */
+/**
+ * Adds a poll, the notes and the profiles of the senders to a copy of a filled
+ * server.
+ */
 export async function prepareWriters(
   apps: Prepared,
   temp: string,
@@ -676,7 +698,10 @@ export function dueTimes(seconds: number): number[] {
  * Pairs the edits of one note with the changes that another person received.
  * Each edit changes the page once, and the server keeps their order.
  */
-export function deliveries(sent: number[], changes: Timed[]): Timed[] {
+export function deliveries(
+  sent: number[],
+  changes: readonly Timed[],
+): Timed[] {
   if (sent.length !== changes.length) {
     throw new Error(
       `The server did not keep up with the steady load: ${changes.length} ` +
@@ -734,7 +759,11 @@ async function timeEdits(
     }),
   );
   // The last changes can reach the others after the writer has its receipt.
-  await delay(500);
+  await Promise.all(
+    rooms.flatMap(({ writers, sent }) =>
+      writers.map((writer) => writer.received(sent.length))
+    ),
+  );
   return {
     saved,
     seen: rooms.flatMap(({ writers, sent }) =>
