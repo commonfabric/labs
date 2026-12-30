@@ -381,8 +381,12 @@ async fn a_skill_stays_within_its_limits() {
     for entries in [
         [note(), vec![file(0, json!(256 * 1024 + 1))]].concat(),
         [note(), vec![file(0, Value::Null)]].concat(),
-        [note(), (0..17).map(|n| file(n, json!(250_000))).collect()].concat(),
-        [note(), (0..128).map(|n| file(n, json!(1))).collect()].concat(),
+        [
+            note(),
+            (0..64).map(|n| file(n, json!(256 * 1024))).collect(),
+        ]
+        .concat(),
+        [note(), (0..256).map(|n| file(n, json!(1))).collect()].concat(),
     ] {
         registry.tree(entries);
         assert_eq!(registry.refused("bread").await, "size");
@@ -425,7 +429,7 @@ async fn an_incomplete_or_inconsistent_repository_is_refused() {
         "No manifest.",
         "---\nname: Bread!\ndescription: x\n---\n",
         "---\nname: bread\n---\n",
-        "---\nname: bread\ndescription: x\ndisable-model-invocation: true\n---\n",
+        "---\nname: bread\ndescription: x\ndisable-model-invocation: true\nuser-invocable: false\n---\n",
     ] {
         registry.repository(&[("bread/SKILL.md", note.as_bytes())]);
         assert_eq!(registry.refused("bread").await, "manifest", "{note}");
@@ -449,6 +453,7 @@ fn record(text: &str) -> (Record, BTreeMap<String, Vec<u8>>) {
         id: "baker/skills/bread".into(),
         name: "bread".into(),
         description: "Bake".into(),
+        invocation: Default::default(),
         commit: COMMIT.into(),
         directory: "bread".into(),
         source: url.clone(),
@@ -782,6 +787,66 @@ async fn called(provider: &Arc<dyn Provider>, tool: &str, input: Value) -> Value
 }
 
 #[tokio::test]
+async fn a_local_skill_can_require_an_explicit_invocation_or_allow_only_model_selection() {
+    let place = Place::new();
+    let file = place.local.join("starter/SKILL.md");
+    for (setting, automatic) in [
+        ("disable-model-invocation: true", false),
+        ("user-invocable: false", true),
+    ] {
+        fs::write(
+            &file,
+            format!("---\nname: starter\ndescription: Feed it\n{setting}\n---\nDaily."),
+        )
+        .unwrap();
+        let reader = place.open(&place.reader(), "one", None).await;
+        let listed = called(&reader, "list_skills", json!({})).await;
+        assert_eq!(
+            !listed["view"]["fields"]["skills"]
+                .as_array()
+                .unwrap()
+                .is_empty(),
+            automatic
+        );
+        for (tool, path) in [
+            ("read_skill_resource", "SKILL.md"),
+            ("run_skill_script", "scripts/feed.sh"),
+        ] {
+            let mut made = Made::new(
+                tool,
+                json!({"skill":"starter","path":path,"check_only":true}),
+            );
+            for command in [None, Some("/other"), Some("/starter")] {
+                made.context.evidence = command
+                    .into_iter()
+                    .map(|text| {
+                        harness_records::PromptEvidence::direct_command(
+                            harness_records::CapturedCommand {
+                                source: "prompt".into(),
+                                kernel_name: "command".into(),
+                                surface: "test".into(),
+                                subject: "person".into(),
+                                capture: "turn".into(),
+                                slot_digest: [1; 32],
+                                label: Label::default(),
+                            },
+                            text,
+                        )
+                    })
+                    .collect();
+                let result =
+                    serde_json::to_value(reader.invoke(made.call()).await.unwrap()).unwrap();
+                let visible = (command == Some("/starter")) != automatic;
+                assert_eq!(result["disposition"]["state"] == "ok", visible, "{result}");
+                if !visible {
+                    assert_eq!(result["disposition"]["class"], "not-found");
+                }
+            }
+        }
+    }
+}
+
+#[tokio::test]
 async fn an_acquired_skill_is_read_beside_a_local_one_and_never_runs_on_the_host() {
     let registry = Registry::start().await;
     registry.repository(&[
@@ -842,9 +907,17 @@ async fn an_acquired_skill_is_read_beside_a_local_one_and_never_runs_on_the_host
     assert_eq!(missing["disposition"]["class"], "not-found");
     let local = read(&json!("starter"), "SKILL.md", 100).await;
     assert_eq!(local["label"]["integrity"], json!([]));
-    for (skill, path) in [("starter", "none.md"), ("unknown", "SKILL.md")] {
+    let unlisted = read(&json!("starter"), "none.md", 100).await;
+    assert_eq!(unlisted["disposition"]["class"], "authority");
+    for (skill, path) in [
+        ("unknown", "SKILL.md"),
+        ("baker/skills/missing", "SKILL.md"),
+    ] {
         let refused = read(&json!(skill), path, 100).await;
-        assert_eq!(refused["disposition"]["class"], "authority");
+        assert_eq!(
+            refused["disposition"],
+            json!({"state":"failed","class":"not-found","correctable":true})
+        );
     }
 
     // The same bytes run on the host only from the skill that was approved.
@@ -896,6 +969,16 @@ async fn a_child_reads_its_parents_skills_and_a_damaged_record_is_reported() {
             .contains("Unreadable record")
     );
     assert_eq!(names(listed), 2);
+    let unknown = called(
+        &child,
+        "read_skill_resource",
+        json!({"skill":"baker/skills/missing","path":"SKILL.md"}),
+    )
+    .await;
+    assert_eq!(
+        unknown["disposition"],
+        json!({"state":"failed","class":"fault","correctable":false})
+    );
 }
 
 #[tokio::test]

@@ -694,12 +694,20 @@ must not share it stores with different names.
 
 `acquire_skill` needs a person's direct command in the turn. It resolves the
 default branch of the skill's repository to a commit and downloads the skill's
-directory at that commit: at most 128 files, 256 KiB each and 4 MiB together. It
-refuses the whole skill, with the paths, if the directory holds a link, a
+directory at that commit: at most 256 files, 256 KiB each and 16 MiB together.
+It refuses the whole skill, with the paths, if the directory holds a link, a
 submodule, a hidden file or a name outside `A-Z a-z 0-9 . _ -`. It also refuses
-one with a file under `scripts/` that is not text, or whose `SKILL.md` sets
-`disable-model-invocation: true` or `user-invocable: false`. The requests are
-anonymous, and GitHub limits how many one address may send in an hour.
+one with a file under `scripts/` that is not text. The requests are anonymous,
+and GitHub limits how many one address may send in an hour.
+
+A skill that sets `disable-model-invocation: true` in `SKILL.md` can be
+acquired. It stays out of `list_skills`. To use it, send a direct command
+consisting of its name after a slash, such as `/starter` or
+`/baker/skills/bread`. Only that turn can read the skill or call its host
+scripts through the skills provider. The setting governs invocation through
+these tools. The sandbox can still read the files on its mounts. A missing skill
+returns `not-found`. A skill with `user-invocable: false` allows model selection
+alone.
 
 A skill's text is a stranger's. It reaches the model as quoted material with the
 label of its address, and it adds no tool. `run_skill_script`, which runs

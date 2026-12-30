@@ -349,8 +349,8 @@ tools. It is a mediator for what a process in the container read.
   size, depth and names. A link, a submodule, a hidden file, a path that a
   file system could read as another, or a listing the host cut short refuses
   the whole skill, and the refusal names its reason. So does a file under
-  `scripts/` that is not text, or a manifest that does not let a model start
-  the skill. It follows no redirect.
+  `scripts/` that is not text. A package holds at most 256 files of at most
+  256 KiB each and 16 MiB in total. Acquisition follows no redirect.
   Its outcome holds the skill's metadata and none of the skill's text.
 - **TOOL-49.** The harness records the identifier, commit, source address
   and digests of an acquired skill for the session that acquired it. That
@@ -358,7 +358,12 @@ tools. It is a mediator for what a process in the container read.
   and read the skill; no other session does. A read compares the file with
   its digest and refuses content that changed. The text carries the label of
   an external ingest from its address (TOOL-8), whatever the label of the
-  provider's entry asserts.
+  provider's entry asserts. A skill with `disable-model-invocation: true`
+  stays out of the catalog. To use it, the person gives a direct command
+  consisting of `/` followed by its name, including the owner and repository
+  for an acquired skill. The skills provider matches that command in the
+  current turn on each resource read or script call. A missing skill gives
+  `not-found`.
 - **TOOL-50.** Searching and acquiring are a provider entry of their own,
   labeled by origin and with a destination, and reading is another. A
   session that may no longer send anything to the registry can still read
