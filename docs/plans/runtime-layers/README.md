@@ -133,7 +133,6 @@ Changes 1.5 and 13.1 edit `state.rs`. Land them in that order.
 | 12.7b, 12.7c, 12.7d | A sub-pattern writes a passed field; keeps state of its own; also in computed lists | branch `claude/child-session-state-66b773` |  | A trusted control inside such a part waits for 12.1 |
 | 8.6 | No setting names who may give a command |  | specs#169 | Fields that it removes stop a harness from starting, with their names |
 | 1.10 | A component says that a value is withheld | 1.5 |  | Until it lands, an input whose value is withheld looks empty, and typing replaces the value |
-| 7.7 | A name beside a text comes from the label | 7.1 |  |  |
 
 One after the other, because they edit the same file: `event.rs`: 5.1, 1.3 and
 8.2. `protocol/src/interaction.rs`: 12.1, 8.2, 10.2. `state.rs`: 4.7, then 1.3.

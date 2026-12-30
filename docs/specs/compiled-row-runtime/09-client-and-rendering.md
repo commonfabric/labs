@@ -1425,6 +1425,13 @@ the server and in the browser.
   `src` holds text, and the renderer never writes one. A picture elsewhere
   is shown as an outside link, or stored first by the person who adds its
   address to a file control.
+- **CLIENT-144.** For a value the viewer may see, `cf-author` draws only
+  the authorship in the integrity label of its bound `$value`. The core
+  renders `AuthoredBy` as the sender and `AuthoredFor` as the principal's
+  agent ("You" and "Your agent" for the viewer). It renders "Unknown author"
+  without either claim and "Multiple authors" for conflicting claims. A
+  nickname supplied by the pattern can appear beside the component and has
+  no part in its byline.
 - **CLIENT-62.** Each value is checked against the sink class of its hole and
   the viewer's clearance on the server, once, before any byte of the response
   is produced. A value that fails is replaced by the refusal in every

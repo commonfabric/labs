@@ -9,6 +9,7 @@
  */
 
 import {
+  type AuthoredForCurrentUser,
   type BlobRef,
   type Default,
   handler,
@@ -38,11 +39,9 @@ export interface ProfileView {
 }
 
 /**
- * An external account claim published by a space owner. The owner's client
- * or connector is responsible for verifying the account before calling
- * `publishVerifiedIdentity`. The server attests to the publisher through
- * `RepresentsCurrentUser`. The pattern requires no cryptographic proof from
- * the external service, so an owner can also supply a claim directly.
+ * An external account claim published by a space owner. The label identifies
+ * the publisher. The owner supplies the account and verification time, and
+ * the external service supplies no evidence.
  */
 export interface VerifiedIdentityRecord {
   /** The principal that published the identity. */
@@ -66,7 +65,7 @@ export interface VerifiedIdentityRecord {
 interface StoredVerifiedIdentity {
   principal: RepresentsCurrentUser<Principal>;
   type: string;
-  value: string;
+  value: AuthoredForCurrentUser<string>;
   verifiedAt: string;
 }
 
@@ -272,7 +271,16 @@ export const Profile = pattern(
             <ul aria-label="External identities">
               {verifiedIdentities.map((identity) => (
                 <li>
-                  <strong>{identity.type}</strong> {identity.value}
+                  <strong style="display:inline-block">{identity.type}</strong>
+                  {" "}
+                  <span style="display:inline-block">{identity.value}</span>
+                  {" "}
+                  entered by{" "}
+                  <cf-author
+                    role="note"
+                    aria-label="Entered by"
+                    $value={identity.value}
+                  />
                 </li>
               ))}
             </ul>

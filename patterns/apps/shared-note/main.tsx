@@ -5,6 +5,7 @@
 
 import {
   anchorsOf,
+  type AuthoredForCurrentUser,
   type Default,
   type FieldAnchors,
   handler,
@@ -41,7 +42,7 @@ interface Comment {
   quote: string;
 
   /** Posted text with surrounding whitespace removed. */
-  body: string;
+  body: AuthoredForCurrentUser<string>;
 
   /** Whether the discussion still needs attention. */
   status: "open" | "resolved";
@@ -62,7 +63,7 @@ interface Reply {
   authorName: string;
 
   /** Posted text with surrounding whitespace removed. */
-  body: string;
+  body: AuthoredForCurrentUser<string>;
 
   /** Handler clock at posting time. */
   createdAt: number;
@@ -506,7 +507,20 @@ export default pattern((state: PatternState<Note>, { viewer }) => {
                 <article style="padding:14px;border-radius:12px;background-color:white;box-shadow:0 2px 6px #dde8e6">
                   <cf-vstack gap="2">
                     <cf-hstack align="center" justify="between" wrap>
-                      <strong>{comment.authorName}</strong>
+                      <span>
+                        <cf-author
+                          role="note"
+                          aria-label="Comment posted by"
+                          $value={comment.body}
+                        />{" "}
+                        <small
+                          role="note"
+                          aria-label="Nickname"
+                          style="display:inline-block"
+                        >
+                          Nickname: {comment.authorName}
+                        </small>
+                      </span>
                       {comment.status === "resolved" && (
                         <cf-badge>Resolved</cf-badge>
                       )}
@@ -529,7 +543,18 @@ export default pattern((state: PatternState<Note>, { viewer }) => {
                       state.replies.filter((row) => row.comment.id === focused)
                         .map((row) => (
                           <div style="margin-left:10px;border-left:2px solid #e1ebec;padding-left:12px">
-                            <strong>{row.authorName}</strong>
+                            <cf-author
+                              role="note"
+                              aria-label="Reply posted by"
+                              $value={row.body}
+                            />{" "}
+                            <small
+                              role="note"
+                              aria-label="Nickname"
+                              style="display:inline-block"
+                            >
+                              Nickname: {row.authorName}
+                            </small>
                             <div style="white-space:pre-wrap">{row.body}</div>
                           </div>
                         ))}

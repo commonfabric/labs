@@ -111,7 +111,12 @@ the same author. No handler copies the label into a field, and no text can
 imitate it.
 `cf-author` replaces `cf-cfc-authorship`, which compares a name that the pattern
 supplies with the label and has no control in `runtime/ui`. Any pattern can use
-it, for example beside a message. Every pattern that satisfies `Asking` can take
+it. Topics, Shared note and Lunch Poll show nicknames beside this byline.
+Profile says "entered by" beside external identities. The label identifies
+the publisher and carries no confirmation from the outside service
+([CLIENT-144](../../specs/compiled-row-runtime/09-client-and-rendering.md)).
+
+Every pattern that satisfies `Asking` can take
 questions, and gets no right by it. The harness uses the root of the person's
 own space, unless its caller names another address.
 
@@ -168,7 +173,6 @@ it cannot be reached. The other questions work.
 | 4. Remove the rest of the recognition | 3, plan 6's change of the queue | −350 | The existing ones | nothing |
 | 5. An approval in a dialog is evidence | nothing | +40, −5 | `exec/tests/dialogs_agents.rs` checks the signer, call, replay and limits. A field that asks for the person's own words refuses model text after approval. | nothing |
 | 6. Default roots are data | last, after everything else in this plan | +250, −400 | A deployment with a different Home, whose owner input has another name | nothing |
-| 7. A name beside a text comes from the label | 1 | +200, −120 | The tests of the four patterns: Ben types "Ada" as a name, and everybody sees that Ben wrote the text; an identity that Ada typed in reads "entered by Ada" | "Ben", where a page now says what Ben typed |
 
 1. **Home takes questions.** Add `asks.tsx`, the entries with the link, and
    Home's `[TITLE]`, which `panels.ts` reads. Add `cf-author` to `runtime/ui`,
@@ -201,16 +205,6 @@ it cannot be reached. The other questions work.
    hold a person). One function in the server creates the root, and
    `installHome`, `ensurePersonalRoot` and `cf` call it.
 
-7. **A name beside a text comes from the label.** Topics, Shared note and Lunch
-   Poll store the name that somebody typed and draw it as the author, with
-   nothing that says who really wrote the text. They use `cf-author`, and a
-   typed name remains as a nickname beside it. The page of a profile lists
-   "External identities" (`patterns/system/profile/main.tsx`). The label of each
-   says only who published it. Nothing records whether an outside service
-   confirmed it, although the records are called `VerifiedIdentityRecord`. So
-   the page says "entered by Ada" beside each. An identity that a service
-   confirmed needs evidence from that service, and is not part of this change.
-
 ## Stored data, running clients and cost
 
 - Drop the proposals in existing Homes. No approved proposal ever ran. An older
@@ -235,8 +229,7 @@ it cannot be reached. The other questions work.
 
 - Remove EFFECT-54, T-EFFECT-18 and the text on tag 9 in READ-4. READ-19: the
   description says which evidence a verb accepts (plan 8, change 9). TOOL-19 and
-  T-TOOL-14: the harness asks and follows the instance. CLIENT gets a
-  requirement for `cf-author`: it draws only what the label says.
+  T-TOOL-14: the harness asks and follows the instance.
 - EFFECT-45 becomes: "Where an act needs evidence and the person has not asked
   for it, an agent prepares the act in the pattern and asks its person with a
   reference to it. The person's press on that pattern's control commits it."
