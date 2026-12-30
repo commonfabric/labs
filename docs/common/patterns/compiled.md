@@ -1651,6 +1651,14 @@ export const Greeting = pattern((s: PatternState<State>) => ({
 }));
 ```
 
+Home also offers the owner's registered resources instance. A consumer can
+declare `resources?: Wish<InstanceRef<Resources>, "home", "resources">` where
+`Resources` names the fields it reads from the interface in
+`patterns/system/home/cards.tsx`. The owner calls `setResources({ provider })`
+on Home to register the instance and `setResources({})` to clear it. Each viewer
+gets the offer from their own Home across spaces. The wish is absent when the
+viewer has no registration.
+
 In a handler, an optional wish also reads as `undefined` if the caller may not
 read the offer. For example, an agent that may use only this space cannot read
 the person's home. So `undefined` in a handler does not prove that the person has

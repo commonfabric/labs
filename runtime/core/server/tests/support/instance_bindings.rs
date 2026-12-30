@@ -3358,6 +3358,92 @@ export const Page = pattern((s:PatternState<State>)=>({
 }));
 "#;
 
+/// A social space has no binding for either person's resources.
+#[tokio::test]
+async fn each_viewer_finds_their_resources_through_home() {
+    use commonfabric_core_protocol::argument::Argument;
+    use commonfabric_core_server::directory::system::HOME_ROOT;
+
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("creation.json"), r#"{"default":8}"#).unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let (mut owner, space) = setup(&server).await;
+    commit(
+        &mut owner,
+        space,
+        10,
+        SpaceVerb::Grant(person(2), Role::Writer),
+    )
+    .await;
+    let consumer = r#"
+import {pattern,handler,type InstanceRef,type PatternState,type Wish} from "@commonfabric/pattern-language";
+type Resources = {suggestionsStatus:"missing"|"unavailable"|"stale"|"fresh"};
+type State = {resources?:Wish<InstanceRef<Resources>,"home","resources">};
+const status = handler<void,State>((_,s)=>{
+    if (s.resources===undefined) return "unregistered";
+    return s.resources.suggestionsStatus==="fresh" ? "first provider"
+        : s.resources.suggestionsStatus==="stale" ? "second provider"
+        : "missing suggestions";
+});
+export const Page = pattern((s:PatternState<State>)=>({status:status(s)}));
+"#;
+    let lock = pattern(&mut owner, space, consumer, 11).await;
+    let app = instance(&mut owner, space, &lock, 12, &[]).await;
+    let check = async |viewer, nonce, expected: &str| {
+        let mut socket = server.connect(viewer).await;
+        let event = unit_event(&mut socket, app, "status", nonce).await;
+        let reply = invoke(&mut socket, event).await;
+        assert_eq!(result(&reply), &text(expected), "{reply:?}");
+    };
+    let modules: Vec<_> = HOME_ROOT
+        .request
+        .modules
+        .iter()
+        .map(|(name, source)| (name.as_str(), source.as_str()))
+        .collect();
+    for (viewer, status, expected) in [
+        (1, "fresh", "first provider"),
+        (2, "stale", "second provider"),
+    ] {
+        let bindings =
+            |lock: &PlanLock| [(lock.principal_input("owner").unwrap(), principal(viewer))].into();
+        let (frame, _, home) = install_instance_of(
+            &server, viewer, viewer, "main.tsx", &modules, bindings, true,
+        )
+        .await;
+        let Value::Bytes(root) = result(&frame) else {
+            panic!("{frame:?}")
+        };
+        let target = (home.0, root.as_slice().try_into().unwrap());
+        check(viewer, 16, "unregistered").await;
+        let mut caller = server.connect(viewer).await;
+        let provider = r#"
+import {pattern,type Default,type PatternState} from "@commonfabric/pattern-language";
+type State={status:Default<"missing"|"unavailable"|"stale"|"fresh","STATUS">;
+    cards?:{id:string;card_revision:string;title:string;body:string}[]};
+export const Page=pattern((s:PatternState<State>)=>({suggestionsStatus:s.status,suggestions:s.cards}));
+"#
+        .replace("STATUS", status);
+        let resources = pattern(&mut caller, home, &provider, 13).await;
+        let source = instance(&mut caller, home, &resources, 14, &[]).await;
+        super::part_lookups::call(
+            &mut caller,
+            target,
+            "setResources",
+            15,
+            vec![("provider", Argument::Handle(source.1))],
+        )
+        .await;
+        check(viewer, 17, expected).await;
+        if viewer == 2 {
+            super::part_lookups::call(&mut caller, target, "setResources", 18, vec![]).await;
+            check(viewer, 19, "unregistered").await;
+        }
+    }
+    check(1, 18, "first provider").await;
+    server.stop().await;
+}
+
 /// An event can carry an instance whose fields are unavailable (XSPACE-37).
 #[tokio::test]
 async fn a_question_stays_in_home_until_its_target_reports_done() {
