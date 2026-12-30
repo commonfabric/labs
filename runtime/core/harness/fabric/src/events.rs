@@ -102,9 +102,12 @@ pub(super) fn outcome(
         Some("withheld") => view.text.push(Span::Text(
             "The action was taken. Its result is unavailable.".into(),
         )),
-        Some("undisclosed") => view
-            .text
-            .push(Span::Text("The action was received.".into())),
+        // The text is the same whether the event was applied or refused (CALL-16).
+        Some("undisclosed") => view.text.push(Span::Text(
+            "The action was received. Its outcome is not shown to you, because it depends on \
+             data outside your access. Do not send it again."
+                .into(),
+        )),
         Some("refused" | "rejected") => {
             let class = Class::new(raw["class"].as_str().ok_or("Missing refusal class")?)?;
             out.disposition = if raw["status"] == "rejected" && !save {

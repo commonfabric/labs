@@ -920,7 +920,7 @@ fn pack_output(
     #[cfg(not(target_arch = "wasm32"))]
     let packed = {
         let mut packed = packed;
-        member::project(evaluator, id, &output.rows, &mut packed, labels)?;
+        member::project(evaluator, id, &output.rows, &mut packed, labels, display)?;
         packed
     };
     Ok(packed)

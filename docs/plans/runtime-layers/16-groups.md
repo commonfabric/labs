@@ -513,7 +513,7 @@ follows specs#174, and it changes prose, pseudocode and Lean:
 - Module 23: SHARE-1, which also names a grant to a person as a way in (1), and
   SHARE-7 (6). The row "Share one row or one view with a person who is not a
   member" goes (1).
-- Module 12: XSPACE-6 names the role beside the label (1), as plan 15 says.
+- Module 12: XSPACE-6 names the role beside the label (1).
   XSPACE-65 (9).
 - Module 25: publications as an exception (1). LABEL-110 (3), LANG-129 (2).
 - The guide: statements 2, 4, 6 and 9 say this already.

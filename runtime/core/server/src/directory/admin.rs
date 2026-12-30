@@ -100,7 +100,12 @@ impl Live {
             if !classes.class_shape(label).is_some_and(|shape| {
                 shape.integrity().is_empty()
                     && shape.exchange_units().is_empty()
-                    && crate::describe::clearance(peer.session.principal, &classes).allows(shape)
+                    && crate::describe::clearance(
+                        peer.session.principal,
+                        &classes,
+                        peer.limit(self).as_ref(),
+                    )
+                    .allows(shape)
             }) {
                 return Err(ReasonClass::Policy.into());
             }
@@ -364,7 +369,7 @@ impl Live {
                     if !*root || actor.0 != self.core.space_id() {
                         return Err(invalid());
                     }
-                    if session.acts_for || !peer.verified.unrestricted() {
+                    if !peer.verified.permits_creation() {
                         return Err(ReasonClass::SCOPE.into());
                     }
                     Some(bytes(arg(4)?)?)

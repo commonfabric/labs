@@ -34,6 +34,7 @@ impl Scan {
         DeferredScan {
             depth: follow.depth.saturating_sub(1),
             follow: Some(follow),
+            unfinished: Default::default(),
             writer: self.writer.clone(),
             deadline: 0,
             targets: Default::default(),

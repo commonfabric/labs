@@ -5,13 +5,16 @@ use std::sync::Arc;
 
 use commonfabric_core_abi::session::{Closing, Open, Refused};
 use commonfabric_core_abi::space::Genesis;
-use commonfabric_core_exec::roles::{Role, SpaceMembers, SpaceRoles, role};
+use commonfabric_core_exec::{
+    cfc::{Granted, reader_fact},
+    roles::{Role, SpaceMembers, SpaceRoles, role},
+};
 use commonfabric_core_identity::{
     Authority, Covered, Delegation, DelegationId, KeyOf, Kind, LineageId, MlDsa65Did, PublicKey,
     ReadAuthority, ReadDelegation, Revocation, Role as Ceiling, Scope, SpaceId, Target,
     verify_chain, verify_cose, verify_sign1,
 };
-use commonfabric_core_kernel::{Atom, Label, is_more_restrictive_cnf};
+use commonfabric_core_kernel::{Atom, Label, ReadLimit, is_more_restrictive_cnf};
 use commonfabric_core_store::events::PrincipalId;
 
 use crate::{HostResult, protocol::ReasonClass};
@@ -133,7 +136,7 @@ impl Policy {
     }
 }
 
-/// RULING-PENDING(IDENT-16) Public provenance of a write made for another.
+/// Public provenance of a write made for another.
 #[derive(Debug, Eq, PartialEq)]
 pub struct Provenance {
     pub issuer: PrincipalId,
@@ -161,7 +164,7 @@ pub struct Event<'a> {
     pub evidence: Option<Gesture<'a>>,
 }
 
-/// RULING-PENDING(IDENT-12) No serialization or diagnostic dump of the chain.
+/// No serialization or diagnostic dump of the chain.
 #[derive(Clone)]
 pub struct Verified {
     pub(crate) invocation: Arc<std::sync::Mutex<Option<super::interaction::Evidence>>>,
@@ -236,7 +239,7 @@ impl Keys {
 }
 
 /// Verifies the challenge before doing any work on the presented chain.
-/// RULING-PENDING(IDENT-4) RULING-PENDING(IDENT-17) RULING-PENDING(IDENT-23)
+/// RULING-PENDING(IDENT-4) RULING-PENDING(IDENT-17)
 pub fn verify_open(
     host: &commonfabric_core_identity::SigningKey,
     open: &Open,
@@ -627,7 +630,7 @@ impl Verified {
             .collect()
     }
 
-    /// RULING-PENDING(IDENT-3) RULING-PENDING(IDENT-9) RULING-PENDING(IDENT-13)
+    /// RULING-PENDING(IDENT-3)
     /// Integrity subject. A represented device is only a signing instrument.
     pub fn principal(&self) -> &MlDsa65Did {
         &self.authority.principal
@@ -738,6 +741,13 @@ impl Verified {
             true => Told::Rows,
             false => Told::Nothing,
         }
+    }
+
+    /// Creating a space makes the principal its first owner. The new space
+    /// must already be in scope before it has a member list.
+    pub(crate) fn permits_creation(&self) -> bool {
+        let scope = &self.authority.scope;
+        scope.spaces == Covered::All && scope.role == Ceiling::Owner
     }
 
     pub(crate) fn unrestricted(&self) -> bool {
@@ -899,6 +909,70 @@ impl Verified {
         })
     }
 
+    /// The limit that the session states for what it reads in a space (IDENT-17):
+    /// what each person whom it names is there.
+    pub(crate) fn limit(&self, space: [u8; 32], members: &SpaceRoles) -> Option<ReadLimit> {
+        Self::named(&self.authority.scope, space, members)
+    }
+
+    /// The limit under which this session reads as `person`, who is its own person or
+    /// the one of its grant. It knows the persons by name only, which is all that a
+    /// label without a policy asks for.
+    pub(crate) fn limit_as(&self, person: PrincipalId) -> Option<ReadLimit> {
+        let scope = match &self.read {
+            Some((_, read))
+                if person != self.access_principal()
+                    && person == PrincipalId(read.reads_for_principal.digest()) =>
+            {
+                &read.scope
+            }
+            _ => &self.authority.scope,
+        };
+        let by_name = |person: &MlDsa65Did| {
+            let name = person.to_string();
+            vec![Atom::User(name.clone()), Atom::DisplayableToUser(name)]
+        };
+        Some(scope.reads.as_ref()?.iter().map(by_name).collect())
+    }
+
+    /// The person of this session's grant, with the limit of the grant (IDENT-24).
+    pub(crate) fn reading_as(
+        &self,
+        person: PrincipalId,
+        space: [u8; 32],
+        members: &SpaceRoles,
+    ) -> Granted {
+        let scope = self.read.as_ref().map(|(_, read)| &read.scope);
+        // A grant for a Home alone confers no membership in the space
+        // that consumes its wishes.
+        let here = self.reader(&space) == Some(person);
+        let facts = Self::reader_facts(person, space, here.then_some(members));
+        let limit = if here {
+            scope.map_or(Some(vec![]), |scope| Self::named(scope, space, members))
+        } else {
+            self.limit_as(person)
+        };
+        Granted { facts, limit }
+    }
+
+    fn reader_facts(
+        person: PrincipalId,
+        space: [u8; 32],
+        members: Option<&SpaceRoles>,
+    ) -> Vec<Atom> {
+        let name = crate::auth::did(&person.0);
+        let member = reader_fact(space, &name, members.and_then(|roles| role(person, roles)));
+        let person = [Atom::User(name.clone()), Atom::DisplayableToUser(name)];
+        person.into_iter().chain(member).collect()
+    }
+
+    fn named(scope: &Scope, space: [u8; 32], members: &SpaceRoles) -> Option<ReadLimit> {
+        let facts = |person: &MlDsa65Did| {
+            Self::reader_facts(PrincipalId(person.digest()), space, Some(members))
+        };
+        Some(scope.reads.as_ref()?.iter().map(facts).collect())
+    }
+
     pub(crate) fn admits_label(&self, label: &Label) -> bool {
         Self::within(&self.authority.scope, label)
     }
@@ -910,7 +984,7 @@ impl Verified {
         })
     }
 
-    /// RULING-PENDING(IDENT-15) RULING-PENDING(IDENT-16) Call at admission
+    /// RULING-PENDING(IDENT-15) Call at admission
     /// and again in batch order before commit. Store provenance only on success.
     pub fn event(
         &self,
@@ -920,7 +994,7 @@ impl Verified {
         event: &Event<'_>,
     ) -> Result<Option<Provenance>, ReasonClass> {
         self.live(time).map_err(|_| ReasonClass::ENDED)?;
-        // RULING-PENDING(IDENT-9) RULING-PENDING(IDENT-15)
+        // RULING-PENDING(IDENT-15)
         // Gesture evidence binds the instrument that opened this session.
         if let Some(gesture) = &event.evidence {
             let signer = self

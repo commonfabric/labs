@@ -1178,11 +1178,18 @@ pub(super) struct DeferredScan {
     /// The rule firings that a scan follows which runs as a whole (VIEW-70).
     #[serde(default)]
     pub depth: u32,
+    /// The rules that have rows of their list left for a later turn, and where each
+    /// of them goes on.
+    #[serde(default)]
+    pub unfinished: Unfinished,
     /// The change that queued this scan. Positional records must keep
     /// the writer, deadline and targets first.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub follow: Option<Follow>,
 }
+
+/// For each rule, the last common row and the last other row that had a turn.
+pub(super) type Unfinished = BTreeMap<u32, [Option<[u8; 32]>; 2]>;
 
 // Only a still-pending local source identifies a withdrawn candidate.
 // Refused events consume the source and retain their writer pin.
@@ -2842,6 +2849,7 @@ async fn independent_journal_writers_schedule_checkpoints() -> HostResult<()> {
                         principal: id,
                         binding: Binding {
                             idempotent: true,
+                            response_role: None,
                             response_label: Default::default(),
                             instance: [5; 32],
                             handler: 0,

@@ -1720,6 +1720,7 @@ impl ExecSpaceCore {
             read.labels,
             actor,
             policy_time(read.sequencer)?,
+            host.roots.limit(actor).as_ref(),
         )?;
         let installation = &host.installations[&policy.instance];
         let mut demand = Demand::new(

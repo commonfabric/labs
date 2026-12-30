@@ -33,21 +33,24 @@ interface Target {
 /** The value of the grant's role argument that stands for a writer. */
 const writer = 2;
 
-/** Lets people write to a page's space, as its owner. */
+/** Lets people, or everyone, write to a page's space, as its owner. */
 export async function admit(
   { url, identity, space }: Target,
   owner: SigningKey,
-  people: SigningKey[],
+  people: (SigningKey | "everyone")[],
 ) {
   const driver = await RowDriver.connectDirectory(url, owner, identity, space);
   try {
-    for (const { did } of people) {
+    for (const person of people) {
+      const subject = person === "everyone"
+        ? new Uint8Array()
+        : parseDid(person.did)!;
       const outcome = await driver.invokeReviewed({
         space,
         handler: spaceVerbs.grant,
         arguments: spaceArguments(
           new Map<number, ResultValue>([
-            [1, { kind: "bytes", value: parseDid(did)! }],
+            [1, { kind: "bytes", value: subject }],
             [2, { kind: "enum", value: writer }],
           ]),
         ),

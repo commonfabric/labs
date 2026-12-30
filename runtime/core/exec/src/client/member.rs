@@ -25,6 +25,8 @@ pub struct Request<'a> {
     pub interface: InterfaceId,
     pub mounts: BTreeMap<Id, (Id, ViewId)>,
     pub viewer: String,
+    pub clearance: &'a Clearance,
+    pub display: &'a Clearance,
     pub time: u64,
     pub identity: &'a SpaceIdentity,
 }
@@ -59,6 +61,7 @@ pub(super) fn project(
     source: &[crate::eval::OutputRow],
     output: &mut views::Output,
     labels: &LabelDictionary,
+    display: &Clearance,
 ) -> Result<(), Refusal> {
     let plan = evaluator.plan();
     let query = &plan.queries[&plan.views[&view].query];
@@ -152,6 +155,8 @@ pub(super) fn project(
         source.project(
             Request {
                 reader: plan,
+                clearance: evaluator.session.clearance(),
+                display,
                 input,
                 interface,
                 mounts,

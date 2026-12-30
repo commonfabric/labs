@@ -1312,7 +1312,6 @@ impl Service {
         {
             return Ok(());
         }
-        // SPEC-PENDING https://github.com/commonfabric/specs/pull/132
         if !harness_loop::same_prompt(&stored.snapshot.profile.prompt_confidentiality, declared) {
             return Err(configuration_at(
                 "prompt_confidentiality",
