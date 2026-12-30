@@ -4461,6 +4461,27 @@ impl ExecSpaceCore {
         self.bindings.mounted(id, instance, hash)
     }
 
+    pub(crate) fn mounted_controllers(
+        &self,
+        id: SessionId,
+        instance: [u8; 32],
+        hash: PlanHash,
+        plan: &ExecutablePlan,
+    ) -> commonfabric_core_ir::plan::PlanKeys<ViewId> {
+        self.bindings
+            .peers
+            .get(&id)
+            .into_iter()
+            .flat_map(|peer| peer.demand.values())
+            .filter(|d| {
+                d.subscription.instance == instance
+                    && d.subscription.plan == hash
+                    && d.withdrawn.is_none()
+            })
+            .flat_map(|d| views::controllers(plan, d.subscription.view, d.remote.iter().copied()))
+            .collect()
+    }
+
     /// A review binds the root template and its session controls to the
     /// subscription that actually delivered it on this connection.
     pub(crate) fn mounted_controls(

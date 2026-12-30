@@ -5327,6 +5327,9 @@ impl Shared {
                                 .is_some_and(|e| e.mounted(peer, instance, hash))
                         {
                             peer.verified.mark_ui_dispatch(event);
+                            if !crate::exec_core::is_refresh(event) {
+                                peer.ids.lock().unwrap().press(live.core.space_id(), event);
+                            }
                         }
                     }
                     if !matches!(invocation, Some(super::engine::Invocation::Export(_))) {
@@ -6414,8 +6417,17 @@ impl Shared {
                 // tested as any other instance it was not sent. Admission
                 // still refuses each reference it was not sent.
                 let hidden = || peer.access(live).is_some() && peer.direct_read(live).is_none();
+                // A predicted name has no ID yet. The directory checks the
+                // resolved arguments and tab values against this session after
+                // looking up the press that created each row.
+                let mounted_input = matches!(invocation, Some(super::engine::Invocation::Action))
+                    && !m.dependencies.is_empty()
+                    && m.instance.as_slice().try_into().is_ok_and(|id| {
+                        peer.ids.lock().unwrap().contains(live.core.space_id(), id)
+                    });
                 if branch.is_none()
                     && m.plan.is_some()
+                    && !mounted_input
                     && !peer.ids.lock().unwrap().permits(m)
                     && (!hidden()
                         && live

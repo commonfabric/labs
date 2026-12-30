@@ -30,7 +30,8 @@ use crate::{
     source::{PatternCommand, SaveError},
 };
 
-use admission::{AdmissionState, event_target, send_outcome};
+pub(crate) use admission::event_target;
+use admission::{AdmissionState, send_outcome};
 pub use admission::{AdmittedRequest, BatchEnd, EventInput, EventPreparer};
 pub use worker::{
     BatchDelivery, CoreRead, FrameDelivery, Reopen, SpaceCore, SpaceResources, ViewReply,
