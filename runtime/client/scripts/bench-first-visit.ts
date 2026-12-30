@@ -322,7 +322,7 @@ export async function timeVisits(
               await network(page, net.rtt, net.mbps);
               await page.addInitScript(transport, {
                 rtt: net.delay,
-                mbps: 0,
+                mbps: net.mbps,
               });
               const samples = await visit(
                 prepared,

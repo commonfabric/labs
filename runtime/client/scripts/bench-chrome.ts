@@ -90,16 +90,29 @@ export function transport({ rtt, mbps }: { rtt: number; mbps: number }) {
 
 /**
  * Sets HTTP latency on the actual Chrome target. With `mbps`, Chrome also limits
- * the download rate of files and of socket messages.
+ * the download rate of files, which share one link. It does not limit sockets,
+ * which `transport()` does.
  */
 export async function network(page: Page, rtt: number, mbps = 0) {
   if (!rtt && !mbps) return;
   const session = await page.context().newCDPSession(page);
   await session.send("Network.enable");
+  if (mbps) {
+    await session.send("Network.emulateNetworkConditionsByRule", {
+      offline: false,
+      matchedNetworkConditions: [{
+        urlPattern: "http://*:*/*",
+        latency: rtt,
+        downloadThroughput: mbps * 1e6 / 8,
+        uploadThroughput: -1,
+      }],
+    });
+    return;
+  }
   await session.send("Network.emulateNetworkConditions", {
     offline: false,
     latency: rtt,
-    downloadThroughput: mbps ? mbps * 1e6 / 8 : -1,
+    downloadThroughput: -1,
     uploadThroughput: -1,
   });
 }
@@ -107,8 +120,8 @@ export async function network(page: Page, rtt: number, mbps = 0) {
 /**
  * Checks unmodified and shaped WebSocket exchanges before recording a run. An
  * empty message measures latency and a large one the download rate.
- * Port 0 takes any free port. With `files`, `network()` sets the download rate,
- * for files too, and `transport()` only the latency.
+ * Port 0 takes any free port. With `files`, the download rate of a file is
+ * checked too.
  */
 export async function calibrate(
   browser: Browser,
@@ -117,13 +130,23 @@ export async function calibrate(
   mbps = 0,
   files = false,
 ) {
+  const size = 1_000_000, expectedMs = mbps && size * 8 / (mbps * 1000);
+  const checkRate = (what: string, ms: number) => {
+    if (ms < expectedMs * 0.95 || ms > expectedMs * 1.25) {
+      throw new Error(
+        `${what} took ${ms} ms for a transfer of ${expectedMs} ms`,
+      );
+    }
+  };
   const server = Deno.serve(
     { hostname: "127.0.0.1", port, onListen() {} },
     (request) => {
       if (request.headers.get("upgrade") !== "websocket") {
-        return new Response(
-          "ready",
-        );
+        return new URL(request.url).pathname === "/file"
+          ? new Response(new Uint8Array(size), {
+            headers: { "cache-control": "no-store" },
+          })
+          : new Response("ready");
       }
       const { socket, response } = Deno.upgradeWebSocket(request);
       socket.onmessage = (e) => socket.send(e.data);
@@ -158,17 +181,20 @@ export async function calibrate(
       };
       const nativeMs = await fastest();
       const delay = rtt && nativeMs < rtt * 0.8 ? rtt : 0;
-      await page.evaluate(transport, { rtt: delay, mbps: files ? 0 : mbps });
+      await page.evaluate(transport, { rtt: delay, mbps });
       const measuredMs = await fastest();
       if (measuredMs < rtt * 0.95) {
         throw new Error("WebSocket RTT below configured latency");
       }
-      const size = 1_000_000, expectedMs = mbps && size * 8 / (mbps * 1000);
       const transferMs = mbps && await fastest(size) - measuredMs;
-      if (transferMs < expectedMs * 0.95 || transferMs > expectedMs * 1.25) {
-        throw new Error(
-          `WebSocket took ${transferMs} ms for a transfer of ${expectedMs} ms`,
-        );
+      checkRate("WebSocket", transferMs);
+      if (files) {
+        const fileMs = await page.evaluate(async () => {
+          const start = performance.now();
+          await (await fetch("/file")).arrayBuffer();
+          return performance.now() - start;
+        });
+        checkRate("File", fileMs - rtt);
       }
       return { rtt, mbps, delay, nativeMs, measuredMs, transferMs };
     } finally {
