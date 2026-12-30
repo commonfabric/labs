@@ -1000,10 +1000,11 @@ impl Worlds {
             return None;
         }
         let reader = read.host.reader(read.actor.principal, read.policy.instance);
-        if reader.selection.directory.is_none() {
-            // A configured page has no single owner to seek. Its complete
+        if reader.selection.directory.is_none() || plan.relations[&relation].scope == Scope::PerUser
+        {
+            // A configured page can have many owners. A personal input has a
+            // different owner from the shared collection. The complete
             // projection has already selected the reader's identifiers.
-            // Reuse that bounded set even if many sibling rows are loaded.
             if !entry.loaded.contains(&relation) {
                 return None;
             }

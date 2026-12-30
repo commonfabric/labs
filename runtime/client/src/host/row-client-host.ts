@@ -371,11 +371,23 @@ interface BoundEditor {
 interface ServerDrawing {
   readonly subId: number;
 
+  /** The plan pinned by the first page until its places are removed. */
+  readonly plan?: string;
+
   /** Whether the core rendered another screen, which has replaced this one. */
   replaced: boolean;
 
   /** Compares each press on this screen with the delivery that it shows. */
   readonly checks: (() => void)[];
+}
+
+/** Reads the subscription's plan and leaves the reader at the view number. */
+function firstPlan(ids: FrameReader) {
+  ids.identifier();
+  ids.text();
+  ids.identifier();
+  ids.identifier();
+  return ids.bytes(32).toHex();
 }
 
 /** The turn of a press that a trusted surface has yet to confirm. */
@@ -2485,6 +2497,9 @@ export class RowClientHost {
         this.#apply(drawn);
         this.#drawing = {
           subId: delivery.subId,
+          plan: delivery.identifiers.length
+            ? firstPlan(new FrameReader(delivery.identifiers, "payload"))
+            : undefined,
           replaced: false,
           checks: [],
         };
@@ -2721,11 +2736,7 @@ export class RowClientHost {
           // Other views can disappear while a request is on the wire.
           if (message.identifiers.length) {
             const ids = new FrameReader(message.identifiers, "payload");
-            ids.identifier();
-            ids.text();
-            ids.identifier();
-            ids.identifier();
-            sub.heldPlanHashes = [ids.bytes(32).toHex()];
+            sub.heldPlanHashes = [firstPlan(ids)];
             if (sub.view.page) {
               sub.selected = { subId: message.subId, view: ids.u32() };
             }
@@ -2992,6 +3003,22 @@ export class RowClientHost {
     return this.#options.nextRequestId?.() ?? ++this.#nextRequest;
   }
 
+  /** Names only the plan of the page that owns this place. */
+  #partPlans(sub: Subscription): readonly string[] {
+    const drawing = this.#drawing;
+    if (
+      !drawing?.plan || !this.#parts.belongsTo(sub.view.subId, drawing.subId)
+    ) {
+      return [];
+    }
+    const page = this.#subscriptions.get(drawing.subId);
+    // The core processes the page before the part. Removing the drawing
+    // cancels its places and their outstanding requests together.
+    return page?.view.space === sub.view.space && this.#awaitsCore(page)
+      ? [drawing.plan]
+      : [];
+  }
+
   #request(sub: Subscription, kind: Request["kind"], notBefore?: number): void {
     const subId = sub.view.subId;
     if (this.#closing || !this.#subscriptions.has(subId)) return;
@@ -3022,7 +3049,7 @@ export class RowClientHost {
         positions: sub.sessionValues ? undefined : positions,
         includeChanges: sub.includeChanges,
         heldPlanHashes: sub.heldPlanHashes ??
-          (sub.view.page ? [] : this.#heldPlanHashes),
+          (sub.view.page ? this.#partPlans(sub) : this.#heldPlanHashes),
         sessionValues: sub.sessionValues,
         // Values that the core did not return have none.
         provenance: sub.sessionValues?.length ? sub.provenance : undefined,

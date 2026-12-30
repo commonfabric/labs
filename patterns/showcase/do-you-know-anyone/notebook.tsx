@@ -232,6 +232,9 @@ export default pattern((s: PatternState<State>) => {
                 One person on each line, a name first.
               </span>
             </div>
+            <span data-pending-output="person" style="color:#22408c">
+              {s.open === undefined ? "" : `Editing ${s.open.name}`}
+            </span>
             <ul style="margin:18px 0 0;padding:0">
               {s.people.toSorted((a, b) => a.name < b.name ? -1 : 1).map((
                 person,
@@ -240,6 +243,12 @@ export default pattern((s: PatternState<State>) => {
                   <button
                     type="button"
                     aria-pressed={s.open === person}
+                    data-pending-group="person"
+                    data-pending-pressed={s.open === person ? "false" : "true"}
+                    data-pending-rest="false"
+                    data-pending-text={s.open === person
+                      ? ""
+                      : `Editing ${person.name}`}
                     onClick={() => choose(s)({ person })}
                     style={`${WRITING};display:block;width:100%;margin:0;padding:12px 0 8px;border:0;background-color:transparent;text-align:left;cursor:pointer;color:#22408c`}
                   >

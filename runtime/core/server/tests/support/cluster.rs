@@ -1,4 +1,4 @@
-//! Servers of one deployment, joined by streams in memory, and the sessions
+//! Servers joined by streams in memory, and the sessions
 //! that a router brings to them.
 
 use std::{
@@ -41,7 +41,7 @@ use tokio::{sync::watch, time::timeout};
 
 use super::host::{Host, Installed, LIMIT, key, now};
 
-/// The authority of every server of the deployment.
+/// The authority of the default deployment.
 pub const AUTHORITY: &str = "peers.test";
 
 /// Joins the servers. The test says where each space is, and can hold up the

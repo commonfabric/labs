@@ -579,8 +579,12 @@ replaced baseline does not fail a run.
 The Apps timing workflow (`.github/workflows/apps-timing.yml`) compares the times
 of `deno task bench-apps` and `deno task bench-first-visit`, and the bytes that
 each step moves. These are the bytes of the page's socket, and for opening the
-site in an empty browser those of its files. `deno task bench-apps-guard` runs it locally. It orders the runs, repeats
-a failure and searches for the cause as the comparison of the server does.
+site in an empty browser those of its files. A page goes on loading in the
+background after it has drawn what a person waits for. The time of a step ends
+when that is drawn, and its bytes are counted until the page's socket has been
+quiet for a second. `deno task bench-apps-guard` runs the comparison locally.
+It orders the runs, repeats a failure and searches for the cause as the comparison
+of the server does.
 `runtime/client/bench/apps-timing-baseline.json` names its baseline commit and its
 limits. Its workflow passes `--report-only`, so a slowdown does not fail it.
 

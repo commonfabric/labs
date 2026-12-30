@@ -3358,6 +3358,59 @@ export const Page = pattern((s:PatternState<State>)=>({
 }));
 "#;
 
+/// An event can carry an instance whose fields are unavailable (XSPACE-37).
+#[tokio::test]
+async fn a_question_stays_in_home_until_its_target_reports_done() {
+    use commonfabric_core_protocol::argument::Argument;
+    use commonfabric_core_server::directory::system::HOME_ROOT;
+
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let modules: Vec<_> = HOME_ROOT
+        .request
+        .modules
+        .iter()
+        .map(|(name, source)| (name.as_str(), source.as_str()))
+        .collect();
+    let bindings =
+        |lock: &PlanLock| [(lock.principal_input("owner").unwrap(), principal(1))].into();
+    let (frame, home, space) = set_up_home(&server, &modules, bindings).await;
+    let Value::Bytes(root) = result(&frame) else {
+        panic!("{frame:?}")
+    };
+    let target = (space.0, root.as_slice().try_into().unwrap());
+    let mut owner = server.connect(1).await;
+    for (n, field, why) in [
+        (11, "", "No answer"),
+        (14, "done:false,", "Still open"),
+        (17, "done:true,", "Already decided"),
+    ] {
+        let source = CARD.replace("title:s.title,", &format!("title:s.title, {field}"));
+        let card = save_as(&mut owner, space, &source, n, false).await;
+        let card = instance(
+            &mut owner,
+            space,
+            &card,
+            n + 1,
+            &[("title", text("A card"))],
+        )
+        .await;
+        let args = vec![
+            ("shows", Argument::Handle(card.1)),
+            ("why", Argument::Text(why.into())),
+        ];
+        super::part_lookups::call(&mut owner, target, "ask", n + 2, args).await;
+    }
+    let mut tab = socket::authenticate_url(format!("ws://{}/ws", server.addr), 1).await;
+    let view = home.views.active["entry#Home.[UI]"];
+    let page = open_view(&mut tab, subscription(target.0, target.1, view)).await;
+    assert!(carries(&page, "Home (2)"));
+    assert!(carries(&page, "No answer"));
+    assert!(carries(&page, "Still open"));
+    assert!(!carries(&page, "Already decided"));
+    server.stop().await;
+}
+
 /// A session finds an instance through the main page as it finds a text there.
 #[tokio::test]
 async fn a_program_reads_an_instance_that_the_main_page_offers() {
