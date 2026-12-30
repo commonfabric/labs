@@ -320,6 +320,11 @@ class TestElement extends TestNode implements DomElement {
     return !event.defaultPrevented;
   }
 
+  /** A reviewed control looks up its access displays by tag in document order. */
+  querySelectorAll(tag: string): TestElement[] {
+    return this.descendants(tag);
+  }
+
   /** Finds matching elements at any depth of a rendered subtree. */
   descendants(tag: string): TestElement[] {
     return this.elements().flatMap((child) =>

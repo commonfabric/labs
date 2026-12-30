@@ -254,6 +254,18 @@ export const allAuthoringMatrix: readonly AuthoringCase[] = [
     `),
   },
   {
+    exports: "space",
+    test: typed(`
+      import { type Principal, space } from "@commonfabric/pattern-language";
+      export function invite(person: Principal) { space().give(person, "reader"); }
+      export function remove(person: Principal) { space().take(person); }
+      export function open() { space().give("everyone", "writer"); }
+      export function close() { space().take("everyone"); }
+      export function leave() { space().leave(); }
+      export function erase() { space().delete(); }
+    `),
+  },
+  {
     exports: "sha256",
     test: typed(`
       import { sha256 } from "@commonfabric/pattern-language";
