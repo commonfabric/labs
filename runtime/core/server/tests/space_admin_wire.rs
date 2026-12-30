@@ -2189,9 +2189,10 @@ type State = {draft: SCOPE<Confidential<string, readonly [{
     type: "https://commonfabric.org/cfc/atom/User"; subject: CurrentPrincipal;
 }]> | undefined>};
 const edit = handler<{detail: {value: string}},State>(({detail},s)=>{s.draft=detail.value;});
+const start = handler<void,State>((_,s)=>{s.draft="first draft";});
 const write = handler<void,State>((_,s)=>{s.draft="unpublished";});
 export const Profile = pattern((s: PatternState<State>) => ({
-    write: write(s), [UI]: <cf-input value={VALUE} oncf-input={edit(s)} />
+    start: start(s), write: write(s), [UI]: <cf-input value={VALUE} oncf-input={edit(s)} />
 }));
 "#
             .replace("SCOPE", scope)
@@ -2220,7 +2221,7 @@ export const Profile = pattern((s: PatternState<State>) => ({
             commit(&mut full, space, 4, open).await;
             let before = read_bytes(&mut limited, app, view, vec![], None).await;
             // Each session has a `PerSession` text of its own.
-            invoke_unit(&mut full, app, "write", 5).await;
+            invoke_unit(&mut full, app, "start", 5).await;
             let verb = unit_event(&mut limited, app, "write", 6).await;
             let query = OutcomeQuery {
                 request_id: 9,
@@ -2240,6 +2241,12 @@ export const Profile = pattern((s: PatternState<State>) => ({
                 "{scope} {value} {receipt:?}"
             );
             assert!(receipt.observation.is_none());
+            let found = exchange(&mut limited, query.encode().unwrap()).await;
+            let SettledState::Found(hidden) = Settled::decode(&found).unwrap().state else {
+                panic!("The limited session lost its receipt");
+            };
+            assert_eq!(hidden.disposition, Disposition::Undisclosed);
+            assert!(hidden.observation.is_none());
             let found = exchange(&mut full, query.encode().unwrap()).await;
             let SettledState::Found(receipt) = Settled::decode(&found).unwrap().state else {
                 panic!("The write has no receipt");
@@ -2267,6 +2274,7 @@ export const Profile = pattern((s: PatternState<State>) => ({
             assert!(!contains_value(&after, Value::text(&"unpublished".into())));
             // The control reads the field, which comes beside the rows of the view.
             // The tab keeps a `PerSession` text, and the server has none to send.
+            // The full session sees the second text only for a shared draft.
             let own = read_bytes(&mut full, app, view, vec![], None).await;
             let text = Value::text(&"unpublished".into());
             assert_eq!(contains_value(&own, text), scope == "PerUser", "{value}");
@@ -4409,7 +4417,7 @@ export const List = pattern((s: PatternState<State>) => ({
     assert_eq!(labels.class_shape(main.visibility[&index]), Some(&joined));
     let actor = PrincipalId(id(1));
     let reopened = Branch::open(&store, actor, branch).unwrap();
-    let clearance = Clearance::new(&make_principal(0, &[user(1)]), &[], labels.position());
+    let clearance = Clearance::new(&make_principal(0, &[user(1)]), &[], labels.position(), None);
     let saved = reopened
         .get(&store, actor, &clearance, relation, &row.id)
         .unwrap()

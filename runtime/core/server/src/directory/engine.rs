@@ -3513,6 +3513,17 @@ mod recovery {
     /// for a plan, and a response after them still runs.
     #[tokio::test]
     async fn responses_that_wait_for_their_plan_do_not_hold_up_another() -> HostResult<()> {
+        deliver_past_a_refused_plan(false).await
+    }
+
+    /// EFFECT-83. After the tenth turn lets a response run, expired requests
+    /// still need a turn even when every response so far waits for a plan.
+    #[tokio::test]
+    async fn a_turn_for_responses_does_not_strand_the_remaining_requests() -> HostResult<()> {
+        deliver_past_a_refused_plan(true).await
+    }
+
+    async fn deliver_past_a_refused_plan(single_response: bool) -> HostResult<()> {
         use super::super::routing::tests::{RuleSpace, connect};
         use commonfabric_core_store::events::pending_internal;
         use commonfabric_core_verify::PlanRejection;
@@ -3527,6 +3538,7 @@ export const Count=pattern((s:PatternState<State>)=>({add:add(s),count:s.count})
         let (_lease, peer, _out) = connect(&host);
         let dir = tempfile::tempdir()?;
         let policy = CreationPolicy {
+            single_response,
             default: Some(1),
             ..Default::default()
         };
@@ -4058,6 +4070,7 @@ export const Count=pattern((s:PatternState<State>)=>({add:add(s),count:s.count})
         // reply changes no rows.
         let binding = Binding {
             idempotent: false,
+            response_role: None,
             response_label: Default::default(),
             instance,
             handler: 99,

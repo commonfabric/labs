@@ -615,15 +615,20 @@ replaced baseline does not fail a run.
 
 The Apps timing workflow (`.github/workflows/apps-timing.yml`) compares the times
 of `deno task bench-apps`, `deno task bench-first-visit` and `deno task
-bench-writers`, and the bytes that each moves. These are the bytes of the sockets,
-and for opening the site in an empty browser those of its files. `deno task
-bench-apps-guard` runs it locally. It orders the runs, repeats a failure and
-searches for the cause as the comparison of the server does.
+bench-writers`, and the bytes that each step moves. These are the bytes of the
+sockets, and for opening the site in an empty browser those of its files. A page
+goes on loading in the background after it has drawn what a person waits for. The
+time of a step ends when that is drawn, and its bytes are counted until the page's
+socket has been quiet for a second. For an edit of the steady load, they are those
+of its own messages. `deno task bench-apps-guard` runs the comparison locally. It
+orders the runs, repeats a failure and searches for the cause as the comparison of
+the server does.
 `runtime/client/bench/apps-timing-baseline.json` names its baseline commit and its
 limits. Its workflow passes `--report-only`, so a slowdown does not fail it.
 
-The `bench-apps.ts` and `bench-first-visit.ts` of this checkout time both versions. Each version runs its own
-`cf`, web shell and patterns, so an app that does more work also counts as slower.
+The `bench-apps.ts`, `bench-first-visit.ts` and `bench-writers.ts` of this
+checkout time both versions. Each version runs its own `cf`, web shell and
+patterns, so an app that does more work also counts as slower.
 The baseline can therefore be older than the benchmark, as long as its pages have
 the same controls.
 

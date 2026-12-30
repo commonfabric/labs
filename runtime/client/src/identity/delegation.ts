@@ -292,7 +292,7 @@ export function scopeWithin(child: Scope, parent: Scope) {
 /** A statement before the proof is attached. */
 type Unsigned = Omit<Delegation, "issuerKey" | "signature">;
 
-/** RULING-PENDING(IDENT-11) Checks the sole perpetual form. */
+/** Checks the sole perpetual form. */
 export function isControl(link: Unsigned) {
   const s = link.scope;
   return link.kind === "represents" && link.expires === undefined &&
@@ -551,7 +551,7 @@ export async function issueRecordedDelegation(
 }
 
 /**
- * RULING-PENDING(IDENT-11) Creates a profile and retains only its statement.
+ * Creates a profile and retains only its statement.
  * The controller supplies the private recording destination.
  */
 export function createProfile(
@@ -673,7 +673,6 @@ export function verifyChain(
   revoked: (link: Delegation) => boolean,
 ) {
   requireValid(links.length <= 4);
-  // RULING-PENDING(IDENT-9) RULING-PENDING(IDENT-12)
   const issuer = links[0]?.issuer ?? did(signer);
   let principal = issuer;
   let expected = issuer;
@@ -691,7 +690,6 @@ export function verifyChain(
         verifyDelegation(link, time) && scopeWithin(link.scope, scope) &&
         !revoked(link),
     );
-    // RULING-PENDING(IDENT-13)
     if (link.kind === "acts-for") {
       principal = link.delegate;
       actsFor = true;
