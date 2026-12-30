@@ -189,6 +189,7 @@ const SAFE_PROPERTIES = new Set([
 const componentProperties = new Map<string, readonly string[]>([
   ["cf-avatar", "alt name size".split(" ")],
   ["cf-badge", "color removable size variant".split(" ")],
+  ["cf-author", ["value"]],
   ["cf-button", "color disabled name outline size type variant".split(" ")],
   ["cf-card", "clickable".split(" ")],
   ["cf-cell-link", "cell label link spaceName static".split(" ")],

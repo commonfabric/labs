@@ -19,7 +19,7 @@ import {
   type Verb,
 } from "@commonfabric/pattern-language";
 
-import type { Piece, Refusal, SharedSpace } from "./cards.tsx";
+import type { Piece, Refusal, Run, SharedSpace } from "./cards.tsx";
 import { type InboxState, listedOffers, type Offer } from "./inbox.ts";
 
 interface Favorite {
@@ -72,6 +72,21 @@ export function profileName(entry: ProfileEntry) {
   return { name: record.displayName, principal: record.principal };
 }
 
+/** Lists the verified names of the profiles visible to the viewer. */
+export function profileNames(
+  entries: ProfileEntry[],
+  chosen: ProfileEntry | undefined,
+) {
+  return entries.flatMap((entry) => {
+    const name = profileName(entry);
+    return name === undefined ? [] : [{
+      isDefault: entry === chosen,
+      name: name.name,
+      principal: name.principal,
+    }];
+  });
+}
+
 /** One profile space registered in Home. */
 export interface ProfileEntry {
   target: InstanceRef<ProfileView>;
@@ -109,14 +124,6 @@ interface AgentNotice {
   requestId: string;
   space: string;
   queue: string;
-}
-
-/** One agent request. `title` is its identifier. */
-interface Run {
-  title: string;
-  status: string;
-  space: Default<string, "">;
-  queue: Default<string, "">;
 }
 
 interface Journal {
