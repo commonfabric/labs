@@ -423,10 +423,6 @@ fn accept(mut accepted: BTreeMap<String, Accepted>, found: BTreeMap<String, Grow
 
 #[test]
 fn a_press_does_only_the_accepted_work_for_each_item() {
-    // The independent check of each load reads every row again.
-    if env::var_os("CF_CHECK_LOADS").is_some() {
-        return;
-    }
     let Some(log) = env::var_os("CF_WORK_LOG") else {
         // The server reads the path of its log once in a process.
         let dir = tempfile::tempdir().unwrap();
@@ -440,6 +436,21 @@ fn a_press_does_only_the_accepted_work_for_each_item() {
         return;
     };
     let log = Path::new(&log);
+    let shown = cards_page("entry.card");
+    if env::var_os("CF_CHECK_LOADS").is_some() {
+        // The independent load reads the rows again. Its counts do not
+        // measure production work, but each added card must still cost
+        // the same number of reads, down to a single row.
+        let presses = ["hit", "note", "add"];
+        let [small, middle, large] =
+            [10, 55, 100].map(|n| count(log, &shown, &presses, n, 0, false));
+        for (i, press) in presses.iter().enumerate() {
+            let rows = [&small, &middle, &large].map(|counts| counts[i]["rows_read"]);
+            eprintln!("{press} on 10, 55 and 100 cards with load checks: {rows:?}");
+            assert_eq!(rows[0] + rows[2], 2 * rows[1], "{press}: {rows:?}");
+        }
+        return;
+    }
     let small = like_without_opening_the_card(log, 1);
     let large = like_without_opening_the_card(log, 20);
     assert!(large.0 <= 1, "The page projected its cards: {large:?}");
@@ -457,7 +468,6 @@ fn a_press_does_only_the_accepted_work_for_each_item() {
     measure(&mut found, &presses, page, [10, 100], |n| {
         count(log, &numbers, &presses, n, 0, false)
     });
-    let shown = cards_page("entry.card");
     for (parts, name) in [
         (false, "a page that draws cards"),
         (true, "a page that opens cards"),
