@@ -1,11 +1,12 @@
 name: Apps timing
 
 # Times FabriChat, Lunch Poll, Home and a new person's first visit on main against
-# the baseline commit named in runtime/client/bench/apps-timing-baseline.json, both
-# on one machine, and writes the comparison to the run's summary. With --report-only a slowdown is
-# reported and the run passes. Without it, a slowdown is measured again, the
-# commit that caused it is searched for, and the run fails. The Pull Request
-# Comments workflow then comments on the pull request that caused it.
+# the baseline commit named in runtime/client/bench/apps-timing-baseline.json,
+# both on one machine, and writes the comparison to the run's summary. With
+# --report-only a slowdown is reported and the run passes. Without it, a slowdown
+# is measured again, the commit that caused it is searched for, and the run fails.
+# The Pull Request Comments workflow then comments on the pull request that caused
+# it.
 on:
   schedule:
     - cron: "30 10 * * *" # Every night in the team's time zones
