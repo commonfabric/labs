@@ -250,8 +250,8 @@ once, and every page that reads it reads it the same way.
 - **SHARE-9.** `redeem` takes an invitation's identifier and, for an open
   invitation, its secret. In one transaction it checks that the
   invitation holds at the event's time, that the acting principal is the
-  addressee or that the digest matches, and that the session has no
-  `acts-for` link. It then sets the acting principal's member entry to the
+  addressee or that the digest matches, and that the session admits
+  the verb. It then sets the acting principal's member entry to the
   greater of its present role and the invitation's role, records the
   _redemption_ (the invitation, the principal, and the position), counts
   one use, and records the membership change
@@ -509,7 +509,7 @@ from, and what the engine does not hold for it.
 | A preview or a failed redemption tells a stranger that a space exists, or why an invitation does not hold | SHARE-8, SHARE-11 | T-SHARE-4 | E-072 |
 | A secret appears in a route, a log, or an address | SHARE-6 | T-SHARE-5 | E-072, E-023 |
 | An invitation outlives its issuer's ownership | SHARE-7 | T-SHARE-6 | E-073 |
-| An agent issues an invitation, or redeems one for the person it acts for | SHARE-5, SHARE-9 | T-SHARE-7 | E-064 |
+| An agent issues an invitation or redeems one outside its scope | SHARE-5, SHARE-9 | T-SHARE-7 | E-064 |
 | A space that accepts messages from strangers lets every stranger read and change the others' messages | SHARE-14, SHARE-15 | T-SHARE-9 | E-075 |
 | A stranger fills the queue or storage | SHARE-17, SHARE-25 | T-SHARE-10 | E-075 |
 | The steps after a redemption run in one client, and a second device or a restart leaves a member with no entry in their list of spaces | SHARE-18, SHARE-19 | T-SHARE-11 | E-074, E-076 |
@@ -560,8 +560,9 @@ from, and what the engine does not hold for it.
   does not hold at any later time, and a second owner's invitation is not
   affected.
 - **T-SHARE-7. A session that acts for another.** A session with an
-  `acts-for` link is refused `invite`, and its `redeem` of an invitation
-  addressed to its issuer gets the uniform refusal.
+  `acts-for` link is refused `invite`. It can redeem an invitation addressed
+  to its issuer, leave and withdraw within scope. Outside the scope of
+  the delegation it gets the uniform refusal.
 - **T-SHARE-8. Recovery and restore.** After a redemption, a recovery to
   an earlier position and a restore of an earlier backup each leave the
   redemption, the use count, and the member entry as they were, and the

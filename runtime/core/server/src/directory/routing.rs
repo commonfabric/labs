@@ -170,6 +170,9 @@ pub(crate) struct Peer {
     staged: Mutex<PeerStages>,
     capacity: Arc<Semaphore>,
     pub(super) subs: Mutex<BTreeMap<u32, Vec<u8>>>,
+    /// The spaces of views refused at a limit, to find one that the client
+    /// unsubscribes from.
+    pub(super) refused: Mutex<BTreeMap<u32, SpaceId>>,
     pub(super) rooms:
         Mutex<std::collections::BTreeSet<commonfabric_core_abi::collaborative::Editor>>,
     /// How many refused events the session has logged. The streams of a
@@ -178,19 +181,10 @@ pub(crate) struct Peer {
 }
 
 pub(super) fn needs_person(verb: SpaceVerbId) -> bool {
-    reviewed_verb(verb as u32).is_some()
+    verb.reviewed()
         || matches!(
             verb,
-            SpaceVerbId::Grant
-                | SpaceVerbId::Revoke
-                | SpaceVerbId::Delete
-                | SpaceVerbId::Leave
-                | SpaceVerbId::Recover
-                | SpaceVerbId::Invite
-                | SpaceVerbId::Withdraw
-                | SpaceVerbId::RecordDelegation
-                | SpaceVerbId::RevokeDelegation
-                | SpaceVerbId::Redeem
+            SpaceVerbId::RecordDelegation | SpaceVerbId::RevokeDelegation
         )
 }
 
@@ -232,11 +226,83 @@ struct Release {
     seals: BTreeSet<BurstKey>,
 }
 
+/// Adds a refused view to those of a session. Only the engine of `space` can
+/// forget one now, so a view of that space gives way when there are more than
+/// `places`: the one with the lowest number, or the new one if it is alone.
+/// Thereby `refused` names the space of each view that an engine keeps.
+fn remember_refused(
+    refused: &mut BTreeMap<u32, SpaceId>,
+    places: usize,
+    space: SpaceId,
+    sub: u32,
+    kept: &[u32],
+) -> Option<u32> {
+    refused.retain(|sub, at| *at != space || kept.contains(sub));
+    refused.insert(sub, space);
+    if refused.len() <= places {
+        return None;
+    }
+    let mut here = refused.iter().filter(|(_, at)| **at == space);
+    let extra = *here.next().expect("the new view").0;
+    refused.remove(&extra);
+    Some(extra)
+}
+
 impl Peer {
     /// The space `request` acts on, finding a subscription's in this
     /// session's own subscriptions, or `None` if it names none.
     pub(crate) fn space_of(&self, request: &Request) -> Option<Vec<u8>> {
-        request.space(&self.subs.lock().expect("session subscriptions"))
+        let space = request.space(&self.subs.lock().expect("session subscriptions"));
+        let Request::View(ClientMessage::Unsubscribe(m), _) = request else {
+            return space;
+        };
+        let refused = self.refused.lock().expect("refused subscriptions");
+        space.or_else(|| Some(refused.get(&m.sub_id)?.to_vec()))
+    }
+
+    /// Remembers the space of a view refused at a limit. `kept` are those that
+    /// the space's engine keeps for this session. Returns one that the engine
+    /// has to forget, because the session has too many in all of its spaces.
+    pub(super) fn refused_at(
+        &self,
+        space: SpaceId,
+        sub: u32,
+        kept: &[u32],
+        active: usize,
+    ) -> Option<u32> {
+        let mut refused = self.refused.lock().expect("refused subscriptions");
+        let places = self
+            .limits
+            .max_subscriptions_per_session
+            .saturating_sub(active);
+        remember_refused(&mut refused, places, space, sub, kept)
+    }
+
+    /// Which refused page must give way to a new subscription. A retry
+    /// already has its place. Only this socket can add a subscription.
+    pub(super) fn gives_way(&self, sub: u32) -> Option<(u32, SpaceId)> {
+        let active = self.subs.lock().expect("session subscriptions");
+        let refused = self.refused.lock().expect("refused subscriptions");
+        if active.contains_key(&sub)
+            || refused.contains_key(&sub)
+            || active.len() + refused.len() < self.limits.max_subscriptions_per_session
+        {
+            return None;
+        }
+        refused.first_key_value().map(|(&sub, &space)| (sub, space))
+    }
+
+    /// Only a live retry in the same space can use a refused view's number.
+    pub(super) fn reserved_for_retry(&self, space: SpaceId, sub: u32, once: bool) -> bool {
+        let refused = self.refused.lock().expect("refused subscriptions");
+        refused.get(&sub).is_some_and(|at| once || *at != space)
+    }
+
+    pub(super) fn forget_refused(&self, space: SpaceId, sub: u32) {
+        let mut refused = self.refused.lock().expect("refused subscriptions");
+        if refused.get(&sub) == Some(&space) {
+            refused.remove(&sub);
+        }
     }
 
     /// The space whose writer serves `request`: the one it creates, or the
@@ -287,6 +353,7 @@ impl Peer {
                 capacity: Arc::new(Semaphore::new(Limits::default().max_outbound_bytes)),
                 closed: CancellationToken::new(),
                 subs: Mutex::default(),
+                refused: Mutex::default(),
                 rooms: Mutex::default(),
                 refusals_logged: Default::default(),
             }),
@@ -516,7 +583,8 @@ impl Peer {
         let Some((name, _)) = SPACE_VERBS.iter().find(|(_, v)| *v == verb) else {
             return false;
         };
-        self.verified.permits(views::LINEAGE.0, name)
+        self.verified
+            .permits_role(views::LINEAGE.0, name, views::required_role(verb))
             && (self.verified.owner_metadata() || matches!(verb, SpaceVerbId::Leave))
             && !(self.session.acts_for && needs_person(verb))
     }
@@ -1483,7 +1551,7 @@ enum HeldRetry {
     Waits(u64),
 }
 
-pub(super) fn retryable_wake(error: &(dyn std::error::Error + 'static)) -> bool {
+pub(crate) fn retryable_wake(error: &(dyn std::error::Error + 'static)) -> bool {
     use commonfabric_core_store::binding::Error;
     use rusqlite::ErrorCode::{DatabaseBusy, DatabaseLocked};
     let sqlite = match error.downcast_ref::<Error>() {
@@ -1987,6 +2055,7 @@ type AuthorityUse<'a> = std::sync::RwLockReadGuard<'a, u64>;
 
 fn undo_subscribe(slot: &mut SpaceSlot, peer: &Peer, id: SpaceId, sub_id: u32) -> HostResult<()> {
     // Once the route is gone, a queued unsubscribe cannot reach this space.
+    peer.forget_refused(id, sub_id);
     peer.ids.lock().unwrap().end(id, sub_id);
     let Some(live) = slot.live.as_mut() else {
         return Ok(());
@@ -4970,6 +5039,31 @@ impl Shared {
         }
     }
 
+    /// A subscription at capacity can take the place of a refused page in
+    /// another space. Never wait for that space while holding this turn.
+    pub(super) fn make_room_elsewhere(&self, peer: &Peer, id: SpaceId, number: u32) -> bool {
+        let Some((sub, space)) = peer.gives_way(number) else {
+            return true;
+        };
+        if space == id {
+            return true;
+        }
+        match self.available(space) {
+            Ok(mut turn) => {
+                if let Some(loaded) = &mut turn.slot.live
+                    && let Some(engine) = &mut loaded.engine
+                {
+                    engine.forget_refused_page(peer, sub);
+                }
+            }
+            Err(super::create::Unavailable::Refused(GateRefusal::GateClosed { current: None }))
+                if self.has_departed(space) => {}
+            Err(_) => return false,
+        }
+        peer.forget_refused(space, sub);
+        true
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn serve_with_permit<'a>(
         &'a self,
@@ -4991,24 +5085,15 @@ impl Shared {
         let actor = peer.session.principal;
         let id = live.core.space_id();
 
+        if let Request::View(ClientMessage::Subscribe(m), options) = &request
+            && peer.reserved_for_retry(id, m.sub_id, options.once)
+        {
+            peer.refuse(&request);
+            return Ok(());
+        }
+
         let branch = extensions.branch;
-        // A session whose bound hides the space still has the person's own
-        // requests there. Their view and verbs belong to the space itself.
-        let of_requests = branch.is_none()
-            && match &request {
-                Request::Describe(m) => m.instance == live.instance,
-                Request::Resolve(_, Some(address)) => {
-                    address.entity() == Some(&commonfabric_core_address::Entity::SpaceInstance)
-                        && address.tokens().len() <= 1
-                }
-                Request::View(ClientMessage::Subscribe(m), _) => {
-                    m.instance == live.instance
-                        && m.view == commonfabric_core_exec::space_instance::requests::VIEW.0
-                }
-                _ => false,
-            };
         let membership = match &request {
-            _ if of_requests => peer.read_access(live).or(peer.access(live)),
             Request::Describe(_)
             | Request::Resolve(..)
             | Request::View(
@@ -5024,7 +5109,8 @@ impl Shared {
             }
             _ => peer.access(live),
         };
-        let invitation = matches!(&request,Request::View(ClientMessage::Subscribe(m),o) if m.instance == live.instance && m.view==5 && o.once)
+        let preview = matches!(&request,Request::View(ClientMessage::Subscribe(m),o) if m.instance == live.instance && m.view==5 && o.once);
+        let invitation = preview
             || matches!(&request,Request::View(ClientMessage::Event(m),_) if m.instance == live.instance && m.handler==SpaceVerbId::Redeem as u32);
         let publication = branch.is_none()
             && peer.verified.covers(&id)
@@ -5047,7 +5133,10 @@ impl Shared {
         if peer.registry.principal(&peer.token).is_none()
             || membership.is_none() && !invitation && !publication
             || invitation
-                && (branch.is_some() || peer.session.acts_for || !peer.verified.owner_metadata())
+                && (branch.is_some()
+                    || !peer.verified.covers(&id)
+                    || preview && peer.session.acts_for
+                    || !peer.verified.owner_metadata())
             || branch.is_some_and(|id| live.branch(peer, id).is_none())
         {
             peer.refuse(&request);
@@ -5447,54 +5536,13 @@ impl Shared {
             {
                 super::review::issue(&mut live.core, peer.session, m)?
             }
-            Request::Source(commonfabric_core_abi::source::SourceMessage::FetchSource {
-                request_id,
-                plan_hash,
-                ..
-            }) if !access.is_owner() && access.can_read() => {
-                let hash = commonfabric_core_ir::plan::PlanHash(*plan_hash);
-                if !super::plan_files::may_fetch_source(live, peer, hash) {
-                    peer.refuse(&request);
-                    return Ok(());
-                }
-                return slot.update(|mut live| {
-                    use crate::source::{
-                        SaveError,
-                        wire::{Fetched, fetched},
-                    };
-                    use commonfabric_core_abi::source::{SourceMessage, SourceResult};
-                    let store = live.core.into_store()?;
-                    let result = match Fetched::read(
-                        &store,
-                        commonfabric_core_ir::plan::PlanHash(*plan_hash),
-                    )
-                    .and_then(fetched)
-                    {
-                        Ok(found) => found,
-                        Err(SaveError::NoSource) => SourceResult::NoSource,
-                        Err(_) => SourceResult::Refused,
-                    };
-                    live.core = commonfabric_core_exec::space_instance::SpaceInstance::open(
-                        store,
-                        self.policy.sender_role,
-                    )?;
-                    self.policy.configure(&mut live.core);
-                    if let Some(bytes) = (SourceMessage::SourceReply {
-                        seq: 1,
-                        request_id: *request_id,
-                        plan_hash: *plan_hash,
-                        result,
-                    })
-                    .encode()
-                    {
-                        peer.send(bytes);
-                    } else {
-                        peer.refuse(&request);
-                    }
-                    Ok(live)
-                });
-            }
-            Request::Source(m) if access.is_owner() => {
+            Request::Source(m)
+                if access.is_owner()
+                    || matches!(
+                        m,
+                        commonfabric_core_abi::source::SourceMessage::FetchSource { .. }
+                    ) =>
+            {
                 let (reply, changed) = live.source_request(peer, m, &extensions, compiled)?;
                 if changed && let Err(refusal) = self.finish_administrative(slot, peer, permit)? {
                     return peer.refuse_permit(&request, refusal);
@@ -5701,6 +5749,11 @@ impl Shared {
                             0
                         },
                     )?;
+                    if !options.once && !self.make_room_elsewhere(peer, id, m.sub_id) {
+                        live.application.forget_reads();
+                        peer.busy(&request);
+                        return Ok(());
+                    }
                     {
                         let mut ids = peer.ids.lock().unwrap();
                         if options.once {
@@ -5721,6 +5774,19 @@ impl Shared {
                         }
                     }
                     if !options.once {
+                        if let Some((old, space)) = peer.gives_way(m.sub_id)
+                            && space == id
+                        {
+                            if let Some(engine) = &mut live.engine {
+                                engine.forget_refused_page(peer, old);
+                            }
+                            peer.forget_refused(id, old);
+                        }
+                        // A save can move a page from the engine to the directory.
+                        if let Some(engine) = &mut live.engine {
+                            engine.forget_refused_page(peer, m.sub_id);
+                        }
+                        peer.forget_refused(id, m.sub_id);
                         peer.subs
                             .lock()
                             .expect("session subscriptions")
@@ -7553,6 +7619,87 @@ pub(super) mod tests {
         Ok(())
     }
 
+    /// The session knows the space of each refused view that an engine keeps,
+    /// so that the engine can forget it when the session ends.
+    #[test]
+    fn an_engine_keeps_no_refused_view_that_its_session_does_not_know() {
+        let mut session = BTreeMap::new();
+        let mut engines = BTreeMap::<SpaceId, Vec<u32>>::new();
+        let mut refuse = |space: u8, sub| {
+            let space = [space; 32];
+            let kept = engines.entry(space).or_default();
+            kept.push(sub);
+            let extra = remember_refused(&mut session, 3, space, sub, kept);
+            kept.retain(|sub| Some(*sub) != extra);
+            let kept = engines.iter().flat_map(|(space, subs)| {
+                let space = *space;
+                subs.iter().map(move |sub| (*sub, space))
+            });
+            assert_eq!(kept.collect::<BTreeMap<_, _>>(), session);
+            extra
+        };
+        assert_eq!(refuse(1, 1), None);
+        assert_eq!(refuse(2, 2), None);
+        assert_eq!(refuse(1, 3), None);
+        // A view of the same space gives way, and not the one with number 1.
+        assert_eq!(refuse(2, 4), Some(2));
+        assert_eq!(refuse(1, 5), Some(1));
+        assert_eq!(refuse(3, 6), Some(6));
+
+        // The engine of the first space has dropped number 3 on its own.
+        let extra = remember_refused(&mut session, 3, [1; 32], 7, &[5, 7]);
+        assert_eq!((extra, session.contains_key(&3)), (None, false));
+    }
+
+    /// An open view and a refused page in different spaces fill both
+    /// places. A retry can use its own place, and a new view takes one.
+    #[test]
+    fn a_refused_page_counts_the_open_views_in_other_spaces() -> HostResult<()> {
+        let host = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
+        let (_lease, mut peer, _output) = connect(&host);
+        Arc::get_mut(&mut peer)
+            .unwrap()
+            .limits
+            .max_subscriptions_per_session = 2;
+        peer.subs.lock().unwrap().insert(1, vec![1; 32]);
+        assert_eq!(peer.refused_at([2; 32], 2, &[2], 1), None);
+        assert_eq!(peer.gives_way(1), None);
+        assert_eq!(peer.gives_way(2), None);
+        assert!(peer.reserved_for_retry([1; 32], 2, false));
+        assert!(!peer.reserved_for_retry([2; 32], 2, false));
+        assert_eq!(peer.gives_way(3), Some((2, [2; 32])));
+        assert_eq!(peer.refused_at([3; 32], 3, &[3], 1), Some(3));
+        peer.forget_refused([2; 32], 2);
+        assert_eq!(peer.gives_way(3), None);
+        Ok(())
+    }
+
+    /// After the engine closes, the directory gets the unsubscribe even
+    /// for a page that the engine refused before it sent its first rows.
+    #[test]
+    fn a_refused_page_gives_up_its_number_when_the_directory_unsubscribes() -> HostResult<()> {
+        let host = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
+        let (_lease, peer, _output) = connect(&host);
+        let root = tempfile::tempdir()?;
+        let directory = super::super::Directory::open(
+            root.path(),
+            super::super::CreationPolicy {
+                default: Some(2),
+                ..Default::default()
+            },
+        )?;
+        let (first, _) = create_space(&directory, &peer)?;
+        let (second, _) = create_seeded(&directory, &peer, 4)?;
+        let mut turn = directory.shared.available(first).unwrap();
+        assert_eq!(peer.refused_at(first, 1, &[1], 0), None);
+        assert!(peer.reserved_for_retry(second, 1, false));
+        undo_subscribe(&mut turn.slot, &peer, first, 1)?;
+        assert!(!peer.reserved_for_retry(second, 1, false));
+        assert_eq!(peer.refused_at(second, 1, &[1], 0), None);
+        assert!(peer.reserved_for_retry(first, 1, false));
+        Ok(())
+    }
+
     pub(in crate::directory) fn connect(
         host: &Deployment,
     ) -> (crate::lifecycle::Lease, Arc<Peer>, DeliveryQueue) {
@@ -7575,6 +7722,7 @@ pub(super) mod tests {
         let delegated = matches!(
             case,
             AuthorityCase::Delegate
+                | AuthorityCase::UnboundedDelegate
                 | AuthorityCase::DelegateWriter
                 | AuthorityCase::DelegateVerbs(_)
                 | AuthorityCase::Revoked
@@ -7610,7 +7758,9 @@ pub(super) mod tests {
                 Some(start + 60000),
             )
             .unwrap();
-            (vec![grant], Some(scope.encode().unwrap()))
+            let scope = (!matches!(case, AuthorityCase::UnboundedDelegate))
+                .then(|| scope.encode().unwrap());
+            (vec![grant], scope)
         } else if let AuthorityCase::Verb(lineage, verb) = case {
             let scope = Scope {
                 verbs: Covered::Only(vec![(lineage, verb.into())]),
@@ -14306,12 +14456,12 @@ export const Consumer = pattern((s: PatternState<ConsumerState>) => {
         )
     }
 
-    #[test]
-    fn directory_delivered_member_view_grants_fetch_source_while_subscribed() -> HostResult<()> {
+    #[tokio::test]
+    async fn a_reader_fetches_source_before_during_and_after_a_subscription() -> HostResult<()> {
         use commonfabric_core_abi::source::{SourceMessage, SourceResult};
         let host = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
         let (_owner, owner, _) = connect(&host);
-        let (_lease, mut reader, mut output) = connect_as(&host, AuthorityCase::Direct, 4);
+        let (_lease, mut reader, mut output) = connect_as(&host, AuthorityCase::Direct, 5);
         Arc::get_mut(&mut reader).unwrap().engine = true;
         let root = tempfile::tempdir()?;
         let directory = super::super::Directory::open(
@@ -14330,33 +14480,60 @@ export const Consumer = pattern((s: PatternState<ConsumerState>) => {
         let (instance, _, _, hash) = install_setter(live, &owner, DIRECTORY_MEMBER_VIEW)?;
         let plan = live.instance_plan(&reader, instance, None).unwrap();
         let view = crate::http::root_view(&plan.plan).unwrap().0;
-        let fetch = |turn: &mut Turn,
-                     output: &mut DeliveryQueue,
-                     request_id: u32|
-         -> HostResult<SourceResult> {
+        let request = |turn: &mut Turn,
+                       peer: &Arc<Peer>,
+                       output: &mut DeliveryQueue,
+                       request_id,
+                       plan_hash|
+         -> HostResult<Vec<u8>> {
             shared.serve(
                 &mut turn.slot,
-                &reader,
+                peer,
                 Request::Source(SourceMessage::FetchSource {
                     request_id,
                     space: id.to_vec(),
-                    plan_hash: hash,
+                    plan_hash,
                 }),
                 Default::default(),
                 Default::default(),
                 Default::default(),
                 &mut false,
             )?;
-            let packet = output.try_recv()?;
-            let reply = SourceMessage::decode(&packet.0).ok_or("Expected source reply")?;
-            let SourceMessage::SourceReply { result, .. } = reply else {
-                panic!("unexpected source message: {reply:?}");
-            };
-            Ok(result)
+            Ok(output.try_recv()?.0)
         };
+        for (case, principal) in [
+            (AuthorityCase::UnboundedDelegate, 5),
+            (AuthorityCase::UnboundedDelegate, 2),
+            (AuthorityCase::Bound(&[2]), 2),
+            (AuthorityCase::Direct, 6),
+        ] {
+            let (_lease, peer, mut denied) = connect_as(&host, case, principal);
+            for plan_hash in [hash, [0; 32]] {
+                assert_eq!(
+                    request(&mut turn, &peer, &mut denied, 8, plan_hash)?,
+                    SourceMessage::SourceReply {
+                        seq: 1,
+                        request_id: 8,
+                        plan_hash,
+                        result: SourceResult::Refused,
+                    }
+                    .encode()
+                    .unwrap()
+                );
+            }
+        }
+        let fetch =
+            |turn: &mut Turn, output: &mut DeliveryQueue, request_id| -> HostResult<SourceResult> {
+                let bytes = request(turn, &reader, output, request_id, hash)?;
+                let reply = SourceMessage::decode(&bytes).ok_or("Expected source reply")?;
+                let SourceMessage::SourceReply { result, .. } = reply else {
+                    panic!("unexpected source message: {reply:?}");
+                };
+                Ok(result)
+            };
         assert!(matches!(
             fetch(&mut turn, &mut output, 1)?,
-            SourceResult::Refused
+            SourceResult::Found { .. }
         ));
         subscribe_preview(shared, &mut turn, &reader, &mut output, instance, view, 1)?;
         assert!(matches!(
@@ -14377,7 +14554,7 @@ export const Consumer = pattern((s: PatternState<ConsumerState>) => {
         )?;
         assert!(matches!(
             fetch(&mut turn, &mut output, 3)?,
-            SourceResult::Refused
+            SourceResult::Found { .. }
         ));
         Ok(())
     }
@@ -15002,11 +15179,12 @@ export const Page = pattern((s: PatternState<PageState>) => ({
         let directory = super::super::Directory::open(
             root.path(),
             super::super::CreationPolicy {
-                default: Some(1),
+                default: Some(2),
                 ..Default::default()
             },
         )?;
         let (id, _) = create_space(&directory, &peer)?;
+        let (other, _) = create_seeded(&directory, &peer, 4)?;
         let shared = &directory.shared;
         let mut turn = shared.available(id).unwrap();
         turn.slot.wake(shared, id)?;
@@ -15014,14 +15192,20 @@ export const Page = pattern((s: PatternState<PageState>) => ({
         let (instance, ..) = install_setter(live, &peer, MOUNTED_EDITOR)?;
         let plan = live.instance_plan(&peer, instance, None).unwrap();
         let view = plan.plan.interface.text_editors.keys().next().unwrap().0;
-        for sub_id in 1..=4 {
-            let oversized = sub_id % 2 == 0;
+        // A failed request takes no place from a page waiting for a retry.
+        assert_eq!(peer.refused_at(other, 8, &[8], 0), None);
+        assert_eq!(peer.refused_at(id, 9, &[9], 0), None);
+        for sub_id in [1, 2, 9, 3] {
+            let once = sub_id == 9;
+            let oversized = sub_id == 2;
+            // A valid page must also wait if the other space is busy.
+            let _busy = (sub_id == 3).then(|| shared.available(other).unwrap());
             let request = ClientMessage::Subscribe(SubscribeMessage {
                 sub_id,
                 request_id: sub_id,
                 space: id.to_vec(),
                 instance: instance.to_vec(),
-                view: if oversized { view } else { u32::MAX },
+                view: if sub_id == 1 { u32::MAX } else { view },
                 parameters: vec![],
                 window: ViewWindow {
                     cursor: vec![],
@@ -15039,7 +15223,13 @@ export const Page = pattern((s: PatternState<PageState>) => ({
             shared.serve(
                 &mut turn.slot,
                 &peer,
-                Request::View(request, Default::default()),
+                Request::View(
+                    request,
+                    crate::protocol::ReadOptions {
+                        once,
+                        ..Default::default()
+                    },
+                ),
                 Default::default(),
                 Default::default(),
                 Default::default(),
@@ -15049,10 +15239,16 @@ export const Page = pattern((s: PatternState<PageState>) => ({
             else {
                 panic!()
             };
-            assert_eq!(matches!(refusal.reason, Refusal::Busy { .. }), oversized);
+            assert_eq!(
+                matches!(refusal.reason, Refusal::Busy { .. }),
+                oversized || sub_id == 3
+            );
+            assert_eq!(peer.gives_way(5), Some((8, other)));
             assert!(peer.subs.lock().unwrap().is_empty());
         }
-        subscribe_preview(shared, &mut turn, &peer, &mut output, instance, view, 5)
+        subscribe_preview(shared, &mut turn, &peer, &mut output, instance, view, 5)?;
+        assert_eq!(peer.gives_way(6), Some((9, id)));
+        Ok(())
     }
 
     fn check_editor_stream(source: &str) -> HostResult<()> {
@@ -15796,7 +15992,7 @@ export default pattern((s: PatternState<State>)=>({save:save(s),note:s.title + S
         role: Role,
     ) -> HostResult<()> {
         use commonfabric_core_exec::space_instance::{
-            Review, ReviewEvidence, ReviewSurface, SpaceVerb, Subject, space_review_signing_bytes,
+            Review, ReviewSurface, SignedReview, SpaceVerb, Subject, space_review_signing_bytes,
         };
         let verb = SpaceVerb::Grant(Subject::Principal(recipient.session.principal), role);
         let space_id = live.core.space_id();
@@ -15822,7 +16018,7 @@ export default pattern((s: PatternState<State>)=>({save:save(s),note:s.title + S
             surface: ReviewSurface::Terminal,
         };
         let signer = SigningKey::from_seed(&[seed; 32]);
-        let proof = ReviewEvidence {
+        let proof = SignedReview {
             review,
             key: signer.public_key().to_vec(),
             signature: signer
@@ -17152,8 +17348,8 @@ export default pattern((s: PatternState<State>) => {{
         let directory = super::super::Directory::open(root.path(), policy)?;
         let (id, _) = create_space(&directory, &writer)?;
         let shared = &directory.shared;
-        assert!(shared.may_download(shared.turn(id).await?, &writer));
-        assert!(shared.may_download(shared.turn(id).await?, &agent));
+        assert!(shared.may_download(shared.turn(id).await?, &writer)?);
+        assert!(shared.may_download(shared.turn(id).await?, &agent)?);
         let stored = shared.upload(
             shared.turn(id).await?,
             &agent,
@@ -25701,6 +25897,7 @@ export const Tasks=pattern((s:PatternState<State>)=>{
         /// The same with a limit that names nobody.
         ReadsPublicFor(u8, SpaceId),
         Delegate,
+        UnboundedDelegate,
         DelegateWriter,
         /// A session that covers one verb.
         Verb([u8; 32], &'static str),

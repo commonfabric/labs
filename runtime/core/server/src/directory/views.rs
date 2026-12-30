@@ -188,7 +188,7 @@ fn export(id: u32, name: &str, kind: ExportKind) -> Export {
             "unname" => "Release a name.",
             "invite" => "Issue the reviewed invitation.",
             "redeem" => "Join using an invitation.",
-            "recover" => "Restore retained state after review.",
+            "recover" => "Restore retained state to this point.",
             "undo" => "Reverse the changes still owned by an event.",
             "merge" => "Replay the branch inputs in order.",
             _ => return export,
@@ -368,17 +368,16 @@ pub(super) fn describe(request_id: u32, role: Role, peer: &super::Peer, live: &L
         e.rows = Some(fields(cols));
         exports.push(e);
     }
-    if direct && role.can_read() && peer.verified.admits_label(&members_label(live)) {
-        let (id, name) = RUNTIME_UPDATE_STATEMENTS;
-        let mut view = export(id, name, ExportKind::View);
-        view.rows = Some(fields(
-            columns(id).expect("runtime update statement columns"),
-        ));
-        exports.push(view);
-    }
-    if peer.access(live).is_some_and(Role::can_read) {
-        // Everybody has their own requests here, and only those. Each value of a
-        // request has its own label, so a session with any limit has the view.
+    if direct && role.can_read() {
+        if peer.verified.admits_label(&members_label(live)) {
+            let (id, name) = RUNTIME_UPDATE_STATEMENTS;
+            let mut view = export(id, name, ExportKind::View);
+            view.rows = Some(fields(
+                columns(id).expect("runtime update statement columns"),
+            ));
+            exports.push(view);
+        }
+        // Everybody has their own requests here, and only those.
         let (id, name, cols) = requests::VIEW;
         let mut view = export(id, name, ExportKind::View);
         view.rows = Some(fields(cols));
@@ -1279,8 +1278,6 @@ impl Demand {
         let actor = peer.session.principal;
         let access = if self.row.is_some() {
             peer.read_access(live)
-        } else if self.view == requests::VIEW.0 {
-            peer.access(live)
         } else {
             peer.direct_read(live)
         };

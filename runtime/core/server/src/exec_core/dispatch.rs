@@ -14,8 +14,8 @@ use commonfabric_core_exec::{
 use commonfabric_core_ir::collaborative::{
     Change as Replacement, Edit as Mapping, Error as Invalid,
 };
-use commonfabric_core_kernel::LabelDictionary;
-use std::collections::VecDeque;
+use commonfabric_core_kernel::{LabelDictionary, TimedLabel};
+use std::{cell::RefCell, collections::VecDeque};
 
 pub(super) struct Edit<'a> {
     pub input: InputId,
@@ -104,6 +104,19 @@ pub(super) struct Edits {
     requests: bool,
     text: Vec<Staged>,
 }
+
+/// Labels of an event's writes that the space does not store yet and may add.
+/// The batch adds them and runs the event again.
+#[derive(Debug)]
+pub(super) struct NewClasses(pub Vec<FactoredLabel>);
+
+impl std::fmt::Display for NewClasses {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("New label classes")
+    }
+}
+
+impl std::error::Error for NewClasses {}
 
 impl Edits {
     /// Stages a defaulted singleton on its first edit. The history writer
@@ -244,6 +257,23 @@ impl Edits {
         let partition = partition(actor.principal);
         let dictionary = &projection.dictionary;
         let world = &projection.world;
+        // A row that refers to a new class is never committed, so any number
+        // stands for it until the loop has found the others.
+        let new = RefCell::new(Vec::<FactoredLabel>::new());
+        let incomplete = std::cell::Cell::new(false);
+        let find = |shape: &FactoredLabel| {
+            labels.find_class(shape).or_else(|| {
+                let mut new = new.borrow_mut();
+                if !new.contains(shape) {
+                    new.push(shape.clone());
+                }
+                incomplete.set(true);
+                Some(0)
+            })
+        };
+        let resolve = |label: &TimedLabel| -> HostResult<u32> {
+            find(dictionary.resolve(label)?).ok_or_else(|| "Uninstalled write class".into())
+        };
         let mut initial = BTreeMap::new();
         let mut edits = BTreeSet::new();
         for entry in &self.text {
@@ -323,11 +353,7 @@ impl Edits {
             {
                 row.issuer = Some(actor.principal.0);
             }
-            let resolve = |l: &commonfabric_core_kernel::TimedLabel| -> HostResult<u32> {
-                labels
-                    .find_class(dictionary.resolve(l)?)
-                    .ok_or_else(|| "Uninstalled write class".into())
-            };
+            incomplete.set(false);
             row.labels.existence = resolve(&data.existence)?;
             row.occurrence = world
                 .row_order
@@ -453,7 +479,10 @@ impl Edits {
                         || state.external(r, field)
                 });
             }
-            index_classes(&mut row, &plan.relations[&r], labels)?;
+            // The label of an index follows from the classes of the fields.
+            if !incomplete.get() {
+                index_classes(&mut row, def, labels, find)?;
+            }
             result.upserts.push((k, row));
         }
         for entry in self.text {
@@ -471,17 +500,14 @@ impl Edits {
                 result,
                 &entry,
                 |address| Ok(collaborative::field(plan, address)),
-                |label| {
-                    dictionary
-                        .resolve(label)
-                        .ok()
-                        .and_then(|shape| labels.find_class(shape))
-                        .ok_or(binding::Error::Format("Missing text class"))
-                },
+                |label| resolve(label).map_err(|_| binding::Error::Format("Missing text class")),
             )?;
             projection.history.stage(plan, entry);
         }
-        Ok(())
+        match new.into_inner() {
+            new if new.is_empty() => Ok(()),
+            new => Err(NewClasses(new).into()),
+        }
     }
 }
 
@@ -734,11 +760,16 @@ impl Transaction<'_, '_> {
             participants.insert(destination, target);
             pending.extend(sends(destination, next));
         }
-        for ((_, hash), participant) in participants {
+        let mut new = Vec::new();
+        for ((_, hash), Participant { projection, edits }) in participants {
             let plan = host.assets.entries[&hash].installed.verified();
-            participant
-                .edits
-                .persist(self, plan.executable(), &participant.projection, result)?;
+            match edits.persist(self, plan.executable(), &projection, result) {
+                Ok(()) => {}
+                Err(error) => new.extend(error.downcast::<NewClasses>()?.0),
+            }
+        }
+        if !new.is_empty() {
+            return Err(NewClasses(new).into());
         }
         Ok(None)
     }

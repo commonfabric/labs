@@ -1,6 +1,7 @@
 /** Selects the signed row transport and binds reconnects to one principal. */
 
 import { parseAddressLenient } from "@commonfabric/client/address";
+import type { EndSession } from "@commonfabric/client/protocol";
 import {
   authenticateSocket,
   bindBootstrapKey,
@@ -67,6 +68,29 @@ export interface MountDelegation {
   spaces: string[];
 }
 
+/**
+ * Returns the failure of operations after the server ended or refused the
+ * session. Only `EAGAIN` lets the mount connect again by itself, so a reason
+ * that is not listed here stops it (CONN-27).
+ */
+function endError(end: EndSession) {
+  const reason = [
+    end.reason,
+    ...(end.kind === "refused" ? end.features : []),
+  ].join(" ");
+  switch (end.reason) {
+    case "restart":
+    case "expired":
+    case "unavailable":
+      return new MountError("EAGAIN", undefined, reason);
+    case "authority":
+    case "authentication":
+      return new MountError("EACCES", undefined, reason);
+    default:
+      return new MountError("EIO", undefined, reason);
+  }
+}
+
 /** Opens a row-only session. A refused read ceiling is never retried without it. */
 export async function openRowPeer(
   base: string,
@@ -96,10 +120,18 @@ export async function openRowPeer(
       : { ...fullScope, reads, further: false },
   );
   const socket = await sessionSocket(base, identity);
+  let ended: MountError | undefined;
+  let lost: ((error?: MountError) => void) | undefined;
+  // The reason arrives while the socket is still open. Passing it on at once
+  // keeps a send on the closing socket from reporting a lost connection.
+  const onEnd = (message: EndSession) => {
+    ended = endError(message);
+    lost?.(ended);
+  };
   try {
     const welcome = await authenticateSocket(
       socket,
-      { key, identity, scope, chain },
+      { key, identity, scope, chain, onEnd },
     );
     let bootstrap: RowPeer["bootstrap"];
     if (!delegation) {
@@ -132,11 +164,12 @@ export async function openRowPeer(
       bootstrap,
       sign: (request, signal) =>
         signSocketInvocation(socket, request, false, signal),
-      listen(deliver, lost, consumed) {
+      listen(deliver, close, consumed) {
+        lost = close;
         if (consumed) onSigningLookup(socket, consumed);
         socket.onmessage = ({ data }) => deliver(new Uint8Array(data));
-        socket.onclose = lost;
-        if (socket.readyState !== WebSocket.OPEN) lost();
+        socket.onclose = () => close(ended);
+        if (socket.readyState !== WebSocket.OPEN) close(ended);
       },
       send(bytes) {
         if (socket.readyState !== WebSocket.OPEN) {
@@ -150,7 +183,7 @@ export async function openRowPeer(
     };
   } catch (error) {
     socket.close();
-    throw error;
+    throw ended ?? error;
   }
 }
 

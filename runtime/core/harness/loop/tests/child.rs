@@ -326,7 +326,6 @@ async fn t_agent_10_a_child_whose_prompts_label_is_above_its_ceiling_is_not_star
         Ok(outcome("alice's notes", Some(secret("alice"))))
     }));
     let world = world(parent, helper(&["peek"]), tools);
-    world.script.support.lock().unwrap().service = secret("alice");
     world.script.push([
         calls(&[("read", json!({}))]),
         delegate("summarize alice's notes"),
@@ -649,7 +648,6 @@ async fn t_agent_10_a_child_is_refused_the_handle_above_its_ceiling_and_holds_th
         Ok(found)
     }));
     let world = world(parent, helper(&["peek"]), tools);
-    world.script.support.lock().unwrap().service = secret("alice");
     world.script.push([calls(&[("find", json!({}))])]);
     let session = world.open("one").await;
     world.script.push([says("found")]);
@@ -796,7 +794,6 @@ async fn t_agent_10_after_a_child_ends_its_parents_conversation_label_is_at_leas
             Ok(outcome("what bob may read", Some(secret("bob"))))
         });
         let world = world(parent, helper, tools);
-        world.script.support.lock().unwrap().service = secret("bob");
         world.script.push([delegate("count the files")]);
         world.script.push(replies);
         world.script.push([says("done")]);
@@ -1444,7 +1441,7 @@ async fn run_13_a_restore_is_given_a_child_profile_that_holds_a_secret() {
             secret: SecretValue {
                 value: value.into(),
             },
-            spaces: Vec::new(),
+            recipient: harness_records::Recipient::Deployment,
             caller: None,
         });
         sent
@@ -1547,7 +1544,6 @@ async fn a_childs_own_prompt_limits_its_parents_next_write() {
                 integrity: vec![],
             },
         );
-        world.script.support.lock().unwrap().service = secret("ada");
         world.script.push([
             delegate("summarize"),
             says("private"),

@@ -150,7 +150,7 @@ impl World {
             };
             profile["providers"] = json!([{
                 "name": "bakery",
-                "source": { "tool_endpoint": {
+                "source": { "tool_endpoint": { "recipient":"deployment",
                     "connect": { "loopback": address.to_string() },
                     "secret": { "value": bakery().secret },
                 } },

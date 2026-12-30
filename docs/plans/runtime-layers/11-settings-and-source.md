@@ -45,13 +45,12 @@ last two keys, to `true`.
 statement about one plan holds for the next. Production makes none. Following a
 release writes a row into `release_succession`, which only tests read.
 
-**Source.** A person who is not an owner gets source and guest files only for a
-plan that their open page has loaded (`Shared::plan_file` in
-`server/src/files/access.rs`, `FetchSource` in `directory/routing.rs`), so not
-with `cf`. An owner gets any pattern of the space, unless the session states a
-limit on what it reads (`Live::source_request` in `directory/source.rs`). A
-member's agent gets none. A stored revision has no label, so a session with such
-a limit may not save either (`Peer::permits_save`, `save_recorded`).
+**Source.** `SpaceInstance::readable_revision` selects the revision for a
+source request, guest file or field name in a receipt. A reader or writer in
+their own unrestricted session can read the source of a pattern with a visible
+instance. An owner can also read an unused pattern. Revisions have no recorded
+label, so a session with a read bound can neither read nor save source
+(`Live::source_revision`, `Peer::permits_save`, `save_recorded`).
 
 **Recovery.** Undo and recovery preserve the evidence of values from the
 space's own history. A field added later gets its original default without
@@ -188,17 +187,14 @@ pub fn readable_revision(&self, viewer: &Clearance, plan: PlanHash)
    declared control works on a server without settings; changed values, another
    person's press and a control of another plan are refused. _A person notices:_
    nothing. +200 −900.
-7. **One function decides who reads source.** It carries out items 1 and 2 of
-   the [Target](#target), which holds the rulings of 2026-12-22. It adds
-   `readable_revision`, with every revision `Unknown`: the answers stay as
-   today, except that a visible instance of the pattern replaces "the page has
-   loaded the plan". Remove both arms in `routing.rs`, `current_delivery` and
-   `can_read_lineage_source` as checks. _Tests:_ `server/tests/source.rs`,
-   `files.rs`, `cf/tests`: a reader with `cf` reads source, lock and debug
-   section of a pattern in use; an unused pattern only an owner; a stranger, a
-   removed member, a member's agent and a session with a limit get the bytes of
-   an unknown hash. _A person notices:_ `cf` and "New room" work for a member.
-   +250 −250.
+7. **One function decides who reads source.** `readable_revision` treats
+   every revision as `Unknown`. A visible instance lets a member fetch the
+   source independently of any subscription. _Tests:_ `server/tests/source.rs`,
+   `plan_files.rs`, `cf/tests`. A reader with `cf` reads source, lock and debug
+   section of a pattern in use. Only an owner reads an unused pattern. A
+   stranger, a removed member, a member's agent and a session with a read
+   bound get the bytes of an unknown hash. _A person notices:_ `cf` and
+   "New room" work for a member.
 8. **Revisions have a label.** Items 1 to 5 and 7 of the target, without the
    draft and the release: the class in the admin log, branch log and release
    material; the clause of item 3 in the kernel, and its lookup; the test of

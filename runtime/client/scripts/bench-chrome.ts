@@ -14,6 +14,7 @@ import { discussion, mentionTarget, switches } from "./bench-discussion.ts";
 import type { Demo } from "./bench-fixtures.ts";
 import { burst, tally } from "./bench-stress.ts";
 import type { Samples } from "./bench-stats.ts";
+import { saveSample } from "./bench-topics-save.ts";
 
 declare global {
   interface Document {
@@ -493,6 +494,7 @@ async function viewer(
           ],
         react: demo.handlers["fabrichat/rows.tsx#react"],
       };
+      expected.commentNext = expected.comment;
       handler = expected[key];
       if (!Number.isInteger(handler)) {
         throw new Error("Missing handler for " + key);
@@ -559,7 +561,7 @@ export async function browserSample(
       stage = key;
       const peerTab = key === "thread" ||
           (demo.name === "topics" &&
-            !["comment", "add", "reference"].includes(key))
+            !["comment", "commentNext", "add", "reference"].includes(key))
         ? undefined
         : bob;
       await page.evaluate(arm, { ...target, event });
@@ -800,12 +802,22 @@ export async function browserSample(
         const peer = bob.page;
         const from = first.numericId;
         await go(peer, read(first), () => link(peer, sidebar, from).click());
-        const comment = "Comment " + token;
-        await input(page, "Comment").fill(comment);
-        await measure("comment", {
-          selector: "article ol li:last-child p",
-          expected: comment,
-        }, () => button("Post Comment").click());
+        const comment = "Next comment " + token;
+        // The first save after a server starts also prepares the board for
+        // writing. The next one is what a save costs on a running server.
+        for (
+          const [key, text] of [
+            ["comment", "Comment " + token],
+            ["commentNext", comment],
+          ]
+        ) {
+          stage = key + " setup";
+          await input(page, "Comment").fill(text);
+          await measure(key, {
+            selector: "article ol li:last-child p",
+            expected: text,
+          }, () => button("Post Comment").click());
+        }
 
         stage = "mention setup";
         const { target, term, matches } = mentionTarget(demo.topics, first);
@@ -868,10 +880,18 @@ export async function browserSample(
   }
 }
 
+/** The server unloads a board that nobody has used for 30 seconds. */
+const QUIET_MS = 33_000;
+
 /**
  * Opens the Topics board in the web shell, as a person who has signed in on this
  * device. The first opening also fetches the pattern's code and starts the
- * server's work on the space. The second one finds both ready.
+ * server's work on the space. The second one finds both ready. The third one
+ * comes after nobody has used the board for `QUIET_MS`. Before that wait, the
+ * person saves two comments, and then a program without a page saves some. The
+ * first save after a server starts also prepares the board for writing, so only
+ * the person's second one is timed. The person then opens the largest topic in
+ * the list.
  */
 export async function shellSample(
   browser: Browser,
@@ -925,17 +945,75 @@ export async function shellSample(
       );
       return { ms, sentBytes: sent, payloadBytes: sent + incoming };
     };
-    return {
+    const samples: Samples = {
       [demo.key + ".shellFirst"]: await open(),
       [demo.key + ".shellOpen"]: await open(),
     };
+    stage = "a topic";
+    const list = page.locator("aside li button");
+    const numbers = (await list.allTextContents()).map((label) =>
+      Number(label.trim().match(/^#(\d+) /)?.[1])
+    );
+    const [largest] = switches(demo.topics, numbers);
+    const link = (number: number) =>
+      list.filter({ hasText: new RegExp("^#" + number + " ") });
+    const other = numbers.find((number) => number !== largest.numericId)!;
+    await page.evaluate(arm, {
+      selector: "article h2",
+      expected: "#" + other + " ",
+    });
+    await link(other).click();
+    await page.evaluate(() => document.rowBench.paint);
+    const act = async (
+      target: Parameters<typeof arm>[0],
+      step: () => Promise<void>,
+    ) => {
+      await page.evaluate(arm, { ...target, event: "click" });
+      const before = { sent, incoming };
+      await step();
+      const ms = await page.evaluate(async () =>
+        await document.rowBench.paint - document.rowBench.start
+      );
+      const sentBytes = sent - before.sent;
+      return {
+        ms,
+        sentBytes,
+        payloadBytes: sentBytes + incoming - before.incoming,
+      };
+    };
+    for (const text of ["First web comment", "Next web comment"]) {
+      stage = text;
+      await page.locator('cf-input[aria-label="Comment"] input').fill(text);
+      samples[demo.key + ".shellSave"] = await act(
+        { selector: "article ol li:last-child p", expected: text },
+        () =>
+          page.getByRole("button", { name: "Post Comment", exact: true })
+            .click(),
+      );
+    }
+    stage = "the largest topic";
+    samples[demo.key + ".shellSwitch"] = await act(
+      {
+        selector: "article h2",
+        expected: "#" + largest.numericId + " ",
+        article: discussion(largest),
+      },
+      () => link(largest.numericId).click(),
+    );
+    await page.goto("about:blank");
+    stage = "saves without a page";
+    Object.assign(samples, await saveSample(demo, url));
+    stage = "the board after a quiet time";
+    await new Promise((resolve) => setTimeout(resolve, QUIET_MS));
+    samples[demo.key + ".shellQuiet"] = await open();
+    return samples;
   };
   const deadline = setTimeout(
     () =>
       failed.reject(
-        new Error(`${demo.key}: the web shell did not show ${stage}`),
+        new Error(`${demo.key}: the web shell did not reach ${stage}`),
       ),
-    120_000,
+    120_000 + QUIET_MS,
   );
   try {
     return await Promise.race([visit(), failed.promise]);

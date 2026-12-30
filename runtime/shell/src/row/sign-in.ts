@@ -326,7 +326,7 @@ export async function openEnrolledConnection(
   candidate: DeviceIdentity,
   renewing: boolean,
   options: {
-    end?: (message: EndSession) => Promise<void>;
+    end?: (message: EndSession, socket: WebSocket) => Promise<void>;
     firstView?: string;
     connect?: typeof connectDevice;
     establish?: typeof registerHome;
@@ -341,7 +341,8 @@ export async function openEnrolledConnection(
         server,
         candidate,
         candidate.principal,
-        (message) => options.end?.(message) ?? Promise.resolve(),
+        (message, socket) =>
+          options.end?.(message, socket) ?? Promise.resolve(),
         options.firstView,
       ));
   const establishAndReconnect = async () => {
@@ -393,7 +394,7 @@ export async function openEnrolledConnection(
 /** How a page takes part in a sign-in. */
 interface SignInOptions {
   /** Handles the end of the session that the sign-in opens. */
-  end?: (message: EndSession) => Promise<void>;
+  end?: (message: EndSession, socket: WebSocket) => Promise<void>;
 
   /** Names the address that the session opens first. */
   firstView?: (device: DeviceIdentity) => string | undefined;
@@ -542,7 +543,7 @@ export function deviceLogin(
     async authenticate(
       server: Deployment,
       record: RecordStatement,
-      end: (message: EndSession) => Promise<void>,
+      end: (message: EndSession, socket: WebSocket) => Promise<void>,
       firstView?: (device: DeviceIdentity) => string | undefined,
     ) {
       if (server.now) now = server.now;

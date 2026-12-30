@@ -14,7 +14,6 @@ use crate::{
     describe::verb_role,
     directory::{
         CreationPolicy, SpaceId,
-        plan_files::may_fetch_source,
         routing::{NOBODY, Publication, RuleWriter},
         views::InstancePlan,
     },
@@ -1930,10 +1929,11 @@ impl Live {
                     std::collections::btree_map::Entry::Occupied(e) => e.into_mut(),
                     std::collections::btree_map::Entry::Vacant(e) => {
                         let hash = PlanHash(plan);
-                        let bytes = if may_fetch_source(self, peer, hash) {
-                            self.core.store().read(|s| s.source_lock(hash))?
-                        } else {
-                            None
+                        let bytes = match self.source_revision(peer, hash)? {
+                            Some(saved) if saved.bundle_id.is_some() => {
+                                self.core.instance_lock(saved.lineage, saved.plan_hash)?
+                            }
+                            _ => None,
                         };
                         e.insert(bytes.and_then(|bytes| {
                             PlanLock::parse(std::str::from_utf8(&bytes).ok()?).ok()
@@ -3581,6 +3581,9 @@ impl Execution<'_> {
             } else {
                 EventOrigin::Session
             };
+            // Replay restores the page from the branch's session captures.
+            // The same handler can also be called through its exported verb.
+            evaluator.from_view = installed.ui.is_some();
             delegate
         } else {
             None
@@ -4265,9 +4268,15 @@ impl Execution<'_> {
             if let Some(id) = classes.find_class(shape) {
                 return Ok(id);
             }
-            // Branches record rows without installing staged classes.
             if installed.branch.is_some() {
-                return Err(ReasonClass::Unsupported(Unsupported::Branch));
+                // SPEC-PENDING https://github.com/commonfabric/specs/pull/172
+                // A branch adds no class. If the space has none for a text with the
+                // mark that a person entered it, the branch stores the text
+                // without the mark, and an address in it does not open there.
+                return shape
+                    .without_direct_event()
+                    .and_then(|shape| classes.find_class(&shape))
+                    .ok_or(ReasonClass::Unsupported(Unsupported::Branch));
             }
             let mut staged = staged_labels.borrow_mut();
             let index = staged.iter().position(|v| v == shape).unwrap_or_else(|| {
@@ -6141,6 +6150,7 @@ fn a_delivery_that_is_replaced_before_the_commit_bounds_the_press() -> HostResul
                     snapshot_digest: [0; 32],
                     discloses_digest: [0; 32],
                     inputs_digest: [0; 32],
+                    acts: vec![],
                 })),
             })),
         }),

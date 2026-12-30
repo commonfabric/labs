@@ -2600,8 +2600,10 @@ is shown at its position. A list of texts counts as one value, so
 A list that the view makes does not have it, even if each text in it does. Where
 the input requires an author, the compiler refuses such a list. Show one pattern
 for each text instead: `{texts.map((text) => <Quote text={text} />)}`. Each one
-then decides about its own text. A text that the view computes, such as
-`text.trim()`, has no author, so nothing is shown for it.
+then decides about its own text. A slice of a text has no author, so nothing
+is shown for it. On a single text, `trim`, `trimStart` and `trimEnd` keep its
+author and the mark that a person entered it. Mapping `trim` over a list
+does not give the resulting list an author.
 
 For a list of stored rows, require the claim on a field of the `interface`, as
 in `interface Item { text: RequiresIntegrity<string, Reviewed> }`. If a text in
@@ -2773,11 +2775,19 @@ confirmed result separate.
   person typed opens for each person whom its limits name, except in the
   arguments and first rows of a [new
   instance](#create-an-instance-in-a-handler). It counts as typed if a handler
-  stores the text of an input unchanged, before any check, branch or loop, and
-  the pattern does not export that handler. Do not trim it first: the link
-  ignores spaces around the address. Any other URL is composed by code, and its
-  link does not open. That includes a trimmed one, a template, a literal that
-  code chooses, and one that comes from another server.
+  takes it from the event of a text control, as with `e.value`, and the text
+  keeps its entry mark on the way to the link. A check, a loop or a helper
+  that passes the text through keeps its mark. A choice between two typed
+  URLs keeps the chosen text's mark and adds the limits of what decided the
+  choice. `trim`, `trimStart` and `trimEnd` may remove whitespace and keep the
+  mark. A helper that slices the text or builds a new URL loses it. A draft
+  that waits in `PerSession` state until a button stores it does not count.
+  Let the control's own event, such as `oncf-submit`, store the address.
+  The control's event still counts when the pattern also exports the handler.
+  An address that another program passes through the exported verb does not
+  count. Any other URL is composed by code, and its link does not open. That
+  includes a slice, a template, a literal that code chooses, and one that comes
+  from another server.
 - To request navigation to a new row's address, end the handler with
   `return open(row)`. The result is `Opened<T>`. Only a confirmed gesture in
   the originating mounted view requests navigation. Other callers receive

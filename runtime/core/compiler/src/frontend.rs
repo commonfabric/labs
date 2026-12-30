@@ -968,6 +968,7 @@ pub(crate) fn analyze_with(
     let mut diagnostics = Vec::new();
     if stage != crate::Stage::Bind {
         let mut facts = crate::types::check(&sources, &linked, &mut analysis, budget)?;
+        diagnostics.append(&mut facts.notices);
         let mut files = BTreeSet::new();
         for declaration in facts.declarations.values() {
             let frame = declaration.frame(&request.modules)?;

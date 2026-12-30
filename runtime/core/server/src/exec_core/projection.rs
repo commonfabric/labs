@@ -684,11 +684,11 @@ impl Read<'_> {
             columns::Source::Store(self.store),
         );
         if demand.join_responses {
-            viewer.reader.answers = Some(AnswerReaders {
-                instance: self.policy.instance,
-                actor: self.actor.principal,
-                delegated: self.roots.reader(self.actor),
-            });
+            viewer.reader.answers = Some(AnswerReaders::for_page(
+                self.policy.instance,
+                self.actor,
+                self.roots,
+            ));
         }
         let mut projection = worlds.project_without(
             &demand.optional,
