@@ -4,14 +4,15 @@
 use super::{
     Peer, SpaceId,
     create::{CreationPolicy, Live, Shared, SpaceSlot},
+    routing::Publication,
 };
 use crate::session::DeliveryOrigin;
 use crate::{
     HostResult,
-    exec_core::{ExecSpaceCore, RetrySubscriptions, Worlds, embedded, install},
+    exec_core::{ExecSpaceCore, RetrySubscriptions, Worlds, answers::Kept, embedded, install},
     http::PlanAssets,
     plans::verified::SpacePlans,
-    protocol::{ClientMessage, ServerMessage, with_generation},
+    protocol::{ClientMessage, EventOutcome, Outcome, ServerMessage, call, with_generation},
     queue::{EventBatch, FrameDelivery, Limits, Paused, Queue, Running, SpaceConfig},
     session::{Outbound, Session},
 };
@@ -438,7 +439,7 @@ impl Engine {
         batch: u64,
         edits: Option<&super::application::Controls>,
         call: Option<u64>,
-        returned: Option<commonfabric_core_exec::client::SessionResult>,
+        returned: Option<Kept>,
         columns_changed: bool,
     ) {
         if let Some(client) = self.clients.get(&peer.id) {
@@ -1921,6 +1922,44 @@ impl Live {
         Ok(self)
     }
 
+    /// Sends the outcome of an event again, together with what the event left in
+    /// the tab of `peer`. Without a page that shows the instance it sends
+    /// nothing.
+    pub(super) fn answer_again(
+        mut self,
+        peer: &Peer,
+        kept: Kept,
+        receipt: call::Outcome,
+    ) -> HostResult<Self> {
+        let outcome = EventOutcome {
+            client_event_id: kept.result.event.clone(),
+            kind: Outcome::Receipt(Box::new(receipt)),
+        };
+        if self.return_again(peer, &kept) {
+            let publication = Publication::Session(kept.instance, DeliveryOrigin::Other);
+            self.release([(peer, outcome)], true, None, publication)?;
+            return Ok(self);
+        }
+        let Some(engine) = &mut self.engine else {
+            return Ok(self);
+        };
+        let Some(client) = engine.clients.get(&peer.id) else {
+            return Ok(self);
+        };
+        let session = client.session.acting.id;
+        if !engine.core.get_mut().return_again(session, kept) {
+            return Ok(self);
+        }
+        engine.paused().repeat(Some((session, outcome)));
+        engine.queue.source_changed(session);
+        let (store, resume) = self.core.pause_rows()?;
+        self.core = resume(Self::pump(&mut self.engine, store, self.generation)?)?;
+        if let Some(engine) = &mut self.engine {
+            engine.paused().repeat(None);
+        }
+        Ok(self)
+    }
+
     // A caller can lose read access through its own committed action.
     // Detach this space and include its subscription ends with the receipt.
     pub(super) fn withdraw_reader(
@@ -2293,6 +2332,7 @@ impl Engine {
         // Recovery also opens a new engine to replay admitted events.
         core.bind_effects(directory.effects.clone());
         core.bind_columns(directory.columns.clone());
+        core.bind_answers(directory.answers.clone());
         core.opening_actor(actor);
         core.bind_directory_instances(&space)?;
         store = space.into_store()?;
@@ -2986,7 +3026,7 @@ impl Peer {
         shared: &Arc<super::create::Shared>,
         state: &Arc<crate::http::HttpState>,
     ) {
-        self.closed.cancel();
+        self.end_calls();
         let id = self.id;
         let spaces = self
             .subs

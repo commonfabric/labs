@@ -263,7 +263,7 @@ impl Core {
             return Ok(output);
         }
         let tag = match fragment {
-            4..=7 | 0x14 | 0x25 | 0x36 | 0x44 | 0x55 => fragment & 15,
+            4..=7 | 0x14 | 0x25 | 0x36 | 0x44 | 0x55 | 0x65 | 0x75 => fragment & 15,
             0..=3 | 8..=12 => return Err(Error::Encoding),
             // An opaque kind consumes neither a delivery ordinal nor an acknowledgment.
             _ => return Ok(Writer::success()),
@@ -360,6 +360,11 @@ impl Core {
                 }
             }
             5 => {
+                let recovered = if matches!(fragment, 0x65 | 0x75) {
+                    Some(list(&mut read, boolean)?)
+                } else {
+                    None
+                };
                 let plans = plans(blob(&mut read)?)?;
                 let mut identifiers = Reader::payload(blob(&mut read)?);
                 let bindings = if identifiers.remaining().starts_with(&MIXED_FRAME) {
@@ -484,7 +489,7 @@ impl Core {
                 })?;
                 read.finish_message()?;
                 self.browser
-                    .frame_with_views(
+                    .frame_from_host(
                         Frame {
                             sequence,
                             plans,
@@ -493,6 +498,7 @@ impl Core {
                         },
                         labels(label_bytes)?,
                         projected,
+                        recovered.as_deref(),
                     )
                     .map_err(refusal)?;
             }
@@ -603,7 +609,7 @@ use evidence::decode as decode_binary;
 // Only the trusted host marks a negotiated live frame. Match both tables
 // before allowing a reference to allocate a copy of a confirmed window.
 fn reusable_subscription(fragment: u8, table: &[u8], deltas: &[u8]) -> Option<u32> {
-    if fragment != 0x55
+    if !matches!(fragment, 0x55 | 0x75)
         || !table.starts_with(&1u32.to_le_bytes())
         || deltas.get(..8)? != table.get(..8)?
         || deltas.get(8..12)? != [0; 4]
@@ -617,7 +623,8 @@ fn reusable_subscription(fragment: u8, table: &[u8], deltas: &[u8]) -> Option<u3
 fn compact_windows_require_one_matching_negotiated_live_delta() {
     let table = [1u32, 7, 0].map(u32::to_le_bytes).concat();
     assert_eq!(reusable_subscription(0x55, &table, &table), Some(7));
-    for tag in [5, 0x25] {
+    assert_eq!(reusable_subscription(0x75, &table, &table), Some(7));
+    for tag in [5, 0x25, 0x65] {
         assert_eq!(reusable_subscription(tag, &table, &table), None);
     }
     for header in [[2u32, 7, 0], [1, 8, 0], [1, 7, 2]] {
