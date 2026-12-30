@@ -121,7 +121,7 @@ export function burstTexts(n: number): string[] {
 const now = () => performance.timeOrigin + performance.now();
 
 /** An installed app as a writer's connection addresses it. */
-interface Target {
+export interface Target {
   url: string;
   identity: string;
   space: string;
@@ -135,7 +135,7 @@ interface Target {
 }
 
 /** Reads what a writer needs to know about the instance at `path`. */
-async function describeTarget(
+export async function describeTarget(
   local: string,
   { deployment, files }: Prepared,
   path: string,
@@ -211,7 +211,7 @@ interface Receipt {
  * this connection as that of a web page, so it computes the page for it and
  * sends it a person's change without waiting for the next delivery tick.
  */
-class Writer implements Disposable {
+export class Writer implements Disposable {
   readonly #socket: WebSocket;
   readonly #target: Target;
   readonly #waiting = new Map<
@@ -366,7 +366,7 @@ export interface PreparedWriters {
 }
 
 /** Copies a server's directory, sharing its blocks where the system can. */
-const copyServer = (from: string, to: string) =>
+export const copyServer = (from: string, to: string) =>
   run("cp", [Deno.build.os === "darwin" ? "-cR" : "-R", from, to]);
 
 /** The vote of each person for each option, in the order they are sent. */
