@@ -584,8 +584,12 @@ pub(super) fn normalize_fields(
                 if field.optional {
                     match &*v.value {
                         Value::Some(inner) => {
+                            let by = labels.observed(&v.label).map_err(|_| Refusal::Refused)?;
                             let label = labels
-                                .join_ids(&v.label, &inner.label)
+                                .passed_on(
+                                    &[&inner.label],
+                                    commonfabric_core_kernel::LedBy::Data(&by),
+                                )
                                 .map_err(|_| Refusal::Refused)?;
                             *v = inner.clone();
                             v.label = label;

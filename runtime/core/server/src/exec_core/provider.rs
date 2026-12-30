@@ -356,7 +356,9 @@ impl<'a> Provider<'a> {
                     labels,
                 )
                 .ok_or("Member order unavailable")?;
-                value.label = labels.join_ids(&value.label, &class)?;
+                let by = labels.observed(&class)?;
+                value.label = labels
+                    .passed_on(&[&value.label], commonfabric_core_kernel::LedBy::Data(&by))?;
                 existence = labels.join_ids(&existence, &value.label)?;
                 if !labels.can_access_id(evaluator.session.clearance(), &existence)? {
                     return Err("Member order unavailable".into());
@@ -444,7 +446,9 @@ impl<'a> Provider<'a> {
                         withhold();
                         continue;
                     };
-                    value.label = labels.join_ids(&value.label, &class)?;
+                    let by = labels.observed(&class)?;
+                    value.label = labels
+                        .passed_on(&[&value.label], commonfabric_core_kernel::LedBy::Data(&by))?;
                     fields.insert(field.0, value);
                     continue;
                 }

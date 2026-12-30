@@ -209,7 +209,16 @@ impl IntegrityAtom {
     /// Whether the claim names who wrote exactly this value. Such a claim
     /// belongs to one value: a computed or replaced value does not inherit it.
     pub fn is_authorship(&self) -> bool {
-        matches!(self, Self::AuthoredBy { .. } | Self::AuthoredFor { .. })
+        self.author().is_some()
+    }
+
+    /// The person who wrote the value or for whom a delegate wrote it.
+    pub fn author(&self) -> Option<&str> {
+        match self {
+            Self::AuthoredBy { sender, .. } => Some(sender),
+            Self::AuthoredFor { principal, .. } => Some(principal),
+            _ => None,
+        }
     }
 
     /// Whether the claim says who wrote or entered a text. An operation that

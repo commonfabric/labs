@@ -31,7 +31,7 @@ use commonfabric_core_exec::{
     space_instance::{Busy, QueueSlot},
 };
 use commonfabric_core_ir::bundle::content_hash;
-use commonfabric_core_kernel::{Label, LabelDictionary, TimedLabel, join_confidentiality};
+use commonfabric_core_kernel::{Label, LabelDictionary, LedBy, TimedLabel, join_confidentiality};
 use commonfabric_core_store::{
     calls::{self as table, Cause},
     events::AdmissionConfig,
@@ -586,9 +586,14 @@ impl Execution<'_> {
                 },
             );
         }
+        let mut by = labels
+            .observed(&entry.label)
+            .map_err(|_| ReasonClass::Policy)?;
+        labels
+            .depend(&mut by, &target.label)
+            .map_err(|_| ReasonClass::Policy)?;
         let label = labels
-            .join_ids(&entry.label, &target.label)
-            .and_then(|label| labels.join_ids(&label, &event.label))
+            .passed_on(&[&event.label], LedBy::Data(&by))
             .map_err(|_| ReasonClass::Policy)?;
         let label = labels.resolve(&label).map_err(|_| ReasonClass::Policy)?;
         let label = bindings::portable(label).ok_or(ReasonClass::Policy)?;
@@ -773,7 +778,7 @@ impl Call {
         }
         let label = labels.intern(self.label.clone()).ok()?;
         let event = Datum::new(Value::Record(values), label);
-        member_argument(provider, sent, received, &event).ok()
+        member_argument(provider, sent, received, &event, labels).ok()
     }
 
     fn target(&self) -> EventTarget {

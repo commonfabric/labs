@@ -368,6 +368,16 @@ impl Machine<'_, '_, '_> {
             .floor
             .map(|id| self.plan.policies.get(&id).ok_or(RunFault::InvalidPlan))
             .transpose()?;
+        let mut written = value;
+        while let Value::Some(inner) | Value::Union { payload: inner, .. } = &*written.value {
+            written = inner;
+        }
+        let actor = self.environment.world.context.get(&ContextValue::Principal);
+        let other = |atom: &IntegrityAtom| {
+            atom.author().is_some_and(|name| {
+            !matches!(actor.map(|a| &*a.value), Some(Value::Principal(p)) if *p == Text::from(name))
+        })
+        };
         let mut evidence = Vec::new();
         // SPEC-PENDING https://github.com/commonfabric/specs/pull/50
         for (atom, kind) in policy
@@ -450,14 +460,15 @@ impl Machine<'_, '_, '_> {
             {
                 return Err(RunFault::PolicyUnavailable.into());
             }
-            evidence.extend(claim);
-        }
-        // LABEL-108, LABEL-109, LABEL-129. A firing passes on who wrote a value and
-        // who gave it by a press, and a stored text keeps the mark that a person
-        // entered it. An optional field, or one of several types, wraps the value.
-        let mut written = value;
-        while let Value::Some(inner) | Value::Union { payload: inner, .. } = &*written.value {
-            written = inner;
+            if !self
+                .labels
+                .resolve(&written.label)?
+                .integrity()
+                .iter()
+                .any(other)
+            {
+                evidence.extend(claim);
+            }
         }
         let firing = self.environment.origin == EventOrigin::Engine;
         let text = matches!(*written.value, Value::Text(_));
@@ -467,7 +478,9 @@ impl Machine<'_, '_, '_> {
                 .integrity()
                 .iter()
                 .filter(|atom| {
-                    firing && atom.is_of_one_value() || text && links::is_direct_event(atom)
+                    firing && atom.is_of_one_value()
+                        || other(atom)
+                        || text && links::is_direct_event(atom)
                 })
                 .cloned(),
         );

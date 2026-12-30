@@ -1099,7 +1099,10 @@ fn captured(
                     )
                 {
                     let mut datum = eval.world.rows.get(row)?.fields.get(field)?.clone();
-                    datum.label = labels.join_ids(&datum.label, &value.label).ok()?;
+                    let by = labels.observed(&value.label).ok()?;
+                    datum.label = labels
+                        .passed_on(&[&datum.label], commonfabric_core_kernel::LedBy::Data(&by))
+                        .ok()?;
                     datum
                 } else {
                     value
@@ -1175,7 +1178,10 @@ fn application(
         let Some(mut value) = projected_member(eval.world, *handle, interface, export) else {
             continue;
         };
-        value.label = labels.observe(&value.label, &instance.label).ok()?;
+        let by = labels.observed(&instance.label).ok()?;
+        value.label = labels
+            .passed_on(&[&value.label], commonfabric_core_kernel::LedBy::Data(&by))
+            .ok()?;
         if array_input(id)? && !matches!(*value.value, Value::Reason(_)) {
             arrays.insert(id, ArraySource::Passed(*handle, value.clone()));
         }

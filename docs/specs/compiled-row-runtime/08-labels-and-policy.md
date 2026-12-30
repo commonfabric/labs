@@ -327,7 +327,9 @@ Checks run in four places:
 - **LABEL-112.** An event from a session that acts for a principal
   ([IDENT-13](22-identity-and-delegation.md#acting-for-a-principal)) adds no
   `AuthoredBy` for that principal, to a field or to a file it uploads. It
-  does attest that a row represents the principal. What the delegate writes
+  can attest that a row represents the principal. A session adds no claim
+  about the acting principal to a value that carries another person's
+  authorship unchanged (LABEL-116). What the delegate writes
   to a field that declares authorship carries
   `AuthoredFor { principal, delegate }` (§4.9.6), minted by the server from
   the authenticated delegation. The atom states that the
@@ -473,7 +475,11 @@ the meaning. In summary:
   its position, an element of a list made with `concat`, `with`, `toSpliced`,
   or `toSorted`, a value of a `Map`, the result of an arm or of a loop, an
   argument and a result of a call, a value held in a local, and a value that
-  an instance reads from the output of another one. What led to the choice
+  an instance reads from the output of another one. A minimum, maximum,
+  distinct value or group key keeps only the evidence common to all sources
+  of that equal value. A change of stored encoding, such as replacing negative
+  zero with positive zero, computes a new value. A record rebuilt from its
+  fields is new, and each field keeps its own evidence. What led to the choice
   adds its confidentiality and takes no integrity away (§8.9.2): the
   condition, the position, and the branch label. A text that Ada wrote is
   therefore Ada's wherever a pattern shows it, stores it from a firing

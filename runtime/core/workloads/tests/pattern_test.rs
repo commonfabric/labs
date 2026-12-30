@@ -515,9 +515,8 @@ export const select = test("reads the selected board", t=>{
     assert_eq!(report.kind, ResultKind::Passed, "{report}");
 }
 
-/// Ada wrote the note in one instance, and another one reads it: from a list of
-/// texts, as a single value, and as one that a condition chose which only Ada may
-/// read. A text that the first instance changed is nobody's.
+/// Ben links Ada's board. His choice of a note keeps her authorship, and
+/// changing the text computes a value that neither person wrote.
 #[test]
 fn a_text_that_another_instance_shows_keeps_its_author() {
     let board = r#"import {handler, pattern, type AuthoredByCurrentUser, type Default, type PatternState, type PerUser, type WriteAuthorizedBy} from "@commonfabric/pattern-language";
@@ -535,8 +534,10 @@ export const Board = pattern((s: PatternState<State>) => ({
 type Board = InstanceRef<{ texts: string[]; latest: string; chosen: string; changed: string }>;
 type State = { boards: Default<{ board: Board }[], []> };
 const link = handler<{ board: Board }, State>(({ board }, s) => { s.boards.push({ board }); });
-export const App = pattern((s: PatternState<State>) => ({
+export const App = pattern((s: PatternState<State>, ctx) => ({
   link: link(s),
+  own: s.boards.map(({ board }) => principalOf(board.chosen, "authored-by") === ctx.viewer),
+  text: s.boards.map(({ board }) => board.chosen),
   listed: s.boards.map(({ board }) => principalOf(board.texts.at(0), "authored-by") !== undefined),
   latest: s.boards.map(({ board }) => principalOf(board.latest, "authored-by") !== undefined),
   chosen: s.boards.map(({ board }) => principalOf(board.chosen, "authored-by") !== undefined),
@@ -546,12 +547,15 @@ export const App = pattern((s: PatternState<State>) => ({
 import {App} from "./app.ts";
 import {Board} from "./board.ts";
 export const kept = test("keeps the author of a text of another instance", t => {
-  const ada = t.owner("Ada");
+  const ada = t.owner("Ada"), ben = t.writer("Ben");
   const board = Board({});
   const app = App({});
   return [
     ada.sends(board.add, { text: "note" }),
-    ada.sends(app.link, { board }),
+    ben.sends(app.link, { board }),
+    ben.sees(app.text, ["note"]),
+    ben.sees(app.own, [false]),
+    ada.sees(app.own, [true]),
     ada.sees(app.latest, [true]),
     ada.sees(app.changed, [false]),
     ada.sees(app.listed, [true]),

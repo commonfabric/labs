@@ -1302,9 +1302,7 @@ pub(super) fn restore_delta(
                 if field.wrapped
                     && let Value::Some(inner) = &*value.value
                 {
-                    let label = labels
-                        .join_ids(&value.label, &inner.label)
-                        .map_err(|_| Refusal::Refused)?;
+                    let label = crate::cfc::observe(labels, &inner.label, &value.label)?;
                     value = Datum::new((*inner.value).clone(), label);
                 }
                 fields.insert(key, value);

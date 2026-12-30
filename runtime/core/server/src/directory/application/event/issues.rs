@@ -18,7 +18,7 @@ use commonfabric_core_exec::{
     issues::{self, Failure, Sent},
     outbox::idempotency_key,
 };
-use commonfabric_core_kernel::{FactoredLabel, LabelDictionary};
+use commonfabric_core_kernel::{FactoredLabel, LabelDictionary, LedBy};
 use commonfabric_core_store::schema::Value as Stored;
 use commonfabric_core_verify::VerifiedPlan;
 use std::{
@@ -1784,7 +1784,9 @@ impl Live {
                     // the trigger, the marker and the handler invocation.
                     if let Some(floor) = peer.and_then(|p| p.verified.write_bound()) {
                         let bound = projected.labels.intern(floor)?;
-                        arg.label = projected.labels.join_ids(&arg.label, &bound)?;
+                        arg.label = projected
+                            .labels
+                            .passed_on(&[&arg.label], LedBy::Declared(&bound))?;
                     }
                     let shape = projected.labels.resolve(&arg.label)?.clone();
                     let owner = match event.owner {

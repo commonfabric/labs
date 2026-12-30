@@ -34,6 +34,17 @@ fn commanded() -> Label {
     }
 }
 
+#[test]
+fn an_image_keeps_the_mark_of_a_link_that_a_person_typed() {
+    let mut value = image();
+    let field = value.fields.get_mut("title").unwrap();
+    field.value = Some(Value::text(&"https://example.org".into()));
+    field.labels[0].integrity = vec![commonfabric_core_kernel::links::direct_event(
+        "did:ada".into(),
+    )];
+    round_trip(vec![Reply::Image(Box::new(value))]);
+}
+
 fn open(visited_path: Vec<[u8; 32]>) -> Request {
     Request::Open(Open {
         space: [9; 32],

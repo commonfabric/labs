@@ -681,6 +681,14 @@ impl LabelStore {
         Ok(self.dictionary.join_ids(left, right)?)
     }
 
+    /// The label of a stored value reached through a link or row.
+    pub fn passed_on(&mut self, value: &TimedLabel, through: &TimedLabel) -> Result<TimedLabel> {
+        let by = self.dictionary.observed(through)?;
+        Ok(self
+            .dictionary
+            .passed_on(&[value], commonfabric_core_kernel::LedBy::Data(&by))?)
+    }
+
     /// Checks writer-fit with the store's kernel dictionary and memo position.
     pub fn can_write(&mut self, source: &TimedLabel, destination: &TimedLabel) -> Result<bool> {
         Ok(self.dictionary.can_write_ids(source, destination)?)

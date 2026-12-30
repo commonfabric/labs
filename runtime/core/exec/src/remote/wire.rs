@@ -508,9 +508,16 @@ impl Wire for Atom {
     }
 }
 
-fn remote_ingest(ingest: &ExternalIngest) -> Outcome<()> {
-    if matches!(ingest, ExternalIngest::Channel { channel, value_digest, .. }
-        if channel == crate::runtime::DIRECT_EVENT || value_digest.is_empty())
+fn remote_ingest(atom: &IntegrityAtom) -> Outcome<()> {
+    if crate::runtime::is_direct_event(atom) {
+        return Ok(());
+    }
+    if let IntegrityAtom::ExternalIngest(ExternalIngest::Channel {
+        channel,
+        value_digest,
+        ..
+    }) = atom
+        && (channel == crate::runtime::DIRECT_EVENT || value_digest.is_empty())
     {
         return Err(Refusal);
     }
@@ -538,7 +545,7 @@ impl Wire for IntegrityAtom {
                 message_id.write(w)
             }
             Self::ExternalIngest(x) => {
-                remote_ingest(x)?;
+                remote_ingest(self)?;
                 w.put(&[2])?;
                 x.write(w)
             }
@@ -575,9 +582,9 @@ impl Wire for IntegrityAtom {
                 message_id: Wire::read(r)?,
             },
             2 => {
-                let ingest = Wire::read(r)?;
-                remote_ingest(&ingest)?;
-                Self::ExternalIngest(ingest)
+                let atom = Self::ExternalIngest(Wire::read(r)?);
+                remote_ingest(&atom)?;
+                atom
             }
             3 => Self::RuntimeImage {
                 image_hash: Wire::read(r)?,
@@ -596,16 +603,21 @@ impl Wire for IntegrityAtom {
 }
 
 #[test]
-fn local_control_markers_cannot_travel_as_ingest_evidence() {
+fn a_typed_text_keeps_its_mark_beside_ordinary_ingest_evidence() {
     use crate::runtime::{DIRECT_EVENT, direct_event};
     let mut labels = LabelDictionary::new();
     let mut label = client::supplied_label("did:alice".into());
-    let authored = label.integrity.clone();
     label.integrity.push(direct_event("did:alice".into()));
     let handle = labels.intern(label).unwrap();
-    assert_eq!(resolve(&labels, &handle).unwrap().integrity(), authored);
+    let source = resolve(&labels, &handle).unwrap();
+    assert!(
+        source
+            .integrity()
+            .iter()
+            .any(crate::runtime::is_direct_event)
+    );
     for (channel, digest, accepted) in [
-        (DIRECT_EVENT, "", false),
+        (DIRECT_EVENT, "", true),
         (DIRECT_EVENT, "digest", false),
         ("upload", "", false),
         ("upload", "digest", true),
