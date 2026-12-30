@@ -1552,7 +1552,9 @@ const add = handler<{ kind: CardKind; flavor: Flavor }, { cards: Card[] }>(
   event (LANG-136), and its scope decides how many runs there are.
   `agent<Result>` is in the space scope: there is one run for each instance,
   call site, row, and key, started when a write first gives the request a value, for the person whose event began the chain that led to the write (VIEW-90), and one result that each reader is shown where its
-  label allows. `agent<PerUser<Result>>` is in the user scope: each user has a
+  label allows. A failure gives the caller's message in `error` and its class
+  in `stopClass` (EFFECT-62), both under the result label. A pending or
+  successful request has neither. `agent<PerUser<Result>>` is in the user scope: each user has a
   run and a result of their own, done by their own harness, started by their
   own write or their first read. The request is evaluated then, and a later
   change of it under the same key starts no second run. A part of the prompt

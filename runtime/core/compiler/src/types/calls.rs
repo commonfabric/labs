@@ -1270,6 +1270,17 @@ impl<'a> Checker<'a, '_> {
                         .optional(),
                     ),
                     ("result", result.clone().optional()),
+                    (
+                        "stopClass",
+                        self.union(
+                            commonfabric_core_ir::agent::AgentFailure::ALL
+                                .into_iter()
+                                .map(|c| T::Literal(c.name().into()))
+                                .collect(),
+                            s,
+                        )?
+                        .optional(),
+                    ),
                 ])
             }
             ("generateObject" | "fetchJson", [_], [x])

@@ -204,10 +204,13 @@ impl Schema<'_> {
                     return Err(InvalidRule);
                 };
                 require(
-                    fields.len() == if agent { 4 } else { 3 }
-                        && fields.get(&1).is_some_and(|f| {
-                            !f.optional && matches!(self.ty(f.ty), Ok(TypeDef::Bool))
-                        }),
+                    (if agent {
+                        matches!(fields.len(), 4 | 5)
+                    } else {
+                        fields.len() == 3
+                    }) && fields
+                        .get(&1)
+                        .is_some_and(|f| !f.optional && matches!(self.ty(f.ty), Ok(TypeDef::Bool))),
                     InvalidRule,
                 )?;
                 let error = fields.get(&0).ok_or(InvalidRule)?;
@@ -217,6 +220,24 @@ impl Schema<'_> {
                     InvalidRule,
                 )?;
                 if agent {
+                    // A four-field plan reads only the message of a failure.
+                    if fields.len() == 5 {
+                        let class = fields.get(&4).ok_or(InvalidRule)?;
+                        let TypeDef::Enum { cases } = self.ty(class.ty)? else {
+                            return Err(InvalidRule);
+                        };
+                        let classes = commonfabric_core_ir::agent::AgentFailure::ALL;
+                        require(
+                            class.optional
+                                && cases.len() == classes.len()
+                                && classes.into_iter().all(|c| {
+                                    cases
+                                        .get(&(c as u32))
+                                        .is_some_and(|name| name.index_key() == c.name().as_bytes())
+                                }),
+                            InvalidRule,
+                        )?;
+                    }
                     let milestone = fields.get(&2).ok_or(InvalidRule)?;
                     let TypeDef::Record { fields: detail } = self.ty(milestone.ty)? else {
                         return Err(InvalidRule);

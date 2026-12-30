@@ -509,13 +509,16 @@ leaves from a handler's commit.
   Without a command the request gives its run no authority to change anything
   ([AGENT-30](26-agent-harness.md)). The
   result the run supplies is checked against the result's type and becomes the
-  response row, and a run that fails or is canceled gives an error. A harness
-  that ends a request without a run records the reason as plain text, which is
-  no JSON and so no result, and the call reads it as its `error`. While no
-  harness holds the requester's chain, the request waits and the call reads as
-  pending. When the request expires after a day, the call explains that no
-  agent answered in time. A failed or canceled run supplies the caller's
-  reason as plain text, also for a request without a result type.
+  response row. A failure gives the pattern an `error` with the caller's
+  message and a `stopClass` under the same label. The classes are `limit` for
+  a run or output limit, `gateway` for a model service failure, `canceled`
+  for a canceled request or run, `configuration` for a missing profile or
+  unusable settings, `refused` for a refusal and `other` for the rest.
+  A typed request carries a failure as an exclamation point, the class, a
+  newline and the message. This cannot be a JSON result. A plain reason
+  without a class gives `other`. A request without a result type receives
+  the message alone. While no harness holds the requester's chain the call
+  stays pending. After a day the call explains that no agent answered in time.
 - **EFFECT-63.** Where a request asks for progress, the run is offered
   `report_progress` ([AGENT-16](26-agent-harness.md)), and the harness writes
   each message it reports to the request's row by the verb `report-request`,

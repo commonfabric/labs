@@ -248,9 +248,9 @@ the request's `readCeiling` before opening the run and writing to the queue. In
 a space that not everyone can read, the worker reads the queue as the requester,
 and every part of the prompt and the inputs carry the space's readers. A profile
 with a public ceiling then ends each request before the first model request. A
-request that the harness ends for such a reason has that reason as its result.
-It is plain text and no JSON, so the page of a structured request reads it as
-the `error`, and a request of the direct protocol gets it as its answer. A
+request that the harness ends for such a reason has that reason as its result. A
+pattern reads the message in `error` and the class in `stopClass`, under the
+same label. A request of the direct protocol gets the message alone. A
 structured request carries the schema that `submit_result` must satisfy in
 `resultSchema`. The model reads it in a part of the prompt. That part has the
 response label of the request, or none where the response label is public and

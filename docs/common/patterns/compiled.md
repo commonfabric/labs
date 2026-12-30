@@ -2750,12 +2750,20 @@ export default pattern((state: PatternState<State>) => {
         <button data-ui-action="Order" onClick={place(state)}>
           Order bread
         </button>
-        <p>{run.pending ? "Working" : state.baked}</p>
+        <p>{run.pending ? "Working" : run.error ?? state.baked}</p>
+        <p>{run.stopClass ?? ""}</p>
       </main>
     ),
   };
 });
 ```
+
+When a run fails, use `run.stopClass` to decide what to offer. For a model
+service failure (`gateway`), offer to try again. For a limit (`limit`), ask the
+person whether to continue. The other classes are `canceled`, `configuration`
+(including an unknown profile), `refused` and `other`. The class and the
+message in `run.error` have the same readers as the result. Both are absent
+while the request waits and when it succeeds.
 
 `CommandByAction` takes the same arguments as
 [`TrustedActionWrite`](#review-a-saved-copy) and protects the field in the same

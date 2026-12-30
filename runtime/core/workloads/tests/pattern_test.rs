@@ -3494,11 +3494,21 @@ export const items = test("items", t => {
 fn an_agent_run_waits_for_its_reply_and_reads_a_failure_as_an_error() {
     let body =
         r#"return { addItem, runs: s.items.map(item => agent<string>({ prompt: item.name })) };"#;
-    for (reply, error) in [
-        (r#"{ error: "Timeout" }"#, "Agent request failed"),
-        (r#"{ ok: "" }"#, "Agent request failed"),
-        (r#"{ ok: "7" }"#, "Agent request failed"),
-        (r#"{ ok: "No agent ran." }"#, "No agent ran."),
+    for (reply, error, class) in [
+        (r#"{ error: "Timeout" }"#, "Agent request failed", "other"),
+        (r#"{ ok: "" }"#, "Agent request failed", "other"),
+        (r#"{ ok: "7" }"#, "Agent request failed", "other"),
+        (r#"{ ok: "No agent ran." }"#, "No agent ran.", "other"),
+        (
+            r#"{ ok: "!limit\nRequest limit." }"#,
+            "Request limit.",
+            "limit",
+        ),
+        (
+            r#"{ ok: "!unknown\nReason." }"#,
+            r#"!unknown\nReason."#,
+            "other",
+        ),
     ] {
         let report = rule_test(
             "",
@@ -3510,7 +3520,7 @@ fn an_agent_run_waits_for_its_reply_and_reads_a_failure_as_an_error() {
     mock("harness", {reply}),
     ada.sees(app.runs, [{{ pending: true, error: undefined }}]),
     wait(1),
-    ada.sees(app.runs, [{{ pending: false, error: "{error}" }}])"#
+    ada.sees(app.runs, [{{ pending: false, error: "{error}", stopClass: "{class}" }}])"#
             ),
         );
         assert_eq!(report.kind, ResultKind::Passed, "{report}");
