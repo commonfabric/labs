@@ -460,7 +460,7 @@ A view is in one of three states.
   that finds its rows in memory runs to its end. The host never ends a save or
   a rule early, nor the opening of another space that the view reads, and a
   slow evaluation that somebody waits for runs to its end.
-- **VIEW-111.** A one-time read of an application view through the directory
+- **VIEW-113.** A one-time read of an application view through the directory
   on the main line begins in the turn of its space. If its evaluation takes longer than 25 ms, it ends, and the view is evaluated
   outside the turn on a read-only copy of the space at one position. All
   connections of the copy have that position before the turn ends. The answer
@@ -940,32 +940,53 @@ trigger query, a handler, the principal it runs as, a budget, and a mode.
   collection is evaluated one row at a time, where the event of one row cannot
   depend on another row. This holds where the call is in the callback of a
   `map` or a `filter` over the collection or over a `filter` of it, where these
-  callbacks read only their own row, single rows found from it, and single
-  values, and where the call belongs to the row, so that no two rows can send
-  under one key (LANG-136). A row that the principal of the rule may not read,
-  that faults, or that reaches a bound sends nothing. This is the same where the
-  page leaves out such a row (LABEL-40). Every other row sends its event all the
-  same, in a first run, after a change of a single value, and in a retry.
-  A row has the whole fuel of the rule's budget, and all rows together have the
-  fuel of eight, so that the time of one evaluation has a limit. The rows of a
-  collection with more than eight rows divide this equally. The common rows,
-  whose existence everyone who may read the collection may know, divide it among
-  themselves and are evaluated first. For any other row, the share counts the common rows and those with the
-  same readers. So neither the number nor the cost of rows with fewer readers
-  decides whether a common row sends its event. Rows with different readers can
-  together ask for more than the common rows have left. The last of them then
-  send nothing, which shows their readers that other such rows exist.
+  callbacks read only their own row, single rows found from it, single values,
+  and lists in a way that does not depend on the row, as `s.topics.length`, and
+  where the call belongs to the row, so that no two rows can send under one key
+  (LANG-136). What does not depend on the row is computed once, before the rows,
+  with the fuel of one row. An event carries the label of its row and of that
+  part, and a failure of that part stops the events of all rows. A row that the
+  principal of the rule may not read, that faults, or that reaches a bound sends
+  nothing. This is the same where the page leaves out such a row (LABEL-40).
+  Every other row sends its event all the same, in a first run, after a change
+  of a single value, and in a retry. Each row has the whole fuel of the rule's
+  budget, however many rows the collection has. So whether a row sends its event
+  depends on no other row. The rows take turns. One evaluation stops once the
+  rows that it took have used the fuel of eight budgets, and a later one goes on
+  with the next row. The common rows, whose existence everyone who may read the
+  collection may know, take turns apart from the other rows, and each of the two
+  groups has the fuel of four budgets. So rows with fewer readers never delay a
+  common row. What a row costs can delay the rows after it in its own group.
+  A commit has its first turn at once. Before each later turn, the space has ten
+  times as long for other work as the last turn took. A commit whose rows did not
+  all have their turn stays recorded until they had it. After a restart, its turns
+  cover the whole list again. An event that was sent is not sent again.
   A retry (VIEW-69) that evaluates a row and gets no event for it no longer
   holds the row's event, whether the row failed or has no event to send. The
   next commit after which the row has an event sends it, as after a failure in a
   first run. An event of a person that was held for a change in another space is
   refused instead.
   In every other case the query is evaluated as a whole: after a sort, a
-  window, or a `flatMap`, where a callback reads its row's index, the array,
-  another list, or a value of another instance, and where an exported list uses
-  a constant that is computed before the `map`. One failure then stops the
-  events of all rows, and each event carries the label of everything the query
-  read.
+  window, or a `flatMap`, where a callback reads its row's index, the array, a
+  value of another instance, or a list in a way that depends on the row, and
+  where an exported list uses a constant that is computed before the `map`. One
+  failure then stops the events of all rows, and each event carries the label of
+  everything the query read.
+- **VIEW-111.** Where a trigger query is evaluated one row at a time, a commit
+  evaluates the rows whose event it can change. These are the rows that it
+  wrote, and the rows whose `once` call or model request it answered. A row that
+  the writer may not read is evaluated again after every commit, because the
+  writer can become able to read it. The same holds for a row whose event
+  waits for the creator to gain the role required for a write (VIEW-90).
+  A row whose model request waits for the rate limit is evaluated again when
+  the next requests can be sent. A commit
+  evaluates all rows if it changes anything else that the query reads, such as a
+  single value or a row that rows of the collection refer to. It also evaluates
+  all rows where a clock, a wish or another instance can change an event. Where a
+  row can refer to another row of the collection, or the rows share a value
+  computed from the collection, it evaluates all rows if it changes a row of the
+  collection. A row belongs to the commit that changed it last, and its event
+  runs as the writer of that commit.
 - **VIEW-70.** An event carries the number of rule firings between it and
   the gesture, response, or schedule that started the chain. The engine
   sets that number when it creates the firing, and no caller supplies it. A
@@ -1010,7 +1031,7 @@ trigger query, a handler, the principal it runs as, a budget, and a mode.
 | Failure | Prevented by | Found by | Evidence |
 | --- | --- | --- | --- |
 | A slow read goes on after its reader has left, and every save of the space waits for it | VIEW-41 | T-VIEW-31 | |
-| Somebody gets a view that was evaluated outside the turn after losing the right to it | VIEW-111 | T-VIEW-33 | |
+| Somebody gets a view that was evaluated outside the turn after losing the right to it | VIEW-113 | T-VIEW-33 | |
 | A window over the rows that hold one value of a field reads every row with that value and sorts them, so its time grows with the rows of that value | PLAN-101, STORE-6, VIEW-14 | T-VIEW-26 | [Floors for a mirrored store](../../history/development/performance/2026-12-14-mirrored-store-floors/README.md) |
 | The newest row of each group is computed by grouping every row of the relation at each read | VIEW-88, VIEW-89, LANG-128 | T-VIEW-26 | [Floors for a mirrored store](../../history/development/performance/2026-12-14-mirrored-store-floors/README.md) |
 | The compiler accepts an aggregate that feeds a window, the aggregate publishes nothing downstream, and the view returns no rows | VIEW-9, VIEW-30 | T-VIEW-4 | B-089 |
@@ -1049,6 +1070,7 @@ trigger query, a handler, the principal it runs as, a budget, and a mode.
 | A rule takes another space that is occupied for a moment for a refusal, and never fires for that change | VIEW-95 | T-VIEW-15 | |
 | A change in another space makes a long list send its events, and neither space answers anybody until the last one is sent | VIEW-112 | T-VIEW-32 | |
 | One row of a shared list that a writer may not read, that faults, or that is expensive stops the events of all rows, or shows in the event of another row | VIEW-110 | T-VIEW-30 | |
+| Storing the answer to each of many rows evaluates all of them again, so the work grows with the square of their number | VIEW-111 | T-VIEW-30 | |
 | Changes to one key coalesce only when they arrive in one call, and the depth of a chain is whatever the caller says | VIEW-64, VIEW-70 | T-VIEW-15 | C-139 |
 | Pending firings are kept in a journal that a second engine over the same store overwrites, so firings are lost and an identifier is reused | VIEW-65, STORE-13, STORE-19 | T-VIEW-15, T-STORE-4 | C-139 |
 | A rule reported as halted fires again, and a rule's writes and removals skip the checks a handler's writes pass | VIEW-67, VIEW-75 | T-VIEW-15 | C-139 |
@@ -1113,7 +1135,7 @@ build, and, where the browser evaluates the view, in the WebAssembly build.
   then commits, and a second session gets the whole view. The rules that wait
   in a space run whole when a view opens it whose session leaves.
 - **T-VIEW-33. A view outside the turn.** The evaluation of a view under
-  VIEW-111 is stopped at each question that it asks, one after the other. A save
+  VIEW-113 is stopped at each question that it asks, one after the other. A save
   that commits there does not wait and does not reach the view. A reader who is
   removed there gets nothing. When the reader's role or the installed plans
   change, the view is evaluated again. A result is dropped for a label that the
@@ -1335,14 +1357,20 @@ build, and, where the browser evaluates the view, in the WebAssembly build.
   rate limit held some of them. A row that the writer may not read, one that
   faults, and one that uses up its fuel each send nothing, and the events of the
   other rows and their labels are the same as without it. The failure is
-  reported once. In a list of more than eight rows, each row has an equal share
-  of the fuel of eight, and private rows added to the list change no public
-  event. This also holds in a list that only a group may read, and all rows
-  together use no more than the fuel of eight, however many labels they have. A
+  reported once. In a list of a hundred rows, each row has the whole fuel of the
+  rule. An evaluation that reaches the fuel of eight budgets stops, later ones
+  take the other rows, and each row sends its event once. This also holds where
+  the space parks or the server restarts between two turns. Private rows added to
+  the list change neither the public events nor the turn in which they are sent.
+  A commit that writes one row, or that stores the answer to one request,
+  evaluates one row, and a commit that changes a single value evaluates all. A
   held event whose row fails or no longer sends it is not held after the retry,
-  and a later commit sends it once the row is mended. A list that is sorted and shortened, or whose callback reads the
-  index, the array or another list, sends all of its events or none, each with
-  the label of the whole list.
+  and a later commit sends it once the row is mended. Where each row also uses the
+  length of a list or a text made from one, this is computed once, a private entry
+  in it makes all events private, and an entry that the writer may not read stops
+  them all. A list that is sorted and shortened, or whose callback reads the
+  index, the array, or a list in a way that depends on the row, sends all of its
+  events or none, each with the label of the whole list.
 - **T-VIEW-32. Rounds of events.** A change in another space makes two instances
   send an event for each of their rows, and a round sends only one. After every
   round both spaces answer, and neither instance waits for the other one to

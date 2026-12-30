@@ -1,7 +1,7 @@
 //! Authenticated execution context and caller-visible delivery gates.
 
 use commonfabric_core_ir::plan::{self as ir, AtomParameter, atom_kind};
-use commonfabric_core_kernel::{Atom, IntegrityPattern, MemoPosition, make_principal};
+use commonfabric_core_kernel::{Atom, IntegrityPattern, MemoPosition, ReadLimit, make_principal};
 use std::rc::Rc;
 
 /// Evidence resolved for one viewer at the release position.
@@ -10,18 +10,37 @@ pub struct Access {
     pub facts: Vec<Atom>,
     pub display: Vec<Atom>,
     pub required: Vec<IntegrityPattern>,
+    /// What the session says it will read at most (IDENT-17).
+    pub limit: Option<ReadLimit>,
+    /// The person who lets the session read as that person (IDENT-24).
+    pub granted: Option<Granted>,
+}
+
+/// A person as whom a session of somebody else reads, within the grant's limit.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Granted {
+    pub facts: Vec<Atom>,
+    pub limit: Option<ReadLimit>,
 }
 
 impl Access {
+    /// The clearance for a read and the one for what is shown.
     pub fn clearances(&self, time: u64, position: MemoPosition) -> (Clearance, Clearance) {
         let resolve = |facts: &[Atom]| {
+            let new = |facts: &[Atom]| {
+                let principal = make_principal(time, facts);
+                Clearance::new(&principal, &self.required, position, self.limit.as_ref())
+            };
+            let own = new(facts);
             #[cfg(not(target_arch = "wasm32"))]
-            if let Some(reader) = exchange::release_reader(facts) {
-                let mut local = facts.to_vec();
-                local.push(reader);
-                return Clearance::new(&make_principal(time, &local), &self.required, position);
+            let own = match exchange::release_reader(facts) {
+                Some(reader) => new(&[facts, &[reader]].concat()),
+                None => own,
+            };
+            match &self.granted {
+                Some(Granted { facts, limit }) => own.or_as(facts, limit.as_ref()),
+                None => own,
             }
-            Clearance::new(&make_principal(time, facts), &self.required, position)
         };
         (resolve(&self.facts), resolve(&self.display))
     }
@@ -790,6 +809,7 @@ pub fn resolve(
                 &make_principal(policy.time, &policy.access.facts),
                 floor,
                 policy.position,
+                None,
             );
             #[cfg(not(target_arch = "wasm32"))]
             world.integrity.refresh_floor(id, clearance);
@@ -990,6 +1010,7 @@ mod tests {
             &commonfabric_core_kernel::make_principal(0, &facts),
             &[],
             Default::default(),
+            None,
         );
         assert!(!labels.can_access_id(&viewer, &label).unwrap());
     }
@@ -1011,7 +1032,12 @@ mod tests {
         let alice = readers(&["Alice"]).unwrap();
         let both = readers(&["Alice", "Bob"]).unwrap();
         let facts = [Atom::User("Bob".into())];
-        let clearance = Clearance::new(&make_principal(0, &facts), &[], MemoPosition::default());
+        let clearance = Clearance::new(
+            &make_principal(0, &facts),
+            &[],
+            MemoPosition::default(),
+            None,
+        );
         let text = |label: &TimedLabel| Datum::new(Value::Text("text".into()), label.clone());
         for fields in [[&bob, &alice], [&alice, &bob]] {
             let record = Value::Record(crate::table((0..).zip(fields.map(text)).collect()));

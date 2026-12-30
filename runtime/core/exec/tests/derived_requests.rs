@@ -79,6 +79,7 @@ fn clearance(id: u8, now: u64) -> Clearance {
         &make_principal(now / 1000, &[user(id)]),
         &[],
         Default::default(),
+        None,
     )
 }
 fn subject(_: &[u8; 32]) -> String {
@@ -813,6 +814,7 @@ fn settled_rows_keep_the_readers_and_replace_author_integrity_even_on_error() {
             message_id: None,
         }],
         labels.position(),
+        None,
     );
     let can_write = |class| {
         labels
@@ -854,7 +856,12 @@ fn evaluated_embedding_projects_the_bound_request_and_its_digest() {
     let session = Session::authenticated(
         Text::from("viewer"),
         labels.public(),
-        Clearance::new(&make_principal(0, &private()), &[], classes.position()),
+        Clearance::new(
+            &make_principal(0, &private()),
+            &[],
+            classes.position(),
+            None,
+        ),
         vec![],
         vec![],
         0,

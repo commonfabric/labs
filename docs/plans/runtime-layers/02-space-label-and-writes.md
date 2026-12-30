@@ -273,7 +273,7 @@ reports a private condition (D18), and says nothing about a text that is built
 from a private value, although the server refuses both beside a public write.
 With this change it reports both, because the length of the text sets an amount.
 
-_Tests:_ `exec/tests/execution/handler_admission.rs`, then the four places. Ana
+_Tests:_ `exec/tests/execution/handler_admission.rs`, then the five places. Ana
 pushes a private price and a public name; Ben reads the name, and can sort and
 remove. Ben receives the same for both values of a secret: the [example](#today)
 from a button, a query and a stored field; a shared write under a private
@@ -315,7 +315,7 @@ way out, `AllowListingSkip`. [Plan 16](16-groups.md#open) uses the same form
 with a role, `MembersOf<"family", "writer">`. _Where:_
 `compiler/src/types/annotations.rs`, which gives the atom `Space(S)` of the
 input, `compiler/src/types/exchange.rs`, and the check of rules in the verifier.
-The refusal of the rule names both declarations. _Tests,_ in the four places:
+The refusal of the rule names both declarations. _Tests,_ in the five places:
 the example with Carl, once without a declaration and once with each of the
 three. _Person:_ an item for each order, in a list that more people read. +450
 −40. Depends on 4 and 5.

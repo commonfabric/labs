@@ -792,15 +792,24 @@ fn allows(live: &Live, peer: &Peer, time: u64, classes: &BTreeSet<LabelClassId>)
     let Ok(store) = LabelStore::open(live.core.store()) else {
         return false;
     };
-    let clearance = crate::describe::clearance_at(peer.session.principal, &store, time);
-    let person = peer.reader(live);
+    let clearance = crate::describe::clearance_at(
+        peer.session.principal,
+        &store,
+        time,
+        peer.limit(live).as_ref(),
+    );
+    let grant = peer.reader(live).map(|person| {
+        let members = commonfabric_core_exec::roles::SpaceRoles::new(live.core.store().members());
+        let grant = peer
+            .verified
+            .reading_as(person, live.core.space_id(), &members);
+        crate::describe::clearance_at(person, &store, time, grant.limit.as_ref())
+    });
     let viewer = cursor::Viewer {
         store: &store,
         clearance: &clearance,
         has_read_grant: peer.verified.has_read_grant(),
-        grant: person.map(|person| crate::describe::clearance_at(person, &store, time)),
-        admits: &|label| peer.verified.admits_label(label),
-        delegated: &|label| peer.verified.admits_read_label(label),
+        grant: grant.as_ref(),
     };
     classes.iter().all(|&class| viewer.allows(class))
 }

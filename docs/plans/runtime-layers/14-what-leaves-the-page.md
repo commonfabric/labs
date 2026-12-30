@@ -115,7 +115,7 @@ link from a private address shows it and opens; it does not open while the
 address is covered, transparent, clipped or 100 ms old; no host is looked up
 before the click; "Show all"; `xn--`, `%E2%80%AE` and `user@host`; a literal
 chosen by a private value is shown; a private value in a Markdown link is
-visible; one test in the guide's four places. _A person notices:_ links with
+visible; one test in the guide's five places. _A person notices:_ links with
 private data open. +500 −400. Depends on the first commit of change 3 of
 plan 1, on changes 1 and 2 of plan 2, and on changes 2 and 3 of plan 3.
 

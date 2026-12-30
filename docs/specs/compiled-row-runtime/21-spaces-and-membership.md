@@ -572,7 +572,6 @@ built as this module proposes behind a marker that names the requirement.
 | Adding a member as a release | SPACE-18 requires a gesture that showed what the member will read | The specification says a new member reads existing data, and also that a wider audience is a new release judgment |
 | Evidence for a verb with no template | SPACE-25 signs the verb and its arguments and counts a terminal prompt and a host's native control (pending Q22) as surfaces | The specification defines a reviewed surface as a rendered tree and has no surface for an act of the system itself |
 | Removal | SPACE-15 applies it at the next check and rewrites no label | Not stated |
-| A deleted space | SPACE-23 makes it equal to a missing one for every principal | Not stated |
 | A home space's members | SPACE-13 fixes its owner and admits no reader or writer | The specification says a personal space has fixed membership and also that it can be converted |
 
 The owner has ruled on who reads the member list and on the label of

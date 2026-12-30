@@ -5,7 +5,7 @@ use super::*;
 use crate::{
     exec_core::composition::{
         Declaration, Exported, Frame, MemberSelection, RowOrigin, SpaceAccess, Unreadable,
-        transfer_export,
+        remove_windows, transfer_export,
     },
     http::PlanAssets,
 };
@@ -18,9 +18,9 @@ use crate::directory::{
 use crate::exec_core::{
     Handles, PublishedSpaceHead, columns::flag_key, readable_field, wished_handles,
 };
-use commonfabric_core_kernel::Label;
 #[cfg(test)]
 use commonfabric_core_kernel::Recipient;
+use commonfabric_core_kernel::{Label, ReadLimit};
 use std::sync::Weak;
 
 type Space = [u8; 32];
@@ -693,6 +693,11 @@ impl Program {
             lock: self.lock.clone(),
             name,
         })
+    }
+
+    /// The plans of this source, each with what it needs to run.
+    pub(super) fn plans(&self) -> impl Iterator<Item = (PlanHash, &Arc<PlanAssets>)> {
+        self.assets.entries.keys().map(|&hash| (hash, &self.assets))
     }
 
     /// Finds the pattern of this source that had the plan `earlier` in another
@@ -1446,12 +1451,19 @@ impl Live {
             ) {
                 continue;
             }
-            // A missing entry refuses only the calls to this query.
             let passed = self
                 .member_owner(peer, &person, instance, &required.name)
                 .ok()?;
             wrapper.2.extend(&passed.path);
             let Some((owner, installed)) = passed.owner else {
+                let known = passed_on(labels, &site.audience, passed.label).ok()?;
+                unavailable_query(
+                    world,
+                    (site.handle, site.interface),
+                    query,
+                    &known,
+                    UnavailableReason::Refused,
+                );
                 continue;
             };
             if owner != instance && installed.existence != Default::default() {
@@ -1520,7 +1532,13 @@ impl Live {
                 let trail = trail.apart();
                 let mut execution = self.execution();
                 execution.capture = Some(Capture::Member);
-                nested = execution.composed(peer, &installed, true, labels, &trail, None)?;
+                nested = execution.composed(
+                    peer,
+                    &installed,
+                    labels,
+                    &trail,
+                    ProjectionFor::View(peer.limit(self).as_ref()),
+                )?;
                 expiry.include(nested.provider_expiry);
                 wrapper.2.append(&mut nested.dependencies);
                 extra = nested.frame(installed.hash)?;
@@ -1608,6 +1626,7 @@ impl Live {
             true,
             &mut LabelDictionary::new(),
             None,
+            peer.limit(self).as_ref(),
         )?;
         let Some(mut nested) = self.compose_projection(peer, &target, true, current, trail) else {
             return Some(Err("Provider composition failed".into()));
@@ -1751,6 +1770,7 @@ impl Live {
                 true,
                 &mut LabelDictionary::new(),
                 None,
+                peer.limit(live).as_ref(),
             )?;
             // Isolate this composition's reads from the provider's own events.
             let previous = live.notes.observed.take();
@@ -1781,7 +1801,13 @@ impl Live {
             let labels = &mut LabelDictionary::new();
             let mut execution = live.execution();
             execution.capture = Some(Capture::Member);
-            execution.composed(peer, &target, true, labels, &trail.apart(), None)?
+            execution.composed(
+                peer,
+                &target,
+                labels,
+                &trail.apart(),
+                ProjectionFor::View(peer.limit(live).as_ref()),
+            )?
         };
         let frame = nested.frame(target.hash)?;
         let members = if external.is_some() && reader.reads_space_members() {
@@ -2404,6 +2430,13 @@ impl Trail {
     }
 }
 
+/// A view may skip rows its session cannot read. A handler needs all
+/// rows and reads as the person who sent the event (CALL-15).
+pub(super) enum ProjectionFor<'a> {
+    View(Option<&'a ReadLimit>),
+    Handler(Option<[u8; 32]>),
+}
+
 impl Execution<'_> {
     /// Composes an instance that the last one of `trail` refers to, once for all
     /// paths of the read that give the same result. Its readers take only the
@@ -2461,7 +2494,13 @@ impl Execution<'_> {
             })
         };
         below.once(trail, &below.kept.by_instance, usable, fits, || {
-            let mut current = self.composed(peer, installed, true, labels, &below, None)?;
+            let mut current = self.composed(
+                peer,
+                installed,
+                labels,
+                &below,
+                ProjectionFor::View(peer.limit(self.live?).as_ref()),
+            )?;
             let mut frame = current.frame(installed.hash);
             *labels = current.labels;
             let bytes = frame.as_mut().map(|frame| frame.world.projection_bytes());
@@ -2480,11 +2519,14 @@ impl Execution<'_> {
         &self,
         peer: &Peer,
         installed: &InstancePlan,
-        skip: bool,
         labels: &mut LabelDictionary,
         trail: &Trail,
-        written: Option<[u8; 32]>,
+        purpose: ProjectionFor<'_>,
     ) -> Option<Projection> {
+        let (skip, written, limit) = match purpose {
+            ProjectionFor::View(limit) => (true, None, limit),
+            ProjectionFor::Handler(written) => (false, written, None),
+        };
         #[cfg(feature = "measure")]
         COMPOSITIONS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let mut current = self.project_with(
@@ -2495,9 +2537,10 @@ impl Execution<'_> {
             skip,
             labels,
             None,
+            limit,
         )?;
         let live = self.live?;
-        live.attach_exports(peer, installed, written, &mut current, &trail.root);
+        live.attach_exports(peer, installed, written, &mut current, &trail.root, limit);
         let composed = live.compose_handles(peer, installed, skip, &mut current, trail);
         if composed.is_none() {
             *labels = current.labels;
@@ -2531,6 +2574,8 @@ fn a_trail_ends_at_a_cycle_at_its_levels_and_at_its_count() {
     assert!(next.enter([2; 32]).is_some());
     assert!(next.enter([2; 32]).is_none());
     assert!(next.restart([2; 32]).enter([3; 32]).is_some());
+    let part = next.detached().enter([0; 32]).unwrap();
+    assert!(part.enter([3; 32]).unwrap().enter([4; 32]).is_none());
     assert!(trail.enter([2; 32]).is_some());
 }
 
@@ -2872,6 +2917,7 @@ pub(crate) fn unavailable_member(
 ) {
     world.member_values.remove(&slot);
     world.plain_members.remove(&slot);
+    remove_windows(world, (slot.0, slot.1), slot.2);
     world.member_unavailable.insert(slot, absent(label, reason));
 }
 
@@ -2887,14 +2933,23 @@ pub(crate) fn unavailable_members(
     for &field in &selected.fields {
         unavailable_member(world, (id, interface, Some(field)), label.clone(), reason);
     }
-    if selected.queries.is_empty() {
-        return;
-    }
-    let sources = world.member_queries.entry((id, interface)).or_default();
     for &query in &selected.queries {
-        let member = commonfabric_core_exec::eval::member::Member::Method(query);
-        sources.insert(member, Err(absent(label.clone(), reason)));
+        unavailable_query(world, (id, interface), query, label, reason);
     }
+}
+
+/// Records a query that the reader cannot call, so a part that shares this
+/// projection can tell it apart from a query that no one has asked for yet.
+pub(crate) fn unavailable_query(
+    world: &mut World,
+    key: (Id, InterfaceId),
+    query: commonfabric_core_ir::plan::ExportQueryId,
+    label: &commonfabric_core_kernel::TimedLabel,
+    reason: UnavailableReason,
+) {
+    let sources = world.member_queries.entry(key).or_default();
+    let member = commonfabric_core_exec::eval::member::Member::Method(query);
+    sources.insert(member, Err(absent(label.clone(), reason)));
 }
 
 /// Adds the label of the inputs that led to an instance to the label that its
@@ -2918,14 +2973,17 @@ pub(crate) fn unavailable_instance(
 ) {
     world.member_queries.remove(&(id, interface));
     world.member_arrays.retain(|_, source| !matches!(source, commonfabric_core_exec::runtime::ArraySource::Member(handle, contract, ..) if (*handle, *contract) == (id,interface)));
-    for export in std::iter::once(None).chain(
-        plan.interface.requires[&interface]
-            .outputs
-            .keys()
-            .copied()
-            .map(Some),
-    ) {
+    let contract = &plan.interface.requires[&interface];
+    for export in std::iter::once(None).chain(contract.outputs.keys().copied().map(Some)) {
         unavailable_member(world, (id, interface, export), audience.clone(), reason);
+    }
+    for (&query, required) in &contract.queries {
+        if !matches!(
+            plan.types[required.row_type.0 as usize],
+            TypeDef::Row { .. }
+        ) {
+            unavailable_query(world, (id, interface), query, &audience, reason);
+        }
     }
 }
 
@@ -3173,7 +3231,15 @@ impl Live {
         mut current: Projection,
         trail: &Trail,
     ) -> Option<Projection> {
-        self.attach_exports(peer, installed, None, &mut current, &trail.root);
+        let limit = peer.limit(self);
+        self.attach_exports(
+            peer,
+            installed,
+            None,
+            &mut current,
+            &trail.root,
+            limit.as_ref(),
+        );
         self.compose_handles(peer, installed, skip, &mut current, trail)?;
         Some(current)
     }
@@ -3594,6 +3660,15 @@ impl Live {
                             .2
                             .queries
                             .insert(query);
+                    } else {
+                        let known = passed_on(&mut current.labels, existence, passed.label)?;
+                        unavailable_query(
+                            &mut host.world,
+                            (id, interface),
+                            query,
+                            &known,
+                            UnavailableReason::Refused,
+                        );
                     }
                 }
                 for (&export, required) in &contract.outputs {
@@ -4474,7 +4549,8 @@ pub(super) fn capture(
     entry: &Staged,
     frame: &Frame,
     origins: &pattern::Origins,
-    class: impl Fn(&commonfabric_core_kernel::TimedLabel) -> Option<u32>,
+    labels: &mut LabelDictionary,
+    class: impl Fn(&commonfabric_core_kernel::FactoredLabel) -> Option<u32>,
 ) -> HostResult<Child> {
     let Change::CreateInstance { target, instance } = &entry.change else {
         return Err("Missing application".into());
@@ -4482,36 +4558,64 @@ pub(super) fn capture(
     let Value::Reference(Reference::Pattern { use_id, bindings }) = &*target.value else {
         return Err("Missing configuration".into());
     };
-    let origin = origins.get(*use_id).ok_or("Unknown configuration")?;
+    let commonfabric_core_exec::runtime::Destination::Instance(site) = entry.destination else {
+        return Err("Missing creation site".into());
+    };
+    let site = installed.plan.sub_plans.get(&site).ok_or("Missing site")?;
+    let SubPlanTarget::Reference { interface } = site.target else {
+        return Err("Static target".into());
+    };
+    // The creator supplies the inputs of its contract. The reference has the others.
+    let supplied = &installed.plan.interface.requires[&interface].inputs;
+    let bound = bindings.iter().map(|(&input, v)| (input, v.clone()));
+    let bound = bound.filter(|(input, _)| !supplied.contains_key(&ExportFieldId(input.0)));
+    let own = (&**installed.plan, frame.instance);
+    let origin = origins.find(*use_id, &bound.collect(), own);
+    let origin = origin.ok_or("Unknown configuration")?;
     let host = Program::load(live, installed).ok_or("Missing host")?;
     let mut patterns = pattern::Patterns::default();
-    let child = patterns.find(live, origin);
+    let child = patterns.find(live, peer, &origin);
     let child = child.ok_or("Unavailable configuration")?;
     let child = child.declaration();
     let mut endpoints = BTreeMap::new();
     for (&input, v) in bindings {
+        let v = match &*v.value {
+            Value::Some(inner) => inner,
+            _ => v,
+        };
         let Value::Reference(Reference::Handle(id)) = *v.value else {
-            return Err("Missing handle".into());
+            continue;
         };
         if entry.bound_verbs.contains_key(&id) {
             continue;
         }
         // `find` has checked the instances that the reference itself binds.
-        if !origin.bindings.contains_key(&input) && !patterns.fits(live, &child, input, v) {
+        if !origin.bindings.contains_key(&input) && !patterns.fits(live, peer, &child, input, v) {
             return Err("Unusable instance".into());
         }
         let provider = live.instance_plan(peer, *id.as_bytes(), None);
         endpoints.insert(id, provider.ok_or("Missing provider")?.hash);
     }
-    let class = |l: &commonfabric_core_kernel::TimedLabel| -> HostResult<u32> {
-        class(l).ok_or_else(|| "Missing capture label".into())
+    let class = |shape: &_| -> HostResult<u32> {
+        class(shape).ok_or_else(|| "Missing capture label".into())
     };
     if target.label != entry.label || instance.label != entry.label {
         return Err("Inconsistent instance label".into());
     }
-    let captured = frame.capture(&host.declaration(), &child, entry, &endpoints, class)?;
+    let captured = frame.capture(
+        &host.declaration(),
+        &child,
+        entry,
+        &endpoints,
+        labels,
+        class,
+    )?;
     Ok(Child {
-        label: class(&entry.label)?,
+        label: class(
+            labels
+                .resolve(&instance.label)
+                .map_err(|_| "Missing instance label")?,
+        )?,
         plan: child.plan.executable().clone(),
         instance: captured.instance,
         bindings: captured.inputs,
