@@ -480,7 +480,7 @@ export async function prepareWriters(
   apps: Prepared,
   temp: string,
 ): Promise<PreparedWriters> {
-  const { version, files, deployment } = apps;
+  const { version, files, watcher, deployment } = apps;
   const dir = await Deno.makeTempDir({ dir: temp, prefix: "writers-" });
   const home = join(dir, "server");
   await copyServer(apps.home, home);
@@ -491,14 +491,18 @@ export async function prepareWriters(
   const options: string[] = [];
   const notes: Installed[] = [];
   await serve(version, home, async (local) => {
-    const cfs = files.map((file): Cf => (...args) =>
+    const [watch, ...cfs] = [watcher, ...files].map((file): Cf => (...args) =>
       output(version.binary, [
         ...["--server", "ws://" + local, "--key", file],
         ...["--journal-dir", file + ".journal", ...args],
       ])
     );
     /** Installs an app in a space of person `i`, where everybody can write. */
-    const installFor = async (i: number, entry: string) => {
+    const installFor = async (
+      i: number,
+      entry: string,
+      others: SigningKey[] = [],
+    ) => {
       const app = await installApp(
         cfs[i],
         keys[i].did,
@@ -510,7 +514,7 @@ export async function prepareWriters(
         identity: deployment,
         ...idsOf(local, app.path),
       };
-      await admit(target, keys[i], keys.toSpliced(i, 1));
+      await admit(target, keys[i], [...keys.toSpliced(i, 1), ...others]);
       return app;
     };
     // One person can create only a few spaces.
@@ -519,7 +523,9 @@ export async function prepareWriters(
         notes[n] = await installFor(i, "apps/shared-note/main.tsx");
       }
     }));
-    poll = await installFor(0, "apps/lunch-poll/main.tsx");
+    poll = await installFor(0, "apps/lunch-poll/main.tsx", [
+      new SigningKey(await Deno.readFile(watcher)),
+    ]);
     const described = await describeTarget(local, apps, poll);
     const text = (value: string): ResultValue => ({ kind: "text", value });
     using resources = new DisposableStack();
@@ -548,6 +554,8 @@ export async function prepareWriters(
       if (minted.length !== 1) throw new Error("Expected one new option");
       options.push(minted[0]);
     }
+    // The person who watches the votes signs in to a Home.
+    await watch("home", "setup");
     // The first two people have a Home and a profile.
     const homes: string[] = [];
     for (const cf of cfs.slice(2, bursts.senders + 1)) {
@@ -588,7 +596,7 @@ async function timeVotes(
   for (const file of apps.files.slice(0, bursts.voters)) {
     voters.push(resources.use(await Writer.open(poll, file)));
   }
-  const watcher = await watch(apps.files[bursts.senders]);
+  const watcher = await watch(apps.watcher);
   await watcher.page.goto(urlOf(local, prepared.poll.path));
   await watcher.settled();
   for (let n = 0; n <= iterations; n++) {

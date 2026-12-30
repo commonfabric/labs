@@ -438,6 +438,9 @@ export interface Prepared {
   /** The key files of the voters. The first two people fill the apps. */
   files: string[];
 
+  /** The key file of a person who can create a Home and is in no app yet. */
+  watcher: string;
+
   installed: Record<AppName, Installed>;
 
   /** How many messages FabriChat holds. */
@@ -513,12 +516,14 @@ export async function prepareApps(
   const keys = await Promise.all(
     files.map(async (file) => new SigningKey(await Deno.readFile(file))),
   );
+  const watcher = join(dir, "watcher.key");
+  await output(binary, ["keygen", watcher]);
   const home = join(dir, "server");
   const { deployment } = z.object({ deployment: z.string() }).parse(
     JSON.parse(
       await output(binary, [
         ...["init", home, "--listen", "127.0.0.1:0"],
-        ...files.flatMap((file) => ["--creator-key", file]),
+        ...[...files, watcher].flatMap((file) => ["--creator-key", file]),
         ...["--creator-limit", "10"],
       ]),
     ),
@@ -598,6 +603,7 @@ export async function prepareApps(
     home,
     deployment,
     files,
+    watcher,
     messages,
     installed: installed as Record<AppName, Installed>,
   };
