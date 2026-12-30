@@ -65,6 +65,11 @@ fn ignore_invitation_by_secret<'de, D: serde::Deserializer<'de>>(
 #[derive(Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CreationPolicy {
+    /// In a comparison of event writers, send queue events to the directory
+    /// and count the diversions. A test can check that it exercised both.
+    #[cfg(feature = "measure")]
+    #[serde(skip)]
+    pub force_directory: Option<Arc<std::sync::atomic::AtomicUsize>>,
     #[cfg(test)]
     #[serde(skip)]
     pub(crate) before_invoke: Option<crate::exec_core::BeforeInvoke>,
