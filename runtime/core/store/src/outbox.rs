@@ -235,6 +235,11 @@ pub struct Binding {
     /// itself gets the label of the request.
     pub response_label: Label,
 
+    /// The role for a handler's answer. Without one, a page needs a reader
+    /// and other requests need a writer.
+    #[serde(default)]
+    pub response_role: Option<crate::schema::Role>,
+
     pub instance: [u8; 32],
     pub handler: u32,
     pub owning_row: Option<[u8; 32]>,
@@ -249,6 +254,8 @@ struct StoredBinding {
     grant: [u8; 32],
     idempotent: bool,
     response_label: Label,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    response_role: Option<crate::schema::Role>,
     instance: [u8; 32],
     handler: u32,
     owning_row: Option<[u8; 32]>,
@@ -260,6 +267,7 @@ impl From<Binding> for StoredBinding {
             grant: [0; 32],
             idempotent: binding.idempotent,
             response_label: binding.response_label,
+            response_role: binding.response_role,
             instance: binding.instance,
             handler: binding.handler,
             owning_row: binding.owning_row,
@@ -1010,6 +1018,7 @@ fn an_older_server_reads_a_stored_binding() -> Result<()> {
 
     let binding = Binding {
         idempotent: true,
+        response_role: None,
         response_label: Label::default(),
         instance: [1; 32],
         handler: 2,
@@ -1054,6 +1063,7 @@ fn the_restore_journal_gives_a_request_its_attempts_again() -> Result<()> {
     let id: RequestId = [4; 32];
     let binding = Binding {
         idempotent: true,
+        response_role: None,
         response_label: Default::default(),
         instance: [8; 32],
         handler: 1,

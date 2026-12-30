@@ -2,7 +2,7 @@
  * ML-DSA-65 principals: the keys a seed derives, the identifier that names a
  * key, and the signatures made and checked with that key.
  * `docs/specs/hybrid-identity.md` specifies all three.
- * RULING-PENDING(IDENT-1) RULING-PENDING(IDENT-2) RULING-PENDING(IDENT-23)
+ * RULING-PENDING(IDENT-2)
  */
 
 import { hkdf } from "@noble/hashes/hkdf.js";

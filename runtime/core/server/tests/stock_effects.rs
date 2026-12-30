@@ -79,6 +79,11 @@ fn payload() -> Vec<u8> {
 /// computes the same request from a single installed input row. Only the
 /// private receiver can create the row carrying the terminal status.
 fn application(demand: bool) -> ExecutablePlan {
+    application_with_answer(demand, None)
+}
+
+/// With an answer scope, only the receiver writes a row.
+fn application_with_answer(demand: bool, answer: Option<Scope>) -> ExecutablePlan {
     use fixture::*;
     let mut p = fixture();
     scan_template(&mut p, REL, ROW).prediction = Prediction::ConfirmedOnly;
@@ -169,9 +174,14 @@ fn application(demand: bool) -> ExecutablePlan {
     p.functions.push(request);
     let mut send = p.functions[1].clone();
     let mut handler = p.handlers[&HANDLER].clone();
-    if demand {
+    if let Some(scope) = answer {
+        p.relations.get_mut(&REL).unwrap().scope = scope;
+    }
+    if demand || answer.is_some() {
         send.body.instructions.clear();
         send.effects.creates.clear();
+    }
+    if demand {
         handler.exported_verb = None;
         handler.bound = false;
         p.rules.insert(
@@ -825,6 +835,140 @@ async fn overlapping_requests(retry: bool, single_thread: bool) {
         settled(&mut owner).await;
         Sink::reply(first).await;
         settled(&mut owner).await;
+    })
+    .await
+    .unwrap();
+}
+
+#[test]
+fn the_answer_uses_the_scope_of_each_field_and_the_declared_role() {
+    use commonfabric_core_exec::space_instance::response_role;
+    use fixture::*;
+
+    let mut plan = application_with_answer(false, Some(Scope::PerSpace));
+    let effects = &mut plan.handlers.get_mut(&RECEIVER).unwrap().effects;
+    effects.creates.clear();
+    let column = FieldUse {
+        relation: REL,
+        field: COUNT,
+    };
+    effects.writes.insert(column.clone());
+    plan.interface.field_scopes.insert(column, Scope::PerUser);
+    assert_eq!(response_role(&plan, RECEIVER), Role::Reader);
+    plan.handlers
+        .get_mut(&RECEIVER)
+        .unwrap()
+        .effects
+        .writes
+        .insert(FieldUse {
+            relation: REL,
+            field: KEY,
+        });
+    assert_eq!(response_role(&plan, RECEIVER), Role::Writer);
+    plan.interface.owner_handlers.insert(RECEIVER);
+    assert_eq!(response_role(&plan, RECEIVER), Role::Owner);
+}
+
+#[test]
+fn the_answer_checks_every_possible_destination_of_a_reference() {
+    use commonfabric_core_exec::space_instance::response_role;
+    use fixture::*;
+
+    let mut plan = application_with_answer(false, Some(Scope::PerSpace));
+    let input = InputId(1);
+    plan.inputs.insert(
+        input,
+        InputDef {
+            ty: REF,
+            kind: InputKind::Reference {
+                reads: Default::default(),
+                writes: [KEY].into(),
+            },
+            default: None,
+            requires_integrity: None,
+            wish: None,
+            scope: None,
+        },
+    );
+    let handler = plan.handlers.get_mut(&RECEIVER).unwrap();
+    handler.effects.creates.clear();
+    handler.state.insert(ParameterId(1), input);
+    handler
+        .effects
+        .writes_through_parameters
+        .insert(ParameterId(1), [KEY].into());
+    plan.interface.field_scopes.insert(
+        FieldUse {
+            relation: REL,
+            field: KEY,
+        },
+        Scope::PerUser,
+    );
+    assert_eq!(response_role(&plan, RECEIVER), Role::Reader);
+    plan.relations
+        .insert(RelationId(99), plan.relations[&REL].clone());
+    assert_eq!(response_role(&plan, RECEIVER), Role::Writer);
+}
+
+#[tokio::test]
+async fn a_readers_press_sends_only_when_the_answer_is_theirs_to_write() {
+    timeout(LIMIT, async {
+        for scope in [Scope::PerSpace, Scope::PerUser] {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path();
+            let mut sink = Sink::new().await;
+            let hash = directory_plan(
+                root,
+                &sink,
+                &application_with_answer(false, Some(scope)),
+                false,
+            );
+            let path = installed::path(root, 10);
+            let mut store = Store::open(&path).unwrap();
+            let reader = PrincipalId(installed::id(2));
+            store
+                .set_member(Subject::Principal(reader), Some(Role::Reader))
+                .unwrap();
+            store.park().unwrap();
+
+            let (child, addr) = binary(root).await;
+            let (space, entity) = create_root(addr, 10).await;
+            let open = |signer| async move {
+                subscription(
+                    signed_socket(addr, signer).await,
+                    space.to_vec(),
+                    entity.to_vec(),
+                    false,
+                    fixture::VIEW.0,
+                )
+                .await
+            };
+            let (mut socket, empty) = open(2).await;
+            let event = browser_event(&socket, 10, hash, &[7; 32]);
+            let bytes = exchange(
+                &mut socket,
+                commonfabric_core_abi::Core::encode_event(&event).unwrap(),
+            )
+            .await;
+            let ServerMessage::Frame(frame) = ServerMessage::decode(&bytes).unwrap() else {
+                panic!("Missing event receipt")
+            };
+            assert!(matches!(frame.outcomes[0].kind, Outcome::Committed { .. }));
+            if scope == Scope::PerUser {
+                Sink::reply(sink.accept().await).await;
+                settled(&mut socket).await;
+                let (_, own) = open(2).await;
+                let (_, other) = open(1).await;
+                assert_ne!(own.rows, empty.rows);
+                assert_eq!(other.rows, empty.rows);
+            }
+            drop((socket, child));
+            let store = Store::open(path).unwrap();
+            let attempts = commonfabric_core_store::outbox::attempts(&store, 0).unwrap();
+            assert_eq!(attempts.len(), usize::from(scope == Scope::PerUser));
+            let dispatcher = OutboxDispatcher::open(store, Default::default()).unwrap();
+            assert!(dispatcher.outbox().ready().unwrap().is_empty());
+        }
     })
     .await
     .unwrap();

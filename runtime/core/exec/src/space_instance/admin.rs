@@ -1262,7 +1262,7 @@ impl SpaceInstance {
     /// Finds the revision that supplies a plan or one of its imports.
     /// The session provides its effective role and the visibility of each
     /// instance, including its existence label (LABEL-96).
-    /// RULING-PENDING(LIFE-72). An owner can read an unused lineage.
+    /// An owner can read an unused lineage.
     pub fn readable_revision(
         &self,
         role: Role,

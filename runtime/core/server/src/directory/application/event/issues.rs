@@ -1376,7 +1376,7 @@ impl Live {
         let actor = peer.map_or(actor, |peer| peer.session.principal);
         let labels = &mut LabelDictionary::new();
         let mut projected =
-            execution.project_with(actor, peer, instance, installed, false, labels, named)?;
+            execution.project_with(actor, peer, instance, installed, false, labels, named, None)?;
         if let Some(peer) = peer {
             let trail = Trail::new(instance);
             projected = self.compose_projection(peer, installed, false, projected, &trail)?;

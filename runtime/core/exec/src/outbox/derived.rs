@@ -707,7 +707,8 @@ impl DerivedRequests {
                 let allowed = sink.zip(label.as_ref());
                 allowed.is_some_and(|(sink, label)| {
                     let person = input.asking.person;
-                    senders.admits(person, true) && senders.may_send(sink, person, label, time)
+                    senders.admits(person, super::Role::Reader)
+                        && senders.may_send(sink, person, label, time)
                 })
             });
         }
@@ -807,6 +808,7 @@ impl DerivedRequests {
                         replay_key: Vec::new(),
                         request_label: input.class,
                         expires_at_ms: binding.expires_at_ms,
+                        response_role: None,
                         response_target: EventTarget {
                             instance: key.instance,
                             handler: self.site.receiver,
