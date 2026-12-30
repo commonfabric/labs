@@ -14028,10 +14028,10 @@ export const Page = pattern(({card}:PatternState<State>)=>({...card}));
     server.stop().await;
 }
 
-// DATA-12. Someone who reads the space for the owner gets what the private
-// input of a wrapper leads to, as the owner does. The same holds if the policy
-// names the current person, and if the reader may only send or is no member. An
-// input for the reader alone needs their own right to read the space.
+// DATA-12, LABEL-130. A reader for the owner gets what the owner's private
+// input leads to, even without a membership. A declaration naming the current
+// person binds the input to the owner who installed it. Only the reader's own
+// access to the space lets them follow an input for the reader alone.
 #[tokio::test]
 async fn a_private_input_passes_on_its_fields_to_a_reader_for_its_owner() {
     let (dir, server, mut owner, [near, ..]) = three_spaces().await;
@@ -14052,7 +14052,7 @@ async fn a_private_input_passes_on_its_fields_to_a_reader_for_its_owner() {
     // whether they read it with the owner's.
     let sources = [
         ("the owner", &private, false, true),
-        ("the current person", &current, true, true),
+        ("the current person", &current, false, true),
         ("the reader", &own, true, false),
     ];
     for (name, source, direct, delegated) in sources {

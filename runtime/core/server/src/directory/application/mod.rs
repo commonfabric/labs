@@ -1027,8 +1027,8 @@ fn stored_roles(
     Ok(roles)
 }
 
-/// The audiences that the policies of a plan name for this person and that the store
-/// has no class for. Every projection for the person looks for all of them.
+/// The classes missing for this person's policy audiences and for the labels
+/// of shared places and their indexes when this person writes (LABEL-130).
 fn unregistered_audiences(
     space: [u8; 32],
     plan: &ExecutablePlan,
@@ -1095,8 +1095,8 @@ impl Live {
         self.prepare_actor(actor, instance, &plan, settings)
     }
 
-    /// The labels of the plan's policies for `actor` that the space does not have
-    /// yet.
+    /// Resolves the instance's roles to find which policy audiences and labels
+    /// for stored values and indexes the space still needs for `actor`.
     fn missing_audiences(
         &self,
         actor: commonfabric_core_store::events::PrincipalId,

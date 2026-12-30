@@ -576,16 +576,15 @@ impl Live {
         label: &Label,
         shape: &commonfabric_core_kernel::FactoredLabel,
         labels: &commonfabric_core_store::labels::LabelStore,
-        branch: Option<u64>,
+        reader: Option<commonfabric_core_store::events::PrincipalId>,
     ) -> bool {
         let own =
             || direct && crate::describe::clearance(peer.session.principal, labels).allows(shape);
         let delegated = || {
-            branch.is_none()
-                && peer.reader(self).is_some_and(|person| {
-                    peer.verified.admits_read_label(label)
-                        && crate::describe::clearance(person, labels).allows(shape)
-                })
+            reader.is_some_and(|person| {
+                peer.verified.admits_read_label(label)
+                    && crate::describe::clearance(person, labels).allows(shape)
+            })
         };
         peer.verified.admits_label(label) && (own() || delegated())
     }
@@ -600,21 +599,29 @@ impl Live {
         // A policy that names the current person means the one whose access this
         // read uses. A session that may not read here itself reads for another
         // person, and only with the access of that person.
-        let access = peer.access(self);
         let reads = peer.direct_read(self).is_some_and(|role| role.can_read());
-        let reader = || peer.reader(self).filter(|_| branch.is_none());
-        let person = (!reads).then(reader).flatten();
-        let direct = person.is_none() && access.is_some();
-        crate::resolve::PathReader::new(
+        let grant = peer.reader(self).filter(|_| branch.is_none());
+        let person = grant.filter(|_| !reads);
+        let direct = person.is_none() && peer.access(self).is_some();
+        let admits = |direct, reader| {
+            Box::new(
+                move |label: &Label, labels: &commonfabric_core_store::labels::LabelStore| {
+                    label
+                        .clone()
+                        .try_into()
+                        .is_ok_and(|shape| self.admits(peer, direct, label, &shape, labels, reader))
+                },
+            )
+        };
+        let path = crate::resolve::PathReader::new(
             crate::auth::did(&person.unwrap_or(peer.session.principal).0),
-            Box::new(move |label, labels| {
-                label
-                    .clone()
-                    .try_into()
-                    .is_ok_and(|shape| self.admits(peer, direct, label, &shape, labels, branch))
-            }),
+            admits(direct, person),
         )
-        .with_plans(&self.application.plans)
+        .with_plans(&self.application.plans);
+        match grant.filter(|_| reads) {
+            Some(owner) => path.with_grant(crate::auth::did(&owner.0), admits(false, grant)),
+            None => path,
+        }
     }
 
     /// Checks current authority and existence labels on a retained instance.
@@ -660,7 +667,14 @@ impl Live {
                 integrity: l.integrity().to_vec(),
             };
             if !l.exchange_units().is_empty()
-                || !self.admits(peer, direct, &label, l, &labels, branch)
+                || !self.admits(
+                    peer,
+                    direct,
+                    &label,
+                    l,
+                    &labels,
+                    peer.reader(self).filter(|_| branch.is_none()),
+                )
             {
                 return Ok(None);
             }
