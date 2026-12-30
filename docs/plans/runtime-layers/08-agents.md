@@ -84,15 +84,10 @@ states. It refuses each call that is not `Read` if the turn has no command. This
 includes "Archive" and `browser_navigate`. A web fetch is `Read`. The labels are
 tested elsewhere, only if the provider's entry names a `destination`.
 
-**A tool's result.** `ToolOutcome` (`harness/records/src/tool.rs`) has one label
-(TOOL-6). `mediate` in `loop/src/calls.rs` shows the model all of a result or
-nothing, and adds the whole label to the conversation. `projection` in
-`harness/fabric/src/views.rs` knows the label of every row and every field that
-it reads, and joins them into one. The server already leaves out what the
-session may not read. But one row above the limit of the harness itself hides
-the list. The join keeps only the evidence that all rows share, so a list of
-messages does not say who wrote which. A tool that answers several requests at
-once has the same two problems.
+**A tool's result.** `ToolOutcome` states the label of the whole view and can
+state a label and origin for each part (TOOL-6). The Fabric provider labels rows
+and fields. The loop checks them before shortening the view, so a private note
+can be held by handle while the rest of the list enters the conversation.
 
 ## Target
 
@@ -424,37 +419,6 @@ result, for example: "Invited Ben to Family. You wrote: 'Invite Ben to Family'."
     with 50 recorded runs. _A person notices:_ nothing, unless a text tries to
     misuse their agent. +350. Depends on 6, 7, 9 and change 2 of plan 7.
 
-11. **Each part of a result has its own label.** `ToolOutcome` gets `labels` and
-    `parts`, and `label` is the outer one. `assign` gives every part the label
-    that the trust kind of its provider allows, from the origin of the part if
-    it states one, and `mediate` decides for each part, before `cut` shortens
-    the view. A decision names the part, and `audit/src/{replay,outcomes}.rs`
-    replay it. `projection` states the parts instead of joining them. A result
-    without `parts` works as today, so other tools and endpoints follow one by
-    one, first those that answer several requests at once. The server states the
-    label of every outcome of a call, also of a refusal without a detail: the
-    join of the arguments and of the stored values that decided it. A refusal
-    for its form alone, such as an unknown verb, adds nothing. If the session
-    may not read that label, the outcome stays `Undisclosed`. Today a refusal
-    without a label gives the conversation the whole read limit of the agent
-    (`harness/fabric/src/events.rs`), so one refused call can end all further
-    work in a shared space. That fallback stays only for a server that states
-    none. _Tests,_ `loop/tests/turn.rs` and `fabric/tests/`: of three rows the
-    agent may not read one, so the model sees two and "withheld" with a handle,
-    and the conversation has no limit of the third; the same for one field of a
-    row; the handle passes the row to a verb with that row's label; a row that
-    may not be known about does not appear, nor in a count; the list of a recipe
-    with public and private notes, read in full, has the limits of both; an
-    endpoint without parts gives the same decision as before; a result that is
-    cut in the middle of a part shows nothing of a withheld one; a command and a
-    quote in one result keep their roles; a call that is refused because of its
-    own arguments leaves the limits of the conversation as they were, and one
-    that is refused because of a private row adds the limit of that row and no
-    other. _A person notices:_ Ana's agent may read what the family reads. It
-    plans the week from the family's list, although one entry has a private note
-    of Ana's. In a chat that it reads, it knows who wrote which message. +500
-    −100. Depends on labs#11075. Change 7 edits `loop/src/calls.rs` after it.
-
 12. **An agent finds what its person has.** `fabric_instances` lists only what
     this agent made, and does not say that there is more
     (`harness/fabric/src/views.rs`). It lists what the person sees in the spaces
@@ -496,8 +460,7 @@ result, for example: "Invited Ben to Family. You wrote: 'Invite Ben to Family'."
 
 ## Cost
 
-One clearance test replaces two. Change 11 tests each different label of a
-result once, and not each part. A statement adds its text to the event. Change
+One clearance test replaces two. A statement adds its text to the event. Change
 10 adds one small model call, about a second, to each act that needs evidence.
 An agent with a page costs what a browser tab costs: measure server memory with
 100 agents on one board.
@@ -515,10 +478,6 @@ An agent with a page costs what a browser tab costs: measure server memory with
 
 ## Specification
 
-- TOOL-6, TOOL-8 and AGENT-27: an outcome states a label for each part of its
-  view, and an origin where it differs, and the harness decides for each part.
-  CFC §18.3 already joins the label of every value that the model observes, so
-  this needs no ruling.
 - §18.3.1.1 (specs#169) lets a stored text keep the claim. State that a
   declaration in the pattern's own plan suffices. §13.13.19.7 has standing
   instructions for browsing: extend them to every act outside.
@@ -526,8 +485,7 @@ An agent with a page costs what a browser tab costs: measure server memory with
   AGENT-30, 49 and 55, AH-TOOL-4, T-AGENT-4, 7 and 19: only for a call that
   leaves and changes something. AGENT-29: an event states the label of each
   argument (plan 3, change 1), so the Fabric provider attaches one. AGENT-39:
-  the network of a child follows from `may_leave`. TOOL-17 and 18: an outcome
-  has a label for each part (11). TOOL-20 and TOOL-48 to 50: change 12. Three
+  the network of a child follows from `may_leave`. TOOL-20 and TOOL-48 to 50: change 12. Three
   rows under "Rulings needed" in module 26 are answered: the limits of an
   event's arguments (plan 3), the surfaces that give a command (6), and commands
   in a request of a pattern (5). `harness/cf-harness/README.md` follows.
