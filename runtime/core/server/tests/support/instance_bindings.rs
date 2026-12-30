@@ -14671,3 +14671,57 @@ export const Page = pattern((s: PatternState<State>) => ({
     assert_eq!(lengths[0], lengths[1]);
     server.stop().await;
 }
+
+/// A session that reads for the first person gets the private texts of a page: a field,
+/// the hits of a search, the drawn page and a single row. If the grant has a limit that
+/// leaves them out, it gets none of them (IDENT-24).
+#[tokio::test]
+async fn the_limit_of_a_read_grant_holds_for_each_read_of_a_page() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let mut owner = server.connect(1).await;
+    let space = space_for_root(&mut owner).await;
+    let member = SpaceVerb::Grant(person(2), Role::Reader);
+    commit(&mut owner, space, 10, member).await;
+    let source = r#"
+import {handler,pattern,searchText,type Confidential,type Default,type JSX,type PatternState,type Verb,UI} from "@commonfabric/pattern-language";
+type Private<T> = Confidential<T,readonly [{type:"https://commonfabric.org/cfc/atom/User";subject:"OWNER"}]>;
+interface Note {text:Private<string>}
+type State = {title:Private<Default<string,"">>;notes:Default<Note[],[]>};
+interface Shown {title:Private<string>;notes:Note[];found:Private<string>[];write:Verb<{}>;[UI]:JSX.Element}
+const write = handler<{},State>((_,s)=>{s.title="secret title";s.notes.push({text:"secret words"});});
+export const Page = pattern((s:PatternState<State>):Shown=>({
+    write:write(s), title:s.title, notes:s.notes,
+    found:searchText(s.notes,"secret",{fields:n=>[n.text]}).map(hit=>hit.row.text),
+    [UI]:<p>{s.title}</p>
+}));
+"#
+    .replace("OWNER", &did(&id(1)));
+    let page = pattern(&mut owner, space, &source, 1).await;
+    let app = instance(&mut owner, space, &page, 2, &[]).await;
+    invoke_unit(&mut owner, app, "write", 3).await;
+
+    let view = |name: &str| page.views.active[&format!("entry#Page.{name}")];
+    let address = format!("cf://{}/{}", server.addr, did(&space.0));
+    for (limited, private) in [(false, 4), (true, 0)] {
+        let limit = limited.then(|| vec![key(2).did().clone()]);
+        let grant = super::observations::read_grant_to(2, &[10], limit);
+        for kind in [ClientKind::Row, socket::browser()] {
+            let url = format!("ws://{}/ws", server.addr);
+            let opened = socket::open_with_reader(url, 2, kind.clone(), Some(&grant)).await;
+            let mut tab = opened.0;
+            let mut replies = vec![];
+            for name in ["title", "found", "[UI]"] {
+                replies.push(open_view(&mut tab, subscription(app.0, app.1, view(name))).await);
+            }
+            lookup_address(&mut tab, address.clone()).await;
+            for id in ids(&rows(&mut tab, app, view("notes"), None).await) {
+                let row = commonfabric_core_server::describe::ROW;
+                replies.push(read(&mut tab, space, row, preview_parameters(id, None), None).await);
+            }
+            let shown = replies.iter().filter(|r| carries(r, "secret")).count();
+            assert_eq!(shown, private, "{kind:?}, limited {limited}: {replies:?}");
+        }
+    }
+    server.stop().await;
+}
