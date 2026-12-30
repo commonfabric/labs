@@ -40,11 +40,11 @@ describe("bench-apps", () => {
         const timed = await tab.navigate(() => {
           const receive = page.open();
           receive(100);
-          setTimeout(() => receive(20), 300);
-          // Over half a second after the draw, but not after the last message.
+          setTimeout(() => receive(20), 600);
+          // Over a second after the draw, but not after the last message.
           // The wait that the last message starts is due later than this timer,
           // so a slow machine does not change the order.
-          setTimeout(() => receive(3), 600);
+          setTimeout(() => receive(3), 1200);
           return Promise.resolve();
         });
         expect(timed).toEqual({ ms: 5, bytes: 123 });

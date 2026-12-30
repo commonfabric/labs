@@ -144,12 +144,17 @@ export class Tab {
   }
 
   /**
-   * Waits until the page's sockets have been quiet for half a second. A page goes
-   * on loading in the background after it has drawn what a person waits for.
+   * Waits until the page's sockets have been quiet for a second. A page goes on
+   * loading in the background after it has drawn what a person waits for.
+   *
+   * The server sends a page's access policy again when it has changed, and the
+   * policy contains the time in whole seconds. After this wait, the answer to the
+   * next action always has a later time than the last message, so it always
+   * contains the policy.
    */
   async quiet() {
     const from = performance.now();
-    const left = () => Math.max(from, this.#last) + 500 - performance.now();
+    const left = () => Math.max(from, this.#last) + 1000 - performance.now();
     for (let ms = left(); ms > 0; ms = left()) {
       if (performance.now() - from > 60_000) {
         throw new Error("The page's sockets were not quiet for a minute");

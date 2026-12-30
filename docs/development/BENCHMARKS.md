@@ -580,7 +580,7 @@ each step moves. These are the bytes of the page's socket, and for opening the
 site in an empty browser those of its files. A page goes on loading in the
 background after it has drawn what a person waits for. The time of a step ends
 when that is drawn, and its bytes are counted until the page's socket has been
-quiet for half a second. `deno task bench-apps-guard` runs the comparison locally.
+quiet for a second. `deno task bench-apps-guard` runs the comparison locally.
 It orders the runs, repeats a failure and searches for the cause as the comparison
 of the server does.
 `runtime/client/bench/apps-timing-baseline.json` names its baseline commit and its
