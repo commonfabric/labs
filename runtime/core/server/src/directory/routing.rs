@@ -6466,6 +6466,7 @@ impl Shared {
                 }
                 let mut refused = None;
                 let mut held = None;
+                let previous_members = live.core.membership_position();
                 slot.update(|live| {
                     let effects = live.application.effects.clone();
                     let (mut live, kind, publication) = match invocation {
@@ -6529,6 +6530,7 @@ impl Shared {
                     }
                     Ok(live)
                 })?;
+                self.finish_membership(id, slot, previous_members)?;
                 if let Some((missing, aside)) = held.zip(admission.aside) {
                     *write = false;
                     *permit = None;
@@ -6654,6 +6656,8 @@ pub(super) enum Publication {
     Clock(i64),
     Space,
     Departed(SpaceId, Vec<(u32, u32)>),
+    /// A handler can change rows for the remaining readers as it leaves.
+    DepartedWithWrites(SpaceId, Vec<(u32, u32)>),
     Private,
     Rebind(SpaceId),
     Removed(SpaceId),
@@ -6878,6 +6882,9 @@ impl Live {
         // the event left in the tab, and the rows follow (CLIENT-54). A writer
         // without subscriptions can receive the receipt immediately.
         let (publication, mut departed) = match publication {
+            Publication::DepartedWithWrites(id, ended) => {
+                (Publication::Merge, BTreeMap::from([(id, ended)]))
+            }
             Publication::Departed(id, ended) => (Publication::Space, BTreeMap::from([(id, ended)])),
             publication => (publication, BTreeMap::new()),
         };
