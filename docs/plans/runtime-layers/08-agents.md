@@ -47,12 +47,11 @@ Paths are in `runtime/core/` unless they start with `patterns/` or `runtime/`.
 A delegation (`identity/src/delegation.rs`) states spaces, a highest role, verbs
 and a read limit. `Peer::access` in `server/src/directory/routing.rs` applies
 spaces and role on each use, so a revoked delegation ends at the next use. The
-read limit is applied by about 30 calls of `admits_label` and
-`admits_read_label` (`server/src/session/chain.rs`) beside `Clearance::allows`,
-in `resolve/mod.rs`, `exec_core.rs`, `exec_core/`,
-`directory/{views,receipts}.rs` and `directory/application/`. Data without a
-label passes every limit, which labs#11075 repairs. The other tests ask for the
-kind of session:
+read limit is part of the `Clearance`, so the kernel applies it wherever it
+decides about a value. `admits_space` (`server/src/session/chain.rs`) applies it
+to data without a label. At admission, `Verified::read` also checks the scope of
+the profile or of the grant with `admits_label` or `admits_read_label`.
+The other tests ask for the kind of session:
 
 | Where | What an agent, or any narrowed session, is refused | Target |
 | --- | --- | --- |
@@ -68,13 +67,12 @@ kind of session:
 | `client/src/calls.rs`; `runtime/lib-shell/src/row/device-identity.ts` | A verb that "requires a person"; a shell session with an agent's key | The server decides; the host supplies the chain |
 
 **A command.** `agent<Result>(request)` lowers to the sink `harness`
-(`compiler/src/lower/issue.rs`). `agent_bytes` in
-`server/src/connectors/harness.rs` sends each part of the prompt with its label.
-In `harness/cf-harness/src/worker.rs`, `role` makes a part `Quote` or `Context`,
-and `parts` sets `evidence: None`. The kernel has `PromptSlotBound` and
-`IntegrityAtom::PromptSlotInfluence`, and nothing in the engine creates the
-atom. A prompt is a command only from a surface that `configuration.json` lists
-(`surfaces`, `command_line`, `commands` of a connection).
+(`compiler/src/lower/issue.rs`). A press gives a command in a field that
+declares `CommandByAction`, for the run that it starts, and one time (LABEL-129,
+RUN-15). `agent_bytes` in `server/src/connectors/harness.rs` leaves the evidence
+of every other press out of the request. A typed prompt is a command only from a
+surface that `configuration.json` lists (`surfaces`, `command_line`, `commands`
+of a connection).
 
 **The gate.** `harness/loop/src/calls.rs` goes by the class that each tool
 states. It refuses each call that is not `Read` if the turn has no command. This
@@ -107,20 +105,10 @@ names.
 The server attaches `AuthoredFor(person, agent)` to everything that an agent
 writes, from `provenance()`. `map` and other operations have no case for it.
 
-**A command in a pattern.** The type of the field that takes the text names the
-control, as `ReleasedByAction` in plan 3 does: `CommandByAction<string, typeof
-ask, "Ask">`. It implies `TrustedActionWrite`. When the press commits, the
-server attaches `PromptSlotBound` with the role of a direct command to the text:
-the one that the control disclosed, the one that the person typed into it, or
-the words that the template fixes in it. The claim names the presser, the
-control, the event and the digest of the text. It has no digest of the other
-values that the control showed, because a reader of the text could test guesses
-about them. Text copied unchanged keeps it. Joined, computed or generated text
-has none, and a request row cannot state one, because only the server attaches
-labels. Other text in the prompt stays context. **A standing instruction** is
-the same evidence in a field declared for it, `StandingByAction<string, typeof
-keep, "Keep doing this">`. It counts for later runs too, as long as its row
-exists.
+**A command in a pattern** stays as LABEL-129 states it. **A standing
+instruction** is the same evidence in a field declared for it,
+`StandingByAction<string, typeof keep, "Keep doing this">`. It counts for later
+runs too, as long as its row exists.
 
 The harness accepts a part as a command if the atom matches its bytes and names
 the person for whom the run acts, or if the person typed it into the program
@@ -264,18 +252,16 @@ result, for example: "Invited Ben to Family. You wrote: 'Invite Ben to Family'."
 
 ## Changes
 
-1. **The limit moves into the clearance.** First labs#11075, all of it: the
-   server closes a leak, and the harness keeps working in private spaces. Then
-   `limit`, a parameter without a default of `Clearance::new` and `clearance_at`
-   (`server/src/describe/space.rs`), so the compiler lists every place that
-   builds one. Remove the calls listed above and `bounded`. After change 4 of
-   plan 2, `Space(S)` replaces `admits_space`. _Tests,_
-   `server/tests/delegations.rs`: an agent limited to public data learns nothing
-   of a private space by rows, the length of a list, a count, search, page,
-   file, receipt, reason text, the exports of another instance, a call from
-   another space, another server (the limit is in the `chain` of plan 9), `cf`
-   export, backup, or the description of the space. One limited to its person
-   sees all that the person sees. +400 −500.
+1. **The limit moves into the clearance.** Built (IDENT-17). `Clearance::new`
+   and `clearance_at` (`server/src/describe/space.rs`) take the limit as a
+   parameter without a default, so whoever builds one has to say it. A page
+   keeps its place for a value above the limit, and shows the rest. Not built:
+   `bounded` still refuses to save a pattern and to read its source, which goes
+   with row 1 of the table in change 2. Another instance that a handler reads is
+   under the limit of its session, although the handler acts with the person's
+   access. After change 4 of plan 2, `Space(S)` replaces `admits_space`. Tests
+   that are missing: search, a count, `cf` export, a backup, and another server
+   (the limit is in the `chain` of plan 9).
 2. **Pages for every session.** _First, on its own:_ `Authority::Export` marks
    an event that calls a verb. `protocol/src/interaction.rs` allows it with an
    owning row, and `client/src/journal.rs`, which signs `Ordinary` today, sets
@@ -301,10 +287,9 @@ result, for example: "Invited Ben to Family. You wrote: 'Invite Ben to Family'."
    that it types into a shared list stays private unless it states a release. _A
    person notices:_ their agent can use the page they are looking at. +400 −50.
    Depends on 2, change 5 of plan 3 and labs#10917.
-5. **A press gives a command.** labs#11150 does it: the claim, the harness that
-   accepts it once, and the pattern documentation. It is built, and its form
-   changes to `CommandByAction`. The rule is that of specs#169. Every pattern
-   may declare such a control in its verified template (plan 11, change 6).
+
+<!-- There is no change 5. The numbers of the others are used elsewhere. -->
+
 6. **No setting names who may give a command.** Remove `surfaces`,
    `command_line` and the lists `commands` in `configuration.rs`, and the match
    in `surfaces.rs`. The subject of typed text is the issuer of the delegation.
@@ -314,7 +299,7 @@ result, for example: "Invited Ben to Family. You wrote: 'Invite Ben to Family'."
    `evidence`, and from change 2 of plan 7 on, Home asks; "Mail Bob my note",
    typed, sends the private note with change 9 and is refused with `label`
    before it. _A person notices:_ pressing "Ask" gets the work done, with no
-   setup. +100 −450. Depends on 5.
+   setup. +100 −450.
 7. **One gate.** `may_leave` replaces both tests in `loop/src/calls.rs` and the
    one for the model in `run.rs`. Remove `SinkVerdict`, `labels::batch`,
    `write_label` and `write_reason`, with their replay in
@@ -348,20 +333,20 @@ result, for example: "Invited Ben to Family. You wrote: 'Invite Ben to Family'."
    tests that. From then on only the agent's person sees the first row, and
    change 9 lets the second one through with a statement. Change 6 of plan 6
    gives the row the limits of the note in place of `User(person)`.
-8. **Standing instructions.** `StandingByAction`, in the places of change 5.
-   `agent_bytes` sends a standing instruction only if the row that the atom
-   names still holds the text. A run that carries out a standing instruction
-   works for the person who gave it, with that person's access and limit,
-   whoever's event led to the run. So Ana's agent can answer what visitors
-   write, if Ana asked for that once. The visitor's text stays data. The control
-   shows how many runs a day the instruction allows, 50 without a number, and
-   what arrives later waits for the next day. An example, and a list in Home of
-   what the person's agents keep doing, with "Stop", which removes the row and
-   cancels its runs (`cancel-request`, plan 6). _Tests:_ a run on a schedule
-   sends the report; a visitor who may only send gets an answer, reads nothing
-   else of Ana's, and cannot start run 51; after "Stop" the next one prepares it
-   and asks. _A person notices:_ "Every Friday, send the report to the team"
-   works. +300. Depends on 6, 7 and change 2 of plan 7.
+8. **Standing instructions.** `StandingByAction`, wherever `CommandByAction`
+   stands. `agent_bytes` sends a standing instruction only if the row that the
+   atom names still holds the text. A run that carries out a standing
+   instruction works for the person who gave it, with that person's access and
+   limit, whoever's event led to the run. So Ana's agent can answer what
+   visitors write, if Ana asked for that once. The visitor's text stays data.
+   The control shows how many runs a day the instruction allows, 50 without a
+   number, and what arrives later waits for the next day. An example, and a list
+   in Home of what the person's agents keep doing, with "Stop", which removes
+   the row and cancels its runs (`cancel-request`, plan 6). _Tests:_ a run on a
+   schedule sends the report; a visitor who may only send gets an answer, reads
+   nothing else of Ana's, and cannot start run 51; after "Stop" the next one
+   prepares it and asks. _A person notices:_ "Every Friday, send the report to
+   the team" works. +300. Depends on 6, 7 and change 2 of plan 7.
 9. **An agent states what it does.** `Stated` in `protocol/src/interaction.rs`
    as `Authority::Stated`, accepted only from a session that acts for somebody.
    `prepare` in `application/event.rs` applies `release` to the stated
@@ -471,14 +456,13 @@ An agent with a page costs what a browser tab costs: measure server memory with
 - §18.3.1.1 (specs#169) lets a stored text keep the claim. State that a
   declaration in the pattern's own plan suffices. §13.13.19.7 has standing
   instructions for browsing: extend them to every act outside.
-- LANG-137, EFFECT-55 and 62, RUN-15: remove "carries no direct command".
-  AGENT-30, 49 and 55, AH-TOOL-4, T-AGENT-4, 7 and 19: only for a call that
+- AGENT-30, 49 and 55, AH-TOOL-4, T-AGENT-4, 7 and 19: only for a call that
   leaves and changes something. AGENT-29: an event states the label of each
   argument (plan 3, change 1), so the Fabric provider attaches one. AGENT-39:
   the network of a child follows from `may_leave`. TOOL-20 and TOOL-48 to 50: change 12. Three
   rows under "Rulings needed" in module 26 are answered: the limits of an
   event's arguments (plan 3), the surfaces that give a command (6), and commands
-  in a request of a pattern (5). `harness/cf-harness/README.md` follows.
+  in a request of a pattern (LABEL-129, RUN-15). `harness/cf-harness/README.md` follows.
   AGENT-56: for every call that leaves. AGENT-50, RUN-26, HTEST-10 and their row
   in module 26: remove the list of surfaces.
 - CFC, pull request F of plan 15: "An agent's statement is evidence that its

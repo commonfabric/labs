@@ -406,6 +406,7 @@ impl SourceRead<'_> {
             true,
             &mut LabelDictionary::new(),
             None,
+            self.peer.limit(live).as_ref(),
         )?;
         let trail = Trail::under(above, instance);
         let (nested, levels) = trail
@@ -413,6 +414,10 @@ impl SourceRead<'_> {
         let mut nested = nested?;
         // What did not fit was not opened.
         let levels = levels.min(trail.room());
+        let (session, display) = nested
+            .policy
+            .session(&nested.session, 0, &nested.labels)
+            .ok()?;
         let frame = nested.frame(installed.hash)?;
         let mut labels = LabelDictionary::new();
         let audience = labels.intern(audience.clone()).ok()?;
@@ -444,6 +449,19 @@ impl SourceRead<'_> {
                         &mut counters,
                     )
                     .ok()?;
+                // Check each part of the source field before it gets the
+                // receiving space's audience.
+                for clearance in [session.clearance(), &display] {
+                    if !commonfabric_core_exec::cfc::readable(
+                        &export.datum,
+                        clearance,
+                        &mut nested.labels,
+                    )
+                    .ok()?
+                    {
+                        return None;
+                    }
+                }
                 let value = commonfabric_core_exec::across::transfer_observing(
                     &export.datum,
                     &nested.labels,
@@ -451,13 +469,7 @@ impl SourceRead<'_> {
                     &audience,
                 )
                 .ok()?;
-                let field = Field::pack(&declaration.plan, &column.ty, &value, &labels).ok()?;
-                // A delegation can bound what its holder reads by label.
-                field
-                    .labels
-                    .iter()
-                    .all(|label| self.peer.verified.admits_label(label))
-                    .then_some(field)
+                Field::pack(&declaration.plan, &column.ty, &value, &labels).ok()
             })();
             match field {
                 Some(field) => {
