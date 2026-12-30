@@ -431,7 +431,7 @@ fn t_tool_8_private_data_stops_registry_requests_and_not_reads_of_acquired_skill
     for outcome in &outcomes[2..4] {
         assert_eq!(
             outcome["disposition"],
-            json!({"state":"refused","class":"destination"})
+            json!({"state":"refused","class":"label"})
         );
     }
     assert_eq!(outcomes[4]["disposition"], ok());
@@ -482,9 +482,6 @@ fn run_20_acquired_skills_are_removed_with_the_last_session_that_names_them() {
         vec![acquire(), says("Finished.")],
         json!({"providers":[registry.entry(),reader()]}),
     );
-    world.configure(
-        &json!({"command_line":{"surface":"kit","subject":harness_kit::binary::SUBJECT}}),
-    );
     let content = store(&world).join("content").join(digest().as_str());
     let run = world.output("run", &["--profile", "main", "Bake."]);
     assert!(
@@ -534,8 +531,6 @@ fn run_20_a_record_that_cannot_be_read_keeps_the_acquired_skills_and_stops_no_ru
         vec![acquire(), says("Finished."), says("Finished again.")],
         json!({"providers":[registry.entry(),reader()]}),
     );
-    let surface = json!({"surface":"kit","subject":harness_kit::binary::SUBJECT});
-    world.configure(&json!({"command_line":surface}));
     let content = store(&world).join("content").join(digest().as_str());
     let first = world.output("run", &["--profile", "main", "Bake."]);
     assert!(first.status.success(), "{first:?}");
@@ -544,7 +539,7 @@ fn run_20_a_record_that_cannot_be_read_keeps_the_acquired_skills_and_stops_no_ru
     fs::create_dir_all(&foreign).unwrap();
     fs::write(foreign.join("call.json"), "{").unwrap();
 
-    world.configure(&json!({"command_line":surface,"retention":{"age_ms":0}}));
+    world.configure(&json!({"retention":{"age_ms":0}}));
     let second = world.output("run", &["--profile", "main", "Rest."]);
 
     assert!(second.status.success(), "{second:?}");

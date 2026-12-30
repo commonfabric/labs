@@ -100,8 +100,7 @@ pub struct Checks {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub enum Evidence {
-    /// The kit binds the part, as the surface the session's configuration
-    /// names, to this subject (RUN-26).
+    /// The kit binds the part to this subject (RUN-26).
     Kit {
         /// The subject who gave the command.
         subject: String,
@@ -116,8 +115,7 @@ pub enum Evidence {
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         no_capture: bool,
     },
-    /// This record, as written: for evidence from an unnamed surface or
-    /// over other bytes.
+    /// The record as written, including its surface and digest.
     Record(Box<PromptEvidence>),
 }
 

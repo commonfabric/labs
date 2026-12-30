@@ -1,7 +1,4 @@
-//! The harness's configuration: the gateways, the surfaces that can give a
-//! command authority, and what a connection may
-//! do. A value that belongs to one deployment is stated here, and the binary
-//! holds a default for none of them (AGENT-6).
+//! The gateways, connection settings and storage of a harness deployment (AGENT-6).
 
 use std::{collections::BTreeMap, path::PathBuf};
 
@@ -9,46 +6,7 @@ use harness_model::GatewayEntry;
 use harness_records::Label;
 use serde::Deserialize;
 
-/// The commands something may give: for each surface, by its name, the
-/// subjects it may give a command of (RUN-26).
-#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
-#[serde(transparent)]
-pub struct Commands(pub BTreeMap<String, Vec<String>>);
-
-impl Commands {
-    /// Whether these hold a command that `subject` gave on `surface`.
-    pub fn admit(&self, surface: &str, subject: &str) -> bool {
-        self.0
-            .get(surface)
-            .is_some_and(|subjects| subjects.iter().any(|held| held == subject))
-    }
-
-    /// The first surface and subject of these that `named` does not hold.
-    fn outside(&self, named: &Self) -> Option<(&str, &str)> {
-        self.0.iter().find_map(|(surface, subjects)| {
-            subjects
-                .iter()
-                .find(|subject| !named.admit(surface, subject))
-                .map(|subject| (surface.as_str(), subject.as_str()))
-        })
-    }
-}
-
-/// Whose command a prompt of `cf-harness run` is (RUN-26). The process that
-/// runs the command is trusted, as the one that starts `serve` on standard
-/// input and output is.
-#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct CommandLine {
-    /// The surface of the configuration that `run` is.
-    pub surface: String,
-    /// The person whose command a prompt of the command line is.
-    pub subject: String,
-}
-
-/// What the connection on standard input and output may do, beside giving
-/// the commands of every surface and subject the configuration names: its
-/// caller is the process that started the harness (RUN-26).
+/// The process that started the harness on standard input and output.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct StandardEntry {
@@ -71,9 +29,6 @@ pub struct StandardEntry {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct SocketEntry {
-    /// The commands a connection may give (RUN-26). Evidence of any other
-    /// is not accepted, and its part is context.
-    pub commands: Commands,
     /// The owners whose stored model credentials a connection's sessions may
     /// use (RUN-26). A session that names another owner is refused, and so
     /// is one that names none where its gateway's entry would give it the
@@ -162,12 +117,6 @@ pub struct Configuration {
     pub requests: Vec<crate::worker::Queue>,
     /// The model gateways, by the name a profile's `model.gateway` states.
     pub gateways: BTreeMap<String, GatewayEntry>,
-    /// The surfaces that can give a command authority, by name, each with
-    /// the subjects whose commands it captures (AGENT-50).
-    pub surfaces: Commands,
-    /// Whose command a prompt of `cf-harness run` is. Absent, it is context
-    /// and authorizes nothing.
-    pub command_line: Option<CommandLine>,
     /// What a connection may do.
     pub connections: Connections,
     /// The work root, which holds the store. Absent, it is the directory
@@ -181,32 +130,6 @@ pub struct Configuration {
     /// this process's memory and its providers are closed, where its
     /// profile states no time (TOOL-1). Absent, it is five minutes.
     pub idle_ms: Option<u64>,
-}
-
-impl Configuration {
-    /// Refuses a right to give commands that names a surface or a subject
-    /// the configuration's `surfaces` do not: it would give none.
-    pub fn check(&self) -> Result<(), String> {
-        let refused = |whose: &str, (surface, subject): (&str, &str)| {
-            format!(
-                "{whose} may give commands of `{subject}` on the surface `{surface}`, and \
-                 `surfaces` does not name the two."
-            )
-        };
-        for (name, entry) in &self.connections.socket {
-            if let Some(outside) = entry.commands.outside(&self.surfaces) {
-                let whose = format!("The socket's entry `{}`", name.as_str());
-                return Err(refused(&whose, outside));
-            }
-        }
-        match &self.command_line {
-            Some(stated) if !self.surfaces.admit(&stated.surface, &stated.subject) => Err(refused(
-                "The command line",
-                (&stated.surface, &stated.subject),
-            )),
-            _ => Ok(()),
-        }
-    }
 }
 
 #[cfg(test)]
@@ -234,7 +157,6 @@ mod tests {
     #[test]
     fn run_12_an_entry_that_states_nothing_may_open_sessions_and_no_more() {
         let entry: SocketEntry = serde_json::from_value(json!({})).unwrap();
-        assert_eq!(entry.commands, Commands::default());
         assert!(entry.credential_owners.is_empty());
         assert!(!entry.inline_profiles);
         assert!(entry.export_roots.is_empty());
@@ -242,29 +164,14 @@ mod tests {
     }
 
     #[test]
-    fn run_26_a_right_to_give_a_command_names_a_surface_and_a_subject_of_the_configuration() {
-        let check = |commands: serde_json::Value, line: serde_json::Value| {
-            let configuration: Configuration = serde_json::from_value(json!({
-                "surfaces": { "console": ["did:key:z6MkAda"] },
-                "connections": { "socket": { "desktop": { "commands": commands } } },
-                "command_line": line,
-            }))
-            .unwrap();
-            configuration.check()
-        };
-        let ada = json!({ "console": ["did:key:z6MkAda"] });
-        assert_eq!(check(ada.clone(), json!(null)), Ok(()));
-        let bea = json!({ "console": ["did:key:z6MkAda", "did:key:z6MkBea"] });
-        assert!(check(bea, json!(null)).unwrap_err().contains("z6MkBea"));
-        let other = json!({ "other": ["did:key:z6MkAda"] });
-        assert!(check(other, json!(null)).unwrap_err().contains("`desktop`"));
-        let line = json!({ "surface": "console", "subject": "did:key:z6MkBea" });
-        assert!(check(ada, line).unwrap_err().contains("command line"));
-    }
-
-    #[test]
-    fn configuration_names_obsolete_destination_settings() {
+    fn configuration_names_each_obsolete_setting() {
         for (settings, field) in [
+            (json!({"surfaces":{}}), "surfaces"),
+            (json!({"command_line":{}}), "command_line"),
+            (
+                json!({"connections":{"socket":{"desk":{"commands":{}}}}}),
+                "commands",
+            ),
             (json!({"destinations":{}}), "destinations"),
             (json!({"gateways":{"example":{"service":{}}}}), "service"),
         ] {

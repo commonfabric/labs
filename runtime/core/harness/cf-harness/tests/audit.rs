@@ -26,7 +26,6 @@ fn recorded() -> (World, String) {
         calls("place_order", json!({"loaves":2})),
         says("Ordered."),
     ]);
-    world.configure(&json!({"command_line":{"surface":SURFACE,"subject":SUBJECT}}));
     let ran = world.output("run", &["--profile", "main", "Order two loaves."]);
     assert!(
         ran.status.success(),
@@ -532,7 +531,6 @@ fn t_run_9_a_closed_session_and_its_files_stay_until_its_required_export_succeed
 #[test]
 fn a_session_without_a_valid_archive_stays_and_the_others_are_removed() {
     let world = World::with_bakery(vec![says("Rye."), says("Wheat.")]);
-    world.configure(&json!({"command_line":{"surface":SURFACE,"subject":SUBJECT}}));
     for _ in 0..2 {
         let ran = world.output("run", &["--profile", "main", "Name a bread."]);
         assert!(ran.status.success());
@@ -575,7 +573,6 @@ fn zero_age_removal_finishes_before_the_local_run_returns() {
     let root = world.export_directory("archive");
     fs::create_dir(&root).unwrap();
     world.configure(&json!({
-        "command_line":{"surface":"kit","subject":harness_kit::binary::SUBJECT},
         "retention":{"age_ms":0,"export_root":root}
     }));
     let result = world.output("run", &["--profile", "main", "Check the bakery."]);
