@@ -544,6 +544,10 @@ impl Identifiers {
                     label(r)?;
                     continue;
                 }
+                if tag == 5 {
+                    crate::payload::optional(r, crate::payload::reason)?;
+                    continue;
+                }
                 let id = if tag == PLACED_UPDATE {
                     previous.ok_or(Error::Encoding)?
                 } else {

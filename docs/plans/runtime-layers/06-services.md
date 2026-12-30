@@ -43,9 +43,6 @@ The daily limits on paid requests apply to the whole space. The server stores
 the counts after each commit and reads them on restart. A stop between those
 writes can lose the count for that commit.
 
-**A press still needs the role `writer`** to send a request
-(`Senders::admits`), wherever its answer is written.
-
 **No server can ask for an embedding.** Nothing in `server/src` fills
 `World::embeddings`, and nothing there answers `Read::Embedding`.
 
@@ -84,13 +81,6 @@ Only the person who asked, and a session that acts for them within its
 delegation, may use this. They pay for the run of their harness.
 
 ## Changes
-
-**2b. The role follows from where the answer is written.** The role test in
-`Senders::admits` goes for presses too. A press needs what `needed_role`
-(plan 5, change 1) says for the fields that the receiving handler can write. _Tests,_
-`stock_effects.rs`: a reader's press stores an answer in their `PerUser` field,
-and with a shared field nothing is sent. _A person notices:_ somebody who may
-only read can use "Explain this". +100 −50. Depends on plan 5, change 1.
 
 **2c. A search by meaning works on a server.** A service of the kind `embed`
 states its model and the length of its vectors. The server fills

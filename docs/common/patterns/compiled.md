@@ -613,16 +613,29 @@ A new instance starts with public data only:
 - A `PatternRef` takes no rows, because its caller does not know the columns of
   the pattern behind it.
 
-An instance can store a `PatternRef` that another instance gave it. Two such
-references are equal if they name the same pattern in the same version of the
-same source, bind the same instances, and the same person bound them. A stored
-reference does not need the instance that supplied it. After an update of the
-source that has the pattern, it gives the version that the space runs. If the
-updated source no longer has the pattern, if a bound instance is removed, or if
-a bound instance no longer gives what the pattern needs, a view paints nothing
-for the reference, and the server refuses an event that creates an instance from
-it with `policy`. The same refusal applies if the pattern now requires an input
-that nothing binds. The rest of the view and the other rows stay as they are.
+An instance can store a `PatternRef` that another instance gave it, or one that
+it binds itself, as in `state.offers.push({ kind: Card.bind({ team }) })`. It
+can also pass a stored reference on through a verb. Two such references are
+equal if they name the same pattern in the same version of the same source and
+bind the same inputs to the same values with the same labels. A stored
+reference does not need the instance that supplied it.
+
+On a branch of a space, an event can store only references that the space already
+had when the branch was made. It is refused with `unsupported` if it stores a new
+one. Store the reference in the space itself, and then make the branch.
+
+A handler creates an instance from a stored reference by calling it with the
+inputs that its type names, as in `entry.kind({ note })`. They can be values,
+instances, and verbs that are bound to one row. An instance with such a verb is
+removed together with that row.
+
+After an update of the source that has the pattern, a stored reference gives the
+version that the space runs. If the updated source no longer has the pattern, if
+a bound instance is removed, or if a bound instance no longer gives what the
+pattern needs, a view paints nothing for the reference, and the server refuses
+an event that creates an instance from it with `policy`. The same refusal
+applies if the pattern now requires an input that nothing binds. The rest of the
+view and the other rows stay as they are.
 
 `cf test` shows the values of an instance that a handler created. It does not run
 the events of that instance, so a test cannot call its verbs, and its `once` and
@@ -2671,6 +2684,108 @@ to it, it reports a `D18` error. A refusal on some paths can produce a
 notice. If a decision depends on a roster, the pattern can compile
 without a notice and the write can still be refused. Test the signed action,
 an unsigned call and what a reader outside the roster can see after each.
+
+## Let a button start an agent
+
+`agent(...)` asks the person's own agent for a run. The run can read and answer.
+It can change something only if the person told it to. A press tells it so where
+the field that the press writes is declared with `CommandByAction`. The handler
+stores the text of the control there, and the request passes this text on:
+
+```tsx
+// Shown as a compiled pattern.
+import {
+  agent,
+  type CommandByAction,
+  type Default,
+  handler,
+  pattern,
+  type PatternState,
+  UI,
+} from "@commonfabric/pattern-language";
+
+interface State {
+  order: CommandByAction<Default<string, "">, typeof place, "Order", "Bakery">;
+  presses: Default<number, 0>;
+  baked: Default<string, "">;
+}
+
+const place = handler<void, State>((_, state) => {
+  state.order = "Order bread";
+  state.presses = state.presses + 1;
+});
+
+const bake = handler<{ loaf: string }, State>(({ loaf }, state) => {
+  state.baked = loaf;
+});
+
+export default pattern((state: PatternState<State>) => {
+  const run = agent<{ answer: string }>(
+    state.order === "" ? undefined : {
+      prompt: ["Use the tools of this bakery.", state.order],
+      key: state.presses,
+    },
+  );
+  return {
+    bake: bake(state),
+    baked: state.baked,
+    [UI]: (
+      <main data-ui-pattern="Bakery" data-ui-event-integrity="Bakery">
+        <button data-ui-action="Order" onClick={place(state)}>
+          Order bread
+        </button>
+        <p>{run.pending ? "Working" : state.baked}</p>
+      </main>
+    ),
+  };
+});
+```
+
+`CommandByAction` takes the same arguments as
+[`TrustedActionWrite`](#review-a-saved-copy) and protects the field in the same
+way. With `TrustedActionWrite` the run also starts, and it has no command. On a
+list, `CommandByAction` holds for each text field of the rows that the handler
+adds.
+
+The command is one of these texts:
+
+- all that the control shows, here "Order bread". A computed value belongs to it
+  if the control lists it in `discloses`: a button `Order {state.count} loaves`
+  gives the command `` `Order ${state.count} loaves` ``, and not "Order" or
+  "loaves" alone. Beside a value that it does not list, or a component such as
+  `cf-chip`, its words are no command, and `cf check` says so;
+- the name of its action, here "Order", if the control has no words of its own,
+  for example only a picture or only `{state.label}`;
+- a text that the page shows and the control lists in `discloses`;
+- a text that the person typed into the control.
+
+The handler of the press may `trim()` the text. After that it can go through
+lists, conditions and handlers that `once` calls, and stays a command as long as
+nothing changes it. A handler that the person starts with another button writes
+a copy that is no command. The field has to be a text or a list whose rows have
+a text field. A record or a list of texts that one field stores has one label
+for everything in it, so the compiler refuses `CommandByAction` there. Pass the
+text as a part of its own: `` `Please: ${state.order}` `` is a new text and no
+command. The other parts of the prompt are background for the run.
+
+A command does not last. It holds for the run that the press starts, also where
+the press first starts a `once` call and that call starts the run. A run that
+something else starts later gets the same text as background: the next day's
+run, a run after another button, after a `send` to another instance, after the
+answer of an agent, a `fetch` or a dialog, or because somebody opens the page.
+Such a run can still read and answer. A press counts for one run, and only for a
+run of the person who pressed. In another person's run the text is quoted. The
+counter in `key` starts a new run for each press, also if the text is the same.
+
+A rule in another space can receive the command when the press starts its
+run. If the rule reads the text because of a later event of its own, the text
+is background.
+
+If a control shows another person's words, the press turns them into the command
+of the person who pressed. Show the whole text beside the button. The browser
+checks that the button is visible and uncovered. The server checks the
+template. Check in the handler who may do something, also if the page shows the
+button only to some people.
 
 ## Call an instance in another space
 

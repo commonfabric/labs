@@ -261,7 +261,7 @@ pub use schema::projection::Edit;
 
 pub use schema::projection::Field;
 
-fn reason(input: &mut Reader) -> Result<UnavailableReason> {
+pub(crate) fn reason(input: &mut Reader) -> Result<UnavailableReason> {
     Ok(match input.byte()? {
         0 => UnavailableReason::Pending,
         1 => UnavailableReason::Syncing,

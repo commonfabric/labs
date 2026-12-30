@@ -581,8 +581,10 @@ pub(super) fn collection<'a>(
                                     {
                                         return Ok(contextual.get(&(key, *id)).cloned());
                                     }
-                                    let clearance =
-                                        crate::describe::clearance_at(principal, classes, time);
+                                    // The evaluator applies the limit of the session.
+                                    let clearance = crate::describe::clearance_at(
+                                        principal, classes, time, None,
+                                    );
                                     branch
                                         .member_source(store, principal, &clearance, key, id)
                                         .map_err(|_| {
@@ -1326,7 +1328,6 @@ impl Subscription {
         let mut request = request.clone();
         let prepared = projection.prepare_search(
             live,
-            peer,
             &mut request,
             installed,
             verified,
@@ -1520,12 +1521,6 @@ impl Subscription {
                 &mut image,
                 dependencies,
             )?;
-        }
-        if !browser {
-            views::withhold_outside_links(plan, &mut image, |l| peer.verified.admits_label(l));
-            if !subscription::admits_image(peer, &image) {
-                return None;
-            }
         }
         if !saved.is_empty() {
             for ((view, _), output) in &mut image {
@@ -2567,8 +2562,6 @@ export const Feed=pattern((s:PatternState<{items:Default<Item[],[]>,selected:Per
                 clearance: &display,
                 has_read_grant: false,
                 grant: None,
-                admits: &|_| true,
-                delegated: &|_| false,
             };
             let control = views::Field {
                 wrapped: false,
@@ -2778,8 +2771,6 @@ export const Feed=pattern((s:PatternState<{items:Default<Item[],[]>,room:Default
                 clearance: &display,
                 has_read_grant: false,
                 grant: None,
-                admits: &|_| true,
-                delegated: &|_| false,
             };
             for (name, &view) in &lock.views.active {
                 let root = ViewId(view);
@@ -3095,6 +3086,108 @@ export const Feed=pattern((s:PatternState<{items:Default<Item[],[]>,selected:Def
             "ftp://example.com#section",
         ] {
             assert!(!outside_url(invalid), "{invalid}");
+        }
+    }
+
+    #[test]
+    fn a_press_can_compose_an_address_without_sending_it_in_the_view() {
+        use commonfabric_core_abi::ViewEncoding;
+        let (plan, lock) = compile_links(
+            r#"
+import {handler,pattern,UI,TITLE,type PatternState,type Default} from "@commonfabric/pattern-language";
+type State={name:Default<string,"Room">, saved:Default<string,"">};
+const save=handler<{value:string},State>((e,s)=>{s.saved=e.value;});
+export const Links=pattern((s:PatternState<State>)=>({
+ [TITLE]:s.name,
+ [UI]:<div>
+ <button onClick={()=>save(s)({value:"https://example.org/"+s.name})}>Save</button>
+ <a href={"https://example.org/"+s.name}>Room</a>
+ <a href="https://example.org/open">Open</a>
+ </div>
+}));
+"#,
+        );
+        let verified = commonfabric_core_verify::verify_plan(&plan).unwrap();
+        let member = link_member(1);
+        let mut labels = LabelDictionary::new();
+        let mut policy = BrowserPolicy::default();
+        let mut rows = vec![];
+        bind_locked_inputs(
+            &plan,
+            &lock,
+            &mut policy,
+            &Default::default(),
+            &mut rows,
+            &labels.public(),
+        )
+        .unwrap();
+        let world =
+            client::materialize(&policy, &plan, rows, &mut labels, &Default::default()).unwrap();
+        let (session, display) = policy.session(&member, 0, &labels).unwrap();
+        let identity = SpaceIdentity::new(&[7; 32]);
+        let bindings = Default::default();
+        let authority = Default::default();
+        let eval = || {
+            Evaluator::new(
+                &verified, &world, &session, &identity, &bindings, &authority,
+            )
+        };
+        let request = BrowserSubscription {
+            id: 1,
+            space: vec![1; 32],
+            instance: vec![2; 32],
+            plan: verified.hash(),
+            view: ViewId(lock.views.active["entry#Links.[UI]"]),
+            params: vec![],
+            window: Default::default(),
+        };
+        let mut image =
+            view_image(&plan, &request, &eval(), &display, &mut labels, true, None).unwrap();
+        views::check_window(eval(), &request, display, &image, &mut labels).unwrap();
+        views::release_links(
+            &plan,
+            &member.principal,
+            &mut image,
+            |_| unreachable!(),
+            outside_url,
+        );
+        // A released and a withheld link share the row with the button.
+        // Neither display encoding is a string that its argument can read.
+        let delivered = views::restore(&plan, &image, &mut labels).unwrap();
+        let view = &plan.views[&request.view];
+        let row = &delivered[&(view.query, 0)].as_ref().unwrap().rows[0];
+        let template = view.template.unwrap();
+        let (_, binding) =
+            commonfabric_core_exec::render::event_binding(&plan.templates[&template].root, &mut 0)
+                .unwrap();
+        let Some(commonfabric_core_ir::plan::EventArgument::Compute { function }) =
+            binding.arguments.values().next()
+        else {
+            panic!("expected an argument computed on press");
+        };
+        let captured = eval()
+            .event_capture(
+                *function,
+                template,
+                Some(row),
+                &mut labels,
+                &mut Default::default(),
+            )
+            .unwrap();
+        assert_eq!(
+            *captured.value,
+            commonfabric_core_exec::Value::Text("https://example.org/Room".into())
+        );
+        policy.inputs.clear();
+        let release = Release {
+            plan: &verified,
+            session: &member,
+            policy: &policy,
+        };
+        for encoding in [ViewEncoding::Base, ViewEncoding::Compact] {
+            let bytes = link_bytes(&release, request.clone(), image.clone(), &[], encoding);
+            assert!(contains(&bytes, "https://example.org/open"));
+            assert!(!contains(&bytes, "https://example.org/Room"));
         }
     }
 
@@ -3495,6 +3588,7 @@ type State = {{"#,
                 request.clone(),
                 image,
                 if by.private { &table } else { &[] },
+                commonfabric_core_abi::ViewEncoding::Base,
             );
             assert_eq!(contains(&bytes, &url), released || selected, "{channel}");
             assert!(!contains(&bytes, "https://x.test/secret"));
@@ -3508,6 +3602,7 @@ type State = {{"#,
         subscription: BrowserSubscription,
         image: views::Image,
         labels: &[(u32, Label)],
+        encoding: commonfabric_core_abi::ViewEncoding,
     ) -> Vec<u8> {
         let first = client::First {
             sequence: 1,
@@ -3526,7 +3621,7 @@ type State = {{"#,
         let checked = release
             .first_views(&first, &[], labels, Some(&[]), image)
             .unwrap();
-        commonfabric_core_abi::encode_first(&checked).unwrap()
+        encoding.first(&checked, &Label::clone).unwrap()
     }
 
     fn contains(bytes: &[u8], s: &str) -> bool {
@@ -3904,6 +3999,7 @@ export const Links=pattern((s:PatternState<State>)=>({
                 request,
                 image,
                 &[],
+                commonfabric_core_abi::ViewEncoding::Base,
             )
         };
         let reader = deliver(&world, 2, false);

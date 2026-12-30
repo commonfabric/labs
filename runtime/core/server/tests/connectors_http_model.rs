@@ -122,6 +122,7 @@ impl Effect {
             replay_key: vec![],
             request_label,
             expires_at_ms: END,
+            response_role: None,
             response_target: target,
         };
         let event = QueuedEvent {

@@ -480,6 +480,8 @@ fn compact_windows_keep_each_fields_own_value_and_label() {
         let mut reference = field(Value::Ref([3; 32]), secret.clone(), false).unwrap();
         reference.references.insert([3; 32], RelationId(7));
         let edits = vec![
+            Edit::Reason(Some(UnavailableReason::Pending)),
+            Edit::Reason(None),
             Edit::Place { id, at: 0 },
             Edit::Update {
                 support: None,

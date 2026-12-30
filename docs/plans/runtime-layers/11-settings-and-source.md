@@ -57,9 +57,6 @@ space's own history. A field added later gets its original default without
 an author. An undo reports rows it cannot change. A recovery by an owner
 applies as a whole (CFC §8.12.10).
 
-**Markers.** 234 `RULING-PENDING` comments name 69 requirements. By module 08, a
-proposal that allows more waits behind a setting that is off.
-
 ## Target
 
 **No setting changes what a label or a declaration means.** A server's
@@ -130,12 +127,6 @@ pub fn readable_revision(&self, viewer: &Clearance, plan: PlanHash)
 
 ## Changes
 
-1. **Markers and the rule about them.** Move the decided requirements in
-   `tasks/check-ruling-markers.ts` to `ruled` and delete their comments. Module
-   08 loses the sentences about settings and about holding back the deployment,
-   and with changes 2 to 6 the settings table. `decisions.md` loses the last row
-   of its rulings. A marker whose refusal ends elsewhere goes with that change.
-   _A person notices:_ nothing. +80 −250.
 2. **Remove what no deployment sets or makes.** `outcome_policies`,
    `OutcomePolicy`, `exec_core::Observation` (not the type of that name in
    `directory/measurement.rs`), `guarded_outcomes`. `kernel/src/succession.rs`,

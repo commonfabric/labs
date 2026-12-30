@@ -36,6 +36,18 @@ impl Output {
     }
 }
 
+pub(super) fn display_column(plan: &ExecutablePlan, id: ViewId, key: u32) -> bool {
+    plan.templates.values().filter(|t| t.view == id).any(|t| {
+        t.holes.values().any(|h| {
+            h.field.0 == key
+                && matches!(
+                    h.sink,
+                    SinkClass::InsideLink | SinkClass::OutsideLink | SinkClass::Title
+                )
+        }) || projected::member_holes(t).any(|h| t.holes[&h].field.0 == key)
+    })
+}
+
 /// Whether a list of the image shows a reason. Only a page that understands
 /// `list-reason` can draw one (CONN-5).
 pub fn has_reason(image: &Image) -> bool {
@@ -920,7 +932,7 @@ fn pack_output(
     #[cfg(not(target_arch = "wasm32"))]
     let packed = {
         let mut packed = packed;
-        member::project(evaluator, id, &output.rows, &mut packed, labels)?;
+        member::project(evaluator, id, &output.rows, &mut packed, labels, display)?;
         packed
     };
     Ok(packed)
@@ -1269,17 +1281,7 @@ pub(super) fn restore_delta(
                 // Only the server may supply a display encoding, and only for a
                 // column that a link, a title or a part shows.
                 if let Some(Stored::Opaque(bytes)) = &field.value
-                    && plan.templates.values().filter(|t| t.view == id).any(|t| {
-                        t.holes.values().any(|h| {
-                            h.field.0 == key
-                                && matches!(
-                                    h.sink,
-                                    SinkClass::InsideLink
-                                        | SinkClass::OutsideLink
-                                        | SinkClass::Title
-                                )
-                        }) || projected::member_holes(t).any(|h| t.holes[&h].field.0 == key)
-                    })
+                    && display_column(plan, id, key)
                 {
                     let [label] = field.labels.as_slice() else {
                         return Err(Refusal::InvalidInput);

@@ -1793,6 +1793,7 @@ impl BrowserCore {
             return publish(outdated());
         };
         let (id, plan) = (place.subscription, place.plan);
+        let source_template = place.template;
         let (receiver, path) = self.receiver(&place);
         let receiver = receiver.to_vec();
         let applied_owner = path.last().and_then(|step| {
@@ -2039,6 +2040,7 @@ impl BrowserCore {
             &gesture,
             source_binding,
             prediction::Place {
+                template: source_template,
                 row: row.as_ref(),
                 dropped: &dropped,
             },

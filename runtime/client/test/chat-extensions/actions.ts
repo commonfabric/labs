@@ -73,7 +73,8 @@ export function visible(bytes: Uint8Array<ArrayBuffer>) {
   }
   for (const window of projectionEdits(bytes, false, "review")) {
     for (const edit of window.edits) {
-      if (edit.kind !== "update") continue;
+      if (edit.kind === "place" || edit.kind === "existence") continue;
+      if (edit.kind !== "update") throw new Error("Unexpected initial edit");
       rows.push(edit.id);
       for (const column of edit.fields.values()) {
         if (column?.value) collect(column.value);
