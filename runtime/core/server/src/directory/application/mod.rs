@@ -19,7 +19,7 @@ mod layout;
 mod pattern;
 pub(super) use context::Edit;
 mod event;
-pub(super) use event::calls::{Answer, Delivered, Delivery};
+pub(super) use event::calls::{Answer, Delivered, Delivery, SentCalls};
 pub(crate) mod exports;
 mod member;
 pub(crate) mod owner_readers;
@@ -509,6 +509,21 @@ impl Worker {
         self.plans.forget_roots();
         self.pages.get_mut().page.lock().expect("index page").take();
         self.changed = None;
+    }
+
+    /// Keeps what `message` left in its tab, for a page that asks again.
+    fn keep_answer(
+        &self,
+        peer: &super::Peer,
+        message: &crate::protocol::EventMessage,
+        kept: &crate::exec_core::answers::Kept,
+    ) {
+        use crate::exec_core::answers::Asked;
+        if let Some(directory) = self.directory.upgrade()
+            && let Some(asked) = Asked::by(&peer.verified, peer.session.principal, message)
+        {
+            directory.answers.keep(asked, kept.clone());
+        }
     }
 
     /// Notes the presses that began the change at `at`, for the rules of other

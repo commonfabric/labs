@@ -9,6 +9,7 @@ import {
   drawAccess,
 } from "../../../ui/src/v2/components/access.ts";
 import { parseAddressStrict, readRowPath, rowPath } from "../address/mod.ts";
+import { recordAccess } from "../render/access.ts";
 import { didFromDigest, parseDid } from "@commonfabric/identity/peer";
 import { bindLinkPress } from "../render/links.ts";
 import { scalarText } from "../render/sinks.ts";
@@ -362,6 +363,26 @@ export function registerRowControls() {
       super(accessStyle);
     }
 
+    #here?: string;
+
+    /** The host binds the local space from the subscription. */
+    set accessHere(value: string | undefined) {
+      if (this.#here === value) return;
+      this.#here = value && /^[0-9a-f]{64}$/.test(value)
+        ? didFromDigest(Uint8Array.fromHex(value))
+        : value;
+      if (this.isConnected) this.#follow();
+    }
+
+    #destination() {
+      const space = this.#fields.get("accessSpace");
+      return space === "here"
+        ? this.#here
+        : typeof space === "string"
+        ? space
+        : undefined;
+    }
+
     /** The compiler projects each part into a separate reviewed hole. */
     set accessAct(value: unknown) {
       this.#set("accessAct", value);
@@ -416,7 +437,7 @@ export function registerRowControls() {
       this.#space = undefined;
       const people = peopleFor(this);
       const subject = this.#fields.get("accessSubject");
-      const space = this.#fields.get("accessSpace");
+      const space = this.#destination();
       if (typeof subject === "string" && parseDid(subject)) {
         const reference = { principal: subject };
         const show = (answer: PersonAnswer) => {
@@ -464,6 +485,11 @@ export function registerRowControls() {
     /** Replacing the display invalidates a press even if a name changes back. */
     override render() {
       const next = drawAccess(this.#fields, this.#space, this.#face);
+      recordAccess(
+        this,
+        this.#fields,
+        next.hasAttribute("data-shown") ? this.#destination() : undefined,
+      );
       const previous = this.shadowRoot!.querySelector("article");
       if (previous?.isEqualNode(next)) return;
       previous?.remove();

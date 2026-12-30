@@ -51,7 +51,11 @@ import {
   projectionFor,
 } from "./pattern-history.ts";
 import { proposalsPanel } from "./proposals.ts";
-import { endDismissal, resumeInterrupted } from "./space-act.ts";
+import {
+  endDismissal,
+  reconcileMembership,
+  resumeInterrupted,
+} from "./space-act.ts";
 import { SAY_SO_MS } from "./waiting.ts";
 
 export { type Connect, directoryFor, localSpace } from "./membership.ts";
@@ -173,6 +177,9 @@ export async function reservedInstance(
 
 /** Keeps the page of a pattern across a lost connection. */
 export interface PatternFrame {
+  /** Rechecks the listed membership after the space ends this view. */
+  withdrawn(): Promise<void>;
+
   /** Says on the page that the connection is gone, and keeps the rest. */
   interrupted(): void;
 
@@ -778,6 +785,13 @@ async function drawPanels(
       interruption.setAttribute("role", "status");
       return {
         frame: {
+          async withdrawn() {
+            if (state.embed || self !== top || did === principal) return;
+            if (await reconcileMembership(connect, await directory(), did)) {
+              clearSidebar();
+              await registeredSidebar(false);
+            }
+          },
           interrupted() {
             page.append(interruption);
           },

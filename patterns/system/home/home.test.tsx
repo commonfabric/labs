@@ -4,6 +4,29 @@ import { button, control, test } from "@commonfabric/pattern-language/test";
 
 import { ProfileFixture as Profile } from "./profile.fixture.tsx";
 import { Home } from "./main.tsx";
+import { ResourceFixture } from "./resources.fixture.tsx";
+
+/** Only the Home owner registers and reads the resources reference. */
+export const resources = test("offers resources only to the owner", (t) => {
+  const owner = t.owner("Owner");
+  const guest = t.writer("Guest");
+  const home = Home({ owner });
+  const first = ResourceFixture({ status: "fresh" });
+  const second = ResourceFixture({ status: "stale" });
+  return [
+    owner.sees(home.resources, undefined),
+    owner.sends(home.setResources, { provider: first }),
+    owner.sees(home.resources, first),
+    guest.sees(home.resources, undefined),
+    guest.sends(home.setResources, { provider: second }).refused("role"),
+    guest.sends(home.setResources, {}).refused("role"),
+    owner.sees(home.resources, first),
+    owner.sends(home.setResources, { provider: second }),
+    owner.sees(home.resources, second),
+    owner.sends(home.setResources, {}),
+    owner.sees(home.resources, undefined),
+  ];
+});
 
 export const agentRequests =
   test("shows only the owner the progress of a run", (t) => {

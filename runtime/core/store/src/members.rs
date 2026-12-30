@@ -324,6 +324,9 @@ pub struct Change {
     pub after: Option<Role>,
     pub cause: Cause,
     pub evidence: Option<Evidence>,
+    /// The installed plan that made the change, if it came from a handler.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pattern: Option<[u8; 32]>,
 }
 
 /// Complete entry for the directory's restore journal (SERVER-48).
@@ -436,6 +439,7 @@ pub(crate) fn prepare(db: &Database) -> Result<()> {
                     },
                     cause: invitation.map_or(Cause::Projection, Cause::Redemption),
                     evidence: None,
+                    pattern: None,
                 })
             } else {
                 None
@@ -474,6 +478,7 @@ fn log(db: &Database, position: u64, change: Option<Change>) -> Result<()> {
 }
 
 impl Writer<'_> {
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn change_member(
         &self,
         actor: Option<PrincipalId>,
@@ -482,6 +487,7 @@ impl Writer<'_> {
         cause: Cause,
         evidence: Option<Evidence>,
         event: Option<Event>,
+        pattern: Option<[u8; 32]>,
     ) -> Result<()> {
         if matches!(subject, Subject::Group(_)) {
             return Err(Error::Format("Unsupported member subject"));
@@ -522,6 +528,7 @@ impl Writer<'_> {
                 after,
                 cause,
                 evidence,
+                pattern,
             };
             self.apply_authority(db, position, Some(change), event)
         })
@@ -578,7 +585,7 @@ impl Store {
 
     /// Projects a trusted grant or genesis entry without a client event.
     pub fn set_member(&mut self, subject: Subject, role: Option<Role>) -> Result<()> {
-        self.write(|w| w.change_member(None, subject, role, Cause::Projection, None, None))
+        self.write(|w| w.change_member(None, subject, role, Cause::Projection, None, None, None))
     }
 
     /// The last membership transition, skipping invitation-only positions.
@@ -595,10 +602,15 @@ impl Store {
 
     /// Reads the ordered owner view, before host authorization.
     pub fn member_changes(&self) -> Result<Vec<Change>> {
+        self.member_changes_after(0)
+    }
+
+    /// Reads just the changes made since the start of a writer turn.
+    pub fn member_changes_after(&self, previous: u64) -> Result<Vec<Change>> {
         self.db()
             .query(
-                "SELECT detail FROM authority_log WHERE detail IS NOT NULL ORDER BY position",
-                [],
+                "SELECT detail FROM authority_log WHERE detail IS NOT NULL AND position>? ORDER BY position",
+                [previous],
                 |r| r.get::<_, Vec<u8>>(0),
             )?
             .iter()

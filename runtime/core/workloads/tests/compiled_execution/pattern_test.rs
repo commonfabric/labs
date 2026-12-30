@@ -705,6 +705,37 @@ export const check=test("clock",t=>{
 }
 
 #[test]
+fn a_dialog_tool_cannot_store_a_reference_to_a_row_of_a_tab() {
+    let report = run(
+        r#"import {pattern,handler,llmDialog,type PatternState,type Default,type PerSession} from "@commonfabric/pattern-language";
+interface Draft {title:string}
+interface State {drafts:PerSession<Default<Draft[],[]>>;current?:Draft}
+const add=handler<{title:string},State>(({title},s)=>{s.drafts.push({title});});
+const keep=handler<{input:string},State>((_,s)=>{
+ const draft=s.drafts.at(-1);
+ if(draft!==undefined)s.current=draft;
+});
+export default pattern((s:PatternState<State>)=>{
+ const update=keep(s);
+ const d=llmDialog({system:"help",tools:{keep:update}});
+ return {add:add(s),addMessage:d.addMessage,update,history:d.messages,drafts:s.drafts.length,kept:s.current!==undefined};
+});"#,
+        r#"import {test, mock, wait} from "@commonfabric/pattern-language/test";
+import P from "./main.tsx";
+export const chat=test("dialog",t=>{
+ const a=t.owner("ada");
+ const p=P({});
+ return [a.sends(p.add,{title:"Bread"}),a.sees(p.drafts,1),
+ mock("model",{ok:'{"text":"go","calls":[{"name":"keep","input":"new"}]}'}),mock("model",{ok:"done"}),
+ a.sends(p.addMessage,{text:"hi"}),wait(1),a.sees(p.history,rows=>rows[3].text==="Tool refused"),a.sees(p.kept,false)];
+});"#,
+        1,
+        None,
+    );
+    assert_eq!(report.kind, ResultKind::Passed, "{report}");
+}
+
+#[test]
 fn dialog_tool_cannot_supply_a_persons_review() {
     let report = run(
         r#"import {pattern,handler,llmDialog,type PatternState,type Default,type TrustedActionWriteWithIntegrity} from "@commonfabric/pattern-language";

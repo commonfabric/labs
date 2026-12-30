@@ -23,7 +23,12 @@ import {
   questionTitle,
   withdraw,
 } from "./asks.tsx";
-import { forgetPiece, savePiece, selectPiece } from "./saved-pieces.ts";
+import {
+  forgetPiece,
+  savePiece,
+  selectPiece,
+  setResources,
+} from "./saved-pieces.ts";
 import {
   agentRuns,
   InboxNotice,
@@ -150,6 +155,8 @@ export const Home = pattern((state: PatternState<HomeInput>, { viewer }) => {
     withdraw: withdraw(state),
     pruneQuestions: pruneQuestions(state),
     asks: isOwner ? questionsView(pending) : [],
+    resources: isOwner ? state.resources : undefined,
+    setResources: setResources(state),
     profile: isOwner ? chosen?.target : undefined,
     profileNames: profileNames(
       state.profiles.filter((entry) => isOwner && !entry.retired),
