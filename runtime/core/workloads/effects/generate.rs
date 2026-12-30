@@ -50,7 +50,12 @@ fn reader(session: u64) -> Demand {
 }
 
 fn clearance(now: u64, facts: &[commonfabric_core_kernel::Atom]) -> Clearance {
-    Clearance::new(&make_principal(now / 1000, facts), &[], Default::default())
+    Clearance::new(
+        &make_principal(now / 1000, facts),
+        &[],
+        Default::default(),
+        None,
+    )
 }
 
 const ASKING: Asking = Asking {

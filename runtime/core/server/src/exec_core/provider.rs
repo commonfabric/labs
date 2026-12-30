@@ -84,6 +84,7 @@ impl projection::Read<'_> {
             self.labels,
             self.actor,
             self.policy.time.saturating_mul(1000).try_into()?,
+            self.policy.access.limit.as_ref(),
         )?;
         if policy.instance != *member.instance.as_bytes()
             || !self
@@ -1071,10 +1072,13 @@ impl BrowserBindings {
         };
         // A session with a read grant also reads what its other person may.
         let granted = self.roots.has_read_grant(actor);
+        let limit = self.roots.limit(actor);
+        let own = move |labels: &LabelStore| {
+            crate::describe::clearance_at(actor.principal, labels, time, limit.as_ref())
+        };
         let admits = move |label: &Label, labels: &LabelStore| {
             FactoredLabel::try_from(label.clone()).is_ok_and(|shape| {
-                (granted
-                    || crate::describe::clearance_at(actor.principal, labels, time).allows(&shape))
+                (granted || own(labels).allows(&shape))
                     && self
                         .roots
                         .check_shapes(actor, labels, std::iter::once(Some(&shape)))
@@ -1159,12 +1163,17 @@ impl BrowserBindings {
         let instance = *provider.as_bytes();
         let root = self.root.as_ref().ok_or("Missing image")?;
         let identity = self.identity.as_ref().ok_or("Missing identity")?;
+        let limit = match read {
+            Some(read) => read.policy.access.limit.clone(),
+            None => self.roots.limit(actor),
+        };
         let Some(policy) = self.reader_policy(
             instance,
             plan,
             labels,
             actor,
             time.saturating_mul(1000).try_into()?,
+            limit.as_ref(),
         )?
         else {
             return Ok(Err(UnavailableReason::Refused));

@@ -637,7 +637,7 @@ fn everyone_can_read_a_request_with_a_typed_text_unless_it_has_readers() {
     };
     let reader = Atom::User(sender.clone());
     let person = make_principal(0, std::slice::from_ref(&reader));
-    let asking = Clearance::new(&person, &[], MemoPosition::default());
+    let asking = Clearance::new(&person, &[], MemoPosition::default(), None);
     let private = vec![vec![reader.clone()]];
     for (integrity, confidentiality, sent) in [
         (vec![], vec![], true),

@@ -63,6 +63,7 @@ fn run_whole(functions: &str, text: &str, label: Label) -> (Datum, TimedLabel) {
             &make_principal(0, &[Atom::User("reader".into())]),
             &[],
             MemoPosition::default(),
+            None,
         ),
         vec![1],
         vec![],

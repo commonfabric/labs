@@ -581,8 +581,10 @@ pub(super) fn collection<'a>(
                                     {
                                         return Ok(contextual.get(&(key, *id)).cloned());
                                     }
-                                    let clearance =
-                                        crate::describe::clearance_at(principal, classes, time);
+                                    // The evaluator applies the limit of the session.
+                                    let clearance = crate::describe::clearance_at(
+                                        principal, classes, time, None,
+                                    );
                                     branch
                                         .member_source(store, principal, &clearance, key, id)
                                         .map_err(|_| {
@@ -1326,7 +1328,6 @@ impl Subscription {
         let mut request = request.clone();
         let prepared = projection.prepare_search(
             live,
-            peer,
             &mut request,
             installed,
             verified,
@@ -1520,12 +1521,6 @@ impl Subscription {
                 &mut image,
                 dependencies,
             )?;
-        }
-        if !browser {
-            views::withhold_outside_links(plan, &mut image, |l| peer.verified.admits_label(l));
-            if !subscription::admits_image(peer, &image) {
-                return None;
-            }
         }
         if !saved.is_empty() {
             for ((view, _), output) in &mut image {
@@ -2565,8 +2560,6 @@ export const Feed=pattern((s:PatternState<{items:Default<Item[],[]>,selected:Per
                 clearance: &display,
                 has_read_grant: false,
                 grant: None,
-                admits: &|_| true,
-                delegated: &|_| false,
             };
             let control = views::Field {
                 wrapped: false,
@@ -2776,8 +2769,6 @@ export const Feed=pattern((s:PatternState<{items:Default<Item[],[]>,room:Default
                 clearance: &display,
                 has_read_grant: false,
                 grant: None,
-                admits: &|_| true,
-                delegated: &|_| false,
             };
             for (name, &view) in &lock.views.active {
                 let root = ViewId(view);

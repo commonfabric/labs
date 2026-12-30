@@ -58,7 +58,7 @@ use commonfabric_core_store::{
 use std::{borrow::Cow, collections::BTreeMap};
 
 use super::{
-    compose::{Effects, Trail},
+    compose::{Effects, ProjectionFor, Trail},
     layout,
 };
 type Prepared = (EventOverlay, Vec<OutboxRequest>, Effects);
@@ -2828,7 +2828,8 @@ impl Execution<'_> {
                         .flat_map(super::cursor::Named::window_relations)
                         .collect();
                     live.projection_of(
-                        peer, instance, installed, share, named, &windows, None, false, self.began,
+                        peer, instance, installed, share, named, &windows, None, None, false,
+                        self.began,
                     )
                 }
                 None => {
@@ -2837,7 +2838,9 @@ impl Execution<'_> {
                         Input::Demand(reader, _) => reader.peer,
                         _ => peer,
                     };
-                    self.project_with(actor, reader, instance, installed, false, labels, named)
+                    self.project_with(
+                        actor, reader, instance, installed, false, labels, named, None,
+                    )
                 }
             }
             .ok_or(ReasonClass::NotFound)?
@@ -2949,7 +2952,16 @@ impl Execution<'_> {
             let recipient = service.map_or(Recipient::Service, |s| s.spec.recipient);
             world.services.insert(id, recipient);
         }
-        let (mut caller, display) = policy.session(&session, 0, &labels)?;
+        let (mut caller, actor_display) = policy.session(&session, 0, &labels)?;
+        let limit = peer.and_then(|peer| match self.live {
+            Some(live) => peer.limit(live),
+            None => peer.verified.limit(
+                self.application.space_id,
+                &commonfabric_core_exec::roles::SpaceRoles::new(self.store.members()),
+            ),
+        });
+        let told = crate::exec_core::told(&policy, limit.clone(), &session, &labels)?;
+        let display = told.as_ref().unwrap_or(&actor_display);
         if let Some(creator) = self.core.and_then(|core| {
             core.instance_creator(commonfabric_core_ir::identity::Id::from_bytes(instance))
         }) {
@@ -3698,9 +3710,16 @@ impl Execution<'_> {
             given.add(plan, input, &value, place, supplied);
             args.push(value);
         }
+        // A later session of the same person can ask for this outcome.
+        // Keep the person's labeled receipt and apply the session limit at
+        // each delivery (CALL-15, CALL-21).
+        let viewer = match input {
+            Input::Verb(..) | Input::Call(_) => &actor_display,
+            _ => display,
+        };
         let invoke = |args, labels: &mut _| {
             let invoked =
-                evaluator.invoke_labeled(handler, args, event.ingress, labels, fuel, &display);
+                evaluator.invoke_labeled(handler, args, event.ingress, labels, fuel, viewer);
             if world.withheld.read().is_some() {
                 return Err(self.notes.unread(&world, ReasonClass::Unavailable));
             }
@@ -3757,7 +3776,7 @@ impl Execution<'_> {
                                     labels: &mut _| {
             run.refuse_foreign_files(&self.core?.space_id(), plan, display, labels)
         };
-        if let Some(disposition) = refuse_foreign_files(&run, plan, &display, &mut labels) {
+        if let Some(disposition) = refuse_foreign_files(&run, plan, display, &mut labels) {
             return declined(disposition);
         }
         if client::tab_lists::leaves_row(plan, &run) {
@@ -3789,7 +3808,16 @@ impl Execution<'_> {
             }
             // Nothing says that an event had an effect if its outcome does not
             // (CALL-16).
-            let disclosed = matches!(disposition, Disposition::Committed { .. });
+            let disclosed = matches!(disposition, Disposition::Committed { .. })
+                && told.as_ref().is_none_or(|viewer| {
+                    observation.as_ref().is_some_and(|entry| {
+                        let label = entry
+                            .disposition_label()
+                            .unwrap_or_else(|| entry.label.clone());
+                        commonfabric_core_kernel::FactoredLabel::try_from(label)
+                            .is_ok_and(|shape| viewer.allows(&shape))
+                    })
+                });
             *ui.returned.borrow_mut() = disclosed
                 .then(|| {
                     client::tab_changes(
@@ -3928,10 +3956,9 @@ impl Execution<'_> {
                 .composed(
                     peer,
                     forwarded,
-                    false,
                     &mut labels,
                     &Trail::new(id),
-                    written,
+                    ProjectionFor::Handler(written),
                 )
                 .ok_or(ReasonClass::Policy)?;
             let mut frame = recipient.frame(forwarded.hash).ok_or(ReasonClass::Policy)?;
@@ -4021,6 +4048,8 @@ impl Execution<'_> {
                 })?;
             // The receiver's own policies protect what it stores.
             let (_, display) = recipient.policy.session(&session, 0, &labels)?;
+            let told = crate::exec_core::told(&recipient.policy, limit, &session, &labels)?;
+            let display = told.unwrap_or(display);
             let plan = &forwarded.plan;
             if let Some(disposition) = refuse_foreign_files(&run, plan, &display, &mut labels) {
                 return declined(disposition);
@@ -4536,7 +4565,7 @@ impl Execution<'_> {
         };
         let mut branch_rows = if let Some((view, _)) = &installed.branch {
             let clearance =
-                crate::describe::clearance_at(actor, &classes, event.admitted_at_seconds());
+                crate::describe::clearance_at(actor, &classes, event.admitted_at_seconds(), None);
             let keys = changed
                 .iter()
                 .filter(|k| installed.ui.is_none() || !super::context::contextual(plan, k.relation))
@@ -4998,13 +5027,17 @@ impl Execution<'_> {
                         return false;
                     }
                     let time = event.admitted_at_seconds();
-                    let clearance = crate::describe::clearance_at(actor, &classes, time);
+                    let limit = peer.verified.limit(
+                        self.application.space_id,
+                        &commonfabric_core_exec::roles::SpaceRoles::new(self.store.members()),
+                    );
+                    let clearance =
+                        crate::describe::clearance_at(actor, &classes, time, limit.as_ref());
                     may_report_loss(
                         world.field_labels.get(&(k.relation, *field)),
                         row.fields.get(field),
                         &labels,
                         &clearance,
-                        |label| peer.verified.admits_label(label),
                     )
                 });
                 not_kept.extend(lost.map(|field| NotKept::Field {
@@ -5378,9 +5411,8 @@ fn may_report_loss(
     value: Option<&Datum>,
     labels: &commonfabric_core_kernel::LabelDictionary,
     clearance: &commonfabric_core_kernel::Clearance,
-    admits: impl Fn(&commonfabric_core_kernel::Label) -> bool,
 ) -> bool {
-    use commonfabric_core_kernel::{Atom, Label};
+    use commonfabric_core_kernel::Atom;
     let (Some(declared), Some(value)) = (declared, value) else {
         return false;
     };
@@ -5390,10 +5422,6 @@ fn may_report_loss(
             shape.exchange_units().is_empty()
                 && !atoms.any(|atom| matches!(atom, Atom::Expires(_) | Atom::Ttl(_)))
                 && clearance.allows(shape)
-                && admits(&Label {
-                    confidentiality: shape.confidentiality().to_vec(),
-                    integrity: shape.integrity().to_vec(),
-                })
         })
     })
 }
@@ -5412,11 +5440,15 @@ fn a_notice_of_a_dropped_value_checks_the_field_and_the_value() {
     let public = labels.public();
     let reports =
         |facts: &[Atom], field, label: &commonfabric_core_kernel::TimedLabel, limited: bool| {
-            let clearance = Clearance::new(&make_principal(0, facts), &[], Default::default());
+            let limit = limited.then(Vec::new);
+            let clearance = Clearance::new(
+                &make_principal(0, facts),
+                &[],
+                Default::default(),
+                limit.as_ref(),
+            );
             let text = Datum::new(Value::Text("typed".into()), label.clone());
-            may_report_loss(Some(field), Some(&text), &labels, &clearance, |shape| {
-                !limited || shape.confidentiality.is_empty()
-            })
+            may_report_loss(Some(field), Some(&text), &labels, &clearance)
         };
     let writer = [Atom::User(did(&[2; 32]))];
     assert!(reports(&writer, &public, &public, false));
@@ -5455,7 +5487,7 @@ fn reads_instance(
     let classes = reader.read(|s| Ok(commonfabric_core_store::labels::LabelStore::load(s)))??;
     let shape = classes.class_shape(class).ok_or("Missing instance label")?;
     Ok(shape.exchange_units().is_empty()
-        && crate::describe::clearance(actor, &classes).allows(shape))
+        && crate::describe::clearance(actor, &classes, None).allows(shape))
 }
 
 /// The plan of an instance, where it still is the one that `hash` names. `lock`
@@ -5650,9 +5682,10 @@ impl Live {
         self.application.sweep_journal(&dispatcher, settings);
         let requests_changed = std::mem::take(&mut dispatcher.requests_changed);
         let only_sends = self.application.response_turns.only_sends(unsent);
-        // A failed final attempt can leave a retry ready with no active
-        // channel. Start it on the next tick through the same handoff.
-        self.application.pending = !self.application.refresh_demand.is_empty() || only_sends;
+        // Unsent requests need another turn even when this one gives
+        // responses a chance. A final attempt can also leave a retry
+        // ready with no active channel.
+        self.application.pending = !self.application.refresh_demand.is_empty() || unsent;
         if !self.application.pending {
             let waiting = dispatcher.waiting_for_workers(&registry, time, worker_deadline)?;
             if let Some(channel) = deadline {
@@ -6871,6 +6904,7 @@ impl Live {
             false,
             &mut commonfabric_core_kernel::LabelDictionary::new(),
             Some(super::cursor::Named::rows(Default::default())),
+            peer.limit(self).as_ref(),
         )?;
         let plan = &installed.plan;
         let controllers = self

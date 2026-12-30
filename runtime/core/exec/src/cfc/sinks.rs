@@ -280,7 +280,7 @@ mod tests {
         let reader = Atom::User("reader".into());
         let clearance = |atom| {
             let principal = make_principal(0, std::slice::from_ref(&atom));
-            Clearance::new(&principal, &[], MemoPosition::default())
+            Clearance::new(&principal, &[], MemoPosition::default(), None)
         };
         let display = clearance(reader.clone());
         let other = clearance(Atom::User("other".into()));
@@ -355,6 +355,7 @@ mod tests {
             &make_principal(0, std::slice::from_ref(&reader)),
             &[],
             MemoPosition::default(),
+            None,
         );
         let secret = labels
             .intern(Label {
@@ -407,7 +408,7 @@ mod tests {
         let reader = Atom::User("reader".into());
         let clearance = |atom| {
             let principal = make_principal(0, std::slice::from_ref(&atom));
-            Clearance::new(&principal, &[], MemoPosition::default())
+            Clearance::new(&principal, &[], MemoPosition::default(), None)
         };
         let displays = [
             (clearance(reader.clone()), true),
@@ -439,6 +440,7 @@ mod tests {
             &make_principal(0, std::slice::from_ref(&reader)),
             &[],
             MemoPosition::default(),
+            None,
         );
         let secret = labels
             .intern(Label {
@@ -486,6 +488,7 @@ mod tests {
             &make_principal(0, std::slice::from_ref(&reader)),
             &[],
             MemoPosition::default(),
+            None,
         );
         let public = labels.public();
         let private = labels
