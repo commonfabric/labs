@@ -334,7 +334,8 @@ fn check_bindings<'a>(
             // This branch still has the consumer at its base. The main line
             // may have advanced its stored plan to one without this input.
             let historical = matches!(view, View::Branch { space, .. }
-                if space.removed_instance(edge.child.id));
+                if space.removed_instance(edge.child.id)
+                    || !external && space.removed_instance(edge.provider));
             // The remote plan is checked at use. Do not look up its address
             // digest as a local endpoint or permit a stronger minimum.
             if let Some(Versions { old, new }) = consumes.filter(|_| external) {
@@ -820,11 +821,11 @@ pub(crate) fn passed_list(plan: &ExecutablePlan, ty: TypeId) -> Option<RelationI
         .map(|(&id, _)| id)
 }
 
-/// A binding to a removed provider needs a slot of its kind. Its provider
-/// can supply neither values nor calls against a particular interface.
+/// A consumer can drop the input of a removed provider. If it keeps the
+/// input, the binding still needs a slot of its kind.
 fn keeps_slot(old: &PlanSchema<'_>, new: &VerifiedPlan<'_>, edge: &RetainedBinding) -> bool {
     let Some(input) = new.inputs.get(&edge.input) else {
-        return false;
+        return true;
     };
     if matches!(edge.binding.source, Source::Instance(_) | Source::Verb(_)) {
         return matches!(
@@ -1089,6 +1090,8 @@ fn minimum_fits(
         let Some(v) = provider.interface.verbs.get(&key) else {
             return false;
         };
+        // The provider can then take less or give more than it did, since only
+        // what this reader sends and expects counts.
         let sent = Arguments::required(reader, interface, id);
         let received = Arguments::exported(provider, key);
         let Some((sent, received)) = sent.zip(received) else {
@@ -1096,6 +1099,7 @@ fn minimum_fits(
         };
         if !keeps_arguments(reader, sent, provider, received)
             || !reader.accepts_export(verb.result, provider, v.result)
+            || !same_callers(bound, provider, key)
         {
             return false;
         }
@@ -1106,7 +1110,6 @@ fn minimum_fits(
                 verb: verb.name.current.clone(),
             });
         }
-        contract.verbs.insert(key);
     }
     for query in minimum.queries.values() {
         if let Some(binding) = reader.member_query(query, provider) {
@@ -1197,11 +1200,12 @@ fn verb_fits(old: &PlanSchema<'_>, new: &PlanSchema<'_>, v: &VerbSource) -> bool
             || (captures(old)
                 && captures(new)
                 && a.state == b.state
+                // The handler reads the captured row from its own space.
                 && old
                     .inputs
                     .get(&InputId(v.captured_input))
                     .zip(new.inputs.get(&InputId(v.captured_input)))
-                    .is_some_and(|(input, next)| old.accepts_export(input.ty, new, next.ty))))
+                    .is_some_and(|(input, next)| old.keeps_stored(input.ty, new, next.ty))))
         && old.interface.owner_handlers.contains(&id) == new.interface.owner_handlers.contains(&id)
         && old.interface.sender_handlers.contains(&id)
             == new.interface.sender_handlers.contains(&id)
