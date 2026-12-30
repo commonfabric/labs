@@ -6808,6 +6808,7 @@ fn commit_batch(
     let limits = BatchLimits::default();
     let time = queued.admitted_at_ms;
     let mut overlay = overlay;
+    let mut effects = effects;
     if !effects.staged_labels.is_empty() {
         let invalid = |_| binding::Error::Format("Cannot stage event labels");
         let classes = LabelStore::open(store).map_err(invalid)?;
@@ -6841,7 +6842,7 @@ fn commit_batch(
         // Record the event's own classes first, so that they keep the numbers
         // that its rows hold. A claim needs the registry as it is afterward.
         record_classes(store, &effects.staged_labels)?;
-        for child in &effects.children {
+        for child in &mut effects.children {
             match child.prepare(store, actor)? {
                 Ok(rows) => overlay.upserts.extend(rows),
                 Err(class) => {
@@ -7281,8 +7282,14 @@ impl super::Worker {
                 super::stored_roles(s, &self.plans, &installed, id, &mut labels, |_| {})
             })?;
             let roles = super::inputs::people(roles);
-            let missing = super::unregistered_audiences(&installed.plan, &roles, actor, &labels)
-                .map_err(|_| unlabeled())?;
+            let missing = super::unregistered_audiences(
+                self.space_id,
+                &installed.plan,
+                &roles,
+                actor,
+                &labels,
+            )
+            .map_err(|_| unlabeled())?;
             if !missing.is_empty() {
                 labels
                     .intern_labels(store, &missing)

@@ -801,3 +801,82 @@ async fn a_called_verb_changes_the_members_with_the_event() {
     assert!(holds(&rows(&mut owner, page, view, None).await, "[gone]"));
     server.stop().await;
 }
+
+/// A page that keeps boxes. A wish in a box belongs to whoever stored it.
+const BOXES: &str = r#"
+import {
+    handler, pattern, type Confidential, type CurrentPrincipal, type Default, type InstanceRef,
+    type PatternState, type Verb,
+} from "@commonfabric/pattern-language";
+type Own = readonly [{type: "https://commonfabric.org/cfc/atom/User"; subject: CurrentPrincipal}];
+interface Asking { wish: string; asked: number; ask: Verb<{text: string}> }
+type Kept = {wish: Confidential<string, Own>; asked: Default<number, 0>};
+const ask = handler<{text: string}, Kept>(({text}, s) => {
+    s.wish = text;
+    s.asked = s.asked + 1;
+});
+const Box = pattern((s: PatternState<Kept>) => ({ask: ask(s), wish: s.wish, asked: s.asked + 0}));
+type State = {boxes: Default<{box: InstanceRef<Asking>}[], []>; news: Default<string, "none">};
+const make = handler<void, State>((_, s) => {
+    const first: InstanceRef<Asking> = Box({wish: "rye"});
+    const second: InstanceRef<Asking> = Box({wish: "oat"});
+    s.boxes.push({box: first});
+    s.boxes.push({box: second});
+    s.news = "made";
+});
+const change = handler<void, State>((_, s) => {
+    for (const row of s.boxes) row.box.ask({text: "spelt"});
+    s.news = "changed";
+});
+export const Page = pattern((s: PatternState<State>) => ({
+    make: make(s), change: change(s), news: `[${s.news}]`,
+    asked: `[${s.boxes.map(row => `${row.box.asked}`).join(", ")}]`,
+    wishes: `[${s.boxes.map(row => row.box.wish).join(", ")}]`,
+}));
+"#;
+
+/// LABEL-130. The values that an event gives to several new instances, and those that
+/// called verbs store, belong to the person of the event. Its other writes do not.
+#[tokio::test]
+async fn what_called_and_new_instances_store_in_a_private_place_belongs_to_the_person() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let (mut owner, space) = setup(&server).await;
+    let lock = pattern(&mut owner, space, BOXES, 11).await;
+    let page = instance(&mut owner, space, &lock, 12, &[]).await;
+    let writer = SpaceVerb::Grant(person(OTHER), Role::Writer);
+    commit(&mut owner, space, 13, writer).await;
+    for (n, author, reader, verb, asked, wishes) in [
+        (21, OTHER, OWNER, "make", "[0, 0]", "[rye, oat]"),
+        (22, OTHER, OWNER, "change", "[1, 1]", "[spelt, spelt]"),
+        // Whoever stores a value last has it.
+        (23, OWNER, OTHER, "change", "[2, 2]", "[spelt, spelt]"),
+    ] {
+        let mut author = server.connect(author).await;
+        let mut reader = server.connect(reader).await;
+        invoke_unit(&mut author, page, verb, n).await;
+        for person in [&mut author, &mut reader] {
+            let shown = rows(person, page, lock.views.active["entry#Page.asked"], None).await;
+            assert!(
+                holds(&shown, asked),
+                "{verb}: {}",
+                String::from_utf8_lossy(&shown)
+            );
+            let shown = rows(person, page, lock.views.active["entry#Page.news"], None).await;
+            assert!(!holds(&shown, "[none]"), "{verb}");
+        }
+        let view = lock.views.active["entry#Page.wishes"];
+        let shown = rows(&mut author, page, view, None).await;
+        assert!(
+            holds(&shown, wishes),
+            "{verb}: {}",
+            String::from_utf8_lossy(&shown)
+        );
+        let shown = read(&mut reader, page, view, vec![], None).await;
+        assert!(
+            matches!(shown, ServerMessage::Refusal(_)),
+            "{verb}: {shown:?}"
+        );
+    }
+    server.stop().await;
+}

@@ -320,6 +320,11 @@ class TestElement extends TestNode implements DomElement {
     return !event.defaultPrevented;
   }
 
+  /** Reviewed controls query their access displays in document order. */
+  querySelectorAll(tag: "cf-access"): TestElement[] {
+    return this.descendants(tag);
+  }
+
   /** Finds matching elements at any depth of a rendered subtree. */
   descendants(tag: string): TestElement[] {
     return this.elements().flatMap((child) =>
@@ -327,6 +332,11 @@ class TestElement extends TestNode implements DomElement {
         ? [child, ...child.descendants(tag)]
         : child.descendants(tag)
     );
+  }
+
+  /** Supports a selector that is one tag name. */
+  querySelectorAll(tag: string): TestElement[] {
+    return this.descendants(tag);
   }
 
   elements(tag?: string): TestElement[] {

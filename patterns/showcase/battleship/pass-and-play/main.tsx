@@ -243,6 +243,13 @@ export default pattern((s: PatternState<Match>) => {
     [UI]: (
       <section style="font-family:system-ui;color:#e2e8f0;background-color:#0f172a;text-align:center;padding:20px">
         <h1>BATTLESHIP</h1>
+        <span
+          data-pending-output="turn"
+          role="status"
+          style="display:block;min-height:1.5em"
+        >
+          {playing ? s.lastMessage : ""}
+        </span>
         <div style={transitionStyle}>
           {s.hidden && (
             <div>
@@ -250,6 +257,8 @@ export default pattern((s: PatternState<Match>) => {
               <p>Make sure the other player isn't looking!</p>
               <button
                 type="button"
+                data-pending-group="turn"
+                data-pending-text={`Player ${s.currentTurn}'s turn - fire at the enemy board!`}
                 onClick={() => playerReady({})}
               >
                 {prompt}
@@ -264,6 +273,8 @@ export default pattern((s: PatternState<Match>) => {
               <p>All enemy ships have been sunk!</p>
               <button
                 type="button"
+                data-pending-group="turn"
+                data-pending-text="New game · Player 1's turn"
                 onClick={() => resetGame({})}
               >
                 Play Again
@@ -274,11 +285,12 @@ export default pattern((s: PatternState<Match>) => {
         <div style={gameStyle}>
           {playing && (
             <div>
-              <p role="status">{s.lastMessage}</p>
               <div style={passStyle}>
                 {s.awaitingPass && (
                   <button
                     type="button"
+                    data-pending-group="turn"
+                    data-pending-text={`Next turn: Player ${s.currentTurn}`}
                     onClick={() => passDevice({})}
                   >
                     {passLabel}
@@ -318,6 +330,8 @@ export default pattern((s: PatternState<Match>) => {
                         type="button"
                         aria-label={cell.label}
                         title={cell.label}
+                        data-pending-group="turn"
+                        data-pending-text={`Target: ${cell.label}`}
                         style={cell.style}
                         disabled={s.awaitingPass || cell.content !== ""}
                         onClick={() =>
@@ -336,7 +350,14 @@ export default pattern((s: PatternState<Match>) => {
             </div>
           )}
         </div>
-        <button type="button" onClick={() => resetGame({})}>Reset Game</button>
+        <button
+          type="button"
+          data-pending-group="turn"
+          data-pending-text="New game · Player 1's turn"
+          onClick={() => resetGame({})}
+        >
+          Reset Game
+        </button>
       </section>
     ),
   };
