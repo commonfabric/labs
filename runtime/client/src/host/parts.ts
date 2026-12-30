@@ -19,6 +19,7 @@ interface Place {
   readonly depth: number;
   readonly choice: "public" | "private";
   subscription?: number;
+  onScreen?: boolean;
   cancel?: () => void;
   title?: string;
   notice?: HTMLElement;
@@ -253,6 +254,11 @@ export class Parts {
     });
   }
 
+  /** Whether a hit on the screen started this subscription. */
+  openedOnScreen(subId: number): boolean {
+    return this.#opened.get(subId)?.onScreen === true;
+  }
+
   /** Starts visible parts after the render batch, before the next frame. */
   #openVisible() {
     const added = this.#added;
@@ -269,7 +275,10 @@ export class Parts {
       if (x >= endX || y >= endY) return false;
       return hitsPlace(element, (x + endX) / 2, (y + endY) / 2);
     });
-    for (const place of visible) this.#load(place);
+    for (const place of visible) {
+      place.onScreen = true;
+      this.#load(place);
+    }
   }
 
   #observe = () => {

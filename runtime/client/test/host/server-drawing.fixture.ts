@@ -56,7 +56,15 @@ const overBudget = location.pathname === "/limit";
 const limited = location.pathname === "/retry";
 let refused: number | undefined;
 export let reopened = false;
-const starting = location.pathname === "/starting"
+const margin = location.pathname === "/margin";
+/** The worker starts checking the page before its parts mount. */
+export let dispatchedBeforeMount = false;
+/** The number of parts that requested their first view. */
+export let opened = 0;
+let receivedPart = false;
+/** Whether the worker painted after receiving the visible part. */
+export let paintedPart = false;
+const starting = margin || location.pathname === "/starting"
   ? Promise.withResolvers<Uint8Array<ArrayBuffer>>()
   : undefined;
 const withPart = location.pathname === "/part" || overBudget || limited ||
@@ -69,12 +77,18 @@ const member = new TextEncoder().encode(
     tokens: [],
   }),
 );
+const members = margin ? [0, 1] : [0];
 const board = {
   key: key(2, planHash),
   definition: template({
     kind: "Fragment",
-    children: [{ kind: "MemberView", member: 0, interface: 0, view: 0 }],
-  }, [{ kind: "ComponentProperty", property: "member" }]),
+    children: members.map((member) => ({
+      kind: "MemberView" as const,
+      member,
+      interface: 0,
+      view: 0,
+    })),
+  }, members.map(() => ({ kind: "ComponentProperty", property: "member" }))),
   constants: new Map(),
 };
 
@@ -169,7 +183,11 @@ const transport: RowTransport = {
       );
     }
     if (message.kind === "subscribe") {
-      if (message.page) part = message.subId;
+      if (message.page) {
+        opened++;
+        if (margin && opened === 2) return true;
+        part = message.subId;
+      }
       if (limited && message.page && refused === undefined) {
         refused = message.requestId;
         queueMicrotask(() =>
@@ -206,7 +224,7 @@ const transport: RowTransport = {
                 templateKey: board.key,
                 parent: { kind: "root", subId: 1 },
               },
-              setHole(1, 0, member),
+              ...members.map((hole) => setHole(1, hole, member)),
             ],
           })
           : payload({ templates, changes: screen(1, "Drawn") }),
@@ -236,7 +254,11 @@ const host = new RowClientHost({
   sessionId: "a4".repeat(32),
   core: {
     deliver() {
-      if (starting && !part) return starting.promise;
+      if (starting && !part) {
+        dispatchedBeforeMount = !root.querySelector("cf-part");
+        return starting.promise;
+      }
+      if (part) receivedPart = true;
       if (!part || !overBudget) return reply();
       const writer = new FrameWriter();
       writer.u8(1);
@@ -245,7 +267,13 @@ const host = new RowClientHost({
       return writer.finish();
     },
     submit: () => reply(),
-    tick: () => reply(staged),
+    deliverAndTick: margin
+      ? () => Promise.resolve([reply(), reply(staged)])
+      : undefined,
+    tick() {
+      paintedPart = receivedPart;
+      return reply(staged);
+    },
     unsubscribe: () => reply(),
   },
   codec,
