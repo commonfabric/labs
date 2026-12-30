@@ -36,6 +36,7 @@ import {
   decodeSpaceMessage,
   type Described,
   encodeControl,
+  invitesBack,
   type KnownServerMessage,
   openKeys,
   type ResolvedMessage,
@@ -391,7 +392,7 @@ export class Connection {
     if (message.kind === "refused") {
       this.#opening = undefined;
       opening.ready.reject(
-        message.reason === "unavailable"
+        message.reason === "unavailable" || invitesBack(message)
           ? new ServerUnavailable(message.retryAfterMs)
           : new Error([message.reason, ...message.features].join(" ")),
       );

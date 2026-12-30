@@ -122,6 +122,7 @@ async fn t_conn_16_and_space_12_signed_grant_has_no_preflight_and_slots_are_isol
         .unwrap()
         .plan_hash
         .0;
+    let created_at_ms = now();
     let mut signed = wire::Signed {
         request_id: 3,
         session_slot: 0,
@@ -130,7 +131,7 @@ async fn t_conn_16_and_space_12_signed_grant_has_no_preflight_and_slots_are_isol
             branch: None,
             client_event_id: vec![33; 32],
             event_seq: 1,
-            created_at_ms: now(),
+            created_at_ms,
             action: wire::Action::Event(Box::new(wire::Event {
                 target: wire::Target {
                     instance,
@@ -139,7 +140,15 @@ async fn t_conn_16_and_space_12_signed_grant_has_no_preflight_and_slots_are_isol
                 },
                 plan_hash,
                 arguments: SpaceVerb::Grant(person(2), Role::Reader).arguments(),
-                authority: wire::Authority::Space(2),
+                authority: wire::Authority::Space(Box::new(wire::SignedAct {
+                    act: wire::Act {
+                        space: id(10),
+                        verb: 1,
+                        terms: SpaceVerb::Grant(person(2), Role::Reader).arguments(),
+                    },
+                    surface: 2,
+                    until_ms: created_at_ms + wire::ACT_LIFETIME_MS,
+                })),
                 session_scope_values: vec![],
                 dependencies: vec![],
                 after_burst_id: None,
@@ -150,7 +159,7 @@ async fn t_conn_16_and_space_12_signed_grant_has_no_preflight_and_slots_are_isol
         signature: vec![],
     };
     let payload = signed.payload(a.session_anchor, None, sha256).unwrap();
-    assert!(payload.starts_with(b"cf-space-gesture-v2\0"));
+    assert!(payload.starts_with(b"cf-space-gesture-v3\0"));
     signed.signature = key(1).try_sign_cose(&payload).unwrap().to_vec();
     for _ in 0..2 {
         let bytes = exchange(&mut s, signed.encode().unwrap()).await;
@@ -166,11 +175,16 @@ async fn t_conn_16_and_space_12_signed_grant_has_no_preflight_and_slots_are_isol
     };
     call.event_seq = 2;
     call.client_event_id = vec![51; 32];
-    call.created_at_ms = now() - 60001;
+    call.created_at_ms = now() - wire::ACT_LIFETIME_MS - 1;
     let wire::Action::Event(action) = &mut call.action else {
         unreachable!()
     };
     action.arguments = SpaceVerb::Grant(person(3), Role::Reader).arguments();
+    let wire::Authority::Space(shown) = &mut action.authority else {
+        unreachable!()
+    };
+    shown.until_ms = call.created_at_ms + wire::ACT_LIFETIME_MS;
+    shown.act.terms = action.arguments.clone();
     stale.signature = key(1)
         .try_sign_cose(&stale.payload(a.session_anchor, None, sha256).unwrap())
         .unwrap()
@@ -189,6 +203,13 @@ async fn t_conn_16_and_space_12_signed_grant_has_no_preflight_and_slots_are_isol
         call.event_seq = n;
         call.client_event_id = vec![51 + n as u8; 32];
         call.created_at_ms = now() + lead;
+        let wire::Action::Event(event) = &mut call.action else {
+            unreachable!()
+        };
+        let wire::Authority::Space(shown) = &mut event.authority else {
+            unreachable!()
+        };
+        shown.until_ms = call.created_at_ms + wire::ACT_LIFETIME_MS;
         ahead.signature = key(1)
             .try_sign_cose(&ahead.payload(a.session_anchor, None, sha256).unwrap())
             .unwrap()
@@ -222,6 +243,7 @@ async fn t_conn_16_and_space_12_signed_grant_has_no_preflight_and_slots_are_isol
             snapshot_digest: [1; 32],
             discloses_digest: [2; 32],
             inputs_digest: [3; 32],
+            acts: vec![],
         },
     ));
     unseen.signature = key(1)

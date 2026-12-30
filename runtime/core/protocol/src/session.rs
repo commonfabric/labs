@@ -181,6 +181,7 @@ pub enum Closing {
     Expired,
     Authority,
     Features,
+    Protocol,
     /// The number of a reason that this build does not know. It is only read.
     #[serde(untagged, serialize_with = "unknown")]
     Unknown(u8),
@@ -205,6 +206,7 @@ impl Closing {
             Self::Expired => 1,
             Self::Authority => 2,
             Self::Features => 3,
+            Self::Protocol => 4,
             Self::Unknown(_) => return Err(Error::Encoding),
         })
     }
@@ -493,6 +495,7 @@ impl Control {
                     [1] => Closing::Expired,
                     [2] => Closing::Authority,
                     [3] => Closing::Features,
+                    [4] => Closing::Protocol,
                     [number] => Closing::Unknown(number),
                 },
                 retry_after_ms: f.optional_u32(2)?,

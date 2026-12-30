@@ -936,12 +936,18 @@ async fn nonmember_redeems_from_a_canonical_address_without_interface_access() {
 }
 
 #[tokio::test]
-async fn delegated_device_redeems_only_with_personal_authority_and_scope() {
+async fn a_device_and_an_agent_redeem_only_within_their_scope() {
+    for kind in [Kind::Represents, Kind::ActsFor] {
+        scoped_redemption(kind).await;
+    }
+}
+
+async fn scoped_redemption(kind: Kind) {
     let temp = tempfile::tempdir().unwrap();
     let server = Server::start(temp.path(), 99).await;
     let (address, invitation) = invite_nonmember(&server).await;
     let start = now() / 1000 * 1000;
-    let link = |kind, scope| {
+    let link = |scope| {
         Delegation::issue(
             &key(3),
             key(4).did().clone(),
@@ -954,28 +960,18 @@ async fn delegated_device_redeems_only_with_personal_authority_and_scope() {
         .unwrap()
     };
     for denied in [
-        link(Kind::ActsFor, Scope::ALL),
-        link(
-            Kind::Represents,
-            Scope {
-                reads: Some(vec![]),
-                ..Scope::ALL
-            },
-        ),
-        link(
-            Kind::Represents,
-            Scope {
-                verbs: Covered::Only(vec![]),
-                ..Scope::ALL
-            },
-        ),
-        link(
-            Kind::Represents,
-            Scope {
-                spaces: Covered::Only(vec![key(11).did().clone()]),
-                ..Scope::ALL
-            },
-        ),
+        link(Scope {
+            reads: Some(vec![]),
+            ..Scope::ALL
+        }),
+        link(Scope {
+            verbs: Covered::Only(vec![]),
+            ..Scope::ALL
+        }),
+        link(Scope {
+            spaces: Covered::Only(vec![key(11).did().clone()]),
+            ..Scope::ALL
+        }),
     ] {
         let mut client = connect_client(&server, temp.path(), 4, None, vec![denied]).await;
         let error = client
@@ -984,7 +980,7 @@ async fn delegated_device_redeems_only_with_personal_authority_and_scope() {
             .unwrap_err();
         assert_eq!(error.to_string(), "Unavailable space key");
     }
-    let device = link(Kind::Represents, Scope::ALL);
+    let device = link(Scope::ALL);
     let mut guest = connect_client(&server, temp.path(), 4, None, vec![device]).await;
     let receipt = guest
         .redeem_labeled(&address, invitation, None, [2; 32])

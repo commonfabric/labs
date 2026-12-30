@@ -864,7 +864,7 @@ impl Client {
             }
             _ if entry.verb == "save" => (entry.timestamp as f64, false),
             // The server has no query for the other requests.
-            _ => return Ok(self.uncertain(entry.client_event_id)),
+            _ => return Ok(None),
         };
         let mut result = self.query_entry(entry, entry.client_event_id).await?;
         if result.json["status"] == "not-recorded" {

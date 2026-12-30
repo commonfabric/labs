@@ -907,7 +907,9 @@ mod tests {
             crate::Core::default().deliver(&bytes)
         };
         let applied = crate::Core::default().deliver(&settle(Outcome::Undisclosed));
-        assert_eq!(deliver(200), applied);
+        for unknown in [7, 200, 255] {
+            assert_eq!(deliver(unknown), applied);
+        }
         // A kind that this build knows has to be whole.
         assert_ne!(deliver(0), applied);
     }

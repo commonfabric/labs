@@ -1,7 +1,9 @@
 #![cfg(all(feature = "tooling", not(target_arch = "wasm32")))]
 
 use commonfabric_core_identity::{SigningKey, session_anchor, sha256, space_digest};
-use commonfabric_core_kernel::trusted::interaction::{Binding, Delivery, Refusal, Verifier};
+use commonfabric_core_kernel::trusted::interaction::{
+    Binding, Delivery, Refusal, Review, Verifier,
+};
 use commonfabric_core_protocol::{interaction::*, session::Control};
 use serde_json::Value;
 
@@ -202,8 +204,49 @@ fn c1_interactions() {
                     })
                     .is_err()
                 );
+                if c["name"] == "recover" {
+                    assert!(msg.verify(&verifier, key, [1; 32], [3; 32], None).is_err());
+                    assert!(msg.verify(&verifier, key, [0; 32], [4; 32], None).is_err());
+                    for handler in [1, 2, 4, 5] {
+                        let mut changed = msg.clone();
+                        let Body::Invoke(Invocation {
+                            action: Action::Event(event),
+                            ..
+                        }) = &mut changed.body
+                        else {
+                            panic!("expected a recovery");
+                        };
+                        event.target.handler = handler;
+                        let payload = changed.payload(anchor, None, sha256).unwrap();
+                        changed.signature = signer.try_sign_cose(&payload).unwrap().to_vec();
+                        assert!(
+                            changed
+                                .verify(&verifier, key, [0; 32], [3; 32], None)
+                                .is_err()
+                        );
+                    }
+                }
                 if c["name"] == "space" {
                     assert!(msg.verify(&verifier, key, [1; 32], [3; 32], None).is_err());
+                    let mut other = msg.clone();
+                    let Body::Invoke(Invocation {
+                        action: Action::Event(event),
+                        ..
+                    }) = &mut other.body
+                    else {
+                        panic!("expected a space event");
+                    };
+                    let Authority::Space(act) = &mut event.authority else {
+                        panic!("expected a signed act");
+                    };
+                    act.act.space[0] ^= 1;
+                    let payload = other.payload(anchor, None, sha256).unwrap();
+                    other.signature = signer.try_sign_cose(&payload).unwrap().to_vec();
+                    assert!(
+                        other
+                            .verify(&verifier, key, [0; 32], [3; 32], None)
+                            .is_err()
+                    );
                 }
                 let mut changed = msg.clone();
                 changed.signature[0] ^= 1;
@@ -249,13 +292,20 @@ fn c1_interactions() {
                         valid_until_ms: 110,
                         acts_for: false,
                     };
-                    let check = |review, now, b: &Binding<'_>| {
+                    let check = |review: &Review, now, b: &Binding<'_>| {
                         delivery.check(review, now, std::slice::from_ref(b), sha256)
                     };
                     assert_eq!(check(r, 99, &b), Err(Refusal::Invalid));
                     assert_eq!(check(r, 100, &b), Ok(()));
                     assert_eq!(check(r, 110, &b), Ok(()));
                     assert_eq!(check(r, 111, &b), Err(Refusal::StaleRender));
+                    if c["name"] == "review-without-acts" {
+                        assert!(r.acts.is_empty());
+                    } else {
+                        let mut altered = r.clone();
+                        altered.acts[0].space[0] ^= 1;
+                        assert_eq!(check(&altered, 110, &b), Err(Refusal::Invalid));
+                    }
                     let mut changed = r.clone();
                     changed.render_seq += 1;
                     assert_eq!(check(&changed, 110, &b), Err(Refusal::Invalid));

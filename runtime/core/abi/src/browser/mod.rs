@@ -2208,4 +2208,23 @@ mod tests {
             b"CRAB\x01\0\0\0\0\0\0\0\0\0\xff\xff\xff\xff\xff\xff\xff\xff\0\0\0\0"
         );
     }
+
+    #[test]
+    fn t_conn_19_an_unknown_reason_refuses_only_its_subscription() {
+        let refuse = |reason| {
+            let mut core = Core::default();
+            let mut request =
+                *b"CRAB\x01\x06\x15\0\0\0\x01\0\0\0\0\0\0\0\x07\0\0\0\x01\0\0\0\0\0\0\0\0";
+            request[26] = reason;
+            let delivered = core.deliver(&request);
+            (delivered, core.tick(b"CRAB\x01\0\0\0\0\0\0\0\0"))
+        };
+        let refused = refuse(0);
+        assert_eq!(refused.0[5], 0);
+        for unknown in [8, 200, 255] {
+            assert_eq!(refuse(unknown), refused);
+        }
+        // This reason is for a request that names no subscription.
+        assert_eq!(refuse(2).0[5], 1);
+    }
 }

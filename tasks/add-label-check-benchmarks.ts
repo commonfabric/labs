@@ -19,6 +19,9 @@ const ORIGIN = new URL(
   import.meta.url,
 ).href;
 
+/** The numbers of different labels that are timed. */
+export const labelCounts = [10, 100, 1000];
+
 /**
  * Names the timing of a commit that reads rows with `labels` different labels.
  * The name identifies a chart series, so changing it starts a new series.
@@ -31,7 +34,7 @@ export function timingName(labels: number): string {
 export function labelCheckBenches(output: string): Bench[] {
   const figures = output.trim().split("\n")
     .map((line) => JSON.parse(line) as Record<string, unknown>);
-  return [10, 100, 1000].map((labels) => {
+  return labelCounts.map((labels) => {
     const name = timingName(labels);
     const found = figures.filter(({ operation, size, rows_checked }) =>
       operation === "commit" && size === labels && rows_checked === 1000

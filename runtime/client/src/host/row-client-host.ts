@@ -182,9 +182,13 @@ export interface RowClientHostOptions {
   /** Reports whether a signed relay can still query installation receipts. */
   readonly recoverSaves?: () => boolean;
 
-  /** Recovers events accepted by a transport that journals its own sends. */
+  /**
+   * Recovers events accepted by a transport that journals its own sends.
+   * `newSession` is false while the session goes on, as after a gap.
+   */
   readonly recoverEvents?: (
     recovered: (outcome: EventOutcome, problem?: RecoveryProblem) => void,
+    newSession: boolean,
   ) => Promise<void>;
 
   /** Wakes the host when journal recovery settles without a view frame. */
@@ -1823,6 +1827,7 @@ export class RowClientHost {
       this.#enqueue(() => {});
       return;
     }
+    if (reason !== "positionReset") this.#pending.nextSession();
     // The initial subscription belongs to the journal's boot sequence.
     if (this.#recoveryEpoch > 1) {
       // A sequence gap or a position reset keeps the socket session. Only
@@ -1844,7 +1849,7 @@ export class RowClientHost {
           });
         });
       }
-      this.#recoverJournal();
+      this.#recoverJournal(reason !== "positionReset");
     }
     this.#enqueue(() => {
       for (const sub of this.#subscriptions.values()) {
@@ -1915,11 +1920,11 @@ export class RowClientHost {
   }
 
   /** Fences journal retries immediately, even while a worker call delays resubscription. */
-  #recoverJournal() {
+  #recoverJournal(newSession: boolean) {
     const epoch = this.#recoveryEpoch;
     void this.#options.recoverEvents?.((outcome, problem) => {
       this.#recovered(outcome, problem, true);
-    }).catch((error) => {
+    }, newSession).catch((error) => {
       if (epoch === this.#recoveryEpoch) this.#fail(error);
     });
   }
@@ -2046,6 +2051,14 @@ export class RowClientHost {
         }
         const id = origin.clientEventId;
         if (!this.#pending.spaceFor(id)) return;
+        if (
+          message.kind === "refusal"
+            ? message.reason === "refused" && message.code === "unknown"
+            : message.state.kind === "unknown"
+        ) {
+          this.#recovered({ kind: "unknown", clientEventId: id });
+          return;
+        }
         if (message.kind === "refusal") {
           const problem =
             message.reason === "refused" && message.code === "not-found"
@@ -2595,7 +2608,7 @@ export class RowClientHost {
       this.#restoringConnection = false;
       this.#flushEvents();
     }, true);
-    this.#recoverJournal();
+    this.#recoverJournal(false);
   }
 
   /** Discards deliveries from the old epoch and carries replies into recovery. */
@@ -2736,7 +2749,7 @@ export class RowClientHost {
         }
         this.#deliveringOutcomes = [];
         for (const outcome of message.outcomes) {
-          if (outcome.kind === "undisclosed") {
+          if (outcome.kind === "undisclosed" || outcome.kind === "unknown") {
             this.#renderer.sentTexts.forget(outcome.clientEventId);
           }
           if (outcome.kind !== "committed") continue;
@@ -2766,7 +2779,7 @@ export class RowClientHost {
             // or a server fault has a message of its own.
             this.#pressed.told = reply.kind === "committed" ||
               reply.kind === "refused" || reply.kind === "rejected" ||
-              reply.kind === "fault";
+              reply.kind === "fault" || reply.kind === "unknown";
           }
           const origin = this.#activations.get(reply.clientEventId);
           this.#activations.delete(reply.clientEventId);
