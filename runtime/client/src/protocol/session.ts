@@ -119,7 +119,13 @@ const refusals = [
   "authentication",
   "unavailable",
 ] as const;
-const endings = ["restart", "expired", "authority", "features"] as const;
+const endings = [
+  "restart",
+  "expired",
+  "authority",
+  "features",
+  "protocol",
+] as const;
 
 /** The number that this client writes for a reason that it does not know. */
 const unknownReason = 255;

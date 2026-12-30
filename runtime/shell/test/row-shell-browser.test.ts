@@ -33,6 +33,7 @@ import {
   instantiate,
 } from "../../client/integration/directory.ts";
 import { RowDriver } from "../../client/src/driver/mod.ts";
+import { hasRoute, routeFrame } from "../../client/src/protocol/codec.ts";
 import { commitGesture } from "../../client/scripts/browser-transfers.ts";
 import { spaceDatabase } from "../../client/scripts/space-path.ts";
 import {
@@ -961,8 +962,213 @@ describe("a page without its first content", { ignore: unavailable }, () => {
       await page.reload();
       await page.getByText("Session ended (authority).").waitFor();
       expect(opened).toHaveLength(1);
-      await page.getByRole("button", { name: "Reconnect" }).click();
+      await page.getByRole("button", {
+        name: "Reconnect",
+        exact: true,
+      }).click();
       await page.locator("cf-input input").waitFor();
+    });
+  });
+
+  it("sends an event that the server cannot read once, and waits for the person", async () => {
+    await exerciseInstance(draft, async (page) => {
+      await page.locator("cf-input input").waitFor();
+      let connections = 0;
+      let spoiled = true;
+      const answered = Promise.withResolvers<void>();
+      const sent: string[] = [];
+      const reasons: (number | undefined)[] = [];
+      await page.routeWebSocket(/\/ws$/, (socket) => {
+        connections++;
+        const server = socket.connectToServer();
+        socket.onMessage((bytes) => {
+          if (typeof bytes !== "string" && bytes[5] === 41 && spoiled) {
+            const event = decodeSigned(new Uint8Array(bytes));
+            // The shell's own events have the authority of an export.
+            if (
+              event.kind === "event" && event.authority.kind === "ordinary"
+            ) {
+              sent.push(event.clientEventId.toHex());
+              // The signature no longer covers the event.
+              bytes = Buffer.from(bytes);
+              bytes[bytes.indexOf(event.clientEventId)] ^= 1;
+            }
+          }
+          server.send(bytes);
+        });
+        server.onMessage((bytes) => {
+          if (typeof bytes !== "string") {
+            if (bytes[5] === 5 && !spoiled) answered.resolve();
+            if (bytes[5] === 19) reasons.push(bytes.at(-1));
+          }
+          socket.send(bytes);
+        });
+      });
+      await page.reload();
+      await page.getByRole("button", { name: "Save draft" }).click();
+      await page.getByText("Session ended (protocol).").waitFor();
+      expect(reasons).toEqual([4]);
+      expect(connections).toBe(1);
+      expect(sent).toHaveLength(1);
+
+      spoiled = false;
+      await page.getByRole("button", {
+        name: "Reconnect",
+        exact: true,
+      }).click();
+      await answered.promise;
+      expect(connections).toBe(2);
+      expect(reasons).toEqual([4]);
+    });
+  });
+
+  describe("three actions of which the server cannot read the second", () => {
+    const source = new URL("./three-items.fixture.tsx", import.meta.url);
+    const items = (page: Page) => page.locator("main p").allInnerTexts();
+
+    /**
+     * Makes the three actions while the page has no connection, and lets it
+     * connect. The second action is damaged each time that the page sends it.
+     */
+    async function press(page: Page) {
+      const add = page.getByRole("button", { name: "Add milk" });
+      await add.waitFor();
+      const found = Promise.withResolvers<void>();
+      const sockets: WebSocketRoute[] = [];
+      const connections: string[][] = [];
+      const known: string[] = [];
+      await page.routeWebSocket(/\/ws$/, (socket) => {
+        sockets.push(socket);
+        const sent: string[] = [];
+        connections.push(sent);
+        const server = socket.connectToServer();
+        socket.onMessage((bytes) => {
+          if (typeof bytes !== "string" && bytes[5] === 41) {
+            const event = decodeSigned(new Uint8Array(bytes));
+            if (
+              event.kind === "event" && event.authority.kind === "ordinary"
+            ) {
+              const id = event.clientEventId.toHex();
+              if (!known.includes(id)) known.push(id);
+              const name = ["milk", "bread", "eggs"][known.indexOf(id)];
+              sent.push(name);
+              if (name === "bread") {
+                // The signature no longer covers the event.
+                bytes = Buffer.from(bytes);
+                bytes[bytes.indexOf(event.clientEventId)] ^= 1;
+              }
+            }
+          }
+          server.send(bytes);
+        });
+      });
+      await page.reload();
+      await add.waitFor();
+      await page.evaluate(() =>
+        (globalThis as typeof globalThis & {
+          commonfabric: { viewSettled(): Promise<void> };
+        }).commonfabric.viewSettled()
+      );
+      await page.route("**/.well-known/cf-server", async (route) => {
+        await found.promise;
+        await route.continue();
+      });
+      await Promise.all(sockets.map((socket) => socket.close()));
+      await page.getByText("Connection interrupted.").waitFor();
+      for (const name of ["Add milk", "Add bread", "Add eggs"]) {
+        await page.getByRole("button", { name }).click();
+      }
+      expect(connections.flat()).toEqual([]);
+      found.resolve();
+
+      /** The names of the actions in the page's storage, oldest first. */
+      const saved = async () => {
+        const ids = await page.evaluate(() =>
+          new Promise<string[]>((resolve, reject) => {
+            const open = indexedDB.open("cf.row");
+            open.onerror = () => reject(open.error);
+            open.onsuccess = () => {
+              const store = open.result.transaction("records")
+                .objectStore("records");
+              const all = store.getAll(
+                IDBKeyRange.bound("cf.pending.", "cf.pending/"),
+              );
+              all.onerror = () => reject(all.error);
+              all.onsuccess = () => {
+                open.result.close();
+                resolve(all.result.flat().map((a) => a.clientEventId));
+              };
+            };
+          })
+        );
+        return ids.map((id) => ["milk", "bread", "eggs"][known.indexOf(id)]);
+      };
+      return { connections, saved };
+    }
+
+    it("keeps all of them until the person gives them up, and does not send them again", async () => {
+      await exerciseInstance(source, async (page) => {
+        const { connections, saved } = await press(page);
+        const asked: string[] = [];
+        page.on("dialog", (dialog) => {
+          asked.push(dialog.type());
+          return dialog.accept();
+        });
+        const ended = page.getByText("Session ended (protocol).");
+        await ended.waitFor();
+        expect(connections.at(-1)).toEqual(["milk", "bread", "eggs"]);
+
+        const loaded = page.waitForEvent("load");
+        await page.getByRole("button", { name: "Reconnect", exact: true })
+          .click();
+        await loaded;
+        await ended.waitFor();
+        expect(connections.at(-1)).toContain("bread");
+
+        const list = page.getByRole("dialog");
+        const without = page.getByRole("button", {
+          name: "Reconnect without these changes",
+        });
+        const opened = connections.length;
+        await without.click();
+        const listed = await list.getByRole("listitem").allTextContents();
+        // The key acts on the button that has the focus.
+        await page.keyboard.press("Enter");
+        await list.waitFor({ state: "detached" });
+        expect(connections).toHaveLength(opened);
+
+        await without.click();
+        expect(await list.getByRole("listitem").allTextContents())
+          .toEqual(listed);
+        const before = await saved();
+        expect(before.slice(-2)).toEqual(["bread", "eggs"]);
+        // The next page cannot connect yet, so it sends and settles nothing.
+        const find = Promise.withResolvers<void>();
+        await page.route("**/.well-known/cf-server", async (route) => {
+          await find.promise;
+          await route.continue();
+        });
+        const reopened = page.waitForEvent("load");
+        await list.getByRole("button", { name: "Give up these changes" })
+          .click();
+        await reopened;
+        const kept = await saved();
+        expect(kept).not.toContain("bread");
+        expect(kept).not.toContain("eggs");
+        expect(listed).toEqual(
+          before.filter((name) => !kept.includes(name)).map((name) =>
+            "Add " + name
+          ),
+        );
+        find.resolve();
+        await page.locator('p:text-is("Milk")').waitFor();
+        await page.reload();
+        await page.locator('p:text-is("Milk")').waitFor();
+        expect(await items(page)).toEqual(["Milk"]);
+        expect(connections.slice(opened).flat()).toEqual([]);
+        // The browser does not ask about changes that the person gave up.
+        expect(asked).toEqual([]);
+      });
     });
   });
 
@@ -1436,11 +1642,12 @@ describe("a page without its first content", { ignore: unavailable }, () => {
         found.resolve();
         await page.getByText(why).waitFor();
         const opened = later.opened.length;
-        const again = page.getByRole("button", { name: "Reconnect" });
+        const again = page.getByRole("button", {
+          name: "Reconnect",
+          exact: true,
+        });
         await again.click();
-        await page.locator("output").getByText(
-          "To open the page without these changes, reload it in the browser.",
-        ).waitFor();
+        await page.locator("output").filter({ hasText: /./ }).waitFor();
         expect(await page.getByText(why).count()).toBe(1);
         expect(later.opened).toHaveLength(opened);
         await page.unroute("**/.well-known/cf-server");
@@ -1453,60 +1660,71 @@ describe("a page without its first content", { ignore: unavailable }, () => {
     });
   }
 
-  for (
-    const [way, leaves] of [
-      ["chooses to go on without them", async (page: Page) => {
-        await page.getByRole("button", { name: "Reload without saving" })
-          .click();
-        return [];
-      }],
-      ["closes the list and presses `Reconnect` again", async (page: Page) => {
+  for (const again of [false, true]) {
+    const way = again
+      ? "stores them when the person closes the list and presses `Reconnect` again"
+      : "loads the page when the person chooses to go on without them";
+    it("names the actions that it cannot store, and " + way, async () => {
+      await exerciseInstance(list, async (page) => {
+        await page.addInitScript(() => {
+          const { put } = IDBObjectStore.prototype;
+          IDBObjectStore.prototype.put = function (value, key) {
+            if (
+              String(key).startsWith("cf.pending.") &&
+              !sessionStorage.getItem("hasSpace")
+            ) throw new DOMException("Full", "QuotaExceededError");
+            return put.call(this, value, key);
+          };
+        });
         const asked: string[] = [];
         page.on("dialog", (dialog) => {
           asked.push(dialog.type());
           return dialog.accept();
         });
-        await page.keyboard.press("Escape");
-        await page.keyboard.press("Escape");
-        await page.getByRole("dialog").waitFor({ state: "hidden" });
-        await page.getByRole("button", { name: "Reconnect" }).click();
-        return asked;
-      }],
-    ] as const
-  ) {
-    it(`names the actions that it cannot store, and loads the page when the person ${way}`, async () => {
-      await exerciseInstance(list, async (page) => {
-        await page.addInitScript(() => {
-          const { put } = IDBObjectStore.prototype;
-          IDBObjectStore.prototype.put = function (value, key) {
-            if (String(key).startsWith("cf.pending.")) {
-              throw new DOMException("Full", "QuotaExceededError");
-            }
-            return put.call(this, value, key);
-          };
-        });
         const { found } = await pressWithoutConnection(page, [{
           after: "welcome",
           message: { kind: "closing", reason: "authority" },
         }]);
+        asked.length = 0;
         found.resolve();
         await page.getByText("Session ended (authority).").waitFor();
-        await page.getByRole("button", { name: "Reconnect" }).click();
+        // These changes did not end the session.
+        expect(
+          await page.getByText("Reconnect without these changes").count(),
+        ).toBe(0);
+        const reconnect = page.getByRole("button", {
+          name: "Reconnect",
+          exact: true,
+        });
+        await reconnect.click();
         const dialog = page.getByRole("dialog");
         await dialog.getByText("could not be saved").waitFor();
         const instance = new URL(page.url()).pathname.split("cfrow1:")[1];
         expect(await dialog.getByRole("listitem").last().textContent())
           .toContain("Add item");
         expect(await dialog.textContent()).not.toContain(instance);
+        if (again) {
+          for (const hasSpace of [false, true]) {
+            await page.keyboard.press("Escape");
+            await page.keyboard.press("Escape");
+            await dialog.waitFor({ state: "hidden" });
+            if (hasSpace) break;
+            await reconnect.click();
+            await dialog.getByText("could not be saved").waitFor();
+          }
+          await page.evaluate(() => sessionStorage.setItem("hasSpace", "yes"));
+        }
         const loaded = page.waitForEvent("load");
-        const asked = await leaves(page);
+        await (again
+          ? reconnect
+          : page.getByRole("button", { name: "Reload without saving" }))
+          .click();
         await loaded;
-        // The browser asks only where the person did not choose in the list.
-        expect(asked).toEqual(
-          way.startsWith("closes") ? ["beforeunload"] : [],
-        );
+        expect(asked).toEqual([]);
         await page.locator("cf-input input").waitFor();
-        expect(await page.locator('p:text-is("Milk")').count()).toBe(0);
+        const item = page.locator('p:text-is("Milk")');
+        if (again) await item.waitFor();
+        expect(await item.count()).toBe(again ? 1 : 0);
       });
     });
   }
@@ -2134,6 +2352,93 @@ describe("directory instances", { ignore: unavailable }, () => {
         refuse.next(1);
         await page.getByText("No profile yet.").waitFor();
         expect(refuse.refused).toBeGreaterThanOrEqual(before + 2);
+      },
+      false,
+      [],
+      5,
+    );
+  });
+  it("does not offer to give up a persona's changes for a message of another session", async () => {
+    await exerciseInstance(
+      new URL("./optional-draft.fixture.tsx", import.meta.url),
+      async (page, key) => {
+        await page.locator("cf-input input").waitFor();
+        // While `held`, the page gets no answer to what it sends.
+        let held = false;
+        const sent = Promise.withResolvers<void>();
+        const listing = Promise.withResolvers<void>();
+        // Counts the sessions of the last load only.
+        let counted = false;
+        let sessions = 0;
+        await page.routeWebSocket(/\/ws$/, (route) => {
+          const counts = counted;
+          const server = route.connectToServer();
+          let third: number | undefined;
+          route.onMessage((message) => {
+            const bytes = new Uint8Array(message as Buffer);
+            if (held && bytes[5] === 41) sent.resolve();
+            if (
+              third !== undefined && hasRoute(bytes[5]) &&
+              routeFrame(bytes).session === third
+            ) {
+              const session = third;
+              listing.resolve();
+              // The server cannot read this request.
+              sent.promise.then(() =>
+                route.send(Buffer.from(encodeControl({
+                  kind: "closing",
+                  reason: "protocol",
+                  session,
+                })))
+              );
+              return;
+            }
+            server.send(message);
+          });
+          server.onMessage((message) => {
+            const bytes = new Uint8Array(message as Buffer);
+            if (hasRoute(bytes[5])) {
+              if (held) return;
+            } else {
+              const control = decodeControl(bytes);
+              if (
+                counts && control.kind === "welcome" && ++sessions === 3
+              ) {
+                third = control.session;
+              }
+            }
+            route.send(message);
+          });
+        });
+        await page.reload();
+        await page.locator("cf-input input").waitFor();
+        page.on("dialog", (dialog) => dialog.accept("Work"));
+        await page.getByRole("button", { name: "My Spaces" }).click();
+        await page.getByRole("button", { name: "New persona profile" }).click();
+        await page.getByLabel("Identity key file").setInputFiles(key);
+        const loaded = page.waitForEvent("load");
+        await page.getByRole("button", { name: "Confirm" }).click();
+        await loaded;
+        await page.getByText("No profile yet.").waitFor();
+
+        // The page opens a session of the person to find the persona, then the
+        // persona's own, and then one of the person to list the personas.
+        const url = page.url();
+        await page.goto("about:blank");
+        counted = true;
+        await page.goto(url);
+        await page.getByText("No profile yet.").waitFor();
+        await listing.promise;
+        held = true;
+        await page.getByRole("textbox", { name: "Profile name" })
+          .pressSequentially("Ada");
+        await page.getByRole("button", { name: "Save name" }).click();
+        await page.getByText("Session ended (protocol).").waitFor();
+        await page.getByRole("button", { name: "Reconnect", exact: true })
+          .waitFor();
+        expect(
+          await page.getByText("Reconnect without these changes").count(),
+        ).toBe(0);
       },
       false,
       [],

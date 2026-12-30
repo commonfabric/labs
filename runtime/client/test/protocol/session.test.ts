@@ -110,9 +110,31 @@ describe("session", () => {
         .toEqual(keyThumbprint(key.publicKey));
       expect(keyThumbprint(key.publicKey).toHex()).toBe(vectors.thumbprint);
     });
+
+    it('returns "unknown" given a `closing` with a number that no reason has', () => {
+      const bytes = encodeControl({ kind: "closing", reason: "protocol" });
+      bytes[bytes.length - 1]++;
+      expect(decodeControl(bytes))
+        .toEqual({ kind: "closing", reason: "unknown" });
+    });
   });
 
   describe("encodeControl()", () => {
+    it("returns a `closing` whose last byte is the number of its reason", () => {
+      const reasons = [
+        "restart",
+        "expired",
+        "authority",
+        "features",
+        "protocol",
+      ] as const;
+      for (const [number, reason] of reasons.entries()) {
+        const bytes = encodeControl({ kind: "closing", reason });
+        expect(bytes.at(-1)).toBe(number);
+        expect(decodeControl(bytes)).toEqual({ kind: "closing", reason });
+      }
+    });
+
     it("returns the bytes an `open` was decoded from", () => {
       expect(encodeControl(decodeOpen(vectors.valid)).toHex())
         .toBe(vectors.valid);

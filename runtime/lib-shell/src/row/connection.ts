@@ -59,7 +59,7 @@ export async function connectDevice(
   deployment: Deployment,
   device: DeviceIdentity,
   did: string,
-  end: (message: EndSession) => Promise<void>,
+  end: (message: EndSession, socket: WebSocket) => Promise<void>,
   firstView?: string,
 ) {
   const { identity, base } = deployment;
@@ -79,7 +79,7 @@ export async function connectDevice(
   function finish(message: EndSession) {
     ending = true;
     socket.close();
-    return end(message);
+    return end(message, socket);
   }
   let proof: Awaited<ReturnType<DeviceIdentity["open"]>> | undefined;
   let challenged = false;

@@ -103,6 +103,9 @@ export function fileSession(
       const response = await post("/api/upload", type, file, signal);
       if (!response.ok) {
         if (response.status === 413) return "File is too large.";
+        if (response.status === 500) {
+          return "The server could not store the file.";
+        }
         if (response.status === 403) return "Upload is not permitted.";
         if (response.status === 429) return "Upload quota exceeded.";
         return "Upload refused (" + response.status + ").";
@@ -131,6 +134,9 @@ export function fileSession(
         signal,
       );
       if (!response.ok) {
+        if (response.status === 500) {
+          return "The server could not store the file.";
+        }
         if (response.status === 403) return "Upload is not permitted.";
         if (response.status === 413) return "The picture is too large.";
         if (response.status === 415) {

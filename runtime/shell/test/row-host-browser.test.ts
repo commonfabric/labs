@@ -130,6 +130,7 @@ globalThis.host = {
     mounts.set(id, mount);
     mount.ended.then((end) => {
       const reason = end.message?.reason;
+      element.dataset.lost = end.unconfirmed?.map((a) => a.label).join() ?? "";
       element.dataset.ended = end.kind + (reason ? " " + reason : "");
     });
   },
@@ -247,6 +248,9 @@ interface Network {
    */
   lost?: string;
 
+  /** Called for each signed action that the page sends. */
+  onAction?: () => void;
+
   /** Called for each socket that closed because the network was down. */
   onRefused?: () => void;
 
@@ -360,6 +364,7 @@ async function routeSessions(page: Page, server: string, network: Network) {
           session.chain = control.chain[0]?.toHex() ?? "";
         }
       }
+      if (message[5] === 41) network.onAction?.();
       upstream.send(message);
       if (network.onUnanswered && message[5] === 41) {
         deaf = true;
@@ -866,6 +871,31 @@ async function drive(page: Page) {
         expect((await page.evaluate(() => host.errors.splice(0))).length)
           .toBeGreaterThan(0);
 
+        // A message that the server could not read ends the mount. The page
+        // does not connect again, and names the action that had no answer.
+        network.silent = detached(barred);
+        const sent = Promise.withResolvers<void>();
+        network.onAction = sent.resolve;
+        await counter("first", 7).click();
+        await sent.promise;
+        const opened = sessions.length;
+        for (const session of sessions.filter((s) => s.open)) {
+          session.page.send(Buffer.from(encodeControl({
+            kind: "closing",
+            reason: "protocol",
+          })));
+          session.page.close();
+        }
+        await endedAs("first", "ended protocol");
+        const unconfirmed = () =>
+          page.locator("#first").evaluate((element) => element.dataset.lost);
+        expect(await unconfirmed()).toBe("7");
+        expect(await page.locator("#first").innerHTML()).toBe("");
+        expect(sessions).toHaveLength(opened);
+        network.silent = network.onAction = undefined;
+        await mount("first");
+        await counter("first", 8).waitFor();
+
         // After a refusal for an unknown reason the view is gone, and its
         // session stays. The next session draws the view again. It has the
         // action whose answer was lost, and the one made before the refusal.
@@ -880,7 +910,7 @@ async function drive(page: Page) {
         );
         const unanswered = Promise.withResolvers<void>();
         network.onUnanswered = unanswered.resolve;
-        await counter("first", 7).click();
+        await counter("first", 8).click();
         await unanswered.promise;
         network.onUnanswered = undefined;
         const withheld = Promise.withResolvers<void>();
@@ -893,7 +923,7 @@ async function drive(page: Page) {
         };
         await page.evaluate((s) => host.renew(s), unexplained);
         await withheld.promise;
-        await counter("first", 7).click();
+        await counter("first", 8).click();
         refuse.resolve();
         await page.waitForFunction(
           (text) => host.errors.some((e) => e.includes(text)),
@@ -907,7 +937,7 @@ async function drive(page: Page) {
         await refused.page.close();
         await heard(false);
         await heard(true);
-        await counter("first", 9).waitFor();
+        await counter("first", 10).waitFor();
         expect(engines(unexplained)).toHaveLength(2);
 
         // A view that lost its connection can be refused before the page knows
@@ -918,7 +948,7 @@ async function drive(page: Page) {
         });
         const acted = Promise.withResolvers<void>();
         network.onUnanswered = acted.resolve;
-        await counter("first", 9).click();
+        await counter("first", 10).click();
         await acted.promise;
         network.onUnanswered = undefined;
         const answered = Promise.withResolvers<void>();
@@ -933,7 +963,7 @@ async function drive(page: Page) {
         await page.evaluate(() => host.errors.splice(0));
         await engines(unexplained)[2].page.close();
         await heard(false);
-        await counter("first", 10).waitFor();
+        await counter("first", 11).waitFor();
         await heard(true);
         expect(
           await page.evaluate(() => host.connections.map(([, now]) => now)),
@@ -943,6 +973,7 @@ async function drive(page: Page) {
         // A revocation ends the mount, and the host learns why.
         await revoke(deployment, owner, home, did);
         await endedAs("first", "ended authority");
+        expect(await unconfirmed()).toBe("");
         expect(await page.locator("#first").innerHTML()).toBe("");
 
         // A delegation that is not renewed ends the mount when it expires.
@@ -952,7 +983,7 @@ async function drive(page: Page) {
           [delegation(owner, brief, deployment.identity, 15_000n), owner.did],
         );
         await mount("third");
-        await counter("third", 10).waitFor();
+        await counter("third", 11).waitFor();
         await endedAs("third", "ended authority");
         expect(await page.locator("#third").innerHTML()).toBe("");
         expect(await page.evaluate(() => host.errors)).toEqual([]);
