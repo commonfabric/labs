@@ -270,7 +270,7 @@ interface Signed {
 interface Receipt {
   at: number;
 
-  /** The size of the message with the receipt. */
+  /** The bytes of the call and its answers, each time that it was sent. */
   bytes: number;
 
   minted: string[];
@@ -286,7 +286,7 @@ export class Writer implements Disposable {
   readonly #target: Target;
   readonly #waiting = new Map<
     string,
-    PromiseWithResolvers<Receipt> & { bytes: Bytes }
+    PromiseWithResolvers<Receipt> & { call: Bytes; moved: number }
   >();
   readonly #opened = Promise.withResolvers<void>();
 
@@ -348,7 +348,7 @@ export class Writer implements Disposable {
    */
   send({ id, bytes }: Signed) {
     const receipt = Promise.withResolvers<Receipt>();
-    this.#waiting.set(id, { ...receipt, bytes });
+    this.#waiting.set(id, { ...receipt, call: bytes, moved: bytes.length });
     this.#transmit(bytes);
     return within("the receipt of a call", receipt.promise);
   }
@@ -388,9 +388,12 @@ export class Writer implements Disposable {
     for (const outcome of message.outcomes) {
       const id = outcome.clientEventId;
       const receipt = this.#waiting.get(id);
+      if (receipt) receipt.moved += data.length;
       if (outcome.kind === "busy") {
         setTimeout(() => {
-          if (this.#waiting.has(id)) this.#transmit(receipt!.bytes);
+          if (!receipt || !this.#waiting.has(id)) return;
+          receipt.moved += receipt.call.length;
+          this.#transmit(receipt.call);
         }, outcome.retryAfterMs);
         continue;
       }
@@ -398,7 +401,7 @@ export class Writer implements Disposable {
       if (outcome.kind === "committed") {
         receipt?.resolve({
           at,
-          bytes: data.length,
+          bytes: receipt.moved,
           minted: outcome.minted.map(({ id }) => id),
         });
       } else {
@@ -764,10 +767,7 @@ async function timeEdits(
       const at = now();
       room.sent.push(at);
       const receipt = await writer.send(signed);
-      return {
-        ms: receipt.at - at,
-        bytes: signed.bytes.length + receipt.bytes,
-      };
+      return { ms: receipt.at - at, bytes: receipt.bytes };
     }),
   );
   // The last changes can reach the others after the writer has its receipt.
