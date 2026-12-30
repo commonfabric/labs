@@ -123,6 +123,17 @@ named features.
   `d52-compact` in `welcome`. A client listing only `d52` for signed
   interactions receives `update-required` naming `d52-compact`. A server
   without the required feature refuses the open with `features` (CONN-7).
+  The server includes `signed-acts` in every signed session's `welcome`,
+  even with a custom offer list. With `signed-acts`, a session signs the
+  terms of a membership act
+  ([SPACE-25](21-spaces-and-membership.md)). A review without acts ends
+  at the input digest (tag 1). A review with acts uses tag 5 and appends
+  the count and the acts to both the message and the signed bytes. A
+  signed space act uses tag 6. Recovery needs only the role. A client
+  talking to a server without this feature signs a space confirmation
+  (tag 2) for reviewed verbs, including recovery. A server that requires
+  signed acts accepts such a confirmation only for recovery on the
+  reserved instance. A page must reload to sign a membership act.
   With `mount-reuse`, a single-subscription browser delta can omit an
   unchanged policy or reference unchanged child windows in the preceding
   confirmed policy on that socket. A parent ordinal of `0xffffffff` followed
@@ -571,6 +582,16 @@ struct Welcome {
   `NotRecorded` falls before `trimmed_before_ms` or cannot exclude a
   `journal_gap_gen`, and presenting the action for a fresh gesture only when
   `NotRecorded` proves non-execution, CONN-15, CONN-16, CLIENT-112).
+
+  When the shell stops after an end, it offers to connect again. While events
+  wait, it sends them on the next session, as above. If it cannot store them
+  for that, it lists them, and connects without them only when the person
+  chooses so. Asked again, it tries to store them again. After `protocol`, one
+  of those that it sent on that session, and that the server may not have read,
+  can be the message that the server could not read. The shell then also offers
+  to connect without these and the later ones that depend on them. It lists
+  them, and gives them up only when the person confirms. It removes them from
+  storage before it connects.
 - **CONN-18.** A session that does not read its messages is not ended for
   that. The server drops its queued deltas and marks its subscriptions
   for resynchronization
@@ -629,18 +650,27 @@ struct Welcome {
 A part of CONN-27 is built. A page of the browser shell that opens or shows a
 pattern connects again by itself after a lost connection, `restart` and
 `expired`. It keeps its views and their events while it does, and goes on after
-`unavailable`. Its own wait has the bounds above, but after a lost connection
-it makes the first attempt at once. Its random time is at most half of the
-wait, and is not held to a minute. Before it loads a newer build, it writes its
-events to storage, or tells the person which were not confirmed. The FUSE row
-mount connects again without a wait, when an operation needs the server, after a
-lost connection, `restart`, `expired` and `unavailable`. After any other reason
-it stops, and a person mounts it again. The native client connects again by
-itself for a write that it sent, unless its program turns that off. It makes one
-attempt at once after a lost connection. After `restart`, `expired` and
+`unavailable`. It waits before each attempt as above, but a person cannot ask
+for an attempt during a wait. Before it loads a newer build, it writes its
+events to storage, or tells the person which were not confirmed. After an end
+with a reason that it does not know, it connects by itself only if the server
+stated a time. The FUSE row mount connects again without a wait, when an
+operation needs the server, after a lost connection, `restart`, `expired` and
+`unavailable`. After a reason that it does not know with a stated time, it does
+so once that time has passed, and earlier operations fail. After any other
+reason it stops, and a person mounts it again. The native client connects again
+by itself for a write that it sent, unless its program turns that off. It makes
+one attempt at once after a lost connection. After `restart`, `expired` and
 `unavailable` it waits as above, within the limit that its program sets for the
-write. Its own wait starts again with each write. The rest of CONN-27, and
-CONN-28, are not built.
+write. Its own wait starts again with each write. The rest of CONN-27 is not
+built.
+
+CONN-28 is built in the browser client and the FUSE mount, for the end of a
+request and for an event. Three parts are not built. An event that stays
+uncertain is not reported as `Unknowable` after the retry window. An unknown
+result of a save, a `create` or an installation ends more than its own request.
+Guest code in an embedded view gets a fault for an uncertain event. The native
+client does not follow CONN-28.
 
 ### Builds and assets
 
@@ -691,7 +721,7 @@ CONN-28, are not built.
   | The principal's role, and what a refusal said | Never. Each is asked again |
   | Which builds a tab loaded because a server asked for a newer one | The tab closes |
   | Which builds a page loaded because its core could not read a plan | The tab closes |
-  | An unsettled event and its bytes | It settles or is rejected ([CALL-10](20-invocation-and-outcomes.md#the-states-of-an-event)) |
+  | An unsettled event and its bytes | It settles or is rejected, or its person gives it up ([CALL-10](20-invocation-and-outcomes.md#the-states-of-an-event)) |
 
   An engine client keeps these in its replica, which
   [Client replica](30-client-replica.md) specifies. A browser with no

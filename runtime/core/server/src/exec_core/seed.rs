@@ -164,7 +164,7 @@ impl BrowserBindings {
                         );
                     }
                 }
-                index_classes(&mut row, def, labels)?;
+                index_classes(&mut row, def, labels, |shape| labels.find_class(shape))?;
                 if per_user && spec.is_none() {
                     unwritten.insert((k, id));
                 }

@@ -1712,7 +1712,11 @@ export const Panel=pattern((s:PatternState<State>)=>({[UI]:<Button next={next(s)
     let nested = format!(
         "{direct}\nexport const App=pattern((s:PatternState<State>)=>({{[UI]:<Panel n={{s.n}}/>}}));"
     );
-    assert_eq!(notices(&nested), [at(4), ("DATA-36".to_string(), 6)]);
+    // The page can supply the field that Panel writes. Only the nested
+    // verb lacks a prediction. Without that binding Panel needs storage.
+    assert_eq!(notices(&nested), [at(4)]);
+    let own = nested.replace("<Panel n={s.n}/>", "<Panel/>");
+    assert_eq!(notices(&own), [at(4), ("DATA-36".to_string(), 6)]);
 }
 
 /// The part sends the event of the verb, so the handler can ask for less than the
@@ -7576,7 +7580,7 @@ fn event_arguments(plan: &ExecutablePlan) -> (Vec<String>, usize) {
             .flat_map(|(_, e)| e.arguments.values())
         {
             match argument {
-                EventArgument::Payload { name } => {
+                EventArgument::Payload { name } | EventArgument::Handle { name } => {
                     names.push(String::from_utf16(&name.to_utf16()).unwrap());
                 }
                 EventArgument::Column { .. } => computed += 1,
@@ -7653,6 +7657,62 @@ fn an_event_arrow_joins_what_the_event_sends_with_values_of_the_view() {
     ] {
         let (_, plan) = accepted(&request(&EVENT_ARROW.replace("VIEW", view)));
         assert_eq!(event_arguments(&plan), (vec![sent.to_owned()], 1), "{view}");
+    }
+}
+
+#[test]
+fn a_drop_sends_the_row_that_the_person_dropped() {
+    let source = r#"import {handler,pattern,UI,type Default,type PatternState} from "@commonfabric/pattern-language";
+interface Thing {name:string;at:Default<number,0>}
+interface State {things:Default<Thing[],[]>;name:Default<string,"">}
+const plain=handler<{sourceCell:Thing},State>((e,_)=>{e.sourceCell.at=1;});
+const inside=handler<{detail:{sourceCell:Thing}},State>(({detail},_)=>{detail.sourceCell.at=1;});
+const maybe=handler<{detail:{sourceCell?:Thing}},State>((e,s)=>{if(e.detail.sourceCell===undefined)s.name="";});
+const nothing=handler<{sourceCell:Thing|null},State>((_,s)=>{s.name="";});
+const hidden=handler<{detail:{sourceCell:Thing|null}},State>((_,s)=>{s.name="";});
+const kept=handler<{thing:Thing|null},State>((_,s)=>{s.name="";});
+const placed=handler<{detail:{sourceCell:Thing};fractionX?:number},State>((e,_)=>{e.detail.sourceCell.at=e.fractionX??0;});
+const put=handler<{to:number;thing:Thing;x?:number},State>((e,_)=>{e.thing.at=e.to+(e.x??0);});
+const named=handler<{name:string},State>((e,s)=>{s.name=e.name;});
+const typed=handler<{detail:{sourceCell:Thing;type:string}},State>((e,_)=>{e.detail.sourceCell.at=1;});
+export default pattern((s:PatternState<State>)=>{
+  const a=put(s);
+  const b=named(s);
+  const c=kept(s);
+  return {[UI]:<main>
+    {s.things.map((thing)=><cf-drag-source $cell={thing}>{thing.name}</cf-drag-source>)}
+    <cf-drop-zone oncf-drop={EVENT}>Here</cf-drop-zone>
+  </main>};
+});"#;
+    for (event, sent) in [
+        ("plain(s)", &["sourceCell"][..]),
+        ("inside(s)", &["sourceCell"]),
+        ("maybe(s)", &["sourceCell"]),
+        ("placed(s)", &["fractionX", "sourceCell"]),
+        ("(e)=>a({to:1,thing:e.sourceCell})", &["sourceCell"]),
+        (
+            "({detail,fractionX})=>a({to:1,thing:detail.sourceCell,x:fractionX})",
+            &["fractionX", "sourceCell"],
+        ),
+    ] {
+        let (_, plan) = accepted(&request(&source.replace("EVENT", event)));
+        let mut names = event_arguments(&plan).0;
+        names.sort();
+        assert_eq!(names, sent, "{event}");
+    }
+    for (event, message) in [
+        // The row is no text and no number.
+        ("(e)=>b({name:e.sourceCell})", "not assignable to String"),
+        ("typed(s)", "the event sends no type"),
+        ("nothing(s)", "Dropped row is not assignable to"),
+        ("hidden(s)", "Dropped row is not assignable to"),
+        (
+            "(e)=>c({thing:e.sourceCell})",
+            "Dropped row is not assignable to",
+        ),
+        ("(e)=>a({to:1,thing:e.row})", "`e.sourceCell`"),
+    ] {
+        refused_with(&request(&source.replace("EVENT", event)), message, event);
     }
 }
 
@@ -7859,6 +7919,10 @@ fn an_event_arrow_says_what_it_cannot_do() {
             "without a default",
         ),
         (
+            "<cf-message-input oncf-send={({...e})=>send({round:s.round,text:e.message})}/>",
+            "name the event, or its fields",
+        ),
+        (
             "<cf-message-input oncf-send={(e,other)=>send({round:s.round,text:e.message})}/>",
             "take only the event",
         ),
@@ -7869,6 +7933,10 @@ fn an_event_arrow_says_what_it_cannot_do() {
         (
             "<cf-message-input oncf-send={({[\"message\"]:text})=>send({round:s.round,text})}/>",
             "name the field of the event",
+        ),
+        (
+            "<cf-message-input oncf-send={(e:{note:string})=>send({round:s.round,text:e.note})}/>",
+            "can use `e.message`",
         ),
         (
             "<cf-message-input oncf-send={([text])=>send({round:s.round,text})}/>",
@@ -8285,6 +8353,43 @@ fn exchange_sets_cannot_take_ownership_of_imported_rules() {
     req.modules.insert("policy.ts".into(), READER_RULES.into());
     assert!(matches!(parity(&req), CompileResponse::Rejected(errors)
         if errors[0].rule == "LANG-27" && errors[0].message.contains("local owner")));
+}
+
+#[test]
+fn exchange_rule_notices_do_not_hide_invalid_rule_sets() {
+    for (args, reason) in [
+        ("", "expected one static argument"),
+        ("release", "expected a static array of local rules"),
+        ("[]", "empty exchange rule set"),
+        ("[{}]", "expected a direct rule identifier"),
+    ] {
+        let source = WITNESSED_RULES.replace(
+            "exchangeRules([release])",
+            &format!("exchangeRules({args})"),
+        );
+        let error = refused(&request(&source), "LANG-27");
+        assert_eq!(error.severity, Severity::Error);
+        assert_eq!(error.message, reason);
+    }
+}
+
+/// The rule compiles, because the same source becomes right once a server gives
+/// the evidence.
+#[test]
+fn exchange_rule_for_evidence_that_no_server_gives_has_a_notice() {
+    let notices = |source: &str| match parity(&request(source)) {
+        CompileResponse::Analyzed { diagnostics, .. } => diagnostics,
+        rejected => panic!("{rejected:?}"),
+    };
+    let [notice] = &notices(WITNESSED_RULES)[..] else {
+        panic!("one notice for the rule")
+    };
+    assert_eq!(
+        (&notice.severity, notice.rule.as_str(), notice.line),
+        (&Severity::Notice, "LANG-27", 3)
+    );
+    assert!(notice.message.ends_with("so this rule never applies."));
+    assert_eq!(notices(READER_RULES), []);
 }
 
 #[test]

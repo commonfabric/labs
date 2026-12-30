@@ -692,19 +692,10 @@ async fn linked_patterns_can_be_saved_again() {
     assert_eq!(room.page(&texts).await, [1, 1, 0, 1, 1]);
 }
 
-#[tokio::test]
-async fn a_save_with_another_contract_for_an_offer_is_refused() {
-    let mut room = Room::new().await;
-    let installer = room.installer(room.teams).await;
-    room.offer(installer, "one", false).await;
-    let [chat, offers] = [CHAT, INSTALLER].map(|text| format!("{TYPES}{text}"));
-    // The chat asks for a value that the offered patterns do not give.
-    let asks = changed(&chat, &[("{title:string}", "{title:string;more:string}")]);
-    let mut lock = (room.chat.1.clone(), 1);
-    assert!(!room.save(&asks, &mut lock).await);
-    // The offered form needs an input that the chat does not give.
-    let needs = changed(
-        &offers,
+/// The offered form requires a note as well as the callback.
+fn installer_requiring_a_note() -> String {
+    changed(
+        &format!("{TYPES}{INSTALLER}"),
         &[
             (
                 "PatternRef<{done:Verb<void>}",
@@ -712,15 +703,43 @@ async fn a_save_with_another_contract_for_an_offer_is_refused() {
             ),
             ("done:Verb<void>}>)", "done:Verb<void>;note:string}>)"),
         ],
-    );
+    )
+}
+
+#[tokio::test]
+async fn a_save_with_another_contract_for_an_offer_is_refused() {
+    let mut room = Room::new().await;
+    let installer = room.installer(room.teams).await;
+    room.offer(installer, "one", false).await;
+    let chat = format!("{TYPES}{CHAT}");
+    // The chat asks for a value that the offered patterns do not give.
+    let asks = changed(&chat, &[("{title:string}", "{title:string;more:string}")]);
+    let mut lock = (room.chat.1.clone(), 1);
+    assert!(!room.save(&asks, &mut lock).await);
+    // The offered form needs an input that the chat does not give.
+    let needs = installer_requiring_a_note();
     let mut lock = (room.installer.clone(), 1);
     assert!(!room.save(&needs, &mut lock).await);
     assert_eq!(room.page(&["one", "Reds"]).await, [1, 1]);
-    room.open("one").await;
     // The link of a removed instance does not hold the two sources together.
     room.remove(installer).await;
     assert!(room.save(&needs, &mut lock).await);
     assert_eq!(room.page(&["one", "Reds"]).await, [1, 1]);
+}
+
+/// An opened form is an instance of Reply. It still has to move with the
+/// save after the installer is gone, and has no value for the note (LIFE-15).
+#[tokio::test]
+async fn an_open_form_still_needs_its_inputs_after_the_installer_is_removed() {
+    let mut room = Room::new().await;
+    let installer = room.installer(room.teams).await;
+    room.offer(installer, "one", false).await;
+    room.open("one").await;
+    room.remove(installer).await;
+    let mut lock = (room.installer.clone(), 1);
+    assert!(!room.save(&installer_requiring_a_note(), &mut lock).await);
+    assert_eq!(room.page(&["one", "Reds"]).await, [1, 1]);
+    assert_eq!(room.export("titles", &["Reds"]).await, [1]);
 }
 
 /// The source can also leave out the input that the chat was bound to, and its

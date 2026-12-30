@@ -585,6 +585,12 @@ A template holds:
   pointer, and the argument's optional field is then absent. It does not
   supply the size of the element, which follows from the values shown there,
   or the pointer's place in the window, from which the size can be calculated.
+- **CLIENT-143.** A drop sends the row that the person dropped as a reference
+  that the core resolves itself. The core accepts it only where a value that it
+  drew on this page for this person is that row, in any part of the page, and
+  takes the value with the label that it has there. It gives one answer to a
+  row that exists and is not shown, to a row of another type, and to a row that
+  does not exist.
 - **CLIENT-134.** A template sets only the attributes listed for its
   element. Every element and component takes `class`, `id`, `role`, `slot`,
   `style`, `title`, `data-*` and `aria-*`, except `aria-activedescendant`,
@@ -1598,8 +1604,11 @@ collaboration were compared against the real-time targets:
   labeled render slice of that action (each disclosed binding's value, its
   kernel label record, and the component provenance at
   `rendered_positions`), the canonical value digest `discloses_digest` of
-  the action's declared `discloses` bindings, and the digest of the values
-  the person entered. No server-issued pre-flight nonce is requested or
+  the action's declared `discloses` bindings, the digest of the values
+  the person entered, and the ordered list of space acts on the pressed
+  control. Each act names the space, the verb and the exact terms (SPACE-25).
+  The server compares this list with the control it delivered, including
+  when the list is empty. No server-issued pre-flight nonce is requested or
   waited for.
 - **CLIENT-80.** The server verifies that the signed handles for the
   instance and the owning row belong to the identifiers delivered to this

@@ -7,6 +7,7 @@ import {
   lookupSettled,
   refusalMessage,
   spaceDigest,
+  unknownOutcomeMessage,
 } from "@commonfabric/lib-shell/row";
 import {
   type Bytes,
@@ -140,6 +141,7 @@ export function committed(outcome: EventOutcome | Outcome) {
       "The server did not disclose whether the action took effect.",
     );
   }
+  if (outcome.kind === "unknown") throw new Error(unknownOutcomeMessage);
   if (outcome.kind === "fault") {
     throw new Error("Something went wrong on this server.");
   }

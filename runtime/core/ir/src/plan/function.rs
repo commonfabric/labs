@@ -785,6 +785,15 @@ impl ExecutablePlan {
     /// Reports whether a type holds an instance reference at any depth, of
     /// one contract or of any.
     pub fn holds_instance(&self, ty: TypeId, interface: Option<InterfaceId>) -> bool {
+        self.holds_reference(ty, |kind| matches!(kind, RefKind::Instance { interface: id } if interface.is_none_or(|i| i == *id)))
+    }
+
+    /// Whether a value of this type can refer to a stored row at any depth.
+    pub fn holds_row_reference(&self, ty: TypeId) -> bool {
+        self.holds_reference(ty, |kind| matches!(kind, RefKind::RowRef { .. }))
+    }
+
+    fn holds_reference(&self, ty: TypeId, accepts: impl Fn(&RefKind) -> bool) -> bool {
         let mut seen = super::map::Visited::new();
         let mut pending = vec![ty];
         while let Some(ty) = pending.pop() {
@@ -792,9 +801,7 @@ impl ExecutablePlan {
                 continue;
             }
             match self.types.get(ty.0 as usize) {
-                Some(TypeDef::Reference {
-                    kind: RefKind::Instance { interface: id },
-                }) if interface.is_none_or(|i| i == *id) => return true,
+                Some(TypeDef::Reference { kind }) if accepts(kind) => return true,
                 Some(TypeDef::Row { fields }) => pending.extend(fields.values().map(|f| f.ty)),
                 Some(TypeDef::Record { fields }) => pending.extend(fields.values().map(|f| f.ty)),
                 Some(TypeDef::Array { element } | TypeDef::Set { element }) => {

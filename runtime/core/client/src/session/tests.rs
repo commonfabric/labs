@@ -437,6 +437,9 @@ async fn further_sessions_route_overlapping_subscriptions_and_survive_refusal_an
             .await?;
         assert_eq!((a.session(), b.session()), (0, 7));
         assert_eq!(b.principal(), profile.signer.did());
+        assert_eq!(a.requester_home()?, a.home_address()?);
+        assert_eq!(b.requester_home()?, a.home_address()?);
+        assert_ne!(b.requester_home()?, b.home_address()?);
         assert_ne!(a.token(), b.token());
         assert_ne!(a.journal.0, b.journal.0);
         let Err(error) = a.open_further_session(person.clone()).await else {
@@ -492,6 +495,70 @@ async fn further_sessions_route_overlapping_subscriptions_and_survive_refusal_an
             panic!()
         };
         assert_eq!(frame.seq, 2);
+        Ok::<_, Box<dyn std::error::Error + Send + Sync>>(())
+    };
+    timeout(TIMEOUT, async { tokio::try_join!(respond, clients) }).await??;
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_protocol_end_reaches_its_own_request_and_leaves_the_other_session_open() -> Result<()> {
+    let (socket, mut peer) = pair().await?;
+    let server = SigningKey::from_seed(&[2; 32]);
+    let person = Arc::new(credentials(1));
+    let vectors: Json = serde_json::from_str(include_str!("../../../abi/vectors/messages.json"))?;
+    let message =
+        |index: usize| hex::decode(vectors["accepted"][index]["hex"].as_str().unwrap()).unwrap();
+    let event = message(3);
+    let ServerMessage::Frame(mut frame) = ServerMessage::decode(&message(8))? else {
+        panic!()
+    };
+    frame.seq = 1;
+    let key = Key::Request(frame.deltas[0].sub_id);
+    let respond = async {
+        let open = challenge(&mut peer, &server, 1, &person, None).await?;
+        welcome(&mut peer, &server, open, person.signer.did(), 0, 60000).await?;
+        assert_eq!(binary(&mut peer).await?, Further.encode());
+        let open = challenge(&mut peer, &server, 2, &person, None).await?;
+        welcome(&mut peer, &server, open, person.signer.did(), 7, 60000).await?;
+        for id in [0, 7] {
+            let bytes = binary(&mut peer).await?;
+            assert_eq!(Routing::decode(&bytes).unwrap().session, id);
+        }
+        let closing = Control::Closing {
+            reason: Closing::Protocol,
+            retry_after_ms: None,
+        }
+        .encode()
+        .unwrap();
+        assert_eq!(closing.last(), Some(&4));
+        send(&mut peer, 0, closing).await?;
+        send(&mut peer, 7, ServerMessage::Frame(frame).encode()?).await
+    };
+    let clients = async {
+        let a = Client::authenticate(
+            socket,
+            "localhost".into(),
+            destination(&server)?,
+            person.clone(),
+            None,
+            None,
+        )
+        .await?;
+        let b = a.open_further_session(person.clone()).await?;
+        let mut replies = Vec::new();
+        for client in [&a, &b] {
+            replies.push(client.start_request(key, event.clone(), false).await?);
+        }
+        let error = replies[0].receive().await.unwrap_err();
+        let error = error.downcast::<Failure>().unwrap().0;
+        assert_eq!(
+            (&error["status"], &error["reason"]),
+            (&json!("closing"), &json!("protocol"))
+        );
+        assert!(!a.is_connected());
+        replies[1].receive().await?;
+        assert!(b.is_connected());
         Ok::<_, Box<dyn std::error::Error + Send + Sync>>(())
     };
     timeout(TIMEOUT, async { tokio::try_join!(respond, clients) }).await??;
@@ -2724,5 +2791,37 @@ async fn a_session_leaves_room_in_the_mailbox_of_its_server() -> Result<()> {
     assert!(futures_util::poll!(&mut next).is_pending());
     drop(waiting.pop());
     next.await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn request_lists_stay_on_the_authenticated_deployment() -> Result<()> {
+    use crate::{Address, Entity, Read};
+    use commonfabric_core_protocol::argument::{Argument, encode_parameters};
+
+    let (mut client, _peer) = journal_session(Journal(Default::default())).await?;
+    let elsewhere = Address::new(
+        Authority::new("other.test", None)?,
+        client.requester_home()?.space().map(str::to_owned),
+        Some(Entity::SpaceInstance),
+        vec!["requests".into()],
+    )?;
+    let list = Read::all_requests();
+    let history = Read::request_history();
+    assert_eq!(
+        list.parameters,
+        encode_parameters(&[Argument::Bool(true)]).unwrap()
+    );
+    assert_eq!(
+        history.parameters,
+        encode_parameters(&[Argument::Bool(true), Argument::Bool(true)]).unwrap()
+    );
+    let err = client.read(&elsewhere, list).await.unwrap_err();
+    assert!(err.to_string().contains("another deployment"), "{err}");
+    let err = client
+        .follow(&elsewhere, history, |_| panic!("unexpected row"))
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("another deployment"), "{err}");
     Ok(())
 }
