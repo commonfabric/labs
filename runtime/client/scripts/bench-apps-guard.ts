@@ -165,7 +165,7 @@ export function appsBenchmark(
       ...["docs", "dashboard", "skills", ".github", "*.md"]
         .map((path) => ":!" + path),
     ],
-    versionMinutes: 25,
+    versionMinutes: 40,
     async prepare(root) {
       const version = {
         assets: await build(root, temp),
