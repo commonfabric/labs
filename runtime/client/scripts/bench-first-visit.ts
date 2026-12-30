@@ -236,6 +236,7 @@ async function visit(
   const name = "Person " + n;
   await page.locator('cf-tab[value="profile"]').click();
   await tab.settled();
+  await tab.quiet();
   const profile = total([
     await tab.press(propose, createSpace),
     await tab.press(confirm, {
@@ -244,6 +245,7 @@ async function visit(
   ]);
   await page.locator('cf-input[aria-label="Profile name"] input').fill(name);
   await tab.settled();
+  await tab.quiet();
   const named = await tab.press(
     () => button("Save name").click(),
     { selector: "#home-profile-summary strong", expected: name },
@@ -261,6 +263,7 @@ async function visit(
   const title = "Room " + n;
   await page.locator('cf-input[aria-label="New group"] input').fill(title);
   await tab.settled();
+  await tab.quiet();
   const created = total([
     await tab.press(() => button("Prepare group").click(), {
       selector: "cf-space-act",
@@ -274,16 +277,13 @@ async function visit(
   await page.addInitScript(arm, { selector: "footer cf-textarea" });
   const link = page.getByRole("link", { name: "Open conversation" });
   const manager = page.url();
-  const before = tab.bytes;
-  const opened = await tab.navigate(async () => {
+  const enter = await tab.navigate(async () => {
     await link.click();
     await page.waitForURL((url) => url.href !== manager, {
       waitUntil: "commit",
     });
   });
   await page.getByRole("heading", { name: title, exact: true }).waitFor();
-  await tab.settled();
-  const enter = { ms: opened.ms, bytes: tab.bytes - before };
   return { open, home, profile, name: named, room: created, enter };
 }
 
