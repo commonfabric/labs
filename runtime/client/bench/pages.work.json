@@ -49,28 +49,28 @@
     },
     "presses": {
       "#1 First topic*": {
-        "local": false,
+        "local": true,
         "bytes": 8564,
         "rows": 20,
         "syncs": 1,
         "transactions": 1
       },
       "#2 Second topic*": {
-        "local": false,
+        "local": true,
         "bytes": 8566,
         "rows": 20,
         "syncs": 1,
         "transactions": 1
       },
       "Words": {
-        "local": false,
+        "local": true,
         "bytes": 6723,
         "rows": 20,
         "syncs": 1,
         "transactions": 1
       },
       "Activity": {
-        "local": false,
+        "local": true,
         "bytes": 6723,
         "rows": 20,
         "syncs": 1,
@@ -287,7 +287,7 @@
         "transactions": 1
       },
       "Count for me": {
-        "local": false,
+        "local": true,
         "bytes": 5796,
         "rows": 12,
         "syncs": 1,
@@ -301,7 +301,7 @@
         "transactions": 1
       },
       "Count for me, 10 visitors": {
-        "local": false,
+        "local": true,
         "bytes": 5796,
         "rows": 12,
         "syncs": 1,
@@ -380,14 +380,14 @@
     },
     "presses": {
       "Bartek*": {
-        "local": false,
+        "local": true,
         "bytes": 7422,
         "rows": 10,
         "syncs": 1,
         "transactions": 1
       },
       "Lena*": {
-        "local": false,
+        "local": true,
         "bytes": 7432,
         "rows": 10,
         "syncs": 1,
@@ -592,14 +592,14 @@
     },
     "presses": {
       "5 minutes on": {
-        "local": false,
+        "local": true,
         "bytes": 6517,
         "rows": 27,
         "syncs": 1,
         "transactions": 1
       },
       "5 minutes back": {
-        "local": false,
+        "local": true,
         "bytes": 6115,
         "rows": 27,
         "syncs": 1,
@@ -661,14 +661,14 @@
     },
     "presses": {
       "One round up": {
-        "local": false,
+        "local": true,
         "bytes": 45419,
         "rows": 16,
         "syncs": 0,
         "transactions": 0
       },
       "One round down": {
-        "local": false,
+        "local": true,
         "bytes": 45447,
         "rows": 16,
         "syncs": 0,

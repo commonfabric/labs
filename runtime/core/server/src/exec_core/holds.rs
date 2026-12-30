@@ -179,7 +179,20 @@ impl Holds {
                     d.instance,
                 )
             });
-            let mut rows = if let Some((recipient, sub)) = previous
+            let mut rows = if plan.relations[&relation].scope == Scope::PerUser {
+                // Only the current projection knows that it has seen every
+                // row of this person. Never count or scan other owners to
+                // decide whether this input fits.
+                if directory.is_none() {
+                    continue;
+                }
+                let Some(world::Collection::Complete(rows)) =
+                    worlds.collection(read, verified, relation, remaining)
+                else {
+                    continue;
+                };
+                rows
+            } else if let Some((recipient, sub)) = previous
                 && let Some(revision) = revision
                 && self.lists.get(&relation) == Some(&revision)
             {
@@ -446,7 +459,13 @@ fn inputs(
             _ => return None,
         };
         let def = &plan.relations[&relation];
-        if def.scope != Scope::PerSpace
+        let personal = def.scope == Scope::PerUser
+            && policy
+                .inputs
+                .values()
+                .any(|field| field.relation == relation)
+            && !columns::limits_a_person(plan, def);
+        if !(def.scope == Scope::PerSpace || personal)
             || def.source != RelationSource::Stored
             || plan
                 .interface
