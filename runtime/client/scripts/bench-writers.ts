@@ -216,7 +216,7 @@ export class Writer implements Disposable {
   readonly #target: Target;
   readonly #waiting = new Map<
     string,
-    PromiseWithResolvers<Receipt>
+    PromiseWithResolvers<Receipt> & { bytes: Bytes }
   >();
   readonly #opened = Promise.withResolvers<void>();
   #bytes = 0;
@@ -261,16 +261,25 @@ export class Writer implements Disposable {
     return { id, bytes };
   }
 
-  /** Sends a call. Returns when its receipt arrived, and the rows it made. */
+  /**
+   * Sends a call. Returns when its receipt arrived, and the rows it made. When
+   * the server is busy, sends the call again after the delay that it asks for,
+   * as the web page does.
+   */
   send({ id, bytes }: Signed) {
     const receipt = Promise.withResolvers<Receipt>();
-    this.#waiting.set(id, receipt);
-    this.#bytes += bytes.length;
-    this.#socket.send(bytes);
+    this.#waiting.set(id, { ...receipt, bytes });
+    this.#transmit(bytes);
     return within("the receipt of a call", receipt.promise);
   }
 
+  #transmit(bytes: Bytes) {
+    this.#bytes += bytes.length;
+    this.#socket.send(bytes);
+  }
+
   [Symbol.dispose]() {
+    this.#waiting.clear();
     this.#socket.onclose = null;
     this.#socket.close();
   }
@@ -287,8 +296,15 @@ export class Writer implements Disposable {
       this.changes.push({ ms: at, bytes: data.length });
     }
     for (const outcome of message.outcomes) {
-      const receipt = this.#waiting.get(outcome.clientEventId);
-      this.#waiting.delete(outcome.clientEventId);
+      const id = outcome.clientEventId;
+      const receipt = this.#waiting.get(id);
+      if (outcome.kind === "busy") {
+        setTimeout(() => {
+          if (this.#waiting.has(id)) this.#transmit(receipt!.bytes);
+        }, outcome.retryAfterMs);
+        continue;
+      }
+      this.#waiting.delete(id);
       if (outcome.kind === "committed") {
         receipt?.resolve({
           at,
