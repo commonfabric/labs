@@ -368,6 +368,53 @@ export const Feed = pattern((s: PatternState<State>) => ({tell: tell(s), said: s
 }
 
 #[test]
+fn a_mark_needs_only_its_row_unless_it_also_counts_the_list() {
+    let (plan, lock) = compile(
+        r#"
+import {pattern, handler, type PatternState, type Default} from "@commonfabric/pattern-language";
+interface Item {marks: number}
+interface State {items: Default<Item[], []>}
+const mark = handler<{item: Item}, State>(({item}, s) => {
+    if (s.items.includes(item)) item.marks += 1;
+});
+const count = handler<{item: Item}, State>(({item}, s) => {
+    if (s.items.includes(item)) item.marks = s.items.length;
+});
+export const Feed = pattern((s: PatternState<State>) => ({mark: mark(s), count: count(s)}));
+"#,
+    );
+    let items = RelationId(lock.relations.active["entry#Feed.items"]);
+    for (name, point) in [("entry#mark", true), ("entry#count", false)] {
+        let id = HandlerId(lock.handlers.active[name]);
+        use commonfabric_core_protocol::argument::{Argument, encode_arguments};
+        let mut message = crate::protocol::EventMessage {
+            client_event_id: vec![9; 32],
+            space: vec![1; 32],
+            instance: vec![2; 32],
+            plan: None,
+            handler: id.0,
+            created_at_ms: 0.0,
+            owning_row: Some(vec![7; 32]),
+            arguments: encode_arguments(&[(0, Argument::Row(items.0, [7; 32]))].into()).unwrap(),
+            session_values: vec![],
+            dependencies: vec![],
+            evidence: None,
+            statement: vec![],
+        };
+        let json = lock.to_json().unwrap();
+        let target = |message: &crate::protocol::EventMessage| {
+            event_row(&plan, id, message, Some(json.as_bytes()))
+        };
+        assert_eq!(target(&message), point.then_some((items, [7; 32])));
+        message.owning_row = Some(vec![8; 32]);
+        assert_eq!(target(&message), None);
+        message.owning_row = Some(vec![7; 32]);
+        message.dependencies.push(vec![3; 32]);
+        assert_eq!(target(&message), None);
+    }
+}
+
+#[test]
 fn an_argument_target_is_read_beside_an_append() {
     let mut plan = fixture();
     plan.handlers.get_mut(&HANDLER).unwrap().argument_row_type = REF;
