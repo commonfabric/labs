@@ -354,7 +354,7 @@ pub mod durable {
             match self {
                 Self::Clear(holder) => overlay.clear_anchors(*holder),
                 Self::Position(field, version, anchor) => {
-                    view.anchor_text(overlay, *field, Some(*version), *anchor)?
+                    view.anchor_text_of(overlay, *field, Some(*version), *anchor, part)?
                         .map_err(|_| Error::Format("Invalid selection version or offset"))?;
                 }
                 Self::Edit(target, edit, next, label) => {

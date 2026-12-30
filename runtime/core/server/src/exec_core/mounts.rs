@@ -265,10 +265,13 @@ pub(crate) trait Source {
     ) -> Option<Option<(Stored, FactoredLabel)>> {
         None
     }
-    fn part_text(
+    fn restore_part_text(
         &mut self,
+        _world: &mut commonfabric_core_exec::World,
+        _plan: &ExecutablePlan,
         _field: commonfabric_core_store::sequencer::text::Field,
-    ) -> Option<commonfabric_core_exec::runtime::collaborative::TextState> {
+        _labels: &mut commonfabric_core_kernel::LabelDictionary,
+    ) -> Option<()> {
         None
     }
     fn checked_owners(&mut self) -> Option<Vec<Owner>> {
@@ -894,6 +897,14 @@ fn mount(
             let mut world = application(eval, found, &child, row.id, captured, passed, labels)?;
             if !kept.is_empty() {
                 part_state::enter(&mut world, &child, kept, own, source, labels)?;
+                part_state::refresh_positions(
+                    &mut world,
+                    &child,
+                    parts.fields.get(&hash)?,
+                    &state,
+                    &mut inputs,
+                    passed,
+                );
             }
             // A lookup that fails empties only its own part (LANG-92).
             if matches!(part.found, Found::Failed) {
@@ -1478,12 +1489,26 @@ pub(super) struct EditorSource<'a, 's> {
 }
 
 impl Source for EditorSource<'_, '_> {
-    fn part_text(
+    fn restore_part_text(
         &mut self,
+        world: &mut commonfabric_core_exec::World,
+        plan: &ExecutablePlan,
         field: commonfabric_core_store::sequencer::text::Field,
-    ) -> Option<commonfabric_core_exec::runtime::collaborative::TextState> {
-        commonfabric_core_exec::runtime::collaborative::durable::load(self.snapshot, field, false)
-            .ok()
+        labels: &mut commonfabric_core_kernel::LabelDictionary,
+    ) -> Option<()> {
+        // The editor uses the accounted page snapshot or the commit
+        // snapshot of its event. Neither can be replaced by a later read.
+        collaborative::restore_field(
+            world,
+            plan,
+            self.labels,
+            self.snapshot,
+            field,
+            labels,
+            &mut None,
+            false,
+        )
+        .ok()
     }
 
     fn reader(&self) -> Option<PrincipalId> {
@@ -1572,14 +1597,26 @@ impl Source for EditorSource<'_, '_> {
 }
 
 impl Source for Windows<'_, '_, '_> {
-    fn part_text(
+    fn restore_part_text(
         &mut self,
+        world: &mut commonfabric_core_exec::World,
+        plan: &ExecutablePlan,
         field: commonfabric_core_store::sequencer::text::Field,
-    ) -> Option<commonfabric_core_exec::runtime::collaborative::TextState> {
+        labels: &mut commonfabric_core_kernel::LabelDictionary,
+    ) -> Option<()> {
         self.read
             .store
-            .read_accounted(|s| {
-                commonfabric_core_exec::runtime::collaborative::durable::load(s, field, false)
+            .read_accounted(|snapshot| {
+                collaborative::restore_field(
+                    world,
+                    plan,
+                    self.read.labels,
+                    snapshot,
+                    field,
+                    labels,
+                    &mut None,
+                    false,
+                )
             })
             .ok()
     }

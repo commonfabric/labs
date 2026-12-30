@@ -348,7 +348,7 @@ impl ExecSpaceCore {
                 &bindings,
                 &authority,
             );
-            let found = reader.read(|s| {
+            let found = read.sequencer.store().read_accounted(|s| {
                 Ok(host.part_editor(
                     actor,
                     editor,

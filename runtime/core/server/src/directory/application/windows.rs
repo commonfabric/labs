@@ -150,15 +150,32 @@ impl DirectoryWindows<'_> {
 }
 
 impl mounts::Source for DirectoryWindows<'_> {
-    fn part_text(
+    fn restore_part_text(
         &mut self,
+        world: &mut commonfabric_core_exec::World,
+        plan: &ExecutablePlan,
         field: commonfabric_core_store::sequencer::text::Field,
-    ) -> Option<commonfabric_core_exec::runtime::collaborative::TextState> {
-        self.live
-            .core
-            .store()
-            .read(|s| {
-                commonfabric_core_exec::runtime::collaborative::durable::load(s, field, false)
+        labels: &mut commonfabric_core_kernel::LabelDictionary,
+    ) -> Option<()> {
+        let store = self.live.core.store();
+        let classes = &mut self.windows.classes;
+        store
+            .read_accounted(|snapshot| {
+                if classes.is_none() {
+                    *classes = Some(LabelStore::load(snapshot).map_err(|_| {
+                        commonfabric_core_store::binding::Error::Format("Missing text labels")
+                    })?);
+                }
+                crate::exec_core::collaborative::restore_field(
+                    world,
+                    plan,
+                    classes.as_ref().unwrap(),
+                    snapshot,
+                    field,
+                    labels,
+                    &mut None,
+                    true,
+                )
             })
             .ok()
     }
@@ -184,14 +201,19 @@ impl mounts::Source for DirectoryWindows<'_> {
                 .cloned()
         } else {
             store
-                .read(|s| at.read(s, self.peer.session.principal, scope, field))
+                .read_accounted(|s| at.read(s, self.peer.session.principal, scope, field))
                 .ok()?
         };
         let Some(value) = value else {
             return Some(None);
         };
         if self.windows.classes.is_none() {
-            self.windows.classes = Some(store.read(|s| Ok(LabelStore::load(s))).ok()?.ok()?);
+            self.windows.classes = Some(
+                store
+                    .read_accounted(|s| Ok(LabelStore::load(s)))
+                    .ok()?
+                    .ok()?,
+            );
         }
         let classes = self.windows.classes.as_ref()?;
         classes.label(value.label)?;

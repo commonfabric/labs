@@ -4118,6 +4118,8 @@ impl Effects {
         if self.external.is_empty()
             && self.flags.is_empty()
             && self.shared_state.is_empty()
+            && self.part_text.is_empty()
+            && self.parts.is_empty()
             && self.removed_owners.is_empty()
             && self.child.is_none()
             && self.patterns.is_empty()

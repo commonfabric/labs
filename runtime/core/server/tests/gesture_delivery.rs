@@ -287,11 +287,15 @@ export default pattern((s: PatternState<Page>) => {
 #[tokio::test]
 async fn a_child_resets_its_own_shared_text_and_keeps_the_version() {
     let source = r#"
-import {pattern, handler, UI, type PatternState, type Default, type Text} from "@commonfabric/pattern-language";
-interface Note { body: Default<Text, "start"> }
+import {pattern, handler, UI, type PatternState, type Default, type Text, type TextRange} from "@commonfabric/pattern-language";
+interface Note { body: Default<Text, "start">; mark?: TextRange }
+const mark = handler<void, Note>((_, s) => { s.mark = s.body.range(1, 3); });
+const insert = handler<void, Note>((_, s) => { s.body.applyChanges([{from: 0, to: 0, insert: "x"}]); });
 const reset = handler<void, Note>((_, s) => { s.body = "reset"; });
 const Card = pattern((s: PatternState<Note>) => ({
   [UI]: <div><span>{s.body}:{s.body.version}</span><button onClick={reset(s)}>Reset</button>
+    <button onClick={mark(s)}>Mark</button><button onClick={insert(s)}>Insert</button>
+    <p>{s.mark === undefined ? "none" : `${s.mark.from} to ${s.mark.to}`}</p>
     <cf-code-editor $value={s.body}/></div>
 }));
 export default pattern((_s: PatternState<{}>) => ({[UI]: <div><Card/></div>}));"#;
@@ -301,6 +305,16 @@ export default pattern((_s: PatternState<{}>) => ({[UI]: <div><Card/></div>}));"
     installed::writer(dir.path(), 7, 2);
     let mut app = Harness::start(dir, compiled, &[1, 2]).await;
     assert_eq!(texts(app.view(0), "span"), ["start:0"]);
+    let marked = app.fire(0, click("Mark")).await;
+    assert!(
+        matches!(marked.outcome, Some(Outcome::Committed { .. })),
+        "{:?}",
+        marked.outcome
+    );
+    assert_eq!(texts(app.view(1), "p"), ["1 to 3"]);
+    app.fire(0, click("Insert")).await;
+    app.reload(1).await;
+    assert_eq!(texts(app.view(1), "p"), ["2 to 4"]);
     let press = app.fire(0, click("Reset")).await;
     assert!(
         matches!(press.outcome, Some(Outcome::Committed { .. })),
@@ -308,7 +322,7 @@ export default pattern((_s: PatternState<{}>) => ({[UI]: <div><Card/></div>}));"
         press.outcome
     );
     app.reload(1).await;
-    assert_eq!(texts(app.view(1), "span"), ["reset:1"]);
+    assert_eq!(texts(app.view(1), "span"), ["reset:2"]);
     app.shutdown().await;
 }
 

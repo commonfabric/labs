@@ -252,6 +252,7 @@ pub(super) fn enter(
 ) -> Option<()> {
     use commonfabric_core_exec::runtime::Destination;
     let actor = source.reader()?;
+    let mut texts = Vec::new();
     for (key, row) in rows {
         let relation = &part.relations[&key.relation];
         let declared = &relation.policies;
@@ -275,8 +276,7 @@ pub(super) fn enter(
             if def.storage == StorageClass::CollaborativeText && relation.scope != Scope::PerSession
             {
                 let address = (key.clone(), field);
-                let stored = collaborative::field(part, &address);
-                world.text.insert(address, source.part_text(stored)?);
+                texts.push(collaborative::field(part, &address));
             }
             let policy =
                 commonfabric_core_exec::cfc::field_destination(world, declared, def, floor).ok()?;
@@ -286,7 +286,58 @@ pub(super) fn enter(
         }
         world.rows.insert(key, row);
     }
+    // A position may live in another relation of the same application.
+    // Restore it only once every holding row has entered the world.
+    for field in texts {
+        source.restore_part_text(world, part, field, labels)?;
+    }
     Some(())
+}
+
+/// Restoring anchors can move a range without rewriting its holding
+/// column. Deliver the current offsets to both the template and its handler.
+pub(super) fn refresh_positions(
+    world: &mut World,
+    plan: &ExecutablePlan,
+    fields: &BTreeMap<InputId, FieldUse>,
+    rows: &Rows,
+    inputs: &mut BTreeMap<InputId, Datum>,
+    passed: impl Fn(&InputId) -> bool,
+) {
+    for (row, field) in world.positions.keys() {
+        if !rows.contains_key(row) {
+            continue;
+        }
+        for (&id, column) in fields {
+            if column.relation != row.relation
+                || column.field != *field
+                || passed(&id)
+                || plan.inputs[&id].scope.is_none()
+            {
+                continue;
+            }
+            let Some(value) = world
+                .rows
+                .get(row)
+                .and_then(|r| r.fields.get(field))
+                .cloned()
+            else {
+                continue;
+            };
+            if let Some(capture) = inputs.get_mut(&id) {
+                *capture = value.clone();
+            }
+            let value =
+                commonfabric_core_exec::eval::with_presence(plan, plan.inputs[&id].ty, value);
+            for (&q, query) in &plan.queries {
+                for param in &query.parameters {
+                    if matches!(param.source, ParameterSource::Input {input} if input == id) {
+                        world.query_parameters.insert((q, param.id), value.clone());
+                    }
+                }
+            }
+        }
+    }
 }
 
 /// A static application can have a writable input for which the page

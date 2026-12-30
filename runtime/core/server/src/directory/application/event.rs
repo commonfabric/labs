@@ -4434,6 +4434,35 @@ impl Execution<'_> {
             }
         }
         let mut originals = BTreeMap::new();
+        let mut remember = |address: &commonfabric_core_exec::runtime::collaborative::Address,
+                            value: &commonfabric_core_exec::Datum|
+         -> Result<(), ReasonClass> {
+            let (key, column) = address;
+            let relation = &plan.relations[&key.relation];
+            let encoded = client::encode_field(plan, relation.fields[column].ty.ty, value)?;
+            if let Some(at) = state.get(key) {
+                let field = crate::exec_core::collaborative::field(plan, address);
+                if !effects.part_text.iter().any(|part| part.field == field) {
+                    let value = commonfabric_core_store::instances::Labeled {
+                        value: encoded,
+                        label: class(&value.label)?,
+                    };
+                    let partition = if relation.scope == Scope::PerUser {
+                        policy.partition
+                    } else {
+                        0
+                    };
+                    effects.part_text.push(super::compose::PartText {
+                        field,
+                        plan: plan.clone(),
+                        row: at.text_seed(field, partition, &value),
+                    });
+                }
+            } else {
+                originals.insert(address.clone(), encoded);
+            }
+            Ok(())
+        };
         for entry in &run.changes {
             use commonfabric_core_exec::runtime::collaborative::TextWrite;
             let Some(write) = &entry.text else { continue };
@@ -4443,42 +4472,34 @@ impl Execution<'_> {
             if plan.relations[&key.relation].scope == Scope::PerSession {
                 continue;
             }
-            if let (Change::Set(key, field, _), TextWrite::Edit(_)) = (&entry.change, write) {
-                if installed.branch.is_some() {
-                    return Err(ReasonClass::Unsupported(Unsupported::Branch));
-                }
-                let initial = world
-                    .rows
-                    .get(key)
-                    .and_then(|r| r.fields.get(field))
-                    .ok_or(ReasonClass::Invalid)?;
-                let value = client::encode_field(
-                    plan,
-                    plan.relations[&key.relation].fields[field].ty.ty,
-                    initial,
-                )?;
-                let address = (key.clone(), *field);
-                if let Some(at) = state.get(key) {
-                    let field = crate::exec_core::collaborative::field(plan, &address);
-                    if !effects.part_text.iter().any(|part| part.field == field) {
-                        let value = commonfabric_core_store::instances::Labeled {
-                            value,
-                            label: class(&initial.label)?,
-                        };
-                        let partition = if plan.relations[&key.relation].scope == Scope::PerUser {
-                            policy.partition
-                        } else {
-                            0
-                        };
-                        effects.part_text.push(super::compose::PartText {
-                            field,
-                            plan: plan.clone(),
-                            row: at.text_seed(field, partition, &value),
-                        });
+            match (&entry.change, write) {
+                (Change::Set(key, field, _), TextWrite::Edit(_)) => {
+                    if installed.branch.is_some() {
+                        return Err(ReasonClass::Unsupported(Unsupported::Branch));
                     }
-                } else {
-                    originals.insert(address, value);
+                    let initial = world
+                        .rows
+                        .get(key)
+                        .and_then(|r| r.fields.get(field))
+                        .ok_or(ReasonClass::Invalid)?;
+                    remember(&(key.clone(), *field), initial)?;
                 }
+                (Change::Set(key, field, value), TextWrite::Position { source, .. }) => {
+                    // A range can be the first write of a part. The mapper
+                    // needs its default text and the row holding its offsets.
+                    if state.contains_key(&source.0) {
+                        let initial = world
+                            .rows
+                            .get(&source.0)
+                            .and_then(|r| r.fields.get(&source.1))
+                            .ok_or(ReasonClass::Invalid)?;
+                        remember(source, initial)?;
+                    }
+                    if *key != source.0 && state.contains_key(key) {
+                        remember(&(key.clone(), *field), value)?;
+                    }
+                }
+                _ => {}
             }
         }
         commonfabric_core_exec::runtime::apply_rows_tracking_order(
@@ -6587,21 +6608,36 @@ fn commit_batch(
                 .collect::<Vec<_>>();
             for write in &effects.edits {
                 use commonfabric_core_exec::runtime::collaborative::durable::Write;
-                if let Write::Edit(field, ..) = write
-                    && let Some((part, row)) =
-                        parts.iter_mut().find(|(part, _)| part.field == *field)
-                {
-                    let start = overlay.upserts.len();
-                    overlay.upserts.push((field.relation, row.clone()));
+                let start = overlay.upserts.len();
+                let target = match write {
+                    Write::Position(field, _, anchor) => {
+                        if let Some((_, row)) = parts.iter().find(|(p, _)| p.field == anchor.holder)
+                        {
+                            overlay.upserts.push((anchor.holder.relation, row.clone()));
+                        }
+                        Some(field)
+                    }
+                    Write::Edit(field, ..) => Some(field),
+                    Write::Clear(_) => None,
+                };
+                let target = target
+                    .and_then(|field| parts.iter_mut().find(|(part, _)| part.field == *field));
+                if let Some((part, row)) = target {
+                    overlay.upserts.push((part.field.relation, row.clone()));
                     write.stage_in(view, &mut overlay, Some(&part.plan))?;
-                    *row = overlay
-                        .upserts
-                        .pop()
-                        .ok_or(binding::Error::Format("Missing part text"))?
-                        .1;
+                    if matches!(write, Write::Edit(..)) {
+                        *row = overlay
+                            .upserts
+                            .pop()
+                            .ok_or(binding::Error::Format("Missing part text"))?
+                            .1;
+                    }
                     overlay.upserts.truncate(start);
                 } else {
                     write.stage(view, &mut overlay)?;
+                    if matches!(write, Write::Position(..)) {
+                        overlay.upserts.truncate(start);
+                    }
                 }
             }
             Ok((overlay, requests))

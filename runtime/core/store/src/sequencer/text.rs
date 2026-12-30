@@ -511,9 +511,21 @@ impl OverlayView<'_> {
         overlay: &mut EventOverlay,
         field: Field,
         base: Option<u64>,
-        mut anchor: Anchor,
+        anchor: Anchor,
     ) -> Result<std::result::Result<Anchor, Invalid>> {
-        let (_, edits) = match self.history(overlay, field, base, None)? {
+        self.anchor_text_of(overlay, field, base, anchor, None)
+    }
+
+    /// A position and an edit of a part use the same installed declaration.
+    pub fn anchor_text_of(
+        &self,
+        overlay: &mut EventOverlay,
+        field: Field,
+        base: Option<u64>,
+        mut anchor: Anchor,
+        part: Option<&ExecutablePlan>,
+    ) -> Result<std::result::Result<Anchor, Invalid>> {
+        let (_, edits) = match self.history(overlay, field, base, part)? {
             Ok(v) => v,
             Err(e) => return Ok(Err(e)),
         };
