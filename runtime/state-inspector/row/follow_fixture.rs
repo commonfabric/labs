@@ -83,6 +83,7 @@ pub fn recompiled(file: &str, edit_bundle: bool) -> Result<(), Box<dyn std::erro
         consumers: &[],
         diagnostics: vec![],
         recompiled: None,
+        created: Default::default(),
     };
     let mut space = SpaceInstance::create(
         Store::open(file)?,
@@ -108,7 +109,7 @@ pub fn recompiled(file: &str, edit_bundle: bool) -> Result<(), Box<dyn std::erro
         acts_for: false,
     };
     let first = space.save(session, request, || Ok(compiled(&old, "1", None)));
-    let SaveResult::Saved(first, ..) = first.map_err(|e| format!("{e:?}"))? else {
+    let SaveResult::Saved { saved: first, .. } = first.map_err(|e| format!("{e:?}"))? else {
         return Err("The first version was not saved".into());
     };
     let second = compiled(&new, "2", Some((first.bundle_id, &lock)));
@@ -135,7 +136,7 @@ pub fn recompiled(file: &str, edit_bundle: bool) -> Result<(), Box<dyn std::erro
                 ..compiled(&new, "2", Some((second.bundle_id, &lock)))
             })
         });
-        let SaveResult::Saved(..) = saved.map_err(|e| format!("{e:?}"))? else {
+        let SaveResult::Saved { .. } = saved.map_err(|e| format!("{e:?}"))? else {
             return Err("The edited bundle was not saved".into());
         };
         return Ok(());
@@ -152,7 +153,7 @@ pub fn recompiled(file: &str, edit_bundle: bool) -> Result<(), Box<dyn std::erro
         let saved = space.save(session, again, || {
             Ok(compiled(plans, "2", Some((second.bundle_id, &lock))))
         });
-        let SaveResult::Saved(..) = saved.map_err(|e| format!("{e:?}"))? else {
+        let SaveResult::Saved { .. } = saved.map_err(|e| format!("{e:?}"))? else {
             return Err("The repeated version was not saved".into());
         };
     }

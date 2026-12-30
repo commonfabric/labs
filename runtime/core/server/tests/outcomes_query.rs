@@ -326,7 +326,10 @@ async fn wal_rollback_with_a_withheld_result_delivers_only_the_budget_class() {
             reason: call::Reason::new(ReasonClass::Budget)
         }
     );
-    assert_eq!(receipt.observation, None);
+    let mut receipt = receipt;
+    let label = receipt.observation.take().unwrap();
+    assert_ne!(label.id, 0);
+    assert_eq!(label.label, Label::default());
     assert_eq!(&receipt, stored.as_ref());
     assert_eq!(
         RefusalReason::CommitPages.disposition(),
@@ -478,7 +481,7 @@ async fn t_call_4_5_6_live_row_instance_and_membership() {
     };
     *result = Shown::Withheld;
     minted.clear();
-    expected.observation = None;
+    // The result is withheld but the disposition is still public.
     for private in [false, true] {
         if private {
             let mut store = Store::open(&db).unwrap();
@@ -491,6 +494,7 @@ async fn t_call_4_5_6_live_row_instance_and_membership() {
                 })
                 .unwrap();
             expected.disposition = Disposition::Undisclosed;
+            expected.observation = None;
         }
         let server = Server::start(dir.path()).await;
         let mut s = server.connect(2).await;
