@@ -2667,6 +2667,35 @@ fn legacy_history_covers_the_authority_checkpoint() -> HostResult<()> {
     Ok(())
 }
 
+#[test]
+fn a_membership_change_without_a_pattern_covers_its_checkpoint() -> HostResult<()> {
+    let dir = tempfile::tempdir()?;
+    let log = entries(&dir.path().join("log"))?;
+    // Positional history has eight fields for a change with no sending plan.
+    let mut change = (
+        1u64,
+        [0u8; 16],
+        None::<u8>,
+        "Everyone",
+        None::<u8>,
+        Some("Reader"),
+        "Projection",
+        None::<u8>,
+    );
+    let bytes = rmp_serde::to_vec(&([0u8; 32], 1u64, Some(change), None::<u8>))?;
+    let state = Restore {
+        authority: vec![rmp_serde::from_slice(&bytes)?],
+        ..Default::default()
+    };
+    log.execute("INSERT INTO history VALUES(1,?)", [bytes])?;
+    assert!(covers(&log, &state)?);
+    change.5 = Some("Writer");
+    let wrong = rmp_serde::to_vec(&([0u8; 32], 1u64, Some(change), None::<u8>))?;
+    log.execute("UPDATE history SET record=?", [wrong])?;
+    assert!(!covers(&log, &state)?);
+    Ok(())
+}
+
 /// A checkpoint of an earlier version lists what the entries must hold.
 #[test]
 fn an_older_checkpoint_requires_each_row_that_it_lists() -> HostResult<()> {

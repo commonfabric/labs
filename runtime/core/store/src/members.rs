@@ -313,7 +313,7 @@ pub struct Change {
     pub cause: Cause,
     pub evidence: Option<Evidence>,
     /// The installed plan that made the change, if it came from a handler.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pattern: Option<[u8; 32]>,
 }
 
