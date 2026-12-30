@@ -158,8 +158,8 @@ struct Listed {
     held: BTreeSet<Id>,
     /// The rows with an event that a later pass sends.
     later: BTreeSet<Id>,
-    /// The rows with an event that another cause sends. That cause does not know
-    /// them after a restart, so every evaluation takes them until then.
+    /// The rows whose event waits for another cause, including a grant to the
+    /// creator. Every evaluation takes them until one can send the event.
     others: BTreeSet<Id>,
     /// Where the list goes on, if the last turn did not reach its end.
     left: Option<settled::After>,
@@ -2183,6 +2183,9 @@ impl Live {
                             && matches!(prepared, Err(ReasonClass::Role(required)) if self.core.role(actor).is_some_and(|role| role < required))
                         {
                             self.application.reserved()?.release(&entry);
+                            if let Some(listed) = listed {
+                                listed.others.extend(row_owner);
+                            }
                             if first {
                                 *used -= 1;
                             }
