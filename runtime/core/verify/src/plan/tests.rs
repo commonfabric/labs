@@ -8034,6 +8034,47 @@ fn t_client_26_a_plan_cannot_set_the_address_field_of_a_file_picker() {
     }
 }
 
+#[test]
+fn an_author_uses_a_different_hole_from_a_displayed_value() {
+    let hole = HoleId(0);
+    let component = |tag: &str, id| TemplateNode::Component {
+        component: tag.into(),
+        children: vec![],
+        events: PlanTable::new(),
+        properties: [(Text::from("value"), Attribute::Hole { hole: id })].into(),
+    };
+    let mut plan = plan_with_constants(&[], |_| component("cf-author", hole));
+    let slot = Hole {
+        field: FIELD,
+        ty: INT,
+        sink: SinkClass::ComponentProperty {
+            property: "value".into(),
+        },
+    };
+    let template = plan.templates.get_mut(&TEMPLATE).unwrap();
+    template.holes.insert(hole, slot.clone());
+    template.root = TemplateNode::Fragment {
+        children: vec![component("cf-author", hole), component("cf-input", hole)],
+    };
+    assert!(matches!(verify_plan(&plan), Err(InvalidTemplate)));
+    let template = plan.templates.get_mut(&TEMPLATE).unwrap();
+    let second = HoleId(1);
+    template.holes.insert(second, slot);
+    template.root = TemplateNode::Fragment {
+        children: vec![component("cf-author", hole), component("cf-input", second)],
+    };
+    verify_plan(&plan).unwrap().admit_new().unwrap();
+    let template = plan.templates.get_mut(&TEMPLATE).unwrap();
+    let TemplateNode::Fragment { children } = &mut template.root else {
+        unreachable!()
+    };
+    let TemplateNode::Component { properties, .. } = &mut children[0] else {
+        unreachable!()
+    };
+    properties.insert("author".into(), Attribute::Hole { hole: second });
+    assert!(matches!(verify_plan(&plan), Err(InvalidTemplate)));
+}
+
 /// A space verifies its stored plans whenever it opens, so a plan from an
 /// earlier compiler must verify even where a new one is refused.
 #[test]
@@ -8064,7 +8105,7 @@ fn a_stored_plan_verifies_with_attributes_that_a_new_plan_may_not_set() {
             &["value", "author", "avatar"][..],
             false,
         ),
-        ("cf-cfc-authorship", &["value", "author"][..], true),
+        ("cf-cfc-authorship", &["value", "author"][..], false),
     ] {
         let mut plan = plan_with_constants(&[], |_| TemplateNode::Component {
             component: tag.into(),

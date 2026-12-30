@@ -388,6 +388,7 @@ impl State {
         let mut world = checked(client::materialize(&policy, plan, [], labels, &classes))?;
         world.inputs = self.base.inputs.clone();
         world.rows = self.base.rows.clone();
+        world.patterns = self.base.patterns.clone();
         world.row_order = self.base.row_order.clone();
         // A confidentiality floor on a certified singleton is part of that field's
         // label. Joining with an unrelated, uncertified value would discard its evidence.
@@ -586,6 +587,7 @@ impl State {
 
         self.revision += 1;
         self.base.rows = world.rows;
+        self.base.patterns = world.patterns;
         self.base.row_order = world.row_order;
         self.base.text = world.text;
         self.base.positions = world.positions;
@@ -604,7 +606,7 @@ pub struct Frame {
     revision: u64,
     hidden: Vec<RowKey>,
     actor: BrowserSession,
-    instance: Id,
+    pub instance: Id,
     hash: PlanHash,
 }
 
@@ -937,7 +939,7 @@ impl State {
 impl Frame {
     /// Resolves the recipient's own handler ID by the name in the sender contract.
     /// `number` gives each pattern reference of the event the number by which the
-    /// recipient's world knows it.
+    /// recipient's world knows it, and the pattern's source and plan.
     pub fn receive(
         &mut self,
         source: &Declaration,
@@ -946,10 +948,9 @@ impl Frame {
         labels: &mut LabelDictionary,
         mut number: impl FnMut(
             SubPlanUseId,
-            PlanHash,
             &BTreeMap<InputId, Datum>,
             &LabelDictionary,
-        ) -> SubPlanUseId,
+        ) -> Option<(SubPlanUseId, (LineageId, PlanHash))>,
     ) -> HostResult<(HandlerId, Datum)> {
         let Change::SendMember(target, interface, verb, event) = &entry.change else {
             return Err("Expected member send".into());
@@ -998,11 +999,8 @@ impl Frame {
                 else {
                     return Err("Expected pattern".into());
                 };
-                let target = source.plan.sub_plans.get(use_id).map(|s| &s.target);
-                let Some(SubPlanTarget::Plan { hash }) = target else {
-                    return Err("Unknown pattern import".into());
-                };
-                let use_id = number(*use_id, *hash, bindings, labels);
+                let (use_id, name) = number(*use_id, bindings, labels).ok_or("Unknown pattern")?;
+                self.world.patterns.insert(use_id, name);
                 let bindings = bindings.clone();
                 let reference = Value::Reference(Reference::Pattern { use_id, bindings });
                 let label = if reference == *value.value {

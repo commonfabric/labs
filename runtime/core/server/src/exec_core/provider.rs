@@ -28,6 +28,8 @@ struct Owners<'a> {
     /// The fields that no instance supplies to this reader, each with the label
     /// of the path that should lead to it.
     missing: Vec<(ExportFieldId, Label)>,
+    /// Queries with no provider and the labels of their paths.
+    missing_queries: Vec<(ExportQueryId, Label)>,
 }
 
 type Owner<'a> = (
@@ -84,6 +86,7 @@ impl projection::Read<'_> {
             self.labels,
             self.actor,
             self.policy.time.saturating_mul(1000).try_into()?,
+            self.policy.access.limit.as_ref(),
         )?;
         if policy.instance != *member.instance.as_bytes()
             || !self
@@ -1075,10 +1078,13 @@ impl BrowserBindings {
         };
         // A session with a read grant also reads what its other person may.
         let granted = self.roots.has_read_grant(actor);
+        let limit = self.roots.limit(actor);
+        let own = move |labels: &LabelStore| {
+            crate::describe::clearance_at(actor.principal, labels, time, limit.as_ref())
+        };
         let admits = move |label: &Label, labels: &LabelStore| {
             FactoredLabel::try_from(label.clone()).is_ok_and(|shape| {
-                (granted
-                    || crate::describe::clearance_at(actor.principal, labels, time).allows(&shape))
+                (granted || own(labels).allows(&shape))
                     && self
                         .roots
                         .check_shapes(actor, labels, std::iter::once(Some(&shape)))
@@ -1131,6 +1137,8 @@ impl BrowserBindings {
                 let (_, _, members) =
                     found.or_insert_with(|| (owner, passed.label, Default::default()));
                 members.queries.insert(query);
+            } else {
+                owners.missing_queries.push((query, passed.label));
             }
         }
         Ok(owners)
@@ -1163,12 +1171,17 @@ impl BrowserBindings {
         let instance = *provider.as_bytes();
         let root = self.root.as_ref().ok_or("Missing image")?;
         let identity = self.identity.as_ref().ok_or("Missing identity")?;
+        let limit = match read {
+            Some(read) => read.policy.access.limit.clone(),
+            None => self.roots.limit(actor),
+        };
         let Some(policy) = self.reader_policy(
             instance,
             plan,
             labels,
             actor,
             time.saturating_mul(1000).try_into()?,
+            limit.as_ref(),
         )?
         else {
             return Ok(Err(UnavailableReason::Refused));
@@ -1462,6 +1475,16 @@ impl BrowserBindings {
                 let owners = self.member_owners(edge, contract, &consumer, &reach)?;
                 for (field, path) in owners.missing {
                     unavailable_field(parent, field, path, UnavailableReason::Refused)?;
+                }
+                for (query, path) in owners.missing_queries {
+                    let known = passed_on(&mut parent.dictionary, &audience, path)?;
+                    crate::directory::application::unavailable_query(
+                        &mut parent.world,
+                        (id, interface),
+                        query,
+                        &known,
+                        UnavailableReason::Refused,
+                    );
                 }
                 for (instance, (owner, path, members)) in owners.found {
                     sources.insert(instance, (owner, path, Some(members)));
@@ -1901,6 +1924,16 @@ impl<'a, 'r> Neighbors<'a, 'r> {
                 let reason = UnavailableReason::Refused;
                 crate::directory::application::unavailable_member(world, slot, known, reason);
             }
+            for (query, path) in owners.missing_queries {
+                let known = passed_on(labels, &existence, path)?;
+                crate::directory::application::unavailable_query(
+                    world,
+                    (id, interface),
+                    query,
+                    &known,
+                    UnavailableReason::Refused,
+                );
+            }
             owners.found.into_values().collect()
         } else {
             let members = composition::MemberSelection {
@@ -2081,8 +2114,44 @@ pub(super) fn resolve_external_handles(
     )
 }
 
-/// Projects each instance that has no projection yet into the world of its reader,
-/// which is on the last level of `trail`. An input can have projected it already.
+/// Whether the instance has already supplied each member this plan can read.
+/// A page and a part can share the view of an instance but use different
+/// members. A missing member with a reason has already been looked up.
+pub(super) fn projected(
+    plan: &ExecutablePlan,
+    world: &World,
+    id: Id,
+    interface: InterfaceId,
+) -> bool {
+    use commonfabric_core_exec::eval::member::Member;
+    let view = (id, interface, None);
+    if world.withheld.source(&view).is_some() {
+        return true;
+    }
+    // A spread can have a hidden view and readable fields or queries.
+    if !world.member_unavailable.contains_key(&view) {
+        return false;
+    }
+    let Some(asked) = plan.interface.requires.get(&interface) else {
+        return false;
+    };
+    let sources = world.member_queries.get(&(id, interface));
+    let has = |member| sources.is_some_and(|s| s.contains_key(&member));
+    let fields = asked.outputs.keys().all(|&field| {
+        let slot = (id, interface, Some(field));
+        world.member_unavailable.contains_key(&slot)
+            || world.withheld.source(&slot).is_some()
+            || has(Member::Window(field)) && plan.window_only(interface, field)
+    });
+    fields
+        && asked.queries.iter().all(|(&id, query)| {
+            matches!(plan.types[query.row_type.0 as usize], TypeDef::Row { .. })
+                || has(Member::Method(id))
+        })
+}
+
+/// Projects the instances whose reader still needs members at the last level
+/// of `trail`.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn project_handles(
     verified: &VerifiedPlan,
@@ -2106,16 +2175,7 @@ pub(super) fn project_handles(
         for interface in contracts {
             // The readers of the instance's space, once they are known.
             let mut audience = labels.public();
-            let contract = verified.interface.requires.get(&interface);
-            let projected = contract.is_some_and(|contract| {
-                let exports = contract.outputs.keys().copied().map(Some);
-                exports.chain([None]).any(|export| {
-                    let slot = (id, interface, export);
-                    world.member_unavailable.contains_key(&slot)
-                        || world.member_values.contains_key(&slot)
-                })
-            });
-            if projected {
+            if projected(plan, world, id, interface) {
                 continue;
             }
             if let Some(neighbors) = &mut neighbors {
@@ -2164,6 +2224,67 @@ pub(super) fn project_handles(
 mod tests {
     use super::*;
     use crate::exec_core::fixture::*;
+
+    #[test]
+    fn a_view_and_a_field_leave_a_parts_query_to_be_projected() {
+        use commonfabric_core_exec::eval::member::Member;
+        let mut plan = fixture();
+        let interface = InterfaceId(1);
+        let field_id = ExportFieldId(0);
+        let query_id = ExportQueryId(0);
+        let name = |s: &str| ExportName {
+            current: s.into(),
+            former: Default::default(),
+        };
+        let output = ContractField {
+            name: name("count"),
+            ty: field(INT),
+        };
+        let query = ContractQuery {
+            name: name("find"),
+            parameters: vec![Parameter {
+                id: ParameterId(0),
+                source: ParameterSource::Caller,
+                ty: INT,
+            }],
+            row_type: INT,
+        };
+        plan.interface.requires.insert(
+            interface,
+            MinimumInterface {
+                inputs: Default::default(),
+                outputs: [(field_id, output)].into(),
+                queries: [(query_id, query)].into(),
+                verbs: Default::default(),
+                allow_skip: false,
+            },
+        );
+        let id = Id::from_bytes([3; 32]);
+        let mut world = World::default();
+        let public = LabelDictionary::default().public();
+        let present = Datum::new(Value::Bool(false), public.clone());
+        let field = (id, interface, Some(field_id));
+        world
+            .member_unavailable
+            .insert((id, interface, None), present.clone());
+        world.member_unavailable.insert(field, present);
+        world
+            .member_values
+            .insert(field, Datum::new(Value::Int(1), public.clone()));
+        assert!(!projected(&plan, &world, id, interface));
+        let hidden = Datum::new(Value::Bool(true), public.clone());
+        world
+            .member_unavailable
+            .insert((id, interface, None), hidden);
+        assert!(!projected(&plan, &world, id, interface));
+        let missing = Datum::new(Value::Reason(UnavailableReason::Error), public);
+        let sources = world.member_queries.entry((id, interface)).or_default();
+        sources.insert(Member::Method(query_id), Err(missing));
+        assert!(projected(&plan, &world, id, interface));
+        world.member_unavailable.remove(&field);
+        world.member_values.remove(&field);
+        assert!(!projected(&plan, &world, id, interface));
+    }
 
     #[test]
     fn static_and_reference_sites_project_stable_distinct_handles() {

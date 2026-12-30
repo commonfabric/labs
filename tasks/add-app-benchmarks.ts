@@ -42,13 +42,33 @@ const names = {
   },
 };
 
-const samplesSchema = z.array(z.object({ ms: z.number().positive() })).min(1);
+/** The samples of one step of a page benchmark. */
+export const samplesSchema = z.array(z.object({ ms: z.number().positive() }))
+  .min(1);
 
 const recordSchema = z.object({
   data: z.string(),
   connection: z.object({ rtt: z.number(), mbps: z.number() }),
   times: z.record(z.string(), z.record(z.string(), samplesSchema)),
 });
+
+/** Summarizes samples as the result of one benchmark in a bench report. */
+export function sampleResult(samples: z.infer<typeof samplesSchema>) {
+  const ns = samples.map(({ ms }) => ms * 1e6).toSorted((a, b) => a - b);
+  const max = ns[ns.length - 1];
+  return {
+    // Too few samples are taken for the highest percentiles to differ.
+    ok: {
+      min: ns[0],
+      avg: ns.reduce((sum, value) => sum + value, 0) / ns.length,
+      p75: ns[Math.ceil(ns.length * 0.75) - 1],
+      p99: max,
+      p995: max,
+      p999: max,
+      max,
+    },
+  };
+}
 
 /** Returns the times in `record` as entries of a bench report. */
 export function appBenches(record: unknown): Bench[] {
@@ -57,24 +77,11 @@ export function appBenches(record: unknown): Bench[] {
     Object.entries(steps).map(([step, name]) => {
       const samples = times[app]?.[step];
       if (!samples) throw new Error(`Missing timing ${app}.${step}`);
-      const ns = samples.map(({ ms }) => ms * 1e6).toSorted((a, b) => a - b);
-      const max = ns[ns.length - 1];
       return {
         origin: ORIGIN,
         group: "apps",
         name: `${name} (${data}, ${rtt} ms round trip, ${mbps} Mbit/s)`,
-        results: [{
-          // Too few samples are taken for the highest percentiles to differ.
-          ok: {
-            min: ns[0],
-            avg: ns.reduce((sum, value) => sum + value, 0) / ns.length,
-            p75: ns[Math.ceil(ns.length * 0.75) - 1],
-            p99: max,
-            p995: max,
-            p999: max,
-            max,
-          },
-        }],
+        results: [sampleResult(samples)],
       };
     })
   );

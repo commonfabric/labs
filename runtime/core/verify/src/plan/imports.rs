@@ -1002,9 +1002,9 @@ impl PlanSchema<'_> {
     }
 
     /// Checks that a verb which takes the type `local` can take an argument of the
-    /// type `remote` from `sender`. The interface that the sender names for an
-    /// instance can lack a field that this plan reads: the instance can give it all
-    /// the same, and otherwise only that field is missing.
+    /// type `remote` from `sender`. The sender and receiver can name different
+    /// interfaces for an instance. Each use checks the members it needs against
+    /// the instance itself (XSPACE-37).
     pub fn accepts_argument(&self, local: TypeId, sender: &PlanSchema<'_>, remote: TypeId) -> bool {
         compatible_unless(
             &mut TypePairs::new(),

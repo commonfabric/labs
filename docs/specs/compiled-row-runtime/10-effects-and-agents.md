@@ -104,7 +104,12 @@ firings with no session-event ancestor).
   (including any originating session event retry record(s) and settled
   outcome(s) from that batch or carried on the local rule activation that
   ran the handler) in the transaction that commits its other writes. A
-  refused event enqueues nothing.
+  refused event enqueues nothing. A press needs its own role and the role
+  for every possible write of the handler receiving the answer, including
+  the handler's declared role (SHARE-22). A reader
+  can ask for an answer in a `PerUser` field in a stored plan (EFFECT-88).
+  If a write needs a higher role, the request is left out and the press
+  keeps its own writes.
 - **EFFECT-9.** The payload's label includes the handler's branch label
   (LABEL-30). If the person of the event may not send it to the sink
   (EFFECT-2), the commit check refuses the event.
@@ -119,7 +124,8 @@ firings with no session-event ancestor).
      state, that the payload matches its digest, that the principal may still
      send it to the sink and the sink still takes requests of this space
      (EFFECT-2), that the request has not expired or been canceled, and for the
-     request of a handler that the principal may still write in the space.
+     request of a handler that the principal still has the roles for the
+     act and its answer (EFFECT-8).
   3. **Reserve.** An attempt record is written and synced (and journaled in
      [SERVER-48](11-server-host.md#configuration-deployment-and-backup)
      before step 4). It binds the endpoint, the payload digest, the
@@ -178,7 +184,13 @@ firings with no session-event ancestor).
   cannot. The last request, response or event of a turn can take longer. An event
   that waits for the space runs before the next of these turns, so it does not
   wait for all of them. A response counts until the space has recorded its
-  timeout, so none is lost because the space was busy at its deadline.
+  timeout, so none is lost because the space was busy at its deadline. Where a
+  turn runs the events of several responses or of a rule, one publication shows
+  their commits together, so the pages that show them are computed once. A commit
+  waits for this at most 50 ms and the step that is running then. The pages see
+  the commits in the order in which they were stored. The event of a single
+  response is published at once. If a rule of another space reads this one, each
+  commit has its own publication, which names the person who caused it.
 - **EFFECT-88.** The handler that receives a response has no state and no
   effects: it can pass the response on and do nothing else. The compiler writes
   this handler, and no author can name another one. A space refuses a new plan
@@ -1018,6 +1030,9 @@ what they receive. The harness connector runs inside the server (EFFECT-55).
   chunks in front of its end, is stored also when its deadline passed before its
   turn. The timeout of one request does not take the place of a request that waits
   to be sent.
+  A handler adds ten rows, and each sends an event. The space publishes once
+  where a commit may wait an hour for the next one, and at least ten times where
+  it may not wait.
 - **T-EFFECT-10. Streaming.** During a stream of 500 parts the store's
   binding counts zero commits and no handler runs. A viewer who is not
   cleared receives no part. A grant revoked during the stream stops delivery

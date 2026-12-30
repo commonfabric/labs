@@ -1304,6 +1304,7 @@ fn materialization_enforces_the_same_field_integrity_as_row_get() {
             enforcer: None,
         }],
         MemoPosition::default(),
+        None,
     );
     fixture.world.integrity.insert(requirement, floor);
     let target = fixture
