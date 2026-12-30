@@ -290,11 +290,13 @@ async fn a_child_resets_its_own_shared_text_and_keeps_the_version() {
 import {pattern, handler, UI, type PatternState, type Default, type Text, type TextRange} from "@commonfabric/pattern-language";
 interface Note { body: Default<Text, "start">; mark?: TextRange }
 const mark = handler<void, Note>((_, s) => { s.mark = s.body.range(1, 3); });
+const earlier = handler<void, Note>((_, s) => { s.mark = s.body.range(2, 4, 0); });
 const insert = handler<void, Note>((_, s) => { s.body.applyChanges([{from: 0, to: 0, insert: "x"}]); });
 const reset = handler<void, Note>((_, s) => { s.body = "reset"; });
 const Card = pattern((s: PatternState<Note>) => ({
   [UI]: <div><span>{s.body}:{s.body.version}</span><button onClick={reset(s)}>Reset</button>
     <button onClick={mark(s)}>Mark</button><button onClick={insert(s)}>Insert</button>
+    <button onClick={earlier(s)}>Earlier</button>
     <p>{s.mark === undefined ? "none" : `${s.mark.from} to ${s.mark.to}`}</p>
     <cf-code-editor $value={s.body}/></div>
 }));
@@ -315,6 +317,13 @@ export default pattern((_s: PatternState<{}>) => ({[UI]: <div><Card/></div>}));"
     app.fire(0, click("Insert")).await;
     app.reload(1).await;
     assert_eq!(texts(app.view(1), "p"), ["2 to 4"]);
+    let earlier = app.fire(0, click("Earlier")).await;
+    assert!(
+        matches!(earlier.outcome, Some(Outcome::Committed { .. })),
+        "{:?}",
+        earlier.outcome
+    );
+    assert_eq!(texts(app.view(1), "p"), ["3 to 5"]);
     let press = app.fire(0, click("Reset")).await;
     assert!(
         matches!(press.outcome, Some(Outcome::Committed { .. })),

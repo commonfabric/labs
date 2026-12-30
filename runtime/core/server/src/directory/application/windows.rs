@@ -166,6 +166,8 @@ impl mounts::Source for DirectoryWindows<'_> {
                         commonfabric_core_store::binding::Error::Format("Missing text labels")
                     })?);
                 }
+                // A view needs the version and current offsets. A handler
+                // that names an older version loads its edits on demand.
                 crate::exec_core::collaborative::restore_field(
                     world,
                     plan,
@@ -174,7 +176,7 @@ impl mounts::Source for DirectoryWindows<'_> {
                     field,
                     labels,
                     &mut None,
-                    true,
+                    false,
                 )
             })
             .ok()
