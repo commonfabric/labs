@@ -375,6 +375,40 @@ describe("protocol", () => {
     }
   });
 
+  it("reads the refusals of a later server as every client does (CALL-28)", async () => {
+    // A later class sends what it states as a detail, so its label has tag 2,
+    // and the client skips both. A later case of a class that states one keeps
+    // tag 5.
+    const path = new URL(
+      "../../core/server/tests/later-refusals.hex",
+      import.meta.url,
+    );
+    const vectors = (await Deno.readTextFile(path)).trim().split("\n");
+    expect(vectors.length).toBe(16);
+    const dispositionLabel = { id: 1, label: "0000000000000000" };
+    const read = [
+      { reason: { class: "unavailable" }, dispositionLabel },
+      { reason: { class: "session" }, dispositionLabel },
+      { reason: { class: "unsupported" }, dispositionLabel },
+      { reason: { class: "unknown" }, dispositionLabel },
+      ...Array(4).fill({ reason: { class: "unknown" } }),
+    ];
+    for (const [index, vector] of vectors.entries()) {
+      const w = new FrameWriter("payload");
+      w.blob(Uint8Array.fromHex(vector));
+      const decode = () => readResponse(new FrameReader(w.finish(), "payload"));
+      const line = `line ${index + 1}`;
+      if (index >= read.length) expect(decode, line).toThrow();
+      else {
+        expect(decode(), line).toEqual({
+          kind: "refused",
+          generation: 1n,
+          ...read[index],
+        });
+      }
+    }
+  });
+
   it("reads a label with every kind of integrity claim", async () => {
     const path = new URL(
       "../../core/protocol/tests/label.hex",
