@@ -10,7 +10,9 @@ export const longList = test("a long list shows its first rows", (t) => {
   const page = LongList({});
   return [
     ann.sends(page.addHundred, { prefix: "1" }),
+    ann.sees(button("Mark 1.3", page).all["data-pending-text"], ["1.3: 1"]),
     ann.presses(button("Mark 1.3", page)),
+    ann.sees(button("Mark 1.3", page).all["data-pending-text"], ["1.3: 2"]),
     ann.presses(button("Count for me", page)),
     ann.sees(control("span", "", page).all.textContent, [
       "1.1: 0",

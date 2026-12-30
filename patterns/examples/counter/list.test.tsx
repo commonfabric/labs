@@ -30,7 +30,9 @@ export const stars = test("a star marks one entry", (t) => {
   return [
     ann.sends(list.add, { label: "Loaves", counter }),
     ann.sends(list.add, { label: "Rolls", counter }),
+    ann.sees(button("Star Rolls", list).all["data-pending-text"], ["★"]),
     ann.presses(button("Star Rolls", list)),
+    ann.sees(button("Unstar Rolls", list).all["data-pending-text"], ["☆"]),
     ann.lacks(button("Unstar Loaves", list)),
     ann.presses(button("Unstar Rolls", list)),
     ann.lacks(button("Unstar Rolls", list)),

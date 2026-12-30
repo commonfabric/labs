@@ -68,10 +68,20 @@ export default pattern((s: PatternState<State>) => {
                 aria-label={`${
                   entry.starred ? "Unstar" : "Star"
                 } ${entry.label}`}
+                aria-pressed={entry.starred}
+                data-pending-group={entry.label}
+                data-pending-pressed={entry.starred ? "false" : "true"}
+                data-pending-text={entry.starred ? "☆" : "★"}
                 onClick={() => toggle({ entry })}
               >
-                {entry.starred ? "★" : "☆"}
+                {entry.starred ? "Unstar" : "Star"}
               </button>
+              <span
+                aria-hidden="true"
+                data-pending-output={entry.label}
+              >
+                {entry.starred ? "★" : "☆"}
+              </span>
               {/* A counter can be in a space that this viewer cannot read. */}
               {isSyncing(entry.counter.value)
                 ? <span>{entry.label}: loading…</span>
