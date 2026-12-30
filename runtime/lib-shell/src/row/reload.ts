@@ -34,6 +34,8 @@ import {
   sessionSocket,
 } from "../../../client/src/host/transport.ts";
 
+import { unknownOutcomeMessage } from "./refusal.ts";
+
 export { RowDisconnected, sessionSocket };
 
 /** When to send an action again after an answer that names no delay. */
@@ -286,6 +288,8 @@ export class RowSession {
     string,
     Map<number, { baseline: Bytes; positions: Positions }>
   >();
+  /** The socket of the last new session that a view moved to. */
+  #opened?: WebSocket;
   #wake?: () => void;
   #paused = false;
   #closed = false;
@@ -341,7 +345,10 @@ export class RowSession {
     return this.#store.unsaved;
   }
 
-  /** The actions without a final answer, grouped by space, oldest first. */
+  /**
+   * The actions that wait for an answer in this session, grouped by space,
+   * oldest first.
+   */
   get waiting() {
     return this.#store.waiting;
   }
@@ -425,7 +432,7 @@ export class RowSession {
 
   /** Registers the mounted view's settlement check while receipts are pending. */
   hasPendingReplay(wake: () => void) {
-    if (!this.pending.length) return false;
+    if (!this.waiting.length) return false;
     this.#wake = wake;
     return true;
   }
@@ -444,6 +451,7 @@ export class RowSession {
       // The saved actions wait from now on, also while there is no connection.
       this.#changed();
       await this.#peer.connect(this.#principal);
+      this.#store.nextSession();
       await this.#peer.subscribeFresh();
       await this.#resume();
     } finally {
@@ -457,9 +465,18 @@ export class RowSession {
    * can move to it at once. The last check covers all of them, so each result
    * goes to every view that has asked and is not released. It waits until each
    * view has `subscribed`, since the answer can be for any of them.
+   * `opened` identifies a new session. A gap on the same socket leaves it out.
    */
-  reconnected(recovered?: Recovered, subscribed?: Promise<void>) {
+  reconnected(
+    recovered?: Recovered,
+    opened?: WebSocket,
+    subscribed?: Promise<void>,
+  ) {
     if (recovered) this.#recovered.add(recovered);
+    if (opened && opened !== this.#opened) {
+      this.#opened = opened;
+      this.#store.nextSession();
+    }
     if (subscribed) this.#subscribing.add(subscribed);
     return this.#joining ??= this.#resumeViews();
   }
@@ -578,7 +595,13 @@ export class RowSession {
       (bytes) => {
         const sent = this.#peer.send(bytes);
         if (typeof sent === "boolean") return sent;
-        sent.then((outcome) => this.settle(outcome), (error) => {
+        sent.then((outcome) => {
+          // No view shows the answer to an action that is sent without one.
+          if (!this.#receipts.has(outcome.clientEventId)) {
+            this.#reportUnknown(outcome);
+          }
+          return this.settle(outcome);
+        }, (error) => {
           if (error instanceof RowDisconnected) return;
           const event = decodeClientMessage(bytes);
           if (event.kind !== "event") throw error;
@@ -783,7 +806,7 @@ export class RowSession {
 
   #notify(outcome: EventOutcome, problem?: string) {
     if (outcome.kind === "busy") return;
-    if (this.#wake && !this.pending.length) {
+    if (this.#wake && !this.waiting.length) {
       const wake = this.#wake;
       this.#wake = undefined;
       wake();
@@ -794,6 +817,12 @@ export class RowSession {
       receipt?.reject(error);
       this.#report(error);
     } else receipt?.resolve(outcome);
+  }
+
+  #reportUnknown(outcome: EventOutcome) {
+    if (outcome.kind === "unknown") {
+      this.#report(new Error(unknownOutcomeMessage));
+    }
   }
 
   #report(error: unknown) {
@@ -810,6 +839,11 @@ export class RowSession {
         try {
           this.#notify(outcome, problem);
           this.#changed();
+          // Only the view that made the action says this itself.
+          const { clientEventId } = outcome;
+          if (
+            !this.#recovered.size || this.#store.restored(clientEventId)
+          ) this.#reportUnknown(outcome);
         } finally {
           if (this.#answers) {
             this.#answers.push([outcome, problem]);

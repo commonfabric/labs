@@ -10,13 +10,16 @@ import { didFromDigest } from "@commonfabric/lib-shell/row";
 import {
   decodeControl,
   decodeServerMessage,
+  decodeSettled,
   encodeControl,
   encodeMessage,
+  encodeSettled,
   type EndSession,
   FrameReader,
   FrameWriter,
   spaceArguments,
   spaceVerbs,
+  viewRefusalMessage,
 } from "@commonfabric/client/protocol";
 import { describe, it } from "@commonfabric/test-support/test";
 
@@ -524,12 +527,32 @@ async function exerciseInstance(
 /** Where a test ends or stalls a connection, and the message that ends it. */
 type Cut =
   /** The transport closes before the server has answered the device. */
-  | { before: "welcome"; message?: Extract<EndSession, { kind: "refused" }> }
+  | {
+    before: "welcome";
+    message?: Extract<EndSession, { kind: "refused" }> | Buffer;
+  }
   /**
    * The server ends the session that it has just opened. Without a message it
    * keeps the connection and sends nothing more.
    */
-  | { after: "welcome"; message?: Extract<EndSession, { kind: "closing" }> };
+  | {
+    after: "welcome";
+    message?: Extract<EndSession, { kind: "closing" }> | Buffer;
+  };
+
+/** A message that ends a session with a reason that no version defines. */
+function unknownEnd(kind: EndSession["kind"], retryAfterMs?: number) {
+  const [bytes, other] = kind === "closing"
+    ? (["restart", "expired"] as const).map((reason) =>
+      encodeControl({ kind, reason, retryAfterMs })
+    )
+    : (["features", "unavailable"] as const).map((reason) =>
+      encodeControl({ kind, reason, features: [], retryAfterMs })
+    );
+  // The two messages differ only in the number of the reason.
+  bytes[bytes.findIndex((byte, i) => byte !== other[i])] = 200;
+  return Buffer.from(bytes);
+}
 
 /** Removes the server's drawing of the first screen from a message. */
 function withoutDrawing(bytes: string | Buffer) {
@@ -545,12 +568,15 @@ function withoutDrawing(bytes: string | Buffer) {
  * the later ones to the server. `edit` can change what the server sends. The
  * lists that this returns get the time at which each connection opened, its
  * socket, and the identifier and the target instance of each action that the
- * page sent on any of them.
+ * page sent on any of them. An action for which `arrives` returns false does not
+ * reach the server.
  */
 async function cutConnections(
   page: Page,
   cuts: Iterable<Cut> = [],
-  edit = (bytes: string | Buffer) => bytes,
+  edit: (bytes: string | Buffer) => string | Buffer | undefined = (bytes) =>
+    bytes,
+  arrives: (action: { id: string; instance: string }) => boolean = () => true,
 ) {
   const next = cuts[Symbol.iterator]();
   const opened: number[] = [];
@@ -567,10 +593,12 @@ async function cutConnections(
       if (typeof bytes !== "string" && bytes[5] === 41) {
         const event = decodeSigned(new Uint8Array(bytes));
         if (event.kind === "event") {
-          actions.push({
+          const action = {
             id: event.clientEventId.toHex(),
             instance: event.target.instance.toHex(),
-          });
+          };
+          actions.push(action);
+          if (!arrives(action)) return;
         }
       }
       server.send(bytes);
@@ -581,11 +609,19 @@ async function cutConnections(
         ? undefined
         : decodeControl(new Uint8Array(bytes));
       if (!cut || reply?.kind !== "welcome") {
-        return socket.send(edit(bytes));
+        const edited = edit(bytes);
+        if (edited !== undefined) socket.send(edited);
+        return;
       }
       ended = true;
       if ("after" in cut) socket.send(bytes);
-      if (cut.message) socket.send(Buffer.from(encodeControl(cut.message)));
+      if (cut.message) {
+        socket.send(
+          cut.message instanceof Uint8Array
+            ? cut.message
+            : Buffer.from(encodeControl(cut.message)),
+        );
+      }
       if (cut.message || "before" in cut) socket.close();
     });
   });
@@ -724,7 +760,7 @@ describe("a page without its first content", { ignore: unavailable }, () => {
       await input.waitFor();
       const waits = gaps(opened);
       expect(waits).toHaveLength(5);
-      [1, 250, 500, 1000, 2000].forEach((least, i) =>
+      [250, 500, 1000, 2000, 4000].forEach((least, i) =>
         expect(waits[i]).toBeGreaterThanOrEqual(least)
       );
       expect(await shown()).toEqual(["shell", "interrupted", "shell"]);
@@ -1136,6 +1172,49 @@ describe("a page without its first content", { ignore: unavailable }, () => {
     });
   });
 
+  for (const kind of ["closing", "refused"] as const) {
+    const cut = (retryAfterMs?: number): Cut => {
+      const message = unknownEnd(kind, retryAfterMs);
+      return kind === "closing"
+        ? { after: "welcome", message }
+        : { before: "welcome", message };
+    };
+
+    it(`stops after a \`${kind}\` with an unknown reason, and waits for the person (T-CONN-18)`, async () => {
+      await exerciseInstance(draft, async (page) => {
+        await page.locator("cf-input input").waitFor();
+        const { opened } = await cutConnections(
+          page,
+          Array.from({ length: 100 }, () => cut()),
+        );
+        await page.clock.install();
+        await page.reload();
+        await page.getByText(/Session ended|Connection interrupted/).first()
+          .waitFor();
+        // Longer than the longest wait between two attempts.
+        for (let i = 0; i < 12; i++) {
+          await page.clock.runFor(5_000);
+          await page.evaluate(() => fetch("/.well-known/cf-server"));
+        }
+        expect(opened).toHaveLength(1);
+        await page.getByText("Session ended (unknown).").waitFor();
+        expect(await page.getByRole("button", { name: "Reconnect" }).count())
+          .toBe(1);
+      });
+    });
+
+    it(`connects again after a \`${kind}\` with an unknown reason that states a time (T-CONN-18)`, async () => {
+      await exerciseInstance(draft, async (page) => {
+        await page.locator("cf-input input").waitFor();
+        const { opened } = await cutConnections(page, [cut(2_000)]);
+        await page.reload();
+        await page.locator("cf-input input").waitFor();
+        expect(opened).toHaveLength(2);
+        expect(gaps(opened)[0]).toBeGreaterThanOrEqual(2_000);
+      });
+    });
+  }
+
   it("stops when the page goes away between two attempts", async () => {
     await exerciseInstance(draft, async (page) => {
       await page.locator("cf-input input").waitFor();
@@ -1156,6 +1235,237 @@ describe("a page without its first content", { ignore: unavailable }, () => {
       expect([opened.length, discoveries]).toEqual([1, 1]);
     });
   });
+
+  it("keeps an action whose outcome is of an unknown kind, and goes on (T-CONN-19)", async () => {
+    await exerciseInstance(list, async (page) => {
+      const input = page.locator("cf-input input");
+      await input.waitFor();
+      let press: string | undefined;
+      let asked = 0;
+      const connection = await cutConnections(page, [], (bytes) => {
+        if (typeof bytes === "string" || !press) return bytes;
+        if (bytes[5] === 25) {
+          asked++;
+          const reply = decodeSettled(new Uint8Array(bytes));
+          return Buffer.from(
+            encodeSettled({ ...reply, state: { kind: "unknown" } }),
+          );
+        }
+        if (bytes[5] !== 5) return bytes;
+        const frame = decodeServerMessage(new Uint8Array(bytes));
+        if (frame.kind !== "frame") return bytes;
+        const outcomes = frame.outcomes.map((outcome) =>
+          outcome.clientEventId === press
+            ? { kind: "unknown", clientEventId: press } as const
+            : outcome
+        );
+        return Buffer.from(encodeMessage({ ...frame, outcomes }));
+      });
+      const { actions, opened, sockets } = connection;
+      await page.reload();
+      const add = async (title: string) => {
+        await input.fill(title);
+        await page.locator(`span:text-is("${title}")`).waitFor();
+        await page.getByRole("button", { name: "Add item" }).click();
+      };
+      const item = (title: string) => page.locator(`p:text-is("${title}")`);
+      const settled = () =>
+        page.evaluate(() =>
+          (globalThis as typeof globalThis & {
+            commonfabric: { viewSettled(): Promise<void> };
+          }).commonfabric.viewSettled()
+        );
+      const message = page.getByText(
+        "The action may or may not have been saved.",
+      );
+
+      await input.pressSequentially("Milk");
+      await page.locator('span:text-is("Milk")').waitFor();
+      await settled();
+      // The next action that the page sends to the pattern is the press.
+      const instance = new URL(page.url()).pathname.split("cfrow1:")[1];
+      const before = actions.length;
+      const isPress = Promise.withResolvers<void>();
+      const push = actions.push.bind(actions);
+      actions.push = (action) => {
+        if (action.instance === instance && !press) {
+          press = action.id;
+          isPress.resolve();
+        }
+        return push(action);
+      };
+      await page.getByRole("button", { name: "Add item" }).click();
+      await isPress.promise;
+      await message.waitFor();
+      await item("Milk").waitFor();
+      await settled();
+      // The page took back what it had predicted, so the draft is there again.
+      expect(await input.inputValue()).toBe("Milk");
+      await add("Bread");
+      await item("Bread").waitFor();
+      expect(await page.getByText("Session ended").count()).toBe(0);
+      expect(opened).toHaveLength(1);
+      expect(asked).toBe(0);
+
+      // The next session asks once, and gets an answer that is unknown too.
+      await sockets[0].close();
+      await add("Eggs");
+      await item("Eggs").waitFor();
+      await settled();
+      expect(opened).toHaveLength(2);
+      expect(asked).toBe(1);
+      expect(await page.locator("section > p").allTextContents())
+        .toEqual(["Milk", "Bread", "Eggs"]);
+      expect(actions.slice(before).filter(({ id }) => id === press))
+        .toHaveLength(1);
+    });
+  });
+
+  for (
+    const when of [
+      "opens",
+      "subscribes again",
+      "subscribes again without an action that it sent",
+    ] as const
+  ) {
+    it(`says that the server refused a view for an unknown reason when it ${when} (T-CONN-19)`, async () => {
+      await exerciseInstance(list, async (page) => {
+        const input = page.locator("cf-input input");
+        await input.waitFor();
+        const again = when !== "opens";
+        // Whether the server has saved the action when the page asks about it.
+        const saved = when === "subscribes again";
+        let refusing = !again;
+        // Whether the answers on the first connection are lost.
+        let losing = false;
+        let instance: string | undefined;
+        let press: string | undefined;
+        const lost = Promise.withResolvers<void>();
+        // What the server says about the actions that the page asks about.
+        const answers: string[] = [];
+        // The answer about the earlier action, which comes before the view. It
+        // changes places with the refusal, and their numbers do too.
+        let answer: ReturnType<typeof decodeSettled> | undefined;
+        // What the server sends after the refusal waits with it.
+        const held: (string | Buffer)[] = [];
+        const refusal = Promise.withResolvers<Buffer>();
+        let withheld = false;
+        let refused = false;
+        const connection = await cutConnections(page, [], (bytes) => {
+          if (typeof bytes === "string") return bytes;
+          if (losing && opened.length === 1) {
+            const reply = bytes[5] === 5
+              ? decodeServerMessage(new Uint8Array(bytes))
+              : undefined;
+            if (
+              reply?.kind === "frame" &&
+              reply.outcomes.some((o) => o.clientEventId === press)
+            ) lost.resolve();
+            return;
+          }
+          if (bytes[5] === 25) {
+            answers.push(decodeSettled(new Uint8Array(bytes)).state.kind);
+          }
+          if (!refusing || refused) return bytes;
+          if (withheld) {
+            held.push(bytes);
+            return;
+          }
+          if (bytes[5] === 25) {
+            answer = decodeSettled(new Uint8Array(bytes));
+            return;
+          }
+          if (bytes[5] !== 4) return bytes;
+          const first = decodeServerMessage(new Uint8Array(bytes));
+          if (first.kind !== "first") return bytes;
+          const { subId, requestId } = first;
+          const seq = answer?.seq ?? first.seq;
+          if (answer) {
+            held.push(
+              Buffer.from(encodeSettled({ ...answer, seq: first.seq })),
+            );
+          }
+          withheld = true;
+          refusal.resolve(Buffer.from(encodeMessage({
+            kind: "refusal",
+            seq,
+            subId,
+            requestId,
+            reason: "refused",
+            code: "unknown",
+          })));
+        }, (action) => {
+          if (!losing || press || action.instance !== instance) return true;
+          press = action.id;
+          if (!saved) lost.resolve();
+          return saved;
+        });
+        const { opened, sockets } = connection;
+        const add = async (title: string) => {
+          await input.fill(title);
+          await page.locator(`span:text-is("${title}")`).waitFor();
+          await page.getByRole("button", { name: "Add item" }).click();
+        };
+        await page.clock.install();
+        await page.reload();
+        const message = page.getByText(
+          viewRefusalMessage(undefined, "unknown"),
+        );
+        const sessions = again ? 2 : 1;
+        if (again) {
+          await input.fill("Milk");
+          await page.locator('span:text-is("Milk")').waitFor();
+          await page.evaluate(() =>
+            (globalThis as typeof globalThis & {
+              commonfabric: { viewSettled(): Promise<void> };
+            }).commonfabric.viewSettled()
+          );
+          // This action or its answer is lost.
+          instance = new URL(page.url()).pathname.split("cfrow1:")[1];
+          losing = true;
+          await page.getByRole("button", { name: "Add item" }).click();
+          await lost.promise;
+          refusing = true;
+          await sockets[0].close();
+          // The page keeps this action until it has a view again.
+          await refusal.promise;
+          await add("Bread");
+          expect(await message.count()).toBe(0);
+        }
+        const bytes = await refusal.promise;
+        refused = true;
+        sockets[sessions - 1].send(bytes);
+        await message.waitFor();
+        // The page learns about the first action, and can go on with the second
+        // one, when the view is gone.
+        for (const next of held) sockets[sessions - 1].send(next);
+        // Longer than the longest wait between two attempts.
+        for (let i = 0; i < 12; i++) {
+          await page.clock.runFor(5_000);
+          await page.evaluate(() => fetch("/.well-known/cf-server"));
+        }
+        expect(await page.getByText("Session ended").count()).toBe(0);
+        expect(await input.count()).toBe(0);
+        expect(opened).toHaveLength(sessions);
+
+        // The next session opens the address again. It asks about the first
+        // action only if the server had not saved it.
+        const before = answers.length;
+        if (again) expect(answers).toContain(saved ? "found" : "not-recorded");
+        await sockets[sessions - 1].close();
+        await input.waitFor();
+        expect(opened).toHaveLength(sessions + 1);
+        if (again) {
+          await page.locator('p:text-is("Bread")').waitFor();
+          expect(await page.locator("section > p").allTextContents())
+            .toEqual(["Milk", "Bread"]);
+        }
+        expect(answers.slice(before)).toEqual(
+          again && !saved ? ["not-recorded"] : [],
+        );
+      });
+    });
+  }
 
   it("sends an action of the earlier visit once after a restart", async () => {
     await exerciseInstance(
@@ -1213,50 +1523,50 @@ describe("a page without its first content", { ignore: unavailable }, () => {
     );
   });
 
-  const refused = {
-    after: "welcome",
-    message: { kind: "closing", reason: "authority" },
-  } as const;
-
-  it("keeps an action through two refused sessions, and sends it once after `Reconnect`", async () => {
-    await exerciseInstance(list, async (page) => {
-      const { later, found } = await pressWithoutConnection(page, [
-        refused,
-        refused,
-      ]);
-      found.resolve();
-      const asked: string[] = [];
-      page.on("dialog", (dialog) => {
-        asked.push(dialog.type());
-        return dialog.accept();
-      });
-      // A second click while the first one stores the actions does nothing.
-      for (const clickCount of [2, 1]) {
-        await page.getByText("Session ended (authority).").waitFor();
-        // The person is on a history entry that does not name the tab.
-        await page.evaluate(() => history.pushState(null, "", location.href));
-        const loaded = page.waitForEvent("load");
-        await page.getByRole("button", {
-          name: "Reconnect",
-          exact: true,
-        }).click({
-          clickCount,
+  for (
+    const [reason, message] of [
+      ["authority", { kind: "closing", reason: "authority" }],
+      ["unknown", unknownEnd("closing")],
+    ] as const
+  ) {
+    const refused: Cut = { after: "welcome", message };
+    it(`keeps an action through two sessions that end with the reason ${reason}, and sends it once after \`Reconnect\``, async () => {
+      await exerciseInstance(list, async (page) => {
+        const { later, found } = await pressWithoutConnection(page, [
+          refused,
+          refused,
+        ]);
+        found.resolve();
+        const asked: string[] = [];
+        page.on("dialog", (dialog) => {
+          asked.push(dialog.type());
+          return dialog.accept();
         });
-        await loaded;
-      }
-      const item = page.locator('p:text-is("Milk")');
-      await item.waitFor();
-      expect(await item.count()).toBe(1);
-      // The browser has no reason to ask, because the actions were stored.
-      expect(asked).toEqual([]);
-      expect(later.opened).toHaveLength(3);
-      const instance = new URL(page.url()).pathname.split("cfrow1:")[1];
-      const presses = later.actions.filter((action) =>
-        action.instance === instance
-      ).map((action) => action.id);
-      expect(new Set(presses).size).toBe(presses.length);
+        // A second click while the first one stores the actions does nothing.
+        for (const clickCount of [2, 1]) {
+          await page.getByText(`Session ended (${reason}).`).waitFor();
+          // The person is on a history entry that does not name the tab.
+          await page.evaluate(() => history.pushState(null, "", location.href));
+          const loaded = page.waitForEvent("load");
+          await page.getByRole("button", { name: "Reconnect" }).click({
+            clickCount,
+          });
+          await loaded;
+        }
+        const item = page.locator('p:text-is("Milk")');
+        await item.waitFor();
+        expect(await item.count()).toBe(1);
+        // The browser has no reason to ask, because the actions were stored.
+        expect(asked).toEqual([]);
+        expect(later.opened).toHaveLength(3);
+        const instance = new URL(page.url()).pathname.split("cfrow1:")[1];
+        const presses = later.actions.filter((action) =>
+          action.instance === instance
+        ).map((action) => action.id);
+        expect(new Set(presses).size).toBe(presses.length);
+      });
     });
-  });
+  }
 
   for (
     const cut of [
@@ -1371,7 +1681,10 @@ describe("a page without its first content", { ignore: unavailable }, () => {
           asked.push(dialog.type());
           return dialog.accept();
         });
-        const { found } = await pressWithoutConnection(page, [refused]);
+        const { found } = await pressWithoutConnection(page, [{
+          after: "welcome",
+          message: { kind: "closing", reason: "authority" },
+        }]);
         asked.length = 0;
         found.resolve();
         await page.getByText("Session ended (authority).").waitFor();

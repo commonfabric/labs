@@ -51,6 +51,7 @@ import {
   type EndSession,
   type EventMessage,
   eventProvenance,
+  invitesBack,
   openKeys,
   outcomeQuery,
   type Positions,
@@ -66,7 +67,10 @@ import {
 export function decodeRowDelivery(bytes: Bytes) {
   if (bytes[5] === 43) {
     const failure = decodeFailure(bytes);
-    if (failure.reason !== "stale-render") throw new Error(failure.reason);
+    const { reason } = failure;
+    if (reason !== "stale-render" && reason !== "unknown") {
+      throw new Error(reason);
+    }
     return {
       kind: "frame" as const,
       seq: failure.seq,
@@ -77,7 +81,7 @@ export function decodeRowDelivery(bytes: Bytes) {
       outcomes: [{
         clientEventId: failure.clientEventId.toHex(),
         kind: "rejected" as const,
-        reason: { class: "stale-render" as const },
+        reason: { class: reason },
       }],
     };
   }
@@ -536,6 +540,9 @@ export async function querySocketOutcome(
               reason: { class: "not-found" },
             });
           }
+          if (message.reason === "refused" && message.code === "unknown") {
+            return reply.resolve({ kind: "unknown" });
+          }
           throw new Error("Outcome query refused");
         }
         if (
@@ -929,7 +936,7 @@ export class WebSocketRowTransport implements RowTransport {
           options.onEnd?.(message);
           if (
             message.reason === "unavailable" || message.reason === "restart" ||
-            message.reason === "expired"
+            message.reason === "expired" || invitesBack(message)
           ) {
             retry(message.retryAfterMs ?? 0);
           } else if (message.kind === "closing") {
@@ -941,7 +948,8 @@ export class WebSocketRowTransport implements RowTransport {
       });
     } catch (error) {
       if (
-        terminal?.reason !== "unavailable" && !this.#closed &&
+        terminal?.reason !== "unavailable" &&
+        !(terminal && invitesBack(terminal)) && !this.#closed &&
         attempt === this.#attempt
       ) throw error;
       return;
@@ -1168,14 +1176,14 @@ export class WebSocketRowTransport implements RowTransport {
   async #drain(signer: SocketSigner, writes: Write[], first: Promise<void>) {
     const { socket } = signer;
     const { space } = writes[0].invocation;
+    const view = this.#view;
     let sent = 0;
     try {
       for (const [index, { invocation, createdAtMs }] of writes.entries()) {
         const ready = index === 0 ? first : signer.prepare(invocation);
         if (ready) await ready;
-        if (socket !== this.#socket || socket.readyState !== WebSocket.OPEN) {
-          return;
-        }
+        // A closed view can leave its connection open for the session.
+        if (socket.readyState !== WebSocket.OPEN) return;
         const signed = signer.sign(
           invocation,
           (bytes) => this.#sendSigned(socket, bytes),
@@ -1186,8 +1194,19 @@ export class WebSocketRowTransport implements RowTransport {
         sent = index + 1;
       }
     } catch (error) {
+      if (!(error instanceof SpaceClosed)) throw error;
+      if (this.#closed && socket.readyState === WebSocket.OPEN) {
+        // The view is gone, and its journal sends the events again.
+        for (const { invocation } of writes.slice(sent)) {
+          if (invocation.kind !== "event") continue;
+          const { clientEventId } = invocation;
+          const { retryAfterMs } = error;
+          view?.settleDetached({ kind: "busy", clientEventId, retryAfterMs });
+        }
+        return;
+      }
       const listener = this.#listener;
-      if (!(error instanceof SpaceClosed) || !listener?.busy) throw error;
+      if (!listener?.busy) throw error;
       if (socket !== this.#socket) return;
       // The host can send a write again while it handles the report.
       this.#writes.delete(space);

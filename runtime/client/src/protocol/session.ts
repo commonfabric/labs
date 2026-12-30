@@ -127,18 +127,48 @@ const endings = [
   "protocol",
 ] as const;
 
-/** Terminal responses carry no space information. */
+/** The number that this client writes for a reason that it does not know. */
+const unknownReason = 255;
+
+function readEnd<R extends string>(reasons: readonly R[], number: number) {
+  return reasons[number] ?? "unknown";
+}
+
+function writeEnd(reasons: readonly string[], reason: string) {
+  return Uint8Array.of(
+    reason === "unknown" ? unknownReason : reasons.indexOf(reason),
+  );
+}
+
+/**
+ * Terminal responses carry no space information. A reason that this client
+ * does not know is `unknown`.
+ */
 export type EndSession =
   & Session
   & (
     | {
       kind: "refused";
-      reason: typeof refusals[number];
+      reason: typeof refusals[number] | "unknown";
       features: readonly string[];
       retryAfterMs?: number;
     }
-    | { kind: "closing"; reason: typeof endings[number]; retryAfterMs?: number }
+    | {
+      kind: "closing";
+      reason: typeof endings[number] | "unknown";
+      retryAfterMs?: number;
+    }
   );
+
+/**
+ * Whether a session ended for a reason that this client does not know, and the
+ * server states when to connect again (CONN-27).
+ */
+export function invitesBack(
+  end: EndSession,
+): end is EndSession & { retryAfterMs: number } {
+  return end.reason === "unknown" && end.retryAfterMs !== undefined;
+}
 
 /** Complete set of handshake and session maintenance messages. */
 export type Control =
@@ -320,7 +350,7 @@ export function encodeControl(m: Control): Bytes {
       if (m.interaction) put(14, m.interaction);
       break;
     case "refused":
-      put(1, Uint8Array.of(refusals.indexOf(m.reason)));
+      put(1, writeEnd(refusals, m.reason));
       put(2, names(m.features));
       optionalU32(3, m.retryAfterMs);
       break;
@@ -332,7 +362,7 @@ export function encodeControl(m: Control): Bytes {
       put(2, m.renewalNonce);
       break;
     case "closing":
-      put(1, Uint8Array.of(endings.indexOf(m.reason)));
+      put(1, writeEnd(endings, m.reason));
       optionalU32(2, m.retryAfterMs);
       break;
   }
@@ -533,12 +563,10 @@ export function decodeControl(bytes: Bytes): Control {
       };
     }
     case 16: {
-      const reason = refusals[field(1, 1)[0]];
-      if (!reason) throw new TypeError("Invalid refusal reason");
       return {
         ...route,
         kind: "refused",
-        reason,
+        reason: readEnd(refusals, field(1, 1)[0]),
         features: list(2),
         ...wait(3),
       };
@@ -553,8 +581,7 @@ export function decodeControl(bytes: Bytes): Control {
         renewalNonce: field(2, 16),
       };
     case 19: {
-      const reason = endings[field(1, 1)[0]];
-      if (!reason) throw new TypeError("Invalid closing reason");
+      const reason = readEnd(endings, field(1, 1)[0]);
       return { ...route, kind: "closing", reason, ...wait(2) };
     }
     default:

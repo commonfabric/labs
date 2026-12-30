@@ -146,8 +146,32 @@ describe("protocol", () => {
       clientEventId: "62",
       kind: "refused",
       generation: 1n,
-      reason: { class: "unavailable" },
+      reason: { class: "unknown" },
     }]);
+  });
+
+  it("reads an outcome of an unknown kind, and the outcome after it (CONN-28)", () => {
+    const frame = messages.find((m) => m.kind === "frame")!;
+    const outcomes = [
+      { clientEventId: "62", kind: "unknown" as const },
+      { clientEventId: "63", kind: "fault" as const, generation: 1n },
+    ];
+    const result = decodeServerMessage(encodeMessage({ ...frame, outcomes }));
+    if (result.kind !== "frame") throw new Error("Missing event frame");
+    expect(result.outcomes).toEqual(outcomes);
+  });
+
+  it("reads a refusal with an unknown reason as a refusal of that request (CONN-28)", () => {
+    const refusal = {
+      kind: "refusal" as const,
+      seq: 3n,
+      subId: 1,
+      requestId: 12,
+      reason: "refused" as const,
+    };
+    const unknown = { ...refusal, code: "unknown" as const };
+    expect(decodeServerMessage(encodeMessage(unknown))).toEqual(unknown);
+    expect(decodeServerMessage(encodeMessage(refusal))).toEqual(refusal);
   });
 
   it("reads that a committed event lost a value, and skips an unknown tag", () => {
