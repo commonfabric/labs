@@ -692,11 +692,17 @@ export function readResponse(frame: FrameReader): Response {
       }
       reply = { ...reply, notKept: readNotKept(bytes) };
     } else if (tag === 5) {
+      // The data of an unknown class can be a detail or a case, so its one
+      // label can have either tag.
+      const eitherTag = pendingDetail && reply.kind === "refused" &&
+        reply.reason.class === "unknown";
       if (
-        !hasDispositionOnly(reply) || reply.dispositionLabel || hadDetail
+        !hasDispositionOnly(reply) || reply.dispositionLabel ||
+        hadDetail && !eitherTag
       ) {
         throw new TypeError("Unexpected disposition label");
       }
+      pendingDetail = false;
       reply = { ...reply, dispositionLabel: readObservation(bytes) };
     } else if (tag === 1 || tag === 2) {
       throw new TypeError("Unexpected observation label");

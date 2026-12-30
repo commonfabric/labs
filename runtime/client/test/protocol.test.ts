@@ -375,6 +375,34 @@ describe("protocol", () => {
     }
   });
 
+  it("reads one label of a refusal with an unknown class, under either tag (CONN-28)", async () => {
+    // The first three replies have a label that the client keeps. The next four
+    // have none, or the label of a detail that it skips. It refuses the rest.
+    const path = new URL(
+      "../../core/server/tests/unknown-classes.hex",
+      import.meta.url,
+    );
+    const vectors = (await Deno.readTextFile(path)).trim().split("\n");
+    expect(vectors.length).toBe(16);
+    const refused = {
+      kind: "refused",
+      generation: 1n,
+      reason: { class: "unknown" },
+    };
+    const dispositionLabel = { id: 1, label: "0000000000000000" };
+    for (const [index, vector] of vectors.entries()) {
+      const w = new FrameWriter("payload");
+      w.blob(Uint8Array.fromHex(vector));
+      const decode = () => readResponse(new FrameReader(w.finish(), "payload"));
+      if (index >= 7) expect(decode, `line ${index + 1}`).toThrow();
+      else {
+        expect(decode(), `line ${index + 1}`).toEqual(
+          index < 3 ? { ...refused, dispositionLabel } : refused,
+        );
+      }
+    }
+  });
+
   it("reads a label with every kind of integrity claim", async () => {
     const path = new URL(
       "../../core/protocol/tests/label.hex",
