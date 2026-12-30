@@ -599,6 +599,7 @@ async function timeVotes(
   const watcher = await watch(apps.watcher);
   await watcher.page.goto(urlOf(local, prepared.poll.path));
   await watcher.settled();
+  await watcher.quiet();
   for (let n = 0; n <= iterations; n++) {
     // A color that a person chose already would take the vote back.
     const color = colors[n % colors.length];
@@ -622,6 +623,7 @@ async function timeVotes(
       Promise.all(receipts),
     ]);
     await watcher.settled();
+    await watcher.quiet();
     if (!n) continue;
     times.saved.push({
       ms: maxOf(saved.map(({ at }) => at)) - start,
@@ -664,6 +666,7 @@ async function timeMessages(
       senders.map((tab, i) => compose(tab, texts[i])),
     );
     await Promise.all(tabs.map((tab) => tab.settled()));
+    await Promise.all(tabs.map((tab) => tab.quiet()));
     await Promise.all(senders.map((tab, i) =>
       tab.page.evaluate(arm, {
         selector: "article",
@@ -682,6 +685,7 @@ async function timeMessages(
       senders.map((tab) => tab.page.evaluate(() => document.rowBench.start)),
     );
     await Promise.all(tabs.map((tab) => tab.settled()));
+    await Promise.all(tabs.map((tab) => tab.quiet()));
     if (!n) continue;
     const start = minOf(clicks);
     times.sent.push({ ms: maxOf(sent) - start, bytes: sum() - before.senders });
