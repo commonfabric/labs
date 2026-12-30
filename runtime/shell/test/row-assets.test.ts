@@ -84,6 +84,7 @@ async function seed(
     [owner],
     bootstrap,
     true,
+    null,
   ]);
 }
 

@@ -2376,8 +2376,13 @@ fn captured_fields(plan: &ExecutablePlan, root: &TemplateNode) -> PlanSet<FieldI
                 continue;
             }
             TemplateNode::Application { sub_plan, bindings } => {
-                let defaults = plan.sub_plans[sub_plan].bindings.values();
-                for binding in defaults.chain(bindings.values()) {
+                let defaults = &plan.sub_plans[sub_plan].bindings;
+                for binding in defaults
+                    .iter()
+                    .filter(|(k, _)| !bindings.contains_key(k))
+                    .map(|(_, v)| v)
+                    .chain(bindings.values())
+                {
                     bound(plan, binding, &mut fields);
                 }
                 continue;
@@ -2462,21 +2467,44 @@ impl Drafts<'_> {
 /// Adds to `slots` every value of a block that one of them can decide.
 fn dependents(body: &Block, mut slots: PlanSet<ValueId>) -> PlanSet<ValueId> {
     let mut next = body.parameters.len() as u32;
-    // A statement can leave its result in a local variable.
-    let mut stated = false;
+    let mut locals = PlanSet::new();
     for instruction in &body.instructions {
-        let mut used = stated && matches!(instruction.operation, Operation::LocalGet { .. });
-        (instruction.operation.clone()).visit_operands(|slot| used |= slots.contains(slot));
+        let operation = &instruction.operation;
+        let mut used = reads_any(operation, &locals);
+        (operation.clone()).visit_operands(|slot| used |= slots.contains(slot));
+        if used {
+            locals.extend(operation.assigned_locals());
+            if let Operation::LocalSet { local, .. } = operation {
+                locals.insert(*local);
+            }
+        }
         if instruction.result.is_some() {
             if used {
                 slots.insert(ValueId(next));
             }
             next += 1;
-        } else {
-            stated |= used;
         }
     }
     slots
+}
+
+/// Whether an operation, or a block inside it, reads one of `locals`.
+fn reads_any(operation: &Operation, locals: &PlanSet<LocalId>) -> bool {
+    let mut pending = Vec::new();
+    operation.push_blocks(&mut pending);
+    let read = |o: &Operation| matches!(o, Operation::LocalGet { local } if locals.contains(local));
+    if read(operation) {
+        return true;
+    }
+    while let Some(block) = pending.pop() {
+        for instruction in &block.instructions {
+            if read(&instruction.operation) {
+                return true;
+            }
+            instruction.operation.push_blocks(&mut pending);
+        }
+    }
+    false
 }
 
 fn replace(
@@ -2986,5 +3014,89 @@ mod tests {
         let changes = diff(&image, &next);
         apply(&mut image, &changes).unwrap();
         assert_eq!(image, next);
+    }
+
+    #[test]
+    fn a_local_depends_only_on_what_is_assigned_to_it() {
+        let ty = TypeId(0);
+        let step = |result: bool, operation| Instruction {
+            result: result.then_some(ty),
+            operation,
+        };
+        let set = |local, value| Operation::LocalSet {
+            local: LocalId(local),
+            value: ValueId(value),
+        };
+        let get = |local| Operation::LocalGet {
+            local: LocalId(local),
+        };
+        let arm = |instructions| {
+            let body = Block {
+                parameters: vec![],
+                result: None,
+                instructions,
+                exit: Exit::Yield { value: None },
+            };
+            Box::new(Arm {
+                arguments: vec![],
+                body,
+            })
+        };
+        let choose = |condition, yes| Operation::If {
+            condition: ValueId(condition),
+            yes: arm(yes),
+            no: arm(vec![]),
+        };
+        // Slot 0 is the draft and slot 1 is a value of the row.
+        let body = Block {
+            parameters: vec![ty; 2],
+            result: None,
+            instructions: vec![
+                step(false, set(0, 0)),
+                step(false, set(1, 1)),
+                // The draft decides whether this assignment occurs.
+                step(false, choose(0, vec![step(false, set(2, 1))])),
+                step(true, get(0)),
+                step(true, get(1)),
+                step(true, get(2)),
+                // Each choice reads a local only inside its block.
+                step(true, choose(1, vec![step(true, get(0))])),
+                step(true, choose(1, vec![step(true, get(1))])),
+            ],
+            exit: Exit::Return { value: None },
+        };
+        let slots = dependents(&body, PlanSet::from([ValueId(0)]));
+        assert_eq!(slots, [0, 2, 4, 5].map(ValueId).into());
+    }
+
+    #[test]
+    fn a_nested_pattern_takes_no_column_that_its_template_replaces() {
+        let mut plan = crate::browser_fixture::fixture();
+        let column = |field| Binding::Column {
+            field: FieldId(field),
+        };
+        let site = SubPlanUseId(0);
+        plan.sub_plans = [(
+            site,
+            SubPlanUse {
+                site: SiteId([0; 32]),
+                target: SubPlanTarget::Reference {
+                    interface: InterfaceId(0),
+                },
+                bindings: [(InputId(0), column(10)), (InputId(1), column(11))].into(),
+                mode: SubPlanMode::PerRow {
+                    query: crate::browser_fixture::QUERY,
+                },
+            },
+        )]
+        .into();
+        let node = TemplateNode::Application {
+            sub_plan: site,
+            bindings: [(InputId(0), column(12))].into(),
+        };
+        assert_eq!(
+            captured_fields(&plan, &node),
+            [FieldId(11), FieldId(12)].into()
+        );
     }
 }
