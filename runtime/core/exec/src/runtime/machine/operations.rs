@@ -1686,6 +1686,9 @@ impl Machine<'_, '_, '_> {
                     if self.trace_reads {
                         self.overlay.reads.rows.insert(stored.clone());
                     }
+                    if let Some(issues) = &self.environment.world.issues {
+                        issues.responses.borrow_mut().insert(stored.id);
+                    }
                     let rows = &self.environment.world.rows;
                     let current = rows.get(&stored);
                     let answer = current.or_else(|| {
@@ -1697,6 +1700,9 @@ impl Machine<'_, '_, '_> {
                         };
                         if self.trace_reads {
                             self.overlay.reads.rows.insert(stored.clone());
+                        }
+                        if let Some(issues) = &self.environment.world.issues {
+                            issues.responses.borrow_mut().insert(stored.id);
                         }
                         rows.get(&stored)
                     });

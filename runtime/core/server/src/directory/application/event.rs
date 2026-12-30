@@ -72,10 +72,12 @@ const MAX_KEPT: usize = 64;
 pub(super) mod calls;
 mod issues;
 mod lent;
+mod publication;
 pub(super) use issues::Settled;
 pub(in crate::directory) use issues::{ISSUE_SCANS, RuleKey, RuleRetry};
 pub(super) use lent::Borrowed;
 pub(in crate::directory) use lent::{Lack, writes as writes_lent};
+pub(super) use publication::Unpublished;
 
 #[derive(Clone, Copy)]
 pub(super) enum Origin<'a> {
@@ -5748,20 +5750,19 @@ impl Live {
         };
         // Publish one response at a time when a downstream writer rule
         // depends on this space. Pending responses remain in ingress order.
-        if replies.len() > 1
-            && self
-                .application
-                .directory
-                .upgrade()
-                .map(|d| d.catalog.causes_rules(space))
-                .transpose()?
-                .unwrap_or_default()
-        {
+        if replies.len() > 1 && self.has_rules_downstream()? {
             replies.truncate(1);
             more = true;
         }
         self.application.pending |= more;
-        self.apply_responses(settings, &registry, replies)
+        if replies.len() < 2 {
+            return self.apply_responses(settings, &registry, replies);
+        }
+        let apply = |live: Self| {
+            let live = live.apply_responses(settings, &registry, replies)?;
+            Ok((live, ()))
+        };
+        Ok(self.publish_together(settings, apply)?.0)
     }
 
     /// Brings the attached queue and directory image to the same durable cut.

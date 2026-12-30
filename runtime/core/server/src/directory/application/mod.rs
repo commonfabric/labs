@@ -197,6 +197,8 @@ pub(super) struct Worker {
     /// the spaces that read this one.
     pub(super) response_writer: Option<super::routing::RuleWriter>,
     response_turns: crate::connectors::Turns,
+    /// The commits of this turn that pages do not show yet.
+    pub(super) unpublished: Option<event::Unpublished>,
     pub(super) supplied: Arc<super::system::Supplied>,
     // Only a contiguous row batch can carry a destination check forward.
     pub(super) changed: Option<(u64, std::collections::BTreeSet<[u8; 32]>)>,
@@ -739,6 +741,7 @@ impl Worker {
             pages: RefCell::new(core.pages()),
             space: RefCell::new(Some(core)),
             response_writer: None,
+            unpublished: None,
             response_turns: Default::default(),
             supplied: policy.supplied.clone(),
             writer: Default::default(),
