@@ -181,19 +181,10 @@ pub(crate) struct Peer {
 }
 
 pub(super) fn needs_person(verb: SpaceVerbId) -> bool {
-    reviewed_verb(verb as u32).is_some()
+    verb.reviewed()
         || matches!(
             verb,
-            SpaceVerbId::Grant
-                | SpaceVerbId::Revoke
-                | SpaceVerbId::Delete
-                | SpaceVerbId::Leave
-                | SpaceVerbId::Recover
-                | SpaceVerbId::Invite
-                | SpaceVerbId::Withdraw
-                | SpaceVerbId::RecordDelegation
-                | SpaceVerbId::RevokeDelegation
-                | SpaceVerbId::Redeem
+            SpaceVerbId::RecordDelegation | SpaceVerbId::RevokeDelegation
         )
 }
 
@@ -588,7 +579,8 @@ impl Peer {
         let Some((name, _)) = SPACE_VERBS.iter().find(|(_, v)| *v == verb) else {
             return false;
         };
-        self.verified.permits(views::LINEAGE.0, name)
+        self.verified
+            .permits_role(views::LINEAGE.0, name, views::required_role(verb))
             && (self.verified.owner_metadata() || matches!(verb, SpaceVerbId::Leave))
             && !(self.session.acts_for && needs_person(verb))
     }
@@ -1555,7 +1547,7 @@ enum HeldRetry {
     Waits(u64),
 }
 
-pub(super) fn retryable_wake(error: &(dyn std::error::Error + 'static)) -> bool {
+pub(crate) fn retryable_wake(error: &(dyn std::error::Error + 'static)) -> bool {
     use commonfabric_core_store::binding::Error;
     use rusqlite::ErrorCode::{DatabaseBusy, DatabaseLocked};
     let sqlite = match error.downcast_ref::<Error>() {
@@ -5113,7 +5105,8 @@ impl Shared {
             }
             _ => peer.access(live),
         };
-        let invitation = matches!(&request,Request::View(ClientMessage::Subscribe(m),o) if m.instance == live.instance && m.view==5 && o.once)
+        let preview = matches!(&request,Request::View(ClientMessage::Subscribe(m),o) if m.instance == live.instance && m.view==5 && o.once);
+        let invitation = preview
             || matches!(&request,Request::View(ClientMessage::Event(m),_) if m.instance == live.instance && m.handler==SpaceVerbId::Redeem as u32);
         let publication = branch.is_none()
             && peer.verified.covers(&id)
@@ -5136,7 +5129,10 @@ impl Shared {
         if peer.registry.principal(&peer.token).is_none()
             || membership.is_none() && !invitation && !publication
             || invitation
-                && (branch.is_some() || peer.session.acts_for || !peer.verified.owner_metadata())
+                && (branch.is_some()
+                    || !peer.verified.covers(&id)
+                    || preview && peer.session.acts_for
+                    || !peer.verified.owner_metadata())
             || branch.is_some_and(|id| live.branch(peer, id).is_none())
         {
             peer.refuse(&request);
@@ -15990,7 +15986,7 @@ export default pattern((s: PatternState<State>)=>({save:save(s),note:s.title + S
         role: Role,
     ) -> HostResult<()> {
         use commonfabric_core_exec::space_instance::{
-            Review, ReviewEvidence, ReviewSurface, SpaceVerb, Subject, space_review_signing_bytes,
+            Review, ReviewSurface, SignedReview, SpaceVerb, Subject, space_review_signing_bytes,
         };
         let verb = SpaceVerb::Grant(Subject::Principal(recipient.session.principal), role);
         let space_id = live.core.space_id();
@@ -16016,7 +16012,7 @@ export default pattern((s: PatternState<State>)=>({save:save(s),note:s.title + S
             surface: ReviewSurface::Terminal,
         };
         let signer = SigningKey::from_seed(&[seed; 32]);
-        let proof = ReviewEvidence {
+        let proof = SignedReview {
             review,
             key: signer.public_key().to_vec(),
             signature: signer
@@ -17346,8 +17342,8 @@ export default pattern((s: PatternState<State>) => {{
         let directory = super::super::Directory::open(root.path(), policy)?;
         let (id, _) = create_space(&directory, &writer)?;
         let shared = &directory.shared;
-        assert!(shared.may_download(shared.turn(id).await?, &writer));
-        assert!(shared.may_download(shared.turn(id).await?, &agent));
+        assert!(shared.may_download(shared.turn(id).await?, &writer)?);
+        assert!(shared.may_download(shared.turn(id).await?, &agent)?);
         let stored = shared.upload(
             shared.turn(id).await?,
             &agent,

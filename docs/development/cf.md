@@ -859,8 +859,10 @@ can be sent back unchanged. The Rust client returns such text as
   - `cf session --relay-review` adds `call_reviewed`, for an action that needs a
     person's decision, such as granting access to a space. It takes the fields of
     `call` and a `surface`, `native` or `terminal`. The session writes a
-    `question` whose `terms` are the exact action. Show them to the person,
-    outside any pattern's web view, and answer with their decision. The server
+    `question` whose `terms` are the exact action. Show them to the person
+    outside any pattern's web view and answer by `confirm_by_ms`. If confirmed,
+    the signed act expires at `expires_at_ms`, one day after `created_at_ms`.
+    All three times are Unix milliseconds. The server
     cannot check that a person decided. The evidence it receives states that they
     did, so use this flag only in a program that you trust with the key. One
     review is open at a time, and `call` still declines.
@@ -976,7 +978,7 @@ would end more than 30 seconds after the write began.
 `branch SPACE POSITION` creates one at a numeric history position and
 returns its `branch` number. `merge SPACE N` merges it and `discard SPACE N`
 drops it. `undo SPACE EVENT_ID [--sender DID]` targets an event.
-`recover SPACE POSITION` requests reviewed recovery at a history position.
+`recover SPACE POSITION` lets an owner restore state at a history position without a review prompt.
 Searches match the restored rows after either command. After `recover`, the
 server rebuilds a pattern's search indexes when someone next opens or writes
 to it, which takes longer for a large collection.
@@ -1040,10 +1042,10 @@ It cannot supply evidence.
 
 ## Membership and sharing
 
-For reviewed actions the client requests a nonce, displays the principal,
-target, exact action terms and expiry, and signs terminal evidence after
-you type `yes`. The server supplies the nonce and expiry. The client derives
-the displayed terms from the same canonical arguments it signs. Standard
+For a reviewed membership action the client displays the principal, target,
+exact terms and confirmation deadline. It uses the session's render validity
+interval for that deadline. After you type `yes`, the client signs the act
+with the same terms, valid for one day from that moment. Standard
 input must be a terminal. Use `--confirm-stdin` to confirm there when
 standard error is redirected. Piped input, a declined review or an expired
 confirmation prevents submission.

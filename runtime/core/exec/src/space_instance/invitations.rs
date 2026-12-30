@@ -1,7 +1,7 @@
 //! Reviewed invitation terms and single-transaction redemption.
 
 use super::{
-    PrincipalId, ReviewError, ReviewEvidence, Role, Session, SpaceInstance, SpaceVerb, SpaceVerbId,
+    PrincipalId, ReviewError, Role, Session, SignedReview, SpaceInstance, SpaceVerb, SpaceVerbId,
     not_found, projection, transaction::Invocation,
 };
 use commonfabric_core_ir::bundle::content_hash;
@@ -9,7 +9,7 @@ use commonfabric_core_kernel::trusted::SessionCrypto;
 use commonfabric_core_store::{
     binding::{self, Error},
     events::EventTarget,
-    invitations::{self as store, Issue, PresentedDigest},
+    invitations::{self as store, PresentedDigest},
     schema::{
         Value,
         outcome::{Disposition, Outcome, Reason, ReasonClass, Shown},
@@ -170,7 +170,7 @@ impl SpaceInstance {
         session: Session,
         event: &[u8],
         args: Invite<'_>,
-        evidence: Option<&ReviewEvidence>,
+        evidence: Option<&SignedReview>,
         now_ms: i64,
     ) -> Result<(), ReviewError> {
         reviewed(self.invoke(
@@ -186,33 +186,11 @@ impl SpaceInstance {
     pub(super) fn issue(
         &mut self,
         call: &Invocation,
-        actor: PrincipalId,
         args: Invite<'_>,
-        review: Option<commonfabric_core_store::space::VerifiedReview>,
+        allowed: commonfabric_core_store::space::Permitted<'_>,
+        review: commonfabric_core_store::space::VerifiedReview,
     ) -> binding::Result<Outcome> {
-        let issue = Issue {
-            issuer: actor,
-            acts_for: false,
-            id: args.id,
-            role: args.role,
-            addressee: args.addressee,
-            max_uses: args.max_uses,
-            expires_at_ms: args.expires_at_ms,
-            note: args.note.to_owned(),
-            space_name: args.space_name.map(str::to_owned),
-            inviter_name: args.inviter_name.map(str::to_owned),
-            reviewed: Some(store::Review {
-                role: args.role,
-                addressee: args.addressee,
-                max_uses: args.max_uses,
-                expires_at_ms: args.expires_at_ms,
-                space_name: args.space_name.map(str::to_owned),
-                inviter_name: args.inviter_name.map(str::to_owned),
-                shows_member_access: true,
-            }),
-        };
-
-        if self.metadata.is_home || args.secret.is_some_and(|s| !issue.accepts_secret(s)) {
+        if self.metadata.is_home {
             return call.submit(
                 &mut self.store,
                 None,
@@ -224,8 +202,8 @@ impl SpaceInstance {
             .secret
             .map(|s| store::digest(self.space_id(), args.id, s));
         let mut index = projection::load(&self.store, projection::INVITATIONS)?;
-        let result = call.submit(&mut self.store, review, None, |tx| {
-            tx.invite(issue, digest, self.settings)?;
+        let result = call.submit(&mut self.store, Some(review), None, |tx| {
+            tx.invite(allowed, self.settings)?;
             if let Some(d) = digest {
                 let key = content_hash(&d);
                 index.insert(
@@ -255,9 +233,6 @@ impl SpaceInstance {
     ) -> Result<(), ReviewError> {
         self.invitation_owner(session.principal)
             .map_err(|c| ReviewError::Refused(Reason::new(c)))?;
-        if session.acts_for {
-            return Err(ReviewError::Refused(Reason::new(ReasonClass::Evidence)));
-        }
         let call = self.invocation(
             session.principal,
             SpaceVerbId::Withdraw,
@@ -330,7 +305,6 @@ impl SpaceInstance {
         let actor = session.principal;
         if self.deleted()
             || self.metadata.is_home
-            || session.acts_for
             || !(16..=crate::client::MAX_IDENTIFIER_BYTES).contains(&event.len())
         {
             return Ok(not_found(event));

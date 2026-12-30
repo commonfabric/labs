@@ -5,6 +5,7 @@ import {
 } from "../src/row/members.ts";
 import { ActionRefused } from "../../client/src/driver/mod.ts";
 import {
+  boundWelcome,
   deviceKeys,
   savedDevice,
 } from "../../lib-shell/test/device.fixture.ts";
@@ -33,6 +34,7 @@ import { binaryRecords } from "@commonfabric/client/host";
 import {
   type Bytes,
   coseToBeSigned,
+  decodeControl,
   decodeResolution,
   type Described,
   encodeControl,
@@ -56,6 +58,7 @@ import {
   SigningKey,
   verifyChain,
   verifySignature,
+  welcomeStatement,
 } from "../../client/src/identity/mod.ts";
 import {
   identityConnections,
@@ -71,6 +74,7 @@ import { hasPendingInvitation } from "../src/row/join-link.ts";
 import { openExternalUrl } from "../src/row/location.ts";
 import {
   bootRowShell,
+  choosesToForget,
   consumeRowJoin,
   type InvitationClient,
   joinRowSpace,
@@ -122,6 +126,7 @@ class Control {
   parentNode?: Control;
   disabled = false;
   onclick?: (e: { isTrusted: boolean }) => void;
+  onclose?: () => void;
 
   append(...children: Control[]) {
     for (const child of children) {
@@ -142,6 +147,7 @@ class Control {
 
   close() {
     this.open = false;
+    this.onclose?.();
   }
 
   remove() {
@@ -178,6 +184,9 @@ class DialogControl extends Control {
 function joinButton(body: Control, label: string) {
   return body.children.find((control) => control.textContent === label)!;
 }
+
+/** What a page says that needs more of a document than `browser()` has. */
+const undrawable = "document.createElementNS is not a function";
 
 /** Installs a top-level shell document and a single replaceable history entry. */
 function browser(
@@ -300,14 +309,19 @@ function recordStore(data: Map<string, unknown>) {
 
 /**
  * Opens a page for a signed-in device on a server that ends the page's
- * connections one after the other, without a message for `"cut"`.
+ * connections one after the other, without a message for `"cut"`. It admits a
+ * session for `"open"`, and the test ends that one through `sockets`.
  * `opening` resolves when the page has started, and `step()` runs the next
  * timer. `opened` holds the time at which each connection opened, from the
  * start of the page, `ended` counts the ones that have closed, and
  * `discoveries` counts the requests for the server's description.
  */
 async function endedPage(
-  ends: readonly (Extract<EndSession, { kind: "refused" }> | "cut")[],
+  ends: readonly (
+    | Extract<EndSession, { kind: "refused" }>
+    | "cut"
+    | "open"
+  )[],
 ) {
   const time = new FakeTime();
   const key = new SigningKey();
@@ -339,6 +353,9 @@ async function endedPage(
   const opened: number[] = [];
   let discoveries = 0;
   let ended = 0;
+  const sockets: Socket[] = [];
+  const principal = didFromDigest(parseDid(root.did)!);
+  const nonce = new Uint8Array(16);
   class Socket extends EventTarget {
     static readonly CONNECTING = 0;
     static readonly OPEN = 1;
@@ -346,18 +363,59 @@ async function endedPage(
     static readonly CLOSED = 3;
     readyState = Socket.OPEN;
     bufferedAmount = 0;
+    /** Whether the page has opened its session. */
+    opened = false;
     readonly #end = ends[opened.length];
     constructor(readonly url: string) {
       super();
       opened.push(Date.now() - start);
+      sockets.push(this);
       setTimeout(() => {
         if (this.#end === "cut") return this.close();
-        this.dispatchEvent(
-          new MessageEvent("message", {
-            data: encodeControl(this.#end).slice().buffer,
-          }),
+        this.deliver(
+          this.#end === "open"
+            ? {
+              kind: "challenge",
+              identity: key.did,
+              nonce,
+              time: BigInt(Date.now()),
+              offers: ["base"],
+              requires: [],
+            }
+            : this.#end,
         );
       });
+    }
+    deliver(message: Parameters<typeof encodeControl>[0]) {
+      this.dispatchEvent(
+        new MessageEvent("message", {
+          data: encodeControl(message).slice().buffer,
+        }),
+      );
+    }
+    send(bytes: Bytes) {
+      if (this.opened) return;
+      this.opened = true;
+      const open = decodeControl(bytes);
+      if (open.kind !== "open") throw new Error("Expected open");
+      this.deliver(boundWelcome(
+        {
+          kind: "welcome",
+          principal,
+          expires: BigInt(Date.now() + 3_600_000),
+          renewalNonce: nonce,
+          retryWindowMs: 1n,
+          limits: { message: 65536, window: 1, eventsPerSecond: 1 },
+          token: new Uint8Array(32),
+          serverKey: key.publicKey,
+          serverSignature: key.signCoseSign1(
+            welcomeStatement(open.clientNonce, principal),
+          ),
+        },
+        key.did,
+        nonce,
+        open,
+      ));
     }
     close() {
       if (this.readyState === Socket.CLOSED) return;
@@ -399,6 +457,7 @@ async function endedPage(
   return {
     opening,
     opened,
+    sockets,
     get ended() {
       return ended;
     },
@@ -1811,6 +1870,36 @@ describe("Row shell browser", () => {
     expect([run.opened.length, run.discoveries]).toEqual([2, 2]);
   });
 
+  it("does not offer to give up an action that an earlier connection carried", async () => {
+    // The page has its session once its first connection has failed.
+    using run = await endedPage(["cut", "open", "open"]);
+    let session: RowSession | undefined;
+    run.opening.then((opened) => session = opened);
+    // It cannot draw here, so its action goes to the connection without a view.
+    while (!run.text().includes(undrawable)) await run.step();
+    if (!session) throw new Error("Missing session");
+    session.submit({
+      kind: "event",
+      clientEventId: "01".repeat(16),
+      space: "aa".repeat(32),
+      instance: "bb".repeat(32),
+      handler: 7,
+      createdAtMs: Date.now(),
+      planHash: "10".repeat(32),
+      arguments: Uint8Array.of(3),
+      sessionValues: new Uint8Array(),
+      dependencies: [],
+    }, "Edit");
+    expect(session.unread).toHaveLength(1);
+    run.sockets[1].close();
+    while (!run.sockets[2]?.opened) await run.step();
+    run.sockets[2].deliver({ kind: "closing", reason: "protocol" });
+    while (!run.text()[0]?.startsWith("Session ended")) await run.step();
+    expect(run.text()).toContain("Reconnect");
+    expect(run.text()).not.toContain("Reconnect without these changes");
+    expect(session.pending).toHaveLength(1);
+  });
+
   it("scrubs a device link while the initial description is in flight", async () => {
     const url = "https://shell.invalid/app?panel=unknown";
     using page = browser(url);
@@ -2063,17 +2152,26 @@ describe("Row shell browser", () => {
     const signed = await lease.signed();
     expect(signed.createdAtMs).toBe(1234n);
     expect(signed.arguments.toHex()).toBe("030405");
-    expect(signed.authority).toEqual({ kind: "space", surface: 1 });
+    expect(signed.authority).toEqual({
+      kind: "space",
+      surface: 1,
+      untilMs: 86_401_234n,
+      act: {
+        space: Uint8Array.fromHex(lease.space),
+        verb: 2,
+        terms: Uint8Array.of(3, 4, 5),
+      },
+    });
     expect(identity.prompts).toBe(1);
   });
 
-  it("requires the enrolled identity and confirmation for a reviewed recovery", async () => {
+  it("requires the enrolled identity and confirmation for a reviewed grant", async () => {
     const identity = await linked();
     const lease = directory(identity);
     const target = {
       instance: lease.instance,
       planHash: lease.planHash,
-      handler: 6 as const,
+      handler: 1 as const,
     };
     const args = Uint8Array.of(3, 4, 5);
     const owner = new SigningKey();
@@ -2089,9 +2187,12 @@ describe("Row shell browser", () => {
       .toBeUndefined();
     await lease.driver.reviewSpace(target, args, confirm);
     expect(confirmations).toBe(2);
-    expect((await lease.signed()).authority).toEqual({
+    const signed = await lease.signed();
+    expect(signed.authority).toEqual({
       kind: "space",
       surface: 1,
+      untilMs: signed.createdAtMs + 86_400_000n,
+      act: { space: Uint8Array.fromHex(lease.space), verb: 1, terms: args },
     });
   });
 
@@ -2106,9 +2207,65 @@ describe("Row shell browser", () => {
         return true;
       },
     };
-    expect(sendRowAction(bytes, page, lease.driver)).toBe(true);
+    const { driver } = lease;
+    const socket = { readyState: WebSocket.OPEN };
+    expect(sendRowAction(bytes, page, { driver, socket }, false)).toBe(true);
     expect(sent).toEqual([bytes]);
+    expect(sendRowAction(bytes, page, { driver, socket }, true)).toBe(false);
+    expect(sent).toHaveLength(1);
   });
+
+  for (const reason of ["authority", "protocol"] as const) {
+    it(`keeps the action that a view hands over after \`${reason}\`, and sends it on the next connection`, async () => {
+      const identity = await linked();
+      const lease = directory(identity);
+      const { driver } = lease;
+      const socket = { readyState: WebSocket.OPEN as number };
+      let ended = false;
+      const reported: unknown[] = [];
+      const session = new RowSession(
+        { base: new URL(origin), identity: space },
+        identity.device.principal,
+        "tab",
+        {
+          connect: () => Promise.resolve(),
+          subscribeFresh: () => Promise.resolve(),
+          discard() {},
+          replace() {},
+          warn() {},
+          report: (error) => reported.push(error),
+          send: (bytes) =>
+            sendRowAction(bytes, undefined, { driver, socket }, ended),
+        },
+        { read: () => undefined, write() {}, update() {} },
+      );
+      await session.boot();
+      // One is for a space that this connection has no key for.
+      const own = driver.event(7, Uint8Array.of(3), undefined, lease);
+      const other = {
+        ...own,
+        clientEventId: "ab".repeat(16),
+        space: "cd".repeat(32),
+      };
+      // Another session of the page ends, and then the one of this connection.
+      for (const event of [own, other]) {
+        ended = event === own;
+        socket.readyState = ended ? WebSocket.OPEN : WebSocket.CLOSING;
+        session.submit(event, "Edit");
+        await session.end({ kind: "closing", reason });
+      }
+      expect(session.pending.map((action) => action.clientEventId))
+        .toEqual([own.clientEventId, other.clientEventId]);
+      expect(session.unread).toEqual([]);
+      expect(reported).toEqual([]);
+
+      await session.forget(new Set([other.clientEventId]));
+      socket.readyState = WebSocket.OPEN;
+      session.flush();
+      expect((await lease.signed()).target.handler).toBe(7);
+      session.close();
+    });
+  }
 
   it("submits and settles a signed projected action without a mounted pattern", async () => {
     const identity = await linked();
@@ -2123,9 +2280,13 @@ describe("Row shell browser", () => {
         discard() {},
         replace() {},
         warn() {},
-        send: (bytes) => sendRowAction(bytes, undefined, lease.driver),
+        send: (bytes) =>
+          sendRowAction(bytes, undefined, {
+            driver: lease.driver,
+            socket: { readyState: WebSocket.OPEN },
+          }, false),
       },
-      { read: () => undefined, write() {} },
+      { read: () => undefined, write() {}, update() {} },
     );
     await session.boot();
     const event = lease.driver.event(7, Uint8Array.of(3), undefined, lease);
@@ -2729,6 +2890,38 @@ describe("Row shell browser", () => {
     expect(reloads).toBe(0);
     dialog.children[2].onclick!({ isTrusted: true });
     expect(reloads).toBe(1);
+  });
+
+  it("lists the waiting actions, and gives them up only for the person's own click", async () => {
+    using page = browser();
+    const actions = ["e1", "e2"].map((clientEventId) => ({
+      clientEventId,
+      label: "Save",
+      space: "aa",
+      instance: "bb",
+    }));
+    const lines = actions.map(({ label }) => label);
+    const open = () => {
+      const chosen = choosesToForget(actions);
+      const dialog = page.body.children[0];
+      expect(dialog.children[0].textContent).toBe(
+        "2 changes are not confirmed.",
+      );
+      expect(dialog.children[1].children.map((item) => item.textContent))
+        .toEqual(lines);
+      return { chosen, dialog };
+    };
+    const kept = open();
+    kept.dialog.children[4].onclick!({ isTrusted: false });
+    expect(kept.dialog.open).toBe(true);
+    kept.dialog.children[3].onclick!({ isTrusted: true });
+    expect(await kept.chosen).toBe(false);
+    expect(page.body.children).toEqual([]);
+
+    const given = open();
+    given.dialog.children[4].onclick!({ isTrusted: true });
+    expect(await given.chosen).toBe(true);
+    expect(page.body.children).toEqual([]);
   });
 
   it("waits and says so when either session of a new person is unavailable (CONN-11)", async () => {

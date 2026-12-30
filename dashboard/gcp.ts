@@ -105,3 +105,21 @@ export async function bigQuery(
   }
   return pages.flat();
 }
+
+/** Whether `name` has the form `project.dataset.table`, and nothing else. */
+export const isTableName = (name: string): boolean =>
+  /^[A-Za-z0-9-]+(\.[A-Za-z0-9_]+){2}$/.test(name);
+
+/** The rows of `sql` on `table`: none while the table is not made yet. */
+export async function tableRows(
+  table: string,
+  sql: string,
+  env: (k: string) => string | undefined,
+): Promise<string[][]> {
+  try {
+    return await bigQuery(table.split(".")[0], sql, env);
+  } catch (error) {
+    if (error instanceof BigQueryError && error.status === 404) return [];
+    throw error;
+  }
+}

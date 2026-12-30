@@ -211,7 +211,7 @@ pub fn space_review_signing_bytes(review: &Review) -> Vec<u8> {
 
 /// Evidence supplied by the client, including the exact signed fields.
 #[derive(Clone, Debug)]
-pub struct ReviewEvidence {
+pub struct SignedReview {
     pub review: Review,
     /// The session key's public key. A verifier checks it against the
     /// session's signing key before it verifies the signature with it. The
@@ -416,7 +416,7 @@ impl SpaceVerbId {
     pub fn reviewed(self) -> bool {
         matches!(
             self,
-            Self::Grant | Self::Revoke | Self::Delete | Self::Invite | Self::Recover
+            Self::Grant | Self::Revoke | Self::Delete | Self::Invite
         )
     }
 }
