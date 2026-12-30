@@ -143,8 +143,12 @@ impl Read<'_> {
         &self,
         snapshot: &binding::Snapshot,
         k: RelationKey,
-        owner: &[u8; 32],
+        scope: binding::RowScope,
     ) -> binding::Result<usize> {
+        if scope.partition != 0 {
+            return snapshot.collection_len(k, scope);
+        }
+        let owner = &scope.owner;
         if !binding::is_unwanted()
             && let Some(page) = self.released_page(k, owner)
         {
@@ -234,6 +238,7 @@ impl Read<'_> {
             .selection
             .directory
             .as_ref()
+            .filter(|_| plan.relations[&source].scope == Scope::PerSpace)
             .and_then(|d| self.released_page(k, &d.collection_instance(source)));
         for id in ids {
             let Some(row) = pages.read_page(self.root, snapshot, shared, k, id.as_bytes())? else {
@@ -1073,7 +1078,10 @@ impl Read<'_> {
                         });
                         if let (Some(relation), Some(directory)) = (source, &selection.directory)
                             && mode == ProjectionMode::Live
-                            && plan.relations[&relation].scope == Scope::PerSpace
+                            && matches!(
+                                plan.relations[&relation].scope,
+                                Scope::PerSpace | Scope::PerUser
+                            )
                             && !self.host.has_instances(self.policy.instance)
                         {
                             scoped = if plan.interface.index_reads.contains_key(&view.query)
@@ -1082,7 +1090,11 @@ impl Read<'_> {
                                 index = indexed::InstanceIndex::new(
                                     snapshot,
                                     key(plan, relation),
-                                    directory.collection_instance(relation),
+                                    directory.collection_scope(
+                                        relation,
+                                        plan.relations[&relation].scope,
+                                        self.actor.principal,
+                                    ),
                                 );
                                 evaluator.with_instance_prefix(
                                     view.query,
@@ -1102,7 +1114,13 @@ impl Read<'_> {
                                             || missing_inputs.contains(&r))
                                             && stored_collection(r)
                                             && has_indexes(r))
-                                        .then(|| directory.collection_instance(r))
+                                        .then(|| {
+                                            directory.collection_scope(
+                                                r,
+                                                plan.relations[&r].scope,
+                                                self.actor.principal,
+                                            )
+                                        })
                                     },
                                 )
                             };

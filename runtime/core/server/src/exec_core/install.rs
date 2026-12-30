@@ -158,6 +158,15 @@ impl DirectoryInputs {
             && self.references.as_ref().is_some_and(|refs| refs.is_empty())
     }
 
+    pub(super) fn collection_scope(
+        &self,
+        relation: RelationId,
+        scope: Scope,
+        actor: PrincipalId,
+    ) -> commonfabric_core_store::binding::RowScope {
+        crate::directory::application::row_scope(self.collection_instance(relation), actor, scope)
+    }
+
     /// A borrowed collection belongs to the supplying instance.
     pub(super) fn collection_instance(&self, relation: RelationId) -> [u8; 32] {
         self.borrowed

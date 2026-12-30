@@ -74,7 +74,9 @@ impl Machine<'_, '_, '_> {
             None if self.environment.in_scope(key) => {
                 stored().or_else(|| self.overlay.fetched.get(key))
             }
-            None => None,
+            // A partial world omits the partition of a sought row. The
+            // seek checked its partition before admitting it to this run.
+            None => self.overlay.fetched.get(key),
         }
     }
 

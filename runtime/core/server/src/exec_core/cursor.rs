@@ -826,7 +826,7 @@ pub(crate) fn handler(
     seeks.retain(|(r, _)| {
         !mandatory.contains(r)
             && local_fields(plan, *r)
-            && plan.relations[r].scope == Scope::PerSpace
+            && matches!(plan.relations[r].scope, Scope::PerSpace | Scope::PerUser)
             && commonfabric_core_exec::eval::indexed::plain_columns(plan, &plan.relations[r])
     });
     for relation in sought.union(&used).copied() {
@@ -1292,23 +1292,23 @@ impl Viewer<'_> {
         &self,
         snapshot: &Snapshot<'_>,
         key: RelationKey,
-        owner: &[u8; 32],
+        scope: commonfabric_core_store::binding::RowScope,
         def: &RelationDef,
     ) -> commonfabric_core_store::binding::Result<bool> {
         let reads = |id| def.fields.contains_key(&FieldId(id));
-        snapshot.projection_admitted(key, owner, reads, |id| self.admits_projection_class(id))
+        snapshot.projection_admitted(key, scope, reads, |id| self.admits_projection_class(id))
     }
 
     pub(crate) fn withheld_membership(
         &self,
         snapshot: &Snapshot<'_>,
         key: RelationKey,
-        owner: &[u8; 32],
+        scope: commonfabric_core_store::binding::RowScope,
         time: i64,
     ) -> commonfabric_core_store::binding::Result<Option<u32>> {
         use commonfabric_core_store::schema::Index;
         Ok(snapshot
-            .projection_classes(key, Index::Owner, time, owner)?
+            .projection_classes(key, Index::Owner, time, scope)?
             .into_iter()
             .find(|&class| !self.allows(class)))
     }
@@ -1331,10 +1331,10 @@ pub(crate) fn window_rows(
     key: RelationKey,
     window: &SortedWindow,
     time: i64,
-    owner: &[u8; 32],
+    scope: commonfabric_core_store::binding::RowScope,
     prefix: &[Option<Value>],
 ) -> commonfabric_core_store::binding::Result<Option<Vec<Row>>> {
-    window.seek(snapshot, key, owner, time, prefix, |class| {
+    window.seek(snapshot, key, scope, time, prefix, |class| {
         viewer.allows(class)
     })
 }

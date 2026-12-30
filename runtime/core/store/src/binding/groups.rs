@@ -1,7 +1,7 @@
 //! Index-only projections for stable first-row windows. The grouping
 //! column stays in its stored representation, including external keys.
 
-use super::{Error, Result, Snapshot, Window};
+use super::{Error, Result, RowScope, Snapshot, Window};
 use crate::schema::{Column, Index, RelationKey, Value, index_id, index_name, physical_index};
 use rusqlite::{params_from_iter, types::Value as Sql};
 
@@ -17,11 +17,11 @@ pub struct Entry {
 }
 
 /// A pair of declared indexes at a single viewer's snapshot.
-pub struct Groups<'a> {
+pub struct Groups {
     pub relation: RelationKey,
     pub grouped: Index,
     pub ordered: Index,
-    pub owner: &'a [u8; 32],
+    pub scope: RowScope,
     pub time: i64,
 }
 
@@ -32,7 +32,7 @@ pub enum Range<'a> {
     Row(&'a [u8; 32]),
 }
 
-impl Groups<'_> {
+impl Groups {
     /// Checks the rank independently of the requested output order. A
     /// group-first index cannot seek a rank across all groups.
     pub fn ordered_ranks(
@@ -59,7 +59,7 @@ impl Groups<'_> {
             return Ok(false);
         };
         let index = index_id(name);
-        let classes = snapshot.projection_classes(self.relation, index, self.time, self.owner)?;
+        let classes = snapshot.projection_classes(self.relation, index, self.time, self.scope)?;
         if classes.iter().any(|&class| !allows(class)) {
             return Ok(false);
         }
@@ -73,7 +73,7 @@ impl Groups<'_> {
                 limit: 1,
             };
             if !snapshot
-                .scoped_window(self.relation, probe, Some((self.owner, self.time)))?
+                .scoped_window(self.relation, probe, Some((self.scope, self.time)))?
                 .is_empty()
             {
                 return Ok(false);
@@ -128,11 +128,12 @@ impl Groups<'_> {
             .ok_or(Error::Format("Missing order index"))?;
         let mut parameters = vec![
             Sql::Integer(class.into()),
-            Sql::Blob(self.owner.to_vec()),
+            Sql::Blob(self.scope.owner.to_vec()),
+            Sql::Integer(self.scope.partition.into()),
             Sql::Integer(self.time),
         ];
         let mut filter =
-            format!("v_{index}=? AND owner=? AND part=0 AND (expiry IS NULL OR expiry>=?)");
+            format!("v_{index}=? AND owner=? AND part=? AND (expiry IS NULL OR expiry>=?)");
         let mut source = format!(
             "{table} INDEXED BY {}_scoped",
             physical_index(&table, &index, false)

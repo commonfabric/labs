@@ -37,6 +37,9 @@ impl KeyRange {
                 }
             }
             if result.rows.len() < limit && self.matches(row) {
+                if let Some(partition) = world.partitions.get(&key) {
+                    result.partitions.insert(key.clone(), partition.clone());
+                }
                 result.rows.push((key, row.clone(), order.map(|v| v.0)));
             }
         }
@@ -54,6 +57,8 @@ impl KeyRange {
 pub struct SeekResult {
     pub labels: Vec<TimedLabel>,
     pub rows: Vec<(RowKey, Row, Option<u64>)>,
+    /// The same partition evidence as a hydrated world for personal rows.
+    pub partitions: std::collections::BTreeMap<RowKey, Vec<u8>>,
 }
 
 pub type Seek<'a> = dyn Fn(&KeyRange, usize, &mut LabelDictionary) -> Result<Option<SeekResult>, crate::Refusal>

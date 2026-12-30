@@ -91,7 +91,9 @@ pub(crate) use rows::{
     BLOB_THRESHOLD, BlobCache, column_hash, column_key, external_hash, fetch_blob, load_column,
     release_blob, retain_blob, retain_existing,
 };
-pub use rows::{ReferenceLabels, Row, RowLabels, ScanBatch, ScanHeader, TextNumbers, Window};
+pub use rows::{
+    ReferenceLabels, Row, RowLabels, RowScope, ScanBatch, ScanHeader, TextNumbers, Window,
+};
 pub use source::{SourceBundleRecord, SourceFiles, SourcePlan, StoredSourceBundle};
 pub use source_event::{CreatedUpgrade, SourceInstall};
 
@@ -904,7 +906,8 @@ impl Store {
         if !self
             .db
             .query(
-                "SELECT 1 FROM meta WHERE k='projection_indexes'",
+                "SELECT 1 FROM meta WHERE k='projection_indexes' AND v=X'02'
+                 AND NOT EXISTS (SELECT 1 FROM sqlite_schema WHERE type='index' AND sql LIKE '%WHERE part=0%')",
                 [],
                 |_| Ok(()),
             )?
@@ -912,18 +915,35 @@ impl Store {
         {
             return Ok(());
         }
+        let old = self
+            .db
+            .query(
+                "SELECT name, instr(sql, 'expiry') > 0 FROM sqlite_schema
+             WHERE type='index' AND sql LIKE '%WHERE part=0%'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )?
+            .into_iter()
+            .collect();
         let indexes = self
             .catalog
             .schemas
             .iter()
-            .flat_map(|(&key, schema)| rows::projection_indexes(key, schema))
+            .flat_map(|(&key, schema)| rows::projection_upgrade(key, schema, &old))
             .collect::<Vec<_>>();
-        for ddl in indexes {
-            self.transact_bounded(COMMIT_PAGES, |db, _| db.batch(&ddl))?;
+        for (ddl, fallback) in indexes {
+            match self.transact_bounded(COMMIT_PAGES, |db, _| db.batch(&ddl)) {
+                // The covering payload can exceed a WAL turn. The same
+                // ordered seek also works with a table fetch per result.
+                Err(Error::WalBudgetExceeded) if let Some(keys) = fallback => {
+                    self.transact_bounded(COMMIT_PAGES, |db, _| db.batch(&keys))?;
+                }
+                result => result?,
+            }
         }
         self.transact(|db, _| {
             db.execute(
-                "INSERT INTO meta (k,v) VALUES ('projection_indexes', X'01')",
+                "INSERT OR REPLACE INTO meta (k,v) VALUES ('projection_indexes', X'02')",
                 [],
             )?;
             Ok(())
@@ -1010,7 +1030,7 @@ impl Store {
             {
                 db.batch(crate::schema::PLAN_HEADER_INDEX)?;
                 db.execute(
-                    "INSERT OR IGNORE INTO meta (k, v) VALUES ('projection_indexes', X'01')",
+                    "INSERT OR IGNORE INTO meta (k, v) VALUES ('projection_indexes', X'02')",
                     [],
                 )?;
             }
@@ -2265,7 +2285,8 @@ fn current_metadata(db: &Database, allow_narrow_counts: bool) -> Result<bool> {
         "SELECT v FROM meta WHERE k='format'
          AND coalesce((SELECT v IS X'01' FROM meta WHERE k='wide_blob_counts'), ?1)
          AND EXISTS (SELECT 1 FROM meta WHERE k='store_instance_id')
-         AND EXISTS (SELECT 1 FROM meta WHERE k='projection_indexes')
+         AND EXISTS (SELECT 1 FROM meta WHERE k='projection_indexes' AND v=X'02')
+         AND NOT EXISTS (SELECT 1 FROM sqlite_schema WHERE type='index' AND sql LIKE '%WHERE part=0%')
          AND EXISTS (SELECT 1 FROM pragma_table_info('invitations') WHERE name='space_name')
          AND EXISTS (SELECT 1 FROM sqlite_schema WHERE name='sender_rows' AND type='table')
          AND EXISTS (SELECT 1 FROM sqlite_schema WHERE name='file_refs' AND type='table')

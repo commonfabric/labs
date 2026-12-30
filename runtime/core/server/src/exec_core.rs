@@ -2079,7 +2079,7 @@ impl BrowserBindings {
                 demand::include_targets(plan, &mut relations);
                 let (lists, rest): (BTreeSet<_>, BTreeSet<_>) = relations.iter().partition(|r| {
                     let relation = &plan.relations[r];
-                    relation.scope == Scope::PerSpace
+                    matches!(relation.scope, Scope::PerSpace | Scope::PerUser)
                         && !policy.inputs.values().any(|f| f.relation == **r)
                         && demand::carries_instances(plan, relation) == Some(false)
                 });

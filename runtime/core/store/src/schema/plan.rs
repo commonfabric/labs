@@ -624,16 +624,16 @@ impl Schema {
     pub(crate) fn projection_labels(
         &self,
         reads: impl Fn(u32) -> bool,
-    ) -> impl Iterator<Item = (String, String)> {
+    ) -> impl Iterator<Item = (String, Option<String>)> {
         [
-            ("exist".to_owned(), "part=0".to_owned()),
-            ("deriv".to_owned(), "part=0 AND deriv<>exist".to_owned()),
+            ("exist".to_owned(), None),
+            ("deriv".to_owned(), Some("deriv<>exist".to_owned())),
         ]
         .into_iter()
         .chain(self.fields.keys().filter(move |id| reads(**id)).map(|id| {
             (
                 format!("l_{id}"),
-                format!("part=0 AND l_{id}<>exist AND l_{id}<>deriv"),
+                Some(format!("l_{id}<>exist AND l_{id}<>deriv")),
             )
         }))
     }
