@@ -8,8 +8,8 @@
 use std::{num::NonZeroU32, sync::Arc};
 
 use harness_records::{
-    Attachment, AttemptId, Attribution, CallId, Class, CredentialBinding, Digest, Label,
-    ModelChoice, PromptRole, RunId, SessionId, ShownOutcome, ToolName, Usage, WireFormat,
+    Attachment, AttemptId, Attribution, CallId, Class, CredentialBinding, Digest, ModelChoice,
+    PromptRole, RunId, SessionId, ShownOutcome, ToolName, Usage, WireFormat,
 };
 use serde_json::Value;
 
@@ -24,10 +24,8 @@ use crate::{
 pub struct NativeTool {
     /// The tool's name, as a profile's `native_tools` lists it.
     pub name: String,
-    /// The label the configuration gives the destination that the tool sends
-    /// a request's content to. A profile that turns the tool on sends a
-    /// request only while the conversation's label flows to it (AGENT-56).
-    pub destination: Label,
+    /// Who receives the model request through this tool.
+    pub recipient: harness_records::Recipient,
 }
 
 /// What an adapter and the model it was selected for support, and what the
@@ -50,11 +48,6 @@ pub struct ModelSupport {
     /// reports it serves a request whose purpose is [`Purpose::Summary`]
     /// with the service's own compaction (AGENT-19).
     pub compacts: bool,
-    /// The label the gateway's entry of the configuration gives the model
-    /// service. A session whose ceiling is not within it is refused, and
-    /// every request is sent only while the conversation's label flows to it
-    /// (AGENT-26, AGENT-56).
-    pub service: Label,
     /// The owner of the credential the adapter uses, and where the
     /// credential came from (AGENT-22).
     pub credential: CredentialBinding,

@@ -420,7 +420,9 @@ states that the verb admits a principal whose role is `sender`, and
 - **LANG-27.** Every policy value resolves at compile time to a constant. A
   declaration given through a value the compiler cannot resolve, and a
   declaration the compiler cannot carry into the plan exactly, are compile
-  errors. No policy type is treated as transparent.
+  errors. No policy type is treated as transparent. An exchange rule that
+  requires `TransformedBy` compiles with a notice, because no server gives
+  this evidence yet and the rule therefore never applies.
 - **LANG-28.** A policy type has its meaning by its definition, resolved to
   its declaration. A local alias of a policy type means what the type it
   names means, and a pattern-local type with the same spelling as a policy
@@ -1477,9 +1479,9 @@ const add = handler<{ kind: CardKind; flavor: Flavor }, { cards: Card[] }>(
   sent. Nobody has to be reading: what sends it is the data and not demand. In
   the user scope it is sent for a user by that user's own act: a commit of
   theirs after which the event has a value for them, or their first read of
-  the call's value while it has one. Nothing is sent for a user who may not
-  write to the space. Once they may, their next commit or the next view that
-  they open sends it. No person's event is sent because another person wrote
+  the call's value while it has one. A reader's commit sends the event, but
+  opening a view sends it only for someone who may write to the space.
+  No person's event is sent because another person wrote
   or looked ([EFFECT-61](10-effects-and-agents.md)). An author
   holds a send back by making the event `undefined`, and asks for another by
   changing the key. A later change of `event` under the same key sends
@@ -2160,6 +2162,55 @@ declarations. Compiling a pattern requires no TypeScript type check.
     server alone runs such a handler, and the browser shows the result when that
     arrives. The server keeps no `PerSession` state, so it is also a compile
     error if such a handler changes any.
+- **LANG-148.** `parseMail(raw)` reads the bytes of one mail message, as
+  RFC 5322 and MIME define it, and gives a `Mail`: its headers, addresses, date,
+  subject, identifiers, text, HTML and attachments. It accepts any bytes and has
+  no options.
+  - `headers` lists each header in the order of the message, with its lines
+    joined and its encoded words decoded. `subject` and `date` are the first
+    header of that name, and `messageId` comes from the first one that can be read. The address lists and
+    the lists of identifiers collect every header of their name. A text from a
+    header has a space in place of each control character, such as a line break
+    in an encoded word.
+  - The identifiers are those in angle brackets, without the text around them.
+    In a header without brackets, a word that is alone or holds an `@` is one.
+  - An address list holds the members of each group without the group's name,
+    which ends in a colon where a semicolon ends the group. Its addresses are
+    written as in the message, and comments are left out.
+  - `date` is the text of its header. `decode<Temporal.Instant>` reads the time
+    in it (LANG-167).
+  - `text` and `html` join the parts of their type that are neither attached nor
+    named, in their order. Their lines end in a line feed, and a paragraph that
+    the sender split over several lines stays split. Every other part is
+    in `attachments` with its bytes. That includes each part of an attached
+    multipart, and a message inside the message, which another `parseMail` can
+    read. `text` can be less than what a reader sees, such as the footer that a
+    mailing list adds to a message in HTML.
+  - The character sets are those of the Encoding Standard. Text that declares
+    none or `us-ascii` has the encoding of its byte order mark. Without a mark
+    it is UTF-8, or Windows-1252 if it is not valid UTF-8.
+  - `filename` is what the message says and can hold a path. The sender of a
+    message controls everything in it, also the address in `from`.
+  - What cannot be read is left out or kept as it is written, and `problems`
+    says so in a sentence for a person. The sentences are not an interface.
+  - Multiparts are followed 8 levels deep. A message can have up to 4096
+    parts, each header block up to 4096 headers and each address or identifier
+    list up to 4096 entries. A text is cut at 1,048,576
+    UTF-16 code units, and a header ends before the line that would take it past
+    1,048,576 bytes. The work and the memory follow the length of the message,
+    and each value of the result counts toward the fuel and the memory of the
+    run.
+  - An event pays for reading the bytes that it carries (CORE-111). Bytes that
+    the handler decodes from text, or reads from a field, come out of its own
+    fuel. For example, a handler can read a message with 1,200,000 bytes of a
+    base64 attachment directly from an event. When the handler first decodes
+    the message from base64, the same budget covers about 500,000 bytes with
+    a file or 300,000 bytes of text that it stores. The message structure and
+    other work in the handler affect these sizes.
+  - The browser build leaves the function out because of its tables of character
+    sets (CORE-17). So the last rule of LANG-144 holds for it too: only a handler
+    can call it, the server alone runs that handler, and the handler cannot
+    change `PerSession` state.
 - **LANG-165.** A pattern has a part of the standard `Temporal` object, with the
   names, the arguments and the results of the standard. It counts whole
   milliseconds, so finer digits of a text are dropped, and its calendar is that
@@ -2251,6 +2302,7 @@ with the fixtures that the compiler refuses.
 | `JSON` | `JSON.parse` into a declared type at a boundary, with a refusal on a value that does not match; `JSON.stringify` of a typed value that holds no principal and no reference (LANG-141) | `JSON.parse` whose result type is not declared, a reviver, a replacer, and `JSON.stringify` of a value that holds a principal or a reference | |
 | `Uint8Array` | `length`, `Uint8Array.fromBase64`, `Uint8Array.fromHex`, `toBase64`, `toHex`, `sha256`, and `new TextEncoder().encode(text)` and `new TextDecoder().decode(bytes)` for UTF-8 (LANG-143) | Index, iteration, `slice`, the other array methods, `===`, a place in `JSON.stringify`, `new Uint8Array`, `ArrayBuffer`, and a character set other than UTF-8 | |
 | HTML | `htmlToMarkdown` (LANG-144), in a handler | A parsed document, and options that select elements or a dialect | |
+| Mail | `parseMail` (LANG-148), in a handler | A message as it is written, and options that select parts | |
 | Search | `searchText`, `nearest`, `embed`, and `toVector`, as [Search](15-search.md) defines them | Reading a vector's components by index, and an option that names an index, a tokenizer setting, or a number of candidates | |
 | Dates | The context's coarse time and its day in UTC, `Date.now()` in a handler (the event's whole seconds times 1,000), `Temporal` (LANG-165), `decode` of a date (LANG-167), `new Date(ms).toISOString()`, and `Date.parse` of the ISO 8601 forms of ECMAScript and of the dates of mail (LANG-167). `Date.parse` is `NaN` for any other text, for a day that the month does not have, for a time without an offset, and for letters of a zone that RFC 5322 does not define | `Date.now` outside handlers, `Temporal.Now`, `new Date()` with no argument, and any method that reads the host's time zone or locale | |
 

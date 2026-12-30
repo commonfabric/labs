@@ -115,6 +115,7 @@ function declarations(ts: typeof TS) {
   register(registry);
   // Controls implemented by host bindings carry their declaration in JSX.
   const hostTags = new Set([
+    "cf-access",
     "cf-cell-link",
     "cf-code-editor",
     "cf-profile-badge",
@@ -196,6 +197,7 @@ function declarations(ts: typeof TS) {
   // These controls are declared for compiled views alone, either as a type
   // literal or as one that replaces the host attributes it intersects with.
   const rowDeclared = [
+    "cf-access",
     "cf-principal",
     "cf-principal-input",
     "cf-person-input",

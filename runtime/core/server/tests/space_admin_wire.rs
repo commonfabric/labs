@@ -561,6 +561,81 @@ async fn t_space_9_an_owner_deletes_without_evidence_only_what_nobody_else_reads
 }
 
 #[tokio::test]
+async fn a_delegated_guest_can_join_and_leave_only_within_scope() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let (mut owner, target) = setup(&server).await;
+    let invitation = [7; 16];
+    let gift = SpaceVerb::Invite(core::Invite {
+        id: invitation,
+        role: Role::Reader,
+        addressee: Some(PrincipalId(id(3))),
+        max_uses: 1,
+        expires_at_ms: now() as i64 + 50000,
+        note: "Join",
+        space_name: None,
+        inviter_name: None,
+        secret: None,
+    });
+    let challenge = nonce(&mut owner, target.0, gift.id()).await;
+    let proof = evidence(1, target.0, gift.id(), &gift.arguments(), challenge);
+    let issue = event(
+        target,
+        1,
+        gift.id(),
+        invitation_arguments(gift).unwrap(),
+        Some(proof),
+    );
+    assert_eq!(result(&invoke(&mut owner, issue).await), &Value::Unit);
+    for (n, scope) in [
+        (
+            4,
+            Scope {
+                spaces: commonfabric_core_identity::Covered::Only(vec![key(3).did().clone()]),
+                ..Scope::ALL
+            },
+        ),
+        (
+            5,
+            Scope {
+                role: Ceiling::Reader,
+                ..Scope::ALL
+            },
+        ),
+    ] {
+        let start = now() / 1000 * 1000;
+        let link = Delegation::issue(
+            &key(3),
+            key(n).did().clone(),
+            Some(key(99).did().clone()),
+            Kind::ActsFor,
+            scope,
+            start,
+            Some(start + 55000),
+        )
+        .unwrap();
+        let (mut device, control) = server.open(n, vec![link.encode().unwrap()]).await;
+        assert!(matches!(control, Control::Welcome { .. }));
+        let join = event(target, n, SpaceVerbId::Redeem, one(invitation), None);
+        let outcome = invoke(&mut device, join).await;
+        if n == 4 {
+            assert!(matches!(outcome.outcomes[0].kind, Outcome::Refused { .. }));
+            continue;
+        }
+        assert!(matches!(result(&outcome), Value::Record(_)));
+        let leave = event(
+            target,
+            6,
+            SpaceVerbId::Leave,
+            SpaceVerb::Leave.arguments(),
+            None,
+        );
+        assert_eq!(result(&invoke(&mut device, leave).await), &Value::Unit);
+    }
+    server.stop().await;
+}
+
+#[tokio::test]
 async fn reviewed_invitation_preview_redemption_withdrawal_and_revocation() {
     let dir = tempfile::tempdir().unwrap();
     let server = Server::start(dir.path(), 99).await;
@@ -847,7 +922,7 @@ async fn a_member_keeps_their_place_when_their_role_changes() {
 }
 
 #[tokio::test]
-async fn administration_branch_and_reviewed_recovery() {
+async fn administration_branch_and_owner_recovery() {
     let dir = tempfile::tempdir().unwrap();
     let server = Binary::launch(dir.path(), serde_json::json!({}));
     let mut owner = server.socket(1).await;
@@ -975,36 +1050,26 @@ async fn administration_branch_and_reviewed_recovery() {
     let merged = invoke(&mut owner, merge).await;
     assert_merge(result(&merged), &[None, None]);
     let args = one(2u64.to_le_bytes());
-    let challenge = nonce(&mut owner, target.0, SpaceVerbId::Recover).await;
     let invalid = one(u64::MAX.to_le_bytes());
-    let proof = evidence(1, target.0, SpaceVerbId::Recover, &invalid, challenge);
-    let denied = event(target, 12, SpaceVerbId::Recover, invalid, Some(proof));
+    let denied = event(target, 12, SpaceVerbId::Recover, invalid, None);
     assert!(matches!(
         invoke(&mut owner, denied).await.outcomes[0].kind,
         Outcome::Refused { .. }
     ));
-    let proof = evidence_on(
-        ReviewSurface::Native,
-        1,
-        target.0,
-        SpaceVerbId::Recover,
-        &args,
-        challenge,
-    );
-    let mut recover = event(target, 6, SpaceVerbId::Recover, args, Some(proof));
+    let recover = event(target, 6, SpaceVerbId::Recover, args, None);
     let recovered = invoke(&mut owner, recover.clone()).await;
-    assert!(
-        matches!(result(&recovered),Value::Record(fields) if matches!(fields[&1],Value::Bytes(_)) && fields[&2]==Value::Int(0) && fields[&3]==Value::Int(0) && fields[&4]==Value::Array(vec![]))
-    );
+    let Value::Record(fields) = result(&recovered) else {
+        panic!("Expected a recovery receipt")
+    };
+    assert!(matches!(fields[&1], Value::Bytes(_)));
+    assert_eq!(fields[&2], Value::Int(0));
+    assert_eq!(fields[&3], Value::Int(0));
+    assert_eq!(fields[&4], Value::Array(vec![]));
+    assert_eq!(fields[&5], Value::Bytes(2u64.to_le_bytes().to_vec()));
     assert_eq!(
         recovered.replies,
         invoke(&mut owner, recover.clone()).await.replies
     );
-    recover.client_event_id = vec![13; 32];
-    assert!(matches!(
-        invoke(&mut owner, recover).await.outcomes[0].kind,
-        Outcome::Refused { .. }
-    ));
     drop(server);
 }
 
@@ -1187,7 +1252,7 @@ export const List = pattern((s:PatternState<State>)=>({
     .unwrap();
     let d = Described::decode(&exchange(&mut owner, describe.clone()).await).unwrap();
     let export = |name: &str| d.exports.iter().find(|v| v.name == name).unwrap();
-    assert_eq!(export("edit").requirements, ["writer"]);
+    assert_eq!(export("edit").requirements, ["reader"]);
     assert_eq!(export("add").requirements, ["sender"]);
     commit(
         &mut owner,
@@ -1250,11 +1315,12 @@ export const List = pattern((s:PatternState<State>)=>({
     assert!(Described::decode(&exchange(&mut limited, describe.clone()).await).is_none());
     assert_hidden(&mut limited, app, export("count").id).await;
     // It does not learn either that the act needs another role.
-    assert!(matches!(
-        &invoke(&mut limited, call(6, "edit")).await.outcomes[0].kind,
-        Outcome::Refused { reason } | Outcome::Rejected { reason }
-            if reason.class() == ReasonClass::NotFound
-    ));
+    let hidden = invoke(&mut limited, call(6, "edit")).await;
+    assert!(
+        matches!(&hidden.outcomes[0].kind, Outcome::Receipt(receipt)
+        if matches!(receipt.disposition, commonfabric_core_server::protocol::Disposition::Undisclosed)),
+        "{hidden:?}"
+    );
     // A bound that names the owner is sent the interface, under its own role.
     let scope = Scope {
         reads: Some(vec![key(1).did().clone()]),
@@ -1269,17 +1335,19 @@ export const List = pattern((s:PatternState<State>)=>({
         limited_desc
             .exports
             .iter()
-            .filter_map(|e| e.callable.as_ref())
-            .all(|c| *c == commonfabric_core_abi::describe::Callable::DoesNotMeet)
+            .filter(|e| e.callable.is_some())
+            .all(|e| (e.name == "manage")
+                == (e.callable == Some(commonfabric_core_abi::describe::Callable::DoesNotMeet)))
     );
     assert!(matches!(
         read(&mut limited, app, export("count").id, vec![], None).await,
         ServerMessage::First(_)
     ));
-    assert!(matches!(
-        invoke(&mut limited, call(10, "edit")).await.outcomes[0].kind,
-        Outcome::Refused { .. }
-    ));
+    let result = invoke(&mut limited, call(10, "edit")).await;
+    assert_eq!(
+        cross_space_verbs::refused(&result.outcomes[0].kind),
+        Some(ReasonClass::SCOPE)
+    );
     let refused = invoke(&mut sender, call(4, "edit")).await;
     assert!(!matches!(
         refused.outcomes[0].kind,
@@ -6748,6 +6816,8 @@ mod failed_parts;
 mod given_records;
 #[path = "support/instance_bindings.rs"]
 mod instance_bindings;
+#[path = "support/interface_changes.rs"]
+mod interface_changes;
 #[path = "support/linked_notes.rs"]
 mod linked_notes;
 #[path = "support/list_orders.rs"]
@@ -6800,6 +6870,8 @@ mod shared_text_edits;
 mod stricter_labels;
 #[path = "support/typed_fields.rs"]
 mod typed_fields;
+#[path = "support/typed_texts.rs"]
+mod typed_texts;
 #[path = "support/undone_rows.rs"]
 mod undone_rows;
 #[path = "support/wished_instances.rs"]

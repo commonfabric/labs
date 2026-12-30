@@ -758,7 +758,7 @@ impl Store {
             session: session.clone(),
             what,
         };
-        let snapshot: Snapshot = serde_json::from_slice(&snapshot)
+        let snapshot = decode_snapshot(&snapshot)
             .map_err(|error| corrupt(format!("the snapshot: {error}")))?;
         let salt: [u8; 32] = salt
             .try_into()
@@ -1641,6 +1641,42 @@ fn stored_next(reader: &Connection, no: i64) -> Result<u64, StoreError> {
 
 fn encode<T: serde::Serialize>(value: &T) -> Result<Vec<u8>, StoreError> {
     serde_json::to_vec(value).map_err(|error| StoreError::Failed(error.to_string()))
+}
+
+/// Reads stored profiles without granting a deployment service by default.
+/// Only snapshots through revision 8 can have endpoints without a recipient.
+fn decode_snapshot(bytes: &[u8]) -> serde_json::Result<Snapshot> {
+    let error = match serde_json::from_slice(bytes) {
+        Ok(snapshot) => return Ok(snapshot),
+        Err(error) => error,
+    };
+    let mut doc: serde_json::Value = serde_json::from_slice(bytes)?;
+    if !Snapshot::normalize_endpoints(&mut doc) {
+        return Err(error);
+    }
+    serde_json::from_value(doc)
+}
+
+#[test]
+fn stored_endpoints_without_recipients_gain_no_private_access() {
+    let mut doc: serde_json::Value =
+        serde_json::from_str(include_str!("../../records/examples/Snapshot.session.json")).unwrap();
+    doc["profile"]["providers"][1]
+        .as_object_mut()
+        .unwrap()
+        .remove("destination");
+    let endpoint = doc
+        .pointer_mut("/profile/providers/1/source/tool_endpoint")
+        .unwrap();
+    endpoint.as_object_mut().unwrap().remove("recipient");
+    endpoint["spaces"] = serde_json::json!(["bakery"]);
+    assert!(decode_snapshot(&serde_json::to_vec(&doc).unwrap()).is_err());
+    doc["schema"]["revision"] = 8.into();
+    let stored = decode_snapshot(&serde_json::to_vec(&doc).unwrap()).unwrap();
+    assert_eq!(
+        stored.profile.providers[1].recipient(),
+        Some(harness_records::Recipient::Everyone)
+    );
 }
 
 fn decode_event(session: &SessionId, position: u64, body: &[u8]) -> Result<Event, StoreError> {

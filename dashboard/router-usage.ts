@@ -19,11 +19,15 @@
 
 import { maxOf, minOf } from "@commonfabric/collections/math";
 
-import { ROUTER_USAGE_HOURS, ROUTER_USAGE_NEAR } from "./config.ts";
-import { bigQuery, BigQueryError } from "./gcp.ts";
+import {
+  ROUTER_USAGE_HOURS,
+  USAGE_HISTORY_DAYS,
+  USAGE_NEAR,
+} from "./config.ts";
+import { isTableName, tableRows } from "./gcp.ts";
 import type { Status } from "./types.ts";
 
-const HOUR_MS = 3_600_000;
+export const HOUR_MS = 3_600_000;
 
 /**
  * How long a line counts after it was written. A router that is idle, or that
@@ -88,8 +92,35 @@ export interface Router {
   /** What last came of the router's settings file, if it has one. */
   settings?: Settings;
 
+  /** Each line on the settings file, oldest first. */
+  settingsRead: SettingsRead[];
+
   /** When the router started, if its first line shows a start. */
   started?: number;
+}
+
+/** What a router's line on its settings file says. */
+export interface SettingsRead {
+  result: string;
+
+  /** The digest of the file, or nothing without a file. */
+  file: string;
+  written: number;
+
+  /** Whether settings hold. A router that starts without a file has none. */
+  inForce: boolean;
+
+  /** The limits on connections that hold, by the names in the file. */
+  connections: Record<string, unknown>;
+
+  /** The blocks that held, from a router that says so. */
+  blocks?: Blocks;
+}
+
+/** How many blocks hold, and when the first of them end. */
+export interface Blocks {
+  held: number;
+  ends: number[];
 }
 
 /** What last came of a router's settings file. */
@@ -116,10 +147,18 @@ export interface RouterUsage {
   damaged: number[];
 }
 
-/** The reports of every table. */
-export interface AllUsage extends RouterUsage {
+/** The reports of every table in the last `ROUTER_USAGE_HOURS`. */
+export interface RecentUsage extends RouterUsage {
   /** The tables that hold no hourly report. */
   silent: string[];
+}
+
+export interface AllUsage extends RecentUsage {
+  /**
+   * The lines of the last `USAGE_HISTORY_DAYS`. Of the hourly lines from before
+   * the last `ROUTER_USAGE_HOURS`, it has only those that an event may need.
+   */
+  history: RouterUsage;
 }
 
 export const usageKey = (scope: string, resource: string): string =>
@@ -132,8 +171,6 @@ const ADDS_UP = new Set([
   usageKey("everything", "requests"),
 ]);
 
-const TABLE = /^[A-Za-z0-9-]+(\.[A-Za-z0-9_]+){2}$/;
-
 /**
  * The tables in `raw`, which holds `project.dataset.table` names separated by
  * commas. Throws on a name of another shape, since each goes into a query.
@@ -142,35 +179,47 @@ export function usageTables(raw: string | undefined): string[] {
   const tables = (raw ?? "").split(",").map((name) => name.trim())
     .filter(Boolean);
   for (const table of tables) {
-    if (!TABLE.test(table)) {
+    if (!isTableName(table)) {
       throw new Error("ROUTER_USAGE_TABLES holds a name that is no table");
     }
   }
   return tables;
 }
 
+/** The SQL for a field of a line, whose quotation marks may be escaped. */
+const field = (name: string, value: string) =>
+  String.raw`REGEXP_EXTRACT(textPayload, r'\b${name}\\?":(${value})')`;
+
+/**
+ * The SQL for whether an hourly line says nothing that an event needs. A line
+ * on a part of an hour is kept, because only the parts together may come near a
+ * limit. So is one on a settings file that the router did not take.
+ */
+const QUIET = `REGEXP_CONTAINS(textPayload, 'memory-router-usage-hour') ` +
+  `AND NOT REGEXP_CONTAINS(textPayload, 'connections-past-limit') ` +
+  String.raw`AND NOT REGEXP_CONTAINS(textPayload, r'\bsettings\\?":\\?"[^a]') ` +
+  `AND CAST(${field("covered_secs", "[0-9]+")} AS INT64) >= ${WHOLE_HOUR_SECS} ` +
+  `AND ${field("past_ceiling", "[0-9]+")} = '0' ` +
+  `AND ${field("uncounted", "[0-9]+")} = '0' ` +
+  `AND (${field("ceiling", "[0-9]+")} IS NULL ` +
+  `OR CAST(${field("max", "[0-9]+")} AS FLOAT64) < ` +
+  `${USAGE_NEAR} * CAST(${field("ceiling", "[0-9]+")} AS FLOAT64))`;
+
+const since = (interval: string) =>
+  `timestamp >= TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL ${interval})`;
+
 // The labels come as JSON, because BigQuery replaces characters in the names of
-// columns.
-const sqlFor = (table: string) =>
+// columns. The first line of each router shows whether it was already running.
+export const routerSql = (table: string): string =>
   `SELECT UNIX_MILLIS(timestamp), TO_JSON_STRING(labels), textPayload ` +
-  `FROM \`${table}\` WHERE timestamp >= ` +
-  `TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL ${ROUTER_USAGE_HOURS} HOUR) ` +
+  `FROM \`${table}\` WHERE ${since(`${USAGE_HISTORY_DAYS} DAY`)} ` +
   `AND REGEXP_CONTAINS(textPayload, ` +
   `'memory-router-(usage|client-settings)') ` +
+  `QUALIFY ${since(`${ROUTER_USAGE_HOURS} HOUR`)} ` +
+  `OR NOT COALESCE(${QUIET}, FALSE) ` +
+  `OR ROW_NUMBER() OVER (PARTITION BY TO_JSON_STRING(labels) ` +
+  `ORDER BY timestamp) = 1 ` +
   `ORDER BY timestamp`;
-
-/** The rows of `table`: none while Cloud Logging has not made it yet. */
-async function rowsOf(
-  table: string,
-  env: (key: string) => string | undefined,
-): Promise<string[][]> {
-  try {
-    return await bigQuery(table.split(".")[0], sqlFor(table), env);
-  } catch (error) {
-    if (error instanceof BigQueryError && error.status === 404) return [];
-    throw error;
-  }
-}
 
 /** The host that wrote a line, from the line's labels as JSON. */
 function hostOf(labels: string): string {
@@ -204,6 +253,27 @@ function textIn(event: Record<string, unknown>, field: string): string {
   if (typeof value !== "string") throw new Error(`a report without ${field}`);
   return value;
 }
+
+/** The blocks in a line on settings, or undefined from a router that says none. */
+function blocksIn(event: Record<string, unknown>): Blocks | undefined {
+  const { blocks_held: held, blocks_until: until } = event;
+  if (held === undefined && until === undefined) return undefined;
+  const count = (value: unknown): value is number =>
+    Number.isSafeInteger(value) && Number(value) >= 0;
+  if (!count(held) || !Array.isArray(until) || !until.every(count)) {
+    throw new Error("blocks without their number or their ends");
+  }
+  return { held, ends: until.map((end) => end * 1000) };
+}
+
+/**
+ * The blocks that still hold at `at`. A router lists the ends of the first
+ * blocks alone, so once all of these are past, `held` can be too high.
+ */
+export const blocksAt = ({ held, ends }: Blocks, at: number): Blocks => {
+  const left = ends.filter((end) => end > at);
+  return { held: held - (ends.length - left.length), ends: left };
+};
 
 /**
  * Adds a further part of an hour to the parts before it. The ceiling is that
@@ -239,7 +309,8 @@ function joined(key: string, one: Usage, other: Usage): Usage {
 
 /** What one router's lines read so far say. */
 interface Lines
-  extends Pick<Router, "ceilingsPassed" | "settings" | "started"> {
+  extends
+    Pick<Router, "ceilingsPassed" | "settings" | "settingsRead" | "started"> {
   hours: Map<number, RouterHour>;
 }
 
@@ -267,17 +338,34 @@ export function readUsage(rows: readonly string[][]): RouterUsage {
       const host = hostOf(labels);
       const event = eventOf(text);
       const router: Lines = routers.get(host) ??
-        { hours: new Map(), ceilingsPassed: [] };
+        { hours: new Map(), ceilingsPassed: [], settingsRead: [] };
+      // A line that is stored twice counts once. Parts of an hour may come in
+      // one moment, and two hourly lines that say the same are one.
+      const hourly = event.event === "memory-router-usage-hour";
+      const line = JSON.stringify([host, hourly ? "" : at, event]);
+      if (seen.has(line)) continue;
       if (event.event === "memory-router-client-settings") {
         const result = textIn(event, "verdict");
+        const blocks = blocksIn(event);
+        const inForce = event.in_force === true;
         // The first line of a router that starts says one of these. So may the
         // first line in days of a router that is idle.
         if (
-          !routers.has(host) && (result === "applied" || result === "missing")
+          !routers.has(host) &&
+          (result === "applied" || (result === "missing" && !inForce))
         ) {
           router.started = written;
         }
         router.settings = saying(router.settings, result, written);
+        router.settingsRead.push({
+          result,
+          file: typeof event.sha256 === "string" ? event.sha256 : "",
+          written,
+          inForce,
+          connections: { ...event.connections ?? {} },
+          blocks,
+        });
+        seen.add(line);
         routers.set(host, router);
         continue;
       }
@@ -287,6 +375,7 @@ export function readUsage(rows: readonly string[][]): RouterUsage {
       const key = usageKey(textIn(event, "scope"), resource);
       if (event.event === "memory-router-usage-ceiling") {
         router.ceilingsPassed.push({ hour, written, resource });
+        seen.add(line);
         routers.set(host, router);
         continue;
       }
@@ -300,9 +389,6 @@ export function readUsage(rows: readonly string[][]): RouterUsage {
         ceiling: typeof event.ceiling === "number" ? event.ceiling : undefined,
       };
       const covered = numberIn(event, "covered_secs");
-      // A line that is stored twice counts once.
-      const line = `${host} ${JSON.stringify(event)}`;
-      if (seen.has(line)) continue;
       seen.add(line);
       const report: RouterHour = router.hours.get(hour) ??
         { hour, written, covered: 0, usage: new Map() };
@@ -353,16 +439,27 @@ export function readUsage(rows: readonly string[][]): RouterUsage {
   };
 }
 
-/** Reads the reports in every one of `tables`. */
+const joinedUsage = (parts: readonly RouterUsage[]): RouterUsage => ({
+  deployments: parts.flatMap((usage) => usage.deployments),
+  damaged: parts.flatMap((usage) => usage.damaged),
+});
+
+/** Reads the reports in every one of `tables`, as they stand at `now`. */
 export async function fetchUsage(
   tables: readonly string[],
   env: (key: string) => string | undefined,
+  now: number,
 ): Promise<AllUsage> {
-  const rows = await Promise.all(tables.map((table) => rowsOf(table, env)));
-  const read = rows.map(readUsage);
+  const rows = await Promise.all(
+    tables.map((table) => tableRows(table, routerSql(table), env)),
+  );
+  const start = now - ROUTER_USAGE_HOURS * HOUR_MS;
+  const read = rows.map((lines) =>
+    readUsage(lines.filter(([written]) => Number(written) >= start))
+  );
   return {
-    deployments: read.flatMap((usage) => usage.deployments),
-    damaged: read.flatMap((usage) => usage.damaged),
+    ...joinedUsage(read),
+    history: joinedUsage(rows.map(readUsage)),
     silent: tables.filter((_, index) =>
       read[index].deployments.every(({ routers }) =>
         routers.every(({ hours }) => hours.length === 0)
@@ -381,7 +478,10 @@ export interface Totals {
   bytesFromClients: number;
   requests: number;
 
-  /** A client of two routers counts at each. */
+  /**
+   * The most clients that used any one resource. One that only signed in, or
+   * only kept a space open, counts. A client of two routers counts at each.
+   */
   clients: number;
 
   /** What one client received: the highest of the routers' numbers. */
@@ -417,8 +517,8 @@ function together(hour: number, reports: readonly RouterHour[]): Totals {
     requests: sum(all("everything", "requests", "max")),
     clients: sum(reports.map(({ usage }) =>
       highest(
-        ["bytes-to-client", "bytes-from-client", "requests"].map((resource) =>
-          usage.get(usageKey("principal", resource))?.scopes ?? 0
+        [...usage].map(([key, { scopes }]) =>
+          key.startsWith(usageKey("principal", "")) ? scopes : 0
         ),
       )
     )),
@@ -504,36 +604,267 @@ const SCOPES: Record<string, { one: string; several: string }> = {
 
 const EVERYTHING = "all clients together";
 
+/** What the pages call the resources whose own name does not say it. */
+export const RESOURCES: Record<string, string> = {
+  "bytes-to-client": "data sent to clients",
+  "bytes-from-client": "data received from clients",
+  "sign-ins-failed": "failed sign-ins",
+  "connections-past-limit": "connections",
+};
+
+export const resourceName = (resource: string): string =>
+  RESOURCES[resource] ?? resource.replaceAll("-", " ");
+
+/** A finding in one hour. */
+export interface HourFinding extends Pick<Finding, "kind" | "what"> {
+  hour: number;
+
+  /** When the last line that says so was written. */
+  written: number;
+
+  /** What tells this finding from the others of its kind and hour. */
+  about: string;
+
+  /** The same finding in several hours, without its number. */
+  always: string;
+
+  /** Its number in this hour. */
+  number?: string;
+}
+
+/** The finding that everything together passed the limit on `resource`. */
+const everythingPassed = (resource: string) => {
+  const what = `${EVERYTHING} passed the limit on ${resourceName(resource)}`;
+  return {
+    kind: "past" as const,
+    what,
+    about: usageKey("everything", resource),
+    always: what,
+  };
+};
+
 /** What `report` says is past a limit, near one, or not counted. */
-function findingsIn(report: RouterHour): Pick<Finding, "kind" | "what">[] {
-  const found: Pick<Finding, "kind" | "what">[] = [];
+function findingsIn(
+  report: RouterHour,
+): Omit<HourFinding, "hour" | "written">[] {
+  const found: Omit<HourFinding, "hour" | "written">[] = [];
   let uncounted = false;
   for (const [key, usage] of report.usage) {
     const [scope, resource] = key.split(" ");
     const names = SCOPES[scope];
+    const limit = `the limit on ${resourceName(resource)}`;
+    const share = usage.ceiling ? usage.max / usage.ceiling : 0;
+    const who = names ? `the busiest ${names.one}` : EVERYTHING;
     uncounted ||= usage.uncounted > 0;
     if (resource === "connections-past-limit" && usage.scopes > 0) {
-      const what = `${usage.scopes} past the limit on connections`;
-      found.push({ kind: "past", what });
+      const number = `${usage.scopes} ${usage.scopes === 1 ? "key" : "keys"}`;
+      found.push({
+        kind: "past",
+        what: `${number} passed ${limit}`,
+        about: key,
+        always: `some keys passed ${limit}`,
+        number,
+      });
+    } else if (usage.past > 0 && names) {
+      const number = `${usage.past} ${
+        usage.past === 1 ? names.one : names.several
+      }`;
+      found.push({
+        kind: "past",
+        what: `${number} passed ${limit}`,
+        about: key,
+        always: `some ${names.several} passed ${limit}`,
+        number,
+      });
     } else if (usage.past > 0) {
-      const who = names
-        ? `${usage.past} ${usage.past === 1 ? names.one : names.several}`
-        : EVERYTHING;
-      const what = `${who} passed the ceiling on ${resource}`;
-      found.push({ kind: "past", what });
-    } else if (
-      usage.ceiling && usage.max >= ROUTER_USAGE_NEAR * usage.ceiling
-    ) {
-      const share = Math.floor(100 * usage.max / usage.ceiling);
-      const who = names ? `the busiest ${names.one}` : EVERYTHING;
-      const what = `${who} at ${share}% of the ceiling on ${resource}`;
-      found.push({ kind: "near", what });
+      found.push(everythingPassed(resource));
+    } else if (share > 1) {
+      // A router compares each part of an hour with the limit by itself.
+      const number = `${Math.floor(100 * share)}%`;
+      const parts =
+        "which did not act because the router counted the hour in parts";
+      found.push({
+        kind: "past",
+        what: `${who} used ${number} of ${limit}, ${parts}`,
+        about: `${key} in parts`,
+        always: `${who} used more than ${limit}, ${parts},`,
+        number,
+      });
+    } else if (share >= USAGE_NEAR) {
+      const number = `${Math.floor(100 * share)}%`;
+      found.push({
+        kind: "near",
+        what: `${who} used ${number} of ${limit}`,
+        about: key,
+        always: `${who} ${names ? "was" : "were"} near ${limit}`,
+        number,
+      });
     }
   }
   if (uncounted) {
-    found.push({ kind: "fault", what: "some use was not counted" });
+    const what = "some use was not counted";
+    found.push({ kind: "fault", what, about: "", always: what });
   }
   return found;
+}
+
+/**
+ * What the lines of `router` say of each hour, oldest first: its reports, and
+ * the line it writes at once when everything together passes a limit.
+ */
+export function hourFindings({ hours, ceilingsPassed }: Router): HourFinding[] {
+  const found = new Map<string, HourFinding>();
+  const add = (one: HourFinding) => {
+    const key = `${one.hour} ${one.kind} ${one.about}`;
+    const written = Math.max(one.written, found.get(key)?.written ?? 0);
+    found.set(key, { ...one, written });
+  };
+  for (const report of hours) {
+    const { hour, written } = report;
+    for (const finding of findingsIn(report)) add({ ...finding, hour, written });
+  }
+  for (const { hour, written, resource } of ceilingsPassed) {
+    add({ ...everythingPassed(resource), hour, written });
+  }
+  return [...found.values()].sort((a, b) => a.hour - b.hour);
+}
+
+/** When `router` last wrote a line. */
+export const lastLine = (
+  { hours, ceilingsPassed, settingsRead }: Router,
+): number =>
+  maxOf([
+    0,
+    ...[hours, ceilingsPassed, settingsRead].map((lines) =>
+      lines.at(-1)?.written ?? 0
+    ),
+  ]);
+
+/** Whether the last line of `router` is the report of a router that stops. */
+function stopped(router: Router): boolean {
+  const report = router.hours.at(-1);
+  return report !== undefined && cutShort(report) &&
+    report.written === lastLine(router);
+}
+
+/**
+ * Whether `router` has been silent for two hours, and another router of its
+ * deployment took its place. The other one starts first, so its start may be up
+ * to an hour before the last line of `router`.
+ */
+function replaced(
+  router: Router,
+  { routers }: Deployment,
+  now: number,
+): boolean {
+  const last = lastLine(router);
+  const from = Math.max(last - HOUR_MS, router.started ?? 0);
+  return now - last > COUNTS_MS &&
+    routers.some(({ started }) => (started ?? 0) > from);
+}
+
+/** The settings that one router holds. */
+export interface Held {
+  router: string;
+
+  /** The digest of the file it last read. */
+  file: string;
+
+  /** Its blocks, or nothing when its lines do not say. */
+  blocks?: Blocks;
+}
+
+/** The routers of one deployment, by whether they still run. */
+export interface DeploymentHeld {
+  deployment: string;
+  held: Held[];
+
+  /**
+   * The routers that were silent and seem replaced, and when each last wrote.
+   * One that runs but serves nobody looks the same. They are listed for as long
+   * as a router's word on its settings counts.
+   */
+  silent: { router: string; last: number }[];
+}
+
+/**
+ * What each router that runs at `now` last said of its settings, by deployment.
+ * `usage` holds lines for as long as they are kept, because a router writes one
+ * only when its settings change.
+ */
+export const settingsHeld = (
+  usage: RouterUsage,
+  now: number,
+): DeploymentHeld[] =>
+  usage.deployments.map((deployment) => {
+    const held: Held[] = [];
+    const silent: DeploymentHeld["silent"] = [];
+    for (const router of deployment.routers) {
+      if (stopped(router)) continue;
+      const last = lastLine(router);
+      if (replaced(router, deployment, now)) {
+        if (now - last <= SETTINGS_COUNT_MS) {
+          silent.push({ router: router.name, last });
+        }
+        continue;
+      }
+      const read = router.settingsRead.at(-1);
+      held.push({
+        router: router.name,
+        file: read?.file ?? "",
+        blocks: read?.blocks && blocksAt(read.blocks, now),
+      });
+    }
+    return { deployment: deployment.name, held, silent };
+  });
+
+/** Whether a router wrote an hourly report within two hours of `now`. */
+export const reportedLately = (usage: RouterUsage, now: number): boolean =>
+  usage.deployments.some(({ routers }) =>
+    routers.some(({ hours }) =>
+      hours.some(({ written }) => now - written <= COUNTS_MS)
+    )
+  );
+
+/** How much of one hourly limit was used. */
+export interface LimitUse {
+  deployment: string;
+
+  /** Who used the most: one of the clients, or all of them together. */
+  who: string;
+  resource: string;
+  used: number;
+  ceiling: number;
+  hour: number;
+}
+
+/**
+ * The use of each limit in the last hour that a router of each deployment
+ * reported within two hours of `now`: that of the router that used the most.
+ */
+export function limitsNow(usage: RouterUsage, now: number): LimitUse[] {
+  const uses = new Map<string, LimitUse>();
+  for (const { name, routers } of usage.deployments) {
+    for (const { hours } of routers) {
+      const last = hours.at(-1);
+      if (last === undefined || now - last.written > COUNTS_MS) continue;
+      for (const [key, { max, ceiling }] of last.usage) {
+        if (!ceiling) continue;
+        const [scope, resource] = key.split(" ");
+        const before = uses.get(`${name} ${key}`);
+        if (before && before.used / before.ceiling >= max / ceiling) continue;
+        uses.set(`${name} ${key}`, {
+          deployment: name,
+          who: SCOPES[scope] ? `the busiest ${SCOPES[scope].one}` : EVERYTHING,
+          resource,
+          used: max,
+          ceiling,
+          hour: last.hour,
+        });
+      }
+    }
+  }
+  return [...uses.values()];
 }
 
 /**
@@ -568,7 +899,7 @@ function settingsFault(
  * incomplete. A line counts for two hours after it was written, but for what
  * `settingsFault` says of a settings file.
  */
-export function findings(usage: AllUsage, now: number): Finding[] {
+export function findings(usage: RecentUsage, now: number): Finding[] {
   const counts = (written: number) => now - written <= COUNTS_MS;
   const found = new Map<string, Finding>();
   const add = (finding: Finding) => {
@@ -579,17 +910,8 @@ export function findings(usage: AllUsage, now: number): Finding[] {
     deployment.routers.map((router) => ({ deployment, router }))
   );
   for (const { deployment, router } of members) {
-    for (const { hour, written, resource } of router.ceilingsPassed) {
-      const what = `${EVERYTHING} passed the ceiling on ${resource}`;
-      if (counts(written)) {
-        add({ kind: "past", what, router: router.name, hour });
-      }
-    }
-    const recent = router.hours.filter(({ written }) => counts(written));
-    for (const report of recent) {
-      for (const finding of findingsIn(report)) {
-        add({ ...finding, router: router.name, hour: report.hour });
-      }
+    for (const { kind, what, hour, written } of hourFindings(router)) {
+      if (counts(written)) add({ kind, what, router: router.name, hour });
     }
     const what = settingsFault(router, deployment, now);
     if (what !== undefined) add({ kind: "fault", what, router: router.name });

@@ -5,6 +5,7 @@ import {
   type DeviceIdentity,
   didFromDigest,
   lookupSettled,
+  refusalMessage,
   spaceDigest,
 } from "@commonfabric/lib-shell/row";
 import {
@@ -16,14 +17,16 @@ import {
   invitationKey,
   invitationParameters,
   inviteArguments,
+  type Outcome,
   type ResultValue,
   type ReviewedVerb,
   type RowEdit,
+  type SaveResult,
   spaceArguments,
   spaceVerbs,
 } from "@commonfabric/client/protocol";
 
-import { pagedRows } from "../../../client/src/driver/mod.ts";
+import { pagedRows, refusedView } from "../../../client/src/driver/mod.ts";
 import { action, element } from "./controls.ts";
 import type { PersonalDirectory } from "./directory.ts";
 import { invitationClaims } from "./join-link.ts";
@@ -62,7 +65,8 @@ export async function previewInvitation(
     route,
     invitationParameters(Uint8Array.fromHex(id), secret),
   );
-  if (first.kind !== "first") throw new Error("Invitation unavailable");
+  if (first.kind === "refusal") throw refusedView(first);
+  if (first.kind !== "first") throw new Error("Missing invitation preview");
   const ids = new FrameReader(first.identifiers, "payload");
   if (ids.u32() !== first.subId) throw new Error("Wrong preview");
   const instance = ids.bytes(32).toHex();
@@ -128,10 +132,55 @@ export async function previewInvitation(
 }
 
 /** Refuses to update the display until the server acknowledges the change. */
-export function committed(outcome: EventOutcome) {
-  if (outcome.kind !== "committed") {
-    throw new Error("Space action " + outcome.kind);
+export function committed(outcome: EventOutcome | Outcome) {
+  if (outcome.kind === "committed") return;
+  if ("reason" in outcome) throw new Error(refusalMessage(outcome.reason));
+  if (outcome.kind === "undisclosed") {
+    throw new Error(
+      "The server did not disclose whether the action took effect.",
+    );
   }
+  if (outcome.kind === "fault") {
+    throw new Error("Something went wrong on this server.");
+  }
+  throw new Error(
+    refusalMessage({
+      class: outcome.kind === "busy"
+        ? "unavailable"
+        : outcome.kind === "plan-changed"
+        ? "guard"
+        : "not-found",
+    }),
+  );
+}
+
+/** Requires a successful installation before changing the displayed pattern. */
+export function installed(result: SaveResult) {
+  switch (result.kind) {
+    case "accepted":
+      return committed(result.outcome);
+    case "fault":
+      throw new Error("Something went wrong on this server.");
+    case "rejected":
+      throw new Error("The pattern could not be compiled.");
+    case "mismatch":
+      throw new Error(
+        "The compiled pattern differs from the expected version.",
+      );
+    case "refused":
+      throw new Error("The server declined this pattern update.");
+    case "busy":
+      throw new Error(refusalMessage({ class: "unavailable" }));
+  }
+}
+
+/** Reports the creation reply, which has no further detail for a refusal. */
+export function creationError(kind: "busy" | "refused") {
+  return new Error(
+    kind === "busy"
+      ? refusalMessage({ class: "unavailable" })
+      : "The server declined to create this space.",
+  );
 }
 
 /** Reads every page in view order for a membership review. */

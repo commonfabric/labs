@@ -148,7 +148,7 @@ impl Client {
             .await
     }
 
-    /// Reviews the terms for grant, revoke, delete, invite or recover. The host
+    /// Reviews the terms for grant, revoke, delete or invite. The host
     /// must show the supplied terms and return true only for the person's
     /// explicit confirmation. For [`Surface::Native`] the control must be
     /// outside every pattern's web view. The host supplies the disclosures
@@ -255,7 +255,12 @@ impl Client {
     ) -> Result<LabeledOutcome> {
         let address = &t.address;
         let reserved = t.description.lineage.0 == *b"commonfabric-space-instance-v001";
-        let reviewed = reviewed_verb(t.export.id).filter(|_| reserved);
+        let reviewed =
+            if reserved && !self.signed_acts && t.export.id == SpaceVerbId::Recover as u32 {
+                Some(SpaceVerbId::Recover)
+            } else {
+                reviewed_verb(t.export.id).filter(|_| reserved)
+            };
         if gesture != Gesture::AsNeeded(None) && reviewed.is_none() {
             return Err(usage("Expected a reviewed space verb").into());
         }
@@ -319,6 +324,7 @@ impl Client {
         }
         let bytes = ClientMessage::Event(event).encode_scoped(self.branch)?;
         let first = Box::pin(self.submit_once(
+            outage,
             id,
             &t.address,
             &t.export.name,
@@ -399,7 +405,7 @@ impl Client {
         if !space_instance::SPACE_VERBS.contains(&(t.export.name.as_str(), verb)) {
             return Err("Inconsistent reviewed verb".into());
         }
-        let (_, terms) = review_terms(verb, arguments)?;
+        let (shown, terms) = review_terms(verb, arguments)?;
         if self.branch.is_some() {
             return Err(usage("Reviewed space actions require the main space").into());
         }
@@ -408,17 +414,37 @@ impl Client {
             .space_key(&space_id)?
             .ok_or("Missing space public key")?;
         use commonfabric_core_protocol::interaction::{
-            Action, Authority, Body, Event, Invocation, Signed, Target,
+            ACT_LIFETIME_MS, Act, Action, Authority, Body, Event, Invocation, Signed, SignedAct,
+            Target,
         };
-        let expires = now().saturating_add(
-            binding
-                .welcome
-                .as_ref()
-                .ok_or("Missing signing limits")?
-                .render_validity_ms,
-        );
-        let terms = json!({"expires_at_ms":expires,"principal":self.principal.as_str(),"target":t.address.to_string(),"verb":t.export.name,"requirements":t.export.requirements,"arguments":terms});
-        if !confirm(&terms)? || now() > expires {
+        // The person has the render interval to decide. The act can then
+        // wait in a queue until its own deadline (SPACE-25).
+        let created_at_ms = now();
+        let validity = binding
+            .welcome
+            .as_ref()
+            .ok_or("Missing signing limits")?
+            .render_validity_ms;
+        let deadline = created_at_ms
+            .checked_add(ACT_LIFETIME_MS)
+            .ok_or("Invalid action time")?;
+        let confirm_by_ms = created_at_ms + validity.min(ACT_LIFETIME_MS);
+        let expires_at_ms = if self.signed_acts {
+            deadline
+        } else {
+            confirm_by_ms
+        };
+        let terms = json!({
+            "created_at_ms": created_at_ms,
+            "confirm_by_ms": confirm_by_ms,
+            "expires_at_ms": expires_at_ms,
+            "principal": self.principal.as_str(),
+            "target": t.address.to_string(),
+            "verb": t.export.name,
+            "requirements": t.export.requirements,
+            "arguments": terms,
+        });
+        if !confirm(&terms)? || now() > confirm_by_ms {
             return Err(Failure(json!({"status":"refused","class":"evidence"})).into());
         }
         let request_id = self.request_id()?;
@@ -429,7 +455,7 @@ impl Client {
             body: Body::Invoke(Invocation {
                 branch: None,
                 client_event_id: id.to_vec(),
-                created_at_ms: now(),
+                created_at_ms,
                 event_seq: request_id.into(),
                 action: Action::Event(Box::new(Event {
                     target: Target {
@@ -439,7 +465,19 @@ impl Client {
                     },
                     plan_hash: t.description.plan_hash.0,
                     arguments: arguments.to_vec(),
-                    authority: Authority::Space(surface as u8),
+                    authority: if self.signed_acts {
+                        Authority::Space(Box::new(SignedAct {
+                            act: Act {
+                                space: space_id,
+                                verb: verb as u32,
+                                terms: shown,
+                            },
+                            surface: surface as u8,
+                            until_ms: expires_at_ms,
+                        }))
+                    } else {
+                        Authority::SpaceConfirmation(surface as u8)
+                    },
                     session_scope_values: vec![],
                     dependencies: vec![],
                     after_burst_id: None,
@@ -463,7 +501,7 @@ impl Client {
 
 /// Derives the display and signature from the same canonical argument bytes.
 /// Numeric aliases from a generic call receive the same review as named fields.
-fn review_terms(verb: SpaceVerbId, bytes: &[u8]) -> Result<(Id, Json)> {
+fn review_terms(verb: SpaceVerbId, bytes: &[u8]) -> Result<(Vec<u8>, Json)> {
     use commonfabric_core_protocol::{outcome::Value, space::read_arguments};
     use space_instance::Subject;
     if verb == SpaceVerbId::Recover {
@@ -472,7 +510,7 @@ fn review_terms(verb: SpaceVerbId, bytes: &[u8]) -> Result<(Id, Json)> {
             return Err("Missing position".into());
         };
         return Ok((
-            content_hash(bytes),
+            bytes.to_vec(),
             json!({"position":u64::from_le_bytes(position.as_slice().try_into()?)}),
         ));
     }
@@ -500,20 +538,22 @@ fn review_terms(verb: SpaceVerbId, bytes: &[u8]) -> Result<(Id, Json)> {
         }),
         _ => return Err("Unexpected reviewed action".into()),
     };
-    Ok((action.args_digest(), terms))
+    Ok((action.arguments(), terms))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use commonfabric_core_protocol::{
-        admin::{Invite, PrincipalId, Role, Subject},
-        outcome::Value,
-        space::arguments,
-    };
+    use commonfabric_core_protocol::admin::{Invite, PrincipalId, Role, Subject};
 
     #[test]
     fn reviewed_terms_match_the_signed_arguments_for_each_space_verb() {
+        use commonfabric_core_protocol::{outcome::Value, space::arguments};
+        let record = arguments(&[(1, Value::Bytes(42u64.to_le_bytes().to_vec()))].into()).unwrap();
+        assert_eq!(
+            review_terms(SpaceVerbId::Recover, &record).unwrap(),
+            (record, json!({"position":42}))
+        );
         let member = PrincipalId([2; 32]);
         let subject = Subject::Principal(member);
         let did = MlDsa65Did::from_digest(member.0).to_string();
@@ -548,13 +588,8 @@ mod tests {
             let record = invitation_arguments(verb).unwrap_or_else(|| verb.arguments());
             assert_eq!(
                 review_terms(verb.id(), &record).unwrap(),
-                (verb.args_digest(), expected)
+                (verb.arguments(), expected)
             );
         }
-        let record = arguments(&[(1, Value::Bytes(42u64.to_le_bytes().to_vec()))].into()).unwrap();
-        assert_eq!(
-            review_terms(SpaceVerbId::Recover, &record).unwrap(),
-            (content_hash(&record), json!({"position":42}))
-        );
     }
 }

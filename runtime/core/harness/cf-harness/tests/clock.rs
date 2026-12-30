@@ -38,7 +38,7 @@ fn steps() -> Loaded {
         "checks": { "requirements": ["HTEST-1"] },
         "profile": { "base": "base", "merge": { "providers": [{
             "name": "bakery",
-            "source": { "tool_endpoint": { "connect": { "loopback": "127.0.0.1:0" },
+            "source": { "tool_endpoint": { "recipient":"deployment", "connect": { "loopback": "127.0.0.1:0" },
                                            "secret": { "value": "placed-by-the-kit" } } },
             "trust": "mediator", "required": true, "tools": ["list_flavors"] }] } },
         "fixtures": { "endpoints": [{ "name": "bakery", "secret": "the-kits-endpoint-secret",
