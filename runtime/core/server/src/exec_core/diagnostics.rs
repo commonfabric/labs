@@ -56,6 +56,11 @@ pub(super) fn refusal(error: &(dyn Error + 'static)) -> protocol::Refusal {
     }
 }
 
+/// Whether the reader is told the limit that ended the evaluation.
+pub(super) fn names_limit(error: &(dyn Error + 'static)) -> bool {
+    matches!(refusal(error), protocol::Refusal::Limit { .. })
+}
+
 impl fmt::Display for Failure {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{} refused ({:?})", self.step, self.variant)
@@ -151,10 +156,11 @@ pub(crate) fn left_out(instance: &[u8; 32], limit: usize) {
 }
 
 /// Reports a wish for another type than the one on offer (VIEW-79). The page
-/// shows only a gap. The line has the input's number and not the wished name,
-/// because not everyone who reads the log may read the pattern's source.
-pub(super) fn misfit(plan: PlanHash, input: InputId) {
-    eprintln!("{}", misfit_line(plan, input));
+/// shows only a gap. The line has the numbers of the input and of a field whose
+/// required integrity nothing checks, and not their names, because not everyone
+/// who reads the log may read the pattern's source.
+pub(super) fn misfit(plan: PlanHash, input: InputId, unchecked: Option<u32>) {
+    eprintln!("{}", misfit_line(plan, input, unchecked));
 }
 
 /// Reports a field that an instance does not give as its reader asks for it. The
@@ -194,12 +200,12 @@ fn ungiven_line(reader: PlanHash, provider: PlanHash, member: Member) -> String 
     format!("Export unavailable plan={provider} reader={reader} {kind}={id} reason=shape")
 }
 
-fn misfit_line(plan: PlanHash, input: InputId) -> String {
+fn misfit_line(plan: PlanHash, input: InputId, unchecked: Option<u32>) -> String {
     let hash = crate::auth::hex(&plan.0[..6]);
-    format!(
-        "Wish unavailable plan={hash} input={} reason=shape",
-        input.0
-    )
+    let reason = unchecked.map_or("reason=shape".into(), |field| {
+        format!("field={field} reason=integrity")
+    });
+    format!("Wish unavailable plan={hash} input={} {reason}", input.0)
 }
 
 #[cfg(test)]
@@ -254,11 +260,16 @@ mod tests {
             value: 65_536,
         };
         assert_eq!(refusal(&limited(true)), named);
+        assert!(names_limit(&limited(true)) && !names_limit(&limited(false)));
         assert_eq!(refusal(&limited(false)), protocol::Refusal::Refused);
         assert_eq!(refusal(&failure), protocol::Refusal::Refused);
         assert_eq!(
-            misfit_line(PlanHash([0xab; 32]), InputId(3)),
+            misfit_line(PlanHash([0xab; 32]), InputId(3), None),
             "Wish unavailable plan=abababababab input=3 reason=shape"
+        );
+        assert_eq!(
+            misfit_line(PlanHash([0xab; 32]), InputId(3), Some(7)),
+            "Wish unavailable plan=abababababab input=3 field=7 reason=integrity"
         );
         assert_eq!(
             ungiven_line(PlanHash([0xab; 32]), PlanHash([0xcd; 32]), field(4)),

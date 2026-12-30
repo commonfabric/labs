@@ -42,6 +42,9 @@ fn binary() -> &'static Path {
 }
 
 fn build_server() -> PathBuf {
+    if let Some(bin) = std::env::var_os("CF_TEST_BIN_DIR") {
+        return PathBuf::from(bin).join("commonfabric-row-server");
+    }
     let dir = Path::new(env!("CARGO_BIN_EXE_cf")).parent().unwrap();
     let mut build = Command::new(env!("CARGO"));
     build.args([
@@ -118,7 +121,7 @@ impl Server {
         fs::write(root.join("spaces/follow.json"), policy.to_string()).unwrap();
         let creation = json!({
             "creators": { did(1): 5 },
-            "sender_role": true, "invitation_lifetime_ms": 120000, "invitation_by_secret": true
+            "invitation_lifetime_ms": 120000
         });
         fs::write(root.join("creation.json"), creation.to_string()).unwrap();
         let config = json!({
@@ -539,7 +542,7 @@ fn a_button_that_waits_for_the_server_is_a_notice_on_check_and_save() {
     let space = created["address"].as_str().unwrap();
     let source = r#"import {handler,pattern,UI,type PatternState,type Default} from '@commonfabric/pattern-language';
 type State={items:Default<{name:string}[],[]>};
-const add=handler<void,State>((_,s)=>{s.items.push({name:"Ada"});});
+const add=handler<void,State>((_,s,ctx)=>{if(ctx.random()<0.5)s.items.push({name:"Ada"});});
 export const App=pattern((s:PatternState<State>)=>({[UI]:<button onClick={add(s)}>Add</button>}));"#;
     fs::write(s.dir.path().join("names.tsx"), source).unwrap();
     for command in ["check", "save"] {
@@ -1200,6 +1203,16 @@ fn signed_directory_lifecycle() {
     let hash = saved["plan_hash"].as_str().unwrap();
     let lineage = saved["lineage"].as_str().unwrap();
     let source = s.ok(&["source", space, hash]);
+    s.ok(&["grant", space, &did(2), "reader", "--confirm-stdin"]);
+    let refused = |plan: &str| {
+        let mut reply = s.run(2, &["source", space, plan], 3);
+        assert_eq!(reply["status"], "refused");
+        assert_eq!(reply["plan_hash"].take(), plan);
+        reply
+    };
+    let unused = refused(hash);
+    assert_eq!(unused, refused(&"00".repeat(32)));
+    s.ok(&["revoke", space, &did(2), "--confirm-stdin"]);
     assert_eq!(source["lock"], saved["lock"]);
     assert_eq!(source["modules"].as_object().unwrap().len(), 3);
     for file in ["main.tsx", "api.ts", "language.ts"] {
@@ -1345,10 +1358,22 @@ fn signed_directory_lifecycle() {
     s.run(2, &["resolve", space], 11);
     s.ok(&["grant", space, &did(2), "reader", "--confirm-stdin"]);
     s.run(2, &["read", &view], 0);
-    s.run(2, &["source", space, hash], 3);
-    s.run(2, &["call", &verb, &args], 4);
+    let read = s.run(2, &["source", space, hash], 0);
+    assert_eq!(read["modules"], source["modules"]);
+    assert_eq!(read["lock"], saved["lock"]);
+    assert_eq!(read["revision"], 1);
+    assert_eq!(read["debug"], source["debug"]);
+    assert!(
+        !hex::decode(read["debug"].as_str().unwrap())
+            .unwrap()
+            .is_empty()
+    );
+    let call = s.run(2, &["call", &verb, &args], 30);
+    assert_eq!(call["class"], "role");
+    assert_eq!(scalar(&s.run(2, &["read", &view], 0)), &json!(0.0));
     s.ok(&["revoke", space, &did(2), "--confirm-stdin"]);
     s.run(2, &["resolve", space], 11);
+    assert_eq!(refused(hash), unused);
     let invite = s.ok(&[
         "invite",
         space,
@@ -1463,12 +1488,7 @@ fn signed_directory_lifecycle() {
     s.ok(&["discard", space, &number]);
     let second = s.ok(&["branch", space, &instance["position"].to_string()]);
     s.ok(&["merge", space, &second["branch"].to_string()]);
-    s.ok(&[
-        "recover",
-        space,
-        &instance["position"].to_string(),
-        "--confirm-stdin",
-    ]);
+    s.ok(&["recover", space, &instance["position"].to_string()]);
     fs::write(
         dir.join("main.tsx"),
         format!("{MAIN}\n// Additional documentation.\n"),
@@ -1485,6 +1505,12 @@ fn signed_directory_lifecycle() {
     ]);
     assert_eq!(edited["revision"], 2);
     assert_eq!(edited["plan_hash"], hash);
+    for (setting, listed) in [("never-relax", json!(true)), ("allow", Value::Null)] {
+        let reply = s.ok(&["runtime-updates", space, lineage, setting]);
+        assert_eq!(reply["status"], "committed", "{reply}");
+        let lineages = s.ok(&["lineages", space]);
+        assert_eq!(self::field(&lineages, "10"), listed);
+    }
     s.ok(&["remove", space, app]);
     s.ok(&["forget", space, lineage]);
     fs::write(
@@ -1769,76 +1795,6 @@ fn t_follow_2_4_16_and_t_life_14_signed_publication_needs_an_active_follow() {
     ]);
     assert_eq!(s.ok(&["wake-followers", &source, lineage])["woken"], 0);
     inspect_upgrade(s, space, &source, 0);
-}
-
-/// RULING-PENDING(LABEL-97). Inspect a real server commit after restart
-/// with authenticated root facts supplied by the test host.
-fn check_trust(s: &Server, space: &str, old: &Value, new: &Value) {
-    use commonfabric_core_store::{binding::Store, space::follow::succession::*};
-    let store = Store::open(s.database(space)).unwrap();
-    let decode = |v: &Value| -> [u8; 32] {
-        hex::decode(v.as_str().unwrap())
-            .unwrap()
-            .try_into()
-            .unwrap()
-    };
-    let owner = OwnerStatement {
-        issuer: SigningKey::from_seed(&[2; 32]).did().digest(),
-        space: space
-            .rsplit('/')
-            .next()
-            .unwrap()
-            .parse::<commonfabric_core_identity::MlDsa65Did>()
-            .unwrap()
-            .digest(),
-    };
-    let publisher = SigningKey::from_seed(&[1; 32]).did().digest();
-    let delegates = [publisher];
-    let mut root = PlanStatement {
-        lineage: decode(&old["lineage"]),
-        endorsement: Endorsement {
-            plan_hash: decode(&old["plan_hash"]),
-            issuer: owner.issuer,
-            succession_signers: &[],
-            revoked: false,
-        },
-    };
-    let matches = |root: &PlanStatement<'_>, authority, enabled| {
-        // RULING-PENDING(LABEL-97). Never infer opt-in from a signed map.
-        store
-            .matches_release_statement(
-                root,
-                authority,
-                decode(&new["lineage"]),
-                SuccessionSettings {
-                    successor_trust: enabled,
-                },
-            )
-            .unwrap()
-    };
-    assert!(!matches(&root, Some(owner), false));
-    assert!(!matches(&root, None, true));
-    assert!(!matches(
-        &root,
-        Some(OwnerStatement {
-            space: [0; 32],
-            ..owner
-        }),
-        true
-    ));
-    assert!(matches(&root, Some(owner), true));
-    root.endorsement.issuer = [55; 32];
-    assert!(!matches(&root, Some(owner), true));
-    root.endorsement.succession_signers = &delegates;
-    assert!(!matches(&root, None, false));
-    assert!(matches(&root, None, true));
-    root.endorsement.revoked = true;
-    assert!(!matches(&root, None, true));
-    root.lineage = decode(&new["lineage"]);
-    root.endorsement.plan_hash = decode(&new["plan_hash"]);
-    assert!(!matches(&root, None, false));
-    root.endorsement.revoked = false;
-    assert!(matches(&root, None, false));
 }
 
 fn inspect_upgrade(mut s: Server, space: &str, source: &str, index: usize) {
@@ -2146,7 +2102,6 @@ fn t_follow_5_7_8_15_hold_retraction_and_replacement() {
     );
     s._process.0.kill().unwrap();
     s._process.0.wait().unwrap();
-    check_trust(&s, space, &saved, &other);
     inspect_upgrade(s, space, &next, 1);
 }
 
@@ -2536,7 +2491,6 @@ fn t_follow_5_10_13_fresh_rows_and_schema_cutover_survive_restart() {
     }
     s._process.0.kill().unwrap();
     s._process.0.wait().unwrap();
-    check_trust(&s, space, &saved, &next);
     let host = s.origin.replace("ws://", "cf://");
     let s = Server::launch(s.dir, 9);
     for (i, app) in instances.iter().enumerate() {
@@ -3764,10 +3718,10 @@ fn a_follow_goes_on_through_a_pattern_update_and_ends_with_its_instance() {
     session.close();
 }
 
-/// A server allows one session 64 subscriptions by default.
+/// A server allows one session 256 subscriptions by default.
 #[test]
 fn a_session_follows_more_views_than_one_server_session_allows() {
-    const FOLLOWS: u64 = 100;
+    const FOLLOWS: u64 = 257;
     let s = Server::start();
     let (space, saved) = release_fixture(&s);
     let app = s.ok(&["instantiate", &space, saved["lineage"].as_str().unwrap()])["instance"]
@@ -3898,7 +3852,15 @@ fn a_reviewed_call_needs_the_flag_and_the_answer_to_its_own_question() {
         let asked = session.receive();
         assert_eq!(asked["id"], id, "{asked}");
         assert_eq!(asked["question"]["kind"], "review", "{asked}");
-        assert!(asked["question"]["terms"].is_object(), "{asked}");
+        let terms = &asked["question"]["terms"];
+        let created = terms["created_at_ms"].as_u64().unwrap();
+        let confirm = terms["confirm_by_ms"].as_u64().unwrap();
+        let expires = terms["expires_at_ms"].as_u64().unwrap();
+        assert!(created < confirm && confirm < expires, "{terms}");
+        assert_eq!(
+            expires - created,
+            commonfabric_core_protocol::interaction::ACT_LIFETIME_MS
+        );
         session.send(answer(&asked["question"]["challenge"]));
         session.receive()["reply"]["status"].clone()
     };

@@ -27,8 +27,8 @@ impl Frame {
         child: &Declaration,
         entry: &commonfabric_core_exec::runtime::Staged,
         endpoints: &BTreeMap<Id, PlanHash>,
-        labels: &LabelDictionary,
-        mut class: impl FnMut(&Datum) -> HostResult<u32>,
+        labels: &mut LabelDictionary,
+        mut class: impl FnMut(&commonfabric_core_kernel::FactoredLabel) -> HostResult<u32>,
     ) -> HostResult<Captured> {
         let Change::CreateInstance { target, instance } = &entry.change else {
             return Err("Expected creation".into());
@@ -88,7 +88,14 @@ impl Frame {
                 continue;
             }
             let input = child.contract_input(ExportFieldId(key.0))?;
-            let label = class(v)?;
+            // A stored input has one label for the whole value, including
+            // the choice and the handle of an optional endpoint.
+            let covering = v.joined_label(labels).map_err(|_| "Missing input label")?;
+            let label = class(
+                labels
+                    .resolve(&covering)
+                    .map_err(|_| "Missing input label")?,
+            )?;
             let ty = child.plan.inputs[&input].ty;
             let given = contract.inputs.get(&ExportFieldId(key.0));
             let present = |plan: &ExecutablePlan, ty: TypeId| match plan.types[ty.0 as usize] {

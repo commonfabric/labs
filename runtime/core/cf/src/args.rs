@@ -3,6 +3,7 @@
 use std::path::PathBuf;
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
+use clap_complete::Shell;
 use commonfabric_core_client::LockEdit;
 use serde_json::Value;
 
@@ -185,7 +186,7 @@ pub enum Delegation {
 pub struct AgentRequest {
     /// Request ID, as `cf agent ls` prints it
     pub id: String,
-    /// The queue's instance address, for a request the home does not list
+    /// The address of the space that made the request
     #[arg(long, value_hint = clap::ValueHint::Url)]
     pub queue: Option<String>,
 }
@@ -194,7 +195,7 @@ pub struct AgentRequest {
 pub enum Agent {
     /// List your agent requests
     Ls {
-        /// List your requests in this queue instance instead of the home's
+        /// List only your requests in this space
         #[arg(long, value_hint = clap::ValueHint::Url)]
         queue: Option<String>,
     },
@@ -210,6 +211,15 @@ pub enum Agent {
 pub enum Audience {
     Members,
     Everyone,
+}
+
+/// What a runtime update may do to a pattern.
+#[derive(Clone, Copy, PartialEq, ValueEnum)]
+pub enum RuntimeUpdates {
+    /// Withdraw an owner's statement. One in the pattern's source stays.
+    Allow,
+    /// It may not make a label, a writer list or a check less strict.
+    NeverRelax,
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -267,7 +277,7 @@ pub enum Home {
 pub struct Init {
     pub dir: PathBuf,
     /// A key file or creator DID. Repeat for multiple creators
-    #[arg(long)]
+    #[arg(long, value_hint = clap::ValueHint::AnyPath)]
     pub creator_key: Vec<String>,
     #[arg(long, default_value_t = 8)]
     pub creator_limit: usize,
@@ -433,6 +443,8 @@ pub enum Command {
         #[arg(long)]
         from_recovery_phrase: bool,
     },
+    /// Print a script that completes cf's commands, flags and fixed values
+    Completion { shell: Shell },
     /// Print the signing key’s DID, or retire its identity
     #[command(visible_alias = "id")]
     Identity {
@@ -585,6 +597,12 @@ pub enum Command {
     },
     /// Remove an instance
     Remove { space: String, instance: String },
+    /// State whether an update of the runtime may loosen a pattern
+    RuntimeUpdates {
+        space: String,
+        lineage: String,
+        setting: RuntimeUpdates,
+    },
     /// Forget a lineage with no remaining instances
     Forget { space: String, lineage: String },
     /// Read the lineage catalog
@@ -608,7 +626,7 @@ pub enum Command {
         #[arg(long)]
         sender: Option<String>,
     },
-    /// Review recovery at a history position
+    /// Restore the space at a history position
     Recover { space: String, position: u64 },
     /// Review deletion of the entire space
     Delete { space: String },

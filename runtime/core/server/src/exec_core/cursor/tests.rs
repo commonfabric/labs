@@ -615,22 +615,17 @@ fn foreign_rows_do_not_exhaust_the_window() {
 
 #[test]
 fn an_offline_execution_loads_the_complete_projection() {
-    assert!(direct(None::<()>, Some(()), false, false).is_none());
+    assert!(direct(None::<()>, Some(()), false).is_none());
 }
 
 #[test]
 fn an_event_without_a_session_has_no_direct_projection() {
-    assert!(direct(Some(()), None::<()>, false, false).is_none());
+    assert!(direct(Some(()), None::<()>, false).is_none());
 }
 
 #[test]
 fn a_branch_needs_the_branch_projection() {
-    assert!(direct(Some(()), Some(()), true, false).is_none());
-}
-
-#[test]
-fn a_queue_request_reads_the_selected_request_row() {
-    assert!(direct(Some(()), Some(()), false, true).is_none());
+    assert!(direct(Some(()), Some(()), true).is_none());
 }
 
 #[test]
@@ -655,7 +650,7 @@ fn one_inadmissible_class_requires_all_rows() {
 
 #[test]
 fn a_direct_local_verb_is_bounded() {
-    assert!(direct(Some(()), Some(()), false, false).is_some() && bounded(false, || true));
+    assert!(direct(Some(()), Some(()), false).is_some() && bounded(false, || true));
 }
 
 #[test]
@@ -793,6 +788,7 @@ fn commit(store: &mut Store, key: RelationKey, id: [u8; 32], row: Option<Row>) {
         evidence: None,
         admitted_at_ms: 0,
         random_seed: [0; 32],
+        provenance: None,
     };
     let mut write = |_: &QueuedEvent, _: &mut OverlayView<'_>| {
         let mut overlay = EventOverlay::new(EventOutcome::Accepted(vec![]));

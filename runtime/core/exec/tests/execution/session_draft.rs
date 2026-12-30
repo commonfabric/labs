@@ -10,7 +10,10 @@ use commonfabric_core_verify::verify_plan_with_imports;
 
 const SESSION_LIST: &str = include_str!("../../../../shell/test/session-list.fixture.tsx");
 
-fn mount_draft(source: &str, prepare: impl FnOnce(&mut ExecutablePlan)) -> (BrowserCore, u32) {
+pub(super) fn mount_draft(
+    source: &str,
+    prepare: impl FnOnce(&mut ExecutablePlan),
+) -> (BrowserCore, u32) {
     let (first, _) = draft(source, prepare);
     let mut core = BrowserCore::default();
     core.first(first).unwrap();
@@ -26,11 +29,19 @@ fn mount_draft(source: &str, prepare: impl FnOnce(&mut ExecutablePlan)) -> (Brow
     (core, instance)
 }
 
-fn draft(
+pub(super) fn draft(
     source: &str,
     prepare: impl FnOnce(&mut ExecutablePlan),
 ) -> (First, Box<commonfabric_core_compiler::CompiledPlan>) {
     let compiled = compile_pattern(source);
+    (page(&compiled, prepare), compiled)
+}
+
+/// Delivers the list view of a compiled pattern without any stored row.
+pub(super) fn page(
+    compiled: &commonfabric_core_compiler::CompiledPlan,
+    prepare: impl FnOnce(&mut ExecutablePlan),
+) -> First {
     let mut plan = decode_executable(&compiled.plan_bytes).unwrap();
     prepare(&mut plan);
     let lock = &compiled.updated_lock;
@@ -65,7 +76,7 @@ fn draft(
             }
         }
     }
-    (first, compiled)
+    first
 }
 
 fn submit_draft(source: &str) -> Result<Submission, Refusal> {
@@ -73,7 +84,7 @@ fn submit_draft(source: &str) -> Result<Submission, Refusal> {
     core.submit_with(typed(instance, "Milk"), 2., Ok)
 }
 
-fn typed(instance: u32, text: &str) -> Gesture {
+pub(super) fn typed(instance: u32, text: &str) -> Gesture {
     let value = Literal::String { value: text.into() };
     Gesture {
         event_type: "cf-input".into(),
@@ -842,6 +853,82 @@ fn a_run_with_stated_rows_reads_only_what_the_event_stated() {
     assert!(!may_name(&evaluator, &values.lists, &mut labels));
 }
 
+/// The server can return a list without a line that the tab added. The
+/// field the tab keeps cannot keep a reference to that line (CLIENT-54).
+#[test]
+fn a_kept_choice_loses_a_line_missing_from_the_answer() {
+    let source = r#"
+    import { type Default, handler, pattern, type PatternState, type PerSession, UI }
+        from "@commonfabric/pattern-language";
+    interface Line { text: string }
+    interface List {
+        saved: Default<string, "">;
+        lines: PerSession<Default<Line[], []>>;
+        chosen?: PerSession<Line>;
+    }
+    const write = handler<void, List>((_, s) => {
+        s.saved = "saved";
+        s.lines.push({ text: "Milk" });
+        s.chosen = s.lines.at(-1);
+    });
+    const keep = handler<void, List>((_, s) => { s.saved += s.chosen?.text ?? ""; });
+    export const ListView = pattern((s: PatternState<List>) => ({ [UI]: <div>
+        <button onClick={write(s)}>Write</button>
+        <button onClick={keep(s)}>Keep</button>
+    </div> }));
+    "#;
+    let (first, compiled) = draft(source, |_| {});
+    let plan = decode_executable(&compiled.plan_bytes).unwrap();
+    let chosen = first.policy.inputs.values().next().unwrap().clone();
+    let lines = plan
+        .relations
+        .iter()
+        .find(|(id, def)| def.scope == Scope::PerSession && **id != chosen.relation)
+        .unwrap()
+        .0;
+    for withheld in [true, false] {
+        let (mut core, instance) = mount_draft(source, |_| {});
+        let event = core.submit(click(instance), 2.).unwrap().event.unwrap();
+        let list = ListChange {
+            withheld: withheld.then(Label::default),
+            ..Default::default()
+        };
+        let result = SessionResult {
+            event: event.id.clone(),
+            plan: event.plan,
+            changes: TabChanges {
+                fields: Some(vec![]),
+                kept: vec![(chosen.clone(), Label::default())],
+                lists: Some(vec![(*lines, list)]),
+            },
+        };
+        let mut frame = settled(2, event.id, Outcome::Committed);
+        frame.deltas.push(ConfirmedDelta {
+            session: vec![result],
+            window: None,
+            subscription: 1,
+            space_position: 2,
+            user_position: None,
+            request_id: None,
+            policy: None,
+            edits: vec![],
+        });
+        core.frame(frame).unwrap();
+        core.tick(3.).unwrap();
+        let keep = Gesture {
+            binding: 1,
+            ..click(instance)
+        };
+        let sent = core.submit(keep, 4.).unwrap().event.unwrap().session_values;
+        assert_eq!(sent.lists[lines].len(), usize::from(withheld));
+        let names = sent
+            .fields
+            .values()
+            .any(|value| matches!(*value.value, Value::Reference(_)));
+        assert_eq!(names, withheld);
+    }
+}
+
 /// CLIENT-54: the page lacks the stored text that the button reads, so the value
 /// of the draft comes with the outcome. Text that the person typed after the
 /// press stays, whether they typed it before that outcome, or before the rows
@@ -909,7 +996,10 @@ fn text_typed_after_a_press_replaces_what_the_press_left_in_the_tab() {
         let result = SessionResult {
             event: event.id.clone(),
             plan: event.plan,
-            values: vec![(slot, left)],
+            changes: TabChanges {
+                fields: Some(vec![(slot, left)]),
+                ..Default::default()
+            },
         };
         let mut frame = settled(2, event.id, Outcome::Committed);
         frame.deltas.push(delta(vec![result]));
@@ -932,6 +1022,14 @@ fn text_typed_after_a_press_replaces_what_the_press_left_in_the_tab() {
             .unwrap();
             core.tick(8.).unwrap();
         }
+        // Reopening this view and reconnecting the whole tab must both
+        // keep the later edit, even if the earlier press has just settled.
+        assert!(core.resume_view(2).is_none());
+        let (id, fields) = core.resume_view(1).unwrap();
+        assert_eq!(id, 1);
+        assert_eq!(fields.len(), 1);
+        assert_eq!(fields.values().next().unwrap().value, text("Eggs").value);
+        assert_eq!(core.resume_session(), [(id, fields)]);
         let next = press(&mut core, instance, 9.);
         assert_eq!(sent(next), text("Eggs").value);
     }
@@ -1091,6 +1189,14 @@ fn a_saved_plan_with_an_unused_input_types_locally_only_when_the_input_has_a_pub
     }
 }
 
+/// Exercises the row and label checks without a limit from the wire format.
+fn delivery(told: Told) -> ListDelivery {
+    ListDelivery {
+        told,
+        bytes: |_| Some(0),
+    }
+}
+
 /// CLIENT-54: a later event carries the value without its label, so a value
 /// goes to the tab only if every read of its field adds the same clauses again.
 #[test]
@@ -1141,11 +1247,366 @@ fn a_session_value_is_returned_only_if_its_field_declares_its_label() {
             fuel_label: public.clone(),
             bound: None,
         };
-        let values = session_values(&plan, HANDLER, &world, &run, instance, 0, &labels);
+        let mut told = |told| {
+            tab_changes(
+                &plan,
+                HANDLER,
+                &world,
+                &run,
+                (instance, 0),
+                &mut labels,
+                delivery(told),
+            )
+        };
+        let values = told(Told::Nothing).and_then(|changes| changes.fields);
         assert_eq!(
             values.map(|values| values.len()),
             returned.then_some(1),
             "{label:?} in a field that declares {declared:?}"
         );
+        // Who may know the label learns that the tab keeps its own value.
+        let changes = told(Told::Rows).unwrap();
+        assert_eq!(changes.fields.unwrap().len(), usize::from(returned));
+        let [kept] = &changes.kept[..] else {
+            assert!(returned && changes.kept.is_empty());
+            continue;
+        };
+        let cause = labels.resolve(label).unwrap();
+        assert_eq!(kept.1.confidentiality, cause.confidentiality());
+        assert_eq!((kept.0.relation, kept.0.field), (REL, KEY));
     }
+}
+
+/// A selection supplies a complete record in `detail`. It keeps its fields
+/// when an event carrying just one value would wrap that value in a record.
+#[test]
+fn a_selection_delivers_all_four_fields_or_sends_nothing() {
+    let source = r#"
+import { handler, pattern, type PatternState, type Default, UI } from "@commonfabric/pattern-language";
+type State = { start: Default<number, 0> };
+type Range = { from: number; to: number; version: number; hasUnconfirmedBefore: boolean };
+const select = handler<{ detail: Range }, State>(({ detail }, s) => {
+  s.start = detail.from;
+});
+export const ListView = pattern((s: PatternState<State>) => ({
+  [UI]: <cf-code-editor oncf-selection-change={select(s)} />,
+}));"#;
+    let (mut core, instance) = mount_draft(source, |_| {});
+    let number = |n| Literal::Number {
+        value: Number::new(n),
+    };
+    let select = |omit: &str| Gesture {
+        event_type: "cf-selection-change".into(),
+        payload: [
+            ("from", number(2.)),
+            ("to", number(5.)),
+            ("version", number(8.)),
+            ("hasUnconfirmedBefore", Literal::Bool { value: true }),
+        ]
+        .into_iter()
+        .filter(|(name, _)| *name != omit)
+        .map(|(name, value)| (name.into(), GesturePayload::Literal(value)))
+        .collect(),
+        ..click(instance)
+    };
+    for field in SELECTION {
+        assert!(matches!(
+            core.submit(select(field), 2.),
+            Err(Refusal::Refused)
+        ));
+    }
+    let event = core.submit(select(""), 3.).unwrap().event.unwrap();
+    let Value::Record(fields) = &*event.arguments[&0].value else {
+        panic!("the selection is a record");
+    };
+    assert_eq!(fields.len(), 4);
+    assert_eq!(*fields[&0].value, Value::Number(Number::new(2.)));
+    assert_eq!(*fields[&1].value, Value::Bool(true));
+    assert_eq!(*fields[&2].value, Value::Number(Number::new(5.)));
+    assert_eq!(*fields[&3].value, Value::Number(Number::new(8.)));
+}
+
+/// CLIENT-143: who learns of a new row learns that the run came to its creation.
+/// The answer says neither which row that is nor where the run created it if the
+/// condition is private and the list does not say so.
+#[test]
+fn a_tab_learns_of_a_new_row_only_if_its_list_declares_what_decided_it() {
+    use commonfabric_core_exec::runtime::{Change, Run, Staged};
+    use commonfabric_core_kernel::TimedLabel;
+    use commonfabric_core_store::schema::projection::Place;
+    let mut plan = fixture();
+    plan.relations.get_mut(&REL).unwrap().scope = Scope::PerSession;
+    let mut labels = LabelDictionary::new();
+    let public = labels.public();
+    let mut private = |name: &str| {
+        let confidentiality = vec![vec![Atom::User(name.into())]];
+        let label = Label {
+            confidentiality,
+            ..Default::default()
+        };
+        labels.intern(label).unwrap()
+    };
+    let (ada, ben) = (private("Ada"), private("Ben"));
+    let instance = [9; 32];
+    let id = mint(
+        &SpaceIdentity::new(&[7; 32]),
+        &Cause::Created {
+            ingress: 1,
+            ordinal: 0,
+            site: SiteId([4; 32]),
+        },
+    );
+    let made = Creation {
+        site: SiteId([4; 32]),
+        ordinal: 0,
+        place: Some(Place::new([6; 32])),
+    };
+    let key = RowKey { relation: REL, id };
+    for (declared, label, told) in [
+        (&public, &public, true),
+        (&ada, &public, true),
+        (&ada, &ada, true),
+        (&public, &ada, false),
+        (&ben, &ada, false),
+    ] {
+        let mut world = world(&labels);
+        world.existence.insert(REL, declared.clone());
+        let staged = |change, label: &TimedLabel| Staged {
+            bound_verbs: Default::default(),
+            text: None,
+            change,
+            destination: Destination::Membership(REL),
+            site: InstructionSite {
+                function: FunctionId(0),
+                block_path: vec![],
+                instruction: 0,
+            },
+            label: label.clone(),
+        };
+        let row = |value| Row {
+            existence: public.clone(),
+            fields: [(KEY, Datum::new(Value::Int(value), public.clone()))].into(),
+        };
+        let mut run = Run {
+            branch_label: label.clone(),
+            result: Ok(Datum::new(Value::Undefined, public.clone())),
+            changes: vec![staged(Change::Create(key.clone(), row(3)), label)],
+            observations: Default::default(),
+            fuel_used: 0,
+            fuel_label: public.clone(),
+            bound: None,
+        };
+        run.observations.allocations.insert(id, made);
+        // A public change after it would say how many rows there are.
+        run.changes
+            .push(staged(Change::Remove(key.clone()), &public));
+        let owner = (instance, 0);
+        let changes = tab_changes(
+            &plan,
+            HANDLER,
+            &world,
+            &run,
+            owner,
+            &mut labels,
+            delivery(Told::Places),
+        )
+        .unwrap();
+        let [(REL, list)] = &changes.lists.unwrap()[..] else {
+            panic!("one list");
+        };
+        assert_eq!(list.withheld.is_none(), told, "{label:?} in {declared:?}");
+        if told {
+            let [ListStep::Put { place, fields, .. }, ListStep::Remove { .. }] = &list.steps[..]
+            else {
+                panic!("{:?}", list.steps);
+            };
+            assert_eq!((*place, fields.len()), (ListPlace::New(made), 1));
+        } else {
+            // Who may not know the condition does not learn of the change either.
+            let cause = labels.resolve(label).unwrap();
+            let withheld = list.withheld.as_ref().unwrap();
+            assert_eq!(withheld.confidentiality, cause.confidentiality());
+            assert_eq!((&list.label, &list.steps[..]), (&Label::default(), &[][..]));
+        }
+        // A session with limits does not learn on what the handler branched.
+        let limited = tab_changes(
+            &plan,
+            HANDLER,
+            &world,
+            &run,
+            owner,
+            &mut labels,
+            delivery(Told::Rows),
+        );
+        let step = limited.unwrap().lists.unwrap()[0].1.steps.first().cloned();
+        let without = Creation {
+            place: None,
+            ..made
+        };
+        assert!(
+            !told
+                || matches!(step, Some(ListStep::Put { place, .. })
+            if place == ListPlace::New(without))
+        );
+        // A page without the feature gets no list at all.
+        let older = tab_changes(
+            &plan,
+            HANDLER,
+            &world,
+            &run,
+            owner,
+            &mut labels,
+            delivery(Told::Nothing),
+        );
+        assert!(older.is_none_or(|changes| changes.lists.is_none()));
+    }
+}
+
+/// CLIENT-143: a value carries the label of what decided to set it, also if it
+/// is a constant. Two lists that one place in the handler fills count their rows
+/// together.
+#[test]
+fn a_private_condition_shows_neither_in_a_constant_nor_in_another_list() {
+    use commonfabric_core_exec::runtime::{Change, Run, Staged};
+    const OTHER: RelationId = RelationId(0x7777);
+    let mut plan = fixture();
+    plan.relations.get_mut(&REL).unwrap().scope = Scope::PerSession;
+    let other = plan.relations[&REL].clone();
+    plan.relations.insert(OTHER, other);
+    let effects = &mut plan.handlers.get_mut(&HANDLER).unwrap().effects;
+    effects.creates.insert(OTHER);
+    let mut labels = LabelDictionary::new();
+    let public = labels.public();
+    let ada = Label {
+        confidentiality: vec![vec![Atom::User("Ada".into())]],
+        ..Default::default()
+    };
+    let private = labels.intern(ada.clone()).unwrap();
+    let mut world = world(&labels);
+    world.existence.insert(OTHER, private.clone());
+    for field in plan.relations[&OTHER].fields.keys() {
+        world.field_labels.insert((OTHER, *field), public.clone());
+    }
+    let site = SiteId([4; 32]);
+    let key = |relation, ordinal| RowKey {
+        relation,
+        id: mint(
+            &SpaceIdentity::new(&[7; 32]),
+            &Cause::Created {
+                ingress: 1,
+                ordinal,
+                site,
+            },
+        ),
+    };
+    let staged = |relation, change, label: &commonfabric_core_kernel::TimedLabel| Staged {
+        bound_verbs: Default::default(),
+        text: None,
+        change,
+        destination: Destination::Membership(relation),
+        site: InstructionSite {
+            function: FunctionId(0),
+            block_path: vec![],
+            instruction: 0,
+        },
+        label: label.clone(),
+    };
+    let run = |changes| Run {
+        branch_label: private.clone(),
+        result: Ok(Datum::new(Value::Undefined, public.clone())),
+        changes,
+        observations: Default::default(),
+        fuel_used: 0,
+        fuel_label: public.clone(),
+        bound: None,
+    };
+    let mut told = |run: &Run| {
+        let owner = ([9; 32], 0);
+        let changes = tab_changes(
+            &plan,
+            HANDLER,
+            &world,
+            run,
+            owner,
+            &mut labels,
+            delivery(Told::Rows),
+        );
+        changes.unwrap().lists.unwrap()
+    };
+    let of = |lists: &ListChanges, id| lists.iter().find(|(of, _)| *of == id).unwrap().1.clone();
+
+    let constant = Datum::new(Value::Int(1), private.clone());
+    let set = Change::Set(key(REL, 0), KEY, constant);
+    let list = of(&told(&run(vec![staged(REL, set, &private)])), REL);
+    let withheld = vec![(KEY, ListValue::Withheld(ada.clone()))];
+    let [ListStep::Put { place, fields, .. }] = &list.steps[..] else {
+        panic!("{:?}", list.steps);
+    };
+    assert_eq!((*place, fields), (ListPlace::Kept, &withheld));
+
+    // The list that everybody may count gets a row only by a private condition.
+    // The other one declares it, but its ordinals would tell the number.
+    let row = Row {
+        existence: public.clone(),
+        fields: [(KEY, Datum::new(Value::Int(3), public.clone()))].into(),
+    };
+    let mut both = run(vec![
+        staged(REL, Change::Create(key(REL, 0), row.clone()), &private),
+        staged(OTHER, Change::Create(key(OTHER, 1), row), &private),
+    ]);
+    for (relation, ordinal) in [(REL, 0), (OTHER, 1)] {
+        let made = Creation {
+            site,
+            ordinal,
+            place: None,
+        };
+        let id = key(relation, ordinal).id;
+        both.observations.allocations.insert(id, made);
+    }
+    let lists = told(&both);
+    for id in [REL, OTHER] {
+        let list = of(&lists, id);
+        assert_eq!(list.withheld.as_ref(), Some(&ada), "{id:?}");
+        assert!(list.steps.is_empty() && list.label == Label::default());
+    }
+
+    // The encoder counts labels, row references and positions too. If it
+    // cannot give a size, the answer stays with the browser's own run.
+    for bytes in [
+        (|_: &ListChanges| Some(262_144)) as fn(&ListChanges) -> Option<usize>,
+        |_| Some(262_145),
+        |_| None,
+    ] {
+        let changes = tab_changes(
+            &plan,
+            HANDLER,
+            &world,
+            &both,
+            ([9; 32], 0),
+            &mut labels,
+            ListDelivery {
+                told: Told::Rows,
+                bytes,
+            },
+        );
+        assert_eq!(
+            changes.is_some_and(|c| c.lists.is_some()),
+            bytes(&lists) == Some(262_144)
+        );
+    }
+
+    // An answer above the limit states no lists, and the page keeps its own run.
+    let long = Value::Text("x".repeat(300_000).as_str().into());
+    let set = Change::Set(key(REL, 0), KEY, Datum::new(long, public.clone()));
+    let much = run(vec![staged(REL, set, &public)]);
+    let changes = tab_changes(
+        &plan,
+        HANDLER,
+        &world,
+        &much,
+        ([9; 32], 0),
+        &mut labels,
+        delivery(Told::Rows),
+    );
+    assert!(changes.is_none_or(|changes| changes.lists.is_none()));
 }

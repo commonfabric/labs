@@ -228,6 +228,7 @@ impl Snapshot<'_> {
             )?
             .pop()
         {
+            crate::binding::check_wanted()?;
             changed.extend(self.db().query(
                 "SELECT id FROM change_index WHERE relation = ? AND idx = ? AND part = 0
                  AND vis = ? AND key = ? AND position > ?",

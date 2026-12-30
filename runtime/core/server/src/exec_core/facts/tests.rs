@@ -132,6 +132,7 @@ fn a_stored_text_in_a_text_field_follows_from_the_row() {
 #[test]
 fn a_value_of_another_instance_does_not_follow_from_the_row_that_names_it() {
     let page = page_of("{s.items.map((item) => <p>{item.counter?.value ?? 0}</p>)}");
+    assert_eq!(page.finished, [Finished::Instances].into());
     let list = &page.views[&page.lists[0].view];
     assert_eq!(list.needs, [Need::Instances].into());
     assert!(!list.follows_from_rows());
@@ -154,13 +155,13 @@ fn a_control_belongs_to_the_step_that_its_handler_needs() {
         ),
         (
             "<button onClick={clear(s)}>Clear</button>",
-            Step::WholeList,
+            Step::Predicted,
             Shown::All,
             false,
         ),
         (
             "<button onClick={stamp(s)}>Stamp</button>",
-            Step::Time,
+            Step::Predicted,
             Shown::Unread,
             false,
         ),
@@ -172,13 +173,13 @@ fn a_control_belongs_to_the_step_that_its_handler_needs() {
         ),
         (
             r#"<button onClick={() => find({ title: "Milk" })}>Name</button>"#,
-            Step::Lookup,
+            Step::Predicted,
             Shown::Unread,
             false,
         ),
         (
             "{s.items.map(item => <button onClick={() => press({ item })}>Tick</button>)}",
-            Step::Rows,
+            Step::Predicted,
             Shown::All,
             false,
         ),

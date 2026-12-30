@@ -399,9 +399,22 @@ mod recorded_class_tests {
         log::RefusalReason,
         schema::{
             Role,
-            outcome::{ReasonClass, Unsupported},
+            outcome::{Detail, Limit, Reason, ReasonClass, Unsupported},
         },
     };
+
+    #[test]
+    fn a_daily_limit_keeps_its_value_in_the_log() {
+        let detail = Detail::Limit {
+            limit: Limit::DailyCalls,
+            value: 1000,
+        };
+        let outcome = EventOutcome::Refused(RefusalReason::Denied(Reason::detailed(detail)));
+        assert_eq!(
+            EventOutcome::decode(&outcome.encode().unwrap()).unwrap(),
+            outcome
+        );
+    }
 
     #[test]
     fn a_verdict_states_a_class_that_earlier_servers_read_and_reads_every_class() {

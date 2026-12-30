@@ -224,7 +224,7 @@ const forget = handler<
   },
 );
 
-const hide = handler<AdmitsSender<{ panel: Panel }>, Pick<LoomState, "hidden">>(
+const hide = handler<{ panel: Panel }, Pick<LoomState, "hidden">>(
   ({ panel }, state) => {
     if (!state.hidden.some((h) => h.panel === panel)) {
       state.hidden.push({ panel });
@@ -233,7 +233,7 @@ const hide = handler<AdmitsSender<{ panel: Panel }>, Pick<LoomState, "hidden">>(
 );
 
 const unhide = handler<
-  AdmitsSender<{ panel: Panel }>,
+  { panel: Panel },
   Pick<LoomState, "hidden">
 >(
   ({ panel }, state) => {

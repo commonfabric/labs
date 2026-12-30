@@ -91,10 +91,10 @@ impl Edits {
         plan: PlanHash,
         event: &EventMessage,
     ) -> Self {
-        let returned = ui.returned.take().map(|values| client::SessionResult {
+        let returned = ui.returned.take().map(|changes| client::SessionResult {
             event: event.client_event_id.clone(),
             plan,
-            values,
+            changes,
         });
         Self {
             mounted: mounted.as_ref().map(Arc::downgrade),
@@ -336,6 +336,7 @@ pub(super) fn receipt(
 ) -> EventOutcome {
     EventOutcome::Invocation {
         receipt: Box::new(call::Outcome {
+            not_kept: vec![],
             observation: None,
             event: Some(event.to_vec()),
             request: None,
@@ -477,7 +478,7 @@ impl Execution<'_> {
         let (Some(live), Input::Verb(peer, _, _, Origin::Live(_))) = (self.live, input) else {
             return Err(ReasonClass::Unsupported(Unsupported::Call));
         };
-        if paired || installed.branch.is_some() || self.request.is_some() {
+        if paired || installed.branch.is_some() {
             return Err(ReasonClass::Unsupported(Unsupported::Call));
         }
         live.application
@@ -867,10 +868,62 @@ impl Live {
         })
     }
 
+    /// Whether a page's event can write to a list that another instance owns, itself or
+    /// through an instance that it calls.
+    pub(in crate::directory) fn writes_elsewhere(
+        &self,
+        peer: &Peer,
+        event: &EventMessage,
+        instance: SpaceId,
+        installed: &InstancePlan,
+    ) -> bool {
+        let handler = HandlerId(event.handler);
+        let lent = |id, plan: &ExecutablePlan| {
+            let mut reader = self.reader.borrow_mut();
+            super::super::inputs::lent_lists(plan, || reader.read(|s| s.bindings(id)))
+        };
+        let writes = |plan: &ExecutablePlan| {
+            let handler = plan.handlers.get(&handler);
+            handler.is_some_and(|h| super::writes_lent(h, &lent(Id::from_bytes(instance), plan)))
+        };
+        if writes(&installed.plan) {
+            return true;
+        }
+        let mut sources = receivers(&installed.plan, handler).into_iter();
+        sources.any(|source| {
+            let named = self.named_instances(peer, event, instance, installed, source);
+            named.into_iter().flatten().any(|id| {
+                let sends = &installed.plan.handlers[&handler].effects.sends;
+                sends.iter().any(|target| {
+                    let commonfabric_core_ir::plan::EventTarget::Member { interface, verb } =
+                        target
+                    else {
+                        return false;
+                    };
+                    let expected = &installed.plan.interface.requires[interface].verbs[verb];
+                    let passed = self.member_owner(
+                        peer,
+                        &self.path_reader(peer, None),
+                        *id.as_bytes(),
+                        &expected.name,
+                    );
+                    let Some((owner, called)) = passed.ok().and_then(|passed| passed.owner) else {
+                        return false;
+                    };
+                    let lists = lent(Id::from_bytes(owner), &called.plan);
+                    called.plan.interface.verbs.values().any(|export| {
+                        export.name.accepts(&expected.name)
+                            && super::writes_lent(&called.plan.handlers[&export.handler], &lists)
+                    })
+                })
+            })
+        })
+    }
+
     /// Whether an event could not read other spaces at one state, and this
     /// server serves all of those spaces.
     pub(super) fn missed_local_sources(&self) -> bool {
-        let busy = self.application.busy_sources.borrow();
+        let busy = self.notes.busy_sources.borrow();
         let directory = self.application.directory.upgrade();
         !busy.is_empty()
             && directory.is_some_and(|directory| {
@@ -1273,7 +1326,7 @@ impl Live {
 
         // From here on the event passes the checks of a direct call.
         let handler = receiver.export.handler;
-        let required = verb_role(provider.plan.executable(), handler);
+        let required = verb_role(provider.plan.executable(), handler).unwrap_or(Role::Reader);
         let maker = delivery.maker();
         let session = maker.as_deref().filter(|_| call.limited);
         if call.limited && session.is_none() {
@@ -1330,9 +1383,8 @@ impl Live {
             principal: actor,
             role,
             delegated: session.is_some_and(|peer| peer.session.acts_for),
-            signer: &call.session_key,
         };
-        if let Err(class) = self.system_admits(&registry, row.plan, call.instance, verb.0, acting) {
+        if let Err(class) = self.system_admits(row.plan, verb.0, acting) {
             return Ok((self, Delivered::refused(class)));
         }
         let mut labels = LabelDictionary::new();
@@ -1355,26 +1407,6 @@ impl Live {
         {
             let refused = ReasonClass::Unsupported(Unsupported::Proposal);
             return Ok((self, Delivered::refused(refused)));
-        }
-        let mut request = None;
-        if registry.harness_target(call.instance).is_some() {
-            let fields = fields.iter().map(|(&id, value)| (id, value.clone()));
-            let arguments =
-                encode_resolved(&fields.collect()).map_err(|_| "Unencodable request arguments")?;
-            let opened = registry.open_request(
-                self.core.store(),
-                actor,
-                session
-                    .and_then(|peer| peer.verified.write_bound())
-                    .as_ref(),
-                call.instance,
-                verb.0,
-                &arguments,
-            )?;
-            match opened {
-                Ok(opened) => request = Some(opened),
-                Err(class) => return Ok((self, Delivered::refused(class))),
-            }
         }
         self = self.prepare_actor(actor, call.instance, &installed, settings)?;
         if reads_home(&installed.plan) {
@@ -1422,9 +1454,7 @@ impl Live {
         let mut seed = [0; 32];
         getrandom::fill(&mut seed)?;
         let queued = entry.queue(row.plan.0, vec![], None, time, seed);
-        let notice = request.as_ref().map(|request| *request.row.id.as_bytes());
-        let mut execution = self.execution();
-        execution.request = request;
+        let execution = self.execution();
         let prepared = execution.run(
             Input::Call(&Received {
                 session: caller,
@@ -1439,8 +1469,9 @@ impl Live {
             &queued,
             &registry,
         );
+        let over_day = execution.over_day.get();
         // A busy space or conflicting cuts need a fresh evaluation.
-        let busy = self.application.busy_sources.borrow().first().copied();
+        let busy = self.notes.busy_sources.borrow().first().copied();
         if let Some(space) = busy {
             let served = self.missed_local_sources();
             self.application.reserved()?.release(&entry);
@@ -1464,7 +1495,7 @@ impl Live {
                     self.generation,
                     &delivery.key,
                     Disposition::Refused {
-                        reason: call::Reason::new(class),
+                        reason: budget_reason(class, over_day),
                     },
                     false,
                 )),
@@ -1477,17 +1508,14 @@ impl Live {
         }
         effects.writer = call.provenance.clone();
         effects.creator_delegate = call.delegate;
-        let mut marked = effects.destination.as_ref().map(|(id, _)| *id);
-        if let Some(id) = notice {
-            marked = self.stage_notice(&queued, target, id, &mut overlay, &mut effects)?;
-        }
+        let others = effects.others().map(|(id, _)| *id).collect::<Vec<_>>();
         let person = (actor, maker.as_deref());
-        let mut issues =
-            self.stage_issues(&queued, person, call.instance, &installed, &mut overlay)?;
-        if let Some((target, plan)) = &effects.destination
-            && *target != call.instance
-        {
-            issues |= self.stage_issues(&queued, person, *target, plan, &mut overlay)?;
+        let mut issues = causes_rules(&overlay, &requests, &effects)
+            && self.stage_issues(&queued, person, call.instance, &installed, &mut overlay)?;
+        for (target, plan) in effects.others() {
+            if *target != call.instance {
+                issues |= self.stage_issues(&queued, person, *target, plan, &mut overlay)?;
+            }
         }
         issues |= self.stage_created_issues(&queued, person, &effects, &mut overlay)?;
         let report;
@@ -1498,13 +1526,11 @@ impl Live {
             settings,
             None,
         )?;
-        // The queue of an agent's harness reads the new request itself.
-        self.application.pending |=
-            !report.outbox.is_empty() || notice.is_some() && !report.changed.is_empty();
+        self.application.pending |= !report.outbox.is_empty();
         if !report.changed.is_empty() {
             self.publish_response(call.instance)?;
-            if let Some(marked) = marked {
-                self.publish_response(marked)?;
+            for other in others {
+                self.publish_response(other)?;
             }
         }
         if issues {
@@ -1530,14 +1556,9 @@ impl Live {
         self.application
             .receipts
             .deliver_to(self.core.store(), actor, target, &mut receipt)?;
-        // The label describes a result or a detail, so it goes only with one
-        // that this space shows the person, as for a direct call.
-        let shown = match &receipt.disposition {
-            Disposition::Committed { result, .. } => matches!(result, call::Shown::Value(_)),
-            Disposition::Refused { reason } => reason.detail().is_some(),
-            _ => false,
-        };
-        let observation = observation.filter(|_| shown);
+        // Even a refusal without detail can depend on a private row.
+        let observation =
+            observation.filter(|_| !matches!(receipt.disposition, Disposition::Undisclosed));
         Ok(match receipt.disposition {
             Disposition::Committed { .. } => Answer {
                 refusal: None,
@@ -1552,6 +1573,7 @@ impl Live {
             // so a changed plan does not say that it did not run.
             hidden => Answer {
                 unknown: hidden != Disposition::Fault,
+                observation,
                 ..Answer::unchanged(hidden)
             },
         })

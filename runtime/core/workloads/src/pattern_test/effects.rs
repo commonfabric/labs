@@ -5,9 +5,9 @@ use commonfabric_core_exec::{
     demand::Consumer,
     eval::EventOrigin,
     outbox::{
-        DerivedRequestKey, DerivedRequests, Failure, OutboxCheck, OutboxResponse, PayerConfig,
+        DerivedRequestKey, DerivedRequests, Failure, OutboxCheck, OutboxResponse, Recipient,
         SinkSpec,
-        derived::{Binding, Demand, DerivedFailure, Site},
+        derived::{Asking, Binding, Demand, DerivedFailure, Site},
         native::{self, Request, Slot, input},
     },
     requests::{Asked, Classes, Host},
@@ -75,8 +75,6 @@ pub(super) fn open(
                 .entry(sink_id)
                 .or_insert(SinkSpec {
                     sink_id,
-                    ceiling: vec![],
-                    response_confidentiality: vec![],
                     integrity: vec![IntegrityAtom::PolicyCertified {
                         policy_id: name,
                         enforcer: None,
@@ -85,7 +83,8 @@ pub(super) fn open(
                     idempotent: true,
                     max_retries: 0,
                     max_response_bytes: 262144,
-                    recipient: Default::default(),
+                    max_requests: u32::MAX,
+                    recipient: Recipient::Service,
                 })
                 .repeatable |= effect.repeatable;
         }
@@ -160,7 +159,7 @@ impl Host for Requests {
         &self,
         rule: RuleId,
         request: &Request,
-        labels: &LabelDictionary,
+        labels: &mut LabelDictionary,
     ) -> std::result::Result<DerivedRequestKey, &'static str> {
         let (site, sink) = &self.sites[&rule];
         let label = labels.resolve(&request.label).map_err(|_| "Denied")?;
@@ -185,12 +184,12 @@ impl Host for Requests {
         asked: Asked,
         _: &World,
         _: &LabelDictionary,
-    ) -> std::result::Result<(), &'static str> {
+    ) -> std::result::Result<(), std::borrow::Cow<'static, str>> {
         if self.closed.contains(&asked.rule) {
-            return Err("Budget");
+            return Err("Budget".into());
         }
         if let Some(&error) = self.refused.get(&asked.key) {
-            return Err(error);
+            return Err(error.into());
         }
         let mut requests = self.asked.borrow_mut();
         if let Some(request) = requests.get_mut(&asked.key) {
@@ -370,18 +369,25 @@ impl Runner<'_> {
         snap: &Snapshot,
         projected: &Requests,
     ) -> Result<Refused> {
-        let viewer = self.actors[self.session_principals[actor]]
-            .session
-            .principal;
+        let principal = |actor: usize| {
+            self.actors[self.session_principals[actor]]
+                .session
+                .principal
+        };
+        let asking = Asking {
+            person: principal(actor),
+            payer: commonfabric_core_exec::roles::Payer::Person(principal(cause.unwrap_or(actor))),
+        };
         let plan = self.instances[index].plan.verified();
-        let installer = self.effects.installer;
         let now = self.time as u64;
         let asked = projected.asked.take();
         let mut asked = Vec::from_iter(asked.iter().filter(|(_, request)| request.unsettled));
+        let reader = cause.is_some_and(|person| self.role(person) == Some(space::Role::Reader));
         // Replies are given in this order.
         let order = row_order(&snap.world);
         let place = |row: &Option<_>| row.map(|row| order.get(&row).copied());
-        // Rows with equal prompts share a request, which has the first one's place.
+        // Rows with equal prompts and keys share a request, which has the first
+        // one's place.
         // Requests outside a list have the order of their rules.
         asked.sort_by_cached_key(|(_, request)| {
             let first = request.owners.iter().map(place).min();
@@ -390,6 +396,12 @@ impl Runner<'_> {
         });
         let mut keys = vec![];
         for (key, request) in &asked {
+            // A reader can keep an existing request but starts none, so
+            // there is no new label to install.
+            if reader {
+                keys.push(**key);
+                continue;
+            }
             let mut classes = LabelStore::open(&self.store).map_err(debug)?;
             let class = match classes.find_class(&request.label) {
                 Some(class) => class,
@@ -410,7 +422,7 @@ impl Runner<'_> {
         for (&id, (site, sink_id)) in &projected.sites {
             let sent = Vec::from_iter(asked.iter().filter(|(_, r)| r.rule == id));
             let requests = self.effects.requests.entry((index, id));
-            if sent.is_empty() && matches!(requests, Entry::Vacant(_)) {
+            if (reader || sent.is_empty()) && matches!(requests, Entry::Vacant(_)) {
                 continue;
             }
             let requests = requests.or_insert_with(|| {
@@ -420,7 +432,6 @@ impl Runner<'_> {
                         sink_id: *sink_id,
                         parameters: vec![],
                         allow_demand: true,
-                        payer: PayerConfig::Installer(installer),
                         expires_at_ms: i64::MAX,
                         debounce_ms: 0,
                         max_requests: plan.rules[&id].budget.effects,
@@ -432,19 +443,23 @@ impl Runner<'_> {
             });
             let rows = sent.iter().map(|(key, _)| demand(key).row).collect();
             let released = requests.retain(consumer, &rows);
-            for (key, request) in sent {
+            for (key, request) in sent.into_iter().filter(|_| !reader) {
                 if request.absent {
                     // An earlier projection can have left it over the rate.
                     requests.release(demand(key));
                 } else {
-                    let (class, payload) = (key.label_class, request.payload.clone());
-                    requests.demand(demand(key), viewer, class, payload, now);
+                    let answer = (key.label_class, key.digest);
+                    let payload = request.payload.clone();
+                    requests.demand_answer(demand(key), asking, answer, payload, now);
                 }
             }
             if released {
                 self.effects
                     .fire(&mut self.store, self.time, plan.hash().0, (index, id), site)?;
             }
+        }
+        if reader {
+            return Ok(asked.into_iter().map(|(key, _)| (key, "Budget")).collect());
         }
         // The outbox orders the requests of one batch by their keys, so each
         // is a batch of its own.
@@ -459,7 +474,8 @@ impl Runner<'_> {
             let site = &projected.sites[&id].0;
             let requests = self.effects.requests.get_mut(&(index, id));
             let requests = requests.ok_or("missing request site")?;
-            requests.demand(demand(key), viewer, class, request.payload.clone(), now);
+            let payload = request.payload.clone();
+            requests.demand_answer(demand(key), asking, (class, key.digest), payload, now);
             self.effects
                 .fire(&mut self.store, self.time, plan.hash().0, (index, id), site)?;
             let requests = self.effects.requests.get_mut(&(index, id));
@@ -569,6 +585,7 @@ impl Runner<'_> {
                     evidence: None,
                     admitted_at_ms: self.time,
                     random_seed: id,
+                    provenance: None,
                 };
                 if req.binding.owning_row.is_some()
                     && rules::records_firing(&plan, RelationId(effect.0))
@@ -909,7 +926,7 @@ impl Runner<'_> {
                     &check,
                     queued,
                     action,
-                    &mut |_, _, _, _, _| Ok(None),
+                    &mut |_, _, _, _, _, _| Ok(None),
                 )
                 .map_err(debug)?
                 .filter(|r| r.accepted == 1)
@@ -929,7 +946,7 @@ impl Runner<'_> {
                     &check,
                     queued,
                     dialog::Command::Generate(&model, prompt),
-                    &mut |_, _, _, _, _| Ok(None),
+                    &mut |_, _, _, _, _, _| Ok(None),
                 )
                 .map_err(debug)?;
             }
@@ -988,7 +1005,7 @@ impl Runner<'_> {
                     &check,
                     queued,
                     dialog::Command::Action(dialog::Action::Dispatch(m.id)),
-                    &mut |store, event, tool, input, label| {
+                    &mut |store, event, tool, input, label, _approval| {
                         let bindings = Default::default();
                         let authority = Default::default();
                         let eval = Evaluator::new(
@@ -1213,7 +1230,7 @@ impl Runner<'_> {
                 },
                 queued,
                 dialog::Command::Generate(&model, prompt),
-                &mut |_, _, _, _, _| Ok(None),
+                &mut |_, _, _, _, _, _| Ok(None),
             )
             .map_err(debug)?;
         }

@@ -225,9 +225,13 @@ A native `input`, `textarea` or `select` supplies the event's `type` on its own
 `onInput` or `onChange`. A literal checkbox or radio input supplies `checked`.
 Other literal input types, inputs with no type, textareas and selects supply
 `value`. A dynamic input type guarantees only the event's `type`. Native
-`onPointerMove` supplies `x` and `y`. Other native events, including clicks and
-form submissions, supply no fields. A component supplies only the fields of its
-own declared gesture. The
+`onClick`, `onPointerDown`, `onPointerUp` and `onPointerMove` supply `fractionX`
+and `fractionY`, the place in the element. An activation with the keyboard has
+no place, so a handler takes them in optional fields. Other native events,
+including form submissions, supply no fields. `oncf-drop` of a `cf-drop-zone`
+supplies the dropped row as `sourceCell`, which only a field for a row takes,
+and the place in the zone. A component supplies only the fields of its own
+declared gesture. The
 [host's event contract](../../client/README.md#event-arguments) also applies to
 optional handler fields and named event interfaces. Requesting a rendered
 property, an echoed value or an undeclared field is a compile error.

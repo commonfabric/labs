@@ -195,7 +195,6 @@ fn input(ingress: u64) -> Input {
         ingress,
         now_ms: 100,
         plan_hash: executable_hash(&plan()).unwrap().0,
-        author: None,
     }
 }
 
@@ -213,6 +212,7 @@ fn event(ingress: u64) -> QueuedEvent {
         evidence: None,
         admitted_at_ms: 10,
         random_seed: [0; 32],
+        provenance: None,
     }
 }
 
@@ -371,27 +371,29 @@ fn an_undo_uses_the_version_that_owns_each_row() {
         for (ingress, version) in [(2, 0), (4, 1)] {
             let row = owned(version)[place].clone();
             submit_owned(&mut store, ingress, vec![edit(row.clone())]);
-            let undone = undo(&mut store, ingress, input(ingress + 1));
+            let report = undo(&mut store, ingress, input(ingress + 1)).unwrap();
             if version == 0 {
-                undone.unwrap();
                 assert_eq!(get(&store, row.id[0]).unwrap().fields, row.fields);
             } else {
-                // Without an author, the undo does not meet the later version.
-                let Err(Error::Floors(floors)) = undone else {
-                    panic!("{undone:?}")
-                };
-                assert_eq!(floors[0].location.id, row.id);
+                assert_eq!(
+                    report.skipped,
+                    [(location(row.id[0], Some(1)), SkipReason::Policy)]
+                );
             }
         }
-        // One event wrote rows of both versions.
-        let both = [owned(0), owned(1)].map(|rows| edit(rows[place].clone()));
+        // Both versions in one batch. Only the earlier one admits an unsigned value.
+        let both = [owned(0), owned(1)].map(|rows| {
+            let mut row = rows[place].clone();
+            row.fields.insert(1, Value::Int(3));
+            row
+        });
         submit_owned(&mut store, 6, both.to_vec());
-        let author = Input {
-            author: Some(|_| "owner".into()),
-            ..input(7)
-        };
-        let report = undo(&mut store, 5, author).unwrap();
-        assert_eq!(report.skipped, []);
+        let report = undo(&mut store, 6, input(7)).unwrap();
+        assert_eq!(report.restored, [location(both[0].id[0], Some(1))]);
+        assert_eq!(
+            report.skipped,
+            [(location(both[1].id[0], Some(1)), SkipReason::Policy)]
+        );
     }
 }
 
@@ -842,9 +844,94 @@ fn undo_row_lifetimes() {
     }
 }
 
+/// A table without rows takes another type for a field. The rows that it lost
+/// have the old one, so neither an undo nor a recovery brings them back.
+#[test]
+fn a_deleted_row_does_not_return_to_a_field_with_another_type() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut s = setup(&dir.path().join("test"));
+    let mut written = row(1, 1);
+    written.fields.insert(2, Value::Int(2));
+    submit(&mut s, 1, writes(vec![written], &[]));
+    submit(&mut s, 2, writes(vec![], &[1]));
+    let mut p = plan();
+    let fields = &mut p.relations.get_mut(&R.relation).unwrap().fields;
+    fields.get_mut(&FieldId(2)).unwrap().ty.ty = TypeId(1);
+    let mut row_type = BTreeMap::new();
+    row_type.extend(fields.iter().map(|(&id, field)| (id, field.ty.clone())));
+    p.types[2] = TypeDef::Row { fields: row_type };
+    s.install_plan(&p).unwrap();
+    for restored in [
+        undo(&mut s, 2, input(3)).map(|_| ()),
+        recover(&mut s, 1, input(4)).map(|_| ()),
+    ] {
+        assert!(
+            matches!(&restored, Err(Error::LayoutChanged(at)) if *at == location(1, None)),
+            "{restored:?}"
+        );
+    }
+    assert!(get(&s, 1).is_none());
+}
+
+/// The store keeps the default of an added column for the rows from before. It
+/// does not apply to a field that has another type now.
+#[test]
+fn a_recovery_ignores_the_default_of_a_field_with_another_type() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut s = setup(&dir.path().join("test"));
+    submit(&mut s, 1, writes(vec![row(1, 1)], &[]));
+    submit(&mut s, 2, writes(vec![], &[1]));
+    let mut p = plan();
+    p.constants.push(plan::Constant::Value {
+        ty: TypeId(0),
+        value: plan::Literal::Int { value: 42 },
+    });
+    for (ty, default) in [(TypeId(0), Some(plan::ConstantId(0))), (TypeId(1), None)] {
+        let fields = &mut p.relations.get_mut(&R.relation).unwrap().fields;
+        let mut added = fields[&FieldId(2)].clone();
+        added.ty.ty = ty;
+        added.ty.optional = false;
+        added.default = default;
+        fields.insert(FieldId(4), added);
+        s.install_plan(&p).unwrap();
+    }
+    recover(&mut s, 2, input(3)).unwrap();
+    let restored = undo(&mut s, 2, input(4));
+    assert!(
+        matches!(&restored, Err(Error::LayoutChanged(at)) if *at == location(1, None)),
+        "{restored:?}"
+    );
+}
+
 fn sender(mut overlay: EventOverlay, limits: SenderLimits) -> EventOverlay {
     overlay.sender_limits = Some(limits);
     overlay
+}
+
+#[test]
+fn personal_storage_counts_only_the_final_version_of_a_row() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = setup(&dir.path().join("test"));
+    assert!(submit(&mut store, 1, writes(vec![row(1, 1)], &[])).applied());
+    let charge = |writes: &[_], deletes: &[_]| {
+        store
+            .read(|snapshot| {
+                snapshot.personal_bytes(
+                    [(R, false)].into_iter(),
+                    ([0; 32], OWNER, 0),
+                    &OWNER.0,
+                    writes,
+                    deletes,
+                )
+            })
+            .unwrap()
+    };
+    let mut large = row(1, 2);
+    large.fields.insert(2, Value::Int(23));
+    let edits = [(R, large), (R, row(1, 3))];
+    assert!(charge(&edits[..1], &[]) > charge(&[], &[]));
+    assert_eq!(charge(&edits, &[]), charge(&[], &[]));
+    assert_eq!(charge(&edits, &[(R, [1; 32])]), 0);
 }
 
 #[test]
@@ -1019,6 +1106,255 @@ fn t_share_10_accepted_prefix_counts_once_and_replay_keeps_sender_origins() {
 }
 
 #[test]
+fn recovery_validates_the_declaration_even_when_it_keeps_the_original_evidence() {
+    for expression in [
+        IntegrityExpr::Any {
+            terms: vec![IntegrityExpr::None],
+        },
+        IntegrityExpr::Atom {
+            atom: PolicyAtom {
+                kind: atom_kind::AUTHORED_BY,
+                parameters: vec![],
+                guards: Default::default(),
+                evidence: Default::default(),
+            },
+        },
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::open(dir.path().join("history")).unwrap();
+        let mut chat = plan();
+        chat.policies.get_mut(&P.1).unwrap().integrity = expression;
+        store.install_plan(&chat).unwrap();
+        store
+            .set_member(Subject::Principal(OWNER), Some(Role::Owner))
+            .unwrap();
+        submit(&mut store, 1, writes(vec![row(1, 1)], &[]));
+        submit(&mut store, 2, writes(vec![row(1, 2)], &[]));
+        assert!(matches!(
+            recover(&mut store, 1, input(3)),
+            Err(Error::PolicyUnavailable(P))
+        ));
+        assert_eq!(get(&store, 1).unwrap().fields, row(1, 2).fields);
+    }
+}
+
+#[test]
+fn an_undo_cannot_make_an_authorship_or_representation_claim_for_a_field() {
+    for kind in [atom_kind::AUTHORED_BY, atom_kind::REPRESENTS_PRINCIPAL] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::open(dir.path().join("history")).unwrap();
+        let mut chat = plan();
+        let policy = chat.policies.get_mut(&P.1).unwrap();
+        let atom = PolicyAtom {
+            kind,
+            parameters: vec![AtomParameter::Context {
+                value: plan::ContextValue::Principal,
+            }],
+            guards: Default::default(),
+            evidence: Default::default(),
+        };
+        if kind == atom_kind::AUTHORED_BY {
+            policy.authorship = Some(atom);
+        } else {
+            policy.represented_principal = Some(atom);
+        }
+        store.install_plan(&chat).unwrap();
+        store
+            .set_member(Subject::Principal(OWNER), Some(Role::Owner))
+            .unwrap();
+        submit(&mut store, 1, writes(vec![row(1, 1)], &[]));
+        submit(&mut store, 2, writes(vec![row(1, 2)], &[]));
+        let report = undo(&mut store, 2, input(3)).unwrap();
+        assert_eq!(report.skipped, [(location(1, Some(1)), SkipReason::Policy)]);
+        assert_eq!(get(&store, 1).unwrap().fields, row(1, 2).fields);
+    }
+}
+
+#[test]
+fn a_skipped_undo_leaves_no_new_label_classes() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = setup(&dir.path().join("history"));
+    submit(&mut store, 1, writes(vec![row(1, 1), row(2, 1)], &[]));
+    submit(&mut store, 2, writes(vec![row(1, 2), row(2, 2)], &[]));
+    // Both unsigned values would need the same new confidentiality class.
+    declare(&mut store, declaration(&["Ada"], Some("Ben")));
+    let next = |s: &Store| LabelStore::open(s).unwrap().next_class(0).unwrap();
+    let first = next(&store);
+    let report = undo(&mut store, 2, input(3)).unwrap();
+    assert_eq!(report.skipped.len(), 2);
+    assert_eq!(next(&store), first);
+}
+
+#[test]
+fn recovery_preserves_authorship_without_acting_as_the_named_handler() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut s = Store::open(dir.path().join("chat")).unwrap();
+    let mut chat = plan();
+    let writer = PolicyId(2);
+    let mut writers = declaration(&[], None);
+    writers.authorized_writers = Some(plan::Confidentiality {
+        clauses: [plan::PolicyClause {
+            alternatives: [PolicyAtom {
+                kind: atom_kind::HANDLER,
+                parameters: vec![AtomParameter::Int { value: 1 }],
+                guards: Default::default(),
+                evidence: Default::default(),
+            }]
+            .into(),
+        }]
+        .into(),
+    });
+    chat.policies.insert(writer, writers);
+    let relation = chat.relations.get_mut(&R.relation).unwrap();
+    relation.policies.authorized_writers = Some(writer);
+    relation.fields.get_mut(&FieldId(1)).unwrap().write_ceiling = Some(writer);
+    chat.policies.get_mut(&P.1).unwrap().authorship = Some(PolicyAtom {
+        kind: atom_kind::AUTHORED_BY,
+        parameters: vec![AtomParameter::Context {
+            value: plan::ContextValue::Principal,
+        }],
+        guards: Default::default(),
+        evidence: Default::default(),
+    });
+    s.install_plan(&chat).unwrap();
+    s.set_member(Subject::Principal(OWNER), Some(Role::Owner))
+        .unwrap();
+    let claim = IntegrityAtom::AuthoredBy {
+        sender: "Ben".into(),
+        message_id: Some("original".into()),
+    };
+    let class = LabelStore::open(&s)
+        .unwrap()
+        .write(&mut s, |tx| {
+            tx.intern_class(Label {
+                integrity: vec![claim],
+                ..Default::default()
+            })
+        })
+        .unwrap();
+    let mut message = row(1, 1);
+    message.field_labels.insert(1, class);
+    message.labels.integrity = class;
+    submit(&mut s, 1, writes(vec![message.clone()], &[]));
+    submit(&mut s, 2, writes(vec![row(1, 2)], &[]));
+    let report = undo(&mut s, 2, input(3)).unwrap();
+    assert_eq!(report.skipped, [(location(1, Some(1)), SkipReason::Policy)]);
+    assert_eq!(get(&s, 1).unwrap().fields, row(1, 2).fields);
+    recover(&mut s, 1, input(4)).unwrap();
+    let restored = get(&s, 1).unwrap();
+    assert_eq!(restored.fields, message.fields);
+    assert_eq!(restored.field_labels, message.field_labels);
+    assert_eq!(restored.labels.integrity, class);
+}
+
+#[test]
+fn partial_undo_does_not_give_an_unsigned_field_the_live_rows_author() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut s = setup(&dir.path().join("history"));
+    let mut current = row(1, 2);
+    let class = LabelStore::open(&s)
+        .unwrap()
+        .write(&mut s, |tx| {
+            tx.intern_class(Label {
+                integrity: vec![IntegrityAtom::AuthoredBy {
+                    sender: "Ben".into(),
+                    message_id: None,
+                }],
+                ..Default::default()
+            })
+        })
+        .unwrap();
+    current.labels.derived = class;
+    submit(&mut s, 1, writes(vec![row(1, 1)], &[]));
+    submit(&mut s, 2, writes(vec![current], &[]));
+    let report = undo(&mut s, 2, input(3)).unwrap();
+    assert_eq!(report.restored, [location(1, Some(1))]);
+    let restored = get(&s, 1).unwrap();
+    assert_eq!(restored.labels.derived, class);
+    assert_eq!(restored.field_labels.get(&1), Some(&0));
+    assert_eq!(restored.fields[&1], Value::Int(1));
+}
+
+#[test]
+fn partial_undo_keeps_a_references_original_link() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut s = Store::open(dir.path().join("history")).unwrap();
+    let mut reference = plan();
+    reference.types[1] = TypeDef::Reference {
+        kind: plan::RefKind::RowRef {
+            row_type: TypeId(2),
+        },
+    };
+    s.install_plan(&reference).unwrap();
+    s.set_member(Subject::Principal(OWNER), Some(Role::Owner))
+        .unwrap();
+    let link = LabelStore::open(&s)
+        .unwrap()
+        .write(&mut s, |tx| {
+            tx.intern_class(Label {
+                confidentiality: vec![vec![Atom::User("Ben".into())]],
+                ..Default::default()
+            })
+        })
+        .unwrap();
+    let mut original = row(1, 1);
+    original.fields.insert(3, Value::Ref([2; 32]));
+    original.labels.link = link;
+    original.visibility.insert(Index::Inverse(3), link);
+    let mut live = row(1, 1);
+    live.fields.insert(3, Value::Ref([3; 32]));
+    live.visibility.insert(Index::Inverse(3), 0);
+    submit(&mut s, 1, writes(vec![original], &[]));
+    submit(&mut s, 2, writes(vec![live], &[]));
+    let report = undo(&mut s, 2, input(3)).unwrap();
+    assert_eq!(report.restored, [location(1, Some(3))]);
+    let restored = get(&s, 1).unwrap();
+    assert_eq!(restored.fields[&3], Value::Ref([2; 32]));
+    assert_eq!(restored.labels.link, 0);
+    assert_eq!(restored.reference_labels[&3].link, link);
+}
+
+#[test]
+fn undo_matches_the_current_person_against_the_original_author() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut s = setup(&dir.path().join("history"));
+    let mut policy = declaration(&[], Some("author"));
+    let IntegrityExpr::Atom { atom } = &mut policy.integrity else {
+        unreachable!()
+    };
+    atom.parameters = vec![AtomParameter::Context {
+        value: plan::ContextValue::Principal,
+    }];
+    declare(&mut s, policy);
+    let mut messages = vec![];
+    for (id, person) in [(1, OWNER), (2, WRITER)] {
+        let sender = commonfabric_core_identity::MlDsa65Did::from_digest(person.0).to_string();
+        let class = LabelStore::open(&s)
+            .unwrap()
+            .write(&mut s, |tx| {
+                tx.intern_class(Label {
+                    integrity: vec![IntegrityAtom::AuthoredBy {
+                        sender,
+                        message_id: None,
+                    }],
+                    ..Default::default()
+                })
+            })
+            .unwrap();
+        let mut message = row(id, 1);
+        message.field_labels.insert(1, class);
+        messages.push(message);
+    }
+    submit(&mut s, 1, writes(messages, &[]));
+    submit(&mut s, 2, writes(vec![row(1, 2), row(2, 2)], &[]));
+    let report = undo(&mut s, 2, input(3)).unwrap();
+    assert_eq!(report.restored, [location(1, Some(1))]);
+    assert_eq!(report.skipped, [(location(2, Some(1)), SkipReason::Policy)]);
+    assert_eq!(get(&s, 1).unwrap().fields[&1], Value::Int(1));
+    assert_eq!(get(&s, 2).unwrap().fields[&1], Value::Int(2));
+}
+
+#[test]
 fn fresh_labels_after_restart() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("test");
@@ -1058,14 +1394,19 @@ fn fresh_labels_after_restart() {
                 vec![Atom::User("old".into())]
             ]
         );
-        assert!(value.integrity().is_empty());
-        assert!(
-            labels
-                .class_shape(row.labels.integrity)
-                .unwrap()
-                .integrity()
-                .is_empty()
-        );
+        let recorded = labels.class_shape(old).unwrap().integrity();
+        assert_eq!(value.integrity(), recorded);
+        if ingress.is_some() {
+            assert_eq!(
+                labels
+                    .class_shape(row.labels.integrity)
+                    .unwrap()
+                    .integrity(),
+                recorded
+            );
+        } else {
+            assert_eq!(row.labels.integrity, 0);
+        }
     }
 }
 
@@ -1368,7 +1709,7 @@ fn a_branch_can_raise_writing_for_a_principal_to_direct_authorship() {
 }
 
 #[test]
-fn recovery_refuses_all_failing_fields() {
+fn undo_checks_the_live_floor_and_recovery_keeps_the_recorded_evidence() {
     let dir = tempfile::tempdir().unwrap();
     let mut s = setup(&dir.path().join("test"));
     let mut expired = row(3, 3);
@@ -1396,30 +1737,18 @@ fn recovery_refuses_all_failing_fields() {
     );
     submit(&mut s, 2, writes(vec![row(1, 99), row(5, 5)], &[2, 3, 4]));
     declare(&mut s, declaration(&[], Some("owner")));
-    let before = s.reader().unwrap().read(|s| s.scan_relation(R)).unwrap();
-    let Err(Error::RecoveryRefused(report)) = recover(&mut s, 1, input(3)) else {
-        panic!()
-    };
-    assert_eq!(
+    let report = undo(&mut s, 2, input(3)).unwrap();
+    assert!(
         report
-            .failures
-            .iter()
-            .map(|f| (f.location, f.policy))
-            .collect::<Vec<_>>(),
-        [1, 2].map(|id| (location(id, Some(1)), P))
+            .skipped
+            .contains(&(location(2, None), SkipReason::Policy))
     );
-    assert!(matches!(undo(&mut s, 2, input(3)), Err(Error::Floors(_))));
-    assert!(batch(&s, 3).is_none());
-    assert_eq!(
-        s.reader().unwrap().read(|s| s.scan_relation(R)).unwrap(),
-        before
-    );
-    let mut request = input(3);
-    request.author = Some(|id| {
-        assert_eq!(id, OWNER);
-        "owner".into()
-    });
-    let report = recover(&mut s, 1, request).unwrap();
+    assert_eq!(get(&s, 1).unwrap().fields[&1], Value::Int(1));
+    assert!(get(&s, 2).is_none());
+    submit(&mut s, 4, writes(vec![row(5, 5)], &[]));
+    let report = recover(&mut s, 1, input(5)).unwrap();
+    assert_eq!(get(&s, 1).unwrap().field_labels[&1], old);
+    assert!(get(&s, 2).unwrap().field_labels.is_empty());
     assert_eq!(report.restored, 3);
     assert_eq!(report.expired, [location(3, None)]);
     assert_eq!(report.removed, 1);
@@ -1593,6 +1922,8 @@ fn a_request_is_ready_from_its_binding_until_its_answer_is_settled() {
         ..
     } = effect();
     let ready = [(key, sink.try_into().unwrap())];
+    let pinned = binding::ParkedRead::open(queue.store().path()).unwrap();
+    assert!(queue.fenced().unwrap().is_empty());
     assert_eq!(queue.ready_sinks().unwrap(), ready);
     let answer = Egress {
         response: OutboxResponse::Ok(vec![22]),
@@ -1612,6 +1943,10 @@ fn a_request_is_ready_from_its_binding_until_its_answer_is_settled() {
     queue.settle(&request, answer.response).unwrap();
     assert!(queue.ready().unwrap().is_empty());
 
+    let original = Outbox::at(&pinned.snapshot(), key).unwrap().unwrap();
+    assert_eq!((original.request_id, original.sink_id), ready[0]);
+    assert_eq!(original.attempt, 0);
+    assert_eq!(request.attempt, 1);
     let ingress = queue.response(key).unwrap().unwrap().ingress;
     let stored = queue.response_for_ingress(ingress).unwrap().unwrap();
     assert_eq!(stored.request_id, key);
@@ -1925,9 +2260,11 @@ fn branch_step_replay_restores_the_signer_and_shared_argument() {
         drain(store, 1);
         let db = rusqlite::Connection::open(dir.path().join(name)).unwrap();
         let refs = || {
-            db.query_row("SELECT coalesce(sum(refs),0) FROM blobs", [], |r| {
-                r.get::<_, u64>(0)
-            })
+            db.query_row(
+                "SELECT coalesce(sum(refs % (1 << 60)),0) FROM blobs",
+                [],
+                |r| r.get::<_, u64>(0),
+            )
             .unwrap()
         };
         assert_eq!(refs(), 1);
@@ -2284,8 +2621,8 @@ fn rewind_keeps_each_batch_at_or_before_the_target_exactly_as_recorded() {
             .unwrap()
             .remove(&R)
             .unwrap();
-        // A recovery writes row 9 back as the owner's own write, which only
-        // its issuer may make (DATA-57). A host rewind writes it back as it was.
+        // Only the issuer may reinstate a statement (DATA-57). A host
+        // rewind reproduces the offline store at the chosen moment.
         assert!(matches!(
             recover(&mut s, kept, input(5)),
             Err(Error::WriteDenied(_))
@@ -2446,7 +2783,7 @@ fn the_text_of_an_error_names_places_by_number_only() {
         floor: 45,
         head: 46,
     };
-    let errors: [(Error, &[u32]); 19] = [
+    let errors: [(Error, &[u32]); 20] = [
         (binding::Error::WalBudgetExceeded.into(), &[]),
         (KernelFault::LabelIdsExhausted.into(), &[]),
         (Error::Unauthorized(PERSON), &[]),
@@ -2458,6 +2795,7 @@ fn the_text_of_an_error_names_places_by_number_only() {
         (Error::Undecoded(row.relation.lineage), &[]),
         (Error::WriteDenied(row), &[41]),
         (Error::WriteDenied(field), &[41, 42]),
+        (Error::LayoutChanged(row), &[41]),
         (Error::Undeclared(field), &[41, 42]),
         (Error::Floors(failures(row)), &[41]),
         (Error::Floors(vec![]), &[]),

@@ -1190,7 +1190,7 @@ async fn t_space_10_only_the_requested_space_is_disclosed() {
         .copied()
         .chain(core::following::VIEWS.iter().map(|v| v.1))
         .chain(core::following::VERBS.iter().map(|v| v.0))
-        .chain([core::requests::VIEW.1])
+        .chain([core::requests::VIEW.1, core::RUNTIME_UPDATE_STATEMENTS.1])
         .chain(core::requests::VERBS.iter().map(|v| v.0))
         .chain(core::SPACE_VERBS.iter().map(|(name, _)| *name))
         .filter(|name| {
@@ -1255,7 +1255,7 @@ async fn t_space_12_only_the_authenticated_signing_device_can_confirm_a_review()
         if kind == Kind::ActsFor {
             assert!(matches!(control, Control::Welcome { .. }));
             // Every surface requests the same challenge before the gesture.
-            for handler in [1, 2, 4, 5, 6] {
+            for handler in [1, 2, 4, 5] {
                 let verb = reviewed_verb(handler).unwrap();
                 let denied = exchange(&mut device, review(target.0, verb)).await;
                 assert!(matches!(
@@ -1353,16 +1353,12 @@ async fn reject_mismatched_evidence(surface: ReviewSurface) {
     let mut other = server.connect(2).await;
     let mut cases = vec![];
     let mut n = 10;
-    for handler in [1, 2, 4, 5, 6] {
+    for handler in [1, 2, 4, 5] {
         let verb = reviewed_verb(handler).unwrap();
         let args = match verb {
             SpaceVerbId::Grant => grant().arguments(),
             SpaceVerbId::Revoke => SpaceVerb::Revoke(person(2)).arguments(),
             SpaceVerbId::Delete => SpaceVerb::Delete(target.0).arguments(),
-            SpaceVerbId::Recover => commonfabric_core_abi::space::arguments(
-                &[(1, call::Value::Bytes(0u64.to_le_bytes().to_vec()))].into(),
-            )
-            .unwrap(),
             SpaceVerbId::Invite => commonfabric_core_abi::space::invitation_arguments(
                 SpaceVerb::Invite(core::Invite {
                     id: [8; 16],
@@ -1418,7 +1414,7 @@ async fn reject_mismatched_evidence(surface: ReviewSurface) {
         )
         .unwrap();
         let mut space = core::SpaceInstance::open(store, true).unwrap();
-        for handler in [1, 2, 4, 5, 6] {
+        for handler in [1, 2, 4, 5] {
             let verb = reviewed_verb(handler).unwrap();
             let expired = space
                 .reviews()

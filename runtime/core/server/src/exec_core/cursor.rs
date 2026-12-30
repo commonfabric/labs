@@ -84,6 +84,16 @@ impl Named {
         self.windows.keys().copied()
     }
 
+    /// The inputs whose values choose the rows in a window.
+    pub(crate) fn window_inputs(&self) -> impl Iterator<Item = InputId> + '_ {
+        self.windows.values().flat_map(|window| {
+            window.tests.iter().filter_map(|(_, bound)| match bound {
+                Bound::Input(input) => Some(*input),
+                _ => None,
+            })
+        })
+    }
+
     /// Each collection needs its own bounded order or a complete equality
     /// range. A second use removes its window in `view`. The reader binds
     /// scalars before resolving the viewer's equality keys.
@@ -183,21 +193,12 @@ impl Named {
     pub(crate) fn searching(&self) -> bool {
         self.search.is_some()
     }
-
-    pub(crate) fn indexed(&self) -> bool {
-        !self.windows.is_empty() || self.search.is_some() || self.posting_query.is_some()
-    }
 }
 
 /// The live space and the session of an event that reads the current rows. A
-/// branch and a queued request read rows that a handler's effects do not name.
-pub(crate) fn direct<L, P>(
-    live: Option<L>,
-    peer: Option<P>,
-    branch: bool,
-    queued: bool,
-) -> Option<(L, P)> {
-    live.zip(peer).filter(|_| !branch && !queued)
+/// branch reads rows that a handler's effects do not name.
+pub(crate) fn direct<L, P>(live: Option<L>, peer: Option<P>, branch: bool) -> Option<(L, P)> {
+    live.zip(peer).filter(|_| !branch)
 }
 
 /// A grant can supply a second clearance at the row check.
@@ -426,6 +427,7 @@ pub fn reads_call(plan: &ExecutablePlan, view: ViewId, rule: RuleId) -> bool {
 pub(super) struct BrowserInputs {
     pub provider: bool,
     pub predicted: BTreeSet<ViewId>,
+    pub handlers: BTreeSet<HandlerId>,
 }
 
 pub(super) fn inspect(
@@ -458,11 +460,15 @@ pub(super) fn inspect(
             if let TemplateNode::Element { events, .. }
             | TemplateNode::Component { events, .. }
             | TemplateNode::Guest { events, .. } = node
-                && events
-                    .values()
-                    .any(|event| matches!(event.prediction, Prediction::Predict { .. }))
             {
-                inputs.predicted.insert(template.view);
+                for event in events.values() {
+                    if matches!(event.prediction, Prediction::Predict { .. }) {
+                        inputs.predicted.insert(template.view);
+                        if let EventBindingTarget::Handler { handler } = event.target {
+                            inputs.handlers.insert(handler);
+                        }
+                    }
+                }
             }
             match node {
                 TemplateNode::Fragment { children }
@@ -508,7 +514,13 @@ pub(super) fn inspect(
                                 }
                                 captures.extend(captured.values());
                             }
-                            Binding::Verb { state, .. } => captures.extend(state.values()),
+                            Binding::Verb { handler, state } => {
+                                if commonfabric_core_verify::predictable(plan, *handler, |_| true) {
+                                    inputs.predicted.insert(template.view);
+                                    inputs.handlers.insert(*handler);
+                                }
+                                captures.extend(state.values());
+                            }
                             Binding::Input { .. } if !resolve_relations => {}
                             Binding::Input { input } => include_type_targets(
                                 plan,

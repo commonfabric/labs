@@ -22,8 +22,8 @@ use crate::{
     binding::{Error, Result, Snapshot, Store, Writer},
     image::{self, MemoryImage},
     log::{
-        BatchRecord, EventOutcome, LoggedArgument, LoggedEvent, PlaneRecord, RefusalReason,
-        RemoteBasisEntry, read_batch,
+        BatchRecord, EventOutcome, LoggedArgument, LoggedEvent, LoggedProvenance, PlaneRecord,
+        RefusalReason, RemoteBasisEntry, read_batch,
     },
     schema::RelationKey,
 };
@@ -72,6 +72,9 @@ pub struct QueuedEvent {
     pub evidence: Option<Vec<u8>>,
     pub admitted_at_ms: i64,
     pub random_seed: [u8; 32],
+    /// What the session stated about the origin of the inputs, if the event is
+    /// from the log.
+    pub provenance: Option<Box<LoggedProvenance>>,
 }
 
 impl QueuedEvent {
@@ -87,6 +90,7 @@ impl QueuedEvent {
             evidence: event.evidence.clone(),
             admitted_at_ms: event.admitted_at_ms,
             random_seed: event.random_seed,
+            provenance: event.provenance.clone(),
         }
     }
 
@@ -104,6 +108,7 @@ impl QueuedEvent {
             self.evidence.as_deref(),
             &self.arguments,
         )
+        .saturating_add(self.provenance.as_ref().map_or(0, |p| p.byte_len()))
     }
 
     pub(crate) fn into_logged(self, outcome: EventOutcome) -> LoggedEvent {
@@ -119,6 +124,7 @@ impl QueuedEvent {
             outcome,
             signer_id: None,
             signature: None,
+            provenance: self.provenance,
         }
     }
 }
@@ -166,6 +172,9 @@ pub struct EventOverlay {
     /// Asserts a client-observed pre-batch durable version or absence (`None`).
     /// A preceding mutation of the row in this batch invalidates the guard.
     pub version_guards: Vec<(RelationKey, RowId, Option<i64>)>,
+    /// Shared occurrences whose personal columns change, and the acting
+    /// person's partition. Only that partition advances.
+    pub personal_columns: Vec<(RowKey, u32)>,
     pub owned: Vec<OwnedWrite>,
     pub remove_owned: Vec<commonfabric_core_ir::identity::Id>,
     pub outbox: Vec<OutboxEntry>,
@@ -188,6 +197,7 @@ impl EventOverlay {
             upserts: Vec::new(),
             deletes: Vec::new(),
             version_guards: Vec::new(),
+            personal_columns: Vec::new(),
             owned: Vec::new(),
             remove_owned: Vec::new(),
             outbox: Vec::new(),
@@ -912,6 +922,8 @@ impl<'a> Sequencer<'a> {
         let has_plane = options.write_plane.is_some();
         let mut wal_retried = false;
         loop {
+            // A retry can uncover copies that the last event overwrote.
+            prepared.prepare_counts(self.store, self.state.epoch, &self.state.durable)?;
             let plane = prepared.plane_application(mode, &mut options.write_plane)?;
             if let Some(image) = image.as_deref_mut() {
                 let changes = prepared
@@ -1228,6 +1240,17 @@ impl<'a> Sequencer<'a> {
                         .into_iter()
                         .map(|write| (event.principal, write)),
                 );
+                for (key, partition) in overlay.personal_columns {
+                    if partition == 0 {
+                        return Err(Error::Format("Missing personal column partition"));
+                    }
+                    pending
+                        .rows
+                        .touched
+                        .entry(partition)
+                        .or_insert(Some(event.principal));
+                    pending.rows.personal_columns.insert(key);
+                }
                 pending.rows.sender_origins.extend(overlay.sender_origins);
                 pending.handler_row_writes += overlay.upserts.len() + overlay.deletes.len();
                 pending.rows.merge(

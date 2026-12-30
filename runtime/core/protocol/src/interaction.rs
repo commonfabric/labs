@@ -3,6 +3,7 @@
 
 use crate::{
     Error, Result,
+    statement::FIELD,
     wire::{Reader, Writer},
 };
 #[cfg(not(target_arch = "wasm32"))]
@@ -11,17 +12,42 @@ use commonfabric_core_kernel::trusted::interaction::{
     Digest, EventFields, Evidence, Hash, Review, Stamp,
 };
 
+pub use commonfabric_core_kernel::trusted::interaction::{ACT_LIFETIME_MS, Act, SignedAct};
+
+fn read_act(r: &mut Reader<'_>) -> Result<Act> {
+    Ok(Act {
+        space: r.fixed()?,
+        verb: r.u32()?,
+        terms: read_blob(r)?,
+    })
+}
+
+fn write_act(w: &mut Writer, act: &Act) -> Result<()> {
+    w.bytes(&act.space)?;
+    w.u32(act.verb)?;
+    blob(w, &act.terms)
+}
+
 pub type Id = [u8; 16];
 fn check(ok: bool) -> Result<()> {
     ok.then_some(()).ok_or(Error::Encoding)
 }
-fn finish(mut r: Reader<'_>) -> Result<()> {
+/// Reads the optional fields at the end of a message and returns the statement
+/// of an event, which is empty if there is none.
+fn finish(mut r: Reader<'_>) -> Result<Vec<u8>> {
+    let mut statement = Vec::new();
     for _ in 0..r.count(65536, 5)? {
-        check(!matches!(r.byte()?, 6 | 13))?;
-        let n = r.u32()?;
-        r.take(n as usize)?;
+        let tag = r.byte()?;
+        check(!matches!(tag, 6 | 13))?;
+        let size = r.u32()? as usize;
+        let field = r.take(size)?;
+        if tag == FIELD {
+            check(statement.is_empty() && !field.is_empty())?;
+            statement = field.to_vec();
+        }
     }
-    r.finish()
+    r.finish()?;
+    Ok(statement)
 }
 fn short(r: &mut Reader<'_>) -> Result<u16> {
     Ok(u16::from_le_bytes(r.fixed()?))
@@ -281,7 +307,9 @@ pub enum Authority {
     /// A verb selected by export ID even when the caller mounted the instance.
     Export,
     Reviewed(Box<Review>),
-    Space(u8),
+    /// A confirmed verb without a membership act. Only recovery can use it here.
+    SpaceConfirmation(u8),
+    Space(Box<SignedAct>),
     Guest(Vec<u8>),
 }
 
@@ -295,9 +323,22 @@ pub struct Event {
     pub dependencies: Vec<u8>,
     pub session_scope_values: Vec<u8>,
     pub authority: Authority,
+    /// The encoded [`Statement`](crate::statement::Statement), or empty. The
+    /// signature covers it.
+    pub statement: Vec<u8>,
 }
 
 impl Event {
+    /// A space verb has no branch, row, burst, or extra inputs.
+    fn space_target(&self) -> bool {
+        self.sealed_burst.is_none()
+            && self.after_burst_id.is_none()
+            && self.target.owning_row.is_none()
+            && self.dependencies.is_empty()
+            && self.session_scope_values.is_empty()
+            && self.statement.is_empty()
+    }
+
     fn ordering(&self, id: &[u8]) -> Result<Vec<u8>> {
         let mut w = Writer::payload();
         check(
@@ -339,6 +380,18 @@ impl Event {
         Ok(w.finish())
     }
 
+    /// What the signature covers of the values. An event without a statement
+    /// has the signature that a server without the feature expects.
+    fn signed_data(&self) -> Result<Vec<u8>> {
+        let mut data = self.data()?;
+        if !self.statement.is_empty() {
+            let mut w = Writer::payload();
+            blob(&mut w, &self.statement)?;
+            data.extend(w.finish());
+        }
+        Ok(data)
+    }
+
     fn read(r: &mut Reader<'_>) -> Result<Self> {
         let target = Target::read(r)?;
         let plan_hash = r.fixed()?;
@@ -361,7 +414,7 @@ impl Event {
         let session_scope_values = read_blob(r)?;
         let authority = match r.byte()? {
             0 => Authority::Ordinary,
-            1 => Authority::Reviewed(Box::new(Review {
+            tag @ (1 | 5) => Authority::Reviewed(Box::new(Review {
                 template_hash: r.fixed()?,
                 action_node: r.u32()?,
                 path: read_blob(r)?,
@@ -372,8 +425,20 @@ impl Event {
                 snapshot_digest: r.fixed()?,
                 discloses_digest: r.fixed()?,
                 inputs_digest: r.fixed()?,
+                acts: if tag == 5 {
+                    let count = r.count(65536, 40)?;
+                    check(count > 0)?;
+                    (0..count).map(|_| read_act(r)).collect::<Result<_>>()?
+                } else {
+                    Vec::new()
+                },
             })),
-            2 => Authority::Space(r.byte()?),
+            2 => Authority::SpaceConfirmation(r.byte()?),
+            6 => Authority::Space(Box::new(SignedAct {
+                surface: r.byte()?,
+                until_ms: r.u64()?,
+                act: read_act(r)?,
+            })),
             3 => Authority::Guest(read_blob(r)?),
             4 => Authority::Export,
             _ => return Err(Error::Encoding),
@@ -387,6 +452,7 @@ impl Event {
             dependencies,
             session_scope_values,
             authority,
+            statement: vec![],
         })
     }
 }
@@ -430,6 +496,7 @@ impl ReplayBurst {
                 dependencies: vec![],
                 session_scope_values: vec![],
                 authority: Authority::Ordinary,
+                statement: vec![],
             })),
         }
     }
@@ -500,7 +567,7 @@ impl Signed {
                                 w.byte(4)?;
                             }
                             Authority::Reviewed(r) => {
-                                w.byte(1)?;
+                                w.byte(if r.acts.is_empty() { 1 } else { 5 })?;
                                 w.bytes(&r.template_hash)?;
                                 w.u32(r.action_node)?;
                                 for x in [
@@ -515,19 +582,34 @@ impl Signed {
                                 w.bytes(&r.snapshot_digest)?;
                                 w.bytes(&r.discloses_digest)?;
                                 w.bytes(&r.inputs_digest)?;
+                                if !r.acts.is_empty() {
+                                    check(r.acts.len() <= 65536)?;
+                                    w.len(r.acts.len())?;
+                                }
+                                for act in &r.acts {
+                                    write_act(&mut w, act)?;
+                                }
                             }
-                            Authority::Space(surface) => {
+                            Authority::SpaceConfirmation(surface) => {
                                 check(
-                                    (1..=3).contains(surface)
+                                    e.space_target()
                                         && i.branch.is_none()
-                                        && e.sealed_burst.is_none()
-                                        && e.after_burst_id.is_none()
-                                        && e.target.owning_row.is_none()
-                                        && e.dependencies.is_empty()
-                                        && e.session_scope_values.is_empty(),
+                                        && (1..=3).contains(surface),
                                 )?;
                                 w.byte(2)?;
-                                w.byte(*surface)?
+                                w.byte(*surface)?;
+                            }
+                            Authority::Space(signed) => {
+                                check(
+                                    e.space_target()
+                                        && i.branch.is_none()
+                                        && (1..=3).contains(&signed.surface)
+                                        && signed.act.verb == e.target.handler,
+                                )?;
+                                w.byte(6)?;
+                                w.byte(signed.surface)?;
+                                w.u64(signed.until_ms)?;
+                                write_act(&mut w, &signed.act)?;
                             }
                             Authority::Guest(label) => {
                                 w.byte(3)?;
@@ -551,6 +633,14 @@ impl Signed {
         check(self.signature.len() == 3309)?;
         let mut w = self.unsigned()?;
         w.bytes(&self.signature)?;
+        if let Body::Invoke(Invocation {
+            action: Action::Event(event),
+            ..
+        }) = &self.body
+            && !event.statement.is_empty()
+        {
+            return w.finish_message_with(FIELD, &event.statement);
+        }
         w.finish_message()
     }
 
@@ -559,7 +649,7 @@ impl Signed {
         let request_id = r.u32()?;
         let session_slot = short(&mut r)?;
         let space = r.take(if kind == 40 { 32 } else { 1952 })?.to_vec();
-        let body = match kind {
+        let mut body = match kind {
             40 => Body::Seal {
                 burst: LiveBurst::read(&mut r)?,
                 sealed_at_ms: r.u64()?,
@@ -590,7 +680,14 @@ impl Signed {
             _ => return Err(Error::Encoding),
         };
         let signature = r.take(3309)?.to_vec();
-        finish(r)?;
+        let statement = finish(r)?;
+        if let Body::Invoke(Invocation {
+            action: Action::Event(event),
+            ..
+        }) = &mut body
+        {
+            event.statement = statement;
+        }
         let message = Self {
             request_id,
             session_slot,
@@ -646,9 +743,18 @@ impl Signed {
                             Authority::Ordinary | Authority::Export => Evidence::Ordinary,
                             Authority::Reviewed(r) => Evidence::Reviewed(r),
                             Authority::Guest(label) => Evidence::Guest(label),
-                            Authority::Space(surface) => {
+                            Authority::SpaceConfirmation(surface) => {
                                 return stamp
-                                    .space_gesture(e.target.handler, hash(&e.arguments), *surface)
+                                    .space_confirmation(
+                                        e.target.handler,
+                                        hash(&e.arguments),
+                                        *surface,
+                                    )
+                                    .ok_or(Error::Encoding);
+                            }
+                            Authority::Space(signed) => {
+                                return stamp
+                                    .space_gesture(signed, hash(&e.arguments))
                                     .ok_or(Error::Encoding);
                             }
                         };
@@ -660,7 +766,7 @@ impl Signed {
                                     .encode(matches!(e.authority, Authority::Export))?,
                                 plan_hash: e.plan_hash,
                                 ordering_and_seal: &e.ordering(&i.client_event_id)?,
-                                data_digest: hash(&e.data()?),
+                                data_digest: hash(&e.signed_data()?),
                             },
                             kind,
                         ))
@@ -695,8 +801,25 @@ impl Signed {
         {
             let reserved = e.target.instance == space_instance;
             check(!reserved || e.sealed_burst.is_none())?;
-            if matches!(e.authority, Authority::Space(_)) {
-                check(reserved && e.plan_hash == space_plan)?
+            if matches!(e.authority, Authority::SpaceConfirmation(_)) {
+                check(
+                    reserved
+                        && e.plan_hash == space_plan
+                        && e.target.handler == crate::admin::SpaceVerbId::Recover as u32,
+                )?;
+            }
+            if let Authority::Space(signed) = &e.authority {
+                let id = self
+                    .space
+                    .as_slice()
+                    .try_into()
+                    .map_err(|_| Error::Encoding)?;
+                check(
+                    reserved
+                        && e.plan_hash == space_plan
+                        && signed.act.space == identity::did_from_public_key(id).digest()
+                        && signed.act.verb == e.target.handler,
+                )?;
             }
         }
         let payload = self.payload(verifier.anchor, seal_target, identity::sha256)?;

@@ -877,6 +877,7 @@ pub(crate) mod tests {
             evidence: None,
             admitted_at_ms: 12,
             random_seed: [1; 32],
+            provenance: None,
         };
         let report = Sequencer::open(&mut store, BatchLimits::default())?.submit(
             vec![event(1), event(2)],
@@ -1163,7 +1164,7 @@ pub(crate) mod tests {
             Between::Writes => {}
             Between::Interrupted => store.write(|w| w.unpublish_text_site(index)).unwrap(),
             Between::OtherPlan => store
-                .write(|w| w.advance_instances(&plan, successor))
+                .write(|w| w.advance_instances(&plan, successor, &[]))
                 .unwrap(),
         }
         let new = replacement.map(|text| row(1, text));
@@ -1216,7 +1217,9 @@ pub(crate) mod tests {
             assert!(!bytes.windows(token.len()).any(|s| s == token.as_bytes()));
         }
         if between == Between::OtherPlan {
-            store.write(|w| w.advance_instances(&plan, hash)).unwrap();
+            store
+                .write(|w| w.advance_instances(&plan, hash, &[]))
+                .unwrap();
         }
         let rebuilt = ensure(&mut store, hash);
         assert_eq!(rebuilt.sites[&plan.header.lineage][&QUERY].index, index);
@@ -1518,6 +1521,7 @@ pub(crate) mod tests {
                 evidence: None,
                 admitted_at_ms: 1,
                 random_seed: [1; 32],
+                provenance: None,
             };
             let options = BatchOptions {
                 derive: Some(&mut prepare),
@@ -1863,6 +1867,7 @@ pub(crate) mod tests {
             evidence: None,
             admitted_at_ms: 1,
             random_seed: [1; 32],
+            provenance: None,
         };
         Sequencer::open(&mut store, BatchLimits::default())
             .unwrap()

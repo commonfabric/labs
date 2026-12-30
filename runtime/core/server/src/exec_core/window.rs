@@ -244,6 +244,11 @@ impl Window {
                 } else {
                     None
                 };
+                // An interrupted scan can have gaps. The caller discards
+                // both evaluations when the reader leaves.
+                if commonfabric_core_store::binding::is_unwanted() {
+                    return result;
+                }
                 if !compare() {
                     return if disclose { full } else { result };
                 }
@@ -607,6 +612,29 @@ pub(crate) fn mounts_instances(plan: &ExecutablePlan) -> bool {
     })
 }
 
+/// A view can read an export, ask whether an instance has a view or use a
+/// role or membership there. An input that holds an instance at any depth
+/// can also supply exports through the plan lock.
+/// Other mounted plans can read instances in turn.
+pub(crate) fn addresses_only(plan: &ExecutablePlan) -> bool {
+    !plan.interface.requires.is_empty()
+        && plan.rules.is_empty()
+        && !plan
+            .inputs
+            .values()
+            .any(|slot| plan.holds_instance(slot.ty, None))
+        && plan.interface.member_inputs.is_empty()
+        && !plan.reads_membership()
+        && !plan.reads_through_references(plan.views.keys().copied(), |_| false)
+        && plan.templates.values().all(|template| {
+            template
+                .root
+                .sites()
+                .into_iter()
+                .all(|site| !matches!(site, TemplateNode::Application { .. }))
+        })
+}
+
 impl DeliveryKind {
     /// Chooses how to deliver a view. `mounts_instances` says whether the page
     /// or one of its parts can mount an instance that the page names.
@@ -619,6 +647,7 @@ impl DeliveryKind {
     ) -> Self {
         use commonfabric_core_ir::plan::SinkClass;
         let view = ViewId(request.view);
+        let shared_editors = plan.shared_editors().next().is_some();
         // A provider can export its entry template as a member output.
         // An engine connection mounting that template needs the browser
         // contract, including child plans and subsequent provider changes.
@@ -633,7 +662,7 @@ impl DeliveryKind {
                 && cursor::mounted(plan, view, false)
                     .is_some_and(|(mounted, _)| mounted.iter().any(|&id| needs_responses(plan, id)))
         {
-            return if plan.interface.text_editors.is_empty() {
+            return if !shared_editors {
                 Self::Demand
             } else {
                 Self::Session
@@ -648,7 +677,7 @@ impl DeliveryKind {
             && (single
                 || root
                     && plan.rules.is_empty()
-                    && plan.interface.text_editors.is_empty()
+                    && !shared_editors
                     && plan.interface.reviewed_writers.is_empty()
                     && cursor::session_independent(plan))
             && plan
@@ -691,9 +720,7 @@ impl DeliveryKind {
                     .any(|query| query.name.current.index_key() == b"[UI]")
             });
         let instance = part_lookups.iter().any(|lookup| lookup.instance);
-        if (member_view || instance || plan.reads_member_exports())
-            && plan.interface.text_editors.is_empty()
-        {
+        if (member_view || instance || plan.reads_member_exports()) && !shared_editors {
             Self::Directory
         } else {
             Self::Session

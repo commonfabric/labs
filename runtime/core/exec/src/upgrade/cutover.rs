@@ -702,7 +702,7 @@ impl<'s> UpgradeSpace<'s> {
             coarse_time_ms: now,
             write_plane: Some(Box::new(move |writer, _| {
                 let hash = writer.retain_executable(candidate)?;
-                writer.advance_instances(candidate, hash)?;
+                writer.advance_instances(candidate, hash, &[])?;
                 writer.install_root_candidate(anchor)?;
                 writer.handle_state(head(lineage), owner, &pointer, |_, _| Ok(pointer.clone()))
             })),
@@ -718,6 +718,7 @@ impl<'s> UpgradeSpace<'s> {
             evidence: Some(descriptor),
             admitted_at_ms: now,
             random_seed: [0; 32],
+            provenance: None,
         };
         // An indeterminate sync may already have published the pointer.
         let unpublished = stage.cleanup.0.take();

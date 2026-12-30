@@ -163,18 +163,15 @@ pub(crate) fn trim_one(
         )?;
     }
     let next = floor + 1;
-    if !db
-        .query(
-            "SELECT 1 FROM sqlite_schema WHERE name='retired_instances'",
-            [],
-            |_| Ok(()),
-        )?
-        .is_empty()
-    {
-        db.execute(
-            "DELETE FROM retired_instances WHERE removed_batch <= ?",
-            [next],
-        )?;
+    for (table, batch) in [
+        ("retired_instances", "removed_batch"),
+        ("moved_instances", "moved_batch"),
+    ] {
+        let present = "SELECT 1 FROM sqlite_schema WHERE name=?";
+        if !db.query(present, [table], |_| Ok(()))?.is_empty() {
+            let delete = format!("DELETE FROM {table} WHERE {batch} <= ?");
+            db.execute(&delete, [next])?;
+        }
     }
     db.execute(
         "INSERT INTO meta VALUES ('history_floor', ?)
@@ -631,12 +628,18 @@ pub(crate) fn head_batch(db: &Database) -> Result<u64> {
     Ok(head)
 }
 
+/// Decodes an optional little-endian u64 metadata counter. An absent key
+/// starts at zero.
+pub(crate) fn decode_meta(value: Option<[u8; 8]>) -> u64 {
+    value.map_or(0, u64::from_le_bytes)
+}
+
 /// Reads the shared little-endian u64 metadata format.
 pub(crate) fn meta(db: &Database, key: &str) -> Result<u64> {
     let mut values = db.query("SELECT v FROM meta WHERE k = ?", [key], |row| {
         row.get::<_, [u8; 8]>(0)
     })?;
-    Ok(values.pop().map_or(0, u64::from_le_bytes))
+    Ok(decode_meta(values.pop()))
 }
 
 /// Checks the signed range of SQLite batch and version columns.

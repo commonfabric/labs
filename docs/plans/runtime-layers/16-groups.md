@@ -80,8 +80,8 @@ Paths are in `runtime/core/`.
 
 | What | Where | State |
 | --- | --- | --- |
-| An entry names a person or `everyone`, and gives one role. The role of a person is the greater of the two, and `everyone` never gives `owner` | `store/src/members.rs`, `exec/src/roles.rs` (SPACE-9 to 11) | Built |
-| Each change of a member list is recorded, and no undo or recovery reverts it. `grant`, `revoke` and `delete` need a press on a surface of the shell, a terminal or a native app. Accepting an invitation and leaving need no evidence, but an agent is refused | SPACE-9, 18 to 20 | Built. Plan 10 lets patterns draw the controls, and lets agents accept and leave |
+| An entry names a person, `everyone` or a group. Servers read group entries and give nobody a role through them. A person has the greater of their own role and that of `everyone`, which never gives `owner` | `store/src/members.rs`, `exec/src/roles.rs` (SPACE-9 to 11) | Built |
+| Each change of a member list is recorded, and no undo or recovery reverts it. `grant`, `revoke` and `delete` need a press on a surface of the shell, a terminal or a native app. Accepting an invitation and leaving need no evidence. An agent can do both within its delegation | SPACE-9, 18 to 20 | Built. Plan 10 lets patterns draw the controls |
 | Somebody without a role gets the answer of a missing space, in equal bytes, whatever a label says. This also holds for a value or a file of the space on a page elsewhere | `Peer::access` and `read_access` in `server/src/directory/routing.rs`, `may_read` in `directory/files.rs` | Built. Decision 4 keeps it |
 | A publication for everyone, that is, the releases of a pattern, is read without a role | `publication` in `directory/routing.rs`, view 16 in `directory/views.rs` (module 25) | Built, and stays |
 | Somebody with the role `sender` gets the outcome of their own event. They can read a single row that names them if they have its address, and cannot subscribe to an instance | `sender_may_read_row` in `exec/src/space_instance/sender.rs`, `can_read` in `directory/application/subscription.rs` | Built. No code gives anybody this role in a Home |

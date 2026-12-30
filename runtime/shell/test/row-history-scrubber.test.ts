@@ -349,7 +349,9 @@ describe("HistoryScrubberController", () => {
     client.history = () => Promise.reject(new RowUnavailable("not-found"));
     await controller.connect();
     expect(controller.state.owner).toBe(false);
-    expect(controller.state.error).toBe("");
+    expect(controller.state.error).toBe(
+      "What this action needs does not exist, or you cannot open it.",
+    );
     expect(views).toEqual([undefined]);
     await controller.disconnect();
   });
@@ -392,7 +394,9 @@ describe("HistoryScrubberController", () => {
         await controller.connect();
         expect(readable).toBe(true);
         expect(controller.state.owner).toBe(false);
-        expect(controller.state.error).toBe("");
+        expect(controller.state.error).toBe(
+          "What this action needs does not exist, or you cannot open it.",
+        );
         await controller.disconnect();
       } finally {
         await driver.close();

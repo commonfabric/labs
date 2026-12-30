@@ -30,12 +30,69 @@ impl EventTarget {
         bytes
     }
 }
-/// The empty key names everyone. Every principal key has exactly 32 bytes.
+
+/// The members of another space, or a list in a particular instance.
+/// The list number is the locked identifier on the indicated side.
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+#[cfg_attr(feature = "server", derive(Serialize, Deserialize))]
+pub enum Group {
+    Members {
+        space: [u8; 32],
+        at_least: Role,
+    },
+    List {
+        space: [u8; 32],
+        instance: [u8; 32],
+        side: Side,
+        list: u32,
+    },
+}
+
+/// The namespace of a list number within an instance.
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+#[cfg_attr(feature = "server", derive(Serialize, Deserialize))]
+#[repr(u8)]
+pub enum Side {
+    Input = 0,
+    State = 1,
+    Output = 2,
+}
+
+/// The subject of one entry in a space's member relation (SPACE-9).
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 #[cfg_attr(feature = "server", derive(Serialize, Deserialize))]
 pub enum Subject {
     Principal(PrincipalId),
     Everyone,
+    Group(Group),
+}
+
+impl Subject {
+    /// The empty key denotes everyone. A principal has exactly 32 bytes.
+    /// Group keys have a tag and a fixed width for each kind.
+    pub fn key(&self) -> std::borrow::Cow<'_, [u8]> {
+        match self {
+            Self::Principal(id) => id.0.as_slice().into(),
+            Self::Everyone => (&[][..]).into(),
+            Self::Group(Group::Members { space, at_least }) => {
+                [&[1][..], space, &[*at_least as u8]].concat().into()
+            }
+            Self::Group(Group::List {
+                space,
+                instance,
+                side,
+                list,
+            }) => [
+                &[2][..],
+                space,
+                instance,
+                &[*side as u8],
+                &list.to_le_bytes(),
+            ]
+            .concat()
+            .into(),
+        }
+    }
 }
 
 pub use super::Role;
@@ -75,7 +132,7 @@ pub enum Audience {
 
 pub type InvitationId = [u8; 16];
 /// Built-in verb names and permanent wire identifiers for description.
-pub const SPACE_VERBS: [(&str, SpaceVerbId); 20] = [
+pub const SPACE_VERBS: [(&str, SpaceVerbId); 21] = [
     ("grant", SpaceVerbId::Grant),
     ("revoke", SpaceVerbId::Revoke),
     ("leave", SpaceVerbId::Leave),
@@ -96,6 +153,7 @@ pub const SPACE_VERBS: [(&str, SpaceVerbId); 20] = [
     ("unname", SpaceVerbId::Unname),
     ("record-delegation", SpaceVerbId::RecordDelegation),
     ("revoke-delegation", SpaceVerbId::RevokeDelegation),
+    ("runtime-updates", SpaceVerbId::RuntimeUpdates),
 ];
 
 /// Permanent handler identifiers within the reserved instance.
@@ -122,6 +180,8 @@ pub enum SpaceVerbId {
     Unname = 18,
     RecordDelegation = 19,
     RevokeDelegation = 20,
+    // 21 to 27 belong to releases and following, 28 to 33 to requests.
+    RuntimeUpdates = 34,
 }
 
 pub use Surface as ReviewSurface;
@@ -151,7 +211,7 @@ pub fn space_review_signing_bytes(review: &Review) -> Vec<u8> {
 
 /// Evidence supplied by the client, including the exact signed fields.
 #[derive(Clone, Debug)]
-pub struct ReviewEvidence {
+pub struct SignedReview {
     pub review: Review,
     /// The session key's public key. A verifier checks it against the
     /// session's signing key before it verifies the signature with it. The
@@ -253,7 +313,7 @@ impl SpaceVerb<'_> {
     /// represented only by their digest.
     pub fn arguments(self) -> Vec<u8> {
         let mut bytes = Vec::new();
-        let key: &[u8] = match &self {
+        let key: std::borrow::Cow<'_, [u8]> = match &self {
             Self::Invite(args) => return args.review_bytes(),
             Self::Withdraw(id) => return id.to_vec(),
             Self::Redeem(id, secret) => {
@@ -264,11 +324,8 @@ impl SpaceVerb<'_> {
                 return bytes;
             }
             Self::Leave => return 0u32.to_le_bytes().to_vec(),
-            Self::Delete(id) => id,
-            Self::Grant(subject, _) | Self::Revoke(subject) => match subject {
-                Subject::Principal(id) => &id.0,
-                Subject::Everyone => &[],
-            },
+            Self::Delete(id) => id.as_slice().into(),
+            Self::Grant(subject, _) | Self::Revoke(subject) => subject.key(),
         };
         let fields = if matches!(self, Self::Grant(..)) {
             2u32
@@ -279,7 +336,7 @@ impl SpaceVerb<'_> {
         bytes.extend(1u32.to_le_bytes());
         bytes.push(5); // ABI bytes.
         bytes.extend((key.len() as u32).to_le_bytes());
-        bytes.extend_from_slice(key);
+        bytes.extend_from_slice(&key);
         if let Self::Grant(_, role) = self {
             bytes.extend(2u32.to_le_bytes());
             bytes.push(7); // ABI enum.
@@ -359,7 +416,7 @@ impl SpaceVerbId {
     pub fn reviewed(self) -> bool {
         matches!(
             self,
-            Self::Grant | Self::Revoke | Self::Delete | Self::Invite | Self::Recover
+            Self::Grant | Self::Revoke | Self::Delete | Self::Invite
         )
     }
 }

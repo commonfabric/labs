@@ -3,7 +3,7 @@
 use std::rc::Rc;
 
 use commonfabric_core_ir::{identity::Id, plan::*};
-use commonfabric_core_kernel::{Clearance, LabelDictionary, TimedLabel};
+use commonfabric_core_kernel::{Clearance, LabelDictionary, Recipient, TimedLabel};
 use commonfabric_core_oplib::Fuel;
 
 use super::{Datum, RowKey, RowTable, RunFault};
@@ -343,6 +343,25 @@ fn datum_bytes(value: &Datum) -> usize {
 }
 
 impl World {
+    /// Finds a row that a reference names. It can be one that another instance
+    /// gave this reader.
+    pub(crate) fn referenced(&self, session: &crate::cfc::Session, key: &RowKey) -> Option<&Row> {
+        self.lookup_reference(session, key).ok().flatten()
+    }
+
+    /// Only the reader of a pending reference may learn that it is syncing.
+    /// A refused reference looks like an absent row.
+    pub(crate) fn lookup_reference(
+        &self,
+        session: &crate::cfc::Session,
+        key: &RowKey,
+    ) -> Result<Option<&Row>, &TimedLabel> {
+        let Some(read) = self.references.get(key) else {
+            return Ok(self.rows.get(key));
+        };
+        read.lookup(session)
+    }
+
     /// Returns whether a display may show the existence and all contents of each row.
     pub fn visible(&self, display: &Clearance, labels: &mut LabelDictionary) -> bool {
         self.rows.values().all(|row| {
@@ -387,7 +406,9 @@ impl World {
 pub struct EmbeddingBinding {
     pub model: [u8; 32],
     pub dimension: usize,
-    pub ceiling: TimedLabel,
+    pub recipient: Recipient,
+
+    /// What an answer of the service carries as evidence.
     pub response: TimedLabel,
 }
 
@@ -431,6 +452,9 @@ impl ListingOmission {
 /// A read-only projection scoped to one reader and one invocation snapshot.
 #[derive(Clone)]
 pub struct ReferenceRead {
+    /// The handle that supplied a projected row. Its membership snapshot
+    /// can arrive after the fields of the row.
+    pub(crate) provider: Option<Id>,
     pub(crate) members: Option<super::MemberSnapshot>,
     pub(crate) role: Option<commonfabric_core_store::schema::Role>,
     reader: Text,
@@ -442,6 +466,7 @@ impl ReferenceRead {
         Self {
             reader,
             outcome,
+            provider: None,
             role: None,
             members: None,
         }
@@ -459,13 +484,20 @@ impl ReferenceRead {
 
     /// A result cannot be reused by a different reader.
     pub fn get(&self, session: &crate::cfc::Session) -> Result<&Row, UnavailableReason> {
+        self.lookup(session)
+            .map_err(|_| UnavailableReason::Syncing)?
+            .ok_or(UnavailableReason::Refused)
+    }
+
+    fn lookup(&self, session: &crate::cfc::Session) -> Result<Option<&Row>, &TimedLabel> {
         if !session.is_reader(&self.reader) {
-            return Err(UnavailableReason::Refused);
+            return Ok(None);
         }
-        self.outcome.as_ref().map_err(|fault| match fault.reason {
-            crate::availability::Reason::Syncing => UnavailableReason::Syncing,
-            _ => UnavailableReason::Refused,
-        })
+        match &self.outcome {
+            Ok(row) => Ok(Some(row)),
+            Err(fault) if fault.reason == crate::availability::Reason::Syncing => Err(&fault.label),
+            Err(_) => Ok(None),
+        }
     }
 }
 
@@ -485,6 +517,9 @@ pub enum ArraySource {
 /// Authenticated inputs shared by function calls in one event.
 #[derive(Clone, Default)]
 pub struct World {
+    /// On a page, the stored lists delivered in full for handler predictions.
+    /// The server reads its own snapshot.
+    pub prediction_lists: Option<Rc<PlanKeys<RelationId>>>,
     pub issue_instance: Option<Id>,
     /// Set only on a writer's trigger evaluation. A normal read cannot schedule work.
     pub issues: Option<crate::issues::Candidates>,
@@ -559,6 +594,9 @@ pub struct World {
     #[cfg(any(feature = "server", not(target_arch = "wasm32")))]
     pub wishes: crate::wish::Sources,
     pub inputs: PlanTable<InputId, (RowKey, FieldId)>,
+    /// The inputs of a part that read as their declared default, because its
+    /// page leaves them out. The elements of a list get their identity from the ID.
+    pub left_out: PlanTable<InputId, Id>,
     #[cfg(any(feature = "server", not(target_arch = "wasm32")))]
     pub embeddings: PlanTable<String, EmbeddingBinding>,
     /// Only the authenticated session for this partition can see non-space rows.
@@ -590,6 +628,13 @@ pub struct World {
     pub context: PlanTable<ContextValue, Datum>,
     pub reasons: PlanTable<ParameterId, Datum>,
     pub destinations: PlanTable<Destination, WritePolicy>,
+    /// The lists that another instance lends. `destinations` holds what the plan of
+    /// this instance says about them, which decides nothing.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub lent: PlanTable<RelationId, super::Lent>,
+
+    /// Who learns what the service of an effect receives.
+    pub services: PlanTable<EffectId, Recipient>,
     pub integrity: Versioned<PlanTable<PolicyId, Clearance>>,
 }
 
@@ -904,11 +949,19 @@ impl World {
 
     /// Retains row identity order within each occurrence position.
     pub(super) fn sort_keys(&self, keys: &mut [RowKey]) {
+        if self.row_order.is_empty() {
+            return;
+        }
         let position = |key: &RowKey| {
             self.row_order
                 .get(key)
                 .map_or((true, 0), |(position, _)| (false, *position))
         };
+        // Resolve each position once on the server. The browser shares a
+        // single stable sort across the different element types.
+        #[cfg(not(target_arch = "wasm32"))]
+        keys.sort_by_cached_key(position);
+        #[cfg(target_arch = "wasm32")]
         stable_sort_by(keys, |a, b| position(a).cmp(&position(b)));
     }
 
