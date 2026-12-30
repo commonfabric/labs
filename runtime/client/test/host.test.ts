@@ -3889,6 +3889,8 @@ describe("host", () => {
       f.submit({ event: event("a"), changes: [] });
       expect(f.submissions).toHaveLength(1);
       const entered = f.host.gesturesEntered();
+      // The core can take as long as it needs.
+      f.scheduler.advance(60_000);
       expect(f.transport.events()).toEqual([]);
       f.committedReply.resolve();
       await entered;
@@ -3897,21 +3899,31 @@ describe("host", () => {
       await f.host.close();
     });
 
-    for (const closes of [false, true]) {
-      const reason = closes ? "it closes" : "the core takes too long";
-      it("stops waiting for a gesture when " + reason, async () => {
-        const f = fixture(undefined, { pendingDisplay: true });
-        f.show();
-        f.submit({ event: event("a"), changes: [] });
-        const entered = f.host.gesturesEntered();
-        expect(entered).toBeInstanceOf(Promise);
-        const closed = closes ? f.host.close() : undefined;
-        if (!closes) f.scheduler.advance(5000);
-        await entered;
-        expect(f.transport.events()).toEqual([]);
-        await (closed ?? f.host.close());
-      });
-    }
+    it("stops waiting for a gesture when it closes", async () => {
+      const f = fixture(undefined, { pendingDisplay: true });
+      f.show();
+      f.submit({ event: event("a"), changes: [] });
+      const entered = f.host.gesturesEntered();
+      expect(entered).toBeInstanceOf(Promise);
+      const closed = f.host.close();
+      await entered;
+      expect(f.transport.events()).toEqual([]);
+      await closed;
+    });
+
+    it("stops waiting for a gesture when the core fails", async () => {
+      const f = fixture(undefined, { pendingDisplay: true });
+      f.show();
+      f.submit({ event: event("a"), changes: [] });
+      const entered = f.host.gesturesEntered();
+      expect(entered).toBeInstanceOf(Promise);
+      const failure = new Error("Browser core worker failed");
+      f.committedReply.reject(failure);
+      await entered;
+      expect(f.errors).toEqual([failure]);
+      expect(f.transport.events()).toEqual([]);
+      await f.host.close();
+    });
 
     it("unsubscribes a caller-owned core after its in-flight delivery settles", async () => {
       const f = fixture(undefined, { callerOwnedCore: true });
