@@ -614,6 +614,17 @@ board with no activity returns an empty array. An optional field can be
 absent. A list of keyed rows is unavailable when its provider is on another
 server. Export a single array value for a reader there.
 
+A page can store rows of the type that its cards return, as `Line` in
+`InstanceRef<{ texts: Line[] }>` beside `lines: Line[]`. The page then reads the
+fields of each returned line, whether the card returns its list whole, sorted,
+filtered or cut. A handler of the page can change such a line if it is in a list
+of the page, which the page gave to the card. It cannot change a line that only
+the card stores. Call a verb of the card for that. A `map` can copy a line
+field for field. If it changes a value or renames a field, the result cannot
+stand for the stored line. The compiler refuses a mismatch it can see. A
+mismatch found when the page reads the result makes that result unavailable.
+Give changed records their own type, as in `{ texts: { text: string }[] }`.
+
 Match record fields by name. A provider can export more fields than the reader
 uses in a record, also inside a list, an optional value, a value that can be
 `null` or the values of a map. It can add a field later without a change to its
