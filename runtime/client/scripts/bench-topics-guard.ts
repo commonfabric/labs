@@ -1,7 +1,7 @@
 /**
- * Times the Topics page of this checkout against a baseline commit on the same
- * machine, and fails when an action takes longer, or moves more bytes over the
- * socket, than the limits allow.
+ * Times the Topics test page or web page of this checkout against a baseline
+ * commit on the same machine, and fails when an action takes longer, or moves
+ * more bytes over the socket, than the limits allow.
  */
 
 import { parseArgs } from "@std/cli/parse-args";
@@ -25,11 +25,12 @@ import {
 const usage =
   `deno task bench-topics-guard [--baseline COMMIT] [--limit PERCENT]
   [--bytes-limit PERCENT] [--iterations 5] [--output FILE] [--report-only]
-  [--finding FILE] [--passed COMMIT] [--search-minutes 190]
+  [--web-page] [--finding FILE] [--passed COMMIT] [--search-minutes 190]
 
 Compares this checkout with the commit in topics-timing-baseline.json. Each
 version is built and run once untimed, then runs twice, in mirrored order. Its
 lowest time and its lowest byte count are compared.
+--web-page compares the page of the web shell in place of the test page.
 --limit is the slowdown, in percent, that fails the run. --bytes-limit is the
 growth in socket bytes that does, for every action. With --report-only either
 one is printed and the run passes.
@@ -45,15 +46,38 @@ const rtt = 28, mbps = 15;
 
 const size = 4800;
 
-/** Times of writes vary too much between runs to hold them to a limit. */
-const actions = {
-  cold: "Open the board in a fresh browser",
-  openWarm: "Open the board in a fresh browser, server already running",
-  reload: "Reload the board",
-  switchCold: "Open the largest Topic in the list",
-  switchNext: "Open the next largest Topic",
-  search: "Search",
+/**
+ * The pages, with the compared actions of each. Times of writes vary too much
+ * between runs to hold them to a limit.
+ */
+const pages = {
+  test: {
+    name: "Topics page",
+    versionMinutes: 25,
+    options: [],
+    actions: {
+      cold: "Open the board in a fresh browser",
+      openWarm: "Open the board in a fresh browser, server already running",
+      reload: "Reload the board",
+      switchCold: "Open the largest Topic in the list",
+      switchNext: "Open the next largest Topic",
+      search: "Search",
+    },
+  },
+  web: {
+    name: "Topics web page",
+    versionMinutes: 40,
+    options: ["--shell"],
+    actions: {
+      shellFirst: "Open the board, server just started",
+      shellOpen: "Open the board, second visit",
+      shellQuiet: "Open the board, unused for 33 seconds",
+      shellSwitch: "Open the largest Topic in the list",
+    },
+  },
 };
+
+type Page = keyof typeof pages;
 
 const recordSchema = z.object({
   snapshot: z.object({ generated: z.string() }),
@@ -66,13 +90,13 @@ const recordSchema = z.object({
   ),
 });
 
-/** Reads the timed actions from a record of `bench-row-demos`. */
-export function topicsRun(record: unknown): Run {
+/** Reads the page's timed actions from a record of `bench-row-demos`. */
+export function topicsRun(page: Page, record: unknown): Run {
   const { snapshot, browser } = recordSchema.parse(record);
   return {
     data: snapshot.generated,
     values: Object.fromEntries(
-      Object.keys(actions).map((action) => {
+      Object.keys(pages[page].actions).map((action) => {
         const key = `${rtt}ms-${mbps}mbps.topics.scale.${size}.${action}`;
         const metric = browser[key];
         if (!metric) throw new Error("Missing timing " + key);
@@ -82,8 +106,9 @@ export function topicsRun(record: unknown): Run {
   };
 }
 
-/** The comparison of the Topics page. */
+/** The comparison of one of the pages. */
 export function topicsBenchmark(
+  page: Page,
   limits: {
     ms: number;
     bytes: number;
@@ -91,6 +116,7 @@ export function topicsBenchmark(
   },
   iterations: number,
 ): Benchmark {
+  const { name, versionMinutes, options, actions } = pages[page];
   const measure = async (root: string, iterations: number) => {
     const temp = await Deno.makeTempDir({ prefix: "topics-guard-" });
     const history = join(temp, "history.jsonl");
@@ -100,8 +126,9 @@ export function topicsBenchmark(
           "task",
           "bench-row-demos",
           ...["--suite", "topics", "--only", "browser"],
-          ...["--topics-sizes", String(size), "--rtt-ms", String(rtt)],
-          ...["--mbps", String(mbps)],
+          ...["--topics-sizes", String(size), "--generated-only"],
+          ...options,
+          ...["--rtt-ms", String(rtt), "--mbps", String(mbps)],
           ...["--iterations", String(iterations), "--history", history],
         ]);
       // Its check of the network can fail by chance, so it gets a second try.
@@ -110,13 +137,13 @@ export function topicsBenchmark(
         return benchmark();
       });
       const lines = (await Deno.readTextFile(history)).trim().split("\n");
-      return topicsRun(JSON.parse(lines[lines.length - 1]));
+      return topicsRun(page, JSON.parse(lines[lines.length - 1]));
     } finally {
       await Deno.remove(temp, { recursive: true });
     }
   };
   return {
-    name: "Topics page",
+    name,
     actions,
     measures: {
       ms: { name: "time", unit: "ms", limitPercent: limits.ms },
@@ -137,7 +164,7 @@ export function topicsBenchmark(
       ...["docs", "dashboard", "skills", ".github", "*.md"]
         .map((path) => ":!" + path),
     ],
-    versionMinutes: 25,
+    versionMinutes,
     // The first run after a build is slower, so it is discarded.
     prepare: async (root) => void await measure(root, 1),
     programs: [(root) => measure(root, iterations)],
@@ -147,7 +174,7 @@ export function topicsBenchmark(
 async function main() {
   const flags = parseArgs(Deno.args, {
     string: [...optionNames, "limit", "bytes-limit", "iterations"],
-    boolean: ["report-only", "help"],
+    boolean: ["report-only", "web-page", "help"],
     unknown() {
       throw new Error(usage);
     },
@@ -159,8 +186,9 @@ async function main() {
     ms: Number(flags.limit ?? baseline.limitPercent),
     bytes: Number(bytesLimit ?? baseline.bytesLimitPercent),
   };
+  const page = flags["web-page"] ? "web" : "test";
   const actionBytes = bytesLimit === undefined
-    ? baseline.actionBytesLimitPercent
+    ? baseline.actionBytesLimitPercent[page]
     : undefined;
   const iterations = Number(flags.iterations ?? 5);
   if (
@@ -169,7 +197,7 @@ async function main() {
     !Number.isSafeInteger(iterations) || iterations < 1
   ) throw new Error(usage);
   await guard(
-    topicsBenchmark({ ...limits, actionBytes }, iterations),
+    topicsBenchmark(page, { ...limits, actionBytes }, iterations),
     options,
   );
 }

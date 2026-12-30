@@ -568,7 +568,7 @@ the limits: one for time, and a smaller one for the bytes an action moves over
 the socket, which hardly vary between runs. Opening and reloading the board have
 a wider byte limit, because more than half of their bytes are the compiled app,
 which grows with its features. A search has the wider limit too, because it
-moves only about 33 kB, and a small addition to each message is a large share of
+moves only about 25 kB, and a small addition to each message is a large share of
 that. The task repeats a comparison in which an action exceeds either limit, and
 fails when the same action exceeds the same limit again. With `--report-only` it
 only prints the comparison. A run that is cut off before the repeat ends does
@@ -597,6 +597,23 @@ comparison, its repeat, the search and the two versions.
 After a gain lands on `main`, move the baseline to that commit, so that a later
 slowdown is measured from the faster version. Move it too when the generated
 board changes, because the task refuses to compare different boards.
+
+## The nightly comparison of the Topics web page
+
+The page above is the test page, a small client of the benchmark's own. The Topics
+web page timing workflow (`.github/workflows/topics-web-timing.yml`) does the same
+for the page of the web shell, which is what a person waits for. It times opening
+the board on a server that just started, on a second visit and after nobody used
+the board for 33 seconds, and opening the largest Topic. Saves are left out of both
+comparisons, because their times vary too much between runs.
+`deno task bench-topics-guard --web-page` runs it locally. Both comparisons have the
+same baseline commit and limits file.
+
+One version takes about 37 minutes, because each run also times the test page. The
+workflow therefore gives the search 120 minutes, enough for three versions, so that
+the two that confirm a commit still fit into the workflow's time limit. A slowdown
+of both pages is searched for in the other workflow, which has time for more
+versions.
 
 ## The nightly comparison of the server
 
@@ -705,6 +722,7 @@ between nights. A hidden line in the first comment holds it.
 If your pull request got such a comment, do one of these:
 
 - **Repair the slowdown** in a new pull request. `deno task bench-topics-guard`,
+  with `--web-page` for the web page,
   `deno task bench-server-guard`, `deno task bench-patterns-guard` or
   `deno task bench-apps-guard` runs the same comparison locally. The nightly run
   passes again when the action is within its limit.
