@@ -194,17 +194,7 @@ function downloaded() {
   );
 }
 
-/** Presses a control, and times the page until it draws `target`. */
-async function press(
-  tab: Tab,
-  act: () => Promise<unknown>,
-  target: Target,
-): Promise<Timed> {
-  const timed = await tab.press(act, target);
-  await tab.settled();
-  return timed;
-}
-
+/** Adds up the waits of a step with several clicks. */
 const total = (waits: Timed[]): Timed => ({
   ms: waits.reduce((sum, { ms }) => sum + ms, 0),
   bytes: waits.reduce((sum, { bytes }) => sum + bytes, 0),
@@ -238,8 +228,7 @@ async function visit(
   await button("Create New Identity").click();
   const phrase = await page.locator("dialog .words").innerText();
   await page.getByLabel("I've saved my recovery phrase").check();
-  const home = await press(
-    tab,
+  const home = await tab.press(
     () => button("Create identity & sign in").click(),
     { selector: 'cf-tab[value="profile"]' },
   );
@@ -248,15 +237,14 @@ async function visit(
   await page.locator('cf-tab[value="profile"]').click();
   await tab.settled();
   const profile = total([
-    await press(tab, propose, createSpace),
-    await press(tab, confirm, {
+    await tab.press(propose, createSpace),
+    await tab.press(confirm, {
       selector: 'cf-input[aria-label="Profile name"]',
     }),
   ]);
   await page.locator('cf-input[aria-label="Profile name"] input').fill(name);
   await tab.settled();
-  const named = await press(
-    tab,
+  const named = await tab.press(
     () => button("Save name").click(),
     { selector: "#home-profile-summary strong", expected: name },
   );
@@ -274,11 +262,11 @@ async function visit(
   await page.locator('cf-input[aria-label="New group"] input').fill(title);
   await tab.settled();
   const created = total([
-    await press(tab, () => button("Prepare group").click(), {
+    await tab.press(() => button("Prepare group").click(), {
       selector: "cf-space-act",
     }),
-    await press(tab, propose, createSpace),
-    await press(tab, confirm, {
+    await tab.press(propose, createSpace),
+    await tab.press(confirm, {
       selector: "a",
       expected: "Open conversation",
     }),
@@ -286,13 +274,16 @@ async function visit(
   await page.addInitScript(arm, { selector: "footer cf-textarea" });
   const link = page.getByRole("link", { name: "Open conversation" });
   const manager = page.url();
-  const enter = await tab.navigate(async () => {
+  const before = tab.bytes;
+  const opened = await tab.navigate(async () => {
     await link.click();
     await page.waitForURL((url) => url.href !== manager, {
       waitUntil: "commit",
     });
   });
   await page.getByRole("heading", { name: title, exact: true }).waitFor();
+  await tab.settled();
+  const enter = { ms: opened.ms, bytes: tab.bytes - before };
   return { open, home, profile, name: named, room: created, enter };
 }
 
@@ -341,10 +332,10 @@ export async function timeVisits(
                 n,
               );
               await page.context().close();
-              console.error("Visit", n, JSON.stringify(samples));
               if (!n) continue;
               for (const step of visitSteps) times[step].push(samples[step]);
             }
+            console.error("Timed the first visits");
           }),
       );
     }, ["--disable-features=AlignWakeUps"]);

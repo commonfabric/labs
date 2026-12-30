@@ -173,13 +173,17 @@ export class Tab {
     return { ms, bytes: this.#bytes - before };
   }
 
-  /** Clicks a control, and times the page until it draws `target`. */
+  /**
+   * Clicks a control, and times the page until it draws `target`. The bytes are
+   * those of all messages until the page has shown everything that it received.
+   */
   async press(act: () => Promise<unknown>, target: Target): Promise<Timed> {
     await this.#page.evaluate(arm, { ...target, event: "click" });
     const before = this.#bytes;
     await act();
     const ms = await this.painted() -
       await this.#page.evaluate(() => document.rowBench.start);
+    await this.settled();
     return { ms, bytes: this.#bytes - before };
   }
 }
