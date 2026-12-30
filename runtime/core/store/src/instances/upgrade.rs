@@ -424,6 +424,7 @@ impl Writer<'_> {
     /// Advances authenticated addresses, their one-shot capture records and
     /// the instances themselves in the plan publication transaction. Created
     /// instances move to the successor of the plan that they run.
+    /// The caller has checked the bindings of every instance that is not removed.
     pub fn advance_instances(
         &self,
         plan: &ExecutablePlan,
@@ -456,9 +457,9 @@ impl Writer<'_> {
                 if let Some((plan, hash)) = edge.consumer_moves.and_then(next) {
                     target.consumer = hash.0;
                     // Signature and collection type numbers are local to the consumer.
-                    // An update can drop an input only if every instance that had it was
-                    // removed. A branch can still show such an instance, so its binding
-                    // stays, with the number of the last plan that had the input.
+                    // After either endpoint is removed the consumer can drop
+                    // the input. A branch can still show both instances, so
+                    // keep the number of the last plan that had the input.
                     if let Some(number) = handle_type(plan, edge.input) {
                         target.interface = number;
                     }
