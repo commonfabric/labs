@@ -259,6 +259,51 @@ fn stop_everywhere(
     Ok(())
 }
 
+/// The work log belongs to the process. Run the read alone so that its two
+/// attempts are the only subscriptions in the log.
+#[test]
+fn a_read_counts_the_rows_of_each_copy_even_when_the_role_changes() -> HostResult<()> {
+    const CHILD: &str = "CF_TEST_COPIED_READ_WORK";
+    if std::env::var_os(CHILD).is_some() {
+        let mut fixture = fixture()?;
+        let mut first = true;
+        let (copies, answer) = fixture.outside(|fixture, step| {
+            let resumed = fixture.evaluate(step);
+            if std::mem::take(&mut first) {
+                fixture.give(Some(Role::Writer))?;
+            }
+            Ok(resumed)
+        })?;
+        assert_eq!(copies, 2);
+        assert!(rows(&answer.unwrap()).is_some());
+        return Ok(());
+    }
+    let files = tempfile::tempdir()?;
+    let log = files.path().join("work.jsonl");
+    let name = std::thread::current().name().unwrap().to_owned();
+    let output = std::process::Command::new(std::env::current_exe()?)
+        .args(["--exact", &name, "--nocapture"])
+        .env("CF_WORK_LOG", &log)
+        .env(CHILD, "1")
+        .output()?;
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let records = std::fs::read_to_string(log)?;
+    let mut attempts = 0;
+    for line in records.lines() {
+        let work: serde_json::Value = serde_json::from_str(line)?;
+        if work["request"] == "subscribe" && work["projections"].as_u64().unwrap() > 0 {
+            assert!(work["rows_read"].as_u64().unwrap() > 0, "{line}");
+            attempts += 1;
+        }
+    }
+    assert_eq!(attempts, 2, "{records}");
+    Ok(())
+}
+
 /// The view is the one of the start, wherever its evaluation is when somebody
 /// saves. The save does not wait for it.
 #[test]

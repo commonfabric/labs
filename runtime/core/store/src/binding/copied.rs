@@ -175,8 +175,7 @@ impl Database {
     /// Opens a connection at the store's position now, which stays there. The
     /// caller holds the writer.
     fn pin(store: &Store, refusal: &Arc<Refusal>) -> Result<(Self, Positions)> {
-        let mut db = Self::open(&store.path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
-        db.blob_work = store.db.blob_work.clone();
+        let db = Self::open(&store.path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
         db.let_reads_end();
         // The snapshot begins with the first statement that reads, not here.
         db.batch("BEGIN DEFERRED")?;
@@ -235,7 +234,9 @@ impl Store {
         let (db, positions) = Database::pin(self, &refusal)?;
         let mut idle = Vec::with_capacity(readers);
         for _ in 0..readers {
-            let (reader, position) = Database::pin(self, &refusal)?;
+            let (mut reader, position) = Database::pin(self, &refusal)?;
+            // The copy loads its own image while the live store serves other requests.
+            reader.blob_work = db.blob_work.clone();
             if position != positions {
                 return Err(Error::Format("The store moved while it was copied"));
             }
@@ -346,6 +347,20 @@ mod tests {
 
         assert!(store.members().me(GUEST).is_none());
         assert_eq!(store.read(value)?, [2]);
+        Ok(())
+    }
+
+    #[test]
+    fn the_copy_and_the_writer_count_their_own_blob_reads() -> Result<()> {
+        let (_dir, store) = opened()?;
+        let (copy, _) = store.reading_copy(0, 1)?;
+        let reader = copy.reader()?;
+        store.take_work();
+        copy.take_work();
+        store.db.blob_work.lock().unwrap().rows_read = 2;
+        reader.db.blob_work.lock().unwrap().rows_read += 3;
+        assert_eq!(copy.take_work().rows_read, 3);
+        assert_eq!(store.take_work().rows_read, 2);
         Ok(())
     }
 

@@ -419,7 +419,12 @@ impl Next {
             return Some(self.resume(Stage::InTurn));
         };
         let left = self.left.clone();
+        let start = Instant::now();
         let evaluated = copy.evaluate(peer, &self.message, &self.options, left.as_ref());
+        // The turns on either side count only the live space's connections.
+        // Each attempt does work even if its answer cannot be delivered.
+        super::work::record("subscribe", start.elapsed(), &copy.live);
+        drop(copy);
         if left.as_ref().is_some_and(Left::is_set) {
             return None;
         }
@@ -507,7 +512,7 @@ impl SpaceCopy {
 
     /// Evaluates the view. The error says why the result cannot be used.
     fn evaluate(
-        self,
+        &self,
         peer: &Peer,
         m: &SubscribeMessage,
         options: &ReadOptions,
