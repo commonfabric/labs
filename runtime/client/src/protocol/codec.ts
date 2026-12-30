@@ -279,6 +279,10 @@ export function encodeMessage(message: RowMessage): Bytes {
         writer.u8(5);
         break;
       }
+      if (message.reason === "refused" && message.code === "unknown") {
+        writer.u8(255);
+        break;
+      }
       if (
         message.reason === "refused" &&
         (message.code === "not-supported" || message.code === "no-view")
@@ -825,7 +829,20 @@ function readMessage(
             : "no-view",
         };
       }
-      if (reason > 1) throw new TypeError("Invalid refusal reason");
+      // Each of these belongs to the other kind of request.
+      if (reason === 2 || reason === 3) {
+        throw new TypeError("Invalid refusal reason");
+      }
+      if (reason > 1) {
+        return {
+          kind: "refusal",
+          seq,
+          subId,
+          requestId,
+          reason: "refused",
+          code: "unknown",
+        };
+      }
       return reason === 1
         ? {
           kind: "refusal",
@@ -1061,6 +1078,9 @@ export function encodeSettled(message: Settled): Bytes {
     case "admitted":
       state.u8(1);
       break;
+    case "unknown":
+      state.u8(255);
+      break;
     case "not-recorded":
       state.u8(2);
       if (BigInt.asIntN(64, reply.trimmedBeforeMs) !== reply.trimmedBeforeMs) {
@@ -1101,7 +1121,9 @@ export function decodeSettled(bytes: Bytes): Settled {
       if (outcome.kind === "busy" || outcome.kind === "rejected") {
         throw new TypeError("Expected durable outcome");
       }
-      state = { kind: "found", outcome: { clientEventId, ...outcome } };
+      state = outcome.kind === "unknown"
+        ? outcome
+        : { kind: "found", outcome: { clientEventId, ...outcome } };
       break;
     }
     case 1:
@@ -1114,11 +1136,12 @@ export function decodeSettled(bytes: Bytes): Settled {
       };
       break;
     default:
-      throw new TypeError("Invalid settlement state");
+      state = { kind: "unknown" };
+      payload.rest();
   }
   payload.end();
   const metadata = fields.get(3);
-  if (metadata) {
+  if (metadata && state.kind !== "unknown") {
     if (
       state.kind !== "not-recorded" ||
       (metadata.length !== 8 && metadata.length !== 16)

@@ -75,7 +75,7 @@ impl Machine<'_, '_, '_> {
         self.charge(fields.len() as u64)?;
         self.members(|vm| {
             for field in fields {
-                let value = vm.arg(frame, field.value)?;
+                let value = vm.part(frame, field.value)?;
                 entries.insert(field.field, vm.record_field(ty, field.field, value)?);
             }
             Ok(entries)
@@ -110,6 +110,8 @@ impl Machine<'_, '_, '_> {
             RefEq { left, right } => {
                 let left = self.arg(frame, *left)?;
                 let right = self.arg(frame, *right)?;
+                let left = self.freeze(left, 0)?;
+                let right = self.freeze(right, 0)?;
                 self.inspect(&left, true)?;
                 self.inspect(&right, true)?;
                 Value::Bool(match (Self::reference(&left)?, Self::reference(&right)?) {
@@ -225,7 +227,14 @@ impl Machine<'_, '_, '_> {
                 };
                 // An array is new, so the function can change it.
                 let mutable = matches!(value, Value::Array(_));
-                return self.result(value, mutable).map(Some);
+                let mut result = self.result(value, mutable)?;
+                if BootstrapLibraryOp::keeps_writer(op.0)
+                    && let [text] = arguments.as_slice()
+                {
+                    let label = &mut result.datum.label;
+                    *label = self.labels.with_writer(label, &text.label)?;
+                }
+                return Ok(Some(result));
             }
             RecordNew { fields } => Value::Record(self.record_entries(
                 frame,
@@ -255,7 +264,7 @@ impl Machine<'_, '_, '_> {
                 Value::Record(self.record_entries(frame, instruction.result, fields, previous)?)
             }
             OptionalNone => Value::Undefined,
-            OptionalSome { value } => Value::Some(self.members(|vm| vm.arg(frame, *value))?),
+            OptionalSome { value } => Value::Some(self.members(|vm| vm.part(frame, *value))?),
             OptionalIsSome { value } => {
                 let value = self.arg(frame, *value)?;
                 self.branch_on()?;
@@ -274,7 +283,7 @@ impl Machine<'_, '_, '_> {
                 }
             }
             UnionNew { tag, value } => {
-                let payload = self.members(|vm| vm.arg(frame, *value))?;
+                let payload = self.members(|vm| vm.part(frame, *value))?;
                 Value::Union { tag: *tag, payload }
             }
             UnionTag { value } => {
@@ -688,7 +697,7 @@ impl Machine<'_, '_, '_> {
             }
             ReasonOf { .. } => return Err(RunFault::InvalidPlan.into()),
             SearchRanks { keys, target, spec } => {
-                let keys = self.arg(frame, *keys)?;
+                let keys = self.frozen_arg(frame, *keys)?;
                 let target = self.arg(frame, *target)?;
                 return self.search_ranks(&keys, &target, spec).map(Some);
             }
@@ -958,6 +967,17 @@ impl Machine<'_, '_, '_> {
         Ok(Some(Slot::immutable(self.read(request)?)))
     }
 
+    /// The reference keeps the label of what the argument holds now, even
+    /// when the array it points to changes before the instance is made.
+    fn inspect_binding(&mut self, value: &Datum) -> Step<()> {
+        if value.has_aliases() {
+            let snapshot = self.freeze(value.clone(), 0)?;
+            self.inspect(&snapshot, true)
+        } else {
+            self.inspect(value, true)
+        }
+    }
+
     /// Adds arguments to a pattern. With `freeze`, a later change of an array no
     /// longer reaches them.
     fn pattern_bind(
@@ -970,7 +990,7 @@ impl Machine<'_, '_, '_> {
         let Reference::Pattern { use_id, bindings } = Self::reference(reference)? else {
             return Err(RunFault::InvalidValue.into());
         };
-        self.inspect(reference, true)?;
+        self.inspect_binding(reference)?;
         let mut bindings = bindings.clone();
         for (input, value) in additions {
             let value = if freeze {
@@ -978,7 +998,7 @@ impl Machine<'_, '_, '_> {
             } else {
                 self.arg(frame, *value)?
             };
-            self.inspect(&value, true)?;
+            self.inspect_binding(&value)?;
             if bindings.insert(*input, value).is_some() {
                 return Err(RunFault::InvalidValue.into());
             }

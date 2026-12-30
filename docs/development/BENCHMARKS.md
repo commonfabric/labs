@@ -161,6 +161,12 @@ results for 90 days.
   artifact contains `topics-figures.jsonl`, which has every timing with its
   rows, pages and syncs. Each run starts with metadata followed by the workload's
   measurements.
+- The job times the information-flow check of one commit with the `labels`
+  workload of the `gate-a` program, and `tasks/add-label-check-benchmarks.ts`
+  adds its three timings to the same report. They are charted at `/bench` and
+  served by `/bench/runs.json` and `/bench/steps.json` under
+  `match=information-flow%20check`. See
+  [How the information-flow check grows](#how-the-information-flow-check-grows).
 - The job times compiling, checking and installing a small pattern (Bookmarks)
   and a large one (FabriChat) with `deno task bench-patterns`, and
   `tasks/add-pattern-benchmarks.ts` adds the six timings to the same report. They
@@ -174,26 +180,39 @@ results for 90 days.
   pattern grows.
 - The job then times the Topics page in Chrome, on a generated board of 4,800
   topics at a 28 ms round trip and 15 Mbit/s, and
-  `tasks/add-topics-benchmarks.ts` adds eight of its timings to the same report.
-  They are charted at `/bench` and served by `/bench/runs.json` and
+  `tasks/add-topics-benchmarks.ts` adds 13 of its timings to the same
+  report. They are charted at `/bench` and served by `/bench/runs.json` and
   `/bench/steps.json` under `match=topics%20page`. These times are mostly
-  simulated network wait, so read them without the machine calibration. The two
-  times "in the web page" open the board in the web shell, as a person who has
+  simulated network wait, so read them without the machine calibration. The
+  times "in the web page" come from the web shell, as used by one person who has
   already signed in there. Read these for what a person waits for. "Server just
   started" is the first opening of the board on a new server, so it includes the
   server's first read of the board. "Second visit" opens it again in the same
-  session. The other times come from the test page, which is the demo client. It
-  does not ask the server for the drawing of the first screen, so opening and
-  reloading the board there leave out what that drawing saves. In the test page,
-  "server just started" is the first visit to a new server and also includes the
-  first read of the board. "Server already running" is a second person's visit,
-  and is the one to compare with a deployed server. The benchmark starts the
-  server anew for each sample.
+  session. "Unused for 33 seconds" opens it after nobody has used the board for
+  that long. If the server unloaded the board in that time, this includes
+  loading it again. "Save a comment without a page" is what a program waits for,
+  such as the Topics command line: a new connection, the signed comment and the
+  server's receipt, with no simulated network. The other times come from the
+  test page, which is the demo client. It does not ask the server for the
+  drawing of the first screen, so opening and reloading the board there leave
+  out what that drawing saves. In the test page, "server just started" is the
+  first visit to a new server and also includes the first read of the board.
+  "Server already running" is a second person's visit, and is the one to compare
+  with a deployed server. The times of a save in a page run from the click to
+  the comment on that page. In the test page, a second person has the same topic
+  open. No time of a save includes the first save on a new server, which also
+  prepares the board for writing. The benchmark starts the server anew for each
+  sample.
 
 - The job then opens pattern pages in the web shell and presses their controls
   with `deno task bench-pages`, and `tasks/add-page-benchmarks.ts` adds the times
   to the same report under `match=bench-pages`. The next section describes the
   task.
+
+- The job then times FabriChat, Lunch Poll and Home in the web shell with
+  `deno task bench-apps`, and `tasks/add-app-benchmarks.ts` adds the times to the
+  same report under `match=bench-apps`. "Opening FabriChat, Lunch Poll and Home"
+  below describes the task.
 
 The dashboard reads only `bench-results`. The job saves its Rust dependencies in
 a build cache for later runs.
@@ -278,6 +297,40 @@ prints the page's counts.
 `--pages FILE` times patterns outside the repository. The accepted counts are
 then in `FILE` with `.work.json` in place of `.json`.
 
+## Opening FabriChat, Lunch Poll and Home
+
+`deno task bench-apps` times what people wait for in three shipped apps. It
+installs them from this checkout on a new local server, fills them with
+generated data, and opens them in Chrome through the web shell. The connection is
+that of the Topics page: a 28 ms round trip and 15 Mbit/s.
+
+| App | Data | The timed change |
+| --- | --- | --- |
+| FabriChat | One room with 1,000 messages from two people | A person sends a message |
+| Lunch Poll | 10 voters, 14 restaurants and 140 votes | A person changes a vote |
+| Home | 30 space labels | The owner adds a label |
+
+Each app has four times:
+
+- **Open**: from the navigation until the newest data is drawn, on a device that is
+  signed in and has not opened the app before. The server is running and has the
+  space in memory. Signing in opens Home, so for Home this is a later visit.
+- **Reload**: the same, when the page is loaded again on that device.
+- **Your own change**: from the click or key press until the page of the person who
+  made the change draws it in its final place. FabriChat shows a preview of a
+  message earlier, which is not timed.
+- **Another person's change**: from the same click until a second page draws it.
+  Only its owner can open a Home, so there the second page is another device of the
+  owner.
+
+The first round is discarded. The change of a round is taken back before the next
+one, except in FabriChat, where the measured messages stay.
+
+The generated messages are invented. Their lengths are not measured from a real
+room. When you change the data or a size, change `dataName` in
+`runtime/client/scripts/bench-apps.ts` too, so that the new times are not compared
+with the earlier ones. `--quick` checks in a short time that the benchmark works.
+
 ## How the work of a press grows
 
 `deno task bench-pages` counts at one size of the data. The server test
@@ -333,6 +386,49 @@ new number. After an intended change, run the test with `CF_ACCEPT_WORK=1`, whic
 writes the new numbers, and commit the file. A press whose growth is not 0 needs a
 `reason` in the file, which says why it grows or what will repair it. A change
 that repairs a press lowers its numbers in the same pull request.
+
+## How the information-flow check grows
+
+Every write is checked: may the person read what the handler read, and may the
+result be stored where the handler puts it? The answer depends on the labels of
+the rows. The `labels` workload of `gate-a`
+([source](../../runtime/core/workloads/document_control/harness/labels.rs))
+shows how the time of this check grows with the number of different labels.
+
+The workload is a test application, not a shipped one. It is an inbox of 1,000
+offers. Only the owner may read an offer, and each offer has evidence of who
+sent it. The offers come from 10, 100 or 1,000 senders, so they have as many
+different labels. The owner's event counts the open offers and stores the number
+for the owner alone. The number of rows is the same at each size, so a
+difference between the sizes comes from the labels.
+
+A timing includes the server's work with labels for one event. It opens the
+labels of the space, gives each row its label, runs the handler, and checks the
+value that the handler writes. The server can open the labels more than once for an
+event. The workload does so once. The label records are already in memory, as on
+a server that has handled an earlier event of the space. The timing leaves out
+reading the rows from the store and writing the result to the disk.
+
+[A run of the workflow](https://github.com/commonfabric/labs/actions/runs/52429945123)
+on 2026-12-29 had these lowest times of 300 samples. It measured commit
+`b1859d9c88`, in a release build with Rust 1.100.1, on `ubuntu-32-core` with an
+Intel Xeon Platinum 8573C:
+
+| Different labels | Lowest time |
+| ---------------- | ----------- |
+| 10               | 7.9 ms      |
+| 100              | 8.3 ms      |
+| 1,000            | 11.7 ms     |
+
+The time grows in proportion to the number of labels, by about 4 µs for each
+label. Most of the time at each size does not depend on the number of labels.
+
+To run it:
+
+```bash
+cd runtime/core
+cargo run --release --locked -p commonfabric-core-workloads --example gate-a -- labels
+```
 
 ## The nightly comparison of the Topics page
 
@@ -431,6 +527,20 @@ When `main` can use the patterns of no commit, nothing is compared. The run then
 fails, also with `--report-only`, so that missing timings are noticed. A
 replaced baseline does not fail a run.
 
+## The nightly comparison of FabriChat, Lunch Poll and Home
+
+The Apps timing workflow (`.github/workflows/apps-timing.yml`) compares the times
+of `deno task bench-apps`, and the bytes that each step moves over the page's
+socket. `deno task bench-apps-guard` runs it locally. It orders the runs, repeats
+a failure and searches for the cause as the comparison of the server does.
+`runtime/client/bench/apps-timing-baseline.json` names its baseline commit and its
+limits. Its workflow passes `--report-only`, so a slowdown does not fail it.
+
+The `bench-apps.ts` of this checkout times both versions. Each version runs its own
+`cf`, web shell and patterns, so an app that does more work also counts as slower.
+The baseline can therefore be older than the benchmark, as long as its pages have
+the same controls.
+
 ## When the nightly comparison comments on a pull request
 
 A nightly comparison that fails because of a slowdown lists the slow actions in
@@ -457,13 +567,13 @@ between nights. A hidden line in the first comment holds it.
 If your pull request got such a comment, do one of these:
 
 - **Repair the slowdown** in a new pull request. `deno task bench-topics-guard`,
-  `deno task bench-server-guard` or `deno task bench-patterns-guard` runs the same
-  comparison locally. The nightly run passes again when the action is within its
-  limit.
+  `deno task bench-server-guard`, `deno task bench-patterns-guard` or
+  `deno task bench-apps-guard` runs the same comparison locally. The nightly run
+  passes again when the action is within its limit.
 - **Accept the cost.** Move the accepted version forward to a commit that contains
-  your change, in `topics-timing-baseline.json`, `server-timing-baseline.json` or
-  `pattern-timing-baseline.json` in `runtime/client/bench/`. State the timings
-  before and after in the pull request.
+  your change, in `topics-timing-baseline.json`, `server-timing-baseline.json`,
+  `pattern-timing-baseline.json` or `apps-timing-baseline.json` in
+  `runtime/client/bench/`. State the timings before and after in the pull request.
 - **Say that it is not the cause**, in a reply. The search names the first version
   that is nearer to the slow one, and the limit is measured from the accepted version. Smaller
   slowdowns that merged earlier can therefore be part of the change.

@@ -237,6 +237,7 @@ fn partition_position(base: &SpacePositions, partition: u32) -> u64 {
 pub(super) struct BatchRows {
     pub(super) sender_origins: crate::binding::sender::Origins,
     pub(super) changes: BTreeMap<RowKey, RowChange>,
+    pub(super) personal_columns: BTreeSet<RowKey>,
     /// Mutated rows that were absent at both ends of the batch diff.
     pub(super) transient_deletes: BTreeSet<RowKey>,
     pub(super) touched: BTreeMap<u32, Option<[u8; 32]>>,

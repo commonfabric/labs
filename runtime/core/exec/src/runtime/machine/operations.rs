@@ -10,13 +10,14 @@ use commonfabric_core_oplib::{profile::BootstrapLibraryOp, search, vector};
 use super::{Datum, Failure, FailureKind, Frame, Machine, RunFault, Slot, Step, Value};
 use crate::runtime::{Change, CollectionEdit, Destination, Read, Reference, numeric};
 
-/// Operations of the library that convert the text in their first argument. An
-/// event pays for that text if it carries it (CORE-111).
-const CONVERTS_TEXT: [u32; 4] = [
+/// Operations of the library that convert the text or the bytes in their first
+/// argument. An event pays for that argument if it carries it (CORE-111).
+const CONVERTS: [u32; 5] = [
     BootstrapLibraryOp::BytesFromBase64 as u32,
     BootstrapLibraryOp::BytesFromHex as u32,
     BootstrapLibraryOp::BytesFromText as u32,
     BootstrapLibraryOp::HtmlToMarkdown as u32,
+    BootstrapLibraryOp::ParseMail as u32,
 ];
 
 // The compiled member loop pairs each handle with its exported fields.
@@ -232,6 +233,7 @@ impl Machine<'_, '_, '_> {
             for entry in entries {
                 // A failed property leaves the others available (VIEW-79).
                 let value = vm.datum(frame.slot(entry.value)?)?;
+                let value = vm.held(value)?;
                 fields.push((entry.field, vm.record_field(ty, entry.field, value)?));
             }
             Ok(())
@@ -249,8 +251,8 @@ impl Machine<'_, '_, '_> {
         self.branch_on()?;
         let unspent = match (op, arguments.first()) {
             (LibraryOpId::JSON_PARSE | LibraryOpId::JSON_DECODE, Some(text)) => self.parses(text),
-            (_, Some(text)) if CONVERTS_TEXT.contains(&op.0) => {
-                self.parses(text);
+            (_, Some(source)) if CONVERTS.contains(&op.0) => {
+                self.parses(source);
                 0
             }
             _ => 0,
@@ -484,6 +486,8 @@ impl Machine<'_, '_, '_> {
             return Ok(Value::Bool(left.value == right.value));
         }
         if matches!(op, RefEq { .. } | Distance { .. }) {
+            let left = self.freeze(left.into_owned(), 0)?;
+            let right = self.freeze(right.into_owned(), 0)?;
             self.inspect(&left, false)?;
             self.inspect(&right, false)?;
             if let Distance { metric, .. } = op {
@@ -648,6 +652,8 @@ impl Machine<'_, '_, '_> {
                 if let Some(from) = BootstrapLibraryOp::elements_from(op.0) {
                     return self.choose_elements(frame, *op, from, arguments);
                 }
+                #[cfg(not(target_arch = "wasm32"))]
+                let before = self.fuel.remaining();
                 let (arguments, unspent) = match self.inspected_args(frame, *op, arguments) {
                     Err(Failure(kind))
                         if *op == LibraryOpId::UNAVAILABLE
@@ -721,6 +727,7 @@ impl Machine<'_, '_, '_> {
                                 let array = world.member_values.get(&slot).filter(|_| window);
                                 let Some(array) = array else {
                                     // An instance without values has no queries either.
+                                    // Another one names each query that it lacks.
                                     let slot = (handle, interface, window.then_some(field));
                                     let name = if window {
                                         contract.outputs.get(&field).map(|o| &o.name)
@@ -892,7 +899,26 @@ impl Machine<'_, '_, '_> {
                     &self.operation_label()?,
                     &mut self.fuel,
                 )?;
-                return self.library_result(value);
+                // A few bytes of a message give many values.
+                #[cfg(not(target_arch = "wasm32"))]
+                if op.0 == BootstrapLibraryOp::ParseMail as u32 {
+                    // A short parse can leave part of the event's allowance
+                    // unused. It cannot pay for the next operation (CORE-111).
+                    let unused = self.fuel.remaining().saturating_sub(before);
+                    if unused > 0 {
+                        self.fuel = super::Fuel::new(before);
+                        self.input.used -= unused;
+                    }
+                    self.allocate_children(&value)?;
+                }
+                let mut result = self.library_result(value)?;
+                if BootstrapLibraryOp::keeps_writer(op.0)
+                    && let (Some(result), [text]) = (&mut result, arguments.as_slice())
+                {
+                    let label = &mut result.datum.label;
+                    *label = self.labels.with_writer(label, &text.label)?;
+                }
+                return Ok(result);
             }
             RecordGet { record, field } => {
                 return self.project(frame, *record, FieldId(*field));
@@ -1045,7 +1071,7 @@ impl Machine<'_, '_, '_> {
             }
             OptionalNone => Value::Undefined,
             OptionalSome { value } | UnionNew { value, .. } => {
-                let payload = self.members(|vm| vm.arg(frame, *value))?;
+                let payload = self.members(|vm| vm.part(frame, *value))?;
                 match instruction.operation {
                     UnionNew { tag, .. } => Value::Union { tag, payload },
                     _ => Value::Some(payload),
@@ -1290,7 +1316,8 @@ impl Machine<'_, '_, '_> {
                 return Ok(Some(Slot::immutable(self.with_branch(value)?)));
             }
             SearchRanks { keys, target, spec } => {
-                let (keys, target) = self.pair(frame, *keys, *target)?;
+                let keys = self.frozen_arg(frame, *keys)?;
+                let target = self.arg(frame, *target)?;
                 return self.search_ranks(&keys, &target, spec).map(Some);
             }
             ReasonOf { .. } => return Err(Failure::invalid_plan()),
@@ -1592,9 +1619,11 @@ impl Machine<'_, '_, '_> {
         let mut label = self.operation_label()?;
         let reply = if Request::idle(payload) {
             Reply::Idle
-        } else if let Some(mut request) = Request::encode(payload, self.labels) {
+        } else if let Some(mut request) =
+            Request::encode(payload, self.labels, Some((self.plan, rule)))
+        {
             request.label = label.clone();
-            self.charge(request.bytes.len() as u64)?;
+            self.charge((request.bytes.len() + request.key.len()) as u64)?;
             match host.key(rule, &request, self.labels) {
                 Err(error) => Reply::Settled(Err(error.into())),
                 Ok(key) => {
@@ -1618,7 +1647,7 @@ impl Machine<'_, '_, '_> {
                     let current = rows.get(&stored);
                     let answer = current.or_else(|| {
                         let sink = host.previous_sink(rule)?;
-                        let previous = key.with_sink(sink, &request.bytes);
+                        let previous = key.with_sink(sink, &request.key, &request.bytes);
                         let stored = crate::RowKey {
                             relation: RelationId(rule.0),
                             id: Id::from_bytes(previous.row_id(self.environment.identity)),
@@ -1669,6 +1698,17 @@ impl Machine<'_, '_, '_> {
         Ok(reply.record(self.plan, output, &label))
     }
 
+    /// The reference keeps the label of what the argument holds now, even
+    /// when the array it points to changes before the instance is made.
+    fn inspect_binding(&mut self, value: &Datum) -> Step<()> {
+        if value.has_aliases() {
+            let snapshot = self.freeze(value.clone(), 0)?;
+            self.inspect(&snapshot, false)
+        } else {
+            self.inspect(value, false)
+        }
+    }
+
     /// Adds arguments to a pattern. With `freeze`, a later change of an array no
     /// longer reaches them.
     fn pattern_bind(
@@ -1681,7 +1721,7 @@ impl Machine<'_, '_, '_> {
         let Reference::Pattern { use_id, bindings } = Self::reference(reference)? else {
             return Err(Failure::invalid_value());
         };
-        self.inspect(reference, false)?;
+        self.inspect_binding(reference)?;
         let mut bindings = bindings.clone();
         for (input, value) in additions {
             let value = if freeze {
@@ -1689,7 +1729,7 @@ impl Machine<'_, '_, '_> {
             } else {
                 self.arg(frame, *value)?
             };
-            self.inspect(&value, false)?;
+            self.inspect_binding(&value)?;
             if bindings.insert(*input, value).is_some() {
                 return Err(Failure::invalid_value());
             }

@@ -4,10 +4,9 @@
 use super::{Peer, application::inputs as arguments, create::Live};
 use crate::{
     lifecycle::now,
-    plans::ReviewCrypto,
     protocol::{EventMessage, ReasonClass, Unsupported},
 };
-use commonfabric_core_abi::space::{decode_evidence, read_arguments};
+use commonfabric_core_abi::space::read_arguments;
 use commonfabric_core_exec::space_instance::{AdminError, MergeVerdict, PrincipalId, Replay, Role};
 use commonfabric_core_ir::{
     identity::Id,
@@ -264,6 +263,7 @@ impl Live {
                 EventOverlay::new(EventOutcome::Invocation {
                     applied: true,
                     receipt: Box::new(crate::protocol::call::Outcome {
+                        not_kept: vec![],
                         observation: None,
                         generation: self.generation,
                         event: Some(m.client_event_id.clone()),
@@ -294,10 +294,7 @@ impl Live {
         }
         match (m.handler, args.len()) {
             (6, 1) => {
-                let proof = m.evidence.as_deref().and_then(decode_evidence);
-                let report =
-                    self.core
-                        .recover(&ReviewCrypto, session, n()?, proof.as_ref(), time)?;
+                let report = self.core.recover(session, n()?, time)?;
                 return Ok(commonfabric_core_exec::space_instance::recovery_result(
                     &report,
                 ));

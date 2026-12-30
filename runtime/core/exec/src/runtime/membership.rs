@@ -162,6 +162,18 @@ impl MemberSnapshot {
 }
 
 impl World {
+    /// For a row that came with an export, read membership through the
+    /// same instance as the export, for the same viewer.
+    fn row_provider(&self, session: &Session, reference: Option<&Value>) -> Option<Value> {
+        let Value::Reference(Reference::Row(key)) = reference? else {
+            return None;
+        };
+        let read = self.references.get(key)?;
+        let provider = read.provider?;
+        read.get(session).ok()?;
+        Some(Value::Reference(Reference::Handle(provider)))
+    }
+
     /// LANG-125 uses the same audience as members, even when the plan
     /// requests only the role. SPACE-10 is implicit for local reads.
     pub(super) fn my_role(
@@ -171,7 +183,8 @@ impl World {
         labels: &mut LabelDictionary,
     ) -> Result<(Option<Role>, TimedLabel), KernelFault> {
         let local = || (session.viewer_role, Some(labels.public()));
-        let (role, audience) = match reference {
+        let provider = self.row_provider(session, reference);
+        let (role, audience) = match provider.as_ref().or(reference) {
             None | Some(Value::Record(_)) => local(),
             Some(Value::Reference(Reference::Row(key))) => match self.references.get(key) {
                 Some(read) => (
@@ -211,7 +224,8 @@ impl World {
         labels: &mut LabelDictionary,
     ) -> Result<MemberSnapshot, UnavailableReason> {
         use UnavailableReason::Refused;
-        match reference {
+        let provider = self.row_provider(session, reference);
+        match provider.as_ref().or(reference) {
             Some(Value::Reference(Reference::Row(key))) => {
                 if let Some(read) = self.references.get(key) {
                     if read.viewer_role(session).is_ok_and(|r| r >= Role::Reader) {
@@ -338,7 +352,7 @@ impl MemberSnapshot {
         let actor = PrincipalId(
             commonfabric_core_identity::parse_mldsa65_did(reader).map_err(|_| Refused)?,
         );
-        let role = crate::space_instance::role(store.members(), actor, true).ok_or(Refused)?;
+        let role = crate::space_instance::role(store.members(), actor).ok_or(Refused)?;
         if store
             .admin_changes(0)
             .map_err(|_| Refused)?
@@ -465,6 +479,54 @@ mod tests {
             assert_eq!(actual, role);
             assert_eq!(&label, if shared { &space } else { &viewer });
             assert_eq!(labels.can_write_ids(&label, &space), Ok(shared));
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_returned_row_uses_the_membership_of_its_provider() {
+        let mut labels = LabelDictionary::new();
+        let viewer = session(Some(Role::Owner), &labels);
+        let source = audience(&mut labels, &["Ada", "Bob"]);
+        let id = Id::from_bytes([3; 32]);
+        let key = RowKey {
+            relation: RelationId(1),
+            id: Id::from_bytes([4; 32]),
+        };
+        let row = crate::Row {
+            existence: source.clone(),
+            fields: Default::default(),
+        };
+        let mut world = World::default();
+        crate::eval::member::receive(
+            &mut world,
+            &viewer,
+            id,
+            [(key.clone(), row)].into(),
+            &mut labels,
+        )
+        .unwrap();
+        let reference = Value::Reference(Reference::Row(key));
+        for reader in ["Ada", "Bob"] {
+            world
+                .instance_roles
+                .insert(id, (reader.into(), Some(Role::Reader), source.clone()));
+            world.instance_members.insert(
+                id,
+                (reader.into(), MemberSnapshot::new(&[], source.clone())),
+            );
+            let (role, mark) = world
+                .my_role(&viewer, Some(&reference), &mut labels)
+                .unwrap();
+            let members = world.space_members(&viewer, Some(&reference), &mut labels);
+            if reader == "Ada" {
+                assert_eq!(role, Some(Role::Reader));
+                assert_eq!(mark, source);
+                assert_eq!(members.unwrap().label, source);
+            } else {
+                assert_eq!(role, None);
+                assert!(matches!(members, Err(UnavailableReason::Refused)));
+            }
         }
     }
 

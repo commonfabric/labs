@@ -181,7 +181,7 @@ export async function deployment(
     ]),
   );
   const config = JSON.parse(await Deno.readTextFile(join(dir, "server.json")));
-  const settings = { release_by_gesture: enabled, skip_for_integrity: enabled };
+  const settings = { release_by_gesture: enabled };
   await Deno.writeTextFile(
     join(dir, "server.json"),
     JSON.stringify({ ...config, ...settings }),

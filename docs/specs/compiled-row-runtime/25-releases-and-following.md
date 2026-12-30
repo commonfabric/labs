@@ -615,6 +615,12 @@ pattern to the other.
   | --- | --- | --- |
   | A delegation's scope that names a verb | It admits the paired verb, and no verb without a pair | [IDENT-14](22-identity-and-delegation.md#acting-for-a-principal), at each use |
 
+  The space may run a plan that its server compiled from that newest release
+  (LIFE-99). The map then takes effect in the same way, and the link still
+  starts at the release's plan. A space that has not installed the newest
+  release installs it first, also if its server's plan is the same as that
+  release's.
+
   A binding of an input, a consumer of an export, a name, and a stored
   pattern reference belong to an instance or name a plan of the
   deprecated lineage, and none passes. Evidence of a gesture never passes
@@ -868,7 +874,9 @@ claim that a follower is safe from a publisher it chose to follow.
   No instance is made or moved, no row changes, no input is bound, and
   the deprecated lineage takes a later release. A map that names another
   publisher's publication, and any map under the mode `review`, changes
-  nothing until an owner's `apply`. `deprecate` refuses a map with an
+  nothing until an owner's `apply`. A space whose server compiled the newest
+  release again takes the map too, and again after a restore from a backup.
+  `deprecate` refuses a map with an
   identifier that neither plan declares (FOLLOW-49, FOLLOW-50, FOLLOW-56
   to FOLLOW-58).
 - **T-FOLLOW-16. Surfaces.** Each verb and view of FOLLOW-51 and
@@ -925,7 +933,7 @@ specification. Every other row is built as proposed and marked.
 | Item | Proposed here | Alternatives |
 | --- | --- | --- |
 | What a follow conveys | FOLLOW-28: the admission of one kind of event, and no integrity | The issuer's integrity for what the upgrade writes |
-| Who reads a publication and its material | FOLLOW-7: the audience the publisher declared | Whoever may receive the plan in the source (LABEL-96) |
+| Who reads a publication and its material | FOLLOW-7: the audience the publisher declared | Whoever may read the revision in the original space (LABEL-96) |
 | What a follower's read tells the source | FOLLOW-43, under the ruling that a subscription across spaces is a flow to the source | A read that names the following space, so a publisher can count followers |
 
 ## Open questions

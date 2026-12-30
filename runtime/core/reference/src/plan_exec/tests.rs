@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use commonfabric_core_ir::identity::{Cause, SpaceIdentity, mint};
 use commonfabric_core_kernel::{
     Atom, Clearance, IntegrityAtom, IntegrityPattern, Label, LabelDictionary, MemoPosition,
-    Recipient, TimedLabel, make_principal,
+    Recipient, TimedLabel, links::direct_event, make_principal,
 };
 use commonfabric_core_oplib::{Fuel, collections::Family, profile::BootstrapLibraryOp as Profile};
 
@@ -419,6 +419,18 @@ impl Fixture {
             ),
             (LibraryOpId(4), LibraryOp::Search("tokenize")),
             (LibraryOpId(5), LibraryOp::Collection(Family::Json, "parse")),
+            (
+                LibraryOpId(Profile::StringTrim as u32),
+                LibraryOp::String("trim"),
+            ),
+            (
+                LibraryOpId(Profile::StringSplit as u32),
+                LibraryOp::String("split"),
+            ),
+            (
+                LibraryOpId(Profile::StringCharacters as u32),
+                LibraryOp::String("characters"),
+            ),
         ]);
         let environment = Environment {
             delegate: self.delegate,
@@ -993,6 +1005,30 @@ fn a_record_holds_the_value_of_an_optional_field() {
     assert_eq!(fields[&1], present);
 }
 
+/// Holding the list before and after an append gives two names to the
+/// same list. The removed element no longer labels either one (LABEL-117).
+#[test]
+fn a_group_keeps_the_live_list_when_a_private_element_is_removed() {
+    let mut fixture = Fixture::new();
+    let mut plan = plan();
+    let mut body = Body::new(&[INT, INT]);
+    let array = |elements| Operation::ArrayNew { elements };
+    let push = |array, value| Operation::ArrayPush { array, value };
+    let list = body.add(array(vec![]), Some(OTHER));
+    let groups = body.add(array(vec![list]), Some(OTHER));
+    body.add(push(list, v(0)), Some(NUMBER));
+    body.add(push(groups, list), Some(NUMBER));
+    body.add(Operation::ArrayPop { array: list }, Some(INT));
+    body.add(push(list, v(1)), Some(NUMBER));
+    let main = handler(&mut plan, body.finish(ret(groups.0)), &[]);
+    let item = fixture.public(Value::Int(4));
+    let args = vec![fixture.hidden(Value::Int(3)), item.clone()];
+    let run = fixture.run(&plan, main, args, 256);
+    let group = fixture.public(Value::Array(vec![item]));
+    let expected = fixture.public(Value::Array(vec![group.clone(), group]));
+    assert_eq!(run.result.unwrap(), expected);
+}
+
 /// The engine's tests compare more cases with this interpreter
 /// (`exec/tests/execution/lookups.rs`).
 #[test]
@@ -1010,26 +1046,27 @@ fn a_value_that_is_too_deep_fails_with_the_label_of_what_is_nested_in_it() {
     for push in [false, true] {
         let mut plan = plan();
         let mut body = Body::new(&[OTHER]);
-        let first = if push { vec![] } else { vec![v(0)] };
+        let held = body.add(array(vec![v(0)]), Some(OTHER));
+        let first = if push { vec![] } else { vec![held] };
         let outer = body.add(array(first), Some(OTHER));
         if push {
             body.add(
                 Operation::ArrayPush {
                     array: outer,
-                    value: v(0),
+                    value: held,
                 },
                 Some(NUMBER),
             );
         }
         let main = handler(&mut plan, body.finish(ret(outer.0)), &[]);
-        let fits = nested(&fixture, MAX_DEPTH - 1);
+        let fits = nested(&fixture, MAX_DEPTH - 2);
         let run = fixture.run(&plan, main, vec![fits.clone()], 1_000);
         let result = run.result.unwrap();
         let Value::Array(items) = &*result.value else {
             panic!("expected an array")
         };
-        assert_eq!(items[0], fits, "{push}");
-        let deeper = nested(&fixture, MAX_DEPTH);
+        assert_eq!(items[0], fixture.public(Value::Array(vec![fits])), "{push}");
+        let deeper = nested(&fixture, MAX_DEPTH - 1);
         let run = fixture.run(&plan, main, vec![deeper], 1_000);
         let expected = FaultObservation {
             fault: RunFault::ResourceLimit,
@@ -1060,9 +1097,15 @@ fn a_pattern_reference_keeps_each_argument_with_its_label() {
     // The number is how often the handler gives the same argument.
     let mut run = |times| {
         let mut body = Body::new(&[INT]);
+        let list = body.add(
+            Operation::ArrayNew {
+                elements: vec![v(0)],
+            },
+            Some(OTHER),
+        );
         let mut reference = body.add(Operation::PatternRef { sub_plan: used }, Some(OTHER));
         for _ in 0..times {
-            let bindings = [(input, v(0))].into();
+            let bindings = [(input, list)].into();
             reference = body.add(
                 Operation::PatternBind {
                     reference,
@@ -1081,7 +1124,8 @@ fn a_pattern_reference_keeps_each_argument_with_its_label() {
         panic!("expected a pattern reference")
     };
     assert_eq!(*use_id, used);
-    assert_eq!(bindings[&input], fixture.hidden(Value::Int(3)));
+    let item = fixture.hidden(Value::Int(3));
+    assert_eq!(*bindings[&input].value, Value::Array(vec![item]));
     assert_eq!(bound.label, fixture.secret);
     assert_eq!(twice.fault, RunFault::InvalidValue);
     assert_eq!(twice.label, fixture.secret);
@@ -2591,6 +2635,120 @@ fn t_label_45_a_write_claims_only_what_its_origin_shows() {
                 assert!(label.integrity().contains(atom), "{origin:?} {kind}");
             }
         }
+    }
+}
+
+/// LABEL-109. A stored text has the mark of its own value and not that of the
+/// text that it replaces. A text without the spaces around it is still its own.
+#[test]
+fn a_stored_text_keeps_the_mark_that_a_person_entered_it() {
+    let mark = vec![direct_event("did:alice".into())];
+    for (entered, trim) in [(true, false), (false, false), (true, true), (false, true)] {
+        let mut fixture = Fixture::new();
+        let marked = fixture.labels.intern(Label {
+            integrity: mark.clone(),
+            ..Label::default()
+        });
+        let url = "https://example.org/";
+        let input = if trim {
+            "  https://example.org/  "
+        } else {
+            url
+        };
+        let [typed, plain] = [marked.unwrap(), fixture.public.clone()]
+            .map(|label| Datum::new(Value::Text(text(input)), label));
+        let (previous, next) = if entered {
+            (plain, typed)
+        } else {
+            (typed, plain)
+        };
+        let row = fixture.world.rows.get_mut(&fixture.row).unwrap();
+        row.fields.insert(FIELD, previous);
+
+        let mut plan = plan();
+        let TypeDef::Row { fields } = &mut plan.types[ROW.0 as usize] else {
+            panic!()
+        };
+        fields.get_mut(&FIELD).unwrap().ty = TEXT;
+        let relation = plan.relations.get_mut(&RELATION).unwrap();
+        relation.fields.get_mut(&FIELD).unwrap().ty.ty = TEXT;
+        let mut body = Body::new(&[OTHER, TEXT]);
+        let trimmed = body.add(
+            Operation::Library {
+                op: LibraryOpId(Profile::StringTrim as u32),
+                arguments: vec![v(1)],
+                regex: None,
+            },
+            Some(TEXT),
+        );
+        body.add(
+            Operation::RowSet {
+                row: v(0),
+                field: FIELD,
+                value: if trim { trimmed } else { v(1) },
+            },
+            None,
+        );
+        let edit = handler(&mut plan, body.finish(Exit::Return { value: None }), &[]);
+        let run = fixture.run(&plan, edit, vec![fixture.link(), next], 256);
+        assert!(run.result.is_ok(), "{:?}", run.result);
+        let Change::Set(_, _, stored) = &run.changes[0].change else {
+            panic!()
+        };
+        assert_eq!(*stored.value, Value::Text(text(url)));
+        let expected = if entered { mark.as_slice() } else { &[] };
+        let label = fixture.labels.resolve(&stored.label).unwrap();
+        assert_eq!(label.integrity(), expected);
+    }
+}
+
+/// Selecting a piece of entered text does not give that piece the entry
+/// mark, even when it has the same characters as the input.
+#[test]
+fn a_piece_of_a_typed_text_is_computed() {
+    for op in [Profile::StringSplit, Profile::StringCharacters] {
+        let mut fixture = Fixture::new();
+        let marked = fixture
+            .labels
+            .intern(Label {
+                integrity: vec![direct_event("did:alice".into())],
+                ..Label::default()
+            })
+            .unwrap();
+        let mut plan = plan();
+        let mut body = Body::new(&[TEXT, INT]);
+        let array = body.add(
+            Operation::Library {
+                op: LibraryOpId(op as u32),
+                arguments: vec![v(0)],
+                regex: None,
+            },
+            Some(OTHER),
+        );
+        let item = body.add(
+            Operation::ArrayGet {
+                array,
+                index: v(1),
+                out_of_range: OutOfRange::Fault,
+            },
+            Some(TEXT),
+        );
+        let main = handler(&mut plan, body.finish(ret(item.0)), &[]);
+        let args = vec![
+            Datum::new(Value::Text(text("a")), marked),
+            fixture.public(Value::Int(0)),
+        ];
+        let run = fixture.run(&plan, main, args, 512);
+        let value = run.result.unwrap();
+        assert_eq!(*value.value, Value::Text(text("a")));
+        assert!(
+            fixture
+                .labels
+                .resolve(&value.label)
+                .unwrap()
+                .integrity()
+                .is_empty()
+        );
     }
 }
 

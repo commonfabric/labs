@@ -316,7 +316,7 @@ pub fn released_rows(bytes: &[u8], delta: bool) -> Option<Vec<[u8; 32]>> {
                 r.take(36).ok()?;
             }
             3 => ids.views(&mut r).ok()?,
-            4 => ids.0.extend(session_rows(&mut r).ok()?),
+            tag @ (4 | 5) => ids.0.extend(session_rows(tag, &mut r).ok()?),
             _ => return None,
         }
     }
@@ -329,27 +329,53 @@ pub fn released_rows(bytes: &[u8], delta: bool) -> Option<Vec<[u8; 32]>> {
     Some(ids.0)
 }
 
-/// Reads the session values that an event left in its tab, and returns the rows
-/// that they name.
-pub fn session_rows(frame: &mut Reader<'_>) -> Result<Vec<[u8; 32]>> {
+/// Reads what an event left in its tab, and returns the rows that it names. The
+/// `tag` of the edit is 4 for fields and 5 for lists and for the fields whose
+/// values the tab does not get.
+pub fn session_rows(tag: u8, frame: &mut Reader<'_>) -> Result<Vec<[u8; 32]>> {
     let len = frame.u32()? as usize;
     let mut r = Reader::payload(frame.take(len)?);
     let mut ids = Identifiers::default();
     crate::payload::identifier(&mut r)?;
     r.take(32)?;
-    for _ in 0..r.count(65536, 9)? {
-        r.take(8)?;
-        ids.field(&mut r)?;
-        for _ in 0..r.count(65536, 4)? {
-            skip_blob(&mut r)?;
-        }
-        for _ in 0..r.count(65536, 36)? {
-            ids.0.push(r.fixed()?);
-            r.u32()?;
+    let lists = match tag {
+        4 => false,
+        5 => flag(&mut r)?,
+        _ => return Err(Error::Encoding),
+    };
+    if lists {
+        ids.lists(&mut r)?;
+    }
+    let fields = r.count(65536, if tag == 5 { 8 } else { 9 })?;
+    if tag == 5 && !lists && fields == 0 {
+        return Err(Error::Encoding);
+    }
+    let mut last = None;
+    for _ in 0..fields {
+        ascending(&mut last, (r.u32()?, r.u32()?))?;
+        if tag == 4 {
+            ids.tab_value(&mut r)?;
         }
     }
     r.finish()?;
     Ok(ids.0)
+}
+
+fn flag(r: &mut Reader<'_>) -> Result<bool> {
+    match r.byte()? {
+        0 => Ok(false),
+        1 => Ok(true),
+        _ => Err(Error::Encoding),
+    }
+}
+
+/// The scanner and the browser accept the same order for each session table.
+fn ascending<K: Ord>(last: &mut Option<K>, key: K) -> Result<()> {
+    if last.as_ref().is_some_and(|previous| previous >= &key) {
+        return Err(Error::Encoding);
+    }
+    *last = Some(key);
+    Ok(())
 }
 
 #[derive(Default)]
@@ -362,6 +388,55 @@ fn skip_blob(r: &mut Reader<'_>) -> Result<()> {
 }
 
 impl Identifiers {
+    /// Reads the changes of the lists of a tab.
+    fn lists(&mut self, r: &mut Reader<'_>) -> Result<()> {
+        let mut relation = None;
+        for _ in 0..r.count(65536, 13)? {
+            ascending(&mut relation, r.u32()?)?;
+            skip_blob(r)?;
+            let withheld = flag(r)?;
+            let steps = r.count(65536, 33)?;
+            if withheld && steps != 0 {
+                return Err(Error::Encoding);
+            }
+            for _ in 0..steps {
+                let place = r.byte()?;
+                self.0.push(r.fixed()?);
+                match place {
+                    0 => continue,
+                    1 => {}
+                    2 => _ = r.take(40)?,
+                    3 => self.0.push(r.fixed()?),
+                    _ => return Err(Error::Encoding),
+                }
+                let mut field = None;
+                for _ in 0..r.count(65536, 5)? {
+                    ascending(&mut field, r.u32()?)?;
+                    if flag(r)? {
+                        self.tab_value(r)?;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Reads a value of the tab with its labels and the rows that it names.
+    fn tab_value(&mut self, r: &mut Reader<'_>) -> Result<()> {
+        self.field(r)?;
+        for _ in 0..r.count(65536, 4)? {
+            skip_blob(r)?;
+        }
+        let mut last = None;
+        for _ in 0..r.count(65536, 36)? {
+            let id = r.fixed()?;
+            ascending(&mut last, id)?;
+            self.0.push(id);
+            r.u32()?;
+        }
+        Ok(())
+    }
+
     fn row(&mut self, r: &mut Reader<'_>) -> Result<()> {
         r.u32()?;
         self.0.push(r.fixed()?);
@@ -507,6 +582,116 @@ impl Identifiers {
 mod tests {
     use super::*;
     use serde_json::{Value, json};
+
+    /// One tab result in a delta, with an event identifier and a plan hash.
+    fn tab(tag: u8, payload: &[u8]) -> Option<Vec<[u8; 32]>> {
+        let mut result = 1u32.to_le_bytes().to_vec();
+        result.push(8);
+        result.extend([3; 32]);
+        result.extend(payload);
+        let mut delta = 1u32.to_le_bytes().to_vec();
+        delta.push(tag);
+        delta.extend((result.len() as u32).to_le_bytes());
+        delta.extend(result);
+        released_rows(&delta, true)
+    }
+
+    #[test]
+    fn a_session_table_names_rows_only_when_its_keys_ascend() {
+        let mut fields = 2u32.to_le_bytes().to_vec();
+        let mut kept = vec![0];
+        kept.extend(2u32.to_le_bytes());
+        for field in [4u32, 5] {
+            for table in [&mut fields, &mut kept] {
+                table.extend(2u32.to_le_bytes());
+                table.extend(field.to_le_bytes());
+            }
+            fields.extend([0, 1, 6]);
+            fields.extend([7; 32]);
+            fields.extend(0u32.to_le_bytes());
+            fields.extend(2u32.to_le_bytes());
+            for name in [8, 9] {
+                fields.extend([name; 32]);
+                fields.extend(1u32.to_le_bytes());
+            }
+        }
+        assert_eq!(
+            tab(4, &fields).unwrap(),
+            [7, 8, 9, 7, 8, 9].map(|n| [n; 32])
+        );
+        assert_eq!(tab(5, &kept).unwrap(), Vec::<[u8; 32]>::new());
+        for name in [8, 6] {
+            let mut repeated = fields.clone();
+            let second = repeated.len() - 36;
+            repeated[second..second + 32].fill(name);
+            assert!(tab(4, &repeated).is_none());
+        }
+        let second = 4 + (fields.len() - 4) / 2;
+        fields[second + 4] = 4;
+        assert!(tab(4, &fields).is_none());
+        kept[17] = 3;
+        assert!(tab(5, &kept).is_none());
+        assert!(tab(5, &[0; 5]).is_none());
+        assert!(tab(5, &[2; 5]).is_none());
+    }
+
+    #[test]
+    fn a_list_step_names_its_row_and_the_rows_of_its_values_in_order() {
+        let mut lists = vec![1];
+        lists.extend(2u32.to_le_bytes());
+        lists.extend(4u32.to_le_bytes());
+        lists.extend(0u32.to_le_bytes());
+        let withheld = lists.len();
+        lists.push(0);
+        lists.extend(4u32.to_le_bytes());
+        let start = lists.len();
+        lists.push(2);
+        lists.extend([7; 32]);
+        lists.extend([3; 40]);
+        lists.extend(2u32.to_le_bytes());
+        lists.extend(3u32.to_le_bytes());
+        lists.push(0);
+        let second_field = lists.len();
+        lists.extend(4u32.to_le_bytes());
+        lists.extend([1, 0, 1, 6]);
+        lists.extend([9; 32]);
+        lists.extend(1u32.to_le_bytes());
+        lists.extend(1u32.to_le_bytes());
+        lists.push(0);
+        lists.extend(0u32.to_le_bytes());
+        for step in [1, 3, 0] {
+            lists.push(step);
+            lists.extend([8; 32]);
+            if step == 3 {
+                lists.extend([7; 32]);
+            }
+            if step != 0 {
+                lists.extend(0u32.to_le_bytes());
+            }
+        }
+        let second_list = lists.len();
+        lists.extend(5u32.to_le_bytes());
+        lists.extend(0u32.to_le_bytes());
+        lists.push(1);
+        lists.extend(0u32.to_le_bytes());
+        lists.extend(0u32.to_le_bytes());
+        assert_eq!(tab(5, &lists).unwrap(), [7, 9, 8, 8, 7, 8].map(|n| [n; 32]));
+        for (index, byte) in [
+            (withheld, 1),
+            (withheld, 2),
+            (start, 4),
+            (second_field, 3),
+            (second_field + 4, 2),
+            (second_list, 4),
+        ] {
+            let mut invalid = lists.clone();
+            invalid[index] = byte;
+            assert!(tab(5, &invalid).is_none(), "byte {index}");
+        }
+        for end in 0..lists.len() {
+            assert!(tab(5, &lists[..end]).is_none(), "length {end}");
+        }
+    }
 
     fn hex(bytes: &[u8]) -> String {
         bytes.iter().map(|b| format!("{b:02x}")).collect()

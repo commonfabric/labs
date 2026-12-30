@@ -13,7 +13,7 @@ use crate::{
 
 use super::{
     Error, FloorFailure, Input, Location, Result, at_batch, authorize, commit, encode,
-    policy::{Action, Policy, author},
+    policy::{Action, Policy},
 };
 
 /// Every candidate that failed the live integrity check.
@@ -27,6 +27,8 @@ pub struct RecoveryRefusalReport {
 #[derive(Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 pub struct RecoveryReport {
     pub batch: u64,
+    /// The earlier batch chosen by the requester.
+    pub target: u64,
     pub restored: usize,
     pub removed: usize,
     pub expired: Vec<Location>,
@@ -56,15 +58,11 @@ pub fn recover_event(
     event: &crate::space::SpaceEvent<'_>,
     release: impl FnOnce(&RecoveryReport) -> crate::space::SpaceResult,
 ) -> Result<RecoveryReport> {
-    if event.review.is_none() {
-        return Err(crate::binding::Error::Format("Recovery requires review").into());
-    }
     let input = Input {
         actor: event.admission.principal(),
         ingress: event.admission.ingress(),
         now_ms: event.now_ms,
         plan_hash: [0; 32],
-        author: None,
     };
     let (overlay, policy, report) = prepare(store, target, input)?;
     super::commit_event(store, event, overlay, policy, None, release(&report))?;
@@ -77,7 +75,6 @@ fn prepare(
     input: Input,
 ) -> Result<(EventOverlay, Policy, RecoveryReport)> {
     // LIFE-24. The exclusive store borrow holds admission through commit.
-    // RULING-PENDING(LIFE-24)
     authorize(store, input.actor, Role::Owner)?;
     let mut policy = Policy::load(store, &Default::default())?;
     let (overlay, report) = restore(store, target, input.now_ms, Some((&mut policy, input)))?;
@@ -93,8 +90,8 @@ fn prepare(
 /// Stages the writes that return every installed relation to its rows at
 /// `target`, leaving out rows expired at `now_ms`. Every restore supplies
 /// the original defaults for columns added after `target`. An owner's
-/// recovery checks each write against current policy and attributes the
-/// restored values to the owner (LIFE-19). The defaults carry no writer
+/// recovery retains the recorded evidence and joins the declared limits
+/// (LIFE-19, §8.12.10). The defaults carry no writer
 /// evidence (LIFE-6).
 pub(super) fn restore(
     store: &Store,
@@ -112,6 +109,7 @@ pub(super) fn restore(
             Some(&mut overlay.sender_origins),
         )?;
         let mut report = RecoveryReport {
+            target,
             batch: head + 1,
             ..Default::default()
         };
@@ -120,9 +118,6 @@ pub(super) fn restore(
                 |row: &crate::binding::Row| row.expiry.is_some_and(|t| t.expired_at_ms(now_ms));
             for live in snapshot.scan_relation(relation)? {
                 if rows.get(&live.id).is_none_or(expired) {
-                    if let Some((policy, input)) = &mut owner {
-                        policy.delete(store, relation, &live, &author(*input))?;
-                    }
                     overlay.deletes.push((relation, live.id));
                 }
             }
@@ -137,6 +132,13 @@ pub(super) fn restore(
                     continue;
                 }
                 later.supply(&mut row);
+                if !snapshot.accepts_row(relation, &row)? {
+                    return Err(Error::LayoutChanged(Location {
+                        relation,
+                        id,
+                        field: None,
+                    }));
+                }
                 if let Some((policy, input)) = &mut owner {
                     let live = snapshot.get(relation, &id)?;
                     policy.prepare(
@@ -145,7 +147,7 @@ pub(super) fn restore(
                         &mut row,
                         live.as_ref(),
                         None,
-                        Action::Restore(*input, &later),
+                        Action::Restore(input.actor, &later),
                     )?;
                 }
                 overlay.upserts.push((relation, row));

@@ -274,6 +274,7 @@ fn ceiling_decision(
         class: (verdict != Verdict::Allowed).then_some(class),
         verdict,
         raw: Some(DecisionBasis {
+            recipient: None,
             labels: compared,
             evidence: Vec::new(),
         }),
@@ -803,6 +804,7 @@ impl Run {
                 },
                 class: (!allowed).then(Class::evidence),
                 raw: Some(DecisionBasis {
+                    recipient: None,
                     labels: prepared
                         .ifc
                         .as_ref()
@@ -829,11 +831,7 @@ impl Run {
             }
         }
 
-        // A call whose input leaves the deployment is sent only where what
-        // it carries flows to the destination's label: the conversation,
-        // joined with the label of every value the call passes by handle,
-        // so a value the model was not shown does not leave by its handle
-        // (AGENT-56, AGENT-38).
+        // A handle can carry data the model never saw (AGENT-38).
         if let Action::Invoke { place, .. } = &prepared.action
             && mode != EnforcementMode::Disabled
         {
@@ -844,7 +842,7 @@ impl Run {
                     .refuse(prepared, Shown::refused(LoopClass::Ceiling.into(), NO_FLOW))
                     .await;
             }
-            if let Some(destination) = &entry.destination
+            if let Some(recipient) = entry.recipient()
                 && !self.live.providers[*place]
                     .provider
                     .selects_observation(&descriptor.name)
@@ -863,18 +861,11 @@ impl Run {
                         sent = labels::join(&sent, label);
                     }
                 }
-                let target = self.h.setup().destinations.label(destination);
-                let allowed = target
-                    .as_ref()
-                    .is_some_and(|target| labels::flows(&sent, target));
-                let mut compared = vec![ComparedLabel {
+                let allowed = labels::may_send(&sent, recipient);
+                let compared = vec![ComparedLabel {
                     role: LabelRole::Conversation,
                     label: sent,
                 }];
-                compared.extend(target.map(|label| ComparedLabel {
-                    role: LabelRole::Destination,
-                    label,
-                }));
                 prepared.decisions.push(Decision {
                     reason: None,
                     warning: None,
@@ -887,6 +878,7 @@ impl Run {
                     },
                     class: (!allowed).then(|| LoopClass::Destination.into()),
                     raw: Some(DecisionBasis {
+                        recipient: Some(recipient),
                         labels: compared,
                         evidence: Vec::new(),
                     }),

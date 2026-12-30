@@ -8,7 +8,7 @@
  * passes takes part in it beyond the reference itself, so a pattern cannot
  * make a face look proved, and cannot learn the viewer's name for someone.
  *
- * A page with no provider (the labs shell) draws every face as not in the
+ * A page with no provider draws every face as not in the
  * viewer's people, by a fixed label and never by the pattern's text.
  *
  * The finder (`cf-person-input`) asks the same host who the viewer's typed
@@ -89,6 +89,9 @@ export interface SearchOptions {
 
 /** The embedding host's answers. */
 export interface PeopleProvider {
+  /** The viewer’s name for a space, or its title. */
+  space?(did: string): Promise<string | undefined>;
+
   /** Answers every reference of one batch, in order. */
   resolve(
     references: readonly PersonReference[],
@@ -96,9 +99,9 @@ export interface PeopleProvider {
 
   /**
    * Calls `onChange` whenever an answer the host gave may differ from the
-   * last one. It is called once, when the first face is drawn, with the
-   * references drawn then, and stands for every face drawn later; the
-   * returned function ends it when the last face goes.
+   * last one. It is called once, when the first face or space is drawn,
+   * with the person references drawn then. It covers every name drawn
+   * later. The returned function ends it when the last name goes.
    */
   subscribe?(
     references: readonly PersonReference[],
@@ -177,6 +180,11 @@ const UNKNOWN: PersonAnswer = Object.freeze({ state: "unknown" });
 /** An email address or a number with its country, and nothing with a space. */
 const ADDRESS = /^(?:[^\s@\p{Cc}]+@[^\s@\p{Cc}]+|\+\d{4,20})$/u;
 
+/** Whether the finder can offer the text itself as a new address. */
+export function isPersonAddress(text: string) {
+  return text.length <= ADDRESS_LIMIT && ADDRESS.test(text);
+}
+
 /** `picture` where it names a file on `origin` itself, by an absolute path. */
 function ownPicture(picture: string | undefined, origin: string | undefined) {
   if (!picture || !origin || !picture.startsWith("/")) return;
@@ -198,9 +206,7 @@ export function checkedAnswer(
   const state = ownString(value, "state");
   if (state === "unknown") {
     const address = ownString(value, "address");
-    return address && address.length <= ADDRESS_LIMIT && ADDRESS.test(address)
-      ? { state, address }
-      : UNKNOWN;
+    return address && isPersonAddress(address) ? { state, address } : UNKNOWN;
   }
   if (state !== "proved" && state !== "yours") return UNREADABLE;
   const name = ownString(value, "name")?.slice(0, NAME_LIMIT);
@@ -399,6 +405,7 @@ export class People {
   readonly #provider: PeopleProvider;
   readonly #watched = new Map<string, Watched>();
   readonly #queued = new Set<string>();
+  readonly #spaces = new Set<() => void>();
   #batch = 0;
   #stop: (() => void) | undefined;
 
@@ -427,14 +434,17 @@ export class People {
       if (watched.listeners.size) return;
       if (this.#watched.get(key) !== watched) return;
       this.#watched.delete(key);
-      // The last face is gone: so is the host's subscription. Faces that
-      // are redrawn in the same task keep it.
-      queueMicrotask(() => {
-        if (this.#watched.size) return;
-        this.#stop?.();
-        this.#stop = undefined;
-      });
+      this.#release();
     };
+  }
+
+  /** A control redrawn in the same task keeps the subscription. */
+  #release() {
+    queueMicrotask(() => {
+      if (this.#watched.size || this.#spaces.size) return;
+      this.#stop?.();
+      this.#stop = undefined;
+    });
   }
 
   #ask(key: string) {
@@ -443,15 +453,16 @@ export class People {
   }
 
   /**
-   * One subscription for as long as any face is drawn. The set of faces
-   * changing does not end it: the host's change covers all of its people.
+   * One subscription for as long as any face or space name is drawn.
+   * A change covers every name the host supplies.
    */
   #subscribe() {
-    if (this.#stop || !this.#watched.size) return;
+    if (this.#stop || (!this.#watched.size && !this.#spaces.size)) return;
     this.#stop = this.#provider.subscribe?.(
       [...this.#watched.values()].map((entry) => entry.reference),
       () => {
         for (const key of this.#watched.keys()) this.#ask(key);
+        for (const read of this.#spaces) read();
       },
     ) ?? (() => {});
   }
@@ -470,6 +481,31 @@ export class People {
     return found === null || found === undefined
       ? undefined
       : checkedResults(found);
+  }
+
+  /** Follows the name of a space, including for an act with no person. */
+  watchSpace(did: string, show: (name?: string) => void) {
+    let latest = 0;
+    const read = async () => {
+      const batch = ++latest;
+      let name: unknown;
+      try {
+        name = await this.#provider.space?.(did);
+      } catch {
+        // No title is available while the space cannot be read.
+      }
+      if (batch === latest) {
+        show(typeof name === "string" ? name.slice(0, NAME_LIMIT) : undefined);
+      }
+    };
+    this.#spaces.add(read);
+    queueMicrotask(() => this.#subscribe());
+    void read();
+    return () => {
+      latest++;
+      this.#spaces.delete(read);
+      this.#release();
+    };
   }
 
   /** Asks the host to open its own page for a person. */

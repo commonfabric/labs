@@ -20,13 +20,21 @@ pub enum Target {
     Field(RowKey, FieldId),
 }
 
+/// What the page shows where a gesture took place.
+pub(super) struct Place<'a> {
+    pub row: Option<&'a OutputRow>,
+
+    /// The row that a person dropped, from any part of the page (CLIENT-143).
+    pub dropped: &'a PlanTable<Text, Datum>,
+}
+
 /// Resolves one event record in binding order, preserving capture reads.
 #[cfg_attr(target_arch = "wasm32", inline(never))]
 pub(super) fn arguments(
     browser: &BrowserSession,
     gesture: &Gesture,
     binding: &EventBinding,
-    row: Option<&OutputRow>,
+    Place { row, dropped }: Place,
     evaluator: &Evaluator,
     labels: &mut LabelDictionary,
     observed: &mut Observations,
@@ -92,18 +100,26 @@ pub(super) fn arguments(
             }
             EventArgument::Handle { name } => {
                 let reference = gesture.handles.get(name).ok_or(Refusal::Refused)?;
-                let mounted = row.ok_or(Refusal::Refused)?;
                 let value = Value::Reference(reference.clone());
-                if matches!(reference, Reference::Row(key) if Some(key) == owner) {
-                    Datum::new(value, mounted.record.label.clone())
-                } else {
-                    mounted
-                        .fields()?
-                        .values()
-                        .find(|field| *field.value == value)
-                        .ok_or(Refusal::Refused)?
-                        .clone()
+                let value = match row {
+                    _ if gesture.event_type.index_key() == b"cf-drop" => dropped.get(name).cloned(),
+                    Some(mounted) if matches!(reference, Reference::Row(key) if Some(key) == owner) => {
+                        Some(Datum::new(value, mounted.record.label.clone()))
+                    }
+                    Some(mounted) => {
+                        let mut fields = mounted.fields()?.values();
+                        fields.find(|field| *field.value == value).cloned()
+                    }
+                    None => None,
+                };
+                let value = value.ok_or(Refusal::Refused)?;
+                if !crate::cfc::readable(&value, evaluator.session.clearance(), labels)
+                    .map_err(|_| Refusal::Refused)?
+                {
+                    return Err(Refusal::Refused);
                 }
+                let label = value.label.clone();
+                in_detail(plan, input, value, label)
             }
             EventArgument::Payload { name }
                 if name.index_key() == b"detail"
@@ -138,7 +154,6 @@ pub(super) fn arguments(
                             .collect(),
                     )),
                 };
-                // A single-field record carries the scalar from a component event.
                 if matches!(plan.types[input.ty.0 as usize], TypeDef::Principal) {
                     let Value::Text(did) = &*datum.value else {
                         return Err(Refusal::Refused);
@@ -147,16 +162,8 @@ pub(super) fn arguments(
                     commonfabric_core_identity::parse_mldsa65_did(&text)
                         .map_err(|_| Refusal::Refused)?;
                     wrap(Value::Principal(did.clone()))
-                } else if let TypeDef::Record { fields } = &plan.types[input.ty.0 as usize]
-                    && fields.len() == 1
-                    && !matches!(*datum.value, Value::Record(_))
-                {
-                    wrap(Value::Record(PlanTable::from([(
-                        *fields.keys().next().unwrap(),
-                        datum,
-                    )])))
                 } else {
-                    datum
+                    in_detail(plan, input, datum, supplied)
                 }
             }
             EventArgument::Compute { function } => {
@@ -198,6 +205,19 @@ pub(super) fn arguments(
         fields.insert(field.0, value);
     }
     Ok(fields)
+}
+
+/// A record with one field carries the value of a component event in `detail`.
+fn in_detail(plan: &ExecutablePlan, input: &FieldType, value: Datum, label: TimedLabel) -> Datum {
+    match &plan.types[input.ty.0 as usize] {
+        TypeDef::Record { fields }
+            if fields.len() == 1 && !matches!(*value.value, Value::Record(_)) =>
+        {
+            let field = *fields.keys().next().unwrap();
+            Datum::new(Value::Record(PlanTable::from([(field, value)])), label)
+        }
+        _ => value,
+    }
 }
 
 /// The browser sends the four values of a selection. A handler that takes the
@@ -472,11 +492,12 @@ pub(super) fn dependencies(
 /// A tombstone records a known removal. A window can otherwise show
 /// the handle of a row without supplying the row to this recipient.
 pub(super) fn missing(run: &crate::runtime::Run, world: &World) -> bool {
-    run.observations.rows.iter().any(|key| {
-        !world.rows.contains_key(key)
-            && !world.tombstones.contains_key(key)
-            && !run.observations.allocations.contains_key(&key.id)
-    })
+    run.observations.missing_list
+        || run.observations.rows.iter().any(|key| {
+            !world.rows.contains_key(key)
+                && !world.tombstones.contains_key(key)
+                && !run.observations.allocations.contains_key(&key.id)
+        })
 }
 
 /// A shifted loop can no longer supply a provisional row to the next press.
@@ -513,6 +534,7 @@ impl Pending {
             &authority,
         );
         evaluator.origin = EventOrigin::Session;
+        evaluator.from_view = true;
         // Replay the session inputs the server received, even after another edit.
         // The lists are in `stated`.
         evaluator.session_inputs = Some(&self.session_values);

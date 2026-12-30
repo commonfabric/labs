@@ -127,8 +127,8 @@ fn session(principal: PrincipalId) -> Session {
     }
 }
 
-fn signed(review: Review, actor: PrincipalId) -> ReviewEvidence {
-    ReviewEvidence {
+fn signed(review: Review, actor: PrincipalId) -> SignedReview {
+    SignedReview {
         review,
         key: vec![],
         signature: signature(
@@ -448,6 +448,7 @@ fn save_with_imports(
         .map(|s| (s.bundle_id, &previous));
     space.save_authenticated(actor, request, None, None, current, || {
         Ok(CompiledSave {
+            created: Default::default(),
             plans: &plans,
             files: &files,
             compiler_version: if request.client_event_id[0] == 99 {
@@ -465,7 +466,7 @@ fn save_with_imports(
 }
 
 fn install(space: &mut SpaceInstance, id: u8, p: &ExecutablePlan, text: &str) -> Saved {
-    let SaveResult::Saved(result, _) = save(
+    let SaveResult::Saved { saved: result, .. } = save(
         space,
         session(OWNER),
         request(&[id; 16], SaveCondition::None),
@@ -687,7 +688,7 @@ fn conditional_saves_detect_handler_and_comment_edits_in_either_order() {
                     if id == 2 { "// A" } else { "// B" },
                 )
             };
-            let SaveResult::Saved(winner, _) = apply(&mut s, first).unwrap() else {
+            let SaveResult::Saved { saved: winner, .. } = apply(&mut s, first).unwrap() else {
                 panic!()
             };
             assert_eq!(winner.revision, 2);
@@ -848,7 +849,10 @@ fn saving_an_earlier_source_is_the_next_revision_and_keeps_every_row() {
         panic!()
     };
     assert_eq!(checked.refusal, None);
-    let SaveResult::Saved(returned, _) = again(&retired, &[5; 16], false).unwrap() else {
+    let SaveResult::Saved {
+        saved: returned, ..
+    } = again(&retired, &[5; 16], false).unwrap()
+    else {
         panic!()
     };
     assert_eq!((returned.plan_hash, returned.revision), (first, 3));
@@ -985,12 +989,7 @@ fn a_restored_row_gets_the_introduced_default_without_writer_evidence() {
             s.undo(session(WRITER), WRITER, &[20; 16], 120, None)
                 .unwrap();
         } else {
-            let proof = signed(
-                review(&mut s, OWNER, SpaceVerbId::Recover, recovery_digest(5)),
-                OWNER,
-            );
-            s.recover(&Crypto, session(OWNER), 5, Some(&proof), 110)
-                .unwrap();
+            s.recover(session(OWNER), 5, 110).unwrap();
         }
         let row = s.store().read(|r| r.get(REL, &[10; 32])).unwrap().unwrap();
         assert_eq!(row.fields[&F.0], Value::Int(10));
@@ -1038,10 +1037,7 @@ fn noted(n: i64) -> EventOverlay {
 
 /// Recovers the state after the first edit of `with_retired_field`.
 fn recover_first_edit(s: &mut SpaceInstance) -> Result<(), AdminError> {
-    let digest = recovery_digest(4);
-    let proof = signed(review(s, OWNER, SpaceVerbId::Recover, digest), OWNER);
-    s.recover(&Crypto, session(OWNER), 4, Some(&proof), 110)
-        .map(|_| ())
+    s.recover(session(OWNER), 4, 110).map(|_| ())
 }
 
 #[test]
@@ -1055,19 +1051,18 @@ fn a_deleted_row_with_a_retired_column_is_not_restored() {
         }
         change
     });
-    // The history refuses the row before the store checks its columns. The
-    // server would take an error of the store for a fault of the space.
-    let undone = s.undo(session(WRITER), WRITER, &[20; 16], 120, None);
-    let recovered = recover_first_edit(&mut s);
-    for result in [undone.map(|_| ()), recovered] {
-        assert!(
-            matches!(
-                &result,
-                Err(AdminError::History(history::Error::WriteDenied(at))) if at.field == Some(3)
-            ),
-            "{result:?}"
-        );
-    }
+    let report = s
+        .undo(session(WRITER), WRITER, &[20; 16], 120, None)
+        .unwrap();
+    assert!(report.restored.is_empty());
+    assert!(matches!(
+        report.skipped.as_slice(),
+        [(_, history::SkipReason::Policy)]
+    ));
+    assert!(matches!(
+        recover_first_edit(&mut s),
+        Err(AdminError::History(history::Error::WriteDenied(at))) if at.field == Some(3)
+    ));
     let row = s.store().read(|r| r.get(REL, &[10; 32])).unwrap();
     assert!(row.is_none());
 }
@@ -1291,6 +1286,7 @@ fn save_over(
     let recompiled = recompiled.map(|(bundle, plan)| (bundle, verify_plan(plan).unwrap()));
     space.save(session(OWNER), request, || {
         Ok(CompiledSave {
+            created: Default::default(),
             plans: &plans,
             files: &files,
             compiler_version: "v1",
@@ -1313,7 +1309,7 @@ fn a_save_accepts_a_label_that_only_the_compiler_loosened() {
     let mut s = f.create();
     let (strict, loose) = (read_by(&["a"]), read_by(&["a", "b"]));
     let first = request(&[1; 16], SaveCondition::Absent);
-    let SaveResult::Saved(saved, _) = save_over(&mut s, first, &strict, None).unwrap() else {
+    let SaveResult::Saved { saved, .. } = save_over(&mut s, first, &strict, None).unwrap() else {
         panic!()
     };
     let bundle = saved.bundle_id.unwrap();
@@ -1349,7 +1345,8 @@ fn a_save_accepts_a_label_that_only_the_compiler_loosened() {
     assert_eq!(changes.len(), 1);
     assert_eq!(changes[0].change, Change::LoosenedConfidentiality);
     assert_eq!(result.comparison.by_runtime, changes);
-    let SaveResult::Saved(second, _) = save_over(&mut s, next, &loose, basis).unwrap() else {
+    let SaveResult::Saved { saved: second, .. } = save_over(&mut s, next, &loose, basis).unwrap()
+    else {
         panic!()
     };
 
@@ -1379,7 +1376,7 @@ fn a_save_keeps_what_an_owner_states_that_no_runtime_update_may_loosen() {
     grant(&mut s, WRITER, Role::Writer);
     let (strict, loose) = (read_by(&["a"]), read_by(&["a", "b"]));
     let first = request(&[1; 16], SaveCondition::Absent);
-    let SaveResult::Saved(saved, _) = save_over(&mut s, first, &strict, None).unwrap() else {
+    let SaveResult::Saved { saved, .. } = save_over(&mut s, first, &strict, None).unwrap() else {
         panic!()
     };
     let bundle = saved.bundle_id.unwrap();
@@ -1505,8 +1502,74 @@ fn a_plan_is_a_basis_only_once_it_is_known_to_come_from_its_source() {
     assert_eq!(plan, running.plan_hash);
     assert!(matches!(
         save(&mut s, &[3; 16]),
-        Ok(SaveResult::Saved(_, _))
+        Ok(SaveResult::Saved { .. })
     ));
+}
+
+#[test]
+fn a_shared_import_comes_from_the_revision_of_a_visible_instance() {
+    let fixture = Fixture::new("shared-import");
+    let mut space = fixture.create();
+    let shared = handler(2);
+    let hash = executable_hash(&shared).unwrap();
+    let save_revision = |space: &mut SpaceInstance, id, n, text: &str| {
+        let SaveResult::Saved { saved, .. } = save_with_imports(
+            space,
+            session(OWNER),
+            request(&[id; 16], SaveCondition::None),
+            &handler(n),
+            &[shared.clone(), handler(n + 3)],
+            text,
+            &lock(LINEAGE),
+            || true,
+        )
+        .unwrap() else {
+            panic!()
+        };
+        saved
+    };
+    let first = save_revision(&mut space, 1, 0, "first");
+    let instance = space
+        .instantiate(session(OWNER), LINEAGE, &Default::default(), false, 100)
+        .unwrap();
+    let next = save_revision(&mut space, 2, 1, "next");
+    assert_ne!(first.bundle_id, next.bundle_id);
+    assert_ne!(first.plan_hash, next.plan_hash);
+    for version in [Some(first), Some(next), None] {
+        let found = space
+            .readable_revision(Role::Reader, hash, |id| {
+                assert_eq!(id, instance.instance_id);
+                version.map(|saved| saved.plan_hash)
+            })
+            .unwrap();
+        assert_eq!(found, version);
+    }
+    let child = executable_hash(&handler(3)).unwrap();
+    let later = executable_hash(&handler(4)).unwrap();
+    assert_eq!(
+        space
+            .readable_revision(Role::Reader, hash, |_| Some(child))
+            .unwrap(),
+        Some(first)
+    );
+    assert_eq!(
+        space
+            .readable_revision(Role::Reader, child, |_| Some(hash))
+            .unwrap(),
+        Some(first)
+    );
+    assert_eq!(
+        space
+            .readable_revision(Role::Reader, later, |_| Some(hash))
+            .unwrap(),
+        None
+    );
+    assert_eq!(
+        space
+            .readable_revision(Role::Owner, hash, |_| None)
+            .unwrap(),
+        Some(next)
+    );
 }
 
 #[test]
@@ -1522,7 +1585,18 @@ fn unused_source_and_recompilation_belong_to_the_lineage_in_one_space() {
     let view = &s.lineages(OWNER).unwrap()[0];
     assert!(view.has_bundle);
     assert_eq!(view.bundle_id, original.bundle_id);
-    assert!(s.can_read_lineage_source(Role::Owner, LINEAGE));
+    assert_eq!(
+        s.readable_revision(Role::Owner, original.plan_hash, |_| None)
+            .unwrap(),
+        Some(original)
+    );
+    assert_eq!(
+        s.readable_revision(Role::Writer, original.plan_hash, |_| Some(
+            original.plan_hash
+        ))
+        .unwrap(),
+        None
+    );
     assert_eq!(
         s.source(OWNER, LINEAGE).unwrap().1.files.unwrap().modules["main.ts"],
         b"saved"
@@ -1531,8 +1605,31 @@ fn unused_source_and_recompilation_belong_to_the_lineage_in_one_space() {
         s.source(WRITER, LINEAGE),
         Err(AdminError::Refused(ReasonClass::NotFound))
     ));
+    let instance = s
+        .instantiate(session(OWNER), LINEAGE, &Default::default(), false, 100)
+        .unwrap();
+    for visible in [false, true] {
+        let found = s
+            .readable_revision(Role::Reader, original.plan_hash, |id| {
+                assert_eq!(id, instance.instance_id);
+                visible.then_some(original.plan_hash)
+            })
+            .unwrap();
+        assert_eq!(found, visible.then_some(original));
+    }
     let next = install(&mut s, 99, &handler(1), "saved");
     assert_eq!((next.revision, next.bundle_id), (2, original.bundle_id));
+    let earlier = |_| Some(original.plan_hash);
+    assert_eq!(
+        s.readable_revision(Role::Reader, next.plan_hash, earlier)
+            .unwrap(),
+        None
+    );
+    assert_eq!(
+        s.readable_revision(Role::Reader, original.plan_hash, earlier)
+            .unwrap(),
+        Some(original)
+    );
     let link = s.lineages(OWNER).unwrap()[0].succession[0];
     assert!(link.same_bundle && !link.by_host);
     assert_eq!(link.encode()[64], 1);
@@ -1642,7 +1739,7 @@ fn check_and_save_refuse_dropped_or_retyped_row_links() {
     }
     assert!(matches!(
         save(&mut s, owner, req, &p, "keep"),
-        Ok(SaveResult::Saved(_, _))
+        Ok(SaveResult::Saved { .. })
     ));
 }
 
@@ -1802,6 +1899,12 @@ fn populated(f: &Fixture) -> SpaceInstance {
 }
 
 fn populated_with(f: &Fixture, edit: impl Fn(i64) -> EventOverlay) -> SpaceInstance {
+    let mut store = installed_for_edits(f);
+    submit(&mut store, edit);
+    SpaceInstance::open(store, false).unwrap()
+}
+
+fn installed_for_edits(f: &Fixture) -> Store {
     let mut s = f.create();
     grant(&mut s, WRITER, Role::Writer);
     grant(&mut s, READER, Role::Reader);
@@ -1819,9 +1922,7 @@ fn populated_with(f: &Fixture, edit: impl Fn(i64) -> EventOverlay) -> SpaceInsta
     .unwrap();
     s.instantiate(agent, LINEAGE, &BTreeMap::new(), false, 100)
         .unwrap();
-    let mut store = s.into_store().unwrap();
-    submit(&mut store, edit);
-    SpaceInstance::open(store, false).unwrap()
+    s.into_store().unwrap()
 }
 
 /// Commits the change that `edit` makes for 10, then the one for 20.
@@ -1841,6 +1942,7 @@ fn submit(store: &mut Store, edit: impl Fn(i64) -> EventOverlay) {
                     overlay.commit_decision = EventOutcome::Invocation {
                         applied: true,
                         receipt: Box::new(Outcome {
+                            not_kept: vec![],
                             observation: None,
                             event: Some(vec![n as u8; 16]),
                             request: None,
@@ -1872,7 +1974,61 @@ fn main_value(store: &Store) -> Value {
 }
 
 #[test]
-fn recovery_requires_a_direct_owner_and_a_fresh_gesture_for_that_batch() {
+fn the_owner_recovers_a_writers_value_without_claiming_it() {
+    use commonfabric_core_kernel::{IntegrityAtom, Label};
+    use commonfabric_core_store::labels::LabelStore;
+
+    for recovery in [false, true] {
+        let f = Fixture::new("author");
+        let mut store = installed_for_edits(&f);
+        let claim = IntegrityAtom::AuthoredBy {
+            sender: "Ben".into(),
+            message_id: Some("message".into()),
+        };
+        let class = LabelStore::open(&store)
+            .unwrap()
+            .write(&mut store, |tx| {
+                tx.intern_class(Label {
+                    integrity: vec![claim.clone()],
+                    ..Default::default()
+                })
+            })
+            .unwrap();
+        submit(&mut store, |n| {
+            let mut change = edit(n);
+            if n == 10 {
+                change.upserts[0].1.field_labels.insert(F.0, class);
+            }
+            change
+        });
+        let mut s = SpaceInstance::open(store, false).unwrap();
+        if recovery {
+            needs(Role::Owner, s.recover(session(WRITER), 5, 110));
+            assert_eq!(s.history(OWNER).unwrap().len(), 6);
+            s.recover(session(OWNER), 5, 110).unwrap();
+        } else {
+            let report = s
+                .undo(session(OWNER), WRITER, &[20; 16], 120, None)
+                .unwrap();
+            assert_eq!(report.restored.len(), 1);
+        }
+        drop(s);
+        let store = f.store();
+        let row = store.read(|r| r.get(REL, &[10; 32])).unwrap().unwrap();
+        assert_eq!(row.fields[&F.0], Value::Int(10));
+        let labels = LabelStore::open(&store).unwrap();
+        assert_eq!(
+            labels
+                .class_shape(row.field_labels[&F.0])
+                .unwrap()
+                .integrity(),
+            &[claim]
+        );
+    }
+}
+
+#[test]
+fn recovery_needs_the_owner_role_even_for_a_delegate() {
     let f = Fixture::new("recover");
     let mut s = populated(&f);
     let owner = session(OWNER);
@@ -1886,29 +2042,17 @@ fn recovery_requires_a_direct_owner_and_a_fresh_gesture_for_that_batch() {
         1, 0, 0, 0, 1, 0, 0, 0, 5, 8, 0, 0, 0, 5, 0, 0, 0, 0, 0, 0, 0,
     ];
     assert_eq!(recovery_digest(5), content_hash(&arguments));
-    let proof = signed(
-        review(&mut s, OWNER, SpaceVerbId::Recover, recovery_digest(5)),
-        OWNER,
-    );
-    needs(
-        Role::Owner,
-        s.recover(&Crypto, session(WRITER), 5, Some(&proof), 110),
-    );
-    assert!(matches!(
-        s.recover(&Crypto, agent, 5, Some(&proof), 110),
-        Err(AdminError::Refused(ReasonClass::Evidence))
-    ));
-    assert!(matches!(
-        s.recover(&Crypto, owner, 5, None, 110),
-        Err(AdminError::Refused(ReasonClass::Evidence))
-    ));
-    assert!(s.recover(&Crypto, owner, 6, Some(&proof), 110).is_err());
+    needs(Role::Owner, s.recover(session(WRITER), 5, 110));
     assert_eq!(s.history(OWNER).unwrap().len(), 8);
-    let report = s.recover(&Crypto, owner, 5, Some(&proof), 110).unwrap();
+    let report = s.recover(agent, 5, 110).unwrap();
     assert_eq!((report.batch, report.restored), (9, 1));
+    let Value::Record(receipt) = recovery_result(&report) else {
+        panic!()
+    };
+    assert_eq!(receipt[&1], Value::Bytes(9u64.to_le_bytes().to_vec()));
+    assert_eq!(receipt[&5], Value::Bytes(5u64.to_le_bytes().to_vec()));
     drop(s);
-    let mut s = f.open();
-    assert!(s.recover(&Crypto, owner, 5, Some(&proof), 110).is_err());
+    let s = f.open();
     assert_eq!(main_value(&s.into_store().unwrap()), Value::Int(10));
 }
 
@@ -2051,6 +2195,7 @@ fn rehearsals_use_retained_rows_private_effects_and_replay_only_inputs() {
                     || true,
                     || {
                         Ok(CompiledSave {
+                            created: Default::default(),
                             plans: &plans,
                             files: &files,
                             compiler_version: "v1",
@@ -2115,6 +2260,7 @@ fn one_queue_turn_has_one_winner_and_retries_are_scoped_to_the_actor() {
             let lock = &lock;
             (session(actor), request, move || {
                 Ok(CompiledSave {
+                    created: Default::default(),
                     plans,
                     files,
                     compiler_version: "v1",
@@ -2130,7 +2276,10 @@ fn one_queue_turn_has_one_winner_and_retries_are_scoped_to_the_actor() {
         assert!(matches!(
             outcomes.as_slice(),
             [
-                Ok(SaveResult::Saved(Saved { revision: 2, .. }, _)),
+                Ok(SaveResult::Saved {
+                    saved: Saved { revision: 2, .. },
+                    ..
+                }),
                 Err(AdminError::Save(SaveRefusal::Condition {
                     present_revision: Some(2)
                 }))
@@ -2472,32 +2621,18 @@ fn configured_genesis_is_listed_once_and_removed_ids_stay_retired() {
 }
 
 #[test]
-fn a_refused_recovery_leaves_the_review_unconsumed() {
+fn a_refused_recovery_leaves_history_unchanged() {
     let f = Fixture::new("refused");
     let mut s = f.create();
-    let proof = signed(
-        review(&mut s, OWNER, SpaceVerbId::Recover, recovery_digest(1)),
-        OWNER,
-    );
     assert!(matches!(
-        s.recover(&Crypto, session(OWNER), 1, Some(&proof), 110),
+        s.recover(session(OWNER), 1, 110),
         Err(AdminError::History(
             commonfabric_core_store::history::Error::OutsideHistory { .. }
         ))
     ));
     drop(s);
-    let mut s = f.open();
+    let s = f.open();
     assert!(s.history(OWNER).unwrap().is_empty());
-    s.reviews()
-        .verify_and_consume_evidence(
-            &Crypto,
-            session(OWNER),
-            SpaceVerbId::Recover,
-            recovery_digest(1),
-            Some(&proof),
-            111,
-        )
-        .unwrap();
 }
 
 #[test]
@@ -2583,6 +2718,7 @@ fn recompiled(
         &[77; 32],
         2,
         CompiledSave {
+            created: Default::default(),
             plans: &plans,
             files: &files,
             compiler_version: "v2",
@@ -2637,7 +2773,7 @@ fn the_server_installs_what_it_compiled_from_the_running_bundle() {
         let result = save(&mut space, session(OWNER), request, p, "main");
         result.map_err(|error| format!("{error:?}"))
     };
-    let Ok(SaveResult::Saved(third, ..)) = save_from_first(3, &handler(1)) else {
+    let Ok(SaveResult::Saved { saved: third, .. }) = save_from_first(3, &handler(1)) else {
         panic!()
     };
     let late = save_from_first(4, &handler(3)).unwrap_err();
@@ -2724,6 +2860,7 @@ fn a_plan_that_the_server_compiled_can_have_other_writers() {
     let link = space.lineages(OWNER).unwrap()[0].succession[0];
     let plans = [first.plan_hash.0, second.plan_hash.0].concat();
     assert_eq!(link.encode(), [plans.as_slice(), &[2]].concat()[..]);
+    assert_eq!(space.compiled_from(second.lineage), Some(first.plan_hash));
 
     // The comparison with the plan that ran refuses a looser floor.
     let mut open = wider.clone();
@@ -3705,6 +3842,7 @@ impl Texts {
         );
         let lock = LockSnapshot::new(LINEAGE, names, BTreeMap::new()).unwrap();
         work(CompiledSave {
+            created: Default::default(),
             plans: &plans,
             files: &files,
             compiler_version: "v1",
@@ -3721,7 +3859,7 @@ impl Texts {
         let mut s = f.create();
         assert!(matches!(
             self.save(&mut s, 1, false),
-            Ok(SaveResult::Saved(_, _))
+            Ok(SaveResult::Saved { .. })
         ));
         s.instantiate(session(OWNER), LINEAGE, &BTreeMap::new(), false, 100)
             .unwrap();
@@ -3777,7 +3915,7 @@ fn a_save_adds_an_index_to_more_rows_than_one_transaction_can_rewrite() {
     let mut replay = copy.create().into_store().unwrap();
     let mut s = NARROW.populated(&f, LARGE_ROWS, LARGE_BATCH);
     let hash = executable_hash(&NARROW.plan(true)).unwrap();
-    let SaveResult::Saved(saved, _) = NARROW.save(&mut s, 2, true).unwrap() else {
+    let SaveResult::Saved { saved, .. } = NARROW.save(&mut s, 2, true).unwrap() else {
         panic!()
     };
     assert_eq!((saved.revision, saved.plan_hash), (2, hash));
@@ -3851,7 +3989,7 @@ fn a_save_that_exceeds_the_commit_limit_is_refused_and_keeps_the_running_plan() 
     drop(s);
     let mut s = f.open();
     assert_eq!(s.running(LINEAGE).unwrap().plan_hash, first.plan_hash);
-    let SaveResult::Saved(next, _) = WIDE.save(&mut s, 3, false).unwrap() else {
+    let SaveResult::Saved { saved: next, .. } = WIDE.save(&mut s, 3, false).unwrap() else {
         panic!()
     };
     assert_eq!(next.revision, 2);

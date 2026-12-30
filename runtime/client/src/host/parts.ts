@@ -3,6 +3,7 @@
 import { parseDid } from "@commonfabric/identity/peer";
 
 import { parseAddressStrict } from "../address/mod.ts";
+import { viewRefusalMessage, withheldViewMessage } from "../protocol/limits.ts";
 import type { RefusalMessage } from "../protocol/messages.ts";
 import type { DomNode } from "../render/dom.ts";
 import { bindLinkPress, insideAddress } from "../render/links.ts";
@@ -18,9 +19,20 @@ interface Place {
   readonly depth: number;
   readonly choice: "public" | "private";
   subscription?: number;
+  onScreen?: boolean;
   cancel?: () => void;
   title?: string;
   notice?: HTMLElement;
+}
+
+/** Each enclosing shadow host must also be visible at the same point. */
+function hitsPlace(element: Element, x: number, y: number): boolean {
+  const root = element.getRootNode();
+  if (root instanceof ShadowRoot) {
+    return root.elementFromPoint?.(x, y) === element &&
+      hitsPlace(root.host, x, y);
+  }
+  return root instanceof Document && root.elementFromPoint(x, y) === element;
 }
 
 interface Session {
@@ -40,6 +52,7 @@ export class Parts {
   readonly #session: Session;
   readonly #places = new WeakSet<EventTarget>();
   readonly #waiting = new Map<Element, Place>();
+  #added: Place[] = [];
   readonly #opened = new Map<number, Place>();
   // One paint can remove the enclosing item before mounting its part.
   // Keep that mount off the page until the core retires it.
@@ -89,6 +102,8 @@ export class Parts {
       this.#link(place, value[0] === 0 ? "Open" : ancestor?.title ?? "Open");
     } else {
       this.#waiting.set(element, place);
+      if (!this.#added.length) queueMicrotask(() => this.#openVisible());
+      this.#added.push(place);
       element.addEventListener("focus", () => this.#load(place), {
         once: true,
       });
@@ -154,7 +169,7 @@ export class Parts {
   withheld(id: number) {
     const element = this.destination(id);
     if (!element) return false;
-    element.textContent = "This item is not available.";
+    element.textContent = withheldViewMessage;
     return true;
   }
 
@@ -193,11 +208,7 @@ export class Parts {
     } else if (reason === "no-view") {
       this.#link(place, place.title ?? "Open");
     } else {
-      place.element.textContent = reason === "not-supported"
-        ? "Opening a page on another server is not supported yet."
-        : reason === "unavailable"
-        ? "This page is unavailable."
-        : "This page does not exist, or you cannot open it.";
+      place.element.textContent = viewRefusalMessage(undefined, reason);
     }
     return true;
   }
@@ -241,6 +252,33 @@ export class Parts {
     place.cancel = bindLinkPress(link, (newTab) => {
       this.#session.open?.(place.address, newTab);
     });
+  }
+
+  /** Whether a hit on the screen started this subscription. */
+  openedOnScreen(subId: number): boolean {
+    return this.#opened.get(subId)?.onScreen === true;
+  }
+
+  /** Starts visible parts after the render batch, before the next frame. */
+  #openVisible() {
+    const added = this.#added;
+    this.#added = [];
+    // Read layout together before a subscription can change it. A hit proves
+    // the place is on screen even inside a clipped or scrolling container.
+    // The observer covers the margin and places a hit test cannot reach.
+    const visible = added.filter(({ element }) => {
+      if (!this.#waiting.has(element) || !element.isConnected) return false;
+      const { left, top, right, bottom } = element.getBoundingClientRect();
+      const x = Math.max(0, left), y = Math.max(0, top);
+      const endX = Math.min(innerWidth, right);
+      const endY = Math.min(innerHeight, bottom);
+      if (x >= endX || y >= endY) return false;
+      return hitsPlace(element, (x + endX) / 2, (y + endY) / 2);
+    });
+    for (const place of visible) {
+      place.onScreen = true;
+      this.#load(place);
+    }
   }
 
   #observe = () => {

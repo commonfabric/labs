@@ -372,9 +372,7 @@ word _provider_ alone always means a tool provider.
 
 - **AGENT-26.** A session has a _ceiling_: a bound on the label of anything
   its model may be shown. It is in the snapshot. A child's ceiling is
-  within its parent's (AGENT-39). A session whose ceiling is not within
-  the label its gateway's entry gives the model service is refused when it
-  is opened (AGENT-56).
+  within its parent's (AGENT-39).
 - **AGENT-27.** An outcome's model view enters a model request only if the
   outcome's label is within the ceiling, tested by the kernel. Otherwise the
   model is shown a _withheld_ outcome: a fixed text, a class, and a handle that
@@ -408,15 +406,12 @@ word _provider_ alone always means a tool provider.
   of its input schema or of the schema of a result it declares (AGENT-15). The
   snapshot names each tool that the profile allows and the model is not
   offered, with the reason.
-- **AGENT-56.** A provider's entry in the profile says whether a tool's input
-  leaves the deployment, and to which destination: the open internet, a tool
-  endpoint, a site. Such a call is sent only when the kernel finds that the
-  conversation's label, joined with the label of every value the call passes by
-  handle (AGENT-38), flows to the label the configuration gives that
-  destination. The model service is such a destination for every model request,
-  and a search the model service runs itself is one for the requests of a
-  profile that turns it on. What label each kind of destination has is a row of
-  [Rulings needed](#rulings-needed).
+- **AGENT-56.** The kernel checks who can receive the conversation and
+  the values passed by handle (AGENT-38). The gateway is a service of the
+  deployment. Each native tool enabled for the model and each tool endpoint
+  states its recipient. Sites and the open internet count as everyone
+  ([specs#166](https://github.com/commonfabric/specs/pull/166), question 3).
+  Each destination decision records the recipient and the outgoing label.
 - **AGENT-30.** A call whose effect class is not `read` passes the gate
   only when the turn holds accepted evidence of a direct command
   (AGENT-50, AH-TOOL-4, AH-CFC-3). Context, quoted material, a skill, a
@@ -593,7 +588,7 @@ govern them. The proposed arrangements are subject to the rulings below.
 | A label for a description. LABEL-96 gives a bundle no label of its own, and who may read an instance's interface is an open row of module 08. | That row of [Rulings needed](08-labels-and-policy.md#rulings-needed) | Until it is ruled, a description has the label of its instance's existence (TOOL-16). |
 | Labels a client can compute with. A row's label identifiers are local to an engine session, and entries are redacted for the viewer (CLIENT-20). The harness joins and tests labels from several engine sessions, a sandbox, and tool endpoints. | [Client and rendering](09-client-and-rendering.md), and the client library | The client library returns the kernel's `Label` for each row and each result. An entry the viewer may not see whole is an atom that joins and compares by its identity. |
 | Where a proposal is kept, and how a client learns that a verb needs a person's confirmation. EFFECT-45 says a tool call that needs one is stored as a proposal, and no module says where, how the Common Fabric shell finds it, or how the sender learns that the person's own event settled it. | [Effects and agents](10-effects-and-agents.md#tools), [Interface and reads](19-interface-and-reads.md) | `described` says of a verb that it needs a person's evidence. A proposal is a row in the person's home space, written by a verb that a delegation to an agent may cover. The shell lists it there, and the person's event names it. The harness follows the row (TOOL-19). |
-| What the harness's sink does with a request, and the pattern that holds requests. EFFECT-48 names the sink, and [Surfaces](24-surfaces.md#the-agent-harness) has a worker follow a view of requests and claim one by a verb. Nothing connects the two, and no module states the view, the verb that claims, or the verb that records a result. | [Effects and agents](10-effects-and-agents.md#the-agent-harness) | The sink's connector is part of the server and writes each request as a row of a pattern that ships with the engine, with the sink's integrity and with the part of the request the person authored marked as theirs. The harness accepts no connection from a server (RUN-15). |
+| How a harness finds and answers a request from a pattern | [Effects and agents](10-effects-and-agents.md#the-agent-harness) | The space that asks keeps the request in its outbox. A worker follows the person's requests and uses the space instance's verbs to take a lease and record the result (EFFECT-84, EFFECT-85). The harness accepts no connection from a server (RUN-15). |
 | Which instances an agent made. LIFE-68 lists the principal that made each, and under IDENT-13 that is the person. | [Lifecycle and migration](13-lifecycle-and-migration.md) | The listing also states the delegate that IDENT-16 recorded (TOOL-20). |
 | Three things of the kernel: checking a `PromptSlotBound` record, the `PromptSlotInfluence` atom, and the label of an external ingest by its origin, which module 08 lists as an open row. | [Labels and policy](08-labels-and-policy.md), and the kernel crate | The kernel holds all three, under the correspondence procedure. |
 | A client library that links no server. This is a change to a crate and not to a module: the Rust client library depends on the server, the executor, and the compiler (G-047). | The contracts lane | The library is split so that a client links none of them (AGENT-4). |
@@ -810,7 +805,6 @@ for itself (IDENT-17). It adds these:
 | What confidentiality do the arguments of an event carry when the session acts for a person and an agent's model composed them? | At least the bound on reads the session stated, applied by the server, as the first row of [What this asks of the engine](#what-this-asks-of-the-engine) says. | It is a rule about what CFC decides. |
 | May a deployment name a harness's key as a mediator, so that the server takes the conversation's label the harness holds in place of that bound? | No, until the first question is ruled. An event would also need a part to carry it. | The same. |
 | Which surfaces may issue a `PromptSlotBound` record for a prompt that arrives over the control protocol or on a command line? | A surface the session's configuration names, checked by the kernel (AGENT-50, RUN-26). | AH-CFC-3 requires the record. What makes a surface trusted is CFC's. |
-| What label does a destination outside the deployment have: the open internet, a model service, a search a model service runs, a tool endpoint, a site? May a list release a fact to a site? | The configuration gives each destination a label, the open internet has no confidentiality, and the kernel tests the flow (AGENT-56). The browsing policy defines sites and their lists (G-057, TOOL-37, TOOL-38). | The same. |
 | May a request from a pattern carry a direct command, and may a child act on its parent's? | A request carries none, whoever wrote its text (RUN-15). A person's command comes in through a surface the harness's configuration names (AGENT-50, RUN-26). A child acts under its parent turn's evidence within what its profile grants (AGENT-55). | AH-CFC-12 calls delegation a policy transition. What the transition grants is CFC's. |
 
 See the [conformance statement](conformance-statement.md) for implementation
