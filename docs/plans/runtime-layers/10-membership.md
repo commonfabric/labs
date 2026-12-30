@@ -46,7 +46,7 @@ call them (LANG-125, SPACE-21). `SpaceInstance::invoke_in` decides:
 | Verb | Role | Evidence today |
 | --- | --- | --- |
 | `grant`, `revoke`, `invite` | owner | the signed act |
-| `delete` | the only owner | the signed act, or none for a space that nobody else can read, from the person's own key (SPACE-26) |
+| `delete` | the only owner | the signed act |
 | `withdraw`, `recover` | owner | none |
 | `leave` | an entry of one's own | none |
 | `redeem` | none | none |
@@ -150,7 +150,7 @@ commit. The spellings are placeholders.
 
 | Act | Needs |
 | --- | --- |
-| `give`, `take`, `invite`, `delete` | The press that showed it, the command that a person typed and confirmed in `cf`, or the statement of their agent (plan 8, change 9). The exception for a space that nobody else can read (SPACE-26) goes with plan 8 |
+| `give`, `take`, `invite`, `delete` | The press that showed it, the command that a person typed and confirmed in `cf`, or the statement of their agent (plan 8, change 9) |
 | `redeem`, `leave`, `withdraw`, `recover` | Nothing. The role decides, and an agent may do it within its delegation. The last owner cannot leave, as today. `recover` changes no member (SPACE-9), and a further recovery undoes it |
 
 **A link** works as today. `cf-access` makes the secret and the identifier when
@@ -189,8 +189,7 @@ Changes 2 and 5 do not need each other.
    `Authority::Space` keeps its name and carries a `SignedAct` in place of the
    digest; the shell's dialogs and `cf` sign it. `invoke_in`, `set_member` and
    `invite` (`store/src/space.rs`) take a permitted act. `leave`, `withdraw`,
-   `redeem` and `recover` take none, and lose their test for an agent. Change 3
-   of plan 8 follows, and removes the other tests of the kind of session.
+   `redeem` and `recover` take none, and lose their test for an agent.
 3. **Call.** `space()` in the compiler, and the space as a participant in
    `prepare` (`application/event.rs`) and in `application/event/calls.rs`. A
    call to another server carries the signed act. A commit that changes members

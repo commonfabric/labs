@@ -180,14 +180,6 @@ pub(crate) struct Peer {
     refusals_logged: std::sync::OnceLock<Arc<AtomicUsize>>,
 }
 
-pub(super) fn needs_person(verb: SpaceVerbId) -> bool {
-    verb.reviewed()
-        || matches!(
-            verb,
-            SpaceVerbId::RecordDelegation | SpaceVerbId::RevokeDelegation
-        )
-}
-
 impl Drop for Peer {
     fn drop(&mut self) {
         if let Some(signal) = self.parking.get() {
@@ -570,13 +562,9 @@ impl Peer {
         !self.verified.bounded() && self.verified.permits(views::LINEAGE.0, "save")
     }
 
-    pub(super) fn permits_follow(
-        &self,
-        name: &str,
-        verb: commonfabric_core_exec::space_instance::following::Verb,
-    ) -> bool {
-        self.verified.permits(views::LINEAGE.0, name)
-            && (!self.session.acts_for || verb as u32 >= 25)
+    pub(super) fn permits_follow(&self, name: &str) -> bool {
+        self.verified
+            .permits_role(views::LINEAGE.0, name, Role::Owner)
     }
 
     pub(super) fn permits(&self, verb: SpaceVerbId) -> bool {
@@ -586,7 +574,7 @@ impl Peer {
         self.verified
             .permits_role(views::LINEAGE.0, name, views::required_role(verb))
             && (self.verified.owner_metadata() || matches!(verb, SpaceVerbId::Leave))
-            && !(self.session.acts_for && needs_person(verb))
+            && !(self.session.acts_for && verb.reviewed())
     }
 
     /// LABEL-54. A UI can receive the changes from a UI commit as soon
@@ -3034,7 +3022,7 @@ impl Shared {
             return Ok(());
         }
         if let Request::Create(m) = &request {
-            let result = if !peer.verified.unrestricted() {
+            let result = if !peer.verified.permits_creation() {
                 CreateResult::Refused
             } else {
                 let reviews = peer
