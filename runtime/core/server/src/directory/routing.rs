@@ -180,14 +180,6 @@ pub(crate) struct Peer {
     refusals_logged: std::sync::OnceLock<Arc<AtomicUsize>>,
 }
 
-pub(super) fn needs_person(verb: SpaceVerbId) -> bool {
-    verb.reviewed()
-        || matches!(
-            verb,
-            SpaceVerbId::RecordDelegation | SpaceVerbId::RevokeDelegation
-        )
-}
-
 impl Drop for Peer {
     fn drop(&mut self) {
         if let Some(signal) = self.parking.get() {
@@ -570,13 +562,9 @@ impl Peer {
         !self.verified.bounded() && self.verified.permits(views::LINEAGE.0, "save")
     }
 
-    pub(super) fn permits_follow(
-        &self,
-        name: &str,
-        verb: commonfabric_core_exec::space_instance::following::Verb,
-    ) -> bool {
-        self.verified.permits(views::LINEAGE.0, name)
-            && (!self.session.acts_for || verb as u32 >= 25)
+    pub(super) fn permits_follow(&self, name: &str) -> bool {
+        self.verified
+            .permits_role(views::LINEAGE.0, name, Role::Owner)
     }
 
     pub(super) fn permits(&self, verb: SpaceVerbId) -> bool {
@@ -586,7 +574,7 @@ impl Peer {
         self.verified
             .permits_role(views::LINEAGE.0, name, views::required_role(verb))
             && (self.verified.owner_metadata() || matches!(verb, SpaceVerbId::Leave))
-            && !(self.session.acts_for && needs_person(verb))
+            && !(self.session.acts_for && verb.reviewed())
     }
 
     /// LABEL-54. A UI can receive the changes from a UI commit as soon
@@ -3034,7 +3022,7 @@ impl Shared {
             return Ok(());
         }
         if let Request::Create(m) = &request {
-            let result = if !peer.verified.unrestricted() {
+            let result = if !peer.verified.permits_creation() {
                 CreateResult::Refused
             } else {
                 let reviews = peer
@@ -13317,7 +13305,7 @@ export const Page = pattern((s: PatternState<PageState>) => ({{
         let event = crate::protocol::EventMessage {
             instance: page.instance.to_vec(),
             handler: EDIT,
-            plan: Some(page.plan.hash.0),
+            plan: Some(editor.at.as_ref().map_or(page.plan.hash.0, |at| at.plan)),
             arguments: arguments.encode().unwrap(),
             ..setter_message(id, "")
         };
@@ -13500,6 +13488,130 @@ export const Page = pattern((s: PatternState<PageState>) => ({{
             }
             Ok(())
         })
+    }
+
+    #[test]
+    fn a_part_serves_its_own_shared_text_to_another_writer() -> HostResult<()> {
+        use commonfabric_core_exec::client::views::Edit;
+        use commonfabric_core_ir::plan::SubPlanTarget;
+        let source = r#"
+import {handler,pattern,UI,type Default,type PatternState,type Text,type PerUser} from "@commonfabric/pattern-language";
+interface State { title: Default<string,"Page"> }
+const fill = handler<{value:string},State>(({value},s)=>{s.title=value;});
+const Note=pattern((s:PatternState<{body:Default<Text,"">}>)=>({
+    [UI]: <cf-code-editor $value={s.body}/>
+}));
+export const Page=pattern((s:PatternState<State>)=>({
+    fill:fill(s),[UI]:<div>{s.title}<Note/></div>
+}));"#;
+        for personal in [false, true] {
+            let source = if personal {
+                source.replace(r#"Default<Text,"">"#, r#"PerUser<Default<Text,"">>"#)
+            } else {
+                source.to_owned()
+            };
+            with_editor_page(
+                &source,
+                |shared, turn, [(owner, inbox), (other, others)], page| {
+                    let plan = &page.plan.plan;
+                    let view = crate::http::root_view(plan).unwrap();
+                    let template = plan.views[&view].template.unwrap();
+                    let SubPlanTarget::Plan { hash } =
+                        plan.sub_plans.values().next().unwrap().target
+                    else {
+                        unreachable!()
+                    };
+                    let live = turn.slot.live.as_ref().unwrap();
+                    let assets = live.application.assets(live.core.store(), page.plan.hash)?;
+                    let child = assets.entries[&hash].installed.verified();
+                    let (inner, hole, _) = child.shared_editors().next().unwrap();
+                    let first_space = turn.id;
+                    let editor = |first: &[u8]| {
+                        let ServerMessage::First(first) = ServerMessage::decode(first).unwrap()
+                        else {
+                            unreachable!()
+                        };
+                        let projection =
+                            commonfabric_core_abi::decode_projection(&first.rows, false).unwrap();
+                        let row = projection[&(view, 0)]
+                            .iter()
+                            .find_map(|edit| match edit {
+                                Edit::Update { id, .. } => Some(*id.as_bytes()),
+                                _ => None,
+                            })
+                            .unwrap();
+                        Editor {
+                            sub_id: 1,
+                            view: child.templates[&inner].view.0,
+                            hole: hole.0,
+                            at: Some(Occurrence {
+                                space: first_space,
+                                instance: page.instance,
+                                plan: hash.0,
+                                template: inner.0,
+                                row: None,
+                                mount: 1,
+                                path: vec![Step {
+                                    template: template.0,
+                                    row,
+                                    slot: 0,
+                                }],
+                            }),
+                        }
+                    };
+                    let first = open_view(shared, turn, owner, inbox, page.instance, view.0, 1)?;
+                    let note = editor(&first);
+                    let mut missing = note.clone();
+                    missing.at.as_mut().unwrap().path[0].row = [0; 32];
+                    assert!(!type_into(
+                        shared,
+                        turn,
+                        owner,
+                        inbox,
+                        &page,
+                        &missing,
+                        (70, "absent")
+                    )?);
+                    assert!(type_into(
+                        shared,
+                        turn,
+                        owner,
+                        inbox,
+                        &page,
+                        &note,
+                        (71, "typed")
+                    )?);
+                    let after = Update::Snapshot {
+                        version: 1,
+                        value: "typed".encode_utf16().collect(),
+                    };
+                    assert_eq!(
+                        ask_editor(shared, turn, owner, inbox, &note, Action::Snapshot)?,
+                        after
+                    );
+                    let first = open_view(shared, turn, other, others, page.instance, view.0, 1)?;
+                    let text = ask_editor(
+                        shared,
+                        turn,
+                        other,
+                        others,
+                        &editor(&first),
+                        Action::Snapshot,
+                    )?;
+                    let expected = if personal {
+                        Update::Snapshot {
+                            version: 0,
+                            value: vec![],
+                        }
+                    } else {
+                        after
+                    };
+                    assert_eq!(text, expected);
+                    Ok(())
+                },
+            )?;
+        }
+        Ok(())
     }
 
     #[test]

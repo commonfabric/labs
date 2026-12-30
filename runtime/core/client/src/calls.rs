@@ -16,16 +16,6 @@ use crate::{
     space, usage, values,
 };
 
-/// What a reviewed verb of the space instance carries.
-#[derive(Clone, Copy, Eq, PartialEq)]
-pub(crate) enum Gesture {
-    /// Evidence for a reviewed verb, signed after the confirmation, on a
-    /// terminal unless a surface is named, and none for any other verb.
-    AsNeeded(Option<Surface>),
-    /// No evidence, for a `delete` that SPACE-26 admits.
-    Omitted,
-}
-
 /// Called with the exact terms the person is asked to authorize.
 pub type Confirmation<'a> = &'a mut dyn FnMut(&Json) -> Result<bool>;
 
@@ -144,8 +134,7 @@ impl Client {
         id: Id,
         confirm: Confirmation<'_>,
     ) -> Result<LabeledOutcome> {
-        self.call_inner(address, args, id, Gesture::AsNeeded(None), confirm)
-            .await
+        self.call_inner(address, args, id, None, confirm).await
     }
 
     /// Reviews the terms for grant, revoke, delete or invite. The host
@@ -163,18 +152,20 @@ impl Client {
         surface: Surface,
         confirm: Confirmation<'_>,
     ) -> Result<LabeledOutcome> {
-        self.call_inner(address, args, id, Gesture::AsNeeded(Some(surface)), confirm)
+        self.call_inner(address, args, id, Some(surface), confirm)
             .await
     }
 
-    /// Deletes the space `base` with no evidence of a gesture. The server
-    /// admits this only on a session of the principal's own key, and only
-    /// while no other subject has an entry, the space has no publication and
-    /// no invitation is active (SPACE-26).
-    pub async fn delete_unshared(&mut self, base: &Address, id: Id) -> Result<LabeledOutcome> {
+    /// Asks for a reviewed deletion only if nobody else has access at commit.
+    pub async fn delete_unshared(
+        &mut self,
+        base: &Address,
+        id: Id,
+        confirm: Confirmation<'_>,
+    ) -> Result<LabeledOutcome> {
         let address = at(base, Entity::SpaceInstance, vec!["delete".into()])?;
-        let args = json!({"space": hex::encode(space(base)?)});
-        self.call_inner(&address, args, id, Gesture::Omitted, &mut |_| Ok(false))
+        let args = json!({"space": hex::encode(space(base)?), "onlyIfUnshared": true});
+        self.call_reviewed(&address, args, id, Surface::Terminal, confirm)
             .await
     }
 
@@ -208,15 +199,11 @@ impl Client {
         if target.export.needs_person {
             return Err(usage("This verb requires a person").into());
         }
-        Box::pin(lease.submit_target(
-            &mut outage,
-            target,
-            args,
-            limits,
-            id,
-            Gesture::AsNeeded(None),
-            &mut |_| Ok(false),
-        ))
+        Box::pin(
+            lease.submit_target(&mut outage, target, args, limits, id, None, &mut |_| {
+                Ok(false)
+            }),
+        )
         .await
     }
 
@@ -225,7 +212,7 @@ impl Client {
         address: &Address,
         args: Json,
         id: Id,
-        gesture: Gesture,
+        surface: Option<Surface>,
         confirm: &mut (impl FnMut(&Json) -> Result<bool> + ?Sized),
     ) -> Result<LabeledOutcome> {
         // One budget for the whole call: resolving its target, then
@@ -237,7 +224,7 @@ impl Client {
         {
             return Err("Unexpected space interface".into());
         }
-        Box::pin(self.submit_target(&mut outage, t, args, &[], id, gesture, confirm)).await
+        Box::pin(self.submit_target(&mut outage, t, args, &[], id, surface, confirm)).await
     }
 
     /// Confirms (if reviewed), journals and sends the call once, then
@@ -250,7 +237,7 @@ impl Client {
         args: Json,
         limits: &[Clause],
         id: Id,
-        gesture: Gesture,
+        surface: Option<Surface>,
         confirm: &mut (impl FnMut(&Json) -> Result<bool> + ?Sized),
     ) -> Result<LabeledOutcome> {
         let address = &t.address;
@@ -261,12 +248,12 @@ impl Client {
             } else {
                 reviewed_verb(t.export.id).filter(|_| reserved)
             };
-        if gesture != Gesture::AsNeeded(None) && reviewed.is_none() {
+        if surface.is_some() && reviewed.is_none() {
             return Err(usage("Expected a reviewed space verb").into());
         }
         let (mut event, instances) = if reserved {
             let arguments = values::reserved(&t.export, &args)?;
-            let evidence = if let (Some(verb), Gesture::AsNeeded(surface)) = (reviewed, gesture) {
+            let evidence = if let Some(verb) = reviewed {
                 let surface = surface.unwrap_or(Surface::Terminal);
                 let evidence = self
                     .review(&t, verb, &arguments, surface, id, confirm)
@@ -529,6 +516,12 @@ fn review_terms(verb: SpaceVerbId, bytes: &[u8]) -> Result<(Vec<u8>, Json)> {
         }
         SpaceVerb::Revoke(s) => json!({"subject":subject(s)?}),
         SpaceVerb::Delete(id) => json!({"space":MlDsa65Did::from_digest(id).as_str()}),
+        SpaceVerb::DeleteWithGuard {
+            space,
+            only_if_unshared,
+        } => {
+            json!({"space":MlDsa65Did::from_digest(space).as_str(), "onlyIfUnshared":only_if_unshared})
+        }
         SpaceVerb::Invite(i) => json!({
             "id":hex::encode(i.id),"role":format!("{:?}",i.role).to_lowercase(),
             "addressee":i.addressee.map(|p| MlDsa65Did::from_digest(p.0).to_string()),
@@ -575,6 +568,20 @@ mod tests {
             ),
             (SpaceVerb::Revoke(subject), json!({"subject":did})),
             (SpaceVerb::Delete(member.0), json!({"space":did})),
+            (
+                SpaceVerb::DeleteWithGuard {
+                    space: member.0,
+                    only_if_unshared: false,
+                },
+                json!({"space":did,"onlyIfUnshared":false}),
+            ),
+            (
+                SpaceVerb::DeleteWithGuard {
+                    space: member.0,
+                    only_if_unshared: true,
+                },
+                json!({"space":did,"onlyIfUnshared":true}),
+            ),
             (
                 invite,
                 json!({

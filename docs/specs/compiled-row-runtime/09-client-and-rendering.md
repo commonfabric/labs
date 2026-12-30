@@ -722,8 +722,9 @@ instance of the sub-pattern's template per item.
   share its session fields.
 
   An applied sub-pattern (LANG-54, LANG-89) that cannot be drawn for this
-  viewer says "This page does not exist, or you cannot open it." at its own place. A page cannot
-  draw a sub-pattern with a stored field of its own yet (DATA-36). A session
+  viewer says "This page does not exist, or you cannot open it." at its own place. The server
+  draws a sub-pattern with stored scalar fields of its own. Each application
+  reads the fields of its place and owning instance or row (DATA-36). A session
   field can appear beside the instances the page shows. The server draws its
   declared initial value when the page supplies none. A browser that
   draws the parts itself also cannot draw one with a handler that writes a stored
@@ -967,8 +968,8 @@ prediction and dependency tracking still follow CLIENT-42 through CLIENT-51.
   - The text is not shown to this person, or it does not exist. The client
     cannot tell which.
   - The page has changed and does not have the editor any more.
-  - The editor is in a nested pattern, whose shared text the server cannot
-    serve yet, or on a page that shows a branch or an earlier state.
+  - The server cannot follow the path to the editor, or the page shows
+    a branch or an earlier state.
   - The session has 1,024 editors of the space open. The editor keeps the text that the
     server sent last, and says that it shows no later changes.
   - The server cannot open the text now.

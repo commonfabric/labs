@@ -369,7 +369,7 @@ impl Live {
                     if !*root || actor.0 != self.core.space_id() {
                         return Err(invalid());
                     }
-                    if session.acts_for || !peer.verified.unrestricted() {
+                    if !peer.verified.permits_creation() {
                         return Err(ReasonClass::SCOPE.into());
                     }
                     Some(bytes(arg(4)?)?)

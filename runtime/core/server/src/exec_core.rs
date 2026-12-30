@@ -41,6 +41,7 @@ pub(crate) mod embedded;
 mod links;
 pub(crate) mod lookups;
 pub(crate) mod mounts;
+pub(crate) mod part_state;
 pub(crate) trait DirectoryLinks: Send + Sync {
     /// The public identifier of the connection that owns these subscriptions.
     fn session_id(&self) -> [u8; 32];
@@ -1422,19 +1423,79 @@ impl BrowserBindings {
             {
                 return decline(ReasonClass::NotFound);
             }
-            if policy
-                .inputs
-                .get(&input)
-                .is_some_and(|f| self.installations[&policy.instance].external(f.relation, f.field))
+            let mut result = EventOverlay::new(EventOutcome::Accepted(vec![]));
+            let identity = self.identity.as_ref().ok_or("Missing mint")?;
+            let (bindings, authority) = Default::default();
+            let mut part;
+            let child;
+            let mut owned = None;
+            let disclose;
+            let (verified, world, session) = if submission
+                .editor
+                .at
+                .as_ref()
+                .is_some_and(|at| !at.path.is_empty())
             {
-                return decline(ReasonClass::Unsupported(Unsupported::Linked));
-            }
-            if !world.may_receive_presence(dictionary, &actor_display, input) {
-                return decline(ReasonClass::Policy);
-            }
+                let page =
+                    Evaluator::new(&verified, world, &session, identity, &bindings, &authority);
+                let Some(found) = self.part_editor(
+                    actor,
+                    &submission.editor,
+                    input,
+                    &page,
+                    &viewer,
+                    dictionary,
+                    labels,
+                    snapshot,
+                ) else {
+                    return decline(ReasonClass::NotFound);
+                };
+                part = found;
+                if !part
+                    .world
+                    .may_receive_presence(dictionary, &actor_display, input)
+                {
+                    return decline(ReasonClass::Policy);
+                }
+                disclose = part.world.may_receive_presence(dictionary, &viewer, input);
+                owned = Some(part.seed_editor(
+                    overlay,
+                    &mut result,
+                    &projection.history,
+                    labels,
+                    dictionary,
+                    input,
+                    actor.principal,
+                )?);
+                child = part.plan.verified();
+                (&child, &part.world, &part.session)
+            } else {
+                if policy.inputs.get(&input).is_some_and(|f| {
+                    self.installations[&policy.instance].external(f.relation, f.field)
+                }) {
+                    return decline(ReasonClass::Unsupported(Unsupported::Linked));
+                }
+                if !world.may_receive_presence(dictionary, &actor_display, input) {
+                    return decline(ReasonClass::Policy);
+                }
+                disclose = world.may_receive_presence(dictionary, &viewer, input);
+                dispatch::Edits::seed_text(
+                    &dispatch::Transaction {
+                        host: self,
+                        request,
+                        labels,
+                        overlay,
+                        allocations: &Default::default(),
+                    },
+                    plan,
+                    projection,
+                    input,
+                    &mut result,
+                )?;
+                (&verified, &projection.world, &session)
+            };
             // An edit can run without telling its sender the version of
             // the text or whether the supplied base was current.
-            let disclose = world.may_receive_presence(dictionary, &viewer, input);
             let declined = |reason| {
                 if disclose {
                     decline(reason)
@@ -1442,37 +1503,16 @@ impl BrowserBindings {
                     finish(Disposition::Undisclosed)
                 }
             };
-            let mut result = EventOverlay::new(EventOutcome::Accepted(vec![]));
-            dispatch::Edits::seed_text(
-                &dispatch::Transaction {
-                    host: self,
-                    request,
-                    labels,
-                    overlay,
-                    allocations: &Default::default(),
-                },
-                plan,
-                projection,
-                input,
-                &mut result,
-            )?;
             let dictionary = &mut projection.dictionary;
-            let world = &projection.world;
             let version = match dispatch::edit_text(
-                &Evaluator::new(
-                    &verified,
-                    world,
-                    &session,
-                    self.identity.as_ref().ok_or("Missing mint")?,
-                    &Default::default(),
-                    &Default::default(),
-                ),
+                &Evaluator::new(verified, world, session, identity, &bindings, &authority),
                 dictionary,
                 labels,
                 overlay,
                 &mut result,
                 dispatch::Edit {
                     input,
+                    part: owned.is_some(),
                     base: submission.base,
                     changes: submission.changes,
                     history: &projection.history,
@@ -1487,6 +1527,13 @@ impl BrowserBindings {
                 Err(_) => return declined(ReasonClass::Policy),
             };
             let partition = result.upserts.last().ok_or("Missing text row")?.1.partition;
+            if let Some(mut edit) = owned {
+                let (_, row) = result.upserts.pop().ok_or("Missing edited text")?;
+                edit.write.value.value = row.fields[&edit.field.field].clone();
+                edit.write.value.label = row.field_labels[&edit.field.field];
+                result.upserts.pop().ok_or("Missing initial text")?;
+                result.part_text.push(edit);
+            }
             let disposition = Disposition::Committed {
                 positions: call::Positions {
                     space: head.space_position + u64::from(partition == 0),
@@ -3609,7 +3656,7 @@ impl Bindings for BrowserBindings {
                 let plan = verified.executable();
                 return Err(missing_role(person, required, plan, message.handler));
             }
-            let plan_hash = message.plan.ok_or(ReasonClass::Invalid)?;
+            let mut plan_hash = message.plan.ok_or(ReasonClass::Invalid)?;
             let supplier = supplied
                 .read()
                 .map_err(|_| ReasonClass::Unavailable)?
@@ -3638,9 +3685,17 @@ impl Bindings for BrowserBindings {
                     || message.owning_row.is_some()
                     || !message.dependencies.is_empty()
                     || !message.session_values.is_empty()
-                    || Submission::decode(&message.arguments).is_none()
                 {
                     return Err(ReasonClass::Invalid);
+                }
+                let edit = Submission::decode(&message.arguments).ok_or(ReasonClass::Invalid)?;
+                if let Some(at) = edit.editor.at.filter(|at| !at.path.is_empty()) {
+                    if at.plan != plan_hash || at.instance != message.instance.as_slice() {
+                        return Err(ReasonClass::Invalid);
+                    }
+                    // The log replays the containing page. The submission
+                    // retains the child hash to check at the end of its path.
+                    plan_hash = hash.0;
                 }
             } else if plan_hash == hash.0 {
                 verified
@@ -3998,9 +4053,23 @@ impl BrowserBindings {
         }
         let delivery_time = policy_time(resources.sequencer)?;
         let mut jobs = Vec::new();
-        for id in self.peers.keys().copied() {
+        for (&id, peer) in &mut self.peers {
+            let mut part_changed = false;
+            for &(instance, scope) in &report.parts {
+                if scope == 0 || scope == partition(peer.actor.principal) {
+                    for demand in peer.demand.values_mut() {
+                        if demand.subscription.instance == instance
+                            || demand.applied.contains_key(&Id::from_bytes(instance))
+                        {
+                            demand.cache.park();
+                            part_changed = true;
+                        }
+                    }
+                }
+            }
             // A local wish can lose its supplier without a row write.
             if !exports_changed
+                && !part_changed
                 && report.changed.is_empty()
                 && changed_session != Some(id)
                 && !replies.contains_key(&id)
