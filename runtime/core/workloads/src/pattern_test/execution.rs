@@ -2169,7 +2169,11 @@ impl Runner<'_> {
             );
             records.push((
                 relation,
-                marker.row(self.store.indexes(relation).map_err(debug)?),
+                marker.row(
+                    &plan,
+                    firing.rule,
+                    self.store.indexes(relation).map_err(debug)?,
+                ),
             ));
         }
         let owners = deletes.iter().map(|(_, id)| *id).collect();

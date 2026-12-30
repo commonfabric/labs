@@ -11,7 +11,7 @@ use std::{
 use commonfabric_core_client::{
     self as client, Address, Id, Read, Result, TypedEdit, TypedField, TypedValue as Value,
 };
-use commonfabric_core_ir::plan::Text;
+use commonfabric_core_ir::{agent::AgentFailure, plan::Text};
 use commonfabric_core_kernel::{
     Clause, ExternalIngest, IntegrityAtom, can_write, links::is_direct_event,
 };
@@ -301,24 +301,103 @@ fn unbounded(row: &Request, governed: &Label) -> bool {
     }
 }
 
-/// Keep the conversation label even when the run ended without an answer.
-/// A typed answer is JSON, so every failure starts with words. Only the
-/// caller's message belongs here. The operator's detail stays in the log.
+#[derive(Debug, PartialEq)]
+struct Answer {
+    result: String,
+    class: Option<AgentFailure>,
+}
+
+impl Answer {
+    fn success(result: String) -> Self {
+        Self {
+            result,
+            class: None,
+        }
+    }
+
+    fn reason(class: AgentFailure, message: &str) -> Self {
+        Self {
+            result: message.to_owned(),
+            class: Some(class),
+        }
+    }
+
+    fn arguments(self, row: &Request, space: bool) -> serde_json::Value {
+        let mut args = json!({"requestId":row.id, "result":self.result});
+        // A pattern's own recordResult handler declares only requestId
+        // and result. The space instance settles typed agent calls.
+        if space
+            && row.task.is_some()
+            && let Some(class) = self.class
+        {
+            args["stopClass"] = json!(class.name());
+        }
+        args
+    }
+}
+
+/// A worker can restart after journaling a plain reason but before
+/// receiving its receipt. Replay those exact bytes for the same failure.
+fn same_arguments(verb: &str, stored: &serde_json::Value, args: &serde_json::Value) -> bool {
+    if stored == args {
+        return true;
+    }
+    if verb != "settle-request" {
+        return false;
+    }
+    args["stopClass"].is_string()
+        && *stored == json!({"requestId": args["requestId"], "result": args["result"]})
+}
+
+/// Only the caller's message and its class travel under the conversation
+/// label. The operator's detail stays in the log.
 fn terminal(
     outcome: RunOutcome,
     labels: Option<harness_records::EventLabels>,
-    typed: bool,
-) -> (String, Option<Label>) {
+    structured: bool,
+) -> (Answer, Option<Label>) {
+    use harness_records::{Class, LoopClass};
     let text = match outcome {
-        RunOutcome::Failed { failure } => format!("The agent failed. {}", failure.message),
-        RunOutcome::Cancelled => "The agent run was canceled.".into(),
+        RunOutcome::Failed { failure } => {
+            let class = match failure.class {
+                c if c == LoopClass::Limit || c.as_str() == harness_model::OUTPUT_LIMIT => {
+                    AgentFailure::Limit
+                }
+                c if c == Class::gateway() || c == Class::timeout() => AgentFailure::Gateway,
+                c if c == Class::configuration()
+                    || matches!(
+                        c.as_str(),
+                        harness_model::CREDENTIAL_REFUSED | harness_model::CREDENTIAL_REPEATED
+                    ) =>
+                {
+                    AgentFailure::Configuration
+                }
+                c if c == Class::evidence()
+                    || c == Class::authority()
+                    || c == LoopClass::Ceiling
+                    || c == LoopClass::Destination =>
+                {
+                    AgentFailure::Refused
+                }
+                _ => AgentFailure::Other,
+            };
+            Answer::reason(class, &format!("The agent failed. {}", failure.message))
+        }
+        RunOutcome::Cancelled => {
+            Answer::reason(AgentFailure::Canceled, "The agent run was canceled.")
+        }
         RunOutcome::Completed {
             result, message, ..
         } => match result {
-            Some(serde_json::Value::String(text)) if !typed => text,
-            Some(value) => value.to_string(),
-            None if typed => "The agent ended without the requested result.".into(),
-            None => message.unwrap_or_else(|| "The agent ended without an answer.".into()),
+            Some(serde_json::Value::String(text)) if !structured => Answer::success(text),
+            Some(value) => Answer::success(value.to_string()),
+            None if structured => Answer::reason(
+                AgentFailure::Other,
+                "The agent ended without the requested result.",
+            ),
+            None => Answer::success(
+                message.unwrap_or_else(|| "The agent ended without an answer.".into()),
+            ),
         },
     };
     (text, labels.map(|l| l.conversation))
@@ -965,7 +1044,7 @@ impl Worker {
         };
         let mut client = self.engine.client.clone();
         let reply = if let Some((_, verb, stored)) = client.journaled(id)? {
-            if verb != name || stored != args {
+            if verb != name || !same_arguments(name, &stored, &args) {
                 return Err("Inconsistent request event".into());
             }
             client.replay(id).await?
@@ -1241,32 +1320,44 @@ impl Worker {
         }
     }
 
-    fn choice(&self, row: &Request) -> Result<ProfileChoice> {
+    fn choice(
+        &self,
+        row: &Request,
+    ) -> std::result::Result<ProfileChoice, (AgentFailure, &'static str)> {
+        use AgentFailure::{Configuration, Refused};
         use harness_records::{LoopTool, ProfileOwed, SchemaPlace};
-        let name = self
-            .profile
-            .as_ref()
-            .ok_or("Your agent did not run. It does not offer the profile that this asks for.")?;
+        let name = self.profile.as_ref().ok_or((
+            Configuration,
+            "Your agent did not run. It does not offer the profile that this asks for.",
+        ))?;
         // The profile's own ceiling, because the settings do not change what
         // the request declares.
-        let own = &self.service.profile(name).ok_or("Missing profile")?.ceiling;
+        let own = &self
+            .service
+            .profile(name)
+            .ok_or((Configuration, "Missing profile"))?
+            .ceiling;
         if !can_write(&self.governed.0, &own.0) {
-            return Err(PRIVATE_QUEUE.into());
+            return Err((Refused, PRIVATE_QUEUE));
         }
         let Some(task) = &row.task else {
             return Ok(ProfileChoice::Name(name.clone()));
         };
         if task.parts.is_empty() {
-            return Err("Missing prompt parts".into());
+            return Err((Configuration, "Missing prompt parts"));
         }
         let above = |label: &Label| !can_write(&label.0, &self.ceiling.0);
         if task.parts.iter().any(|(_, label)| above(&self.held(label))) {
-            return Err(TEXT_ABOVE_CEILING.into());
+            return Err((Refused, TEXT_ABOVE_CEILING));
         }
         if unbounded(row, &self.governed) && above(&row.response) {
-            return Err(REQUEST_ABOVE_CEILING.into());
+            return Err((Refused, REQUEST_ABOVE_CEILING));
         }
-        let mut profile = self.service.profile(name).ok_or("Missing profile")?.clone();
+        let mut profile = self
+            .service
+            .profile(name)
+            .ok_or((Configuration, "Missing profile"))?
+            .clone();
         profile.ceiling = self.ceiling.clone();
         if !task.tools.is_empty() {
             let offered = |name: &str| {
@@ -1278,9 +1369,10 @@ impl Worker {
                     || profile.model.native_tools.iter().any(|t| t == name)
             };
             if !task.tools.iter().all(|t| offered(t)) {
-                return Err(
-                    "Your agent did not run. Its profile lacks a tool that this asks for.".into(),
-                );
+                return Err((
+                    Configuration,
+                    "Your agent did not run. Its profile lacks a tool that this asks for.",
+                ));
             }
             for provider in &mut profile.providers {
                 provider
@@ -1313,7 +1405,7 @@ impl Worker {
             shown: Some(SchemaPlace::Prompt),
         });
         if !task.inputs.is_object() {
-            return Err("Invalid request inputs".into());
+            return Err((Configuration, "Invalid request inputs"));
         }
         Ok(ProfileChoice::Inline(Box::new(profile)))
     }
@@ -1338,8 +1430,9 @@ impl Worker {
     async fn run(&self, row: &Request, lease: Arc<Lease>) -> Result<()> {
         let profile = match self.choice(row) {
             Ok(profile) => profile,
-            // The reason is no JSON, so it is no result of a typed request.
-            Err(reason) => return self.record(row, reason.to_string(), None).await,
+            Err((class, message)) => {
+                return self.record(row, Answer::reason(class, message), None).await;
+            }
         };
         let prompt = match &profile {
             ProfileChoice::Name(name) => self
@@ -1349,8 +1442,14 @@ impl Worker {
             ProfileChoice::Inline(profile) => profile.prompt_confidentiality.clone(),
         };
         let Ok(inputs) = self.inputs(row) else {
-            let reason = "Your agent did not run. It cannot use an input that this names.";
-            return self.record(row, reason.into(), None).await;
+            let message = "Your agent did not run. It cannot use an input that this names.";
+            return self
+                .record(
+                    row,
+                    Answer::reason(AgentFailure::Configuration, message),
+                    None,
+                )
+                .await;
         };
         let caller = if inputs.is_empty() {
             None
@@ -1436,7 +1535,7 @@ impl Worker {
             std::future::pending::<()>().await
         };
         let (text, conversation) = tokio::select! {
-            result = self.result(&session, &mut durable,row.task.is_some()) => result?,
+            result = self.result(&session, &mut durable, row.task.is_some()) => result?,
             () = progress => unreachable!(),
         };
         self.service.close(&session).await.map_err(problem)?;
@@ -1488,7 +1587,7 @@ impl Worker {
     async fn record(
         &self,
         row: &Request,
-        result: String,
+        result: Answer,
         conversation: Option<Label>,
     ) -> Result<()> {
         // The engine deduplicates events under the requester. Keep a
@@ -1499,7 +1598,10 @@ impl Worker {
                 row,
                 conversation,
                 "recordResult",
-                json!({"requestId": row.id, "result": result}),
+                result.arguments(
+                    row,
+                    self.engine.target.entity() == Some(&client::Entity::SpaceInstance),
+                ),
                 event.to_bytes(),
             )
             .await?
@@ -1514,8 +1616,8 @@ impl Worker {
         &self,
         session: &SessionId,
         durable: &mut watch::Receiver<u64>,
-        typed: bool,
-    ) -> Result<(String, Option<Label>)> {
+        structured: bool,
+    ) -> Result<(Answer, Option<Label>)> {
         let mut from = 0;
         loop {
             let end = *durable.borrow_and_update();
@@ -1533,7 +1635,7 @@ impl Worker {
                         EventBody::RunCompleted(ended)
                         | EventBody::RunFailed(ended)
                         | EventBody::RunCancelled(ended) => {
-                            return Ok(terminal(ended.report.outcome, event.labels, typed));
+                            return Ok(terminal(ended.report.outcome, event.labels, structured));
                         }
                         _ => {}
                     }
@@ -2336,8 +2438,9 @@ mod tests {
                 conversation: conversation.clone(),
             };
             let (text, bound) = terminal(outcome, Some(labels), false);
+            assert_eq!(text.class, None);
             assert_eq!(
-                text,
+                text.result,
                 message
                     .as_deref()
                     .unwrap_or("The agent ended without an answer.")
@@ -2346,6 +2449,20 @@ mod tests {
                 output_bound(&Label::default(), &bound.unwrap()),
                 conversation
             );
+        }
+    }
+
+    #[test]
+    fn a_journaled_reason_matches_only_its_own_request_and_message() {
+        let stored = json!({"requestId":"a","result":"No model."});
+        let args = json!({"requestId":"a","result":"No model.","stopClass":"configuration"});
+        assert!(same_arguments("settle-request", &stored, &args));
+        assert!(!same_arguments("recordResult", &stored, &args));
+        for other in [
+            json!({"requestId":"b","result":"No model."}),
+            json!({"requestId":"a","result":"Canceled."}),
+        ] {
+            assert!(!same_arguments("settle-request", &other, &args));
         }
     }
 
@@ -2365,23 +2482,55 @@ mod tests {
             confidentiality: vec![vec![commonfabric_core_kernel::Atom::User("reader".into())]],
             ..Default::default()
         });
-        for typed in [true, false] {
-            for (outcome, expected) in [
+        for (cause, expected) in [
+            (
+                harness_records::LoopClass::Limit.into(),
+                AgentFailure::Limit,
+            ),
+            (Class::timeout(), AgentFailure::Gateway),
+            (Class::configuration(), AgentFailure::Configuration),
+            (Class::authority(), AgentFailure::Refused),
+            (Class::evidence(), AgentFailure::Refused),
+            (
+                harness_records::LoopClass::Ceiling.into(),
+                AgentFailure::Refused,
+            ),
+            (
+                harness_records::LoopClass::Destination.into(),
+                AgentFailure::Refused,
+            ),
+        ] {
+            let outcome = RunOutcome::Failed {
+                failure: Failure {
+                    class: cause,
+                    ..failure.clone()
+                },
+            };
+            assert_eq!(terminal(outcome, None, true).0.class, Some(expected));
+        }
+        for structured in [false, true] {
+            for (outcome, class, expected) in [
                 (
                     RunOutcome::Failed {
                         failure: failure.clone(),
                     },
+                    AgentFailure::Other,
                     "The agent failed. The model did not answer.",
                 ),
-                (RunOutcome::Cancelled, "The agent run was canceled."),
+                (
+                    RunOutcome::Cancelled,
+                    AgentFailure::Canceled,
+                    "The agent run was canceled.",
+                ),
             ] {
                 let labels = EventLabels {
                     label_assumed: false,
                     event: None,
                     conversation: conversation.clone(),
                 };
-                let (text, actual) = terminal(outcome, Some(labels), typed);
-                assert_eq!(text, expected);
+                let (text, actual) = terminal(outcome, Some(labels), structured);
+                assert_eq!(text, Answer::reason(class, expected));
+                assert!(!text.result.contains("operator detail"));
                 assert_eq!(actual, Some(conversation.clone()));
             }
         }
@@ -2614,6 +2763,17 @@ mod stock_tests {
             reason: None,
             references: Default::default(),
         }
+    }
+
+    #[test]
+    fn a_typed_settlement_keeps_the_class_separate_from_the_message() {
+        let mut row = request(&fixture(), "Ada", "worker", true).unwrap();
+        let reason = || Answer::reason(AgentFailure::Gateway, "!limit\nNo model.");
+        let plain = json!({"requestId":row.id, "result":"!limit\nNo model."});
+        assert_eq!(reason().arguments(&row, false), plain);
+        assert_eq!(reason().arguments(&row, true)["stopClass"], "gateway");
+        row.task = None;
+        assert_eq!(reason().arguments(&row, true), plain);
     }
 
     #[test]
