@@ -204,7 +204,7 @@ pub(crate) fn passes_storage<'a>(
                     if lookups::keeps_field(&child, bound) {
                         return false;
                     }
-                    passes |= part_state::keeps(&child, bound);
+                    passes |= part_state::keeps(assets, &child, bound);
                 }
             }
         }

@@ -756,7 +756,7 @@ fn mount(
                 )?);
             }
             if matches!(site.target, SubPlanTarget::Plan { .. })
-                && part_state::keeps(&child, |id| captures.contains_key(id))
+                && part_state::keeps(&assets, &child, |id| captures.contains_key(id))
                 && source.reader().is_some()
             {
                 let instance = request.instance.as_slice().try_into().ok()?;

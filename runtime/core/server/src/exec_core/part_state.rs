@@ -340,10 +340,21 @@ pub(super) fn refresh_positions(
     }
 }
 
-/// A static application can have a writable input for which the page
-/// supplies no binding. A handler with only session state stays in the tab.
-pub(crate) fn keeps(part: &ExecutablePlan, bound: impl Fn(&InputId) -> bool) -> bool {
+/// A page supplies storage for its parts' controls and shared editors.
+/// A separately installed child uses its own instance. A handler that is
+/// only exported has no control here that could write the field.
+pub(crate) fn keeps(
+    assets: &PlanAssets,
+    part: &commonfabric_core_exec::VerifiedPlan<'_>,
+    bound: impl Fn(&InputId) -> bool,
+) -> bool {
+    if assets.installed_plan(part.hash()).is_some() {
+        return false;
+    }
     part.handlers.values().any(|handler| {
+        if !handler.bound {
+            return false;
+        }
         handler.state.values().any(|id| {
             let TypeDef::Reference {
                 kind: RefKind::Writable { row_type, field },
