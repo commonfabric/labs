@@ -24,7 +24,7 @@ CREATE TABLE IF NOT EXISTS outbox_leases(
     reports INTEGER NOT NULL, reported_at_ms INTEGER NOT NULL,
     message TEXT, result BLOB, label INTEGER
 ) WITHOUT ROWID;
-CREATE INDEX IF NOT EXISTS lease_principal ON outbox_leases(principal) WHERE phase<>4;";
+CREATE INDEX IF NOT EXISTS lease_requester ON outbox_leases(principal);";
 
 /// Names the columns, so that a later server can add one.
 const INSERT: &str = "INSERT INTO outbox_leases(request_id,principal,phase,holder,claims,
@@ -120,7 +120,7 @@ impl Lease {
     }
 
     /// The lease after `step`, or nothing if its state does not admit the step.
-    fn after(mut self, step: &Step, now_ms: i64) -> Option<Self> {
+    pub fn after(mut self, step: &Step, now_ms: i64) -> Option<Self> {
         match step {
             Step::Claim { by, for_ms } => {
                 let free = self.phase == Phase::Waiting
@@ -383,16 +383,39 @@ impl Snapshot<'_> {
         Ok(found.and_then(|(owner, lease)| (owner == person).then_some(lease)))
     }
 
+    /// People who have a request here, including a removal that a worker
+    /// may still need to reflect in Home.
+    pub fn requesters(&self) -> Result<Vec<PrincipalId>> {
+        if !self.has_table("outbox_leases")? {
+            return Ok(vec![]);
+        }
+        self.db().read_only().query(
+            "SELECT DISTINCT principal FROM outbox_leases ORDER BY principal",
+            [],
+            |r| Ok(PrincipalId(r.get(0)?)),
+        )
+    }
+
     /// The leases of the requests that `person` made and has not removed.
     pub fn leases(&self, person: PrincipalId) -> Result<Vec<(RequestId, Lease)>> {
+        self.request_leases(person, false)
+    }
+
+    /// A worker also follows explicit removals, including those it missed
+    /// while disconnected. A missing row alone cannot establish a removal.
+    pub fn request_leases(
+        &self,
+        person: PrincipalId,
+        include_removed: bool,
+    ) -> Result<Vec<(RequestId, Lease)>> {
         if !self.has_table("outbox_leases")? {
             return Ok(vec![]);
         }
         let db = self.db().read_only();
         db.query(
-            "SELECT request_id FROM outbox_leases WHERE principal=? AND phase<>4
+            "SELECT request_id FROM outbox_leases WHERE principal=? AND (? OR phase<>4)
              ORDER BY request_id",
-            [person.0],
+            params![person.0, include_removed],
             |r| r.get(0),
         )?
         .into_iter()
@@ -666,7 +689,18 @@ mod tests {
             ..Lease::default()
         };
         let kept = store.read(|s| s.lease(PERSON, ID)).unwrap();
-        assert_eq!(kept, Some(removed));
+        assert_eq!(kept, Some(removed.clone()));
+        assert_eq!(store.read(|s| s.requesters()).unwrap(), [PERSON]);
+        assert_eq!(
+            store.read(|s| s.request_leases(PERSON, true)).unwrap(),
+            [(ID, removed)]
+        );
+        assert!(
+            store
+                .read(|s| s.request_leases(SECOND, true))
+                .unwrap()
+                .is_empty()
+        );
         for late in [claim(SECOND), Step::Remove] {
             assert!(!step(&mut store, 1020, late));
         }
