@@ -530,3 +530,37 @@ impl Outcome {
         self.observation = None;
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The wire carries the code, and `cf` and the harness show the name.
+    #[test]
+    fn each_class_has_its_code_and_its_name() {
+        let known = [
+            (ReasonClass::Invalid, "invalid"),
+            (ReasonClass::NotFound, "not-found"),
+            (ReasonClass::Expired, "expired"),
+            (ReasonClass::Dependency, "dependency"),
+            (ReasonClass::Handler, "handler"),
+            (ReasonClass::Policy, "policy"),
+            (ReasonClass::Guard, "guard"),
+            (ReasonClass::Evidence, "evidence"),
+            (ReasonClass::Budget, "budget"),
+            (ReasonClass::Unavailable, "unavailable"),
+            (ReasonClass::StaleRender, "stale-render"),
+            (ReasonClass::Role(Role::Owner), "role"),
+            (ReasonClass::ENDED, "session"),
+            (ReasonClass::Unsupported(Unsupported::File), "unsupported"),
+        ];
+        for (code, (class, name)) in known.into_iter().enumerate() {
+            assert_eq!(usize::from(class.code()), code, "{name}");
+            assert_eq!(class.name(), name);
+        }
+        for code in [known.len() as u8, 200] {
+            let class = ReasonClass::Unknown(code);
+            assert_eq!((class.code(), class.name()), (code, "unknown"));
+        }
+    }
+}
