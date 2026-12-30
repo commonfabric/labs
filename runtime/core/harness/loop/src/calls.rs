@@ -771,7 +771,6 @@ impl Run {
                 .grant
                 .as_ref()
                 .is_none_or(|grant| effect <= grant.class);
-            // SPEC-PENDING https://github.com/commonfabric/specs/pull/131
             // A host-declared sink cannot expand a delegated grant.
             let reason = if evidence.is_empty() && granted && effect == EffectClass::Change {
                 match (mode, sink) {

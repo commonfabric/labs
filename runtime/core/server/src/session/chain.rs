@@ -136,7 +136,7 @@ impl Policy {
     }
 }
 
-/// RULING-PENDING(IDENT-16) Public provenance of a write made for another.
+/// Public provenance of a write made for another.
 #[derive(Debug, Eq, PartialEq)]
 pub struct Provenance {
     pub issuer: PrincipalId,
@@ -164,7 +164,7 @@ pub struct Event<'a> {
     pub evidence: Option<Gesture<'a>>,
 }
 
-/// RULING-PENDING(IDENT-12) No serialization or diagnostic dump of the chain.
+/// No serialization or diagnostic dump of the chain.
 #[derive(Clone)]
 pub struct Verified {
     pub(crate) invocation: Arc<std::sync::Mutex<Option<super::interaction::Evidence>>>,
@@ -239,7 +239,7 @@ impl Keys {
 }
 
 /// Verifies the challenge before doing any work on the presented chain.
-/// RULING-PENDING(IDENT-4) RULING-PENDING(IDENT-17) RULING-PENDING(IDENT-23)
+/// RULING-PENDING(IDENT-4) RULING-PENDING(IDENT-17)
 pub fn verify_open(
     host: &commonfabric_core_identity::SigningKey,
     open: &Open,
@@ -630,7 +630,7 @@ impl Verified {
             .collect()
     }
 
-    /// RULING-PENDING(IDENT-3) RULING-PENDING(IDENT-9) RULING-PENDING(IDENT-13)
+    /// RULING-PENDING(IDENT-3)
     /// Integrity subject. A represented device is only a signing instrument.
     pub fn principal(&self) -> &MlDsa65Did {
         &self.authority.principal
@@ -977,7 +977,7 @@ impl Verified {
         })
     }
 
-    /// RULING-PENDING(IDENT-15) RULING-PENDING(IDENT-16) Call at admission
+    /// RULING-PENDING(IDENT-15) Call at admission
     /// and again in batch order before commit. Store provenance only on success.
     pub fn event(
         &self,
@@ -987,7 +987,7 @@ impl Verified {
         event: &Event<'_>,
     ) -> Result<Option<Provenance>, ReasonClass> {
         self.live(time).map_err(|_| ReasonClass::ENDED)?;
-        // RULING-PENDING(IDENT-9) RULING-PENDING(IDENT-15)
+        // RULING-PENDING(IDENT-15)
         // Gesture evidence binds the instrument that opened this session.
         if let Some(gesture) = &event.evidence {
             let signer = self

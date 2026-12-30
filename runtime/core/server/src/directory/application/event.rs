@@ -33,13 +33,15 @@ use commonfabric_core_exec::{
     roles::{self, SpaceRoles},
     runtime::{Change, Destination, Run, WritePolicy, apply_rows, setter_field},
     space_instance::{
-        AdminError, PrincipalId, Role, SpaceInstance, following, needed_role, write_scope,
+        AdminError, PrincipalId, Role, SpaceInstance, following, needed_role, response_role,
+        write_scope,
     },
 };
 use commonfabric_core_ir::{
     identity::{Id, SiteId},
     plan::*,
 };
+use commonfabric_core_kernel::LabelDictionary;
 use commonfabric_core_store::outbox::Outbox;
 use commonfabric_core_store::{
     binding::{self, Row, Store},
@@ -3993,17 +3995,14 @@ impl Execution<'_> {
             if !receiver.fits {
                 return declined(Disposition::PlanChanged);
             }
-            origins = recipient.origins;
-            let number = |site, hash, bindings: &BTreeMap<InputId, Datum>, labels: &_| {
-                let brought = super::pattern::Origin {
-                    lineage: installed.plan.header.lineage,
-                    hash,
-                    bindings: bindings.clone(),
-                    site,
-                    supplier: Id::from_bytes(instance),
-                    digest: None,
-                };
-                origins.add(&forwarded.plan.sub_plans, brought, labels)
+            let sent = std::mem::replace(&mut origins, recipient.origins);
+            let number = |number, bindings: &BTreeMap<InputId, Datum>, labels: &_| {
+                let own = (&**installed.plan, Id::from_bytes(instance));
+                let mut brought = sent.find(number, bindings, own)?;
+                brought.digest = None;
+                let name = (brought.lineage, brought.hash);
+                let number = origins.add(&forwarded.plan.sub_plans, brought, labels);
+                Some((number, name))
             };
             let (handler, argument) = frame
                 .receive(
@@ -4206,7 +4205,7 @@ impl Execution<'_> {
             });
             classes.next_class(index).map_err(|_| ReasonClass::Policy)
         };
-        let class = |label: &commonfabric_core_kernel::TimedLabel| {
+        let class_in = |labels: &LabelDictionary, label: &commonfabric_core_kernel::TimedLabel| {
             stage(labels.resolve(label).map_err(|_| ReasonClass::Policy)?)
         };
         let mut ordinals = BTreeMap::<EffectId, u64>::new();
@@ -4230,8 +4229,12 @@ impl Execution<'_> {
                     }
                     // The instance can keep a label that the space has not
                     // stored yet, as a row can.
-                    let class = |label: &_| class(label).ok();
-                    let child = if entry.bound_verbs.is_empty() {
+                    let class = |label: &_| class_in(&labels, label).ok();
+                    let Destination::Instance(site) = entry.destination else {
+                        return Err(ReasonClass::Invalid);
+                    };
+                    let target = plan.sub_plans.get(&site).map(|site| &site.target);
+                    let child = if let Some(SubPlanTarget::Plan { .. }) = target {
                         super::compose::child(
                             live, installed, instance, entry, &world, &labels, class,
                         )
@@ -4253,7 +4256,8 @@ impl Execution<'_> {
                             entry,
                             &frame,
                             &origins,
-                            class,
+                            &mut labels,
+                            |shape| stage(shape).ok(),
                         )
                     };
                     let child = child.map_err(|_| ReasonClass::Policy)?;
@@ -4261,19 +4265,31 @@ impl Execution<'_> {
                     effects.child = Some(child);
                 }
                 Change::Enqueue(id, payload) => {
-                    let allowed = match input {
-                        Input::Demand(..) => true,
-                        Input::Issue(.., allowed) => allowed,
-                        _ => access.is_some_and(Role::can_write),
-                    };
-                    if !allowed {
-                        note(
-                            "Request refused (budget): requests by readers have no allowance"
-                                .into(),
-                        );
-                        continue;
-                    }
                     let effect = &plan.effects[id];
+                    let response_role = match input {
+                        Input::Demand(..) => None,
+                        Input::Issue(.., false) => {
+                            note("Request refused (budget): the rule has no allowance".into());
+                            continue;
+                        }
+                        // The marker gets the result directly. No handler runs.
+                        Input::Issue(_, rule, ..) if rule.0 == id.0 => None,
+                        _ => {
+                            let origin = match input {
+                                Input::Verb(..) | Input::Call(..) => required,
+                                _ => required.max(Role::Writer),
+                            };
+                            let needed = origin.max(response_role(plan, effect.receiver));
+                            if access.is_none_or(|role| role < needed) {
+                                note(format!(
+                                    "Request refused (role): the request needs {}",
+                                    needed.name()
+                                ));
+                                continue;
+                            }
+                            Some(needed)
+                        }
+                    };
                     let service = self.service(registry, &effect.sink)?;
                     let sink = service.spec;
                     // `Requests::reserve` counts the requests of a page.
@@ -4424,7 +4440,7 @@ impl Execution<'_> {
                             ) {
                                 return Err(ReasonClass::Policy);
                             }
-                            class(bound)?
+                            class_in(&labels, bound)?
                         } else {
                             // The label of a request says who may read it, and
                             // the pattern stores nothing with it.
@@ -4438,6 +4454,7 @@ impl Execution<'_> {
                             .min(now() as i64)
                             .checked_add(service.lifetime.as_millis() as i64)
                             .ok_or(ReasonClass::Invalid)?,
+                        response_role,
                         response_target: EventTarget {
                             instance,
                             handler: effect.receiver.0,
@@ -4489,6 +4506,7 @@ impl Execution<'_> {
                 );
             }
         }
+        let class = |label: &_| class_in(&labels, label);
         commonfabric_core_exec::runtime::apply_rows_tracking_order(
             &mut world,
             &run.changes,
@@ -4956,25 +4974,29 @@ impl Execution<'_> {
                         stored.fields.insert(field.0, reference);
                         continue;
                     }
-                    let reference = origins.get(*use_id).ok_or(ReasonClass::Policy)?;
-                    if let Some(digest) = reference.digest
-                        && reference.bindings == *bindings
-                    {
+                    let own = (&**installed.plan, Id::from_bytes(instance));
+                    let reference = origins
+                        .find(*use_id, bindings, own)
+                        .ok_or(ReasonClass::Invalid)?;
+                    if let Some(digest) = reference.digest {
                         let digest = commonfabric_core_store::schema::Value::Ref(digest);
                         stored.fields.insert(field.0, digest);
                         continue;
                     }
-                    if origin.0 == instance || reference.lineage != origin.1.plan.header.lineage {
-                        return Err(ReasonClass::Policy);
+                    // The store of the space gets no reference from a branch.
+                    if installed.branch.is_some() {
+                        return Err(ReasonClass::Unsupported(Unsupported::Branch));
                     }
+                    let source = match reference.supplier == Id::from_bytes(instance) {
+                        true => installed,
+                        false => origin.1,
+                    };
                     let config = super::pattern::Configuration::new(
                         self.live.ok_or(ReasonClass::Policy)?,
                         peer.ok_or(ReasonClass::Policy)?,
-                        origin.1,
-                        (origin.0, reference.site),
-                        v,
-                        &labels,
-                        &classes,
+                        source,
+                        &reference,
+                        |label| class(label).ok(),
                     )
                     .ok_or(ReasonClass::Invalid)?;
                     stored.fields.insert(field.0, config.value()?);
@@ -5314,15 +5336,18 @@ impl Response {
         let id = commonfabric_core_ir::identity::Id::from_bytes(self.target.instance);
         let actor = self.request.principal;
         let hash = PlanHash(self.queued.plan_hash);
-        let installed = if !live.core.live_instance(id) {
-            Delayed::Gone
-        } else if self.target.owning_row.is_some() {
-            live.installed_plan(id, hash)?
-        } else if live.core.role(actor).is_some_and(Role::can_write) {
-            live.delayed(id, actor, hash)?
-        } else {
-            Delayed::Gone
-        };
+        let installed =
+            if !live.core.live_instance(id) {
+                Delayed::Gone
+            } else if self.target.owning_row.is_some() {
+                live.installed_plan(id, hash)?
+            } else if live.core.role(actor).is_some_and(|role| {
+                role >= self.request.binding.response_role.unwrap_or(Role::Writer)
+            }) {
+                live.delayed(id, actor, hash)?
+            } else {
+                Delayed::Gone
+            };
         let receives = |installed: &InstancePlan| {
             let mut effects = installed.plan.effects.values();
             effects.any(|effect| effect.receiver.0 == self.target.handler)

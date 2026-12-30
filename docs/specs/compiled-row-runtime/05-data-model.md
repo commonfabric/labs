@@ -889,7 +889,10 @@ they typed.
   plans is read with five plan evaluations. A plan installed after the reader
   appears in the list through the reader's minimum interface. A member
   whose plan's shape does not match the interface is refused when it is
-  added. A write to a relation of one member's plan changes the reader's
+  added to the collection (DATA-69). A separate list of rows can store
+  references to instances that lack a required field. For those rows only
+  the missing field is unavailable (XSPACE-37). A write to a relation of
+  one member's plan changes the reader's
   view, and a window ordered by an interface field that the plans supply
   differently reads the window's rows and not every member. With one
   member the viewer may not read, that member shows as unavailable and the

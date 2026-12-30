@@ -1829,6 +1829,7 @@ fn bind_effect(s: &mut Store) {
             false,
             &outbox::Binding {
                 idempotent: true,
+                response_role: None,
                 response_label: Default::default(),
                 instance: [1; 32],
                 handler: 1,
