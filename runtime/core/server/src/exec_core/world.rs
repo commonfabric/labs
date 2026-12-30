@@ -4,6 +4,7 @@ use super::*;
 use commonfabric_core_exec::{RowKey, World};
 use commonfabric_core_kernel::{LabelDictionary, TimedLabel};
 use commonfabric_core_store::{image, sequencer::RowKey as StoredKey};
+use std::{collections::HashMap, rc::Rc};
 
 #[cfg(test)]
 thread_local! {
@@ -338,48 +339,65 @@ impl PageRows {
     }
 }
 
-/// The label classes that each decoded row uses, and the number of rows that
-/// use each class. `check_local` checks every class of a projection, so a class
-/// has to leave the projection together with its last row.
+/// The label classes that each decoded row uses. `check_local` checks every
+/// class of a projection, so a class has to leave the projection together with
+/// its last row. Most rows use one of a few sets of classes, so the rows share
+/// the sets, and each set has the number of its rows.
 #[derive(Default)]
 struct ClassUses {
-    rows: BTreeMap<[u8; 32], Box<[u32]>>,
-    counts: BTreeMap<u32, usize>,
+    rows: HashMap<[u8; 32], Rc<[u32]>>,
+    sets: BTreeMap<Rc<[u32]>, usize>,
+    scratch: Vec<u32>,
 }
 
 impl ClassUses {
     fn record(&mut self, row: &image::Row) {
-        self.release(&row.id);
-        let classes: BTreeSet<_> = row_classes(row).collect();
-        if classes.is_empty() {
+        self.scratch.clear();
+        self.scratch.extend(row_classes(row));
+        if self.scratch.is_empty() {
+            self.release(&row.id);
             return;
         }
-        for &class in &classes {
-            *self.counts.entry(class).or_default() += 1;
+        self.scratch.sort_unstable();
+        self.scratch.dedup();
+        let set = match self.sets.get_key_value(&self.scratch[..]) {
+            Some((set, _)) => set.clone(),
+            None => Rc::from(&self.scratch[..]),
+        };
+        *self.sets.entry(set.clone()).or_default() += 1;
+        if let Some(old) = self.rows.insert(row.id, set) {
+            self.leave(&old);
         }
-        self.rows.insert(row.id, classes.into_iter().collect());
     }
 
     /// Removes a row, and returns the classes that no other row uses.
     fn release(&mut self, id: &[u8; 32]) -> Vec<u32> {
-        let mut classes = self.rows.remove(id).unwrap_or_default().into_vec();
-        classes.retain(|class| {
-            let count = self.counts.get_mut(class).expect("counted class");
-            *count -= 1;
-            let unused = *count == 0;
-            if unused {
-                self.counts.remove(class);
-            }
-            unused
-        });
-        classes
+        match self.rows.remove(id) {
+            Some(set) => self.leave(&set),
+            None => vec![],
+        }
+    }
+
+    fn leave(&mut self, set: &[u32]) -> Vec<u32> {
+        let count = self.sets.get_mut(set).expect("counted set");
+        *count -= 1;
+        if *count > 0 {
+            return vec![];
+        }
+        self.sets.remove(set);
+        let used = |class| self.sets.keys().any(|set| set.binary_search(class).is_ok());
+        set.iter().filter(|&class| !used(class)).copied().collect()
     }
 
     fn bytes(&self) -> usize {
-        // Include an allowance for the tree nodes. The counts add up to the
-        // number of class ids that the rows hold.
-        (self.rows.len() + self.counts.len()) * 128
-            + self.counts.values().sum::<usize>() * size_of::<u32>()
+        // Include an allowance for the empty slots of the table and for the
+        // tree nodes.
+        self.rows.capacity() * 64
+            + self
+                .sets
+                .keys()
+                .map(|set| 128 + size_of_val(&**set))
+                .sum::<usize>()
     }
 }
 
@@ -2500,18 +2518,41 @@ export const Links = pattern((s: PatternState<State>) => ({
     }
 
     #[test]
-    fn the_size_of_the_class_uses_follows_the_classes_of_each_row() {
+    fn a_class_is_unused_when_its_last_row_leaves() {
+        let mut uses = ClassUses::default();
+        let row = |id: u8, classes: &[u32]| {
+            let mut row = fixture::confirmed(1, 1).row;
+            row.id = [id; 32];
+            row.labels = Default::default();
+            row.field_labels = (1..).zip(classes.iter().copied()).collect();
+            row
+        };
+        uses.record(&row(1, &[7, 5, 7]));
+        uses.record(&row(2, &[5, 7]));
+        uses.record(&row(3, &[7, 9]));
+        assert_eq!(uses.sets.len(), 2);
+        assert!(uses.release(&[1; 32]).is_empty());
+        assert!(uses.release(&[1; 32]).is_empty());
+        // Another set still has class 7.
+        assert_eq!(uses.release(&[2; 32]), [5]);
+        // A new version of a row replaces the classes of the old one.
+        uses.record(&row(3, &[9]));
+        assert_eq!(uses.release(&[3; 32]), [9]);
+        assert!(uses.sets.is_empty());
+    }
+
+    #[test]
+    fn the_size_of_the_class_uses_follows_the_classes_of_each_set() {
         let mut uses = ClassUses::default();
         let mut row = fixture::confirmed(1, 1).row;
         row.field_labels = (1..=1000).map(|id| (id, id)).collect();
         uses.record(&row);
         let classes = uses.rows[&row.id].len();
         assert!(classes >= 1000);
-        assert_eq!(uses.bytes(), (1 + classes) * 128 + classes * 4);
+        let bytes = uses.bytes();
+        assert_eq!(bytes, uses.rows.capacity() * 64 + 128 + classes * 4);
         uses.record(&row);
-        assert_eq!(uses.bytes(), (1 + classes) * 128 + classes * 4);
-        uses.release(&row.id);
-        assert_eq!(uses.bytes(), 0);
+        assert_eq!(uses.bytes(), bytes);
     }
 
     #[test]
