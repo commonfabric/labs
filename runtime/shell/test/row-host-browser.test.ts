@@ -974,6 +974,60 @@ async function drive(page: Page) {
         ).toEqual([false, true, false, true]);
         network.onWithheld = network.unexplained = undefined;
 
+        // A mount that the host closes names the action that had no answer, and
+        // nothing when no action waits.
+        await page.evaluate(() => host.close("first"));
+        await endedAs("first", "closed");
+        expect(await unconfirmed()).toBe("");
+        const act = async (count: number) => {
+          await mount("first");
+          await counter("first", count).waitFor();
+          const { promise, resolve } = Promise.withResolvers<void>();
+          network.onUnanswered = resolve;
+          await counter("first", count).click();
+          await promise;
+          network.onUnanswered = undefined;
+        };
+        await act(11);
+        await page.evaluate(() => host.close("first"));
+        await endedAs("first", "closed");
+        expect(await unconfirmed()).toBe("11");
+
+        // So does a mount that fails, here because its element left the page
+        // while the mount opened the address again.
+        await act(12);
+        const parted = delegation(owner, did, deployment.identity, 3_400_000n);
+        network.withheld = detached(parted);
+        // The server's answer about the action never comes.
+        network.answered = new Promise(() => {});
+        const unavailable = Promise.withResolvers<void>();
+        network.onUnavailable = () => {
+          network.withheld = undefined;
+          unavailable.resolve();
+        };
+        await page.evaluate((s) => host.renew(s), parted);
+        await unavailable.promise;
+        await page.evaluate(async () => {
+          const element = document.getElementById("first")!;
+          const { nextSibling, parentNode } = element;
+          element.remove();
+          if (!element.dataset.ended) {
+            await new Promise((resolve) =>
+              new MutationObserver(resolve).observe(element, {
+                attributeFilter: ["data-ended"],
+              })
+            );
+          }
+          parentNode!.insertBefore(element, nextSibling);
+        });
+        await endedAs("first", "failed");
+        expect(await unconfirmed()).toBe("12");
+        await page.evaluate(() => host.errors.splice(0));
+        network.answered = network.onUnavailable = undefined;
+        network.unavailable = 0;
+        await mount("first");
+        await counter("first", 13).waitFor();
+
         // A revocation ends the mount, and the host learns why.
         await revoke(deployment, owner, home, did);
         await endedAs("first", "ended authority");
@@ -987,7 +1041,7 @@ async function drive(page: Page) {
           [delegation(owner, brief, deployment.identity, 15_000n), owner.did],
         );
         await mount("third");
-        await counter("third", 11).waitFor();
+        await counter("third", 13).waitFor();
         await endedAs("third", "ended authority");
         expect(await page.locator("#third").innerHTML()).toBe("");
         expect(await page.evaluate(() => host.errors)).toEqual([]);

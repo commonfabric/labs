@@ -612,8 +612,17 @@ function lostConnection(error: unknown) {
     error instanceof RowDisconnected;
 }
 
-/** What ended a mount. */
-export type MountEnd =
+/**
+ * What ended a mount. `unconfirmed` lists actions that are lost unless the
+ * server has run them. Actions restored from `journal` are not in it, because
+ * they are still saved there, and a mount with the same `journal` sends them
+ * again. After `update` it lists the actions that could not be saved.
+ */
+export type MountEnd = EndCause & {
+  unconfirmed: readonly UnconfirmedAction[];
+};
+
+type EndCause =
   /** The caller closed it. */
   | { kind: "closed" }
   /**
@@ -621,28 +630,17 @@ export type MountEnd =
    * `authority` closing when the device's delegation expired or was revoked,
    * a `protocol` closing when the server could not read a message, or a
    * refusal: `authentication` for a chain that does not hold, or `features`.
-   * `unconfirmed` lists actions that are lost unless the server has run them.
-   * Actions restored from `journal` are not in it, because they are still
-   * saved there, and a mount with the same `journal` sends them again. After
-   * `protocol`, one of them can be the message that the server could not read.
-   * If the next mount ends in the same way, mount with a new `journal`.
+   * After `protocol`, an action restored from `journal` can be the message
+   * that the server could not read. If the next mount ends in the same way,
+   * mount with a new `journal`.
    */
-  | {
-    kind: "ended";
-    message: EndSession;
-    unconfirmed: readonly UnconfirmedAction[];
-  }
+  | { kind: "ended"; message: EndSession }
   /**
    * The mount needs a newer build, which is verified here. The host
    * serves it and mounts again with `journal`, which sends the actions saved
-   * under it again. `unconfirmed` lists actions that could not be saved.
+   * under it again.
    */
-  | {
-    kind: "update";
-    build: VerifiedBuild;
-    journal: string;
-    unconfirmed: readonly UnconfirmedAction[];
-  }
+  | { kind: "update"; build: VerifiedBuild; journal: string }
   /**
    * Opening the address again failed, or the element left the page while
    * the mount opened it.
@@ -761,7 +759,7 @@ export async function mountAddress(
   let done = false;
   let ending = false;
   let restartDelay: number | undefined;
-  let unconfirmed: readonly UnconfirmedAction[] = [];
+  let unstored: UnconfirmedAction[] = [];
   let connected = true;
   const backoff = new Backoff();
 
@@ -779,7 +777,7 @@ export async function mountAddress(
     return active?.close().catch(report);
   }
 
-  function finish(end: MountEnd) {
+  function finish(cause: EndCause, unconfirmed = session.unsaved) {
     if (done) return;
     done = true;
     stopRenewals();
@@ -787,7 +785,7 @@ export async function mountAddress(
     const closing = release();
     unsaved.close();
     element.replaceChildren();
-    ended.resolve(end);
+    ended.resolve({ ...cause, unconfirmed });
     return closing;
   }
 
@@ -813,7 +811,7 @@ export async function mountAddress(
     return session.end(message).then(
       (replacing) => {
         if (replacing) return;
-        finish({ kind: "ended", message, unconfirmed: session.unsaved });
+        finish({ kind: "ended", message });
       },
       (error) => finish({ kind: "failed", error }),
     );
@@ -1078,10 +1076,10 @@ export async function mountAddress(
         unsaved.replaceView();
       },
       replace(build) {
-        finish({ kind: "update", build, journal, unconfirmed });
+        finish({ kind: "update", build, journal }, unstored);
       },
       warn(actions, proceed) {
-        unconfirmed = actions;
+        unstored = [...actions];
         proceed();
       },
     },
