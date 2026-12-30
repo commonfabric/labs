@@ -1881,6 +1881,7 @@ async function exerciseNewRow(page: Page, address: string, server: string) {
   await press("Plant");
   await press("Choose");
   await first.getByRole("button", { name: "Choose", pressed: true }).waitFor();
+  await page.evaluate(() => host.settled());
   expect(await close()).toBe("");
 
   await mount();
