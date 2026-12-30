@@ -45,6 +45,10 @@ has been measured or run unless a plan says so.
   nobody has decided yet. If a decision turns out differently, the plan says
   what changes.
 
+Change 13.1 remains provisional until the owner rules on LABEL-130 and
+LABEL-131 in [specs#173](https://github.com/commonfabric/specs/pull/173).
+Changes 2.5b, 4.7, 7.2, 10.5, 13.3, 13.7 and 13.10 wait for 13.1 to land.
+
 ## The first pull requests
 
 In this order: 1.5, 11.4, 5.1, 12.1. Then 12.3, 2.1, 3.1 and

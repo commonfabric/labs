@@ -6,7 +6,8 @@ names the change that helps. A row that is declared private stays private, also
 if the author forgets to label the text on its way there. This carries out
 statements 2, 3 and 11 of the guide and its row "Engine and compiler".
 
-**Decided by the owner:**
+**Proposed in [specs#173](https://github.com/commonfabric/specs/pull/173)**
+(LABEL-130 and LABEL-131, awaiting the owner's ruling)
 
 - In a list or field whose readers name `CurrentPrincipal`, a row belongs to
   whoever added it. A single field that everybody shares belongs to whoever
@@ -14,6 +15,9 @@ statements 2, 3 and 11 of the guide and its row "Engine and compiler".
 - Such a place accepts anything that this person stores, and the value keeps its
   own limits too. The same press may also change something shared, such as a
   counter, unless something private decided the press.
+
+**Decided by the owner**
+
 - A field that declares its readers hides the value that somebody stored. It
   does not hide whether there is one, also if the readers are named, as in
   `UserRole<"baker">`.
@@ -46,8 +50,9 @@ needed for safety, with two exceptions.
 | "incompatible collection policy or shape", "unsupported event policy" and about 15 more | `lower/schema.rs:372`, `lower/function.rs:759` | no, but a plan cannot express them | New text (2) |
 | A static flow or derived label that does not fit | `verify/src/plan/flows.rs:29`, `derivations.rs:148` | a claim of integrity: **yes**; the rest: no | Stays for plans from elsewhere; for a compiled pattern it is a fault of the compiler and says so (2) |
 
-**Who has a private row.** What a person stores in a place whose readers name
-`CurrentPrincipal` belongs to that person (LABEL-130). Rows stored before a
+**Who has a private row.** Under the proposed LABEL-130, what a person stores
+in a place whose readers name `CurrentPrincipal` belongs to that person.
+Rows stored before a
 server had this rule keep the labels that their values brought, often none.
 Among them are 15 lists of a Home (`patterns/system/home/model.ts` and
 `home/inbox.ts`). Only the owner can read a Home, also through their devices and

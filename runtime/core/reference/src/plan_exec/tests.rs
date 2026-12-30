@@ -2889,7 +2889,7 @@ fn a_value_keeps_the_acting_person_as_the_reader_of_its_place() {
     const OWN: PolicyId = PolicyId(0);
     const OPEN: FieldId = FieldId(1);
     let mut fixture = Fixture::new();
-    let [owner, public] = [fixture.secret.clone(), fixture.public.clone()];
+    let public = fixture.public.clone();
     let other = Label {
         confidentiality: vec![vec![Atom::User("other".into())]],
         ..Label::default()
@@ -2918,7 +2918,6 @@ fn a_value_keeps_the_acting_person_as_the_reader_of_its_place() {
             authorized_writers: None,
         },
     );
-    fixture.world.policies.insert(OWN, owner.clone());
     let TypeDef::Row { fields } = &mut plan.types[ROW.0 as usize] else {
         panic!()
     };
@@ -2951,14 +2950,29 @@ fn a_value_keeps_the_acting_person_as_the_reader_of_its_place() {
     let create = handler(&mut private, body.finish(ret(row.0)), &[]);
     let record = fixture.public(Value::Int(4));
     let record = fixture.public(Value::Record(BTreeMap::from([(FIELD.0, record)])));
-    let run = fixture.run(&private, create, vec![record], 256);
-    let Change::Create(_, row) = &run.changes[0].change else {
-        panic!("{run:?}")
-    };
-    assert_eq!(row.existence, owner);
-    assert_eq!(row.fields[&FIELD].label, owner);
-    // The change itself was decided by public values.
-    assert_eq!(run.changes[0].label, public);
+    let owner = fixture.secret.clone();
+    for (name, readers) in [("other", &other), ("owner", &owner)] {
+        let principal = fixture.public(Value::Principal(text(name)));
+        fixture
+            .world
+            .context
+            .insert(ContextValue::Principal, principal);
+        fixture.world.policies.insert(OWN, readers.clone());
+        fixture.reader = Clearance::new(
+            &make_principal(0, &[Atom::User(name.into())]),
+            &[],
+            MemoPosition::default(),
+            None,
+        );
+        let run = fixture.run(&private, create, vec![record.clone()], 256);
+        let Change::Create(_, row) = &run.changes[0].change else {
+            panic!("{run:?}")
+        };
+        assert_eq!(&row.existence, readers);
+        assert_eq!(&row.fields[&FIELD].label, readers);
+        // The change itself was decided by public values.
+        assert_eq!(run.changes[0].label, public);
+    }
 
     // One field declares them, and another person wrote its present value.
     let relation = plan.relations.get_mut(&RELATION).unwrap();

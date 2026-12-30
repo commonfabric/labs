@@ -521,7 +521,7 @@ impl Live {
                     .instance_plan(peer, instance, None)
                     .ok_or(ReasonClass::NotFound)?;
                 let mut resolved = arguments::Inputs::default();
-                let mut binding = if resolved.instance(
+                let binding = if resolved.instance(
                     self,
                     peer,
                     &installed.plan,
@@ -531,22 +531,21 @@ impl Live {
                 )? {
                     resolved.bindings.remove(&input).ok_or_else(invalid)?
                 } else {
-                    let binding = self.binding(peer, arg(3)?)?;
-                    // The other inputs name the people of each role.
-                    let owner = Id::from_bytes(instance);
-                    let mut bindings = self.core.store().read(|s| s.bindings(owner))?;
-                    bindings.insert(input, binding);
-                    let lock = installed.lock.as_deref();
-                    self.keep_readers(
-                        &installed.plan,
-                        lock,
-                        &mut bindings,
-                        input,
-                        actor,
-                        Some(owner),
-                    )?;
-                    bindings.remove(&input).ok_or_else(invalid)?
+                    self.binding(peer, arg(3)?)?
                 };
+                // The other inputs name the people of each role.
+                let owner = Id::from_bytes(instance);
+                let mut bindings = self.core.store().read(|s| s.bindings(owner))?;
+                bindings.insert(input, binding);
+                self.keep_readers(
+                    &installed.plan,
+                    installed.lock.as_deref(),
+                    &mut bindings,
+                    input,
+                    actor,
+                    Some(owner),
+                )?;
+                let mut binding = bindings.remove(&input).ok_or_else(invalid)?;
                 if let Some(floor) = &floor {
                     self.stamp_binding(&mut binding, floor)?;
                 }

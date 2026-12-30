@@ -1501,12 +1501,10 @@ impl Machine<'_, '_, '_> {
                 .policies
                 .get(&collection)
                 .ok_or_else(Failure::policy_unavailable)?;
-            // A row without its declared restriction still needs the writer's
-            // clause. A private label from the row's data alone is insufficient.
-            if self.labels.can_write_ids(readers, row)? {
-                *label = self.labels.declare(label, row)?;
-                bind_collection = false;
-            }
+            // A row keeps its own restrictions even when its label alone
+            // does not cover the collection's declared readers.
+            *label = self.labels.declare(label, row)?;
+            bind_collection = !self.labels.can_write_ids(readers, row)?;
         }
         for policy in plan.readers_for_write(relation, field, bind_collection) {
             let readers = world

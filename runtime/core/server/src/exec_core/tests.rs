@@ -2020,6 +2020,14 @@ export const Page = pattern((s: PatternState<State>) => ({open: s.open}));
         },
     ]);
     let found = shapes(labels);
+    for shape in &found {
+        assert!(
+            expected
+                .iter()
+                .any(|allowed| allowed.confidentiality() == shape.confidentiality()),
+            "Unexpected readers in {shape:?}"
+        );
+    }
     for shape in expected {
         assert!(found.contains(&shape), "{shape:?} is not in {found:?}");
     }

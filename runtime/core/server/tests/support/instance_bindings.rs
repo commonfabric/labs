@@ -9426,6 +9426,49 @@ async fn a_borrowed_list_does_not_become_a_row_link() {
 }
 
 #[tokio::test]
+async fn rebinding_an_instance_keeps_the_reader_of_the_input() {
+    use commonfabric_core_ir::plan::InputId;
+    use commonfabric_core_store::instances::Source;
+
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let (mut owner, space) = setup(&server).await;
+    let notes = pattern(&mut owner, space, TITLED, 1).await;
+    let first = instance(&mut owner, space, &notes, 2, &[("title", text("first"))]).await;
+    let second = instance(&mut owner, space, &notes, 3, &[("title", text("second"))]).await;
+    let consumer = r#"
+import {pattern,type Confidential,type CurrentPrincipal,type InstanceRef,type PatternState,UI} from "@commonfabric/pattern-language";
+type Own = readonly [{type:"https://commonfabric.org/cfc/atom/User";subject:CurrentPrincipal}];
+type State = {card:Confidential<InstanceRef<{title:string}>,Own>};
+export const Page = pattern((s:PatternState<State>)=>({[UI]:<p>{s.card.title}</p>}));
+"#;
+    let page = pattern(&mut owner, space, consumer, 4).await;
+    let app = instance(
+        &mut owner,
+        space,
+        &page,
+        5,
+        &[("card", Value::Ref(first.1))],
+    )
+    .await;
+    let input = page.exports.active["input:entry#Page.card"];
+    let call = rebind(space, app, input, 6, Value::Ref(second.1));
+    assert_eq!(result(&invoke(&mut owner, call).await), &Value::Unit);
+    drop(owner);
+    server.stop().await;
+
+    let store = Store::open(database(dir.path(), space.0)).unwrap();
+    let bindings = store.read(|s| s.bindings(Id::from_bytes(app.1))).unwrap();
+    let Source::Instance(edge) = &bindings[&InputId(input)].source else {
+        panic!("Expected a bound instance")
+    };
+    assert_eq!(edge.instance, second.1);
+    let labels = LabelStore::open(&store).unwrap();
+    let shape = labels.class_shape(edge.label).unwrap();
+    assert_eq!(shape.confidentiality(), &[vec![Atom::User(did(&id(1)))]]);
+}
+
+#[tokio::test]
 async fn a_bound_value_replaces_stored_state_of_every_kind() {
     let dir = tempfile::tempdir().unwrap();
     let server = Server::start(dir.path(), 99).await;

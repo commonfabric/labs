@@ -313,6 +313,13 @@ fn a_later_write_into_a_row_keeps_the_readers_of_the_row() {
         let allowed = commonfabric_core_kernel::can_access(&person, &label);
         assert_eq!(allowed, reads, "{name}");
     }
+    // A seeded row may name Alice and Carol where the declaration names
+    // Alice and Bob. The write cannot disclose the row to Bob.
+    let seed = Label {
+        confidentiality: vec![vec![Atom::User(ACTOR.into()), Atom::User("carol".into())]],
+        ..Default::default()
+    };
+    assert_eq!(write(body, &seed), None);
     // Whoever may not know the row cannot write into it.
     assert_eq!(write(body, &user("bob")), None);
 
