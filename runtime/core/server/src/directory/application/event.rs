@@ -12,7 +12,8 @@ use crate::{
     describe::verb_role,
     directory::{
         CreationPolicy, SpaceId,
-        routing::{NOBODY, Publication, RuleWriter},
+        gesture::{TemplatePress, verify_gesture},
+        routing::{NOBODY, Publication, RuleWriter, press_id},
         views::InstancePlan,
     },
     exec_core::{ExecSpaceCore, Retry},
@@ -93,6 +94,8 @@ pub(super) enum Input<'a> {
         [u8; 32],
         &'a Datum,
         &'a commonfabric_core_kernel::LabelDictionary,
+        // The presses that began the chain.
+        &'a [String],
         // Whether the person whose act caused this rule can pay for a request.
         bool,
     ),
@@ -1607,6 +1610,7 @@ impl Live {
                         } else {
                             None
                         };
+                        let ingress = queued.ingress;
                         let mut report = match commit_batch(
                             engine.as_deref_mut(),
                             paired.clone(),
@@ -1645,6 +1649,8 @@ impl Live {
                                 &store,
                                 report.durable.batch,
                             )?;
+                            let press = press_id(self.application.space_id, ingress);
+                            self.application.pressed(&report.durable, &[press]);
                         }
                         let mut outcomes = std::mem::take(&mut report.outcomes);
                         let Some((_, EventOutcome::Invocation { mut receipt, .. })) =
@@ -3000,16 +3006,21 @@ impl Execution<'_> {
                 None => settings.surface(installed.hash, definition.exported_verb?.0, None),
             });
             if surface.is_some() || target.is_some() || message.evidence.is_some() {
-                let approval = crate::directory::gesture::verify_gesture(
+                let approval = verify_gesture(
                     &mut self.reader.borrow_mut(),
                     peer,
                     message,
                     surface.as_ref(),
                     &mut caller,
                     target,
-                    template
-                        .as_ref()
-                        .map(|(action, t)| (t, action, installed.hash, handler, event.ingress)),
+                    template.as_ref().map(|(binding, state)| TemplatePress {
+                        state,
+                        binding,
+                        plan: installed.hash,
+                        handler,
+                        space: self.application.space_id,
+                        ingress: event.ingress,
+                    }),
                 );
                 let approval = approval
                     .map_err(|_| review_failure(peer, message))?
@@ -3529,7 +3540,7 @@ impl Execution<'_> {
         // A demand firing can send the requests of many rows in one commit.
         let mut batch = vec![];
         let argument = match input {
-            Input::Issue(peer, id, _, arg, source, _) => {
+            Input::Issue(peer, id, _, arg, source, ..) => {
                 let rule = &plan.rules[&id];
                 fuel = rule.budget.fuel;
                 let live = self.live.ok_or(ReasonClass::Policy)?;
@@ -4286,7 +4297,7 @@ impl Execution<'_> {
                         site: handler_site(instance, *id),
                         ordinal: *ordinal,
                         payload_bytes: if registry.is_harness(&sink.sink_id) {
-                            if let Input::Issue(_, rule, ..) = input
+                            if let Input::Issue(_, rule, .., presses, _) = input
                                 && rule.0 == id.0
                                 && matches!(
                                     plan.rules[&rule].principal,
@@ -4297,6 +4308,7 @@ impl Execution<'_> {
                                     payload,
                                     &labels,
                                     self.core.ok_or(ReasonClass::Invalid)?.space_id(),
+                                    presses,
                                     matches!(
                                         plan.rules[&rule].principal,
                                         RulePrincipal::Writer { ceiling: None, .. }

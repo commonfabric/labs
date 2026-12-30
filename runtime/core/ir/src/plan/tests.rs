@@ -2,6 +2,7 @@ use commonfabric_core_oplib::{Fault, Fuel, collections::Error};
 
 use super::*;
 
+mod commands;
 mod golden;
 mod operands;
 #[cfg(not(target_arch = "wasm32"))]

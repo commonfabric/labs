@@ -68,6 +68,27 @@ pub(super) struct PageRows {
     bytes: usize,
 }
 
+/// One bounded set of durable candidates at the release's exact head.
+/// It carries no reader's clearance, policy or execution state.
+pub(super) struct ReleasedPage {
+    head: (u64, u64),
+    relation: RelationKey,
+    owner: [u8; 32],
+    count: usize,
+    pages: PageRows,
+}
+
+impl ReleasedPage {
+    pub(super) fn at(&self, root: &image::Root, k: RelationKey, owner: &[u8; 32]) -> bool {
+        let pos = root.positions();
+        self.head == (pos.generation, pos.batch) && self.relation == k && &self.owner == owner
+    }
+
+    pub(super) fn count(&self) -> usize {
+        self.count
+    }
+}
+
 impl PageRows {
     pub(super) const LIMIT: usize = 256;
     const BYTES: usize = 1024 * 1024;
@@ -151,6 +172,22 @@ impl PageRows {
         if let Some(row) = self.rows.remove(&key) {
             self.bytes -= Self::cost(&row);
         }
+    }
+
+    pub(super) fn read_page(
+        &mut self,
+        root: &image::Root,
+        snapshot: &binding::Snapshot,
+        shared: Option<&ReleasedPage>,
+        relation: RelationKey,
+        id: &[u8; 32],
+    ) -> binding::Result<Option<image::Row>> {
+        let key = (relation, *id);
+        if let Some(row) = shared.and_then(|p| p.pages.rows.get(&key)) {
+            self.remember(key, row);
+            return Ok(Some(row.clone()));
+        }
+        self.get(root, snapshot, relation, id)
     }
 
     fn remember(&mut self, key: StoredKey, row: &image::Row) {
@@ -704,6 +741,20 @@ impl std::ops::DerefMut for Projected<'_> {
 }
 
 impl Projected<'_> {
+    /// Only an event's disposable projection can contain an incomplete list.
+    pub(super) fn event_row(
+        &mut self,
+        policy: &BrowserPolicy,
+        labels: &LabelStore,
+        relation: RelationId,
+        row: &image::Row,
+    ) -> HostResult<()> {
+        let plan = self.plan;
+        let rows = vec![confirmed_row(relation, row.clone())];
+        self.register(&rows)?;
+        self.update(plan, policy, labels, rows, true)
+    }
+
     /// A mounted member needs its own label dictionary throughout recursion.
     pub(super) fn into_parts(mut self) -> (World, LabelDictionary) {
         let projection = self.projection.take().expect("live projection");
@@ -749,7 +800,7 @@ impl Projected<'_> {
                     classes.borrow_mut().insert(id);
                     true
                 })?;
-                counts.insert(r, s.collection_len_in(query.root, k, &owner)?);
+                counts.insert(r, query.collection_len(s, k, &owner)?);
                 // A candidate-only page can hide a dangling reference on a
                 // rejected row. Check every required link before narrowing.
                 for (&id, field) in &self.plan.relations[&r].fields {
@@ -1151,6 +1202,89 @@ impl Worlds {
         self.unread
             .replace(Default::default())
             .filter(|rows| rows.len() <= MAX_DIRTY_ROWS)
+    }
+
+    /// A page that already evaluated a whole list benefits from promoting
+    /// it once. Only reuse a stored row when the page read a partial window
+    /// at this head and has no outstanding edits to the collection.
+    pub(super) fn window_row(
+        &self,
+        root: &image::Root,
+        plan: PlanHash,
+        instance: [u8; 32],
+        key: StoredKey,
+    ) -> Option<&image::Row> {
+        let (k, _) = key;
+        if root.relation(k).is_some() {
+            return None;
+        }
+        let pos = root.positions();
+        self.entries.values().find_map(|entry| {
+            if entry.head != (pos.generation, pos.batch)
+                || entry.plan != Some(plan)
+                || entry.instance != instance
+                || entry.activated.contains(&k.relation)
+                || entry.loaded.contains(&k.relation)
+                || entry.dirty.iter().any(|(r, _)| *r == k)
+            {
+                return None;
+            }
+            let row = entry.pages.rows.get(&key)?;
+            let count = *entry.inspected.get(&k.relation)?;
+            let kept = entry.pages.rows.keys().filter(|(r, _)| *r == k).count();
+            (kept < count).then_some(row)
+        })
+    }
+
+    /// Refresh the decoded copy only when the edit leaves all admission
+    /// evidence, ownership, expiry and the inspected count intact. Each view
+    /// still seeks its window. Anything else keeps the ordinary dirty key.
+    pub(super) fn refresh_pages(
+        &mut self,
+        store: &Store,
+        k: RelationKey,
+        before: image::Row,
+    ) -> Option<ReleasedPage> {
+        let key = (k, before.id);
+        let after = image::Row::from(store.read_accounted(|s| s.get(k, &before.id)).ok()??);
+        if PageRows::cost(&after) > PageRows::cost(&before) {
+            return None;
+        }
+        let mut updated = before.clone();
+        updated.fields.clone_from(&after.fields);
+        updated.version = after.version;
+        if updated != after {
+            return None;
+        }
+        let mut shared = None;
+        for entry in self.entries.values_mut() {
+            if entry.instance == before.owner
+                && !entry.loaded.contains(&k.relation)
+                && !entry.activated.contains(&k.relation)
+                && let Some(&count) = entry.inspected.get(&k.relation)
+                && entry.pages.rows.get(&key) == Some(&before)
+                && entry.dirty.remove(&key)
+            {
+                entry.pages.forget(key);
+                entry.pages.remember(key, &after);
+                if entry.dirty.iter().any(|(r, _)| *r == k) {
+                    continue;
+                }
+                let page = shared.get_or_insert_with(|| ReleasedPage {
+                    head: entry.head,
+                    relation: k,
+                    owner: after.owner,
+                    count,
+                    pages: PageRows::default(),
+                });
+                for (&key, row) in &entry.pages.rows {
+                    if key.0 == k && row.owner == after.owner {
+                        page.pages.remember(key, row);
+                    }
+                }
+            }
+        }
+        shared
     }
 
     pub(super) fn committed(&mut self, report: &BatchReport) {
@@ -1775,6 +1909,7 @@ mod tests {
         let relation = key(&source, fixture::REL);
         let labels = LabelStore::open(&store)?;
         let policy = BrowserPolicy {
+            instance: [1; 32],
             position: labels.position(),
             ..Default::default()
         };
@@ -1809,6 +1944,47 @@ mod tests {
         for viewer in [1, 2] {
             assert_eq!(read(&mut worlds, &store, viewer)?, (Some(2), 1));
         }
+        let window = |worlds: &Worlds| {
+            worlds
+                .window_row(
+                    image.sequenced(),
+                    plan.hash(),
+                    policy.instance,
+                    (relation, id),
+                )
+                .map(|row| row.version)
+        };
+        assert_eq!(window(&worlds), None);
+        for entry in worlds.entries.values_mut() {
+            entry.inspected.insert(fixture::REL, 2);
+        }
+        assert_eq!(window(&worlds), Some(2));
+        let before = image::Row::from(row.clone());
+        row.version = 3;
+        row.fields.insert(fixture::KEY.0, Stored::Int(3));
+        store.write(|w| w.upsert(relation, &row))?;
+        worlds.mark_changed([(relation, id)].into_iter());
+        assert_eq!(window(&worlds), None);
+        let released = worlds.refresh_pages(&store, relation, before).unwrap();
+        assert_eq!(window(&worlds), Some(3));
+        assert!(released.at(image.sequenced(), relation, &[1; 32]));
+        assert!(!released.at(image.sequenced(), relation, &[2; 32]));
+        assert_eq!(released.count(), 2);
+        let (fresh, work) = store.read_counted(|s| {
+            PageRows::default().read_page(image.sequenced(), s, Some(&released), relation, &id)
+        })?;
+        assert_eq!(fresh.unwrap().version, 3);
+        assert_eq!(work.rows_decoded, 0);
+        for viewer in [1, 2] {
+            assert_eq!(read(&mut worlds, &store, viewer)?, (Some(3), 0));
+        }
+        let before = image::Row::from(row.clone());
+        row.version = 4;
+        row.owner = [2; 32];
+        store.write(|w| w.upsert(relation, &row))?;
+        worlds.mark_changed([(relation, id)].into_iter());
+        assert!(worlds.refresh_pages(&store, relation, before).is_none());
+        assert_eq!(read(&mut worlds, &store, 1)?, (Some(4), 1));
         Ok(())
     }
 

@@ -5,15 +5,22 @@
 
 #[path = "support/bundle.rs"]
 mod bundle;
+#[path = "support/event_paths.rs"]
+mod event_paths;
 #[allow(dead_code)]
 #[path = "../../tests/browser/fixture.rs"]
 mod fixture;
+#[allow(dead_code)]
+#[path = "support/gesture.rs"]
+mod gesture;
 #[allow(dead_code)]
 #[path = "support/installed.rs"]
 mod installed;
 #[allow(dead_code)]
 #[path = "support/socket.rs"]
 mod socket;
+#[path = "support/stopped.rs"]
+mod stopped;
 
 use std::fs;
 
@@ -2619,9 +2626,8 @@ export const Note = pattern((s: PatternState<Shared>) => ({
     assert_eq!(stored(dir.path(), &lock, "rank").len(), 2002);
 }
 
-#[tokio::test]
-async fn a_button_starts_an_event_that_a_pattern_sends_once() {
-    let source = NOTES
+fn once_source() -> String {
+    NOTES
         .replace(
             "export const Topics = pattern((s: PatternState<Board>) => ({",
             r#"const note = handler<{ by: number }, Pick<Board, "count">>(({ by }, s) => {
@@ -2634,7 +2640,12 @@ export const Topics = pattern((s: PatternState<Board>) => {
   send,
   pending: sent.pending,"#,
         )
-        .replace("  </div>\n}));", "  </div>\n};});");
+        .replace("  </div>\n}));", "  </div>\n};});")
+}
+
+#[tokio::test]
+async fn a_button_starts_an_event_that_a_pattern_sends_once() {
+    let source = once_source();
     let (dir, hash, lock) = seed_pattern(&source);
     let (addr, stop, task) = installed::serve(dir.path()).await;
     save(addr, &lock, 1, &source).await;
@@ -2650,29 +2661,20 @@ export const Topics = pattern((s: PatternState<Board>) => {
     assert_eq!(stored(dir.path(), &lock, "count"), [number(100)]);
 }
 
-// T-SERVER-9. The last commit is an hour ahead, as if the clock had since been
-// set back.
-#[tokio::test]
-async fn an_event_is_never_earlier_than_the_last_commit() {
+/// A committed batch puts a lower bound on the event time of the next
+/// batch. This also fixes the time that DATA-17 puts in each new identifier.
+fn advance_clock(root: &std::path::Path, hash: PlanHash) -> i64 {
     use commonfabric_core_store::{
         log::EventOutcome,
         sequencer::{BatchLimits, BatchOptions, EventOverlay, OverlayView, QueuedEvent, Sequencer},
     };
 
-    // An event that creates an instance runs in the directory.
-    let source = NOTES.replace(
-        r#"make = handler<void, Pick<Board, "topics">>((_, s) => {"#,
-        r#"make = handler<void, Pick<Board, "count" | "topics">>((_, s, { time }) => {
-  s.count = time;"#,
-    );
-    assert_ne!(source, NOTES);
-    let (dir, hash, lock) = seed_pattern(&source);
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
         .as_secs();
     let ahead = now as i64 + 3600;
-    let mut store = Store::open(installed::path(dir.path(), 7)).unwrap();
+    let mut store = Store::open(installed::path(root, 7)).unwrap();
     let event = QueuedEvent {
         ingress: 1 << 40,
         principal: [1; 32],
@@ -2699,6 +2701,22 @@ async fn an_event_is_never_earlier_than_the_last_commit() {
         )
         .unwrap();
     drop(store);
+    ahead
+}
+
+// T-SERVER-9. The last commit is an hour ahead, as if the clock had since been
+// set back.
+#[tokio::test]
+async fn an_event_is_never_earlier_than_the_last_commit() {
+    // An event that creates an instance runs in the directory.
+    let source = NOTES.replace(
+        r#"make = handler<void, Pick<Board, "topics">>((_, s) => {"#,
+        r#"make = handler<void, Pick<Board, "count" | "topics">>((_, s, { time }) => {
+  s.count = time;"#,
+    );
+    assert_ne!(source, NOTES);
+    let (dir, hash, lock) = seed_pattern(&source);
+    let ahead = advance_clock(dir.path(), hash);
 
     let (addr, stop, task) = installed::serve(dir.path()).await;
     save(addr, &lock, 1, &source).await;

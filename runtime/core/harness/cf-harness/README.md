@@ -184,19 +184,32 @@ the profile. A harness that has its limit of runs in flight claims nothing until
 one ends. So where two harnesses of one person list different profiles, set
 `unlisted_ms` in both to more than the longest wait for a free place.
 
-A request gives no direct command, whoever wrote its text. A prompt part whose
-label names another person or an outside source is quoted material, and every
-other part is context. A structured request states who wrote each part. The
-worker takes authorship from the space instance. In an application queue, each
-part of a structured request, its schema and the names of its inputs are quoted
-material with the label that the server gives the field. If that label exceeds
-the ceiling of the profile, no model reads the request. It ends with an error
-that names `promptParts` and the profile's `ceiling`. Under an enforcing mode,
-the run can make a changing call only to a tool whose provider declares a write
-sink. The mode must be `enforce-explicit`, the profile must state
-`prompt_confidentiality`, and the sink must admit what the call carries. Without
-`prompt_confidentiality` the confidentiality of the write is unknown and the
-call is refused. The built-in providers declare no sink.
+Only an unquoted part of a structured request in the space outbox can be a
+direct command. The handler must store the text the requester gave by the press
+that started the run, either intact or after `trim()`, in a field that declares
+`CommandByAction` (`LABEL-129`). The command lets the run make changing calls.
+Plain queue text carries no command.
+
+A press counts for one run. The harness records it in its store. If one press
+starts two runs, two harnesses with separate stores can each accept it once. The
+same holds if a second harness takes over a request after the lease of the first
+one has ended. Its prompt then says that an earlier run may have acted on the
+request.
+
+No other part is a command, whoever wrote its text. A part whose label names
+another person or an outside source is quoted material, and every other part is
+context. A structured request states who wrote each part. The worker takes
+authorship from the space instance. In an application queue, each part of a
+structured request, its schema and the names of its inputs are quoted material
+with the label that the server gives the field. If that label exceeds the
+ceiling of the profile, no model reads the request. It ends with an error that
+names `promptParts` and the profile's `ceiling`. None of them is a command.
+Under an enforcing mode, a run without a command can make a changing call only
+to a tool whose provider declares a write sink. The mode must be
+`enforce-explicit`, the profile must state `prompt_confidentiality`, and the
+sink must admit what the call carries. Without `prompt_confidentiality` the
+confidentiality of the write is unknown and the call is refused. The built-in
+providers declare no sink.
 
 With `home: false` the worker connects to the configured pattern instance. It
 follows its `requests` and calls its `claim`, `renew`, `reportProgress`

@@ -902,6 +902,14 @@ pub struct InterfaceDef {
     pub never_relax: bool,
 }
 
+impl InterfaceDef {
+    /// Whether a press on this control leaves its evidence in this field.
+    pub fn commands_in(&self, control: &CommandControl, column: &FieldUse) -> bool {
+        let columns = self.commands.get(control);
+        columns.is_some_and(|columns| columns.contains(column))
+    }
+}
+
 impl MinimumInterface {
     /// The web presentation also has a query declaration, with no caller argument.
     pub fn has_member_queries(&self) -> bool {
@@ -999,6 +1007,16 @@ impl ExecutablePlan {
         let column = definition.and_then(|definition| definition.fields.get(&field));
         column.is_some_and(|column| column.storage != StorageClass::CollaborativeText)
             && self.stored_readers(relation, Some(field)).next().is_some()
+    }
+
+    /// The policies that say who may write a field: its own, and the one of the
+    /// list that has it.
+    pub fn writer_policies(&self, column: &FieldUse) -> impl Iterator<Item = PolicyId> + use<> {
+        let relation = self.relations.get(&column.relation);
+        let field = relation.and_then(|relation| relation.fields.get(&column.field));
+        let own = field.and_then(|field| field.write_ceiling);
+        let rows = relation.and_then(|relation| relation.policies.authorized_writers);
+        own.into_iter().chain(rows)
     }
 
     /// Every shared editor, by the template and the hole of its value, with the

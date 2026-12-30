@@ -103,19 +103,6 @@ fn event_bytes(m: EventMessage) -> Vec<u8> {
     ClientMessage::Event(m).encode().unwrap()
 }
 
-fn copy_world(src: &Path, dst: &Path) {
-    fs::create_dir_all(dst).unwrap();
-    for item in fs::read_dir(src).unwrap() {
-        let item = item.unwrap();
-        let target = dst.join(item.file_name());
-        if item.path().is_dir() {
-            copy_world(&item.path(), &target)
-        } else {
-            fs::copy(item.path(), target).unwrap();
-        }
-    }
-}
-
 async fn compare_world(dir: &Path, app: &Inbox, shared: bool) -> Vec<Vec<u8>> {
     let server = Binary::launch(dir, json!({}));
     let mut person = server.socket(1).await;
@@ -394,7 +381,7 @@ async fn t_conn_14() {
     drop(owner);
     drop(server);
     let other = tempfile::tempdir().unwrap();
-    copy_world(dir.path(), other.path());
+    stopped::copy_world(dir.path(), other.path());
     assert_eq!(
         compare_world(dir.path(), &app, true).await,
         compare_world(other.path(), &app, false).await
@@ -943,7 +930,7 @@ async fn t_ident_14_private_home() {
     drop(owner);
     drop(server);
     let other = tempfile::tempdir().unwrap();
-    copy_world(dir.path(), other.path());
+    stopped::copy_world(dir.path(), other.path());
     assert_eq!(
         private_world(dir.path(), &home, &consumer, "violet").await,
         private_world(other.path(), &home, &consumer, "purple").await

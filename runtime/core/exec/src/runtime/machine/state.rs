@@ -948,7 +948,37 @@ impl Machine<'_, '_, '_> {
             }
         }
         collect_files(&datum.value, &mut evidence);
+        #[cfg(not(target_arch = "wasm32"))]
+        if !(creating && self.is_default(key, field)) {
+            evidence.extend(self.command(
+                FieldUse {
+                    relation: key.relation,
+                    field,
+                },
+                datum,
+            )?);
+        }
         self.add_evidence(datum, evidence)
+    }
+
+    /// The claim that the person who pressed a control gave this text as a
+    /// command. An equal text is enough, because the person approved the text
+    /// itself and not where the handler takes it from.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn command(&mut self, column: FieldUse, value: &Datum) -> Step<Option<IntegrityAtom>> {
+        let Some(handler) = self.handler else {
+            return Ok(None);
+        };
+        let environment = &self.environment;
+        let (session, plan) = (&environment.session, &environment.plan);
+        if !session.commands_in(plan, handler, self.ingress, &column) {
+            return Ok(None);
+        }
+        let Value::Text(text) = &*written(value).value else {
+            return Ok(None);
+        };
+        self.charge(text.index_key().len() as u64)?;
+        Ok(self.environment.session.command(text))
     }
 
     /// The claims about one value that a firing passes on with a value it stores
@@ -1716,7 +1746,9 @@ impl Machine<'_, '_, '_> {
                 }
                 (Some(value), _, _) => value.clone(),
                 (None, Some(constant), _) => {
-                    if column.write_ceiling.is_some() {
+                    // A command can be declared on the list even when its text
+                    // column has no write condition of its own.
+                    if column.write_ceiling.is_some() || !self.plan.interface.commands.is_empty() {
                         self.defaults.insert((key.clone(), *field));
                     }
                     self.constant_of(source, constant)?
