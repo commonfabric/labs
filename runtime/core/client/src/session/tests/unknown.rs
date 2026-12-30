@@ -358,11 +358,18 @@ async fn t_conn_19_a_known_outcome_settles_an_uncertain_event() -> Result<()> {
     });
     let respond = async {
         answer_query(&mut peer, 1, id, None).await?;
-        answer_query(&mut peer, 2, id, Some(fault)).await
+        answer_query(&mut peer, 2, id, Some(fault)).await?;
+        answer_query(&mut peer, 3, id, Some(MISS)).await
     };
     let asked = async {
         client.replay(id).await?;
-        client.replay(id).await
+        let state = client.replay(id).await?;
+        // The journal has the outcome, whatever the server says later.
+        let crate::Retirement::Kept(kept) = client.retire(id).await? else {
+            panic!("Expected the stored outcome")
+        };
+        assert_eq!(kept.json["status"], "fault");
+        Ok(state)
     };
     let (state, ()) = timeout(TIMEOUT, async { tokio::try_join!(asked, respond) }).await??;
     assert_eq!(state["status"], "fault");
@@ -370,15 +377,9 @@ async fn t_conn_19_a_known_outcome_settles_an_uncertain_event() -> Result<()> {
     Ok(())
 }
 
-/// Resolves the target of an edit, and returns the edit that is sent then.
-async fn accept_edit(
-    peer: &mut Socket,
-    seq: u64,
-    space: Id,
-    id: interaction::Id,
-) -> Result<Box<interaction::Event>> {
+/// The answer that the address of `asked` is the instance `[6; 32]`.
+fn instance_found(seq: u64, space: Id, asked: Resolve) -> Vec<u8> {
     use commonfabric_core_ir::plan::{LineageId, PlanHash};
-    let asked = Resolve::decode(&binary(peer).await?).unwrap();
     let found = ResolvedMessage {
         seq,
         request_id: asked.request_id,
@@ -392,7 +393,136 @@ async fn accept_edit(
             canonical: asked.address,
         },
     };
-    send(peer, 0, found.encode().unwrap()).await?;
+    found.encode().unwrap()
+}
+
+/// A request about an event gets an unknown answer while `replay`, which was
+/// told that the server has no record of it, resolves the event's instances.
+#[tokio::test]
+async fn t_conn_19_a_replay_heeds_an_unknown_answer_to_another_request() -> Result<()> {
+    use commonfabric_core_protocol::describe::{Field, Type};
+    let dir = tempfile::tempdir()?;
+    let journal = Journal(dir.path().to_owned());
+    let id = [7; 32];
+    let (mut client, mut peer) = journal_session(journal.clone()).await?;
+    client.manual_recovery();
+    let target = verb(&client)?;
+    let space = client.principal().digest();
+    let item = crate::at(&client.home_address()?, crate::Entity::Row([6; 32]), vec![])?;
+    let respond = async {
+        let event = Type::Record(vec![Field {
+            id: 1,
+            name: "item".into(),
+            ty: Type::Instance(1),
+            optional: false,
+            label: String::new(),
+        }]);
+        describe_verb(&mut peer, space, items_query(), event).await?;
+        let asked = Resolve::decode(&binary(&mut peer).await?).unwrap();
+        send(&mut peer, 0, instance_found(3, space, asked)).await?;
+        assert_eq!(signed_call(&mut peer).await?, id);
+        drop(peer);
+        Result::Ok(())
+    };
+    let call = async {
+        let args = json!({"item":item.to_string()});
+        let result = client.call(&target, args, id, &mut |_| Ok(false)).await;
+        assert!(result.is_err());
+        Ok(())
+    };
+    timeout(TIMEOUT, async { tokio::try_join!(call, respond) }).await??;
+
+    let (mut client, mut peer) = journal_session(journal).await?;
+    let mut other = client.clone();
+    let (resolving, resolves) = tokio::sync::oneshot::channel();
+    let (answered, answer) = tokio::sync::oneshot::channel();
+    let respond = async {
+        answer_query(&mut peer, 1, id, Some(MISS)).await?;
+        let asked = Resolve::decode(&binary(&mut peer).await?).unwrap();
+        resolving.send(()).unwrap();
+        answer_query(&mut peer, 2, id, None).await?;
+        answer.await?;
+        send(&mut peer, 0, instance_found(3, space, asked)).await?;
+        let asked = Resolve::decode(&binary(&mut peer).await?).unwrap();
+        send(&mut peer, 0, instance_found(4, space, asked)).await
+    };
+    let ask = async {
+        resolves.await?;
+        let state = other.outcome(id).await?;
+        answered.send(()).unwrap();
+        Ok(state)
+    };
+    let (replayed, asked, ()) = timeout(TIMEOUT, async {
+        tokio::try_join!(client.replay(id), ask, respond)
+    })
+    .await??;
+    for state in [replayed, asked] {
+        assert_eq!(state["status"], "uncertain");
+        assert_eq!(state["number"], LATER);
+    }
+    Ok(())
+}
+
+/// A client neither gives up nor sends again an event about which the separate
+/// session for its writes got an unknown answer.
+#[tokio::test]
+async fn t_conn_19_the_reading_session_heeds_an_unknown_answer_to_the_writing_one() -> Result<()> {
+    let id = [7; 32];
+    for called in [true, false] {
+        let dir = tempfile::tempdir()?;
+        let journal = Journal(dir.path().to_owned());
+        if !called {
+            cut_off_call(&journal, id).await?;
+        }
+        let (mut client, mut peer) = journal_session(journal.clone()).await?;
+        let (writer, mut writer_peer) = journal_session(journal).await?;
+        client.submit_through(Some(writer))?;
+        let target = verb(&client)?;
+        let space = client.principal().digest();
+        let respond = async {
+            let seq = if called {
+                describe_target(&mut peer, space).await?;
+                assert_eq!(signed_call(&mut writer_peer).await?, id);
+                send(&mut writer_peer, 0, unknown_reply(1, id)).await?;
+                3
+            } else {
+                answer_query(&mut writer_peer, 1, id, None).await?;
+                1
+            };
+            answer_query(&mut peer, seq, id, Some(MISS)).await?;
+            answer_query(&mut peer, seq + 1, id, Some(MISS)).await
+        };
+        let ask = async {
+            let first = if called {
+                client
+                    .call(&target, json!({}), id, &mut |_| Ok(false))
+                    .await?
+            } else {
+                client.writer.as_mut().unwrap().outcome(id).await?
+            };
+            let crate::Retirement::Kept(kept) = client.retire(id).await? else {
+                panic!("Expected that the event is not given up")
+            };
+            Ok([first, kept.json, client.replay(id).await?])
+        };
+        let (states, ()) = timeout(TIMEOUT, async { tokio::try_join!(ask, respond) }).await??;
+        for state in states {
+            assert_eq!(state["status"], "uncertain", "{called}");
+            assert_eq!(state["number"], LATER, "{called}");
+        }
+    }
+    Ok(())
+}
+
+/// Resolves the target of an edit, and returns the edit that is sent then.
+async fn accept_edit(
+    peer: &mut Socket,
+    seq: u64,
+    space: Id,
+    id: interaction::Id,
+) -> Result<Box<interaction::Event>> {
+    let asked = Resolve::decode(&binary(peer).await?).unwrap();
+    send(peer, 0, instance_found(seq, space, asked)).await?;
     let signed = interaction::Signed::decode(&binary(peer).await?).unwrap();
     let interaction::Body::Invoke(sent) = signed.body else {
         panic!("Expected an edit")
@@ -420,15 +550,24 @@ fn edit_reply(seq: u64, id: interaction::Id, kind: Outcome) -> Vec<u8> {
 /// A `Setter` neither sends an uncertain edit again nor holds back the next one.
 #[tokio::test]
 async fn t_conn_19_a_setter_goes_on_after_an_uncertain_edit() -> Result<()> {
-    for sent in [false, true] {
-        go_on_after_an_uncertain_edit(sent).await?;
+    for answered in [Answered::Query, Answered::Edit, Answered::OtherQuery] {
+        go_on_after_an_uncertain_edit(answered).await?;
     }
     Ok(())
 }
 
-/// With `sent`, the unknown answer is the reply to the edit, and otherwise the
-/// answer to the question about it.
-async fn go_on_after_an_uncertain_edit(sent: bool) -> Result<()> {
+/// The request about an edit that gets an unknown answer.
+#[derive(Clone, Copy, PartialEq)]
+enum Answered {
+    /// The question of the `Setter`.
+    Query,
+    /// The edit.
+    Edit,
+    /// The question of another handle, after the answer to the `Setter`.
+    OtherQuery,
+}
+
+async fn go_on_after_an_uncertain_edit(answered: Answered) -> Result<()> {
     use commonfabric_core_identity::sha256;
     let dir = tempfile::tempdir()?;
     let (mut client, mut peer) = journal_session(Journal(dir.path().to_owned())).await?;
@@ -454,24 +593,49 @@ async fn go_on_after_an_uncertain_edit(sent: bool) -> Result<()> {
     setter.disconnect();
     assert_eq!(setter.pending().len(), 2);
 
+    let mut other = client.clone();
+    let (resolving, resolves) = tokio::sync::oneshot::channel();
+    let (hears, heard) = tokio::sync::oneshot::channel();
+    let ask = async {
+        if answered == Answered::OtherQuery {
+            resolves.await?;
+            let state = other.query(&address, [9; 32], sha256(&first)).await?;
+            assert_eq!(state["status"], "uncertain");
+            hears.send(()).unwrap();
+        }
+        Ok(())
+    };
     let space = client.principal().digest();
     let respond = async {
-        let seq = if sent {
-            answer_query(&mut peer, 1, sha256(&first), Some(MISS)).await?;
-            accept_edit(&mut peer, 2, space, first).await?;
-            let mut bytes = edit_reply(3, first, Outcome::Busy { retry_after_ms: 77 });
-            let busy = Response::Busy { retry_after_ms: 77 }.encode().unwrap();
-            let at = bytes.windows(busy.len()).position(|part| part == busy);
-            bytes[at.unwrap()] = LATER;
-            send(&mut peer, 0, bytes).await?;
-            4
-        } else {
-            answer_query(&mut peer, 1, sha256(&first), None).await?;
-            2
+        let state = (answered != Answered::Query).then_some(MISS);
+        answer_query(&mut peer, 1, sha256(&first), state).await?;
+        let seq = match answered {
+            Answered::Query => 2,
+            Answered::Edit => {
+                accept_edit(&mut peer, 2, space, first).await?;
+                let mut bytes = edit_reply(3, first, Outcome::Busy { retry_after_ms: 77 });
+                let busy = Response::Busy { retry_after_ms: 77 }.encode().unwrap();
+                let at = bytes.windows(busy.len()).position(|part| part == busy);
+                bytes[at.unwrap()] = LATER;
+                send(&mut peer, 0, bytes).await?;
+                4
+            }
+            Answered::OtherQuery => {
+                let asked = Resolve::decode(&binary(&mut peer).await?).unwrap();
+                resolving.send(()).unwrap();
+                answer_query(&mut peer, 2, sha256(&first), None).await?;
+                heard.await?;
+                send(&mut peer, 0, instance_found(3, space, asked)).await?;
+                4
+            }
         };
         answer_query(&mut peer, seq, sha256(&second), Some(MISS)).await?;
         let event = accept_edit(&mut peer, seq + 1, space, second).await?;
         assert_eq!(event.after_burst_id, Some(first));
+        let busy = Outcome::Busy { retry_after_ms: 77 };
+        send(&mut peer, 0, edit_reply(seq + 2, second, busy)).await?;
+        answer_query(&mut peer, seq + 3, sha256(&second), Some(MISS)).await?;
+        accept_edit(&mut peer, seq + 4, space, second).await?;
         let fault = Outcome::Receipt(Box::new(Receipt {
             not_kept: vec![],
             observation: None,
@@ -480,19 +644,29 @@ async fn go_on_after_an_uncertain_edit(sent: bool) -> Result<()> {
             generation: 1,
             disposition: Disposition::Fault,
         }));
-        send(&mut peer, 0, edit_reply(seq + 2, second, fault)).await?;
-        answer_query(&mut peer, seq + 3, sha256(&first), Some(MISS)).await
+        send(&mut peer, 0, edit_reply(seq + 5, second, fault)).await?;
+        answer_query(&mut peer, seq + 6, sha256(&first), Some(MISS)).await
     };
     let recover = async {
         let mut statuses = vec![];
-        for _ in 0..3 {
+        for _ in 0..4 {
             let state = setter.recover_on(&mut client, &address).await?.unwrap();
-            statuses.push(state["status"].clone());
+            statuses.push((state["status"].clone(), state["after"]["status"].clone()));
         }
         Ok(statuses)
     };
-    let (statuses, ()) = timeout(TIMEOUT, async { tokio::try_join!(recover, respond) }).await??;
-    assert_eq!(statuses, ["uncertain", "fault", "uncertain"]);
+    let (statuses, (), ()) =
+        timeout(TIMEOUT, async { tokio::try_join!(recover, respond, ask) }).await??;
+    let [uncertain, busy, fault] = ["uncertain", "busy", "fault"].map(|name| json!(name));
+    assert_eq!(
+        statuses,
+        [
+            (uncertain.clone(), Json::Null),
+            (busy, uncertain.clone()),
+            (fault, Json::Null),
+            (uncertain, Json::Null),
+        ]
+    );
     let left: Vec<_> = setter.pending().iter().map(|edit| edit.burst_id).collect();
     assert_eq!(left, [first]);
     Ok(())
@@ -506,30 +680,30 @@ fn later(one: Vec<u8>, other: Vec<u8>) -> Vec<u8> {
     bytes
 }
 
-#[tokio::test]
-async fn t_conn_19_an_unknown_answer_to_a_save_is_uncertain() -> Result<()> {
-    let dir = tempfile::tempdir()?;
-    let (mut client, _peer) = journal_session(Journal(dir.path().to_owned())).await?;
-    let address = client.home_address()?;
-    let message = |result, disposition: Option<Disposition>| {
-        SourceMessage::SavePatternResult {
-            seq: 1,
-            request_id: 5,
-            result,
-            outcome: disposition.map(|disposition| {
-                Box::new(Receipt {
-                    not_kept: vec![],
-                    observation: None,
-                    event: None,
-                    request: Some(5),
-                    generation: 1,
-                    disposition,
-                })
-            }),
-        }
-        .encode()
-        .unwrap()
-    };
+/// The answer to a save, with its receipt if it has a `disposition`.
+fn save_result(result: SaveResult, disposition: Option<Disposition>) -> Vec<u8> {
+    SourceMessage::SavePatternResult {
+        seq: 1,
+        request_id: 5,
+        result,
+        outcome: disposition.map(|disposition| {
+            Box::new(Receipt {
+                not_kept: vec![],
+                observation: None,
+                event: None,
+                request: Some(5),
+                generation: 1,
+                disposition,
+            })
+        }),
+    }
+    .encode()
+    .unwrap()
+}
+
+/// The answer that a save is accepted, with a kind of outcome that no version
+/// defines.
+fn accepted_with_unknown_outcome() -> Vec<u8> {
     let accepted = |disposition| {
         let result = SaveResult::Accepted {
             plan_hash: [1; 32],
@@ -537,14 +711,87 @@ async fn t_conn_19_an_unknown_answer_to_a_save_is_uncertain() -> Result<()> {
             lock: br#"{"lineage":"04"}"#.to_vec(),
             diagnostics: vec![],
         };
-        message(result, Some(disposition))
+        save_result(result, Some(disposition))
     };
-    let refused = message(SaveResult::Refused, None);
-    let answer = later(refused.clone(), message(SaveResult::Fault, None));
-    let nested = later(
+    later(
         accepted(Disposition::Fault),
         accepted(Disposition::PlanChanged),
-    );
+    )
+}
+
+/// The recorded answer to a save can hold an unknown outcome. The save is then
+/// uncertain for the rest of the session.
+#[tokio::test]
+async fn t_conn_19_an_unknown_outcome_in_a_recorded_save_is_remembered() -> Result<()> {
+    use commonfabric_core_protocol::outcome::{Shown, Value};
+    let dir = tempfile::tempdir()?;
+    let journal = Journal(dir.path().to_owned());
+    let id = [7; 32];
+    let (mut client, mut peer) = journal_session(journal.clone()).await?;
+    client.manual_recovery();
+    let address = client.home_address()?;
+    let save = crate::Save {
+        bundle: crate::SourceBundle {
+            entry: "main.tsx".into(),
+            modules: [("main.tsx".into(), String::new())].into(),
+            lock: None,
+        },
+        condition: crate::Condition::First,
+        check: false,
+        update_lock: false,
+        edits: vec![],
+        event_id: id,
+    };
+    let respond = async {
+        assert_eq!(signed_call(&mut peer).await?, id);
+        drop(peer);
+        Ok(())
+    };
+    let call = async {
+        assert!(client.send_save(&address, save).await.is_err());
+        Result::Ok(())
+    };
+    timeout(TIMEOUT, async { tokio::try_join!(call, respond) }).await??;
+
+    let (mut client, mut peer) = journal_session(journal).await?;
+    let recorded = SettledState::Found(Receipt {
+        not_kept: vec![],
+        observation: None,
+        event: Some(id.to_vec()),
+        request: None,
+        generation: 1,
+        disposition: Disposition::Committed {
+            positions: Default::default(),
+            result: Shown::Value(Value::Bytes(accepted_with_unknown_outcome())),
+            minted: vec![],
+        },
+    });
+    let respond = async {
+        answer_query(&mut peer, 1, id, Some(recorded)).await?;
+        answer_query(&mut peer, 2, id, Some(MISS)).await
+    };
+    let ask = async {
+        Ok([
+            client.probe_labeled(id).await?.unwrap().json,
+            client.replay(id).await?,
+        ])
+    };
+    let (states, ()) = timeout(TIMEOUT, async { tokio::try_join!(ask, respond) }).await??;
+    for state in states {
+        assert_eq!(state["status"], "uncertain");
+        assert_eq!(state["number"], LATER);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn t_conn_19_an_unknown_answer_to_a_save_is_uncertain() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let (mut client, _peer) = journal_session(Journal(dir.path().to_owned())).await?;
+    let address = client.home_address()?;
+    let refused = save_result(SaveResult::Refused, None);
+    let answer = later(refused.clone(), save_result(SaveResult::Fault, None));
+    let nested = accepted_with_unknown_outcome();
     for (bytes, check, expected) in [
         (&answer, false, ("uncertain", Json::Null)),
         (&nested, false, ("uncertain", Json::Null)),

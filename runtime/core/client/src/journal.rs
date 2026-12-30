@@ -549,6 +549,13 @@ fn query_target(event: &EventMessage, branch: Option<u64>) -> Result<Id> {
     Ok(branch.map_or(target, |id| branch_target(target, id)))
 }
 
+fn is_final(outcome: &Json) -> bool {
+    !matches!(
+        outcome["status"].as_str(),
+        Some("busy" | "admitted" | "not-recorded" | "uncertain")
+    )
+}
+
 pub(crate) fn uncertain_miss(result: &Json, generation: Option<u64>, created: f64) -> Result<bool> {
     let trimmed = result["trimmed_before_ms"]
         .as_i64()
@@ -652,6 +659,9 @@ impl Client {
     /// an outcome that it knows settles it (CONN-28). So `not-recorded` then
     /// permits neither to send the event again nor to give it up.
     pub(crate) fn concluded(&self, id: Id, mut answer: LabeledOutcome) -> LabeledOutcome {
+        if is_final(&answer.json) {
+            self.uncertain.lock().unwrap().remove(&id);
+        }
         if answer.json["status"] == "uncertain" {
             let number = answer.json["number"].clone();
             self.uncertain.lock().unwrap().insert(id, number);
@@ -1118,10 +1128,7 @@ impl Client {
 
     fn settle(journal: &Journal, entry: &Entry, result: &mut Json) -> Result<()> {
         Self::annotate(entry, result)?;
-        if !matches!(
-            result["status"].as_str(),
-            Some("busy" | "admitted" | "not-recorded" | "uncertain")
-        ) {
+        if is_final(result) {
             let name = hex::encode(entry.client_event_id);
             let lock = journal.lock_entry(&name)?;
             Journal::read_entry(&name, &lock)?.check_same(entry)?;
@@ -1454,7 +1461,7 @@ impl Client {
                 sent => sent?,
             };
             if sent.json["status"] != "undisclosed" {
-                return Ok(self.concluded(entry.client_event_id, sent));
+                return Ok(sent);
             }
             self.clear_cache();
             let found = self.query_entry(&entry, entry.client_event_id).await?;
@@ -1534,6 +1541,11 @@ impl Client {
             }
             Key::Request(request_id)
         };
+        // Another request can have got an unknown answer about the event since
+        // the server was asked about it.
+        if replay && let Some(uncertain) = self.uncertain(id) {
+            return self.record(entry, uncertain).await;
+        }
         let bytes = bytes.clone();
         let (key, bytes) = if replay {
             self.reissue(key, bytes)?

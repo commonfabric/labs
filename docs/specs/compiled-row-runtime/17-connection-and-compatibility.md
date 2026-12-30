@@ -651,9 +651,15 @@ rest of CONN-27, and CONN-28 in the browser, are not built.
 
 An edit in a run of edits to one value names the edit before it, and the server
 answers `busy` until that one is settled
-([STORE-89](06-store-and-commit.md)). If the edit before it is uncertain and
-never reached the server, the later edits of that value therefore wait until the
-next session, in which the client can send it again. Other events do not wait.
+([STORE-89](06-store-and-commit.md)). So if the edit before it is uncertain and
+never reached the server, the later edits of that value wait, and so does an
+event that carries one of them. Other events do not wait. In the next session
+the client can send the earlier edit again, and the later ones then follow. It
+can do so only within the retry window, and only if the server's history since
+that edit has no gap. After that, the earlier edit is `Unknowable`
+([CALL-10](20-invocation-and-outcomes.md#the-states-of-an-event)), and the
+server never accepts the later edits that wait for it. The native client keeps
+the edits that wait in memory only, so they last as long as its program runs.
 
 ### Builds and assets
 

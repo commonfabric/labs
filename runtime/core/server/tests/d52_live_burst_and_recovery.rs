@@ -500,24 +500,8 @@ async fn t_client_32_chain_is_authenticated_and_only_exact_projections_promote()
     assert_eq!(window.first(false), (&projection(3), None));
     assert_eq!(client.pending()[0].coalesced_argument, vec![3]);
     client.disconnect();
-    let mut fresh = binding();
-    fresh.session_anchor = [8; 32];
-    fresh.session_slot = 6;
     for (seq, id) in [(1, [2; 16]), (2, [4; 16])] {
-        let replay =
-            wire::Signed::decode(&client.replay(&fresh, &signer, seq).unwrap().unwrap()).unwrap();
-        let payload = replay.payload(fresh.session_anchor, None, sha256).unwrap();
-        commonfabric_core_identity::verify_indexed(
-            signer.public_key(),
-            6,
-            replay.session_slot,
-            &payload,
-            &replay.signature,
-        )
-        .unwrap();
-        let wire::Body::Invoke(i) = replay.body else {
-            panic!()
-        };
+        let i = client.pending()[0].invocation.clone().recover(seq);
         assert_eq!(i.client_event_id, id);
         let wire::Action::Event(e) = i.action else {
             panic!()
@@ -526,7 +510,7 @@ async fn t_client_32_chain_is_authenticated_and_only_exact_projections_promote()
         assert!(e.dependencies.is_empty());
         client.settled(id);
     }
-    assert!(client.replay(&fresh, &signer, 3).unwrap().is_none());
+    assert!(client.pending().is_empty());
 }
 
 #[test]
@@ -647,7 +631,6 @@ fn immediate_edit_survives_disconnect_until_settlement() {
     assert_eq!(client.pending().len(), 1);
     assert_eq!(client.pending()[0].sent_generation, Some(7));
     assert_eq!(client.pending()[0].coalesced_argument, vec![7]);
-    assert!(client.replay(&binding(), &signer, 2).unwrap().is_some());
     client.settled([1; 16]);
     assert!(client.pending().is_empty());
 }

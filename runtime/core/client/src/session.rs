@@ -557,7 +557,8 @@ impl Client {
     /// Sends every later write on `writer`, a session of the same principal
     /// with its own bound on reads, and none where it is `None`. This session
     /// goes on reading, and looks up an outcome that the server does not
-    /// disclose to `writer`. The two share one journal. A `writer` of another
+    /// disclose to `writer`. The two share one journal, and what they know about
+    /// events with an unknown answer. A `writer` of another
     /// principal, deployment or branch is refused and changes nothing.
     pub fn submit_through(&mut self, writer: Option<Self>) -> Result<()> {
         let Some(mut writer) = writer else {
@@ -576,6 +577,7 @@ impl Client {
         writer.space_keys = self.space_keys.clone();
         // An outcome is looked up here, by the generation known at the send.
         writer.generations = self.generations.clone();
+        writer.uncertain = self.uncertain.clone();
         self.writer = Some(Box::new(writer));
         Ok(())
     }
