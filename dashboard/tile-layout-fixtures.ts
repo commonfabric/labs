@@ -322,7 +322,7 @@ const TILE_LAYOUT_FIXTURE_INPUTS: readonly TileLayoutFixture[] = [
       value: "23 clients",
       sub: "1.7 GB an hour · report 25m ago",
       extra: history(),
-      hint: "limits, AI use and history",
+      hint: "problems, limits, AI use and history",
       href: "/usage",
     },
   },
