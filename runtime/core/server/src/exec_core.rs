@@ -3148,6 +3148,7 @@ impl Bindings for BrowserBindings {
         &mut self,
         image: &mut MemoryImage,
         store: &Store,
+        worlds: &Worlds,
         events: &[AdmittedRequest],
     ) -> HostResult<()> {
         self.columns.clear();
@@ -3258,19 +3259,14 @@ impl Bindings for BrowserBindings {
                     cursor::event_row(plan, handler, &event.message, directory.lock.as_deref())
                 && !directory.borrowed.contains_key(&relation)
                 && !state.inputs.values().any(|f| f.relation == relation)
-                && image.sequenced().relation(key(plan, relation)).is_none()
+                && let Some(row) =
+                    worlds.window_row(image.sequenced(), hash, instance, (key(plan, relation), id))
+                && self
+                    .reader(event.session.principal, instance)
+                    .visible(plan, relation, row)
             {
-                let k = key(plan, relation);
-                if let Some(row) = store
-                    .read_accounted(|s| s.get(k, &id))?
-                    .map(image::Row::from)
-                    && self
-                        .reader(event.session.principal, instance)
-                        .visible(plan, relation, &row)
-                {
-                    self.event_row = Some((k, row));
-                    required.remove(&relation);
-                }
+                self.event_row = Some((key(plan, relation), row.clone()));
+                required.remove(&relation);
             }
             world::promote(&self.publication.dependencies, image, store, plan, required)?;
         }
@@ -4165,6 +4161,7 @@ pub trait Bindings {
         &mut self,
         _image: &mut MemoryImage,
         _store: &Store,
+        _worlds: &Worlds,
         _events: &[AdmittedRequest],
     ) -> HostResult<()> {
         Ok(())
@@ -4953,8 +4950,12 @@ impl<B: Bindings> SpaceCore for ExecSpaceCore<B> {
         resources.worlds.uploads.clear();
         let mut rejected = BTreeMap::new();
         if let Some(image) = &mut self.image {
-            self.bindings
-                .prepare_events(image, resources.sequencer.store(), events)?;
+            self.bindings.prepare_events(
+                image,
+                resources.sequencer.store(),
+                resources.worlds,
+                events,
+            )?;
             for event in events {
                 let read = CoreRead {
                     sequencer: resources.sequencer,

@@ -1204,6 +1204,38 @@ impl Worlds {
             .filter(|rows| rows.len() <= MAX_DIRTY_ROWS)
     }
 
+    /// A page that already evaluated a whole list benefits from promoting
+    /// it once. Only reuse a stored row when the page read a partial window
+    /// at this head and has no outstanding edits to the collection.
+    pub(super) fn window_row(
+        &self,
+        root: &image::Root,
+        plan: PlanHash,
+        instance: [u8; 32],
+        key: StoredKey,
+    ) -> Option<&image::Row> {
+        let (k, _) = key;
+        if root.relation(k).is_some() {
+            return None;
+        }
+        let pos = root.positions();
+        self.entries.values().find_map(|entry| {
+            if entry.head != (pos.generation, pos.batch)
+                || entry.plan != Some(plan)
+                || entry.instance != instance
+                || entry.activated.contains(&k.relation)
+                || entry.loaded.contains(&k.relation)
+                || entry.dirty.iter().any(|(r, _)| *r == k)
+            {
+                return None;
+            }
+            let row = entry.pages.rows.get(&key)?;
+            let count = *entry.inspected.get(&k.relation)?;
+            let kept = entry.pages.rows.keys().filter(|(r, _)| *r == k).count();
+            (kept < count).then_some(row)
+        })
+    }
+
     /// Refresh the decoded copy only when the edit leaves all admission
     /// evidence, ownership, expiry and the inspected count intact. Each view
     /// still seeks its window. Anything else keeps the ordinary dirty key.
@@ -1912,15 +1944,32 @@ mod tests {
         for viewer in [1, 2] {
             assert_eq!(read(&mut worlds, &store, viewer)?, (Some(2), 1));
         }
+        let window = |worlds: &Worlds| {
+            worlds
+                .window_row(
+                    image.sequenced(),
+                    plan.hash(),
+                    policy.instance,
+                    (relation, id),
+                )
+                .map(|row| row.version)
+        };
+        assert_eq!(window(&worlds), None);
+        for entry in worlds.entries.values_mut() {
+            entry.inspected.insert(fixture::REL, 2);
+        }
+        assert_eq!(window(&worlds), Some(2));
         let before = image::Row::from(row.clone());
         row.version = 3;
         row.fields.insert(fixture::KEY.0, Stored::Int(3));
         store.write(|w| w.upsert(relation, &row))?;
         worlds.mark_changed([(relation, id)].into_iter());
+        assert_eq!(window(&worlds), None);
         let released = worlds.refresh_pages(&store, relation, before).unwrap();
+        assert_eq!(window(&worlds), Some(3));
         assert!(released.at(image.sequenced(), relation, &[1; 32]));
         assert!(!released.at(image.sequenced(), relation, &[2; 32]));
-        assert_eq!(released.count(), 1);
+        assert_eq!(released.count(), 2);
         let (fresh, work) = store.read_counted(|s| {
             PageRows::default().read_page(image.sequenced(), s, Some(&released), relation, &id)
         })?;
