@@ -375,7 +375,7 @@ describe("protocol", () => {
     }
   });
 
-  it("reads the refusals of a later server as every client does (CALL-28)", async () => {
+  it("reads the refusals of a later server as every client does (CONN-6, CALL-28)", async () => {
     // A later class sends what it states as a detail, so its label has tag 2,
     // and the client skips both. A later case of a class that states one keeps
     // tag 5.
