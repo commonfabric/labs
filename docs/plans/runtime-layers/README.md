@@ -130,7 +130,6 @@ Changes 1.5 and 13.1 edit `state.rs`. Land them in that order.
 | 7.1 | Home takes questions | 11.3 |  |  |
 | 5.2 | Compare the two implementations | [labs#10959](https://github.com/commonfabric/labs/pull/10959) |  |  |
 | 12.7b, 12.7c, 12.7d | A sub-pattern writes a passed field; keeps state of its own; also in computed lists | branch `claude/child-session-state-66b773` |  | A trusted control inside such a part waits for 12.1 |
-| 15.3 | Requirements that contradict the guide |  |  |  |
 | 8.6 | No setting names who may give a command |  | specs#169 | Fields that it removes stop a harness from starting, with their names |
 | 1.10 | A component says that a value is withheld | 1.5 |  | Until it lands, an input whose value is withheld looks empty, and typing replaces the value |
 | 7.7 | A name beside a text comes from the label | 7.1 |  |  |
@@ -152,7 +151,6 @@ One after the other, because they edit the same file: `event.rs`: 5.1, 1.3 and
 | 5.3 | Events that depend on earlier events | 5.2 |  |  |
 | 5.4a | Calls, on the server | 5.3, [labs#10985](https://github.com/commonfabric/labs/pull/10985) |  |  |
 | 6.5 | The harness states services |  | specs#166 | Whoever runs a harness changes its configuration |
-| 8.3 | Evidence decides, not the session | 10.2 | B | `cf space delete` asks "Type yes" for an empty space too |
 | 10.5 | `sender` ends | 2.1, 2.2, 5.1, 13.1, 11.5a | B | A space that admits senders stops receiving from strangers until its pattern is updated, and then receives from everybody |
 | 8.9 | An agent states what it releases or whom it invites | 3.1, 3.2, 8.2, 8.6, 10.2 | F | From here on, an agent that read something private needs a reason to create, rename or remove something that people see who may not read what it read. A text that a connected agent read can talk it into a release. Each one is recorded with its reason. In a run of `agent()`, one command covers every act of the run until 8.10. A released argument can go wherever the handler sends it, as typed text can |
 | 14.3 | The address is shown | 2.1, 2.2, 3.2 | specs#172 | A private value in a Markdown link leaves unseen until this change. Open pages reload |

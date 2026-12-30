@@ -706,6 +706,230 @@ fn a_value_read_through_a_link_keeps_its_author_and_both_limits_on_readers() {
     }
 }
 
+#[test]
+fn redirecting_a_link_preserves_the_supplier_of_an_already_bound_reference() {
+    use commonfabric_core_ir::{identity::Id, plan::InputId};
+    use commonfabric_core_store::instances::{
+        Binding, Column, Link, Mark, PatternReference, Source,
+    };
+
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("redirect");
+    let mut store = Store::open(&path).unwrap();
+    store.prepare_instances().unwrap();
+    store.install_plan(&relation_plan()).unwrap();
+    let mut labels = LabelStore::open(&store).unwrap();
+    let supplier = |name| Label {
+        integrity: vec![authored(name)],
+        ..Label::default()
+    };
+    let (readers, alice, ben) = labels
+        .write(&mut store, |tx| {
+            Ok((
+                tx.intern_class(private("reader"))?,
+                tx.intern_class(supplier("alice"))?,
+                tx.intern_class(supplier("ben"))?,
+            ))
+        })
+        .unwrap();
+    let column = Column {
+        relation: RELATION,
+        field: FieldId(10),
+    };
+    let owner = Id::from_bytes([1; 32]);
+    let link = Link {
+        instance: [42; 32],
+        relation: RELATION.relation.0,
+        row: RESOURCE,
+        field: column.field.0,
+        label: readers,
+        supplier: alice,
+        writable: false,
+    };
+    let redirected = Link {
+        supplier: ben,
+        ..link.clone()
+    };
+    let hash = store.active_plan(LINEAGE).unwrap().unwrap();
+    let bound = |link: &Link| PatternReference {
+        home: [4; 32],
+        hash: hash.0,
+        lineage: LINEAGE.0,
+        inputs: BTreeMap::from([(
+            1,
+            Binding {
+                source: Source::Reference(link.clone()),
+                fields: BTreeMap::new(),
+                allow_skip: false,
+            },
+        )]),
+    };
+    let first = bound(&link);
+    let second = bound(&redirected);
+    assert_ne!(first.digest().unwrap(), second.digest().unwrap());
+    let (a, b) = store
+        .write(|writer| {
+            writer.upsert(RELATION, &row(1, RowLabels::default()))?;
+            assert!(!writer.registered_pattern(LINEAGE)?);
+            writer.advance_pattern(LINEAGE, None, hash)?;
+            assert!(writer.registered_pattern(LINEAGE)?);
+            assert_eq!(writer.redirect(column, owner, Some(&link))?, Mark::First);
+            let a = writer.intern_pattern(&first)?;
+            assert_eq!(
+                writer.redirect(column, owner, Some(&redirected))?,
+                Mark::Unchanged
+            );
+            let b = writer.intern_pattern(&second)?;
+            assert_ne!(a, b);
+            assert_eq!(writer.intern_pattern(&first)?, a);
+            assert_eq!(writer.pattern_reference(a)?.as_ref(), Some(&first));
+            assert_eq!(writer.bound_inputs(LINEAGE)?, [InputId(1)].into());
+            Ok((a, b))
+        })
+        .unwrap();
+    drop(store);
+
+    let mut store = Store::open(&path).unwrap();
+    let mut reader = store.reader().unwrap();
+    reader
+        .read(|snapshot| {
+            assert!(snapshot.marked(column)?);
+            assert_eq!(
+                snapshot.overrides(column, &[owner])?,
+                BTreeMap::from([(owner, redirected)])
+            );
+            assert_eq!(snapshot.current_pattern(&first)?, hash);
+            assert_eq!(snapshot.pattern_reference(a)?.as_ref(), Some(&first));
+            assert_eq!(snapshot.pattern_reference(b)?, Some(second));
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(
+        store
+            .write(|writer| writer.redirect(column, owner, None))
+            .unwrap(),
+        Mark::Last
+    );
+    reader
+        .read(|snapshot| {
+            assert!(!snapshot.marked(column)?);
+            assert!(snapshot.overrides(column, &[owner])?.is_empty());
+            assert_eq!(snapshot.pattern_reference(a)?, Some(first));
+            Ok(())
+        })
+        .unwrap();
+}
+
+#[test]
+fn a_personal_field_keeps_its_writer_and_counts_only_for_its_owner() {
+    use commonfabric_core_ir::identity::{Id, SiteId};
+    use commonfabric_core_store::{
+        events::PrincipalId,
+        instances::{Labeled, StateKey},
+    };
+
+    let directory = tempfile::tempdir().unwrap();
+    let mut store = Store::open(directory.path().join("personal")).unwrap();
+    store.prepare_instances().unwrap();
+    store.install_plan(&relation_plan()).unwrap();
+    let mut labels = LabelStore::open(&store).unwrap();
+    let label = labels
+        .write(&mut store, |tx| {
+            tx.intern_class(Label {
+                integrity: vec![authored("alice")],
+                ..private("alice")
+            })
+        })
+        .unwrap();
+    let person = PrincipalId([7; 32]);
+    let other = PrincipalId([8; 32]);
+    let site = SiteId([5; 32]);
+    let key = StateKey {
+        lineage: LINEAGE,
+        site,
+        partition: &person.0,
+    };
+    let child = LineageId([9; 32]);
+    let parent = row(1, RowLabels::default());
+    let owner = Id::from_bytes(parent.id);
+    let value = Labeled {
+        value: Value::Text(b"by alice".to_vec()),
+        label,
+    };
+    store
+        .write(|writer| {
+            writer.upsert(RELATION, &parent)?;
+            writer.record_part(owner, site, LINEAGE, parent.owner, child)?;
+            writer.handle_state(key, owner, &value, |_, _| Ok(value.clone()))
+        })
+        .unwrap();
+    let mut reader = store.reader().unwrap();
+    reader
+        .read(|snapshot| {
+            assert_eq!(snapshot.stored_parts(LINEAGE)?, [child].into());
+            assert_eq!(snapshot.state_lineages(&person.0)?, [LINEAGE]);
+            let stored = snapshot.owned_state(key, &[owner])?;
+            assert_eq!(stored[&owner], value);
+            let handle = labels.label(stored[&owner].label).unwrap();
+            assert_eq!(
+                labels.dictionary().resolve(handle).unwrap().integrity(),
+                &[authored("alice")]
+            );
+            let other_key = StateKey {
+                partition: &other.0,
+                ..key
+            };
+            assert!(snapshot.owned_state(other_key, &[owner])?.is_empty());
+            let instance = parent.owner;
+            let column = |person, writes: &[_], deletes: &[_]| {
+                snapshot.personal_column_bytes(
+                    RELATION,
+                    site,
+                    (instance, false),
+                    person,
+                    writes,
+                    deletes,
+                )
+            };
+            let part = |person, writes: &[Labeled], deletes: &[_]| {
+                snapshot.personal_part_bytes(
+                    LINEAGE,
+                    instance,
+                    person,
+                    writes.iter().map(|v| (site, owner, v)),
+                    deletes,
+                )
+            };
+            let charged = |v: &Labeled| 32 + rmp_serde::to_vec(v).unwrap().len() as u64;
+            let bytes = charged(&value);
+            assert_eq!(column(person, &[], &[])?, bytes);
+            assert_eq!(part(person, &[], &[])?, bytes);
+            assert_eq!(column(other, &[], &[])?, 0);
+            assert_eq!(part(other, &[], &[])?, 0);
+            let replacement = Labeled {
+                value: Value::Text(b"edited by alice".to_vec()),
+                label,
+            };
+            let expected = charged(&replacement);
+            let next = [(LINEAGE, site, owner, replacement.clone())];
+            assert_eq!(column(person, &next, &[])?, expected);
+            assert_eq!(part(person, &[replacement], &[])?, expected);
+            let removed = [(RELATION, parent.id)];
+            assert_eq!(column(person, &[], &removed)?, 0);
+            assert_eq!(part(person, &[], &removed)?, 0);
+            Ok(())
+        })
+        .unwrap();
+    store.write(|writer| writer.remove_owned(owner)).unwrap();
+    reader
+        .read(|snapshot| {
+            assert!(snapshot.stored_parts(LINEAGE)?.is_empty());
+            assert!(snapshot.owned_state(key, &[owner])?.is_empty());
+            Ok(())
+        })
+        .unwrap();
+}
+
 /// The author of a value does not matter. A class that the table does not have
 /// is not public.
 #[test]

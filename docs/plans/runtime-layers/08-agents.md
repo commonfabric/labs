@@ -59,10 +59,7 @@ The other tests ask for the kind of session:
 | `application/subscription.rs`: the test of `peer.engine`; `application/event.rs`: `authorize_mount`, `replay`; `directory/engine.rs`: `invocation` | A page with a template, and events from it | Goes: role and verbs |
 | `application/{mod,inputs,bindings}.rs`, `event/issues.rs`, `exec_core/roots.rs` | Composed instances, links in a template; an optional wish for the person's home is empty, as if nothing existed | Goes. A wish says `scope` if the space is not covered |
 | `event/calls.rs`: `limited` | A call into another space ends with the agent's connection | Goes: the call keeps its scope (plan 9) |
-| `routing.rs`: `Peer::permits` with `needs_person`; `store/src/invitations/mod.rs`; `exec/src/space_instance/{verbs,invitations}.rs` | Leave, withdraw, redeem, preview an invitation | Goes with change 2 of plan 10. None of them needs evidence |
-| `permits_follow`; `RecordDelegation` and `RevokeDelegation` | Publish; record a delegation | Goes. `identity/src/{delegation,releases}.rs` already refuse the signature of an agent |
-| `routing.rs`: `Request::Create`; `directory/admin.rs`: initial arguments of a root | Create a space, even if the scope covers all spaces | Goes: all spaces, role owner |
-| `receipts.rs`: `Delete` without evidence, only from `Peer::direct` (SPACE-26) | Delete an unshared space | Goes: deleting needs evidence, whoever sends it |
+| `directory/routing.rs`: the test of `preview` | Preview an invitation | Goes. The invitation, the space and the read limit decide |
 | `kernel/src/trusted/interaction.rs`: `Delivery.acts_for`; `verify_gesture` and `review_pattern` in `directory/gesture.rs`; events with evidence in `routing.rs`; `directory/review.rs`; `exec/src/space_instance/evidence.rs` | A press | **Stays**, as `Delivery.acts_for` alone. The last two go with the second kind of evidence (plan 10) |
 | `Peer::provenance`, `peer_protocol/evidence.rs`, `session/socket.rs`, `follow/`, `store/src/space/delegation.rs`; `acts_for_ms` in `server/src/launch.rs` and `cf/src/space.rs` | Nothing. They record who acted, and limit the lifetime of an agent's delegation | **Stays** |
 | `prepare_setter`, `Group::new`, `Peer::wait_for_tick`, `read_metadata`, `cached` in `routing.rs` | Nothing. A slower path | Compare clearances, not kinds |
@@ -278,13 +275,6 @@ result, for example: "Invited Ben to Family. You wrote: 'Invite Ben to Family'."
    person, their agent, their agent that only reads, and an agent of somebody
    outside the space, who gets nothing. A control and a verb with the same
    number. +550 −450. Depends on 1.
-3. **Evidence decides, not the session.** `Request::Create`, `permits_follow`,
-   the delegation records and `Delete` lose their tests, and SPACE-26 its
-   exception. _Tests,_ `server/tests/space_admin_wire.rs`: an agent whose scope
-   covers all spaces creates one, redeems an invitation and withdraws one;
-   nobody, person or agent, deletes an unshared space without evidence. _A
-   person notices:_ `cf space delete` asks "Type yes" for an empty space too.
-   +100 −250. Depends on change 2 of plan 10.
 4. **A browser that belongs to an agent.** `runtime/lib-shell` opens a session
    with a chain that its host supplies, and with the limits of the conversation,
    which it states for every value (plan 3). The browsing provider opens fabric
@@ -483,4 +473,4 @@ An agent with a page costs what a browser tab costs: measure server memory with
   a statement can take limits off an argument that the harness reported, and
   never off one that the host found itself.
 - IDENT-15 to 17 and 26, SPACE-18, SHARE-9, CLIENT-90: an agent's session brings
-  no press, and evidence decides. Remove SPACE-26. LABEL-112: no setting.
+  no press, and evidence decides. LABEL-112: no setting.

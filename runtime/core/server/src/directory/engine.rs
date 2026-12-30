@@ -1520,7 +1520,7 @@ impl Connecting<'_> {
                     reads: engine.link_reads.clone(),
                     peer: Arc::downgrade(peer),
                     space: self.space,
-                    directory: self.application.directory.clone(),
+                    directory: self.application.directory.downgrade(),
                 }),
             );
             slot.insert(Client {
