@@ -65,7 +65,7 @@ use commonfabric_core_ir::{
 use commonfabric_core_kernel::{FactoredLabel, Label, LabelDictionary, ReadLimit};
 use commonfabric_core_store::events::{AdmissionConfig, IngressReservations, ReadAdmission};
 use commonfabric_core_store::{
-    binding::{Row, Store},
+    binding::{Copied, Refused, Row, Store},
     instances::{Binding, Source},
     labels::LabelStore,
     schema::RelationKey,
@@ -93,6 +93,41 @@ pub(super) type RuleRun = (
     commonfabric_core_store::events::PrincipalId,
     bool,
 );
+
+/// The way from a space to its directory and so to all other spaces. A copy of
+/// the space has none: it notes that its read asked, because the read can have
+/// taken the refusal for something that is not there.
+#[derive(Clone, Default)]
+pub(in crate::directory) struct Reach {
+    shared: std::sync::Weak<super::create::Shared>,
+    copied: Option<Copied>,
+}
+
+impl Reach {
+    pub fn new(shared: std::sync::Weak<super::create::Shared>) -> Self {
+        Self {
+            shared,
+            copied: None,
+        }
+    }
+
+    pub fn upgrade(&self) -> Option<Arc<super::create::Shared>> {
+        if let Some(copied) = &self.copied {
+            copied.refuse(Refused::Missing("another space"));
+            return None;
+        }
+        self.shared.upgrade()
+    }
+
+    pub fn downgrade(&self) -> std::sync::Weak<super::create::Shared> {
+        self.shared.clone()
+    }
+
+    /// Whether a server runs the space. A copy answers like the space.
+    fn is_served(&self) -> bool {
+        self.shared.strong_count() > 0
+    }
+}
 
 /// What a read records about the other spaces it asks for. The reads of one
 /// turn share the notes of their space, so that each uses what an earlier one
@@ -205,7 +240,7 @@ pub(super) struct Worker {
     pub(super) plans: SpacePlans,
     mounts: RefCell<bindings::Mounts>,
     pub home: bool,
-    pub directory: std::sync::Weak<super::create::Shared>,
+    pub directory: Reach,
     pub leases: BTreeMap<crate::exec_core::Target, super::SpaceId>,
     pub catalog_edges: BTreeMap<super::SpaceId, super::catalog::EdgeKind>,
     pub watching: std::collections::BTreeSet<super::SpaceId>,
@@ -792,6 +827,77 @@ impl Worker {
             public,
         })
     }
+
+    /// What a read on a copy of the space needs of this worker. `store` is the
+    /// copy, and `core` its engine. All that a read finds or loads stays in the
+    /// result. It shares the verified plans, which no position changes, and the
+    /// values of the session's open pages.
+    pub(super) fn reading_copy(
+        &self,
+        core: ExecSpaceCore,
+        store: &Store,
+        copied: &Copied,
+    ) -> HostResult<Self> {
+        Ok(Self {
+            journal: None,
+            next_sweep: None,
+            compared: Default::default(),
+            space_id: self.space_id,
+            pages: RefCell::new(core.pages()),
+            receipts: Receipts::detached(store, &core)?,
+            space: RefCell::new(Some(core)),
+            response_writer: None,
+            unpublished: None,
+            response_turns: Default::default(),
+            supplied: self.supplied.clone(),
+            writer: Default::default(),
+            issue_deadlines: Default::default(),
+            creators: Default::default(),
+            failed_triggers: Default::default(),
+            unmatched: Default::default(),
+            unreadable: self.unreadable.clone(),
+            settled_rules: Default::default(),
+            rule_sources: None,
+            #[cfg(test)]
+            issue_time: self.issue_time,
+            #[cfg(test)]
+            issue_step: self.issue_step,
+            next_instance: None,
+            served_causes: Default::default(),
+            trim_after: i64::MAX,
+            #[cfg(test)]
+            trim_time: None,
+            #[cfg(test)]
+            after_rule_read: None,
+            #[cfg(test)]
+            leaves_rules: self.leaves_rules,
+            #[cfg(test)]
+            between_rule_reads: None,
+            changed: None,
+            plans: self.plans.reading_copy(),
+            mounts: RefCell::new(self.mounts.borrow().clone()),
+            home: self.home,
+            directory: Reach {
+                shared: self.directory.downgrade(),
+                copied: Some(copied.clone()),
+            },
+            leases: Default::default(),
+            catalog_edges: Default::default(),
+            watching: Default::default(),
+            unmet: Default::default(),
+            projections: Default::default(),
+            homes: self.homes.reading_copy(copied.clone()),
+            identity: self.identity.clone(),
+            admission: None,
+            sequencing: Sequencing::default(),
+            public: self.public,
+            effects: self.effects.clone(),
+            pending: false,
+            calls: Default::default(),
+            refresh_demand: Default::default(),
+            held_demand: Default::default(),
+        })
+    }
 }
 
 struct TextRead {
@@ -989,7 +1095,7 @@ struct Execution<'a> {
 }
 
 /// Reads role inputs in the same snapshot for a live event and a branch replay.
-fn stored_roles(
+pub(in crate::directory) fn stored_roles(
     snapshot: &commonfabric_core_store::binding::Snapshot<'_>,
     plans: &SpacePlans,
     installed: &InstancePlan,
@@ -2540,7 +2646,7 @@ impl Execution<'_> {
             } else {
                 ProviderExpiry::plan(plan, policy.time)
             };
-        if root_read {
+        if root_read || self.store.copied().is_some() {
             provider_expiry.include(inputs::reference_expiry(&references, policy.time));
         }
         for row in &rows {
@@ -2691,7 +2797,7 @@ impl Execution<'_> {
         let direct = matches!(self.capture, Some(Capture::Window(_)))
             && installed.branch.is_none()
             && historical.is_none()
-            && self.application.directory.strong_count() > 0
+            && self.application.directory.is_served()
             && delegated.is_none()
             && references.is_empty()
             && restricted.is_empty()

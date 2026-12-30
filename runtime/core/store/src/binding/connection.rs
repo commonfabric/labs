@@ -208,6 +208,11 @@ impl Database {
         })
     }
 
+    /// Whether the statement that is being prepared belongs to a [`ReadOnlyDb`].
+    pub(super) fn authorizing_read(&self) -> Arc<AtomicBool> {
+        self.authorizing_read.clone()
+    }
+
     /// Keeps only metadata from the same read-only connection at the
     /// same SQLite version. A shared memory pager can share its counters
     /// with the writer, so reuse there ends at the transaction boundary.

@@ -29,6 +29,7 @@ use super::{
     catalog::{PendingRule, RuleCut},
     create::{Live, Shared, SpaceSlot, Turn},
     left::Left,
+    outside::{self, Found, Outside, Step},
     views::{self, Demand, target_of},
 };
 use crate::{
@@ -1002,7 +1003,7 @@ impl Drop for Subscriber {
     }
 }
 
-fn frame() -> FrameMessage {
+pub(super) fn frame() -> FrameMessage {
     FrameMessage {
         seq: 1,
         dictionaries: Dictionaries {
@@ -3102,7 +3103,7 @@ impl Shared {
             peer.defer_for(&request, wait);
             return Ok(());
         }
-        let admission = if admission.deferred {
+        let mut admission = if admission.deferred {
             // The event has its turn, so every event that the session still
             // has in the queue comes after it.
             let place = admission.aside.is_some().then_some(0);
@@ -3112,6 +3113,7 @@ impl Shared {
             Admission {
                 aside: admission.aside,
                 left: admission.left,
+                outside: admission.outside,
                 ..admitted
             }
         } else {
@@ -3164,6 +3166,8 @@ impl Shared {
                     || super::engine::any_provider(live, peer, instance, plan, reads_home)
             }) == Some(true)
         {
+            // A copy of the space has no homes.
+            admission.outside = None;
             // How long a Home that this instance reads stays closed.
             let mut closed_for = None;
             for source in [Some(peer.session.principal), peer.verified.read_home()]
@@ -4981,7 +4985,7 @@ impl Shared {
 
     #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
-    fn serve(
+    pub(super) fn serve(
         &self,
         slot: &mut SpaceSlot,
         peer: &Arc<Peer>,
@@ -5060,7 +5064,7 @@ impl Shared {
         mut request: Request,
         extensions: Options,
         compiled: super::source::Compilations,
-        admission: Admission,
+        mut admission: Admission,
         write: &mut bool,
         authority: &mut Option<AuthorityUse<'a>>,
     ) -> HostResult<()> {
@@ -5660,32 +5664,52 @@ impl Shared {
                         }
                     }
                 };
-                let mut dictionaries = frame().dictionaries;
                 let left = admission.left.as_ref();
                 let mut evaluate = || {
-                    let mut demand = available
-                        .then(|| Demand::new(live, peer, m, options, branch, presented))??;
-                    let rows = demand.release(live, peer, m.sub_id, &mut dictionaries, false);
-                    // Both lookups can ask the revocation provider. They
-                    // describe work that starts only after the final check.
-                    let app = demand
-                        .application
-                        .as_ref()
-                        .filter(|_| rows.is_some() && branch.is_none());
-                    let issues = app.and_then(|read| read.user_issues(live, peer));
+                    let once = available
+                        && options.once
+                        && branch.is_none()
+                        && m.instance != live.instance;
+                    let check_at = (once && crate::exec_core::cursor::check_loads())
+                        .then(|| crate::lifecycle::now() / 1000);
+                    let evaluate = || Found::evaluate(live, peer, m, options, branch, presented);
+                    let step = if !available {
+                        None
+                    } else if let Some(outside) = admission
+                        .outside
+                        .take()
+                        .filter(|_| once && self.places.enabled())
+                    {
+                        Some(outside.step(live, &self.policy, peer, (m, options), left))
+                    } else {
+                        Some(Outside::to_the_end(left, evaluate))
+                    };
+                    if let (Some(time), Some(Step::Answer(found))) = (check_at, &step) {
+                        outside::check_copy(live, peer, m, options, found, time);
+                    }
+                    // Both lookups can ask the revocation provider. Check the
+                    // session again before sending an answer or handing off a copy.
+                    let demand = match &step {
+                        Some(Step::Answer(found) | Step::Copied(found)) => found.demand.as_ref(),
+                        _ => None,
+                    };
+                    let app = demand.and_then(|(demand, rows)| {
+                        let read = demand.application.as_ref()?;
+                        (rows.is_some() && branch.is_none()).then_some((read, &demand.parameters))
+                    });
+                    let issues = app.and_then(|(read, _)| read.user_issues(live, peer));
                     let activation = app
                         .filter(|_| !options.once)
-                        .and_then(|read| read.activation(live, peer, &demand.parameters));
-                    Some((demand, rows, issues, activation))
+                        .and_then(|(read, parameters)| read.activation(live, peer, parameters));
+                    (step, issues, activation)
                 };
                 let evaluated = self.beside_withdrawals(peer, authority, || {
                     Left::during(left.filter(|_| available), || {
                         if !available || m.instance == live.instance {
                             return Ok(evaluate());
                         }
-                        // Opening an application view looks up its instance, renders
-                        // it and gathers issues and activation for the same turn.
-                        // Keep one read mark until those lookups have finished.
+                        // Use one read mark for the application lookups in this
+                        // turn. A handoff uses its own copy after the mark ends.
                         commonfabric_core_store::binding::Reader::with_snapshot(
                             &live.reader,
                             crate::lifecycle::now() / 1000,
@@ -5705,7 +5729,32 @@ impl Shared {
                     live.notes.forget_reads();
                     return Ok(());
                 }
-                if let Some((mut demand, rows, issues, activation)) = evaluated? {
+                let (step, issues, activation) = evaluated?;
+                let found = match step {
+                    None => None,
+                    Some(Step::Answer(found) | Step::Copied(found)) => {
+                        let Found {
+                            demand,
+                            dictionaries,
+                        } = *found;
+                        demand.map(|(demand, rows)| (demand, rows, dictionaries))
+                    }
+                    Some(Step::Outside(handoff, next)) => {
+                        handoff.send(*next);
+                        return Ok(());
+                    }
+                    Some(Step::Left) => {
+                        // A statement that ended early can leave a gap in what the
+                        // read has gathered, so that all of it is dropped.
+                        live.notes.forget_reads();
+                        return Ok(());
+                    }
+                    Some(Step::Busy) => {
+                        peer.busy(&request);
+                        return Ok(());
+                    }
+                };
+                if let Some((mut demand, rows, dictionaries)) = found {
                     let Some(rows) = rows else {
                         // A view that needs the closed Home for all that it
                         // shows opens when the Home does.
@@ -7405,6 +7454,20 @@ pub(crate) struct Admission {
     /// Set while a view is read if its session stops waiting. Only a request
     /// that opens a view or moves its window has one, never a save or a rule.
     pub(crate) left: Option<Left>,
+    /// Lets a slow view that is read once leave the turn. Without it the view is
+    /// evaluated in the turn.
+    pub(crate) outside: Option<Outside>,
+}
+
+impl Admission {
+    /// For a request that was admitted and comes back to the turn.
+    pub(super) fn resumed(left: Option<Left>, outside: Outside) -> Self {
+        Self {
+            left,
+            outside: Some(outside),
+            ..Default::default()
+        }
+    }
 }
 
 impl Shared {
@@ -7750,7 +7813,7 @@ pub(super) mod tests {
         connect_as(host, case, 2)
     }
 
-    fn connect_as(
+    pub(in crate::directory) fn connect_as(
         host: &Deployment,
         case: AuthorityCase,
         seed: u8,
@@ -12529,7 +12592,7 @@ export default pattern((s: PatternState<State>)=>({save:save(s),title:s.title}))
         install_setter(live, writer, source)
     }
 
-    fn install_setter(
+    pub(in crate::directory) fn install_setter(
         live: &mut Live,
         writer: &Peer,
         source: &str,
@@ -12539,7 +12602,7 @@ export default pattern((s: PatternState<State>)=>({save:save(s),title:s.title}))
 
     /// Installs a pattern whose instance is made by the event `id`. The same
     /// event does not make a second instance in one space.
-    fn install_with_event(
+    pub(in crate::directory) fn install_with_event(
         live: &mut Live,
         writer: &Peer,
         source: &str,
@@ -13214,7 +13277,7 @@ export const Page = pattern((s: PatternState<PageState>) => ({{
     }
 
     /// Sends an event to the space and returns whether it was committed.
-    fn send_event(
+    pub(in crate::directory) fn send_event(
         shared: &Shared,
         turn: &mut Turn,
         peer: &Arc<Peer>,
@@ -14835,7 +14898,7 @@ export const Consumer = pattern((s: PatternState<ConsumerState>) => {
         Ok(())
     }
 
-    const NEWEST_NOTES: &str = r#"
+    pub(in crate::directory) const NEWEST_NOTES: &str = r#"
 import {handler,pattern,type Default,type PatternState} from "@commonfabric/pattern-language";
 interface Note { body: string; at: number; open: boolean }
 interface State { notes: Default<Note[],[]> }
@@ -15106,13 +15169,18 @@ export const Notes = pattern((s: PatternState<State>) => ({
     async fn a_withdrawal_does_not_wait_for_a_read_and_ends_it() -> HostResult<()> {
         for scrolls in [false, true] {
             for target in [Withdrawal::None, Withdrawal::Reader, Withdrawal::Other] {
-                withdraw_during_a_read(scrolls, target)?;
+                withdraw_during_a_read(scrolls, target, false)?;
             }
         }
         Ok(())
     }
 
-    fn withdraw_during_a_read(scrolls: bool, withdrawal: Withdrawal) -> HostResult<()> {
+    #[tokio::test]
+    async fn a_withdrawal_stops_a_one_time_read_before_it_leaves_the_turn() -> HostResult<()> {
+        withdraw_during_a_read(false, Withdrawal::Reader, true)
+    }
+
+    fn withdraw_during_a_read(scrolls: bool, withdrawal: Withdrawal, once: bool) -> HostResult<()> {
         use commonfabric_core_identity::{Revocation, Target};
 
         let case = format!("scrolls: {scrolls}, withdrawal: {withdrawal:?}");
@@ -15123,6 +15191,7 @@ export const Notes = pattern((s: PatternState<State>) => ({
             root.path(),
             super::super::CreationPolicy {
                 default: Some(2),
+                reads_outside: once,
                 ..Default::default()
             },
         )?;
@@ -15177,16 +15246,24 @@ export const Notes = pattern((s: PatternState<State>) => ({
             request_id: 2,
             window: window(4),
         });
+        let next_turn = outside::Handoff::default();
         let serve = |message, left| -> HostResult<()> {
             let admission = Admission {
                 left,
+                outside: once.then(|| Outside::new(next_turn.clone())),
                 ..Default::default()
             };
             shared.dispatch(
                 Some(shared.available(id).unwrap()),
                 admission,
                 &agent,
-                Request::View(message, Default::default()),
+                Request::View(
+                    message,
+                    crate::protocol::ReadOptions {
+                        once,
+                        ..Default::default()
+                    },
+                ),
                 Default::default(),
                 Default::default(),
             )
@@ -15253,6 +15330,10 @@ export const Notes = pattern((s: PatternState<State>) => ({
         // Another thread withdraws, as in a server.
         let act = move || std::thread::spawn(withdraw).join().unwrap();
         serve(message, Some(Left::meanwhile(act)))?;
+        assert!(
+            next_turn.take().is_none(),
+            "a withdrawn read has no next turn"
+        );
         let (free, outcomes, mut answers) = meanwhile.try_recv().expect("a read of the store");
         assert!(free, "a withdrawal waits for the read ({case})");
         if withdraws {
@@ -16199,17 +16280,28 @@ export default pattern((s: PatternState<State>)=>({save:save(s),note:s.title + S
         check(&host, &mut live, &peer, &request, setter, expiry)
     }
 
-    fn grant_role(
+    pub(in crate::directory) fn grant_role(
         live: &mut Live,
         owner: &Peer,
         seed: u8,
         recipient: &Peer,
         role: Role,
     ) -> HostResult<()> {
+        use commonfabric_core_exec::space_instance::SpaceVerb;
+        let subject = Subject::Principal(recipient.session.principal);
+        administer(live, owner, seed, SpaceVerb::Grant(subject, role))
+    }
+
+    /// Runs a verb of the space with the review that its owner signs.
+    pub(in crate::directory) fn administer(
+        live: &mut Live,
+        owner: &Peer,
+        seed: u8,
+        verb: commonfabric_core_exec::space_instance::SpaceVerb<'_>,
+    ) -> HostResult<()> {
         use commonfabric_core_exec::space_instance::{
-            Review, ReviewSurface, SignedReview, SpaceVerb, Subject, space_review_signing_bytes,
+            Review, ReviewSurface, SignedReview, space_review_signing_bytes,
         };
-        let verb = SpaceVerb::Grant(Subject::Principal(recipient.session.principal), role);
         let space_id = live.core.space_id();
         let time = crate::lifecycle::now() as i64;
         let issued = live
@@ -17465,7 +17557,10 @@ export default pattern((s: PatternState<State>) => {{
         Ok(())
     }
 
-    fn setter_message(n: u8, value: &str) -> crate::protocol::EventMessage {
+    pub(in crate::directory) fn setter_message(
+        n: u8,
+        value: &str,
+    ) -> crate::protocol::EventMessage {
         use commonfabric_core_protocol::argument::{Argument, encode_arguments};
         crate::protocol::EventMessage {
             space: vec![3; 32],
