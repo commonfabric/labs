@@ -291,6 +291,11 @@ and this section is built on its proposal.
      row names, so a harness that has lost its claim cannot write a
      result, whether or not it has learned of the loss.
 
+     For a failed or canceled run, the same verb records the class and
+     caller's message (EFFECT-62). Both carry the conversation's limits.
+     The operator's detail stays in the run log. A missing profile gives
+     `configuration` even though no run started.
+
   The outbox in the space that asked holds the claim, lease and result.
 - **RUN-27.** A harness that restarts resumes the run of a request it had
   claimed (RUN-25), after it has read that its claim still holds. Where the

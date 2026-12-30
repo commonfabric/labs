@@ -960,7 +960,7 @@ impl Runner<'_> {
             }
             evaluator.query_bindings = Some(&inputs);
             let output =
-                evaluator.read_view(id, &args, None, &mut self.labels, FUEL, &mut counters);
+                evaluator.read_view(id, &args, None, &mut self.labels, QUERY_FUEL, &mut counters);
             let mut output = if let Some(window) = window {
                 let output = output.and_then(|rows| {
                     evaluator.template_window(
@@ -969,7 +969,7 @@ impl Runner<'_> {
                         &args,
                         &rows,
                         &mut self.labels,
-                        FUEL,
+                        QUERY_FUEL,
                         &mut counters,
                     )
                 });
@@ -1756,7 +1756,7 @@ impl Runner<'_> {
         } else {
             eval.origin = EventOrigin::Session;
             eval.from_view = from_view;
-            FUEL
+            HANDLER_BASE_FUEL
         };
         let mut args = vec![arg];
         for &input in definition.state.values() {
@@ -1782,6 +1782,10 @@ impl Runner<'_> {
             &snap.display,
         ) {
             Ok((run, d)) => {
+                if client::tab_lists::leaves_row(&plan, &run) {
+                    self.store.0.admission_mut().release(&admission);
+                    return Ok(refused(ReasonClass::Invalid));
+                }
                 if let Some(firing) = firing {
                     let result = commonfabric_core_exec::firing::returned(
                         &plan,
@@ -2165,7 +2169,11 @@ impl Runner<'_> {
             );
             records.push((
                 relation,
-                marker.row(self.store.indexes(relation).map_err(debug)?),
+                marker.row(
+                    &plan,
+                    firing.rule,
+                    self.store.indexes(relation).map_err(debug)?,
+                ),
             ));
         }
         let owners = deletes.iter().map(|(_, id)| *id).collect();
@@ -2478,7 +2486,7 @@ export const add = test("create a row", t => {
         &Map::new(),
         &Map::new(),
     )
-    .trace_handler(handler, vec![event], 1, labels, FUEL)
+    .trace_handler(handler, vec![event], 1, labels, HANDLER_BASE_FUEL)
     .unwrap();
     let expected = reference::interpret_handler(
         decl.plan.executable(),
@@ -2495,7 +2503,7 @@ export const add = test("create a row", t => {
             ingress: 1,
         },
         labels,
-        FUEL,
+        HANDLER_BASE_FUEL,
     )
     .unwrap();
     assert_eq!(actual.result.unwrap().label, expected.result.unwrap().label);
@@ -2710,7 +2718,7 @@ export const add = test("create a card", t => {
         &Map::new(),
         &Map::new(),
     )
-    .trace_handler(handler, events, 1, labels, FUEL)
+    .trace_handler(handler, events, 1, labels, HANDLER_BASE_FUEL)
     .unwrap();
     // The library operations that the loops call.
     let library = Map::from(
@@ -2745,7 +2753,7 @@ export const add = test("create a card", t => {
             ingress: 1,
         },
         labels,
-        FUEL,
+        HANDLER_BASE_FUEL,
     )
     .unwrap();
     assert_eq!(actual.result.unwrap().label, expected.result.unwrap().label);

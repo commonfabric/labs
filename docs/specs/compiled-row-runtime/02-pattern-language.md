@@ -1483,7 +1483,8 @@ const add = handler<{ kind: CardKind; flavor: Flavor }, { cards: Card[] }>(
   (LANG-12). It is in the space scope unless a scope type wraps its result
   type argument, as `once<PerUser<Result>>(verb, event)`. A space-scope call
   whose event reads a field of the user scope is a compile error that offers
-  `PerUser`. In the space scope the event is sent after the commit that first
+  `PerUser`. What an instance shows has the scope of the field that holds the
+  instance. In the space scope the event is sent after the commit that first
   makes `event` a value other than `undefined` for a key under which none was
   sent. Nobody has to be reading: what sends it is the data and not demand. In
   the user scope it is sent for a user by that user's own act: a commit of
@@ -1552,7 +1553,9 @@ const add = handler<{ kind: CardKind; flavor: Flavor }, { cards: Card[] }>(
   event (LANG-136), and its scope decides how many runs there are.
   `agent<Result>` is in the space scope: there is one run for each instance,
   call site, row, and key, started when a write first gives the request a value, for the person whose event began the chain that led to the write (VIEW-90), and one result that each reader is shown where its
-  label allows. `agent<PerUser<Result>>` is in the user scope: each user has a
+  label allows. A failure gives the caller's message in `error` and its class
+  in `stopClass` (EFFECT-62), both under the result label. A pending or
+  successful request has neither. `agent<PerUser<Result>>` is in the user scope: each user has a
   run and a result of their own, done by their own harness, started by their
   own write or their first read. The request is evaluated then, and a later
   change of it under the same key starts no second run. A part of the prompt

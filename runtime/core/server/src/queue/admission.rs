@@ -37,6 +37,7 @@ pub type BatchEnd = Box<dyn Fn(&EventMessage) -> bool + Send>;
 
 /// A fresh event with the session identity and sequencer-assigned inputs.
 pub struct AdmittedRequest {
+    pub(crate) scan: Option<Box<commonfabric_core_store::sequencer::RuleFiring>>,
     pub(crate) rule: Option<commonfabric_core_ir::plan::RuleId>,
     pub session: ActingSession,
     pub message: EventMessage,
@@ -74,6 +75,7 @@ impl AdmittedRequest {
         };
         Ok(Self {
             rule: None,
+            scan: None,
             signer: None,
             signature: None,
             session,

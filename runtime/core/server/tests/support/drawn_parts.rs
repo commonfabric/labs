@@ -71,3 +71,53 @@ async fn a_page_gets_what_only_its_parts_read_once() {
     }
     server.stop().await;
 }
+
+/// With `parts`, the browser draws the parts of this page, because `Note` keeps a
+/// field of its own.
+const OPENING: &str = r#"
+import {handler,pattern,UI,type Default,type InstanceRef,type PatternState,type PerSession} from "@commonfabric/pattern-language";
+type State = {rows:Default<{name:string;body:string}[],[]>; cards:Default<{card:InstanceRef<{title:string}>}[],[]>};
+const add = handler<{text:string},Pick<State,"rows">>(({text},s)=>{s.rows.push({name:"name one",body:text});});
+const flip = handler<{},{open:PerSession<Default<boolean,false>>}>((_,s)=>{s.open=!s.open;});
+const Note = pattern((s:PatternState<{body:string;open:PerSession<Default<boolean,false>>}>)=>({
+    [UI]:<p><button onClick={flip(s)}>{s.open ? "open" : "closed"}</button>{s.body}</p>
+}));
+export const Page = pattern((s:PatternState<State>)=>({
+    add:add(s),
+    [UI]:<main>{s.rows.map(row=><li><b>{row.name}</b><Note body={row.body}/></li>)}
+        {s.cards.map(entry=><section>{entry.card}</section>)}</main>
+}));
+"#;
+
+#[tokio::test]
+async fn a_page_whose_parts_the_browser_draws_keeps_every_value() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let modules = [("main.tsx", OPENING)];
+    let (mut owner, lock, space) = save_first(&server, 1, 1, "main.tsx", &modules, true).await;
+    for (n, name) in [(10, "root"), (20, "another instance")] {
+        let app = match name {
+            "root" => root_instance(&mut owner, space, &lock, n).await,
+            _ => instance(&mut owner, space, &lock, n, &[]).await,
+        };
+        call(&mut owner, app, "add", n + 1, text("text", "body one")).await;
+        // Without `parts`, the server draws the parts of an instance that is not
+        // the root of its space.
+        for opens in [&["base"][..], &["base", "parts"]] {
+            let mut sent = vec![];
+            for features in [opens.to_vec(), [opens, &["drawn-parts"]].concat()] {
+                let title = format!("{name} {features:?}");
+                let (tab, first) = Tab::open_as(&server, &features, &title, app, &lock).await;
+                assert_eq!(times(&first, "name one"), 1, "{title}");
+                let drawn = times(&first, "body one") == 1;
+                assert_eq!(drawn, name != "root" && opens.len() == 1, "{title}");
+                sent.push(times(&tab.first, "body one"));
+            }
+            assert!(sent[1] > 0, "{name} {opens:?}");
+            if opens.len() == 2 {
+                assert_eq!(sent[0], sent[1], "{name}");
+            }
+        }
+    }
+    server.stop().await;
+}

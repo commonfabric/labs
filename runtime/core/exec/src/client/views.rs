@@ -1151,14 +1151,10 @@ fn application_fields(plan: &ExecutablePlan, id: ViewId) -> PlanSet<FieldId> {
     fields
 }
 
-/// The columns of a view that only the inputs of parts read. A column is not one
-/// of them if a template shows it, if an event sends it, or if it holds a
-/// reference, by which the page finds a verb or the pattern of a part.
+/// The columns of a view that only the inputs of parts read. References stay,
+/// because the page finds a verb or the pattern of a part by them.
 fn captures(plan: &ExecutablePlan, id: ViewId) -> PlanSet<FieldId> {
     let mut fields = application_fields(plan, id);
-    let Some(def) = plan.views.get(&id) else {
-        return PlanSet::new();
-    };
     let Ok(types) = columns(plan, id) else {
         return PlanSet::new();
     };
@@ -1171,11 +1167,28 @@ fn captures(plan: &ExecutablePlan, id: ViewId) -> PlanSet<FieldId> {
             !matches!(plan.types[ty.0 as usize], TypeDef::Reference { .. })
         })
     });
-    // Views of one query share the rows that the browser keeps.
-    let templates = plan.templates.values();
-    for template in templates.filter(|t| plan.views[&t.view].query == def.query) {
-        for hole in template.holes.values() {
-            fields.remove(&hole.field);
+    if fields.is_empty() {
+        return fields;
+    }
+    match page_columns(plan, plan.views[&id].query) {
+        Some(read) => {
+            fields.retain(|field| !read.contains(field));
+            fields
+        }
+        None => PlanSet::new(),
+    }
+}
+
+/// The columns of a query that the page reads for anything but the inputs of its
+/// parts, or `None` if it can read each of them. Views of one query share the
+/// rows that the browser keeps. Each match names every variant, so that a new
+/// one needs a decision here.
+fn page_columns(plan: &ExecutablePlan, query: QueryId) -> Option<PlanSet<FieldId>> {
+    let mut read = PlanSet::new();
+    for template in plan.templates.values() {
+        let own = plan.views[&template.view].query == query;
+        if own {
+            read.extend(template.holes.values().map(|hole| hole.field));
         }
         let mut pending = vec![&template.root];
         while let Some(node) = pending.pop() {
@@ -1189,24 +1202,38 @@ fn captures(plan: &ExecutablePlan, id: ViewId) -> PlanSet<FieldId> {
                     pending.extend(children);
                     events
                 }
+                TemplateNode::Guest { events, .. } => events,
                 TemplateNode::Fragment { children } => {
                     pending.extend(children);
                     continue;
                 }
-                TemplateNode::Guest { events, .. } => events,
-                _ => continue,
-            };
-            for event in events.values() {
-                if let EventBindingTarget::VerbRef { reference }
-                | EventBindingTarget::FieldRef { reference } = &event.target
-                {
-                    match reference {
-                        Binding::Column { field } | Binding::FieldRef { row: field, .. } => {
-                            fields.remove(field);
-                        }
-                        Binding::Compute { .. } => return PlanSet::new(),
-                        _ => {}
+                // The browser can put the rows of a list in order again.
+                TemplateNode::List { view, window, .. } => {
+                    if plan.views[view].query == query {
+                        read.extend(window.order.iter().filter_map(|key| match key.column {
+                            OrderColumn::Field { field } => Some(field),
+                            OrderColumn::InputOrder | OrderColumn::RowIdentity => None,
+                        }));
                     }
+                    continue;
+                }
+                // These read the row through holes only.
+                TemplateNode::Text { .. }
+                | TemplateNode::Hole { .. }
+                | TemplateNode::Region { .. }
+                | TemplateNode::MemberView { .. }
+                | TemplateNode::Application { .. } => continue,
+            };
+            if !own {
+                continue;
+            }
+            for event in events.values() {
+                match &event.target {
+                    EventBindingTarget::VerbRef { reference }
+                    | EventBindingTarget::FieldRef { reference } => {
+                        binding_columns(reference, &mut read)?;
+                    }
+                    EventBindingTarget::Handler { .. } | EventBindingTarget::Reviewed { .. } => {}
                 }
                 let lookups = event.lookups.iter().flat_map(|l| l.parameters.values());
                 for argument in event.arguments.values().chain(lookups) {
@@ -1215,10 +1242,11 @@ fn captures(plan: &ExecutablePlan, id: ViewId) -> PlanSet<FieldId> {
                         | EventArgument::GuestRow {
                             collection: field, ..
                         } => {
-                            fields.remove(field);
+                            read.insert(*field);
                         }
                         // A function can read each column of the row.
-                        EventArgument::Compute { .. } => return PlanSet::new(),
+                        EventArgument::Compute { .. } => return None,
+                        // A handle is a reference, and those stay.
                         EventArgument::Handle { .. }
                         | EventArgument::Constant { .. }
                         | EventArgument::Payload { .. } => {}
@@ -1227,7 +1255,32 @@ fn captures(plan: &ExecutablePlan, id: ViewId) -> PlanSet<FieldId> {
             }
         }
     }
-    fields
+    Some(read)
+}
+
+/// Adds the columns that a binding reads, or gives `None` if it can read each.
+fn binding_columns(binding: &Binding, read: &mut PlanSet<FieldId>) -> Option<()> {
+    match binding {
+        Binding::Column { field } | Binding::FieldRef { row: field, .. } => {
+            read.insert(*field);
+        }
+        Binding::Compute { .. } => return None,
+        Binding::Query { captured, .. } => {
+            for binding in captured.values() {
+                binding_columns(binding, read)?;
+            }
+        }
+        Binding::Verb { state, .. } => {
+            for binding in state.values() {
+                binding_columns(binding, read)?;
+            }
+        }
+        Binding::Input { .. }
+        | Binding::Constant { .. }
+        | Binding::Collection { .. }
+        | Binding::Output { .. } => {}
+    }
+    Some(())
 }
 
 /// Validate support separately from the projection. These rows may satisfy
@@ -2528,6 +2581,59 @@ mod tests {
                 ..Default::default()
             },
         )])
+    }
+
+    #[test]
+    fn a_page_reads_the_column_that_orders_its_list() {
+        use crate::browser_fixture as fixture;
+        let mut plan = fixture::fixture();
+        fixture::scan_template(&mut plan, fixture::REL, fixture::ROW);
+        let mut template = plan.templates[&TemplateId(0)].clone();
+        template.holes.clear();
+        let list = |order| TemplateNode::List {
+            view: fixture::VIEW,
+            item: TemplateId(0),
+            key: ElementIdentity::Input { from: NodeId(0) },
+            window: Window {
+                order,
+                anchor: WindowAnchor::Start,
+                direction: Direction::Ascending,
+                offset: None,
+                count: QueryArgument::Constant { id: ConstantId(0) },
+            },
+        };
+        let query = plan.views[&fixture::VIEW].query;
+        for column in [
+            OrderColumn::InputOrder,
+            OrderColumn::Field {
+                field: fixture::KEY,
+            },
+        ] {
+            let ordered = matches!(column, OrderColumn::Field { .. });
+            template.root = list(vec![OrderKey {
+                column,
+                direction: Direction::Ascending,
+            }]);
+            plan.templates = PlanTable::from([(TemplateId(0), template.clone())]);
+            let read = page_columns(&plan, query).unwrap();
+            assert_eq!(read.contains(&fixture::KEY), ordered);
+        }
+    }
+
+    #[test]
+    fn a_page_reads_the_columns_that_a_verb_captures() {
+        let field = FieldId(3);
+        let verb = |binding| Binding::Verb {
+            handler: HandlerId(0),
+            state: [(ParameterId(0), binding)].into_iter().collect(),
+        };
+        let mut read = PlanSet::new();
+        assert!(binding_columns(&verb(Binding::Column { field }), &mut read).is_some());
+        assert!(read.contains(&field));
+        let computed = verb(Binding::Compute {
+            function: FunctionId(0),
+        });
+        assert!(binding_columns(&computed, &mut read).is_none());
     }
 
     #[test]

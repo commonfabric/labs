@@ -86,7 +86,6 @@ impl Windows {
         roster: &mounts::Roster,
     ) -> Option<views::PartAddresses> {
         self.places.names_parts = peer.verified.failed_parts;
-        self.places.drawn_parts = peer.verified.drawn_parts;
         let mut host = DirectoryWindows {
             live,
             peer,

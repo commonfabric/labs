@@ -344,10 +344,20 @@ export function deliveryFragment(
   bytes: Bytes,
   mode: number,
   ordinal: bigint,
+  recovered?: readonly boolean[],
 ): Bytes {
   const { kind, body } = readEnvelope(bytes);
   if (kind < 4 || kind > 7 || body.length < 8) {
     throw new TypeError("Expected a view delivery");
+  }
+  if (recovered) {
+    const writer = new FrameWriter();
+    writer.u8(kind | mode);
+    writer.u32(body.length + 4 + recovered.length);
+    writer.u64(ordinal);
+    writer.list(recovered, (answer) => writer.u8(Number(answer)));
+    writer.bytes(body.subarray(8));
+    return writer.finish();
   }
   const fragment = new Uint8Array(bytes);
   const discard = kind === 4 && baselineMode.get(bytes) === "discard";

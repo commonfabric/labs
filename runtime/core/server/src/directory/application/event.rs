@@ -16,7 +16,7 @@ use crate::{
         routing::{NOBODY, Publication, RuleWriter, press_id},
         views::InstancePlan,
     },
-    exec_core::{ExecSpaceCore, Retry},
+    exec_core::{ExecSpaceCore, Retry, answers::Kept},
     lifecycle::{now, statement},
     plans::verified::{SpacePlans, declared},
     protocol::{
@@ -73,7 +73,7 @@ pub(super) mod calls;
 mod issues;
 mod lent;
 mod publication;
-pub(super) use issues::Settled;
+pub(super) use issues::{CallReads, Settled};
 pub(in crate::directory) use issues::{ISSUE_SCANS, RuleKey, RuleRetry};
 pub(super) use lent::Borrowed;
 pub(in crate::directory) use lent::{Lack, writes as writes_lent};
@@ -574,6 +574,7 @@ impl Live {
                 .any(|scope| *scope != Scope::PerSpace)
             || self.application.supplied.contains(installed.hash)
             || self.application.needs_ingress(self.core.store())?
+            || !self.readers(instance)?.is_empty()
         {
             return Ok((self, vec![], false));
         }
@@ -1471,8 +1472,9 @@ impl Live {
                         });
                     let made = (overlay.commit_decision.clone(), std::mem::take(effects));
                     let admitted = (queued, admitted_at_ms);
-                    let edits =
-                        ui.map(|ui| calls::Edits::new(ui, controls, installed.hash, message));
+                    let edits = ui.map(|ui| {
+                        calls::Edits::new(ui, controls, instance, installed.hash, message)
+                    });
                     let (live, outcome) = self.make_call(
                         peer,
                         message,
@@ -1583,7 +1585,12 @@ impl Live {
                             overlay.0.sender_limits = Some(settings.sender_limits());
                         }
                         let person = (actor, Some(peer));
-                        if causes_rules(&overlay.0, &overlay.1, &overlay.2) {
+                        // A paired edit commits even if the reviewed verb is refused.
+                        // One scan after the batch sees both writes.
+                        if let Some((source, edit)) = &mut paired {
+                            staged_issues =
+                                self.stage_issues(source, person, instance, &installed, edit)?;
+                        } else if causes_rules(&overlay.0, &overlay.1, &overlay.2) {
                             staged_issues = self.stage_issues(
                                 &queued,
                                 person,
@@ -1734,11 +1741,16 @@ impl Live {
                             if let Some(changes) = ui.and_then(|ui| ui.returned.take())
                                 && self.application.receipts.always_shown(&store, message)?
                             {
-                                returned = Some(commonfabric_core_exec::client::SessionResult {
+                                let result = commonfabric_core_exec::client::SessionResult {
                                     event: message.client_event_id.clone(),
                                     plan: installed.hash,
                                     changes,
-                                });
+                                };
+                                let kept = Kept::new(message, instance, result);
+                                if branch.is_none() {
+                                    self.application.keep_answer(peer, message, &kept);
+                                }
+                                returned = Some(kept);
                             }
                             if let Some(engine) = &mut self.engine
                                 && (session_changed
@@ -1817,9 +1829,8 @@ impl Live {
         }
         // The events of rules publish before this outcome, and the browser uses
         // the values only in the frame with the outcome.
-        if let Some((controls, result)) = left {
-            let mut mount = controls.lock().expect("live controls");
-            mount.returned.push(result);
+        if let Some((controls, kept)) = left {
+            self.give_back(peer, &kept, Some(&controls));
         }
         self.application
             .filter_receipt(self.core.store(), peer, message, &mut outcome)?;
@@ -5170,10 +5181,15 @@ impl Execution<'_> {
                     stored.fields.insert(field.0, original);
                     continue;
                 }
+                // An optional field holds what the handler wrote as `Some`.
+                let content = match &*v.value {
+                    Value::Some(content) => content,
+                    _ => v,
+                };
                 if let Value::Reference(commonfabric_core_exec::Reference::Pattern {
                     use_id,
                     bindings,
-                }) = &*v.value
+                }) = &*content.value
                 {
                     let written = run.changes.iter().any(|entry| {
                         matches!(&entry.change, Change::Set(row, f, _) if *row == k && *f == field)
@@ -5826,7 +5842,7 @@ impl Live {
                         &self.application.effects,
                     )
                 };
-                let prepared = prepared.unwrap_or_else(|reason| {
+                let mut prepared = prepared.unwrap_or_else(|reason| {
                     // Nobody is shown this refusal, so the log has it. The
                     // log uses the verb number for an exported handler.
                     let name = match handler.exported_verb {
@@ -5850,6 +5866,14 @@ impl Live {
                         Effects::default(),
                     )
                 });
+                let staged = causes_rules(&prepared.0, &prepared.1, &prepared.2)
+                    && self.stage_issues(
+                        &queued,
+                        (actor, None),
+                        target.instance,
+                        &installed,
+                        &mut prepared.0,
+                    )?;
                 let mut store = self.core.into_store()?;
                 let report = commit(
                     &mut store,
@@ -5882,6 +5906,9 @@ impl Live {
                     None,
                     Publication::Application(target.instance, vec![], DeliveryOrigin::Other, None),
                 )?;
+                if staged {
+                    self = self.drain_issues(None, settings)?.0;
+                }
             }
         }
         Ok(self)
@@ -7078,7 +7105,7 @@ impl super::Worker {
         };
         // A branch accepts no evidence of a review, so a merge has none either.
         let needs_review = settings.requires_review(installed.hash, &installed.plan, handler);
-        let prepared = (!needs_review)
+        let mut prepared = (!needs_review)
             .then_some(())
             .ok_or(ReasonClass::Evidence)
             .and_then(|()| {
@@ -7113,6 +7140,18 @@ impl super::Worker {
                     Effects::default(),
                 )
             });
+        if prepared.0.commit_decision.applied()
+            && causes_rules(&prepared.0, &prepared.1, &prepared.2)
+        {
+            issues::stage_replay(
+                self,
+                store,
+                (peer, event.provenance.is_some()),
+                &queued,
+                instance,
+                &mut prepared.0,
+            )?;
+        }
         let report = commit(
             store,
             &mut self.sequencing,
