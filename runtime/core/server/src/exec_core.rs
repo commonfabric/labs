@@ -1473,6 +1473,9 @@ impl BrowserBindings {
                 applied: true,
                 receipt: Box::new(receipt(request, head.generation, disposition)),
             };
+            if let Some(scan) = request.scan.as_deref() {
+                result.rule_firings.push(scan.clone());
+            }
             return Ok(result);
         }
         let mut home_inputs = homes.bind(

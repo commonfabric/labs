@@ -272,6 +272,49 @@ impl Live {
         self.stage_issue_scan(source, person, instance, plan, overlay)
     }
 
+    /// A text edit runs on the queue that owns the editor's version. It owes
+    /// the same scan as a directory write, under the same session limits.
+    pub(in crate::directory) fn edit_scan(
+        &mut self,
+        peer: &Peer,
+        instance: [u8; 32],
+    ) -> HostResult<Option<u32>> {
+        let Some(installed) = self.instance_plan(peer, instance, None) else {
+            return Ok(None);
+        };
+        self.scan_handler(
+            (peer.session.principal, Some(peer)),
+            instance,
+            &installed.plan,
+        )
+    }
+
+    fn scan_handler(
+        &mut self,
+        (person, peer): Person<'_>,
+        instance: [u8; 32],
+        plan: &ExecutablePlan,
+    ) -> HostResult<Option<u32>> {
+        if !plan
+            .rules
+            .values()
+            .any(|r| matches!(r.principal, RulePrincipal::Writer { .. }))
+            && self.readers(instance)?.is_empty()
+        {
+            return Ok(None);
+        }
+        // The answer to a request that nobody waits for lends no authority.
+        let answer = self.application.response_writer.as_ref();
+        let limited = answer.is_some_and(|writer| peer.is_none() && writer.session.is_some());
+        Ok(Some(
+            if limited || RuleWriter::new(person, peer).session.is_some() {
+                RESTRICTED_SCAN
+            } else {
+                ISSUE_SCAN
+            },
+        ))
+    }
+
     fn stage_issue_scan(
         &mut self,
         source: &QueuedEvent,
@@ -280,22 +323,11 @@ impl Live {
         (plan, hash): (&ExecutablePlan, PlanHash),
         overlay: &mut EventOverlay,
     ) -> HostResult<bool> {
-        if !overlay.commit_decision.applied()
-            || !plan
-                .rules
-                .values()
-                .any(|r| matches!(r.principal, RulePrincipal::Writer { .. }))
-                && self.readers(instance)?.is_empty()
-        {
+        if !overlay.commit_decision.applied() {
             return Ok(false);
         }
-        // The answer to a request that nobody waits for lends no authority.
-        let answer = self.application.response_writer.as_ref();
-        let limited = answer.is_some_and(|writer| peer.is_none() && writer.session.is_some());
-        let handler = if limited || RuleWriter::new(person, peer).session.is_some() {
-            RESTRICTED_SCAN
-        } else {
-            ISSUE_SCAN
+        let Some(handler) = self.scan_handler((person, peer), instance, plan)? else {
+            return Ok(false);
         };
         self.stage_internal((source, person), instance, hash.0, handler, overlay)?;
         Ok(true)

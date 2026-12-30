@@ -231,6 +231,15 @@ impl Live {
 
     /// The instances whose calls may have read `changed`.
     pub(in crate::directory) fn readers(&mut self, changed: [u8; 32]) -> HostResult<Vec<[u8; 32]>> {
+        // A single instance cannot have a reader beside it. A press there
+        // need not load the instance, its plan or its bindings for this scan.
+        if !self
+            .core
+            .rule_instances()
+            .any(|view| *view.instance_id.as_bytes() != changed)
+        {
+            return Ok(Vec::new());
+        }
         let known = &mut self.application.call_reads;
         let mut plans = BTreeMap::new();
         for view in self.core.rule_instances() {

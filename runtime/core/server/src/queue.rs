@@ -2,7 +2,7 @@
 
 mod admission;
 mod worker;
-pub(crate) use worker::{Paused, Running, journal};
+pub(crate) use worker::{Paused, RuleScan, Running, journal};
 
 use std::{
     collections::{HashMap, VecDeque},
@@ -391,7 +391,7 @@ impl Queue {
         message: ClientMessage,
         size: usize,
     ) -> HostResult<()> {
-        self.request_with_mode(session, message, size, ViewMode::Live)
+        self.request_with_mode(session, message, size, ViewMode::Live, None)
     }
 
     pub(crate) fn request_with_mode(
@@ -400,6 +400,7 @@ impl Queue {
         message: ClientMessage,
         size: usize,
         mode: ViewMode,
+        scan: Option<RuleScan<'_>>,
     ) -> HostResult<()> {
         let mut state = self.state.lock().expect("queue lock");
         if state.done
@@ -411,7 +412,7 @@ impl Queue {
         }
         if let ClientMessage::Event(event) = message {
             let id = event.client_event_id.clone();
-            let outcome = self.event(&mut state, &session, event, size)?;
+            let outcome = self.event(&mut state, &session, event, size, scan)?;
             drop(state);
             if let Some(outcome) = outcome {
                 let reconnect = matches!(outcome, Outcome::Busy { .. })
@@ -475,6 +476,7 @@ impl Queue {
         session: &Arc<Session>,
         event: EventMessage,
         wire_size: usize,
+        scan: Option<RuleScan<'_>>,
     ) -> HostResult<Option<Outcome>> {
         if event.client_event_id.starts_with(b"rule\0") && self.pooled {
             return Ok(Some(rejected(ReasonClass::Invalid)));
@@ -551,11 +553,11 @@ impl Queue {
                         .release(&request.entry);
                     return Ok(Some(outcome));
                 }
-                state
-                    .admission
-                    .as_mut()
-                    .expect("active admission")
-                    .last_time = admitted_at_ms;
+                let admission = state.admission.as_mut().expect("active admission");
+                if let Some(scan) = scan {
+                    scan.reserve(&mut admission.events, &mut request)?;
+                }
+                admission.last_time = admitted_at_ms;
                 session.clear_busy(&request.message.client_event_id);
                 state.queued_bytes += size;
                 state.pending.push_back(Pending::Event(Request {
@@ -702,7 +704,9 @@ impl Queue {
             state.queued_bytes -= request.size;
             sessions.push(request.session);
             let admission = state.admission.as_ref().expect("active admission");
-            let last = (admission.ends_batch)(&request.message.message);
+            // A firing must follow every ingress of the batch that records it.
+            let last =
+                request.message.scan.is_some() || (admission.ends_batch)(&request.message.message);
             events.push(*request.message);
             if last {
                 break;

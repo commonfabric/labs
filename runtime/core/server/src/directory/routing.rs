@@ -5305,8 +5305,8 @@ impl Shared {
                         &self.policy,
                         access == Role::Sender,
                     );
-                    // Only the directory writer stages the scans of other instances.
-                    // Refreshes and shared text edits belong to the browser queue.
+                    // Use the directory writer for a press that has readers.
+                    // The browser queue stages its own scan for a text edit.
                     if invocation.is_none()
                         && !crate::exec_core::is_refresh(event)
                         && event.handler != commonfabric_core_abi::collaborative::EDIT
