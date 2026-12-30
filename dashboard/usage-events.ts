@@ -19,13 +19,13 @@ import {
   type HourFinding,
   hourFindings,
   lastLine,
-  refusalHours,
   type Router,
   type RouterUsage,
   type SettingsRead,
 } from "./router-usage.ts";
 import { ROUTER_USAGE_PATH } from "./router-usage-page.ts";
 import { groupDigits } from "./tile-render-values.ts";
+import { refusalFindings } from "./usage-refusals.ts";
 
 /** How much an event matters, the most first. */
 export const EVENT_LEVELS = ["look", "notable", "routine"] as const;
@@ -227,7 +227,8 @@ function settingsEvents(router: Router): UsageEvent[] {
 }
 
 const routerEvents = (router: Router): UsageEvent[] => [
-  ...stretches([...hourFindings(router), ...refusalHours(router)]).map((stretch) => stretchEvent(stretch, router.name)),
+  ...stretches([...hourFindings(router), ...refusalFindings(router)])
+    .map((stretch) => stretchEvent(stretch, router.name)),
   ...settingsEvents(router),
 ];
 

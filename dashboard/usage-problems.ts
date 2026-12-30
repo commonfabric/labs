@@ -20,7 +20,6 @@ import {
   USAGE_BROKEN_PART,
   USAGE_HEAVY_PART,
   USAGE_MANY_CLIENTS,
-  USAGE_MANY_PART,
   USAGE_PERCENT_CLIENTS,
   USAGE_PROJECT_HOURS,
 } from "./config.ts";
@@ -34,18 +33,26 @@ import {
   lastReports,
   lastWritten,
   limitsNow,
-  REFUSALS,
   resourceName,
   type Router,
   type Topic,
   type Totals,
   totals,
-  type Trouble,
   usageKey,
 } from "./router-usage.ts";
 import { compactSpan, groupDigits, STATUS_RANK } from "./tile-render-values.ts";
 import type { Status } from "./types.ts";
 import { clock, dayOf, utc, WHICH_SERVICE } from "./usage-events.ts";
+import {
+  type Group,
+  GROUPS,
+  REFUSAL_KINDS,
+  type RefusalKind,
+  refusalStatus,
+  refusedHours,
+  refusedLast,
+  refuses,
+} from "./usage-refusals.ts";
 import { usageFindings, type UsageRead } from "./usage-page.ts";
 
 /** The counter says its totals with the first call in each ten minutes. */
@@ -94,7 +101,7 @@ const capital = (text: string) => text[0].toUpperCase() + text.slice(1);
 export const hourText = (hour: number): string =>
   `${clock(hour)} to ${clock(hour + HOUR_MS)} UTC`;
 
-const routersOf = ({ routers }: UsageRead): Router[] =>
+export const routersOf = ({ routers }: UsageRead): Router[] =>
   routers?.deployments.flatMap((one) => one.routers) ?? [];
 
 /** The last hour that the routers of `read` reported, all taken together. */
@@ -115,9 +122,9 @@ export const reportedHours = (read: UsageRead): Totals[] =>
 
 /** The first of the reported hours up to `last` that all hold `is`. */
 function sinceHour(
-  hours: readonly Totals[],
+  hours: readonly { hour: number; count: Count }[],
   last: number,
-  is: (hour: Totals) => boolean,
+  is: (hour: { count: Count }) => boolean,
 ): number {
   let first = last;
   for (const one of hours.filter(({ hour }) => hour < last).reverse()) {
@@ -127,62 +134,19 @@ function sinceHour(
   return first;
 }
 
-/** What each kind of refusal is, where it comes from, and what shows more. */
-const TROUBLE_CARDS: Record<
-  Trouble,
-  Pick<Problem, "cause" | "todo" | "link"> & {
-    title: string;
-    units: string[];
-    grep: string;
-  }
-> = {
-  "refusals": {
-    title: "had requests refused, or had to try again",
-    cause:
-      "A space that is moving to another host, a host that is away, or a client past its limit of spaces. The reports do not say which.",
-    todo:
-      "Read the reasons in the journal of a router's host. Many with one reason point to a host or to the directory, not to a client. The lines are fewer than the refusals, because repeats are counted together. Those with not-placed are not among the refusals here.",
-    units: ["memory-router-directory", "memory-router-link"],
-    grep: "memory-router-placement|session-renew-refused",
-    link: {
-      href: `${ROUTER_README}#placement-and-ownership`,
-      text: "what each reason means",
-    },
-  },
-  "route-limit-refusals": {
-    title: "could not open a further stream to a host",
-    cause:
-      "One session, or the host of a space, has as many streams as the router permits.",
-    todo:
-      "See which limit it was. A line names the host, not the client. If it is a host's limit, spaces must move to other hosts, or the limit must rise.",
-    units: ["memory-router-link"],
-    grep: "route-limit",
-    link: { href: `${ROUTER_README}#bounds`, text: "the router's limits" },
-  },
-  "streams-refused-by-host": {
-    title: "had a stream refused by the host of a space",
-    cause:
-      "In most cases the space moved to another host. The router sends the writes again, and asks the client to repeat the rest.",
-    todo:
-      "Nothing, if it ends within the hour. If it goes on, spaces move too often or a host refuses its own spaces. The journal shows only the requests that failed because of it, so it can show nothing.",
-    units: ["memory-router-directory"],
-    grep: "stream-refused|ownership-changed|requeue-limit",
-    link: {
-      href: `${ROUTER_README}#placement-and-ownership`,
-      text: "how spaces are placed",
-    },
-  },
-  "broken-streams": {
-    title: "had a stream to a host that broke",
-    cause:
-      "A host that failed or started again. A client that leaves without closing its connection counts too, so some of these may be no fault.",
-    todo:
-      "See whether a host started again in this hour. If none did, look at the network between the routers and the hosts. The journal shows only the requests that waited for the stream, so it can show nothing.",
-    units: ["memory-router-directory"],
-    grep: "stream-lost|link-lost",
-    link: { href: `${ROUTER_README}#usage-counts`, text: "what is counted" },
-  },
-};
+/** The card for streams that broke for many clients in one hour. */
+const BROKEN = {
+  resource: "broken-streams",
+  scope: "principal",
+  did: "had a stream to a host that broke",
+  meaning:
+    "A host failed or started again. A client that leaves without closing its connection counts too, so some of these may be no fault.",
+  todo:
+    "See whether a host started again in this hour. If none did, look at the network between the routers and the hosts. The journal shows only the requests that waited for the stream, so it can show nothing.",
+  units: ["memory-router-directory"],
+  grep: "stream-lost|link-lost",
+  link: { href: `${ROUTER_README}#usage-counts`, text: "what is counted" },
+} as const;
 
 /**
  * The commands that open a shell on the host of `router`, and that read there
@@ -219,53 +183,100 @@ function besides({ busiestShare, clients }: Totals): string {
   }% of all data. The hours agree. That does not show that it is the cause.`;
 }
 
+/** What to say of a kind of refusal that needs a card. */
+const REFUSED_BY: Record<Group, string> = {
+  ours: "This is a fault of ours, not of the clients.",
+  unknown: "It can be a fault of ours, or a limit that did its work.",
+  limit:
+    "A limit that turns many away at once is probably wrong. The clients are not.",
+};
+
 /**
  * What went wrong for clients in the last hour reported. As with a limit, it
- * counts for two hours after the report.
+ * counts for two hours after the report. A limit that turns few away is no
+ * problem, and has no card.
  */
 function clientProblems(read: UsageRead, now: number): Problem[] {
   const last = lastReported(read, now);
   if (!last || isOld(read, now)) return [];
-  const hours = reportedHours(read);
-  const reports = lastReports(routersOf(read), now);
-  const { hour, troubled } = last;
-  const broken = troubled["broken-streams"];
-  const kinds: Trouble[] = [
-    ...REFUSALS,
-    ...broken.least >= USAGE_MANY_CLIENTS &&
-        broken.least >= USAGE_BROKEN_PART * broken.of
-      ? ["broken-streams" as const]
-      : [],
-  ];
-  return kinds.filter((kind) => troubled[kind].least > 0).map((kind): Problem => {
-    const count = troubled[kind];
-    const card = TROUBLE_CARDS[kind];
-    const first = sinceHour(hours, hour, (one) => one.troubled[kind].least > 0);
-    const many = count.least >= USAGE_MANY_CLIENTS &&
-      count.least >= USAGE_MANY_PART * count.of;
+  const routers = routersOf(read);
+  const reports = lastReports(routers, now);
+  const card = (
+    kind: Pick<
+      RefusalKind,
+      "resource" | "scope" | "did" | "todo" | "units" | "grep" | "link"
+    >,
+    status: Status,
+    count: Count,
+    cause: string,
+    before: readonly { hour: number; count: Count }[],
+  ): Problem => {
+    const { hour } = last;
+    const first = sinceHour(before, hour, (one) => one.count.least > 0);
     const of = ({ report }: typeof reports[number]) =>
-      report.usage.get(usageKey("principal", kind))?.scopes ?? 0;
+      report.usage.get(usageKey(kind.scope, kind.resource))?.scopes ?? 0;
     const [most] = reports.toSorted((a, b) => of(b) - of(a));
     return {
-      status: many ? "bad" : "warn",
-      title: `${capital(atLeast(count, last))} ${card.title}`,
+      status,
+      title: `${capital(atLeast(count, last))} ${kind.did}`,
       clients: count.least,
       who: first === hour
         ? `In the last hour reported, ${hourText(hour)}, and not in the hour before.`
         : `In every hour since ${utc(first)} UTC, up to the last one reported, ${
           hourText(hour)
         }.`,
-      cause: card.cause + besides(last),
-      todo: card.todo,
+      cause: cause + besides(last),
+      todo: kind.todo,
       commands: journal(
         read.routers?.project,
         most.router,
-        card.units,
-        card.grep,
+        kind.units,
+        kind.grep,
         most.report.hour,
       ),
-      link: card.link,
+      link: kind.link,
     };
+  };
+  const refused = clientRefusals(routers).flatMap((kind) => {
+    const count = refusedLast(kind, routers, now)!.count;
+    const status = refusalStatus(kind.group, count);
+    if (status === "good") return [];
+    const cause = `${kind.meaning} ${REFUSED_BY[kind.group]}`;
+    return [card(kind, status, count, cause, refusedHours(kind, routers))];
+  });
+  const broken = last.troubled["broken-streams"];
+  if (
+    broken.least < USAGE_MANY_CLIENTS ||
+    broken.least < USAGE_BROKEN_PART * broken.of
+  ) return refused;
+  const before = reportedHours(read).map(({ hour, troubled }) => ({
+    hour,
+    count: troubled["broken-streams"],
+  }));
+  return [...refused, card(BROKEN, "warn", broken, BROKEN.meaning, before)];
+}
+
+/** The kinds that turn clients away. Those that only report have findings. */
+const clientRefusals = (routers: readonly Router[]): RefusalKind[] =>
+  REFUSAL_KINDS.filter((kind) =>
+    kind.scope === "principal" && refuses(kind, routers)
+  );
+
+/**
+ * At least how many clients the last hour turned away, by what it says. A group
+ * without any is left out.
+ */
+export function refusedBy(
+  read: UsageRead,
+  now: number,
+): { group: Group; count: Count }[] {
+  const routers = routersOf(read);
+  return GROUPS.flatMap((group) => {
+    const kinds = clientRefusals(routers).filter((one) => one.group === group);
+    const [most] = kinds.flatMap((kind) =>
+      refusedLast(kind, routers, now)?.count ?? []
+    ).sort((a, b) => b.least - a.least);
+    return most && most.least > 0 ? [{ group, count: most }] : [];
   });
 }
 
@@ -410,7 +421,8 @@ function findingProblem(finding: Finding, project?: string): Problem {
   const { kind, what, router, hour, topic } = finding;
   const text = JOURNAL[topic];
   return {
-    status: FINDING_STATUS[kind],
+    // A limit that is passed did its work, or only reports.
+    status: kind === "past" ? "warn" : FINDING_STATUS[kind],
     title: router === undefined ? capital(what) : `${capital(what)} (${router})`,
     ...advice(finding),
     commands: text && router !== undefined && hour !== undefined &&
@@ -420,12 +432,22 @@ function findingProblem(finding: Finding, project?: string): Problem {
   };
 }
 
+/** `found` with the last hour alone of what holds in several of a router. */
+export function lastOfEach(found: readonly Finding[]): Finding[] {
+  const last = new Map<string, Finding>();
+  for (const one of found) {
+    const key = JSON.stringify([one.kind, one.router, one.what, one.service]);
+    if ((one.hour ?? 0) >= (last.get(key)?.hour ?? 0)) last.set(key, one);
+  }
+  return [...last.values()];
+}
+
 /** What needs somebody, those that affect the most clients first. */
 export function problems(read: UsageRead, now: number): Problem[] {
   const track = read.ai ? onTrack(read.ai, now) : [];
   // A service that is near its limit and on track to pass it has one card.
   const told = new Set(track.map(({ total }) => total.service));
-  const others = usageFindings(read, now).filter(({ kind, service }) =>
+  const others = lastOfEach(usageFindings(read, now)).filter(({ kind, service }) =>
     kind !== "near" || service === undefined || !told.has(service)
   );
   return [
@@ -472,6 +494,12 @@ export function nearestLimit(read: UsageRead, now: number): Nearest | undefined 
     .sort((a, b) => b.share - a.share)[0];
 }
 
+const BY: Record<Group, string> = {
+  ours: "by a fault of ours",
+  unknown: "for a reason not known here",
+  limit: "by a limit",
+};
+
 /** The page's first sentence, and what it is made from. */
 export function verdict(
   read: UsageRead,
@@ -490,10 +518,23 @@ export function verdict(
       about: "So this page cannot say how clients are served.",
     };
   }
-  const { hour, refused } = last;
-  const requests = refused.least > 0
-    ? `${atLeast(refused, last)} had requests refused`
-    : "no requests were refused";
+  const { hour } = last;
+  const groups = refusedBy(read, now);
+  const requests = groups.length === 0
+    ? "no requests were refused"
+    : groups.length === 1
+    ? `${atLeast(groups[0].count, last)} had requests refused, ${
+      BY[groups[0].group]
+    }`
+    : `requests were refused for at least ${
+      groups.map(({ group, count }, index) =>
+        `${
+          index === 0
+            ? plural(count.least, "client")
+            : groupDigits(count.least)
+        } ${BY[group]}`
+      ).join(", ")
+    }`;
   const day = dayOf(hour) === dayOf(now) ? "" : `${dayOf(hour)}, `;
   const when = `The last hour reported is ${day}${hourText(hour)}.`;
   if (isOld(read, now)) {
@@ -505,10 +546,8 @@ export function verdict(
     };
   }
   const others = found.filter(({ clients }) => clients === undefined).length;
-  const attention = others === 0
+  const attention = others === 0 || groups.length > 0
     ? ""
-    : refused.least > 0
-    ? `, and ${plural(others, "other thing needs", "other things need")} attention`
     : `, but ${plural(others, "thing needs", "things need")} attention`;
   return {
     status: read.routersFailure || read.aiFailure ? unless("unknown") : worst,

@@ -145,6 +145,14 @@ export const USAGE_NEAR = 0.8;
 export const USAGE_MANY_CLIENTS = 3;
 export const USAGE_MANY_PART = 0.1;
 
+// While there are few users, every kind of refusal that occurs needs a look in the
+// history, to see that nobody is refused by mistake. Without this, only a fault
+// of ours that reaches many clients does.
+export const USAGE_EARLY_USERS = true;
+
+// How many hours of refusals are compared with the same number before them.
+export const USAGE_TREND_HOURS = 6;
+
 // The part of one router's clients whose streams break in one hour before the page has a
 // card for it. A client that leaves without closing counts among them.
 export const USAGE_BROKEN_PART = 0.25;

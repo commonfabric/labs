@@ -17,6 +17,7 @@ import {
 } from "./config.ts";
 import type { LivePageContent } from "./live-page.ts";
 import {
+  FINDING_STATUS,
   type Held,
   HOUR_MS,
   lastWritten,
@@ -24,6 +25,7 @@ import {
   type Totals,
 } from "./router-usage.ts";
 import { ROUTER_USAGE_PATH } from "./router-usage-page.ts";
+import { sparkline } from "./lib.ts";
 import { statusDotRules } from "./status-dot.ts";
 import {
   compactSpan,
@@ -35,19 +37,33 @@ import { themedChartSeries } from "./theme.ts";
 import type { Status } from "./types.ts";
 import { usageEvents, utc } from "./usage-events.ts";
 import {
+  connectionsRefuse,
+  GROUP_NAMES,
+  REFUSAL_KINDS,
+  type RefusalKind,
+  refusalStatus,
+  refusedHours,
+  refusedLast,
+  refuses,
+  trend,
+} from "./usage-refusals.ts";
+import {
   LEVELS,
   USAGE_DETAILS_PATH,
+  usageFindings,
   type UsageRead,
 } from "./usage-page.ts";
 import {
   atLeast,
   hourText,
+  lastOfEach,
   lastReported,
   nearestLimit,
   plural,
   type Problem,
   problems,
   reportedHours,
+  routersOf,
   verdict,
 } from "./usage-problems.ts";
 
@@ -141,6 +157,7 @@ const attention = (found: readonly Problem[]) =>
     : `<section><h2>needs attention</h2>${found.map(card).join("")}</section>`;
 
 const SHARE_COLOR = themedChartSeries("#6ea8fe").color;
+const OTHER_COLOR = themedChartSeries("#b18cf0").color;
 const WIDTH = 720;
 const HIGH = 96;
 const LOW = 64;
@@ -180,6 +197,7 @@ function effect(read: UsageRead, now: number): string {
   if (hours.length === 0) return "";
   const most = maxOf([1, ...hours.map(({ clientsLeast }) => clientsLeast)]);
   const step = WIDTH / ROUTER_USAGE_HOURS;
+  const third = (step - 2) / 3;
   const rect = (
     kind: string,
     x: number,
@@ -198,19 +216,26 @@ function effect(read: UsageRead, now: number): string {
     const x = (one.hour - start) / HOUR_MS * step;
     const tall = (count: number) => (HIGH - 6) * count / most;
     const broken = one.troubled["broken-streams"].least;
+    const ours = one.troubled["streams-refused-by-host"].least;
+    const others = Math.max(
+      one.troubled["refusals"].least,
+      one.troubled["route-limit-refusals"].least,
+    );
     const share = one.busiestShare;
     const text = [
       `${utc(one.hour)} UTC`,
       `clients: ${leastOf(one)}`,
-      `had requests refused: at least ${groupDigits(one.refused.least)}`,
+      `refused by a fault of ours: at least ${groupDigits(ours)}`,
+      `refused by a limit, or not known why: at least ${groupDigits(others)}`,
       `with a stream that broke: at least ${groupDigits(broken)}`,
       share === undefined
         ? "nothing was sent"
         : `the busiest client received ${percent(share)} of all data`,
     ].join("\n");
     return rect("all", x + 1, step - 2, HIGH, tall(one.clientsLeast)) +
-      rect("refused", x + 1, (step - 2) / 2, HIGH, tall(one.refused.least)) +
-      rect("broken", x + step / 2, (step - 2) / 2, HIGH, tall(broken)) +
+      rect("ours", x + 1, third, HIGH, tall(ours)) +
+      rect("refused", x + 1 + third, third, HIGH, tall(others)) +
+      rect("broken", x + 1 + 2 * third, third, HIGH, tall(broken)) +
       rect(
         one.refused.least > 0 ? "share also" : "share",
         x + 1,
@@ -225,7 +250,8 @@ function effect(read: UsageRead, now: number): string {
   const half = HIGH + GAP + LOW * (1 - USAGE_HEAVY_PART);
   const legend = [
     ["all", "clients"],
-    ["refused", "had requests refused"],
+    ["ours", "refused by a fault of ours"],
+    ["refused", "refused by a limit, or not known why"],
     ["broken", "had a stream that broke, or left without closing"],
     ["share", "the busiest client's part of all data sent"],
   ].map(([kind, text]) => `<span><i class="${kind}"></i>${text}</span>`);
@@ -243,6 +269,107 @@ function effect(read: UsageRead, now: number): string {
     legend.join("")
   }</div></figure>
     <p class="note">A client is a key. A person can have several, and a client of two routers counts at each, so each number is the highest of one router: at least so many. A gap is an hour that no router reported, as when nobody used it. The reports do not say whether the busiest client is among those in trouble.</p></section>`;
+}
+
+/** One kind of refusal: what it means, how many met it, and how to judge it. */
+function kindRow(kind: RefusalKind, read: UsageRead, now: number): string {
+  const routers = routersOf(read);
+  const hours = refusedHours(kind, routers);
+  const { count, most } = refusedLast(kind, routers, now)!;
+  const acts = refuses(kind, routers);
+  const [one, several] = kind.scope === "address"
+    ? ["address", "addresses"]
+    : kind.resource === "connections-past-limit"
+    ? ["key", "keys"]
+    : ["client", "clients"];
+  const number = count.least === 0
+    ? "none"
+    : `at least ${plural(count.least, one, several)}`;
+  const status = acts ? refusalStatus(kind.group, count) : "good";
+  const line = sparkline(
+    hours.map((hour) => hour.count.least),
+    SHARE_COLOR,
+    undefined,
+    true,
+  );
+  const occurred = hours.filter((hour) => hour.count.least > 0).length;
+  return `<tr><td>${dot(status)}<b>${escapeHtml(kind.name)}</b><small>${
+    acts ? GROUP_NAMES[kind.group] : "only reports: would have been refused"
+  }</small></td><td><b>${number}</b><small>${
+    most > 0 ? `up to ${groupDigits(most)} by one ${one}` : ""
+  }</small></td><td class="trend">${line}<small>${trend(hours)}; in ${
+    plural(occurred, "hour")
+  } of ${hours.length}</small></td><td>${escapeHtml(kind.meaning)}<small><i>Right when:</i> ${
+    escapeHtml(kind.right)
+  }</small><small><i>Wrong when:</i> ${escapeHtml(kind.wrong)}</small><small><i>Look into it:</i> ${
+    escapeHtml(kind.todo)
+  } <a href="${escapeHtml(kind.link.href)}">${
+    escapeHtml(kind.link.text)
+  }</a></small></td></tr>`;
+}
+
+/** Every kind of refusal that occurred, and the names of the others. */
+function refusals(read: UsageRead, now: number): string {
+  const routers = routersOf(read);
+  if (!lastReported(read, now)) return "";
+  const occurred = (kind: RefusalKind) =>
+    refusedHours(kind, routers).some(({ count }) => count.least > 0);
+  const seen = REFUSAL_KINDS.filter(occurred);
+  const others = REFUSAL_KINDS.filter((kind) => !occurred(kind))
+    .map(({ name }) => name.toLowerCase());
+  const table = seen.length === 0
+    ? ""
+    : `<div class="wide"><table class="kinds"><thead><tr><th>kind</th><th>last hour reported</th><th>${ROUTER_USAGE_HOURS} hours</th><th>what it means</th></tr></thead><tbody>${
+      seen.map((kind) => kindRow(kind, read, now)).join("")
+    }</tbody></table></div>`;
+  const none = others.length === 0
+    ? ""
+    : `<p class="note">Not in ${ROUTER_USAGE_HOURS} hours: ${
+      escapeHtml(others.join("; "))
+    }.</p>`;
+  return `<section><h2>refusals by kind</h2><p class="said">Limits refuse requests in normal use, so a refusal is no fault by itself. The routers report the kind, and not yet the reason.</p>${table}${none}<p class="note">The reports do not count the clients that a block turned away.</p></section>`;
+}
+
+/** What loads the system without being stopped by a limit. */
+function heavyUse(read: UsageRead, now: number): string {
+  const last = lastReported(read, now);
+  if (!last || !read.routers) return "";
+  const share = last.busiestShare;
+  const near = lastOfEach(usageFindings({ routers: read.routers }, now))
+    .filter(({ topic, kind }) =>
+      (topic === "limit" || topic === "connections") &&
+      (kind === "past" || kind === "near")
+    );
+  const rows: [Status, string][] = [
+    [
+      (share ?? 0) >= USAGE_HEAVY_PART && last.clients > 1 ? "warn" : "good",
+      share === undefined
+        ? "No data was sent in the last hour reported."
+        : `The busiest client received ${
+          percent(share)
+        } or more of all data in the last hour reported.`,
+    ],
+    ...near.map(({ kind, topic, what, router }): [Status, string] => [
+      FINDING_STATUS[kind] === "bad" ? "warn" : FINDING_STATUS[kind],
+      `${what[0].toUpperCase()}${what.slice(1)} at ${router}. ${
+        topic === "connections" && connectionsRefuse(routersOf(read))
+          ? "This limit refuses."
+          : "This limit only reports."
+      }`,
+    ]),
+    ...(near.length === 0
+      ? [["good", "No client was near a limit in the last two hours."] as [
+        Status,
+        string,
+      ]]
+      : []),
+    ["unknown", "Whether others became slower is not measured yet."],
+  ];
+  return `<section><h2>heavy use that nothing stops</h2><ul>${
+    rows.map(([status, text]) =>
+      `<li>${dot(status)}<span>${escapeHtml(text)}</span></li>`
+    ).join("")
+  }</ul></section>`;
 }
 
 /** How many clients the routers of one deployment block, and until when. */
@@ -400,7 +527,8 @@ const STYLES = `
   line{stroke:var(--border-strong);vector-effect:non-scaling-stroke}line.half{stroke-dasharray:4 4}
   .scale,.axis{display:flex;justify-content:space-between;font-size:11px;color:var(--text-faint);margin:4px 0}
   .all{fill:var(--border-strong);background:var(--border-strong)}
-  .refused{fill:var(--status-bad);background:var(--status-bad)}
+  .ours{fill:var(--status-bad);background:var(--status-bad)}
+  .refused{fill:${OTHER_COLOR};background:${OTHER_COLOR}}
   .broken{fill:var(--status-warn);background:var(--status-warn)}
   .share{fill:${SHARE_COLOR};background:${SHARE_COLOR};opacity:.55}.also{opacity:1}
   .over{fill:transparent}.over:hover{fill:var(--divider);fill-opacity:.5}
@@ -411,6 +539,14 @@ const STYLES = `
   td{padding:7px 16px 7px 0;border-bottom:1px solid var(--divider);vertical-align:baseline}
   .part,.when{white-space:nowrap}.part .dot{margin-right:8px}
   .when{color:var(--text-muted);font-variant-numeric:tabular-nums}
+  .wide{overflow-x:auto}
+  th{font-size:11px;font-weight:600;color:var(--text-faint);text-align:left;padding:0 16px 6px 0}
+  .kinds td{vertical-align:top;line-height:1.45}.kinds td:first-child{width:21%;padding-left:19px;position:relative}
+  .kinds td:first-child .dot{position:absolute;left:0;top:11px}
+  .kinds td:nth-child(2){width:15%}.kinds small{display:block;color:var(--text-muted);font-size:12px;margin-top:2px}
+  .kinds small i{font-style:normal;color:var(--text)}.kinds b{font-weight:600}.kinds a{color:var(--accent);text-decoration:none}
+  .trend{width:17%}.trend svg{display:block;width:100%;height:26px}
+  ul{list-style:none;margin:0;padding:0;font-size:14px}li{display:flex;align-items:baseline;gap:9px;padding:4px 0}
   .more{font-size:13px;margin:8px 0 0}
   nav{display:flex;flex-wrap:wrap;gap:10px}
   nav a{font-size:13px;border:1px solid var(--border);border-radius:8px;padding:8px 14px;background:var(--surface)}
@@ -425,7 +561,8 @@ export function usagePage(read: UsageRead, now: number): LivePageContent {
     styles: STYLES,
     head: last ? `last hour reported: ${hourText(last.hour)}` : "",
     status: verdict(read, found, now).status,
-    body: top(read, found, now) + attention(found) + effect(read, now) +
+    body: top(read, found, now) + attention(found) + refusals(read, now) +
+      heavyUse(read, now) + effect(read, now) +
       parts(read, now) + lately(read) + DETAILS,
   };
 }

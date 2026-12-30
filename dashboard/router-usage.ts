@@ -22,7 +22,6 @@ import { maxOf, minOf } from "@commonfabric/collections/math";
 import {
   ROUTER_USAGE_HOURS,
   USAGE_HISTORY_DAYS,
-  USAGE_MANY_CLIENTS,
   USAGE_NEAR,
 } from "./config.ts";
 import { isTableName, tableRows } from "./gcp.ts";
@@ -200,7 +199,7 @@ const field = (name: string, value: string) =>
  * limit. So is one on a settings file that the router did not take.
  */
 const QUIET = `REGEXP_CONTAINS(textPayload, 'memory-router-usage-hour') ` +
-  `AND NOT REGEXP_CONTAINS(textPayload, 'connections-past-limit|refus') ` +
+  `AND NOT REGEXP_CONTAINS(textPayload, 'connections-past-limit|refus|rate-limited') ` +
   String.raw`AND NOT REGEXP_CONTAINS(textPayload, r'\bsettings\\?":\\?"[^a]') ` +
   `AND CAST(${field("covered_secs", "[0-9]+")} AS INT64) >= ${WHOLE_HOUR_SECS} ` +
   `AND ${field("past_ceiling", "[0-9]+")} = '0' ` +
@@ -819,26 +818,6 @@ export function hourFindings({ hours, ceilingsPassed }: Router): HourFinding[] {
   }
   return [...found.values()].sort((a, b) => a.hour - b.hour);
 }
-
-/** The hours in which `router` refused requests of clients, oldest first. */
-export const refusalHours = ({ hours }: Router): HourFinding[] =>
-  hours.flatMap(({ hour, written, usage }) => {
-    const clients = maxOf(REFUSALS.map((resource) =>
-      usage.get(usageKey("principal", resource))?.scopes ?? 0
-    ));
-    if (clients === 0) return [];
-    const number = `at least ${clients} ${clients === 1 ? "client" : "clients"}`;
-    return [{
-      kind: clients < USAGE_MANY_CLIENTS ? "near" : "past",
-      topic: "limit",
-      what: `${number} had requests refused`,
-      hour,
-      written,
-      about: "refusals",
-      always: "clients had requests refused",
-      number,
-    }];
-  });
 
 /** When `router` last wrote a line. */
 export const lastLine = (
