@@ -30,7 +30,12 @@ import {
 } from "./history-scrubber.ts";
 import { acceptRowOffer, joinRowSpace, leaveRowSpace } from "./leave.ts";
 import { type RowLocation, rowLocation } from "./location.ts";
-import { committed, membersPanel } from "./members.ts";
+import {
+  committed,
+  creationError,
+  installed,
+  membersPanel,
+} from "./members.ts";
 import {
   type Connect,
   directoryFor,
@@ -87,10 +92,7 @@ function inspect(
           "update",
           description.planHash,
         );
-        if (
-          saved.result.kind !== "accepted" ||
-          saved.result.outcome.kind !== "committed"
-        ) throw new Error("Upgrade refused");
+        installed(saved.result);
         location.reload();
       });
     }
@@ -528,9 +530,8 @@ async function drawPanels(
       requestId: creator.nextRequest(),
       genesis,
     });
-    if (reply.kind !== "created" || reply.result.kind !== "created") {
-      throw new Error("Creation refused");
-    }
+    if (reply.kind !== "created") throw new Error("Unexpected creation reply");
+    if (reply.result.kind !== "created") throw creationError(reply.result.kind);
     const space = didFromDigest(Uint8Array.fromHex(genesis.space));
     const href = url(root(space));
     list.before(link("Open new space", href));

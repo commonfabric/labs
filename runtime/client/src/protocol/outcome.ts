@@ -103,8 +103,16 @@ type Stated = {
   };
 }[keyof typeof cases];
 
+/** What this client writes in place of a tag that it could not read. */
+const unknownTag = 255;
+
 /** Static identifier for a rejection or refusal. */
-export type ReasonClass = typeof classes[number];
+export type ReasonClass = typeof classes[number] | "unknown";
+
+/** Reads a reason from a merge verdict, which carries only its class. */
+export function mergeReason(code: number): Reason {
+  return { class: classes[code] ?? "unavailable" };
+}
 
 /** A bound that was reached and its value. */
 export interface Bound {
@@ -132,7 +140,7 @@ export type Reason =
   | { readonly class: "budget"; readonly detail?: Bound }
   | Stated
   | {
-    readonly class: "not-found" | "unavailable" | "stale-render";
+    readonly class: "not-found" | "unavailable" | "stale-render" | "unknown";
     readonly detail?: never;
   };
 
@@ -334,11 +342,21 @@ export type Outcome = Disposition & {
   readonly requestId?: number;
 };
 
-/** Admission responses can be retried without consuming the event ID. */
-export type Response = Outcome | {
-  readonly kind: "busy";
-  readonly retryAfterMs: number;
-} | { readonly kind: "rejected"; readonly reason: Reason };
+/**
+ * Admission responses can be retried without consuming the event ID. An
+ * `unknown` response has a kind that this client does not know, so the event
+ * may have taken effect (CONN-28).
+ */
+export type Response =
+  | Outcome
+  | {
+    readonly kind: "busy";
+    readonly retryAfterMs: number;
+  }
+  | { readonly kind: "rejected"; readonly reason: Reason }
+  | {
+    readonly kind: "unknown";
+  };
 
 /** Requires a canonical 32-byte identifier. */
 function fixed(w: FrameWriter, id: string): void {
@@ -473,7 +491,7 @@ export function writeValue(w: FrameWriter, v: ResultValue, depth = 0): void {
   }
 }
 
-/** Skips a future class's entire detail before returning a generic refusal. */
+/** Skips the entire detail of a class that this client does not know. */
 export function readReason(
   r: FrameReader,
 ): { reason: Reason; present: boolean } {
@@ -481,7 +499,7 @@ export function readReason(
   const code = classes[tag];
   const bytes = r.blob();
   if (code === undefined) {
-    return { reason: { class: "unavailable" }, present: !!bytes.length };
+    return { reason: { class: "unknown" }, present: !!bytes.length };
   }
   if (!bytes.length) return { reason: { class: code }, present: false };
   const d = new FrameReader(bytes, "payload");
@@ -543,7 +561,9 @@ function writeReason(
   w: FrameWriter,
   reason: Reason,
 ): void {
-  w.u8(classes.indexOf(reason.class));
+  w.u8(
+    reason.class === "unknown" ? unknownTag : classes.indexOf(reason.class),
+  );
   const d = new FrameWriter("payload");
   if (
     reason.class === "role" || reason.class === "session" ||
@@ -591,7 +611,8 @@ function writeReason(
 export function readResponse(frame: FrameReader): Response {
   const r = new FrameReader(frame.blob(), "payload");
   const tag = r.u8();
-  let reply: Response;
+  if (tag > 6) return { kind: "unknown" };
+  let reply: Exclude<Response, { kind: "unknown" }>;
   let pendingDetail = false;
   if (tag === 3) reply = { kind: "busy", retryAfterMs: r.u32() };
   else if (tag === 6) {
@@ -680,6 +701,10 @@ export function writeResponse(
   reply: Response,
 ): void {
   const w = new FrameWriter("payload");
+  if (reply.kind === "unknown") {
+    w.u8(unknownTag);
+    return frame.blob(w.finish());
+  }
   w.u8(
     [
       "committed",

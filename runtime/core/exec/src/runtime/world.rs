@@ -343,6 +343,25 @@ fn datum_bytes(value: &Datum) -> usize {
 }
 
 impl World {
+    /// Finds a row that a reference names. It can be one that another instance
+    /// gave this reader.
+    pub(crate) fn referenced(&self, session: &crate::cfc::Session, key: &RowKey) -> Option<&Row> {
+        self.lookup_reference(session, key).ok().flatten()
+    }
+
+    /// Only the reader of a pending reference may learn that it is syncing.
+    /// A refused reference looks like an absent row.
+    pub(crate) fn lookup_reference(
+        &self,
+        session: &crate::cfc::Session,
+        key: &RowKey,
+    ) -> Result<Option<&Row>, &TimedLabel> {
+        let Some(read) = self.references.get(key) else {
+            return Ok(self.rows.get(key));
+        };
+        read.lookup(session)
+    }
+
     /// Returns whether a display may show the existence and all contents of each row.
     pub fn visible(&self, display: &Clearance, labels: &mut LabelDictionary) -> bool {
         self.rows.values().all(|row| {
@@ -352,6 +371,15 @@ impl World {
                     .values()
                     .all(|field| crate::cfc::readable(field, display, labels) == Ok(true))
         })
+    }
+
+    /// Whether the reader does not get some member of another instance.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn lacks_member(&self) -> bool {
+        let mut members = self.member_unavailable.values();
+        let mut queries = self.member_queries.values().flat_map(PlanTable::values);
+        members.any(|status| !matches!(*status.value, crate::Value::Bool(false)))
+            || queries.any(Result::is_err)
     }
 }
 
@@ -424,6 +452,9 @@ impl ListingOmission {
 /// A read-only projection scoped to one reader and one invocation snapshot.
 #[derive(Clone)]
 pub struct ReferenceRead {
+    /// The handle that supplied a projected row. Its membership snapshot
+    /// can arrive after the fields of the row.
+    pub(crate) provider: Option<Id>,
     pub(crate) members: Option<super::MemberSnapshot>,
     pub(crate) role: Option<commonfabric_core_store::schema::Role>,
     reader: Text,
@@ -435,6 +466,7 @@ impl ReferenceRead {
         Self {
             reader,
             outcome,
+            provider: None,
             role: None,
             members: None,
         }
@@ -452,13 +484,20 @@ impl ReferenceRead {
 
     /// A result cannot be reused by a different reader.
     pub fn get(&self, session: &crate::cfc::Session) -> Result<&Row, UnavailableReason> {
+        self.lookup(session)
+            .map_err(|_| UnavailableReason::Syncing)?
+            .ok_or(UnavailableReason::Refused)
+    }
+
+    fn lookup(&self, session: &crate::cfc::Session) -> Result<Option<&Row>, &TimedLabel> {
         if !session.is_reader(&self.reader) {
-            return Err(UnavailableReason::Refused);
+            return Ok(None);
         }
-        self.outcome.as_ref().map_err(|fault| match fault.reason {
-            crate::availability::Reason::Syncing => UnavailableReason::Syncing,
-            _ => UnavailableReason::Refused,
-        })
+        match &self.outcome {
+            Ok(row) => Ok(Some(row)),
+            Err(fault) if fault.reason == crate::availability::Reason::Syncing => Err(&fault.label),
+            Err(_) => Ok(None),
+        }
     }
 }
 
@@ -520,10 +559,11 @@ pub struct World {
     /// Labeled absence or refusal decisions, independent of the withheld
     /// payload. A member is readable at `false` and refused at `true`. The
     /// reason `Syncing` marks one whose source is still loading or cannot be
-    /// reached.
+    /// reached, and `Error` one that the source failed to supply.
     pub member_unavailable: PlanTable<(Id, InterfaceId, Option<ExportFieldId>), Datum>,
     /// Reader-scoped targets for parameterized queries. The client receives
-    /// the projected result, never a provider's private execution frame.
+    /// the projected result, never a provider's private execution frame. A query
+    /// that the provider does not have gives the reason instead.
     #[cfg(not(target_arch = "wasm32"))]
     pub member_queries: PlanTable<(Id, InterfaceId), crate::eval::member::QuerySources>,
     /// Bind a list input to the same projected value as a direct field read.

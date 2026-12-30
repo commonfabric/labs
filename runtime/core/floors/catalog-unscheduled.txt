@@ -152,3 +152,8 @@ T-STORE-36
 # harness/loop/tests/turn.rs, harness/records/tests/schemas.rs,
 # harness/skills/src/lib.rs and harness/cf-harness/tests/fabric.rs.
 T-TOOL-18
+
+# Connection and compatibility: connecting again, and answers the client does
+# not know (CONN-27, CONN-28).
+T-CONN-18
+T-CONN-19

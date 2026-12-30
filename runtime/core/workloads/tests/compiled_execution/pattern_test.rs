@@ -143,10 +143,11 @@ export const roles=test("roles",t=>{
   const s=Tasting({title:"poll"});
   return [
     t.stranger("outside").sends(s.suggest,{flavor:"pear"}).refused("not-found"),
-    reader.sends(s.vote,{flavor:"pear"}).refused("role"),
+    reader.sends(s.vote,{flavor:"pear"}).refused("handler"),
     sender.sends(s.vote,{flavor:"fig"}).refused("not-found"),
     sender.sends(s.suggest,{flavor:"fig"}),
-    reader.sees(s.tally,including([{name:"fig"}])),
+    reader.sends(s.vote,{flavor:"fig"}).refused("role"),
+    reader.sees(s.tally,including([{name:"fig",votes:0}])),
     ada.sees(s.flavors,["fig"])
   ];
 });
@@ -616,6 +617,53 @@ export const check=test("digest",t=>{
  a.sees(p.answer,""),wait(1),a.sees(p.answer,"A"),a.sees(p.answer,"A"),
  a.sends(p.edit,{value:"two"}),a.sees(p.answer,""),wait(1),a.sees(p.answer,"B"),
  a.sends(p.edit,{value:"one"}),a.sees(p.answer,"A"),wait(60000),a.sees(p.answer,""),wait(1),a.sees(p.answer,"C")];
+});"#,
+        1,
+        None,
+    );
+    assert_eq!(report.kind, ResultKind::Passed, "{report}");
+}
+
+#[test]
+fn a_changed_key_asks_the_model_again() {
+    let report = run(
+        r#"import {pattern,generateObject,handler,type PatternState} from "@commonfabric/pattern-language";
+type State={prompt:string;attempt:number};
+const edit=handler<{value:string},State>(({value},s)=>{s.prompt=value;});
+const retry=handler<{value:number},State>(({value},s)=>{s.attempt=value;});
+export default pattern((s:PatternState<State>)=>{
+ const a=generateObject<{topic:string}>({prompt:s.prompt,context:{all:true},key:s.attempt});
+ return {answer:a.result?.topic ?? "",edit:edit(s),retry:retry(s)};
+});"#,
+        r#"import {test,mock,wait} from "@commonfabric/pattern-language/test";
+import P from "./main.tsx";
+export const check=test("key",t=>{
+ const a=t.owner("ada");
+ const p=P({prompt:"one",attempt:1});
+ return [mock("model",{ok:'{"topic":"A"}'}),mock("model",{ok:'{"topic":"B"}'}),mock("model",{ok:'{"topic":"C"}'}),
+ a.sees(p.answer,""),wait(1),a.sees(p.answer,"A"),a.sees(p.answer,"A"),
+ a.sends(p.retry,{value:2}),a.sees(p.answer,""),wait(1),a.sees(p.answer,"B"),
+ a.sends(p.retry,{value:1}),a.sees(p.answer,"A"),
+ a.sends(p.edit,{value:"two"}),a.sees(p.answer,""),wait(1),a.sees(p.answer,"C")];
+});"#,
+        1,
+        None,
+    );
+    assert_eq!(report.kind, ResultKind::Passed, "{report}");
+    let report = run(
+        r#"import {pattern,generateText,type PatternState,type Confidential,type CurrentPrincipal} from "@commonfabric/pattern-language";
+type Private<T>=Confidential<T,readonly [{type:"https://commonfabric.org/cfc/atom/User";subject:CurrentPrincipal}]>;
+type State={secret:Private<string>};
+export default pattern((s:PatternState<State>):{answer:Private<string>}=>{
+    const a=generateText({prompt:"run",key:s.secret});
+    return {answer:a.result ?? ""};
+});"#,
+        r#"import {test,mock,wait} from "@commonfabric/pattern-language/test";
+import P from "./main.tsx";
+export const check=test("private key",t=>{
+ const a=t.owner("ada");
+ const p=P({secret:"private"});
+ return [mock("model",{ok:"answered"}),a.sees(p.answer,""),wait(1),a.sees(p.answer,"answered")];
 });"#,
         1,
         None,

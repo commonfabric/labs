@@ -93,6 +93,11 @@ pub struct Element {
     pub text: String,
     pub attributes: BTreeMap<String, String>,
     pub value: String,
+
+    /// The row that a `cf-drag-source` holds.
+    #[serde(default)]
+    pub cell: Value,
+
     events: Vec<String>,
 }
 
@@ -706,6 +711,19 @@ impl Harness {
                 .unwrap();
         }
         providers
+    }
+
+    /// Opens each page again as a page that does not learn how its lists change.
+    #[allow(dead_code)]
+    pub async fn reopen_older(&mut self) {
+        for viewer in &mut self.viewers {
+            let url = format!("ws://{}/ws", self.addr);
+            let base = vec!["base".into()];
+            let opened = open_with_features(url, viewer.signer, browser(), None, base).await;
+            let (socket, first) =
+                view_in(opened, self.addr, SPACE, self.hash, false, self.root).await;
+            *viewer = Viewer::start(socket, first, viewer.signer);
+        }
     }
 
     /// Saves an edit of the pattern, and opens each page again with its plan.

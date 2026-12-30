@@ -199,11 +199,50 @@ fn an_update_from_a_plan_that_the_server_refuses_is_not_passed_over() {
     assert!(result.starts_with("refused: [unavailable] "), "{result}");
 }
 
+/// The installed version creates notices for new requests. Its lock has
+/// neither of the sites that save a piece and offer it to another pattern.
+fn home_with_notices() -> BTreeMap<String, String> {
+    let mut modules = HOME_ROOT.request.modules.clone();
+    for (file, from, to) in [
+        ("main.tsx", "    shareablePiece: selected?.item,\n", ""),
+        (
+            "saved-pieces.ts",
+            "    state.savedPieces.push({ item });\n",
+            "",
+        ),
+    ] {
+        let source = modules.get_mut(file).unwrap();
+        assert_eq!(source.matches(from).count(), 1, "{from}");
+        *source = source.replace(from, to);
+    }
+    let model = modules.get_mut("model.ts").unwrap();
+    let start = model.find("  if (notice !== undefined)").unwrap();
+    let end = model.find("  const run = state.runs.find").unwrap();
+    model.replace_range(
+        start..end,
+        r#"  if (status === "removed" || status === "completed" || status === "canceled") {
+    if (notice !== undefined) state.agentNotices.remove(notice);
+  } else if (notice === undefined) {
+    state.agentNotices.push({ requestId, space, queue });
+  }
+"#,
+    );
+    modules
+}
+
+/// A rollback has only the lock decisions of the server that opens the space.
+#[test]
+fn a_home_with_notices_can_be_published_again_after_the_update() {
+    let earlier = version(&HOME_ROOT, home_with_notices());
+    assert_eq!(update(&earlier, &HOME_ROOT), "updated");
+    assert_eq!(update(&HOME_ROOT, &earlier), "updated");
+}
+
 /// A release rewrites the stored rows of a list whose rows have a new field.
 /// Nearly every list in Home names the current principal as its reader.
 #[test]
 fn a_home_in_use_takes_an_update_that_rewrites_its_private_rows() {
-    let mut modules = HOME_ROOT.request.modules.clone();
+    let mut modules = home_with_notices();
     for (file, from, to) in [
         ("model.ts", "  queue: Default<string, \"\">;\n}", "}"),
         (
@@ -219,10 +258,13 @@ fn a_home_in_use_takes_an_update_that_rewrites_its_private_rows() {
         *source = source.replace(from, to);
     }
     let earlier = version(&HOME_ROOT, modules);
+    assert_eq!(update(&earlier, &HOME_ROOT), "updated");
     let (result, rows) = follow(&earlier, &HOME_ROOT);
     assert_eq!(result, "updated");
     let runs = earlier.compiled.updated_lock.relations.active["entry#Home.runs"];
     assert!(rows.contains_key(&runs), "{rows:?}");
+    let notices = earlier.compiled.updated_lock.relations.active["entry#Home.agentNotices"];
+    assert!(rows.contains_key(&notices), "{rows:?}");
 }
 
 #[test]

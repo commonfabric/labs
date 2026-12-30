@@ -642,12 +642,12 @@ fn the_log_names_what_a_person_does_not_see() {
     provider.received_nothing_else();
 }
 
-/// Nobody could take the request of an `agent` call, so it does not wait.
+/// The built-in harness queues a request even when no worker is connected.
 #[test]
-fn an_agent_call_fails_at_once() {
+fn an_agent_request_waits_for_a_worker_until_the_requester_cancels() {
     let provider = Provider::start();
     let host = Host::start(&provider, json!({}));
-    let (_, instance) = host.install(1, &host.file(AGENT));
+    let (space, instance) = host.install(1, &host.file(AGENT));
     let summary = host.page(1, &format!("{instance}/summary"));
     summary.shows("waiting");
     host.done(
@@ -658,8 +658,18 @@ fn an_agent_call_fails_at_once() {
             r#"{"text":"A long text"}"#,
         ],
     );
-    summary.shows("unsupported");
+    host.page(1, &format!("{space}/~space/requests"))
+        .shows("waiting");
+    let list = host.cf(1, &["agent", "ls", "--queue", &space]);
+    let requests = list["requests"].as_array().unwrap();
+    assert_eq!(requests.len(), 1, "{list}");
+    let request = &requests[0];
+    assert_eq!(request["status"], "pending");
+    let id = request["id"].as_str().unwrap();
+    let canceled = host.done(1, &["agent", "cancel", id, "--queue", &space]);
+    assert_eq!(canceled["request"]["status"], "canceled");
+    summary.shows("The agent request was canceled.");
     host.page(1, &format!("{instance}/text"))
         .shows("A long text");
-    host.logs("to the service \"harness\": no server can run an agent for a pattern yet");
+    provider.received_nothing_else();
 }

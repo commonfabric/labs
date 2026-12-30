@@ -2761,7 +2761,7 @@ export const access = test("optional field access", t => {
 }
 
 #[test]
-fn direct_exports_refuse_unresolved_absent_fields_on_shared_rows() {
+fn direct_exports_resolve_absent_scoped_fields_on_shared_rows() {
     for scope in ["PerUser", "PerSession"] {
         let dir = scenario(
             &r#"import { pattern, PatternState, SCOPE } from "@commonfabric/pattern-language";
@@ -2770,23 +2770,20 @@ export default pattern((s: PatternState<State>) => ({ items: s.items, count: s.i
                 .replace("SCOPE", scope),
             r#"import { test } from "@commonfabric/pattern-language/test";
 import List from "./main.tsx";
-export const access = test("unresolved notes", t => {
+export const access = test("absent notes", t => {
   const ada = t.owner("Ada");
+  const ben = t.reader("Ben");
   const app = List({ items: [{ title: "shared" }] });
   return [
     ada.sees(app.count, 1),
     ada.sees(app.items, [{ title: "shared" }]),
+    ben.sees(app.items, [{ title: "shared" }]),
   ];
 });"#,
         );
         let report: Value =
-            serde_json::from_str(&run(dir.path(), &["--json", "main.test.ts"], 1)).unwrap();
-        let failure = &report["tests"][0]["failure"];
-        assert_eq!(failure["detail"], "Refused", "{scope}: {report}");
-        assert_eq!(
-            failure["step"],
-            r#"ada.sees(app.items, [{ title: "shared" }])"#
-        );
+            serde_json::from_str(&run(dir.path(), &["--json", "main.test.ts"], 0)).unwrap();
+        assert_eq!(report["kind"], "Passed", "{scope}: {report}");
     }
 }
 

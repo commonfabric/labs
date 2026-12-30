@@ -252,6 +252,25 @@ fn record(store: &Store, generation: u64, batch: u64) -> BatchRecord {
 }
 
 #[test]
+fn a_personal_column_of_a_transient_row_publishes_only_the_removal() -> Result<()> {
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = installed(&dir.path().join("source"));
+    let report = Sequencer::open(&mut store, BatchLimits::default())?.submit(
+        vec![event(1)],
+        &mut |_: &QueuedEvent, _: &mut OverlayView<'_>| {
+            let mut overlay = put(row(1, 0, 10));
+            overlay.personal_columns.push(((RELATION, id(1)), 7));
+            overlay.deletes.push((RELATION, id(1)));
+            Ok(overlay)
+        },
+        BatchOptions::default(),
+    )?;
+    assert!(report.changed.is_empty());
+    assert!(report.removed.contains(&id(1)));
+    Ok(())
+}
+
+#[test]
 fn space_replay_restores_each_committed_row_version() -> Result<()> {
     use commonfabric_core_store::{
         events::{
@@ -3320,6 +3339,18 @@ fn save_source_as(
     signer: Option<Box<commonfabric_core_identity::PublicKey>>,
     provenance: Option<commonfabric_core_store::space::Provenance>,
 ) -> (Store, Result<BatchReport>) {
+    save_with_created(saver, store, declarations, vec![], text, signer, provenance)
+}
+
+fn save_with_created(
+    saver: PrincipalId,
+    store: Store,
+    declarations: &[(&ExecutablePlan, &str)],
+    created: Vec<commonfabric_core_store::binding::CreatedUpgrade>,
+    text: &str,
+    signer: Option<Box<commonfabric_core_identity::PublicKey>>,
+    provenance: Option<commonfabric_core_store::space::Provenance>,
+) -> (Store, Result<BatchReport>) {
     use commonfabric_core_store::{
         binding::{SourceFiles, SourceInstall, SourcePlan},
         events::{Admission, EventAdmission, EventTarget},
@@ -3350,7 +3381,9 @@ fn save_source_as(
         })
         .collect::<Vec<_>>();
     let record = files.record("build-17").unwrap();
-    let install = SourceInstall::new(entry, 10, &plans, &record, &files).unwrap();
+    let install = SourceInstall::new(entry, 10, &plans, &record, &files)
+        .unwrap()
+        .with_created(created);
     let result = sequencer.save_source_with_provenance(
         install.with_signer(signer.map(|key| {
             Box::new(commonfabric_core_store::signers::SignedBy {
@@ -3365,6 +3398,147 @@ fn save_source_as(
         provenance,
     );
     (store, result)
+}
+
+/// A card that the installed pattern created leaves its plan at a save. The
+/// store tells which one it was for as long as it has the log of that save.
+#[test]
+fn a_save_moves_created_instances_and_keeps_their_earlier_plan() -> Result<()> {
+    use commonfabric_core_store::{binding::CreatedUpgrade, instances::Instance};
+
+    let only = |relation: RelationId| {
+        let mut plan = plan();
+        plan.relations.retain(|&id, _| id == relation);
+        plan
+    };
+    let with_field = |number: u32, ty: u32| {
+        let mut plan = only(RELATION.relation);
+        let relation = plan.relations.get_mut(&RELATION.relation).unwrap();
+        let mut field = relation.fields[&FieldId(2)].clone();
+        field.ty.ty = TypeId(ty);
+        relation.fields.insert(FieldId(number), field);
+        let fields = relation.fields.iter();
+        plan.types[4] = TypeDef::Row {
+            fields: fields.map(|(&id, field)| (id, field.ty.clone())).collect(),
+        };
+        plan
+    };
+    let (root, first) = (only(DERIVED.relation), only(RELATION.relation));
+    let (next, retyped) = (with_field(8, 1), with_field(2, 0));
+    let hash = |plan| executable_hash(plan).unwrap();
+    let card = Id::from_bytes([7; 32]);
+    let dir = tempfile::tempdir()?;
+    let seed = |name: &str, card_has_rows: bool| -> Result<Store> {
+        let mut store = Store::open(dir.path().join(name))?;
+        assert!(!store.read(|s| s.tracks_instances())?);
+        store.prepare_instances()?;
+        assert!(store.read(|s| s.tracks_instances())?);
+        store.install_plan(&root)?;
+        store.write(|w| {
+            w.install_child(&first)?;
+            let instance = Instance {
+                id: card,
+                plan: w.retain_executable(&first)?,
+                owner: None,
+                lineage: LINEAGE,
+            };
+            w.create_linked(instance, &BTreeMap::new())
+        })?;
+        if card_has_rows {
+            let mut line = row(1, 0, 1);
+            line.labels = Default::default();
+            line.field_labels.clear();
+            line.fields = [(1, Value::Int(1)), (2, Value::Bytes(vec![1]))].into();
+            line.reference_labels.clear();
+            line.visibility = [(Index::Owner, 0), (ORDERED, 0), (INVERSE, 0)].into();
+            store.write(|w| w.upsert(RELATION, &line))?;
+        }
+        Ok(store)
+    };
+
+    let store = seed("live", true)?;
+    let list = vec![RELATION.relation];
+    for (plan, unfit, fits) in [
+        (&root, vec![], true),
+        (&first, vec![], true),
+        (&next, list.clone(), true),
+        (&retyped, list.clone(), false),
+    ] {
+        assert_eq!(store.unfit_tables(plan)?, unfit);
+        assert_eq!(store.layout_fits(plan)?, fits);
+        assert_eq!(store.changed_release_layouts(plan)?, unfit);
+    }
+    // Without rows, the table can take the other type.
+    let empty = seed("empty", false)?;
+    assert_eq!(empty.unfit_tables(&retyped)?, list);
+    assert!(empty.layout_fits(&retyped)?);
+
+    let plans = [(&next, "Card"), (&root, "Entry")];
+    let moves = |plan| {
+        let from = vec![hash(&first)];
+        vec![CreatedUpgrade { plan, from }]
+    };
+    // The last plan is the installed pattern.
+    let (_, refused) = save_with_created(
+        PrincipalId(SPACE_PRINCIPAL),
+        empty,
+        &plans,
+        moves(1),
+        "wrong",
+        None,
+        None,
+    );
+    assert!(matches!(
+        refused,
+        Err(Error::Format("Unknown created pattern"))
+    ));
+
+    assert_eq!(
+        store.read(|s| s.created_plans(LINEAGE))?,
+        [hash(&first)].into()
+    );
+    let (store, saved) = save_with_created(
+        PrincipalId(SPACE_PRINCIPAL),
+        store,
+        &plans,
+        moves(0),
+        "moved",
+        None,
+        None,
+    );
+    let at = saved?.durable;
+    let mut replica = seed("replica", true)?;
+    store.read(|log| {
+        Sequencer::open(&mut replica, BatchLimits::default())?.replay_source_batch(
+            log,
+            at.generation,
+            at.batch,
+        )?;
+        Ok(())
+    })?;
+    for store in [&store, &replica] {
+        let plans = store.read(|s| s.created_plans(LINEAGE))?;
+        assert_eq!(plans, [hash(&next)].into());
+        assert_eq!(store.read(|s| s.last_move(card))?, Some(at.batch));
+        for (base, plan) in [(at.batch - 1, Some(hash(&first))), (at.batch, None)] {
+            assert_eq!(store.read(|s| s.plan_before_move(card, base))?, plan);
+        }
+        // The table has each field of both versions.
+        assert!(store.unfit_tables(&first)?.is_empty());
+        assert!(store.unfit_tables(&next)?.is_empty());
+        let line = store.read(|s| s.get(RELATION, &id(1)))?.unwrap();
+        assert_eq!(line.fields[&2], Value::Bytes(vec![1]));
+    }
+
+    let (mut store, later) = save_source_fixture(store, &plans, "later", None, None);
+    let later = later?.durable.batch;
+    for _ in 0..later {
+        commonfabric_core_store::log::trim_batch_log(&mut store, later)?;
+    }
+    let earlier = store.read(|s| s.plan_before_move(card, at.batch - 1))?;
+    assert_eq!(earlier, None);
+    assert_eq!(store.read(|s| s.last_move(card))?, Some(at.batch));
+    Ok(())
 }
 
 #[test]

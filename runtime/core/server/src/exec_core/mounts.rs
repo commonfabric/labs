@@ -624,7 +624,9 @@ fn mount(
             let assets = source.assets(hash)?;
             let asset = assets.entries.get(&hash)?;
             let provider = asset.installed.verified();
-            if !host.accepts_mount(*interface, &provider) || !query.parameters.is_empty() {
+            // The view of an instance reads nothing through the page's interface,
+            // which can ask for more than the instance gives.
+            if !query.parameters.is_empty() {
                 return None;
             }
             if query.name.current.index_key() != b"[UI]" {
@@ -1183,7 +1185,19 @@ fn application(
         .map(|id| (id, row))
         .collect();
     let mut parameters = BTreeMap::new();
+    // The page supplies the address. The child uses its own input number
+    // both when drawing the control and when replaying the gesture.
+    let mut inputs = Vec::new();
     for (id, value) in values {
+        if let Value::Reference(Reference::Field {
+            row,
+            field,
+            writable: true,
+        }) = &*value.value
+        {
+            inputs.push((id, (row.clone(), *field)));
+            relations.insert(row.relation);
+        }
         let mut pending = vec![&value];
         while let Some(value) = pending.pop() {
             if let Value::Reference(Reference::Row(key)) = &*value.value {
@@ -1220,6 +1234,7 @@ fn application(
         }
     };
     own.label_own_lists(child, &relations, &mut world, labels);
+    world.inputs.extend(inputs);
     world.query_parameters.extend(parameters);
     world.member_arrays.extend(arrays);
     world.left_out = left_out;

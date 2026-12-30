@@ -12,7 +12,7 @@ fn main() {
         api.verbs
             .values()
             .find(|v| name(&v.name) == verb)
-            .unwrap_or_else(|| panic!("Missing Home verb `{verb}`"))
+            .unwrap_or_else(|| panic!("Home has no `{verb}` verb"))
             .handler
     };
     let offer = handler("offer");

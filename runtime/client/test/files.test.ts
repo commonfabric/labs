@@ -37,6 +37,28 @@ function read(
 }
 
 describe("fileSession", () => {
+  it("reports a storage failure for a picked file and a downloaded picture", async () => {
+    using _server = stub(
+      globalThis,
+      "fetch",
+      () => Promise.resolve(new Response(null, { status: 500 })),
+    );
+    const session = fileSession(
+      new URL("http://localhost/"),
+      () => "token",
+      "space",
+      "instance",
+    );
+    const { signal } = new AbortController();
+    const message = "The server could not store the file.";
+    expect(await session.upload(new File(["photo"], "photo.png"), signal)).toBe(
+      message,
+    );
+    expect(await session.add("https://example.org/photo.png", signal)).toBe(
+      message,
+    );
+  });
+
   it("asks again after the time that an unavailable server names", async () => {
     using time = new FakeTime();
     const { result, server } = read([unavailable(30), new Response("picture")]);

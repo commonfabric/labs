@@ -53,6 +53,8 @@ pub fn drawn_properties() -> impl Iterator<Item = (&'static str, &'static str)> 
 /// Every other property takes public data only.
 pub fn viewer_property(tag: &str, name: &str) -> bool {
     match (tag, name) {
+        // Only accessSpace can leave the page, to look up the root's title.
+        ("cf-access", "accessAct" | "accessSubject" | "accessRole" | "accessLimit" | "accessUntil" | "accessMembers") => true,
         // CLIENT-93: the renderer retains these arguments in the shell's
         // proposal. Only confirmation sends their values. Routing fields still
         // require a public sink.
@@ -101,6 +103,7 @@ mod tests {
             ("cf-profile-badge", "variant"),
             ("cf-select", "items"),
             ("cf-select", "value"),
+            ("cf-access", "accessSpace"),
             ("cf-space-act", "space"),
             ("cf-submit-input", "value"),
             ("cf-textarea", "resize"),
@@ -115,6 +118,7 @@ mod tests {
             ("cf-checkbox", "title"),
             ("cf-markdown", "content"),
             ("cf-pattern-install", "patternTitle"),
+            ("cf-access", "accessSubject"),
             ("cf-space-act", "subject"),
             ("cf-url-param", "value"),
         ] {

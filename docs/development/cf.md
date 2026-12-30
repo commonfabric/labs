@@ -29,8 +29,8 @@ Fabric provider to `~/.cf/agent-provider.json` and prints that path. Copy the
 JSON object into the `providers` list of a
 [harness profile](../../runtime/core/harness/cf-harness/README.md#a-fabric-provider).
 The home is private to you, so the provider opens there only when the profile's
-`ceiling` names you, and the gateway's `service` label has to admit that ceiling.
-`cf-harness config person` sets both, and `cf-harness config init --fabric FILE`
+`ceiling` names you.
+`cf-harness config person` sets that ceiling, and `cf-harness config init --fabric FILE`
 does so in new files. What the agent reads of your data then goes to the
 gateway's model provider, unless its label excludes the provider.
 The object names the agent's key and link by path. Keep the personal key out
@@ -90,8 +90,8 @@ own. A committed call has `not_kept` in its result if the instance runs an
 earlier version of its pattern and wrote a value for a field that the installed
 version no longer has. That value is lost, and the rest is saved. A value that
 the caller may not read, or that equals the field's default, is not reported.
-The result does not name the field. Only a page that shows the instance gets the name,
-because the names are in the pattern's source, and `cf call` has no page open.
+The result names the field when the caller can read the source of the
+instance's version and its lock gives the name. No open page is needed.
 
 ### Configure services
 
@@ -244,9 +244,10 @@ that. Use a service of the kind `post` for such a webhook, or keep the whole
 address in a field of the pattern and send to that field, as in `url: s.hook`.
 The lock then shows only the field's name.
 
-No server can run an agent for a pattern yet. A call of `agent` fails at once
-with the error `unsupported`, and no entry changes that. The name `harness` is
-reserved for these calls.
+The built-in service `harness` needs no entry. An `agent` call puts a request
+in the outbox of the space that asked. The person's harness claims the request
+there and sends progress and an answer. If no harness answers within a day,
+the page shows why the request ended. See [Agent requests](#agent-requests).
 
 If a handler names a missing service, the server logs the reason without the
 name. A page reads `MissingService` for a missing entry. For a configured
@@ -471,10 +472,10 @@ cf read "$app/count"
   the present lock and `--update-lock`. The save takes the next revision and
   keeps every row. It is checked like any other update. Rows keep their
   present values. Use `undo` or `recover` to change them back. Take the
-  modules from version control, because `cf source` serves only the present
-  bundle. Reverse a `--rename` with another one. A name that only the later
-  version had is retired, and declaring it again gives it a new identifier
-  and no earlier values.
+  modules from version control. An earlier plan is available from `cf source`
+  only while a visible instance runs it. Reverse a `--rename` with another
+  one. A name that only the later version had is retired, and declaring it
+  again gives it a new identifier and no earlier values.
 - When an update removes and adds names in the same section, `PLAN-11`
   lists the missing and added names. Use the exact section and names
   printed, including any prefixes. Sections are `relations`,
@@ -488,9 +489,8 @@ cf read "$app/count"
   A decision about a request in `relations` also applies to its site,
   handlers, view, export and policy. A decision about an `interface:` name in
   `exports`, which stands for the type of an `InstanceRef` or another contract,
-  also applies to the contract's verbs and policies. An update that changes only
-  one of these names needs no decision about it. They count apart from the other
-  names in `exports`, because neither can continue the other.
+  also applies to the contract's verbs and policies. An update never asks for
+  such a decision.
 
   For example, if `principal` replaces `profile` with a different meaning,
   preview and commit the retirement with the same flags. Substitute the
@@ -530,10 +530,13 @@ cf read "$app/count"
     --retire 'templates:entry#FabriChat.[UI]/region/27/0' \
     --retire 'templates:entry#FabriChat.[UI]/region/27/1'
   ```
-- `source SPACE PLAN_HASH` fetches an owner's saved entry, module texts,
-  lock and compiler information directly, with the lineage's `revision`. It
-  needs no running instance or subscription. A plan without source returns
-  `no-source`.
+- `source SPACE PLAN_HASH` fetches the entry, modules, lock, compiler
+  version, lineage revision and debug section (`debug`, in hexadecimal when
+  present). Readers and writers in their own unrestricted sessions can fetch
+  a pattern with an instance they can see. An owner can also fetch an unused
+  pattern. No subscription is needed. An agent acting for a member or a
+  session with a read bound cannot read source. A readable plan without
+  source returns `no-source`.
 - `lineages SPACE` and `instances SPACE` read the two catalogs.
   `instantiate SPACE LINEAGE [--bindings JSON] [--root]` creates an instance
   with optional input bindings keyed by decimal input ID or by input name.
@@ -658,6 +661,32 @@ which principal reads it.
   the command returns. Run the command again to wake the followers that it
   did not reach and to learn how the others ended. The wake itself grants
   no upgrade authority. Each space uses its own follow.
+
+### When a release changes a created pattern
+
+A handler can create instances of another pattern in the same source, for
+example the cards of a board. A release installs the new board. It does not move
+the cards that the board has already created. If the release added a field to the
+card's pattern or changed the type of one, the board can create no other card in
+that space. The event is refused with `unsupported`. Existing cards keep their
+version and their data.
+
+An owner repairs this with a save. A followed lineage refuses a save, so stop
+following first with `unfollow`. `cf source` prints the lock, the revision and
+the released modules if the release offers its source and the follow has
+`--keep-source`. Save one of these with that lock, `--update-lock` and
+`--revision`:
+
+- The released source as it is, if the existing cards can take it, for example
+  because the new field has a default. The save moves them.
+- The modules from before the release, if the cards cannot take it, for example
+  because a field has another type. `cf source` serves only the present bundle,
+  so take them from the publisher or from version control.
+- The released source with another name for the card's pattern. Retire the old
+  names with `--retire`. Existing cards keep their version, and the board creates
+  new ones from the renamed pattern.
+
+The space takes no later release until an owner follows again.
 
 ## Share through the pattern index
 
@@ -857,8 +886,10 @@ can be sent back unchanged. The Rust client returns such text as
   - `cf session --relay-review` adds `call_reviewed`, for an action that needs a
     person's decision, such as granting access to a space. It takes the fields of
     `call` and a `surface`, `native` or `terminal`. The session writes a
-    `question` whose `terms` are the exact action. Show them to the person,
-    outside any pattern's web view, and answer with their decision. The server
+    `question` whose `terms` are the exact action. Show them to the person
+    outside any pattern's web view and answer by `confirm_by_ms`. If confirmed,
+    the signed act expires at `expires_at_ms`, one day after `created_at_ms`.
+    All three times are Unix milliseconds. The server
     cannot check that a person decided. The evidence it receives states that they
     did, so use this flag only in a program that you trust with the key. One
     review is open at a time, and `call` still declines.
@@ -893,28 +924,31 @@ can be sent back unchanged. The Rust client returns such text as
 
 ## Agent requests
 
-A pattern can ask the caller's agent harness for a run. Each such request is a
-row in the queue of the space where it was made, and the caller's home lists it
-with the queue's address. These commands show only the caller's own requests.
-No server has such a queue yet, so a call of `agent` fails and the list stays
-empty.
+A pattern can ask your harness for a run. The space that asked holds the
+prompt, progress and result in its outbox. The request waits up to a day for
+your harness. A failed run records its reason.
 
-- `cf agent ls` prints every request the home lists as `id`, `queue` and
-  `status`. The status is `pending`, `claimed`, `completed` or `canceled`.
+- `cf agent ls` lists your requests in the spaces of this server that your
+  session covers. Each has an `id`, a `queue` (the address of the space
+  instance) and a `status` of `pending`, `claimed`, `completed` or `canceled`.
+  An expired request counts as canceled. A label can hide the status.
 - `cf agent show ID` adds the prompt, claimant, lease, progress and result.
-- `cf agent cancel ID` stops a pending or claimed request for good. A worker
-  that runs it stops when it reads the change. The pattern that asked receives
-  a `canceled` error. A request that has already ended is rejected (exit 24).
-- `cf agent remove ID` deletes a completed or canceled request with its prompt,
-  progress and result. Cancel an active request first.
+- `cf agent cancel ID` stops a waiting or running request. A worker stops
+  when it reads the change. Of a cancellation and an answer, the first to
+  commit stands. An ended request refuses cancellation (exit 26).
+- `cf agent remove ID` deletes the prompt, progress and result once the pattern
+  has received its answer. Cancel an active request first.
 
-Pass `--queue INSTANCE` to any of them to use a queue directly, for example when
-there is no home. `cancel` and `remove` print the receipt of the call with a
-`request` object that gives the status afterwards, `removed` once the row is
-gone. An ID the caller has no request for returns `not-found` (exit 11). Only the
-requester can cancel or remove: another member and an owner of the space are
-refused. The person's own devices can use these commands. A session with an
-acts-for delegation cannot use any of them (exit 2).
+Pass `--queue SPACE` to any of them to use a single space, for example when
+your session does not cover your home. Both `cancel` and `remove` print the
+receipt with a `request` object that gives the status afterwards, `removed`
+once the row is gone. An unknown request returns `not-found` (exit 11).
+
+A session acting for you has your requests within the spaces and read bound
+of its delegation. It can cancel or remove one if the delegation names
+`cancel-request` or `remove-request` respectively. The server gives the same
+refusal for a missing verb as for a missing request. Another member, even an
+owner of the space, has only their own requests.
 
 ## Complete commands in a shell
 
@@ -948,7 +982,11 @@ target, verb, arguments, timestamp and exact request under `--journal-dir DIR`,
 `CF_JOURNAL` or `$HOME/.cf/journal`. Protect this directory. It can
 contain source, results, invitation secrets and signed evidence in plaintext.
 A receipt is stored separately. On a transport error the client can reconnect
-and retry once within the server's retry window.
+and retry once within the server's retry window. It does so too when the server
+announces a restart and states a time to wait, when the session expires, and
+when the server refuses the new connection as `unavailable`. It then waits at
+least as long as the server asks. It returns the error at once if that wait
+would end more than 30 seconds after the write began.
 
 - `journal [--pending]` lists local events and any receipts. Network commands
   warn about entries without receipts.
@@ -970,7 +1008,7 @@ and retry once within the server's retry window.
 `branch SPACE POSITION` creates one at a numeric history position and
 returns its `branch` number. `merge SPACE N` merges it and `discard SPACE N`
 drops it. `undo SPACE EVENT_ID [--sender DID]` targets an event.
-`recover SPACE POSITION` requests reviewed recovery at a history position.
+`recover SPACE POSITION` lets an owner restore state at a history position without a review prompt.
 Searches match the restored rows after either command. After `recover`, the
 server rebuilds a pattern's search indexes when someone next opens or writes
 to it, which takes longer for a large collection.
@@ -1034,10 +1072,10 @@ It cannot supply evidence.
 
 ## Membership and sharing
 
-For reviewed actions the client requests a nonce, displays the principal,
-target, exact action terms and expiry, and signs terminal evidence after
-you type `yes`. The server supplies the nonce and expiry. The client derives
-the displayed terms from the same canonical arguments it signs. Standard
+For a reviewed membership action the client displays the principal, target,
+exact terms and confirmation deadline. It uses the session's render validity
+interval for that deadline. After you type `yes`, the client signs the act
+with the same terms, valid for one day from that moment. Standard
 input must be a terminal. Use `--confirm-stdin` to confirm there when
 standard error is redirected. Piped input, a declined review or an expired
 confirmation prevents submission.

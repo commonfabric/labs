@@ -173,6 +173,7 @@ pub struct Verified {
     pub(crate) failed_parts: bool,
     pub(crate) list_reason: bool,
     pub(crate) parts: bool,
+    pub(crate) tab_list_changes: bool,
     /// Bytes the transport appends after the directory encodes a description.
     pub(crate) description_suffix_bytes: usize,
     pub(crate) validity: u64,
@@ -295,6 +296,7 @@ pub(crate) fn direct(
         failed_parts: false,
         list_reason: false,
         parts: false,
+        tab_list_changes: false,
         description_suffix_bytes: 0,
         validity: 0,
         interaction: None,
@@ -492,6 +494,7 @@ pub(crate) fn verify_delegated(
         failed_parts: false,
         list_reason: false,
         parts: false,
+        tab_list_changes: false,
         description_suffix_bytes: 0,
         validity: 0,
         interaction: None,
@@ -739,6 +742,16 @@ impl Verified {
         self.policy.as_ref().is_some_and(|p| p.accepts(link))
     }
 
+    /// What an answer tells this session of the lists of its tab.
+    pub(crate) fn told(&self) -> commonfabric_core_exec::client::Told {
+        use commonfabric_core_exec::client::Told;
+        match self.tab_list_changes {
+            true if self.unrestricted() && !self.has_read_grant() => Told::Places,
+            true => Told::Rows,
+            false => Told::Nothing,
+        }
+    }
+
     pub(crate) fn unrestricted(&self) -> bool {
         let scope = &self.authority.scope;
         !self.authority.acts_for
@@ -760,7 +773,12 @@ impl Verified {
     }
 
     pub(crate) fn permits(&self, lineage: LineageId, verb: &str) -> bool {
-        self.cap().can_write()
+        self.permits_role(lineage, verb, Role::Writer)
+    }
+
+    /// Checks the verb and its minimum role against this delegation.
+    pub(crate) fn permits_role(&self, lineage: LineageId, verb: &str, required: Role) -> bool {
+        self.cap() >= required
             && self
                 .authority
                 .scope
@@ -931,7 +949,7 @@ impl Verified {
             return Err(ReasonClass::Evidence);
         }
         let access = self.role(space, members).ok_or(ReasonClass::NotFound)?;
-        let required = event.requires.max(Role::Writer);
+        let required = event.requires;
         let person = role(self.access_principal(), members);
         if person.is_none_or(|role| role < required) {
             return Err(ReasonClass::missing_role(person, required));
@@ -963,4 +981,41 @@ impl super::Lease {
             .ok()
             .map(Arc::unwrap_or_clone)
     }
+}
+
+#[test]
+fn a_read_grant_keeps_the_places_of_new_rows_private() {
+    use commonfabric_core_exec::client::Told;
+    use commonfabric_core_identity::{ReadsFor, SigningKey};
+
+    let signer = SigningKey::from_seed(&[1; 32]);
+    let principal = PrincipalId(signer.did().digest());
+    let mut session = direct(principal, None, 1, [0; 32]).unwrap();
+    assert_eq!(session.told(), Told::Nothing);
+    session.tab_list_changes = true;
+    assert_eq!(session.told(), Told::Places);
+
+    let grant = ReadDelegation::issue(
+        &SigningKey::from_seed(&[2; 32]),
+        signer.did().clone(),
+        Some(SigningKey::from_seed(&[3; 32]).did().clone()),
+        ReadsFor,
+        Scope {
+            spaces: Covered::All,
+            role: Ceiling::Reader,
+            further: false,
+            verbs: Covered::Only(vec![]),
+            reads: None,
+        },
+        0,
+        Some(100),
+    )
+    .unwrap();
+    let access = session
+        .authority
+        .verify_reads_for(&grant, 1, |_| false)
+        .unwrap();
+    session.read = Some((grant, access));
+    assert!(session.unrestricted());
+    assert_eq!(session.told(), Told::Rows);
 }

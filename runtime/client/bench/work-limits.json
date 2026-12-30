@@ -182,7 +182,7 @@
   "lunch-poll, 14 votes: vote": {
     "rowsRead": 12,
     "rowsDecoded": 0,
-    "steps": 1172,
+    "steps": 307,
     "transactions": 1,
     "syncs": 1,
     "messages": 3,
@@ -209,7 +209,7 @@
   "lunch-poll, 140 votes: vote": {
     "rowsRead": 12,
     "rowsDecoded": 0,
-    "steps": 1172,
+    "steps": 307,
     "transactions": 1,
     "syncs": 1,
     "messages": 3,

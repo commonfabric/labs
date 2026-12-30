@@ -329,6 +329,15 @@ impl<'a> Checker<'a, '_> {
                         "invalid or unsupported exchange rule, evidence, or input witness",
                     )
                 })?;
+                if rule["preCondition"]["integrity"][0]["type"] == TRANSFORMED {
+                    // The declaration is valid even when no server supplies its evidence.
+                    let mut notice = self.policy_error(
+                        arg.span(),
+                        "No server gives `TransformedBy` evidence yet, so this rule never applies.",
+                    );
+                    notice.severity = crate::Severity::Notice;
+                    self.facts.notices.push(notice);
+                }
                 rules.insert(symbol, (v.span, rule));
             }
         }

@@ -53,6 +53,7 @@ import {
   openSpace,
   pin,
   profileLabel,
+  profileName,
   recordPersona,
   recordSpace,
   registerSharedSpace,
@@ -141,6 +142,16 @@ export const Home = pattern((state: PatternState<HomeInput>, { viewer }) => {
     pruneQuestions: pruneQuestions(state),
     asks: questionsView(pending),
     profile: viewer === state.owner ? chosen?.target : undefined,
+    profileNames: state.profiles.filter((entry) =>
+      viewer === state.owner && !entry.retired
+    ).flatMap((entry) => {
+      const name = profileName(entry);
+      return name === undefined ? [] : [{
+        isDefault: entry === chosen,
+        name: name.name,
+        principal: name.principal,
+      }];
+    }),
     profiles: state.profiles.filter(() => viewer === state.owner).map((
       row,
     ) => ({
@@ -177,7 +188,7 @@ export const Home = pattern((state: PatternState<HomeInput>, { viewer }) => {
       role: row.role,
     })),
     announceAgent: announceAgent(state),
-    // The private collection also admits a worker bounded to the owner's label.
+    // Keep the private view and its relation together across a server rollback.
     agentNotices: state.agentNotices.map(
       (r) => ({ queue: r.queue, requestId: r.requestId, space: r.space }),
     ),
@@ -761,11 +772,6 @@ export const Home = pattern((state: PatternState<HomeInput>, { viewer }) => {
                   <section style="padding:20px 24px">
                     <h2 style="font-size:19px;margin:0 0 16px">Agent runs</h2>
                     {state.runs.length === 0 && <p>No agent runs yet.</p>}
-                    {state.agentNotices.length > 0 && (
-                      <p>
-                        Active requests are available to your connected harness.
-                      </p>
-                    )}
                     {state.runs.map((run) => (
                       <p>
                         {run.title}{" "}

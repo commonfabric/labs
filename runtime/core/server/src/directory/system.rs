@@ -23,9 +23,6 @@ use crate::{
 pub const PROPOSALS_SOURCE: &str =
     include_str!("../../../../../patterns/system/proposals/main.tsx");
 pub const PROFILE_SOURCE: &str = include_str!("../../../../../patterns/system/profile/main.tsx");
-pub const REQUESTS_SOURCE: &str =
-    include_str!("../../../../../patterns/system/harness-requests/main.tsx");
-
 pub struct Pattern {
     pub request: CompileRequest,
     pub compiled: CompiledPlan,
@@ -193,9 +190,6 @@ pub static PROFILE_ROOT: LazyLock<Pattern> = LazyLock::new(|| {
         BTreeMap::new(),
     )
 });
-pub static REQUESTS: LazyLock<Pattern> =
-    LazyLock::new(|| Pattern::compile(&[("main.tsx", REQUESTS_SOURCE)], None, BTreeMap::new()));
-
 mod publication;
 pub(crate) use publication::publish;
 #[cfg(feature = "measure")]
@@ -205,7 +199,7 @@ pub use publication::{publish_at, published};
 /// Whether an installation without a directory runs `plan` as an instance of
 /// its own beside the root.
 pub(crate) fn standalone(plan: PlanHash) -> bool {
-    plan == PROPOSALS.hash() || plan == REQUESTS.hash()
+    plan == PROPOSALS.hash()
 }
 
 /// One release of the deployment's own Proposals pattern (EFFECT-54).
@@ -345,7 +339,7 @@ impl Supplied {
     }
 
     pub(crate) fn contains(&self, plan: PlanHash) -> bool {
-        plan == REQUESTS.hash() || self.proposals(plan).is_some()
+        self.proposals(plan).is_some()
     }
 
     /// Adds every release of the pattern that this deployment published. Only

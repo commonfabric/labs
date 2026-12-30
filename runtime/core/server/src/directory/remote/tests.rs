@@ -2866,6 +2866,11 @@ async fn name_a_row_of_the_page(page: &str, card: &str, export: &str) -> HostRes
     Ok(())
 }
 
+#[tokio::test]
+async fn another_server_cannot_name_a_row_of_the_page() -> HostResult<()> {
+    name_a_row_of_the_page(LINES, LINES, "texts").await
+}
+
 /// The other server also chooses its plan. Lists of a plan that names no record are
 /// compared by position.
 #[tokio::test]

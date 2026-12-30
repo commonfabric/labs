@@ -26,6 +26,24 @@ export type BlobRef = {
 /** An opaque identity obtained from context or a row. */
 export type Principal = { readonly [principal]: true };
 
+/** The membership change a control shows. Times are Unix milliseconds. */
+export type Access =
+  | {
+    act: "give" | "invite";
+    subject: Principal;
+    role: "reader" | "writer" | "owner";
+    space: string;
+  }
+  | { act: "take"; subject: Principal; space: string }
+  | { act: "delete"; space: string; members: number }
+  | {
+    act: "link";
+    role: "reader" | "writer" | "owner";
+    space: string;
+    limit: number;
+    until: number;
+  };
+
 declare const defaultUI: unique symbol;
 
 /** The default view and the keys for target-specific presentations. */
@@ -803,6 +821,13 @@ interface Generation extends DemandOptions {
 
   /** The length of the answer, 16,384 tokens if left out. */
   maxTokens?: number;
+
+  /**
+   * A value that was not used before asks again, also with the same prompt. An
+   * earlier value shows the answer that was stored for it. The model does not
+   * get the key.
+   */
+  key?: IssueKey;
 }
 
 /** Requests the text field of a model response. */
