@@ -478,17 +478,18 @@ choice between mechanisms.
 8. **If infrastructure is missing, build it.** Until it is built, return "not
    supported yet" and name the item in the plan that builds it. Changing only
    the reason of a refusal does not repair it. If the act works in one of the
-   four places of step 10, the gap in the other places is a bug, and no reason
+   five places of step 10, the gap in the other places is a bug, and no reason
    to add a rule here or in a specification.
 
 ### Tests and the pull request
 
 9. **Test that the useful act works, and that the wrong person still sees
    nothing.** One test without the other proves little.
-10. **Run the same test in four places**: within one instance, between two
-    instances in one space, between two spaces, and between two servers. Write
-    it once, with `places` in `runtime/core/server/tests/support/places.rs`. The
-    result is the same, except that a part that cannot be reached reads
+10. **Run the same test in five places**: within one instance, between two
+    instances in one space, between two spaces on one node, between two nodes
+    of one deployment, and between two servers. Write it once, with `places` in
+    `runtime/core/server/tests/support/places.rs`. The result is the same,
+    except that a part that cannot be reached reads
     "unavailable". Add a run in which an agent acts for the person.
 11. **Say in the description** which layer owns the question, which refusals the
     change adds and removes, and what a person notices.
