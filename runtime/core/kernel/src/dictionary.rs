@@ -527,6 +527,7 @@ impl LabelDictionary {
         let Some(added) = &operands.0 else {
             if let Some(before) = &branch.0 {
                 self.resolve(before)?;
+                self.note(before);
             }
             return Ok(branch.clone());
         };
@@ -1645,6 +1646,20 @@ mod tests {
         assert!(dictionary.joins.is_empty());
         assert!(dictionary.writes.is_empty());
         assert!(dictionary.access.is_empty());
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_trace_keeps_the_branch_when_an_operation_has_no_operands() {
+        let mut labels = LabelDictionary::new();
+        let facts = [Atom::User("did:alice".into())];
+        let reader = Clearance::new(&make_principal(0, &facts), &[], MemoPosition::default());
+        let private = labels.intern(readers(&facts)).unwrap();
+        let branch = labels.observed(&private).unwrap();
+        let (result, trace) =
+            labels.traced(|labels| labels.combined(&branch, &Observed::default()).unwrap());
+        assert_eq!(result, branch);
+        assert_eq!(labels.met(&trace, &reader).unwrap(), private);
     }
 
     #[cfg(not(target_arch = "wasm32"))]

@@ -244,18 +244,17 @@ four functions for nested values.
 
 ## Open question: does the existence of a row take away a certificate?
 
-A new value keeps `PolicyCertified` only if every input has it. Reading a stored
-field also observes the existence of its row, and that label names no
-certificate. If it counts as an input, nothing computed from a stored field is
-ever certified. Change 1 has to know, because it decides what is given to
-`depend`.
+A new value keeps `PolicyCertified` only if every input has it. Row existence
+counts as an input and carries no certificate. The open question is whether
+existence should add only limits on readers.
 
-Today it counts. `read_stored_field` (`exec/src/runtime/machine/state.rs`) gives
-the existence label to `use_read_label`, which joins it into the branch label. A
-query starts with a label without certificates (`ExecutionOrigin::Query` and
-`Machine::query`), so a list that a view makes has none either. In a handler
-that stores into a field with `RequiresIntegrity`, where `sealed`, `other`,
-`open` and the list `both` are certified:
+In `exec/src/runtime/machine/state.rs`, `read_stored_field` calls `existence`.
+The helper `observe_existence` gives `use_read_label` the joined row and link
+label. The branch then depends on that label. A query starts with a label
+without certificates (`ExecutionOrigin::Query` and `Machine::query`), so a list
+that a view makes has none either. The table shows what a handler can store in
+a field with `RequiresIntegrity` when `sealed`, `other`, `open` and the list
+`both` are certified.
 
 | Stored value | Result |
 | --- | --- |
