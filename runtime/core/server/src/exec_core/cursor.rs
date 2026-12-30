@@ -858,6 +858,63 @@ pub(crate) fn handler(
     })
 }
 
+/// A field update can use just its argument row when no scan, index, stored
+/// reference, session value or call can reach another row of that relation.
+/// The owner alone is never evidence of which row the handler uses.
+pub(super) fn event_row(
+    plan: &ExecutablePlan,
+    id: HandlerId,
+    message: &super::EventMessage,
+    lock: Option<&[u8]>,
+) -> Option<(RelationId, [u8; 32])> {
+    let owner = message.owning_row.as_deref()?;
+    let definition = plan.handlers.get(&id)?;
+    let effects = &definition.effects;
+    if !message.dependencies.is_empty()
+        || !message.session_values.is_empty()
+        || !effects.creates.is_empty()
+        || !effects.removes.is_empty()
+        || !effects.reads.queries.is_empty()
+        || !plan.interface.field_scopes.is_empty()
+        || !plan.interface.requires.is_empty()
+        || !plan.rules.is_empty()
+        || !plan
+            .relations
+            .values()
+            .all(|def| commonfabric_core_exec::eval::indexed::plain_columns(plan, def))
+    {
+        return None;
+    }
+    let public = commonfabric_core_kernel::LabelDictionary::new().public();
+    let argument = commonfabric_core_abi::event_arguments(&message.arguments, &public)?;
+    let mut rows = BTreeSet::new();
+    commonfabric_core_exec::client::visit_event_rows(
+        plan,
+        definition.argument_row_type,
+        &argument,
+        |key| {
+            rows.insert((key.relation, *key.id.as_bytes()));
+        },
+    )?;
+    let (relation, row) = rows.pop_first()?;
+    if !rows.is_empty()
+        || owner != row
+        || plan.relations[&relation].scope != Scope::PerSpace
+        || !effects.writes.iter().any(|f| f.relation == relation)
+    {
+        return None;
+    }
+    let named = handler(plan, id, BTreeSet::from([row]), false)?;
+    let load = loaded(plan, lock, named, None)?;
+    if !load.referenced.contains(&relation)
+        || load.seeks.iter().any(|(r, _)| *r == relation)
+        || load.windows.contains_key(&relation)
+    {
+        return None;
+    }
+    Some((relation, row))
+}
+
 /// The relations of which a handler with these effects reads or writes fields.
 fn used(effects: &EffectSummary) -> BTreeSet<RelationId> {
     let fields = effects.reads.fields.iter().chain(&effects.writes);

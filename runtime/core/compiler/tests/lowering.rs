@@ -1719,6 +1719,26 @@ export const Panel=pattern((s:PatternState<State>)=>({[UI]:<Button next={next(s)
     assert_eq!(notices(&own), [at(4)]);
 }
 
+/// The part sends the event of the verb, so the handler can ask for less than the
+/// part gives, but not for more.
+#[test]
+fn a_part_can_send_an_instance_that_gives_more_than_the_handler_asks_for() {
+    let source = r#"import {UI,pattern,handler,type PatternState,type Default,type InstanceRef,type Verb} from '@commonfabric/pattern-language';
+type Thin={name:string};
+type Full={name:string;age:string};
+type State={who:InstanceRef<Full>;picked:Default<{name:string}[],[]>};
+const pick=handler<{peer:InstanceRef<ASKED>},State>(({peer},s)=>{s.picked.push({name:peer.name});});
+const Picker=pattern((s:PatternState<{who:InstanceRef<GIVEN>;pick:Verb<{peer:InstanceRef<GIVEN>}>}>)=>({[UI]:<button onClick={()=>s.pick({peer:s.who})}>{s.who.name}</button>}));
+export const App=pattern((s:PatternState<State>)=>({[UI]:<div><Picker who={s.who} pick={pick(s)}/></div>}));"#;
+    let source = |asked, given| source.replace("ASKED", asked).replace("GIVEN", given);
+    let compiled = |asked, given| match parity(&request(&source(asked, given))) {
+        CompileResponse::Analyzed { executable, .. } => executable.is_some(),
+        CompileResponse::Rejected(_) => false,
+    };
+    assert!(compiled("Thin", "Full"));
+    assert!(!compiled("Full", "Thin"));
+}
+
 #[test]
 fn output_derivations_do_not_export_unrelated_template_columns() {
     let (a, p) = accepted(&request(COUNTER));
@@ -6165,28 +6185,12 @@ export default pattern((s:PatternState<State>)=>({title:s.title}));"#;
         r#"TrustedActionUiContract<string,"Save","Surface",[]>"#,
         r#"TrustedActionUiContract<string,"Save","Surface",["Rendered",string]>"#,
         r#"Cfc<string,{confidentiality:[];unknown:true}>"#,
+        r#"Cfc<string,{uiContract:{helper:"UiAction";action:"Save";trustedPattern:"Surface";requiredEventIntegrity:["Surface"];command:string}}>"#,
+        r#"Cfc<string,{uiContract:{helper:"UiAction";action:"Save";trustedPattern:"Surface";requiredEventIntegrity:["Surface"];command:"other"}}>"#,
         r#"Cfc<string,{uiContract:{helper:"UiAction";action:"Save";trustedPattern:"Surface"}}>"#,
     ] {
         refused(&request(&src.replace("POLICY", policy)), "PLAN-50");
     }
-}
-
-/// A plan lists the texts in which a press gives a command only once every
-/// server can read such a plan (LABEL-129).
-#[test]
-fn no_plan_lists_the_commands_of_a_press_yet() {
-    let src = r#"
-    import {handler,pattern,type PatternState,type NAME} from '@commonfabric/pattern-language';
-    const save=handler<void,{title:string}>((_,s)=>{s.title="ok"});
-    type State={title:NAME<string,typeof save,"Save","Surface">};
-    export const App=pattern((s:PatternState<State>)=>({save:save(s)}));"#;
-    let (_, plan) = accepted(&request(&src.replace("NAME", "TrustedActionWrite")));
-    assert!(plan.interface.commands.is_empty());
-    let declared = check_types(&request(&src.replace("NAME", "CommandByAction")));
-    assert!(
-        matches!(declared, CompileResponse::Rejected(_)),
-        "{declared:?}"
-    );
 }
 
 #[test]
@@ -7306,7 +7310,7 @@ fn component_properties_and_events_have_registered_types() {
         ),
         (
             "<p data-ui-pattern={s.text}/>",
-            "use literal trusted surface metadata",
+            "write `data-ui-pattern` as a quoted text",
         ),
         (
             "<p discloses={s.text}/>",

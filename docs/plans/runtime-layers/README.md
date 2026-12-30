@@ -61,7 +61,7 @@ These give people the most:
 | 12.3 | Parts from other spaces appear, and one that cannot be opened says why | 12.1 |
 | 9.3a | A long list gets done after the tab was closed | labs#11154, labs#11168 |
 | 3.4 | "Post" publishes a private draft with one press | 2.1, 3.2, 12.1; specs#157, specs#158 |
-| 2.5 with 3.5 | A private price in a shared list. Private text in menus, forms and charts | 2.3a, 2.5b, 3.1, 3.4, 4.1, 4.2 |
+| 2.5 with 3.5 | A private price in a shared list. Private text in menus, forms and charts | 2.3a, 2.5b, 3.1, 3.4, 4.2 |
 | 8.9 | "Invite Ben to Family", said to an agent, is done. So is "add my note to the shared list" | 3.1, 3.2, 8.2, 10.2 |
 | 10.3 | "Invite" and "Remove" are one press, in any pattern | labs#11033, 3.1, 5.4a, 10.2 |
 | 11.4 | One incomplete entry no longer hides the chat | nothing |
@@ -80,7 +80,6 @@ only a part of the change needs it.
 | Change | What | Needs | Specification | Until a later change |
 | --- | --- | --- | --- | --- |
 | open PRs | Land [labs#11075](https://github.com/commonfabric/labs/pull/11075), [labs#11033](https://github.com/commonfabric/labs/pull/11033) | review | specs#166 for the first | After labs#11075, an agent with the default profile opens nothing in a private space until its profile names the person |
-| 8.5 | A press gives a command: land [labs#11150](https://github.com/commonfabric/labs/pull/11150) | review | specs#169 |  |
 | 9.1 | Fifth place and list of failures |  |  |  |
 | 9.10 | Delete the unused old protocol |  |  | Check [fact 4](#check-these-when-building) first |
 | 15.1 + 11.1 | Text and markers out of date |  |  |  |
@@ -94,7 +93,6 @@ only a part of the change needs it.
 | --- | --- | --- | --- | --- |
 | 1.5 | A withheld field withholds itself |  | specs#161 (in part) | An argument of a click loses its limits until 3.5, as today |
 | 3.1 | Carry provenance |  |  | Pages loaded before it reload |
-| 4.1 | `Observed`, `computed`, `passed_on` |  |  |  |
 | 2.1 | The atom `Space` |  |  |  |
 | 7.5 | A dialog's approval is evidence |  |  |  |
 | 11.2 | Remove what no deployment sets |  |  |  |
@@ -125,7 +123,7 @@ Changes 1.5 and 13.1 edit `state.rs`. Land them in that order.
 | 2.2 | Data of a space carries the clause | 2.1, [labs#11075](https://github.com/commonfabric/labs/pull/11075) |  | An agent that read two private spaces cannot add to a shared list until 8.9, or until 2.5 if the list hides rows, as after [labs#11075](https://github.com/commonfabric/labs/pull/11075). Open pages reload |
 | 2.5b | A replaced value does not limit the other writes | 13.1 | A | A handler that writes a private `Text` again and a shared field stays refused |
 | 3.2 | The kernel's release | 2.1 | specs#157, specs#158 | No caller |
-| 4.2 | Values of other instances keep their author | 4.1 | specs#50 (in part) |  |
+| 4.2 | Values of other instances keep their author |  | specs#50 (in part) |  |
 | 4.7 | One's own words can be edited | 13.1, because both edit `state.rs` |  |  |
 | 8.2 | Pages for every session | 8.1, 11.3 |  | Its first part alone first: a server with the second part needs the `cf` and the harness of the first |
 | 10.2 | One check for an act | 3.1 | B | An agent cannot invite until 8.9, as today. It can leave a space. Pages reload |
@@ -136,7 +134,7 @@ Changes 1.5 and 13.1 edit `state.rs`. Land them in that order.
 | 5.2 | Compare the two implementations | [labs#10959](https://github.com/commonfabric/labs/pull/10959) |  |  |
 | 12.7b, 12.7c, 12.7d | A sub-pattern writes a passed field; keeps state of its own; also in computed lists | branch `claude/child-session-state-66b773` |  | A trusted control inside such a part waits for 12.1 |
 | 15.3 | Requirements that contradict the guide | 15.1 |  |  |
-| 8.6 | No setting names who may give a command | 8.5 | specs#169 | Fields that it removes stop a harness from starting, with their names |
+| 8.6 | No setting names who may give a command |  | specs#169 | Fields that it removes stop a harness from starting, with their names |
 | 1.10 | A component says that a value is withheld | 1.5 |  | Until it lands, an input whose value is withheld looks empty, and typing replaces the value |
 | 7.7 | A name beside a text comes from the label | 7.1 |  |  |
 
@@ -171,8 +169,8 @@ One after the other, because they edit the same file: `event.rs`: 5.3, 5.4a,
 | Change | What | Needs | Specification | Until a later change |
 | --- | --- | --- | --- | --- |
 | 2.4 | Values leave with the clause | 2.3a | A | Open pages reload. Until 3.6, a copy of a private note that a call made closes when its person leaves the space that it came from. Until 3.8, a stored value that a handler passes to another space reads "Not shown to you" there for whoever is not in both |
-| 2.5 | A write keeps the label of its value | 2.3a, 2.5b, 1.5, 4.1 | A | **Deploy on the same day as 3.5.** Alone, a click passes a private value of a shared row on without its limit |
-| 3.5 | Use provenance; remove rules 1 and 2 | 3.1, 3.4, 4.1, 4.2, 2.5 | A, specs#158 | Alone, one private argument refuses the whole event. Run `bin/cf test patterns/` before and after and compare the labels of written rows |
+| 2.5 | A write keeps the label of its value | 2.3a, 2.5b, 1.5 | A | **Deploy on the same day as 3.5.** Alone, a click passes a private value of a shared row on without its limit |
+| 3.5 | Use provenance; remove rules 1 and 2 | 3.1, 3.4, 4.2, 2.5 | A, specs#158 | Alone, one private argument refuses the whole event. Run `bin/cf test patterns/` before and after and compare the labels of written rows |
 | 5.4b | Calls and values of the tab | 5.4a, branch `claude/child-session-state-66b773` |  | A tab open before reloads |
 | 5.5 | Collaborative text in the directory | 5.2 |  |  |
 | 5.6 | Cost of the directory's path | 5.4a, 5.5 |  |  |
@@ -194,7 +192,7 @@ One after the other, because they edit the same file: `event.rs`: 5.6, 10.3,
 | Change | What | Needs | Specification | Until a later change |
 | --- | --- | --- | --- | --- |
 | 13.10 | A missing value has no limit of its own | 1.5, 13.1, 2.5 and the conditional expression under "Later" in plan 2 | A | A field stored before with its default shows others "Not shown to you" |
-| 4.3 | A person's own copy keeps its author | 4.1, 3.5, 2.5 | specs#50 | A pattern that copies another person's text into a field for one's own words is refused: Lunch Poll, Topics, Lobby, FabriChat declare such fields. Run their tests first |
+| 4.3 | A person's own copy keeps its author | 3.5, 2.5 | specs#50 | A pattern that copies another person's text into a field for one's own words is refused: Lunch Poll, Topics, Lobby, FabriChat declare such fields. Run their tests first |
 | 3.6 | Remove the page analysis | 3.5 | specs#158 |  |
 | 3.7 | Guest frames | 3.5 |  | In Safari a hostile guest can still look up a host name, until 3.9 |
 | 6.6 | The caller limits the result | 6.5, [labs#11075](https://github.com/commonfabric/labs/pull/11075), 2.2, 3.5 | specs#166 | Removes the rule of labs#11075. Whoever runs a harness changes `profiles.json` |

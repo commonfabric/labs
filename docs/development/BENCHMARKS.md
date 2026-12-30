@@ -180,7 +180,7 @@ results for 90 days.
   pattern grows.
 - The job then times the Topics page in Chrome, on a generated board of 4,800
   topics at a 28 ms round trip and 15 Mbit/s, and
-  `tasks/add-topics-benchmarks.ts` adds 13 of its timings to the same
+  `tasks/add-topics-benchmarks.ts` adds 14 of its timings to the same
   report. They are charted at `/bench` and served by `/bench/runs.json` and
   `/bench/steps.json` under `match=topics%20page`. These times are mostly
   simulated network wait, so read them without the machine calibration. The
@@ -199,10 +199,11 @@ results for 90 days.
   first visit to a new server and also includes the first read of the board.
   "Server already running" is a second person's visit, and is the one to compare
   with a deployed server. The times of a save in a page run from the click to
-  the comment on that page. In the test page, a second person has the same topic
-  open. No time of a save includes the first save on a new server, which also
-  prepares the board for writing. The benchmark starts the server anew for each
-  sample.
+  the comment on that page. In the test page, one or two other people have the
+  same topic open, as the name of the time says. No time of a save includes the
+  first save on a new server, which also prepares the board for writing. The time
+  with two other people also leaves out the first save after the third person
+  arrives. The benchmark starts the server anew for each sample.
 
 - The job then opens pattern pages in the web shell and presses their controls
   with `deno task bench-pages`, and `tasks/add-page-benchmarks.ts` adds the times
@@ -290,6 +291,9 @@ page's first view.
 `runtime/client/bench/pages.work.json` holds the accepted counts. `--check` fails
 when bytes or rows grow by more than 10%, when a page or press needs another
 transaction or sync, or when a press that did not wait for the server now does.
+For each press, `rows` is the median over all rounds. When `firstRows` is
+present, the same 10% limit also applies separately to the row count from
+the first round alone. Later presses can reuse rows in memory.
 After an intended change, or after a gain, write the new counts with `--accept`
 and commit the file. A page without accepted counts also fails the check, which
 prints the page's counts.

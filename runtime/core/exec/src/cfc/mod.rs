@@ -29,7 +29,7 @@ impl Access {
 
 use crate::runtime::{Run, RunFault};
 use commonfabric_core_ir::plan::{ContextValue, ParameterSource, Text};
-use commonfabric_core_kernel::{Clearance, KernelFault, LabelDictionary, TimedLabel};
+use commonfabric_core_kernel::{Clearance, KernelFault, LabelDictionary, Observed, TimedLabel};
 
 use crate::{Datum, Refusal, RowKey, Value, World};
 
@@ -45,6 +45,8 @@ pub struct Session {
     review: Option<Rc<ReviewTarget>>,
     #[cfg(not(target_arch = "wasm32"))]
     template_review: Option<(ir::PlanHash, ir::HandlerId, u64, Rc<ir::UiContract>)>,
+    #[cfg(not(target_arch = "wasm32"))]
+    command: Option<Rc<GivenCommand>>,
     clearance: Clearance,
     partition: Vec<u8>,
     trust_context: Vec<u8>,
@@ -71,6 +73,8 @@ impl Session {
             review: None,
             #[cfg(not(target_arch = "wasm32"))]
             template_review: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            command: None,
             clearance,
             partition,
             trust_context,
@@ -332,6 +336,27 @@ pub(crate) fn join(
     right: &TimedLabel,
 ) -> Result<TimedLabel, Refusal> {
     labels.join_ids(left, right).map_err(|_| Refusal::Refused)
+}
+
+/// Adds an input to what a result depends on.
+pub(crate) fn depend(
+    labels: &mut LabelDictionary,
+    on: &mut Observed,
+    input: &TimedLabel,
+) -> Result<(), Refusal> {
+    labels.depend(on, input).map_err(|_| Refusal::Refused)
+}
+
+/// Gives a value computed from `label` and from what `on` observed its label.
+pub(crate) fn include(
+    labels: &mut LabelDictionary,
+    on: &Observed,
+    label: &mut TimedLabel,
+) -> Result<(), Refusal> {
+    let mut all = on.clone();
+    depend(labels, &mut all, label)?;
+    *label = labels.computed(&all);
+    Ok(())
 }
 
 /// Whether no label within a value restricts a reader. Integrity does not matter.
@@ -857,7 +882,9 @@ pub fn resolve(
 #[cfg(not(target_arch = "wasm32"))]
 mod review;
 #[cfg(not(target_arch = "wasm32"))]
-pub use review::{ReviewTarget, TemplateTarget, disclosure_text, hex as review_hex, review_number};
+pub use review::{
+    GivenCommand, ReviewTarget, TemplateTarget, disclosure_text, hex as review_hex, review_number,
+};
 
 mod diagnostics;
 pub use diagnostics::{Cause, SinkKind, diagnose};

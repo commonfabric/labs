@@ -65,6 +65,11 @@ fn ignore_invitation_by_secret<'de, D: serde::Deserializer<'de>>(
 #[derive(Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CreationPolicy {
+    /// In a comparison of event writers, send queue events to the directory
+    /// and count the diversions. A test can check that it exercised both.
+    #[cfg(feature = "measure")]
+    #[serde(skip)]
+    pub force_directory: Option<Arc<std::sync::atomic::AtomicUsize>>,
     #[cfg(test)]
     #[serde(skip)]
     pub(crate) before_invoke: Option<crate::exec_core::BeforeInvoke>,
@@ -145,6 +150,10 @@ pub(super) struct Live {
     // The large parts are in boxes, because each step of an evaluation moves this
     // value.
     pub application: Box<super::application::Worker>,
+    /// What the reads of this space found in other spaces. All but `foreign` is
+    /// for the current turn.
+    pub notes: Box<super::application::ReadNotes>,
+
     pub reader: Box<std::cell::RefCell<commonfabric_core_store::binding::Reader>>,
     pub instance: SpaceId,
     pub generation: u64,
@@ -199,6 +208,7 @@ impl Live {
         Self {
             core,
             application: Box::new(application),
+            notes: Default::default(),
 
             reader: Box::new(std::cell::RefCell::new(reader)),
             instance,
@@ -222,6 +232,7 @@ impl Live {
         drop(self.engine);
         drop(self.reader);
         drop(self.application);
+        drop(self.notes);
         self.core.into_store()?.park()?;
         Ok(dirty)
     }
@@ -236,6 +247,8 @@ pub(super) struct ReadLane {
 }
 
 type Readers = Arc<Mutex<Option<ReadLane>>>;
+/// Presses, each with the generation and position of the change it began.
+type Presses = BTreeSet<((u64, u64), String)>;
 
 pub(crate) struct SpaceSlot {
     readers: Readers,
@@ -1039,6 +1052,9 @@ pub(crate) struct Shared {
     /// since. Empty at a start, for the files can have changed before it.
     revocations_read: Mutex<BTreeSet<SpaceId>>,
     pub(super) published: Mutex<BTreeMap<SpaceId, (u64, u64)>>,
+    /// The presses that began the changes of a space that its readers have not
+    /// been told of yet, by the position of the change.
+    pub(super) pressed: Mutex<BTreeMap<SpaceId, Presses>>,
     /// The chain of rules that runs in each space (VIEW-70).
     pub(super) chains: Mutex<BTreeMap<SpaceId, super::routing::Chain>>,
     /// The sessions that read each space from another one. Locked after
@@ -1289,6 +1305,7 @@ impl Directory {
             federation: Default::default(),
             waves: Default::default(),
             published: Default::default(),
+            pressed: Default::default(),
             chains: Default::default(),
             watchers: Default::default(),
             followed: Default::default(),
@@ -2576,6 +2593,10 @@ impl Shared {
             .lock()
             .unwrap()
             .retain(|id, _| registry.slots.contains_key(id));
+        self.pressed
+            .lock()
+            .unwrap()
+            .retain(|id, _| registry.slots.contains_key(id));
         self.chains
             .lock()
             .unwrap()
@@ -2755,6 +2776,7 @@ impl Shared {
         let root = self.space_root(id);
         publish(&root, id, &Registration::Deleted)?.sync_all()?;
         slot.record = Registration::Deleted;
+        self.pressed.lock().unwrap().remove(&id);
         self.following.deleted(id);
         self.columns.remove_space(id);
         self.file_deadlines.lock().unwrap().remove(&id);
@@ -3265,6 +3287,7 @@ impl Shared {
         self.ingress.lock().unwrap().remove(&id);
         self.file_deadlines.lock().unwrap().remove(&id);
         self.failed_effects.lock().unwrap().remove(&id);
+        self.pressed.lock().unwrap().remove(&id);
         self.catalog.credit(id)?;
         if matches!(
             self.admit_local(id),

@@ -229,6 +229,66 @@ fn mutation(
     assert_rejection(verify_plan(&changed).unwrap_err(), expected);
 }
 
+#[test]
+fn replacing_a_required_record_field_needs_a_present_value_of_the_right_case() {
+    let mut plan = fixture();
+    let choice = TypeId(plan.types.len() as u32);
+    let optional = TypeId(choice.0 + 1);
+    let object = TypeId(choice.0 + 2);
+    plan.types.extend([
+        TypeDef::Union {
+            cases: PlanTable::from([(0, INT), (1, BOOL)]),
+        },
+        TypeDef::Optional { value: INT },
+        TypeDef::Record {
+            fields: PlanTable::from([(0, field(INT))]),
+        },
+    ]);
+    let read = |tag| {
+        instruction(
+            Some(INT),
+            Operation::UnionGet {
+                union: ValueId(4),
+                tag,
+            },
+        )
+    };
+    let replace = |value| {
+        instruction(
+            Some(object),
+            Operation::RecordWith {
+                record: ValueId(6),
+                fields: vec![RecordEntry { field: 0, value }],
+            },
+        )
+    };
+    plan.functions[0].body.instructions = vec![
+        instruction(
+            Some(INT),
+            Operation::Constant {
+                constant: ConstantId(0),
+            },
+        ),
+        instruction(
+            Some(choice),
+            Operation::UnionNew {
+                tag: 0,
+                value: ValueId(3),
+            },
+        ),
+        read(0),
+        instruction(Some(object), record(0, ValueId(3))),
+        instruction(Some(optional), Operation::OptionalNone),
+        replace(ValueId(5)),
+    ];
+    mutation(&plan, UnprovenProjection, |plan| {
+        plan.functions[0].body.instructions[2] = read(1);
+    });
+    mutation(&plan, OperandType, |plan| {
+        plan.functions[0].body.instructions[5] = replace(ValueId(7));
+    });
+}
+
 /// The runtime fills in the declared default of a field that a new row's
 /// record leaves out. Nothing else can use such a record.
 #[test]
@@ -258,6 +318,36 @@ fn a_new_row_can_leave_out_a_field_with_a_default() {
         let instructions = &mut plan.functions[0].body.instructions;
         instructions[1] = instruction(Some(ROW), Operation::Copy { value: ValueId(3) });
         instructions.push(creation(ValueId(4)));
+    });
+
+    // An optional operand also needs a default and cannot pass for a
+    // complete row even though the field occurs in the record.
+    let mut conditional = plan.clone();
+    let optional = TypeId(conditional.types.len() as u32);
+    conditional.types.push(TypeDef::Optional { value: INT });
+    conditional.functions[0].body.instructions = vec![
+        instruction(Some(optional), Operation::OptionalNone),
+        instruction(
+            Some(ROW),
+            Operation::RecordNew {
+                fields: vec![RecordEntry {
+                    field: FIELD.0,
+                    value: ValueId(3),
+                }],
+            },
+        ),
+        creation(ValueId(4)),
+    ];
+    mutation(&conditional, OperandType, |plan| {
+        let relation = plan.relations.get_mut(&RELATION).unwrap();
+        relation.fields.get_mut(&FIELD).unwrap().default = None;
+    });
+    mutation(&conditional, OperandType, |plan| {
+        plan.functions[0].body.instructions[2] =
+            instruction(Some(ROW), Operation::Copy { value: ValueId(4) });
+    });
+    mutation(&conditional, OperandType, |plan| {
+        plan.types[optional.0 as usize] = TypeDef::Optional { value: BOOL };
     });
 
     // A nested block receives the record too, and can only create the row.
@@ -8459,6 +8549,122 @@ fn instance_ref_exports_match_structurally_across_interface_ids() {
         &certified_provider_verified,
         certified_remote
     ));
+}
+
+/// Whoever has a reference to a pattern supplies its inputs, and whoever calls a
+/// verb supplies its event.
+#[test]
+fn what_a_reader_supplies_is_compared_the_other_way_round() {
+    let name = |name: &str| ExportName {
+        current: name.into(),
+        former: BTreeSet::new(),
+    };
+    let contract = || MinimumInterface {
+        inputs: PlanTable::new(),
+        outputs: PlanTable::new(),
+        queries: PlanTable::new(),
+        verbs: PlanTable::new(),
+        allow_skip: false,
+    };
+    // A pattern that takes a card with these fields, and perhaps a note. Another
+    // instance has a verb with such a card in its event.
+    let plan = |fields: &[&str], note: Option<bool>| {
+        let mut plan = fixture();
+        let member = |field: &str, ty, optional| ContractField {
+            name: name(field),
+            ty: FieldType {
+                ty,
+                optional,
+                requires_integrity: None,
+            },
+        };
+        let mut add = |def| {
+            plan.types.push(def);
+            TypeId(plan.types.len() as u32 - 1)
+        };
+        let card = add(TypeDef::Reference {
+            kind: RefKind::Instance {
+                interface: InterfaceId(1),
+            },
+        });
+        let kind = add(TypeDef::Reference {
+            kind: RefKind::PatternRef {
+                interface: InterfaceId(2),
+            },
+        });
+        let peer = add(TypeDef::Reference {
+            kind: RefKind::Instance {
+                interface: InterfaceId(3),
+            },
+        });
+        let event = add(TypeDef::Row {
+            fields: [(FieldId(1), field(card))].into(),
+        });
+        let signature = add(TypeDef::Signature {
+            parameters: vec![card],
+            result: STRING,
+        });
+        let text = add(TypeDef::Optional { value: STRING });
+        let mut shown = contract();
+        for (id, field) in (1..).zip(fields) {
+            let id = ExportFieldId(id);
+            shown.outputs.insert(id, member(field, STRING, false));
+        }
+        let mut pattern = contract();
+        pattern
+            .inputs
+            .insert(ExportFieldId(11), member("card", card, false));
+        if let Some(optional) = note {
+            // The compiler states an optional input in the type.
+            let note = member("note", if optional { text } else { STRING }, false);
+            pattern.inputs.insert(ExportFieldId(12), note);
+        }
+        let mut called = contract();
+        called.verbs.insert(
+            VerbId(21),
+            ContractVerb {
+                name: name("keep"),
+                argument_row_type: event,
+                result: STRING,
+                caller_requirements: None,
+            },
+        );
+        for (id, contract) in (1..).zip([shown, pattern, called]) {
+            plan.interface.requires.insert(InterfaceId(id), contract);
+        }
+        (plan, card, kind, peer, event, signature)
+    };
+    let (reader, card, kind, peer, event, signature) = plan(&["title", "more"], None);
+    let reader = verify_plan(&reader).unwrap();
+    for (fields, note, gives, takes_card) in [
+        (&["title", "more"][..], None, true, true),
+        (&["title"], None, false, true),
+        (&["title", "more", "date"], None, true, false),
+        (&["title"], Some(true), false, true),
+        (&["title"], Some(false), false, true),
+        (&["title", "more", "date"], Some(true), true, false),
+    ] {
+        let (other, ..) = plan(fields, note);
+        let other = verify_plan(&other).unwrap();
+        let accepts = |ty| reader.accepts_export(ty, &other, ty);
+        assert_eq!(accepts(card), gives, "{fields:?}");
+        // Only the pattern asks for a note. The reader can omit an optional one.
+        let takes_pattern = takes_card && note != Some(false);
+        assert_eq!(accepts(kind), takes_pattern, "{fields:?} {note:?}");
+        assert_eq!(accepts(peer), takes_card, "{fields:?}");
+        assert_eq!(accepts(signature), takes_card, "{fields:?}");
+
+        // A captured event keeps its card when the contract changes. A pattern
+        // cannot replace the card, and the event still needs the same fields.
+        assert!(reader.keeps_stored(event, &other, event));
+        assert!(reader.keeps_stored(kind, &other, kind));
+        assert!(!reader.keeps_stored(card, &other, kind));
+        assert!(!reader.keeps_stored(event, &other, ROW));
+        // A verb can be sent any instance, and a pattern whose inputs it can name.
+        let takes = |ty| reader.accepts_argument(ty, &other, ty);
+        assert!(takes(card) && takes(peer), "{fields:?}");
+        assert_eq!(takes(kind), note != Some(false), "{fields:?} {note:?}");
+    }
 }
 
 #[test]

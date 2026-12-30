@@ -1395,11 +1395,31 @@ pub(super) const NOBODY: PrincipalId = PrincipalId([0; 32]);
 
 // Only a live verified session can supply narrowed authority. Persist
 // its identity and attribution, never a reusable credential.
-#[derive(Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub(super) struct RuleWriter {
     pub actor: PrincipalId,
     pub session: Option<SpaceId>,
     pub proof: Option<commonfabric_core_store::space::Provenance>,
+    /// The presses that began the chain of the change, by their `press_id`.
+    /// The rule queue stores them in a column of their own.
+    #[serde(skip)]
+    pub presses: Vec<String>,
+}
+
+/// Two are equal if the changes came from the same person and session, whatever
+/// presses began them.
+impl PartialEq for RuleWriter {
+    fn eq(&self, other: &Self) -> bool {
+        (self.actor, self.session, &self.proof) == (other.actor, other.session, &other.proof)
+    }
+}
+
+impl Eq for RuleWriter {}
+
+/// Names the event of a press. A space never uses an event number twice, also
+/// not after a restore.
+pub(super) fn press_id(space: SpaceId, ingress: u64) -> String {
+    format!("{}/{ingress}", crate::auth::hex(&space))
 }
 
 impl RuleWriter {
@@ -1414,6 +1434,7 @@ impl RuleWriter {
                 })
                 .map(|p| p.id),
             proof: peer.and_then(Peer::provenance),
+            presses: vec![],
         }
     }
 
@@ -1424,6 +1445,7 @@ impl RuleWriter {
             actor,
             session: Some(Self::ENDED),
             proof: None,
+            presses: vec![],
         }
     }
 
@@ -1740,7 +1762,7 @@ struct RuleTurn {
 #[derive(Clone)]
 enum Rules {
     /// Those that wait for one change, which a wave brings.
-    Wave(RuleTurn),
+    Wave(Box<RuleTurn>),
     Run(Attempt),
 }
 
@@ -3298,17 +3320,17 @@ impl Shared {
     pub(super) fn finish_sources(self: &Arc<Self>, live: &mut Live) -> HostResult<()> {
         use crate::exec_core::Target;
         live.finish_links();
-        live.application.sources.get_mut().clear();
-        live.application.cuts.get_mut().clear();
-        let observed = std::mem::take(live.application.observed.get_mut());
-        let dependencies = std::mem::take(live.application.remote_dependencies.get_mut());
-        let mut busy = std::mem::take(live.application.busy_sources.get_mut());
-        let blocked = std::mem::take(live.application.blocked.get_mut());
+        live.notes.sources.get_mut().clear();
+        live.notes.cuts.get_mut().clear();
+        let observed = std::mem::take(live.notes.observed.get_mut());
+        let dependencies = std::mem::take(live.notes.remote_dependencies.get_mut());
+        let mut busy = std::mem::take(live.notes.busy_sources.get_mut());
+        let blocked = std::mem::take(live.notes.blocked.get_mut());
         let id = live.core.space_id();
         // An image's arrival refreshes its views. A retry before then would
         // meet the same answer.
         busy.retain(|&source| !self.elsewhere(source));
-        let images = live.application.remote.take();
+        let images = live.notes.remote.take();
         let changes = live.with_space_engine(|core| Ok(core.take_dependency_changes()))?;
         let candidates: Vec<_> = changes
             .iter()
@@ -3401,7 +3423,7 @@ impl Shared {
         }
         let mut retry = BTreeSet::new();
         let mut waits = vec![];
-        live.application
+        live.notes
             .foreign
             .get_mut()
             .retain(|&(peer, source, instance, ..), entry| {
@@ -3561,6 +3583,8 @@ impl Shared {
         Ok(targets)
     }
 
+    /// The engine queue accepts no reviewed event. A press goes through the
+    /// directory even on a mounted engine, and publishes through `invalidate_from`.
     pub(super) fn stage_engine_rules(
         self: &Arc<Self>,
         store: &commonfabric_core_store::binding::Store,
@@ -3589,7 +3613,7 @@ impl Shared {
     pub(super) fn invalidate_from(
         self: &Arc<Self>,
         home: SpaceId,
-        writer: Option<RuleCause>,
+        mut writer: Option<RuleCause>,
     ) -> HostResult<()> {
         let cut = self.unpublished_cut(home);
         let (ranks, rule_targets) = self.delivery_graph(home, cut.is_some())?;
@@ -3600,6 +3624,29 @@ impl Shared {
         }
         // Publication and admission to overlapping waves follow queue order.
         let mut waves = self.waves.lock().unwrap();
+        // A refresh without a writer can see the head before the writer has
+        // queued its rules. Leave those presses and their position for the
+        // writer. A later head can already have presses of its own.
+        let known = self.published.lock().unwrap().get(&home).copied();
+        let cut = cut.filter(|&cut| {
+            if Some(cut) <= known {
+                return false;
+            }
+            let pressed = self.pressed.lock().unwrap();
+            let Some(presses) = pressed.get(&home) else {
+                return true;
+            };
+            let mut new = presses
+                .iter()
+                .filter(|(at, _)| at.0 == cut.0 && Some(*at) > known && *at <= cut);
+            let Some(cause) = &mut writer else {
+                return new.next().is_none();
+            };
+            for (_, press) in new {
+                super::catalog::add_presses(&mut cause.writer.presses, std::slice::from_ref(press));
+            }
+            true
+        });
         let mut pending = Vec::new();
         if let Some(cut) = cut {
             if let Some(cause) = &writer
@@ -3618,6 +3665,17 @@ impl Shared {
             }
             self.published.lock().unwrap().insert(home, cut);
             self.end_chain(home);
+        }
+        // A failed queue write leaves the presses for a retry. An edit to
+        // personal rows alone can leave the shared position unchanged.
+        if let Some(through) = cut.or(known) {
+            let mut pressed = self.pressed.lock().unwrap();
+            if let Some(presses) = pressed.get_mut(&home) {
+                presses.retain(|(at, _)| *at > through);
+                if presses.is_empty() {
+                    pressed.remove(&home);
+                }
+            }
         }
         let peer = writer.and_then(|cause| cause.peer);
         let pending = self.start_runs(&mut waves, pending, &mounted, &peer);
@@ -3914,7 +3972,7 @@ impl Shared {
                         let wake = rule_targets.contains(&id);
                         let cause = pending.iter().find(|c| c.consumer == id);
                         let rules = cause.map(|cause| {
-                            Rules::Wave(RuleTurn {
+                            Rules::Wave(Box::new(RuleTurn {
                                 cause: cause.clone(),
                                 peer: peer.clone(),
                                 current,
@@ -3922,7 +3980,7 @@ impl Shared {
                                 deferred: deferred.clone(),
                                 #[cfg(test)]
                                 executed: executed.clone(),
-                            })
+                            }))
                         });
                         // Refuse a superseded cut without consuming newer rows.
                         if !current && rules.is_none() {
@@ -4440,11 +4498,11 @@ impl Shared {
             let mut refreshed = Done;
             if turn.slot.live.is_some()
                 && let Err(e) = turn.slot.update(|mut live| {
-                    *live.application.sources.get_mut() = turns;
+                    *live.notes.sources.get_mut() = turns;
                     let mut live = live.refresh_home(homes, &directory.policy)?;
                     match rules {
                         Some(Rules::Wave(turn)) => {
-                            (live, busy) = directory.fire_queued(live, turn, &held)?;
+                            (live, busy) = directory.fire_queued(live, *turn, &held)?;
                         }
                         Some(Rules::Run(attempt)) => {
                             (live, busy, refreshed) = attempt.fire(&directory, live, &held)?;
@@ -5247,6 +5305,15 @@ impl Shared {
                         &self.policy,
                         access == Role::Sender,
                     );
+                    // Only dispatch diverts a press. The check for a Home
+                    // dependency can classify it again before it runs.
+                    #[cfg(feature = "measure")]
+                    if invocation.is_none()
+                        && let Some(count) = &self.policy.force_directory
+                    {
+                        count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        invocation = Some(super::engine::Invocation::Action);
+                    }
                     // A handler number may resolve to an exported verb even
                     // when the signed request did not explicitly name one.
                     if !matches!(invocation, Some(super::engine::Invocation::Export(_)))
@@ -5624,7 +5691,7 @@ impl Shared {
                     })
                 });
                 let Some(evaluated) = evaluated else {
-                    live.application.forget_reads();
+                    live.notes.forget_reads();
                     peer.refuse(&request);
                     return Ok(());
                 };
@@ -5632,7 +5699,7 @@ impl Shared {
                     // A statement that ended early can leave a gap in what the
                     // read has gathered, so that all of it is dropped.
                     drop(evaluated);
-                    live.application.forget_reads();
+                    live.notes.forget_reads();
                     return Ok(());
                 }
                 if let Some((mut demand, rows, issues, activation)) = evaluated? {
@@ -5646,12 +5713,12 @@ impl Shared {
                         {
                             let wait = self.home_closed_for_ms(space);
                             peer.defer_for(&request, wait.unwrap_or(peer.limits.retry_after_ms));
-                            live.application.forget_reads();
-                        } else if live.application.busy_sources.borrow().is_empty() {
+                            live.notes.forget_reads();
+                        } else if live.notes.busy_sources.borrow().is_empty() {
                             peer.refuse_bound(&request, demand.limit());
                         } else {
                             peer.busy(&request);
-                            live.application.forget_reads();
+                            live.notes.forget_reads();
                         }
                         return Ok(());
                     };
@@ -5660,10 +5727,10 @@ impl Shared {
                         if options.once
                             && !app
                                 .dependencies
-                                .is_disjoint(&live.application.busy_sources.borrow())
+                                .is_disjoint(&live.notes.busy_sources.borrow())
                         {
                             peer.busy(&request);
-                            live.application.forget_reads();
+                            live.notes.forget_reads();
                             return Ok(());
                         }
                     }
@@ -5687,7 +5754,7 @@ impl Shared {
                         },
                     )?;
                     if !options.once && !self.make_room_elsewhere(peer, id, m.sub_id) {
-                        live.application.forget_reads();
+                        live.notes.forget_reads();
                         peer.busy(&request);
                         return Ok(());
                     }
@@ -5847,7 +5914,7 @@ impl Shared {
                     // The view has taken over a part of the new window, and its
                     // session has ended or is about to end the subscription.
                     live.subscribers.insert(peer.id, subscriber);
-                    live.application.forget_reads();
+                    live.notes.forget_reads();
                     undo_subscribe(slot, peer, id, m.sub_id)?;
                     if withdrawn {
                         peer.refuse(&request);
@@ -5857,7 +5924,7 @@ impl Shared {
                 if deferred {
                     live.subscribers.insert(peer.id, subscriber);
                     peer.busy(&request);
-                    live.application.forget_reads();
+                    live.notes.forget_reads();
                     return Ok(());
                 }
                 if let Some((delta, positions)) = delta {
@@ -6096,7 +6163,7 @@ impl Shared {
                     }
                     crate::protocol::Outcome::Busy { .. } => {
                         peer.await_repeat(&admission, id, &m.client_event_id);
-                        live.application.forget_reads();
+                        live.notes.forget_reads();
                     }
                     _ => {}
                 }
@@ -6335,7 +6402,7 @@ impl Shared {
                         )?,
                         None => live.application_event(peer, m, &self.policy, &effects, branch)?,
                     };
-                    let missing = std::mem::take(&mut live.application.remote.get_mut().missing);
+                    let missing = std::mem::take(&mut live.notes.remote.get_mut().missing);
                     if !missing.is_empty() {
                         if admission.aside.is_some() {
                             held = Some(missing);
@@ -6352,7 +6419,7 @@ impl Shared {
                             );
                     if matches!(&kind, Some(crate::protocol::Outcome::Busy { .. })) {
                         peer.await_repeat(&admission, id, &m.client_event_id);
-                        live.application.forget_reads();
+                        live.notes.forget_reads();
                     }
                     let event = kind.map(|kind| EventOutcome {
                         client_event_id: m.client_event_id.clone(),
@@ -7907,6 +7974,51 @@ pub(super) mod tests {
         }
     }
 
+    /// A publication can leave presses pending until a writer retries it.
+    /// Only the live space can still publish them.
+    #[tokio::test]
+    async fn retiring_a_space_forgets_only_its_own_pending_presses() -> HostResult<()> {
+        let host = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
+        let (_lease, peer, _output) = connect(&host);
+        let dir = tempfile::tempdir()?;
+        let directory = super::super::Directory::open(
+            dir.path(),
+            super::super::CreationPolicy {
+                default: Some(4),
+                ..Default::default()
+            },
+        )?;
+        let shared = &directory.shared;
+        let (live, _) = create_seeded(&directory, &peer, 2)?;
+        let (closed, _) = create_seeded(&directory, &peer, 3)?;
+        let (deleted, _) = create_seeded(&directory, &peer, 4)?;
+        let active = shared.turn(live).await.unwrap();
+        let mut closing = shared.turn(closed).await.unwrap();
+        closing.slot.wake(shared, closed)?;
+        let mut deleting = shared.turn(deleted).await.unwrap();
+        let retired = [8; 32];
+        let press = ((0, 1), "pending".to_owned());
+        for source in [live, closed, deleted, retired] {
+            shared
+                .pressed
+                .lock()
+                .unwrap()
+                .insert(source, [press.clone()].into());
+        }
+        shared.close(closing)?;
+        assert!(!shared.pressed.lock().unwrap().contains_key(&closed));
+        shared.delete(deleted, &mut deleting.slot)?;
+        assert!(!shared.pressed.lock().unwrap().contains_key(&deleted));
+        drop(deleting);
+        directory.park_idle(std::time::Duration::ZERO)?;
+        assert_eq!(
+            *shared.pressed.lock().unwrap(),
+            [(live, [press].into())].into()
+        );
+        drop(active);
+        Ok(())
+    }
+
     #[tokio::test]
     async fn a_delivery_graph_asks_no_revocation_provider() -> HostResult<()> {
         // The graph holds the watcher lock, and the provider can block.
@@ -8424,7 +8536,7 @@ pub(super) mod tests {
             ),
             "{unread:?}"
         );
-        live.application.busy_sources.get_mut().insert(closed);
+        live.notes.busy_sources.get_mut().insert(closed);
         let delay =
             |live: &super::Live| match live.before_admission(&peer, ReasonClass::Unavailable) {
                 Outcome::Busy { retry_after_ms } => retry_after_ms,
@@ -8433,9 +8545,9 @@ pub(super) mod tests {
         // The event needs both sources, so it waits for the longer delay.
         let soon = peer.limits.retry_after_ms;
         assert!(delay(live) < soon);
-        live.application.busy_sources.get_mut().insert(source);
+        live.notes.busy_sources.get_mut().insert(source);
         assert_eq!(delay(live), soon);
-        live.application.busy_sources.get_mut().remove(&closed);
+        live.notes.busy_sources.get_mut().remove(&closed);
         let outcome = || live.before_admission(&peer, ReasonClass::Unavailable);
 
         assert!(matches!(outcome(), Outcome::Busy { .. }));
@@ -21002,11 +21114,11 @@ export const Wall=pattern((s:PatternState<State>)=>({hang:hang(s),write:write(s)
         let mut turn = shared.turn(wall.id).await?;
         turn.slot.wake(shared, wall.id)?;
         for (n, name, reads) in [(2, "write", false), (3, "total", true)] {
-            let application = &mut turn.slot.live.as_mut().unwrap().application;
-            application.remote_dependencies.get_mut().clear();
+            let notes = &mut turn.slot.live.as_mut().unwrap().notes;
+            notes.remote_dependencies.get_mut().clear();
             wall.submit(shared, &mut turn, n, &peer, name)?;
-            let application = &turn.slot.live.as_ref().unwrap().application;
-            let read = application.remote_dependencies.borrow();
+            let notes = &turn.slot.live.as_ref().unwrap().notes;
+            let read = notes.remote_dependencies.borrow();
             // The check loads everything as well.
             let reads = reads || crate::exec_core::cursor::check_loads();
             assert_eq!(read.contains(&board.id), reads, "{name}");
@@ -23096,6 +23208,7 @@ export const Reader=pattern((s:PatternState<State>)=>{
             actor: person(peer),
             session: Some([9; 32]),
             proof: None,
+            presses: vec![],
         };
         type Writer<'a> = &'a dyn Fn(&Peer) -> RuleWriter;
         let writers: [(Writer<'_>, usize); 3] = [
@@ -23309,6 +23422,7 @@ export const Page=pattern((s:PatternState<State>)=>({
             actor,
             session: Some(peer.id),
             proof: None,
+            presses: vec![],
         };
         assert_eq!(writer.began(Some(&peer)), actor);
         drop(lease);
@@ -23650,6 +23764,40 @@ export const Watcher=pattern((s:PatternState<State>)=>{
         rules_have_run(shared).await?;
         assert_eq!(watcher.sent(dir.path())?, 1);
         Ok(())
+    }
+
+    /// Two presses change the board before the rule that reads it can run. The
+    /// rule runs once for both, so both began what it sends.
+    #[tokio::test]
+    async fn a_rule_that_answers_two_changes_has_the_presses_of_both() -> HostResult<()> {
+        let host = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
+        let (_lease, peer, _output) = connect(&host);
+        let dir = tempfile::tempdir()?;
+        let directory = open_watched(dir.path())?;
+        let shared = &directory.shared;
+        let (board, [watcher, _]) = watched_board(&directory, &peer).await?;
+        let mut rules = shared.turn(watcher.id).await.unwrap();
+        rules.slot.wake(shared, watcher.id)?;
+        let mut turn = shared.turn(board.id).await.unwrap();
+        for event in [2, 3] {
+            board.act(shared, &mut turn, (event, &peer), "add", None)?;
+        }
+        drop(turn);
+        let waiting = || shared.catalog.waiting_rules(watcher.id, board.id);
+        for (rule, press) in waiting()?.iter().zip(["first", "second"]) {
+            shared.catalog.keep_presses(rule.id, &[press.into()])?;
+        }
+        let attempt = Attempt::new((watcher.id, board.id));
+        let held = [watcher.id].into();
+        rules
+            .slot
+            .update(|live| Ok(attempt.fire(shared, live, &held)?.0))?;
+        // The queue keeps both changes until the evaluation is settled.
+        let waiting = waiting()?.into_iter().map(|rule| rule.writer.presses);
+        let waiting: Vec<_> = waiting.collect();
+        assert_eq!(waiting, [vec!["first"], vec!["second", "first"]]);
+        drop(rules);
+        rules_have_run(shared).await
     }
 
     /// Two people change the board one after the other. The rule was to run for
@@ -25935,7 +26083,8 @@ export const Tasks=pattern((s:PatternState<State>)=>{
         let dir = tempfile::tempdir()?;
         let source = [1; 32];
         let target = [2; 32];
-        let first = RuleWriter::new(PrincipalId([3; 32]), None);
+        let mut first = RuleWriter::new(PrincipalId([3; 32]), None);
+        first.presses = vec![press_id(source, 7)];
         let next = RuleWriter::new(PrincipalId([4; 32]), None);
         let catalog = Catalog::open(dir.path(), false)?;
         for (cut, writer) in [(1, &first), (1, &next), (2, &next)] {
@@ -25945,8 +26094,10 @@ export const Tasks=pattern((s:PatternState<State>)=>{
         let catalog = Catalog::open(dir.path(), false)?;
         let causes = catalog.pending_rules(None)?;
         assert_eq!(causes.len(), 2);
-        assert_eq!(causes[0].writer.actor, first.actor);
-        assert_eq!(causes[1].writer.actor, next.actor);
+        for (cause, writer) in causes.iter().zip([&first, &next]) {
+            assert!(cause.writer == *writer);
+            assert_eq!(cause.writer.presses, writer.presses);
+        }
         Ok(())
     }
 
@@ -26811,6 +26962,12 @@ export const Work=pattern((s:PatternState<State>)=>{
                     let mut turn = shared.turn(source).await.unwrap();
                     turn.slot.wake(shared, source)?;
                     shared.published.lock().unwrap().insert(source, (0, 0));
+                    let press = ((0, 1), "pending".to_owned());
+                    shared
+                        .pressed
+                        .lock()
+                        .unwrap()
+                        .insert(source, [press.clone()].into());
                     let db = rusqlite::Connection::open(dir.path().join("catalog.sqlite"))?;
                     db.execute_batch(
                         "CREATE TRIGGER refuse_queue BEFORE INSERT ON rule_queue
@@ -26832,6 +26989,7 @@ export const Work=pattern((s:PatternState<State>)=>{
                     assert!(output.try_recv().is_err());
                     assert_eq!(shared.published.lock().unwrap()[&source], (0, 0));
                     assert!(shared.catalog.pending_rules(None)?.is_empty());
+                    assert!(shared.pressed.lock().unwrap()[&source].contains(&press));
                     db.execute_batch("DROP TRIGGER refuse_queue")?;
                 } else {
                     if let Some((damaged, from, to)) = damage {
@@ -26863,6 +27021,18 @@ export const Work=pattern((s:PatternState<State>)=>{
                     let mut turn = shared.turn(space).await.unwrap();
                     turn.slot.wake(shared, space)?;
                     shared.published.lock().unwrap().insert(space, (0, 0));
+                    // The readers already know the change of the first press.
+                    let later = ((0, 2), "later".to_owned());
+                    let presses = [
+                        ((0, 0), "known".into()),
+                        ((0, 1), "new".into()),
+                        later.clone(),
+                    ];
+                    shared.pressed.lock().unwrap().insert(space, presses.into());
+                    // A refresh races the publication by the writer.
+                    shared.invalidate_from(space, None)?;
+                    assert_eq!(shared.published.lock().unwrap()[&space], (0, 0));
+                    assert_eq!(shared.pressed.lock().unwrap()[&space].len(), 2);
                     shared.invalidate_from(
                         space,
                         Some(RuleCause {
@@ -26870,8 +27040,24 @@ export const Work=pattern((s:PatternState<State>)=>{
                             peer: None,
                         }),
                     )?;
+                    assert_eq!(
+                        shared.pressed.lock().unwrap()[&space],
+                        [later.clone()].into()
+                    );
+                    // A personal edit leaves the shared position unchanged.
+                    shared
+                        .pressed
+                        .lock()
+                        .unwrap()
+                        .get_mut(&space)
+                        .unwrap()
+                        .insert(((0, 1), "personal".into()));
+                    shared.invalidate_from(space, None)?;
+                    assert_eq!(shared.pressed.lock().unwrap()[&space], [later].into());
                 }
-                assert_eq!(shared.catalog.pending_rules(None)?.len(), 2);
+                let pending = shared.catalog.pending_rules(None)?;
+                let presses: Vec<_> = pending.iter().map(|rule| &rule.writer.presses).collect();
+                assert_eq!(presses, [&["new".to_owned()], &["new".to_owned()]]);
                 drop(hold);
                 // The current-thread executor has reserved both waves but
                 // has yet to poll either. The ancestor turn itself is free.
@@ -27399,6 +27585,7 @@ export const Work=pattern((s:PatternState<State>)=>{
             journal_gap_gen: 0,
             core,
             application: Box::new(application),
+            notes: Default::default(),
             reader: Box::new(reader.into()),
             instance: [6; 32],
             generation: 1,
