@@ -448,7 +448,22 @@ describe("shared-note", { ignore: unitOnly }, () => {
       }
 
       for (const viewer of viewers) await checkReply(viewer);
-      await alice.click("Resolve");
+      await alice.hold();
+      await commitGesture(alice.socket, async () => {
+        await alice.button("Resolve").click();
+        await alice.page.locator("html[data-held='1']").waitFor({
+          state: "attached",
+        });
+        const preview = alice.page.getByText("Resolved", exact);
+        await preview.waitFor();
+        expect(await preview.getAttribute("aria-busy")).toBe("true");
+        expect(await bob.page.getByText("Resolved", exact).count()).toBe(0);
+        await bob.button("Resolve").waitFor();
+        await alice.release();
+      });
+      await alice.page.getByText("Resolved", exact).and(
+        alice.page.locator("span:not([aria-busy])"),
+      ).waitFor();
       await bob.page.getByText("Resolved", exact).waitFor();
 
       await Promise.all(viewers.map((viewer) => viewer.reload()));
