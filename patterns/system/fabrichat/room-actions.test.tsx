@@ -12,7 +12,7 @@ import { FabriChat } from "./main.tsx";
 
 /** A room shows joined participants, including those who have never posted. */
 export const participants =
-  test("scopes participants to this room and has no member picker", (t) => {
+  test("only an owner picks people, and leaving removes the participant", (t) => {
     const ada = t.owner("Ada");
     const bea = t.writer("Bea");
     const room = FabriChat({
@@ -25,9 +25,9 @@ export const participants =
     return [
       ada.sees(room.participants, [{ name: "Bea" }]),
       bea.sees(room.participants, [{ name: "Bea" }]),
-      ada.lacks(control("cf-principal-input", "", room)),
-      bea.lacks(control("cf-principal-input", "", room)),
-      bea.sends(room.left, undefined),
+      ada.sees(control("cf-person-input", "", room).count, 1),
+      bea.lacks(control("cf-person-input", "", room)),
+      bea.presses(button("Leave", room)),
       ada.sees(room.participants, []),
     ];
   });

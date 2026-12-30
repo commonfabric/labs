@@ -4043,6 +4043,59 @@ impl<'a> Lower<'a, '_> {
                 )?;
                 self.write(f, name, u.span, v)
             }
+            Expression::CallExpression(c) if matches!(self.graph.operation(&f.file, c)?, Ty::Method(owner, _) if matches!(&**owner, Ty::Builtin(n) if n == "space")) =>
+            {
+                let Ty::Method(_, method) = self.graph.operation(&f.file, c)? else {
+                    unreachable!()
+                };
+                let action = match method.as_str() {
+                    "give" => match c.arguments[1]
+                        .as_expression()
+                        .map(Expression::get_inner_expression)
+                    {
+                        Some(Expression::StringLiteral(role)) if role.value == "reader" => {
+                            SpaceAction::GiveReader
+                        }
+                        Some(Expression::StringLiteral(role)) if role.value == "writer" => {
+                            SpaceAction::GiveWriter
+                        }
+                        Some(Expression::StringLiteral(role)) if role.value == "owner" => {
+                            SpaceAction::GiveOwner
+                        }
+                        _ => return Err(f.fail("give expects a literal role")),
+                    },
+                    "take" => SpaceAction::Take,
+                    "leave" => SpaceAction::Leave,
+                    "delete" => SpaceAction::Delete,
+                    _ => return Err(f.fail("expected a space verb")),
+                };
+                let subject = match c
+                    .arguments
+                    .first()
+                    .and_then(|a| a.as_expression())
+                    .map(Expression::get_inner_expression)
+                {
+                    None => None,
+                    Some(Expression::StringLiteral(name)) if name.value == "everyone" => None,
+                    Some(value) => Some(self.expr(f, value)?),
+                };
+                self.sink(
+                    f,
+                    c.span,
+                    "membership",
+                    subject
+                        .as_ref()
+                        .map(|s| s.trace.clone())
+                        .unwrap_or_default(),
+                    &RelationPolicies::default(),
+                    None,
+                )?;
+                f.effect(Operation::Space {
+                    action,
+                    subject: subject.map(|s| s.id),
+                });
+                Ok(())
+            }
             Expression::CallExpression(c)
                 if matches!(self.graph.operation(&f.file, c)?, Ty::Verb(_)) =>
             {

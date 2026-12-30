@@ -6322,6 +6322,7 @@ impl Shared {
                 }
                 let mut refused = None;
                 let mut held = None;
+                let previous_members = live.core.membership_position();
                 slot.update(|live| {
                     let effects = live.application.effects.clone();
                     let (mut live, kind, publication) = match invocation {
@@ -6385,6 +6386,28 @@ impl Shared {
                     }
                     Ok(live)
                 })?;
+                let live = slot.live.as_mut().expect("live directory entry");
+                if live.core.deleted() {
+                    self.delete(id, slot)?;
+                } else if live.core.membership_position() > previous_members {
+                    let changes = live.core.store().member_changes_after(previous_members)?;
+                    if changes.iter().any(|c| c.after.is_some()) {
+                        super::create::checkpoint(&self.space_root(id), id, live.core.store())?;
+                    }
+                    let inserted = changes
+                        .iter()
+                        .filter(|c| c.before.is_none())
+                        .filter_map(|c| {
+                            let entry = live.core.store().members().entry(c.subject)?;
+                            (entry.id == c.entry_id).then(|| {
+                                commonfabric_core_exec::runtime::SpaceMember::from(entry).id
+                            })
+                        })
+                        .collect::<Vec<_>>();
+                    for member in inserted {
+                        slot.update(|live| live.member_inserted(member, &self.policy))?;
+                    }
+                }
                 if let Some((missing, aside)) = held.zip(admission.aside) {
                     *write = false;
                     *permit = None;

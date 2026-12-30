@@ -496,6 +496,17 @@ describe("directoryPeople()", () => {
       adds: "Ben",
     }]);
     expect(await people.search!("You", {})).toEqual([]);
+    const unknown = didFromDigest(new Uint8Array(32).fill(4));
+    expect(await people.search!(unknown, {})).toEqual([{
+      reference: { principal: unknown },
+      adds: unknown,
+    }]);
+    expect(await people.search!(principal, {})).toEqual([]);
+    expect(
+      await people.search!(unknown, {
+        exclude: [{ principal: unknown }],
+      }),
+    ).toEqual([]);
     label = "";
     expect(await people.resolve([{ principal: guest }])).toMatchObject([{
       state: "proved",

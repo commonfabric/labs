@@ -56,9 +56,11 @@ pub fn write_scope(plan: &ExecutablePlan, change: &crate::runtime::Change) -> Op
             Some(plan.relations[&key.relation].scope)
         }
         Change::CreateInstance { .. } | Change::Collection(_) => Some(Scope::PerSpace),
-        Change::Send(..) | Change::SendMember(..) | Change::SendVerb(..) | Change::Enqueue(..) => {
-            None
-        }
+        Change::Space(..)
+        | Change::Send(..)
+        | Change::SendMember(..)
+        | Change::SendVerb(..)
+        | Change::Enqueue(..) => None,
     }
 }
 

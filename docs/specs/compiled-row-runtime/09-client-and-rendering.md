@@ -1946,7 +1946,15 @@ collaboration were compared against the real-time targets:
   CLIENT-65 applies to all its words. A change during the press, including
   a change of a name supplied by the host, cancels the press.
 
-  A pattern's view asks the person to make a space or to change one with
+  A reviewed control signs its displayed grants, removals and deletions in
+  display order, together with the template evidence. The host resolves
+  `"here"` to the subscription's space. The server reconstructs each act from
+  the disclosed holes of the corresponding `cf-access` and the authenticated
+  space. A handler calls `space().give`, `space().take` or `space().delete`
+  with these terms. The kernel checks each change under SPACE-18. A call to
+  `space().leave()` needs no review (SPACE-19).
+
+  A view can also ask the shell to make a space or to change one with
   `cf-space-act`. Its `act` is one of five:
 
   | Act | The view proposes | The shell sends |

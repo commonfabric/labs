@@ -1330,6 +1330,10 @@ fn checkable(open: &JSXOpeningElement) -> Option<bool> {
 impl Ty {
     /// The four shapes of a membership display.
     pub(crate) fn access() -> Self {
+        Self::access_for(T::Principal)
+    }
+
+    fn access_for(subject: Ty) -> Self {
         let words = |names: &[&str]| {
             T::Union(
                 names
@@ -1344,13 +1348,13 @@ impl Ty {
             vec![
                 T::record([
                     ("act", words(&["give", "invite"])),
-                    ("subject", T::Principal),
+                    ("subject", subject.clone()),
                     ("role", role.clone()),
                     ("space", T::String),
                 ]),
                 T::record([
                     ("act", T::Literal("take".into())),
-                    ("subject", T::Principal),
+                    ("subject", subject.clone()),
                     ("space", T::String),
                 ]),
                 T::record([
@@ -1409,7 +1413,7 @@ fn attribute_type(tag: &str, text: &str) -> Option<Ty> {
             Some(T::Array(marker.into(), Mode::Readonly))
         }
         "Principal" if tag == "cf-space-act" => Some(T::space_subject()),
-        "Access" => Some(T::access()),
+        "Access" => Some(T::access_for(T::space_subject())),
         "Principal" => Some(T::Principal),
         "string[]" => Some(T::Array(T::String.into(), Mode::Readonly)),
         "boolean" | "boolean | CellLike<boolean>" => Some(T::Bool),

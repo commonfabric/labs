@@ -1,5 +1,6 @@
 /** Reads the personal directory's projected lists and invokes its public verbs. */
 
+import { parseDid } from "@commonfabric/identity/peer";
 import { isPersonAddress, type PeopleProvider } from "@commonfabric/client";
 import {
   Backoff,
@@ -412,6 +413,9 @@ export function directoryPeople(
       for (const [id, name] of yours) {
         if (name.trim()) names.set(id, name);
       }
+      // An exact identity also names a person outside the viewer's directory.
+      const address = text.trim();
+      if (!names.has(address) && parseDid(address)) names.set(address, address);
       if (!options.includeSelf) names.delete(principal);
       for (const ref of options.exclude ?? []) {
         if ("principal" in ref) names.delete(ref.principal);
@@ -424,7 +428,6 @@ export function directoryPeople(
         reference: { principal },
         adds,
       }));
-      const address = text.trim();
       if (
         !found.length && options.allowAddress && isPersonAddress(address) &&
         !options.exclude?.some((ref) =>

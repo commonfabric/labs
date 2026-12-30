@@ -904,7 +904,12 @@ impl<'a> Sequencer<'a> {
                 prepared.space_record = prepared.plane_records.pop();
             }
         }
-        if settlement.is_some() && prepared.events[0].0.outcome.applied() {
+        if (settlement.is_some() && prepared.events[0].0.outcome.applied())
+            || prepared
+                .plane_records
+                .iter()
+                .any(|p| matches!(p, PlaneRecord::Membership { .. }))
+        {
             prepared.positions.space_position = next_version(&self.state.durable, 0)? as u64;
         }
         if let BatchMode::Replay(record, _) = mode

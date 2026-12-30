@@ -27,6 +27,7 @@ import {
   principalOf,
   type RepresentsCurrentUser,
   type RequiresOwner,
+  space,
   UI,
   type Wish,
 } from "@commonfabric/pattern-language";
@@ -243,20 +244,24 @@ const unhide = handler<
   },
 );
 
-/** The step the space control sends after a grant or a revocation (CLIENT-93). */
-const granted = handler<
-  RequiresOwner<{ subject: Principal; role: string }>,
-  Panels
->(
-  () => {},
-);
+const inviteMember = handler<
+  RequiresOwner<void>,
+  Pick<LoomState, "invitee">
+>((_, state) => {
+  const subject = state.invitee;
+  if (subject === undefined) throw new Error("Pick a person first.");
+  space().give(subject, "owner");
+  state.invitee = undefined;
+});
 
-const revoked = handler<
-  RequiresOwner<{ subject: Principal; role: string }>,
-  Panels
->(
-  () => {},
-);
+const removeMember = handler<
+  RequiresOwner<{ subject: Principal }>,
+  Pick<LoomState, "people">
+>(({ subject }, state) => {
+  space().take(subject);
+  const row = state.people.find((person) => person.principal === subject);
+  if (row !== undefined) state.people.remove(row);
+});
 
 const editDraft = handler<
   { detail: { value: string } },
@@ -294,6 +299,13 @@ export const Loom = pattern((state: PatternState<LoomState>, { viewer }) => {
     rank(a.role) - rank(b.role) || Number(b.joined) - Number(a.joined) ||
     (a.name < b.name ? -1 : a.name > b.name ? 1 : 0)
   );
+  const remove = removeMember(state);
+  const admission = {
+    act: "give",
+    subject: state.invitee ?? me,
+    role: "owner",
+    space: "here",
+  } as const;
   const rename = retitle(state);
   return {
     title: state.title,
@@ -328,8 +340,6 @@ export const Loom = pattern((state: PatternState<LoomState>, { viewer }) => {
     forget: forget(state),
     hide: hide(state),
     unhide: unhide(state),
-    granted: granted(state),
-    revoked: revoked(state),
     [UI]: (
       <section>
         <h2>{state.title}</h2>
@@ -359,23 +369,51 @@ export const Loom = pattern((state: PatternState<LoomState>, { viewer }) => {
             )
         )}
         <h3>Members</h3>
-        {roster.map((m) => (
-          <p>
-            {m.joined ? m.name : "Not yet joined"} {m.role}{" "}
-            {m.subject !== undefined && <cf-principal value={m.subject} />}
-          </p>
-        ))}
+        {roster.map((m) => {
+          const removal = {
+            act: "take",
+            subject: m.subject ?? me,
+            space: "here",
+          } as const;
+          return (
+            <p>
+              {m.joined ? m.name : "Not yet joined"} {m.role}{" "}
+              {m.subject !== undefined && <cf-principal value={m.subject} />}
+              {myRole() === "owner" && m.subject !== undefined &&
+                m.subject !== me && (
+                <button
+                  type="button"
+                  data-ui-pattern="Loom"
+                  data-ui-event-integrity="Loom"
+                  data-ui-action="Remove"
+                  discloses={[removal]}
+                  onClick={() => remove({ subject: removal.subject })}
+                >
+                  <cf-access value={removal} />
+                </button>
+              )}
+            </p>
+          );
+        })}
         {myRole() === "owner" && (
           <details>
             <summary>Add a member</summary>
-            <cf-principal-input oncf-change={pickInvitee(state)} />
+            <cf-person-input
+              placeholder="Find a person"
+              allowAddress={false}
+              oncf-pick-principal={pickInvitee(state)}
+            />
             {state.invitee !== undefined && (
-              <cf-space-act
-                act="grant"
-                subject={state.invitee}
-                role="owner"
-                verb="granted"
-              />
+              <button
+                type="button"
+                data-ui-pattern="Loom"
+                data-ui-event-integrity="Loom"
+                data-ui-action="Invite"
+                discloses={[admission]}
+                onClick={inviteMember(state)}
+              >
+                <cf-access value={admission} />
+              </button>
             )}
           </details>
         )}

@@ -212,6 +212,7 @@ struct MembershipChange {
     cause: ChangeCause,
     evidence_digest: Option<[u8; 32]>,
     surface: Option<ReviewSurface>,
+    pattern: Option<PlanHash>,
 }
 ```
 
@@ -269,10 +270,13 @@ struct MembershipChange {
   way an entry is added. SPACE-26 is the one exception to the evidence
   this requires: a `delete`, with no evidence, of a space that nobody else
   can read.
-- **SPACE-25.** The space instance has no template, so evidence for one of
-  its reviewed verbs is not the template evidence of
-  [CLIENT-65](09-client-and-rendering.md#trusted-actions).
-  The session signs the act in the event (`"cf-space-gesture-v3\0"`).
+- **SPACE-25.** A handler can call the space instance in its own space.
+  Each reviewed call requires a matching act from the signed template
+  review of [CLIENT-65](09-client-and-rendering.md#trusted-actions).
+  Each act covers one change. The kernel checks the caller's role and the
+  terms of the act before the writer commits the rows, membership and used
+  review together. The caller can also invoke the space instance directly.
+  For a direct invocation the session signs the act in the event (`"cf-space-gesture-v3\0"`).
   The act names the space, the verb and its exact terms. For an invitation
   these include the identifier and, for a link, the digest of the secret.
   The signature covers the act, its expiry one day after creation, the
@@ -315,7 +319,8 @@ struct MembershipChange {
 - **SPACE-20.** Every change to the member relation is recorded in the same
   transaction as the change. The record holds the position, acting principal,
   subject, roles before and after, cause and, for a reviewed change, the
-  evidence digest and surface. It belongs to the monotone plane. A
+  evidence digest and surface. A handler change also names the installed
+  pattern by its plan hash. The record belongs to the monotone plane. A
   redelivered event records nothing a second time
   ([CALL-8](20-invocation-and-outcomes.md#the-states-of-an-event)). The
   relation, this record, a consumed gesture digest, an invitation, and a

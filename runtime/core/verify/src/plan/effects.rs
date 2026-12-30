@@ -420,6 +420,7 @@ impl Schema<'_> {
                 EventTarget::Handler { handler } => {
                     self.durable_handler(handler)?;
                 }
+                EventTarget::Space { .. } => {}
                 EventTarget::Member { interface, verb } => {
                     self.verb(interface, verb)?;
                 }

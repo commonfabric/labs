@@ -158,7 +158,9 @@ impl Schema<'_> {
         }
         if !self.predecessor || writers != self.plan.interface.reviewed_writers {
             for (&id, handler) in &self.plan.handlers {
-                if handler.bound && !self.gestures(id).is_empty() {
+                if handler.bound
+                    && (!self.gestures(id).is_empty() || self.plan.reviews_membership(id))
+                {
                     writers.insert(id);
                 }
             }
@@ -1663,7 +1665,10 @@ impl Schema<'_> {
                         require(
                             matches!(&slot.sink, SinkClass::ComponentProperty { property } if property == name)
                                 && match field {
-                                    b"accessSubject" => *ty == TypeDef::Principal,
+                                    b"accessSubject" => matches!(
+                                        ty,
+                                        TypeDef::Principal | TypeDef::String | TypeDef::Enum { .. }
+                                    ),
                                     b"accessMembers" | b"accessUntil" | b"accessLimit" => {
                                         *ty == TypeDef::Number
                                     }
@@ -2278,6 +2283,10 @@ impl Schema<'_> {
                                             true,
                                         )?
                                 }
+                                EventArgument::Compute { function } => self
+                                    .plan
+                                    .captured_principal(*function)
+                                    .is_some_and(|field| columns.contains(&field)),
                                 _ => false,
                             },
                             UndisclosedArgument(scene.id, *node),
@@ -2862,6 +2871,7 @@ impl Schema<'_> {
                                 | Operation::InstanceCreate { .. }
                                 | Operation::InstanceCreateRef { .. }
                                 | Operation::Send { .. }
+                                | Operation::Space { .. }
                                 | Operation::SendMember { .. }
                                 | Operation::SendVerb { .. }
                                 | Operation::Enqueue { .. }

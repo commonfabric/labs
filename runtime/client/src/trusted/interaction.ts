@@ -1292,6 +1292,7 @@ export function templateEvidence(
   positions: { space: bigint; user?: bigint },
   json: string,
   path: readonly PatternStep[] = [],
+  acts: Act[] = [],
 ) {
   const e = JSON.parse(json);
   const inputs = Object.entries<string>(e.user_inputs).map(([k, v]) => ({
@@ -1321,7 +1322,7 @@ export function templateEvidence(
     snapshotDigest: snapshotDigest(render.bindings),
     disclosesDigest: disclosesDigest(render.bindings),
     inputsDigest: disclosesDigest(inputs),
-    acts: [],
+    acts,
   };
   return payload((w) => {
     w.u8(2);

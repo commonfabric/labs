@@ -591,8 +591,8 @@ impl Live {
             projection,
             |eval, request, display, image, labels, positions| {
                 action_for(
-                    peer, handler, action, instance, eval, request, display, image, labels,
-                    positions,
+                    &self.core, peer, handler, action, instance, eval, request, display, image,
+                    labels, positions,
                 )
             },
         )?;
@@ -841,6 +841,7 @@ impl Live {
                             return None;
                         }
                         Some(action_for(
+                            &self.core,
                             peer,
                             handler,
                             &action,
@@ -915,6 +916,7 @@ fn template_id(
 
 #[allow(clippy::too_many_arguments)]
 fn action_for(
+    core: &SpaceInstance,
     peer: &Peer,
     handler: HandlerId,
     action: &commonfabric_core_abi::space::TemplateReview,
@@ -1023,6 +1025,15 @@ fn action_for(
             EventArgument::Column { field: column } => {
                 captures.insert(field.0, row.as_ref()?.field(*column).ok()?.clone());
             }
+            EventArgument::Compute { function } => {
+                let value = commonfabric_core_exec::space_instance::captured_principal(
+                    plan,
+                    *function,
+                    row.as_ref()?,
+                    labels,
+                )?;
+                captures.insert(field.0, value);
+            }
             EventArgument::Constant { value } => {
                 captures.insert(field.0, eval.constant(*value, labels).ok()?);
             }
@@ -1031,8 +1042,12 @@ fn action_for(
     }
     Some(Action {
         contract,
-        // Text disclosures cannot stand in for a typed access control.
-        acts: vec![],
+        acts: commonfabric_core_exec::space_instance::access_acts(
+            core.space_id(),
+            || core.queue_roles().count(),
+            template,
+            &disclosed,
+        )?,
         disclosed,
         bindings,
         inputs,

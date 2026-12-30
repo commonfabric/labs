@@ -289,6 +289,13 @@ impl Machine<'_, '_, '_> {
                 Destination::Effect(effect),
                 Change::Enqueue(effect, self.payload(frame, request)?),
             ),
+            Space { action, subject } => (
+                Destination::Space,
+                Change::Space(
+                    action,
+                    subject.map(|id| self.payload(frame, id)).transpose()?,
+                ),
+            ),
             SendMember {
                 member,
                 interface,
@@ -1321,7 +1328,7 @@ impl Machine<'_, '_, '_> {
                 return self.search_ranks(&keys, &target, spec).map(Some);
             }
             ReasonOf { .. } => return Err(Failure::invalid_plan()),
-            Send { .. } | SendVerb { .. } | SendMember { .. } | Enqueue { .. } => {
+            Space { .. } | Send { .. } | SendVerb { .. } | SendMember { .. } | Enqueue { .. } => {
                 return self.publish_message(frame, &instruction.operation);
             }
             Context { value } => {

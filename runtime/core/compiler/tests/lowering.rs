@@ -6530,6 +6530,36 @@ export default pattern((s:PatternState<State>)=>({[UI]:<div>
 }
 
 #[test]
+fn a_membership_press_keeps_the_subject_and_role_of_the_call() {
+    use commonfabric_core_ir::plan::{EventTarget, SpaceAction};
+    let source = r#"import {pattern,handler,space,UI,type PatternState,type Principal} from "@commonfabric/pattern-language";
+    type State = { guest:Principal };
+    const invite = handler<{person:Principal},State>(({person})=>{
+        space().give(person, "reader" as const);
+    });
+    export default pattern((s:PatternState<State>)=>{
+        const give={act:"give",role:"reader",subject:s.guest,space:"here"} as const;
+        const send=invite(s);
+        return {[UI]:<button data-ui-pattern="Family" data-ui-event-integrity="Family" data-ui-action="Invite" discloses={[give]}
+            onClick={()=>send({person:give.subject})}><cf-access value={give}/></button>};
+    });"#;
+    for (role, action) in [
+        ("reader", SpaceAction::GiveReader),
+        ("writer", SpaceAction::GiveWriter),
+        ("owner", SpaceAction::GiveOwner),
+    ] {
+        let (_, plan) = accepted(&request(&source.replace("reader", role)));
+        let mut writers = plan.interface.reviewed_writers.iter();
+        let writer = writers.next().unwrap();
+        assert!(writers.next().is_none());
+        let sends = &plan.handlers[writer].effects.sends;
+        assert_eq!(sends.len(), 1);
+        assert!(sends.contains(&EventTarget::Space { action }));
+    }
+    refused(&request(&source.replace("reader", "other")), "Type error");
+}
+
+#[test]
 fn a_membership_act_is_disclosed_once_inside_the_pressed_control() {
     use commonfabric_core_ir::plan::EventBindingTarget;
     let source = r#"import {pattern,handler,UI,type PatternState,type TrustedActionWrite} from "@commonfabric/pattern-language";

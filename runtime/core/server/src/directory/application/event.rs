@@ -793,6 +793,47 @@ impl Live {
         Ok((self, replies, changed))
     }
 
+    /// A handler that changes the member relation refreshes the same readers
+    /// and the same ingress queue as the reserved verbs.
+    fn after_membership(
+        mut self,
+        peer: &Peer,
+        settings: &CreationPolicy,
+        previous: u64,
+        frames: &mut crate::directory::engine::BrowserFrames,
+        ended: &mut Vec<(u32, u32)>,
+    ) -> HostResult<Self> {
+        let directory = self
+            .application
+            .directory
+            .upgrade()
+            .ok_or("Directory stopped")?;
+        let id = self.core.space_id();
+        if let Some(queue) = directory.ingress.lock().unwrap().get_mut(&id) {
+            queue.refresh(&self);
+        }
+        if self.core.deleted() {
+            self.detach_browsers(peer, ended);
+            frames.clear();
+            return Ok(self);
+        }
+        let changes = self.core.store().member_changes_after(previous)?;
+        let mut updated = BTreeMap::new();
+        self = self
+            .withdraw_reader(peer, settings, ended)?
+            .refresh_membership(settings, peer.id, &mut updated, &changes)?;
+        for (id, delta) in updated {
+            let frame = frames.entry(id).or_default();
+            super::append_delta(&mut frame.dictionaries, delta.dictionaries)
+                .ok_or("Cannot combine membership deliveries")?;
+            frame.deltas.extend(delta.deltas);
+        }
+        if !ended.is_empty() {
+            frames.remove(&peer.id);
+        }
+        Ok(self)
+    }
+
     /// Returns any publication still due after releasing the author's batch.
     pub(in crate::directory) fn application_event(
         self,
@@ -1168,6 +1209,7 @@ impl Live {
         let mut left = None;
         let mut frames = BTreeMap::new();
         let mut others = Vec::new();
+        let previous_members = self.core.membership_position();
         let mut journal_guard = None;
         let mut outcome = match decision {
             Admission::Redelivery { outcome, .. } => {
@@ -1551,8 +1593,10 @@ impl Live {
                         }
                         staged_issues |=
                             self.stage_created_issues(&queued, person, &overlay.2, &mut overlay.0)?;
+                        let alters_members = !overlay.2.space_changes.is_empty();
                         let (mut store, resume) = self.core.pause_rows()?;
-                        if overlay.2.child.is_none()
+                        if !alters_members
+                            && overlay.2.child.is_none()
                             && overlay.2.removed_owners.is_empty()
                             && overlay.2.external.is_empty()
                             && overlay.2.patterns.is_empty()
@@ -1575,7 +1619,7 @@ impl Live {
                             .plane_records
                             .iter()
                             .any(|p| matches!(p, PlaneRecord::ConsumedClaim { .. }));
-                        journal_guard = consumes_claim
+                        journal_guard = (consumes_claim || alters_members)
                             .then(|| {
                                 crate::directory::restore::Journal::begin(
                                     &mut self.application.journal,
@@ -1637,7 +1681,7 @@ impl Live {
                             }
                             report => report?,
                         };
-                        if consumes_claim
+                        if (consumes_claim || alters_members)
                             && report.outcomes.last().is_some_and(|(_, o)| o.applied())
                         {
                             crate::directory::restore::Journal::append(
@@ -1653,7 +1697,7 @@ impl Live {
                             return Err("Missing application receipt".into());
                         };
                         self.application.pending |= !report.outbox.is_empty();
-                        changed = !report.changed.is_empty();
+                        changed = alters_members || !report.changed.is_empty();
                         personal = resume_rows.is_some()
                             && others.iter().all(|&id| id == instance)
                             && !consumes_claim
@@ -1746,6 +1790,12 @@ impl Live {
                 outcome
             }
         };
+        let mut ended = Vec::new();
+        let membership = self.core.membership_position() > previous_members || self.core.deleted();
+        if membership {
+            self =
+                self.after_membership(peer, settings, previous_members, &mut frames, &mut ended)?;
+        }
         // The event can have changed the people of a role.
         if changed
             && super::inputs::uses_roles(&installed.plan)
@@ -1774,7 +1824,11 @@ impl Live {
         if opened {
             self.open_reply(peer, &mut outcome);
         }
-        let publication = if changed {
+        let publication = if !ended.is_empty() {
+            Some(Publication::Departed(peer.id, ended))
+        } else if membership {
+            Some(Publication::Merge)
+        } else if changed {
             let person = personal.then_some(actor);
             Some(Publication::Application(instance, others, origin, person))
         } else if session_changed {
@@ -2962,6 +3016,7 @@ impl Execution<'_> {
         if let Input::Call(call) = input {
             caller.bind_session_key(call.session_key.into());
         }
+        let mut shown = Vec::new();
         let mut claim = None;
         if let Input::Verb(peer, message, _, origin) = input {
             use commonfabric_core_exec::cfc::ReviewTarget;
@@ -2992,6 +3047,7 @@ impl Execution<'_> {
             };
             if let Some((_, state)) = &template
                 && target.is_none()
+                && !plan.reviews_membership(handler)
                 && !plan.template_actions(handler).any(|c| c == state.contract)
             {
                 return Err(ReasonClass::Evidence);
@@ -3018,6 +3074,11 @@ impl Execution<'_> {
                     .map_err(|_| review_failure(peer, message))?
                     .ok_or_else(|| review_failure(peer, message))?;
                 let id = approval.id;
+                if approval.slice.is_some()
+                    && let Some((_, action)) = &template
+                {
+                    shown.clone_from(&action.acts);
+                }
                 self.render_slice.set(approval.slice);
                 let consumed = ConsumedClaim {
                     class: self.application.public,
@@ -4178,6 +4239,7 @@ impl Execution<'_> {
         let mut asked = BTreeMap::<Counted, u32>::new();
         let mut requests = Vec::new();
         let mut changed = std::collections::BTreeSet::new();
+        let mut membership = None;
         let mut first_rows = false;
         for (index, entry) in run.changes.iter().enumerate() {
             match &entry.change {
@@ -4186,6 +4248,21 @@ impl Execution<'_> {
                 | Change::Set(key, ..)
                 | Change::MoveAfter(key, _) => {
                     changed.insert(key.clone());
+                }
+                Change::Space(action, subject) => {
+                    let core = self
+                        .core
+                        .ok_or(ReasonClass::Unsupported(Unsupported::Branch))?;
+                    let peer = peer.ok_or(ReasonClass::Unsupported(Unsupported::Call))?;
+                    if installed.branch.is_some() {
+                        return Err(ReasonClass::Unsupported(Unsupported::Branch));
+                    }
+                    let membership = membership
+                        .get_or_insert_with(|| core.handler_membership(peer.session, access));
+                    match membership.prepare(*action, subject.as_ref(), &mut shown, claim) {
+                        Ok(change) => effects.space_changes.push((installed.hash, change)),
+                        Err(reason) => return refuse(reason),
+                    }
                 }
                 Change::CreateInstance { .. } if installed.branch.is_none() => {
                     let live = self.live.ok_or(ReasonClass::Policy)?;
@@ -5088,8 +5165,20 @@ impl Execution<'_> {
             positions: next, ..
         } = &mut disposition
         {
-            next.space = positions.space + u64::from(space || installed.branch.is_some());
+            next.space = positions.space
+                + u64::from(
+                    space || installed.branch.is_some() || !effects.space_changes.is_empty(),
+                );
             next.user = (!personal.is_empty()).then(|| positions.user.unwrap_or_default() + 1);
+        }
+        if !effects.space_changes.is_empty() {
+            let previous = self
+                .core
+                .ok_or(ReasonClass::Unavailable)?
+                .membership_position();
+            overlay
+                .plane_records
+                .push(PlaneRecord::Membership { previous });
         }
         if let Input::Verb(_, m, ..) = input {
             if let Some(claim) = claim {
@@ -6315,8 +6404,13 @@ fn commit_batch(
         }
     }
     let claims = match overlay.plane_records.as_slice() {
+        [PlaneRecord::Membership { .. }] => None,
         [] => None,
-        [PlaneRecord::ConsumedClaim { claim }] => Some((
+        [
+            PlaneRecord::Membership { .. },
+            PlaneRecord::ConsumedClaim { claim },
+        ]
+        | [PlaneRecord::ConsumedClaim { claim }] => Some((
             *claim,
             LabelStore::open(store).map_err(|_| binding::Error::Format("Cannot load claims"))?,
         )),
@@ -6401,6 +6495,10 @@ fn commit_batch(
             remote_basis: effects.basis.clone(),
             derive: Some(&mut prepare),
             write_plane: Some(Box::new(|writer, records| {
+                let records = match records {
+                    [PlaneRecord::Membership { .. }, rest @ ..] => rest,
+                    _ => records,
+                };
                 if !records.is_empty() {
                     let Some((id, labels)) = &claims else {
                         return Err(binding::Error::Format("Unexpected claim"));

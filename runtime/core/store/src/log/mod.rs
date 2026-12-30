@@ -477,6 +477,8 @@ pub enum PlaneRecord {
         #[serde(with = "serde_bytes")]
         instance: [u8; 32],
     },
+    /// Member position just before a handler wrote the member relation.
+    Membership { previous: u64 },
 }
 
 /// The sole history record for a commit (STORE-31).

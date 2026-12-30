@@ -256,6 +256,7 @@ impl<'a> Lower<'a, '_> {
 
     fn reviewable(&self, id: HandlerId) -> bool {
         self.plan.interface.reviewed_writers.contains(&id)
+            || self.plan.reviews_membership(id)
             || self.plan.field_actions(id).next().is_some()
     }
 
@@ -797,7 +798,17 @@ impl<'a> Lower<'a, '_> {
                 .copied()
                 .or_else(|| row_column(frame?, value))
         };
-        let same = |a, b| a == b || column(a).is_some_and(|v| column(b) == Some(v));
+        let record_field = |value| {
+            let Operation::RecordGet { record, field } = frame?.definition(value)? else {
+                return None;
+            };
+            Some((*record, *field))
+        };
+        let same = |a, b| {
+            a == b
+                || column(a).is_some_and(|v| column(b) == Some(v))
+                || record_field(a).is_some_and(|v| record_field(b) == Some(v))
+        };
         let members: Set<_> = root
             .sites()
             .into_iter()
@@ -839,6 +850,17 @@ impl<'a> Lower<'a, '_> {
                                 }
                                 for &hole in holes {
                                     discloses.insert(hole);
+                                    let shown = p.holes[&hole].field;
+                                    for arg in event.arguments.values_mut() {
+                                        if let EventArgument::Column { field } = arg
+                                            && same(
+                                                p.values[field.0 as usize].1.id,
+                                                p.values[shown.0 as usize].1.id,
+                                            )
+                                        {
+                                            *field = shown;
+                                        }
+                                    }
                                 }
                                 continue;
                             }

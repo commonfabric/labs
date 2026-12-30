@@ -2585,8 +2585,20 @@ An `Access` value describes one change. Use `give` or `invite` with a
 `subject` and a `role` of `reader`, `writer`, or `owner`. Use `take` with
 a `subject`, `delete` with the number of `members`, or `link` with a `role`,
 a positive `limit` on uses and an expiration time `until` in Unix milliseconds.
-Every act names its `space`. Each act in the press has its own display. The
-display itself changes no membership. Use `cf-space-act` for a space operation.
+Every act names its `space`. Each act in the press has its own display.
+
+For a one-press change in this space, use `space: "here"`. For example, show
+`{ act: "give", subject: guest, role: "writer", space: "here" } as const`
+on the button and call `space().give(guest, "writer")` in its handler.
+Use `space().take(guest)` to remove the person's entry. Either call can
+name `"everyone"` instead of a principal. Use `space().delete()` with a
+display that gives the current number of entries. The owner must press a
+control that shows the exact change. The membership change and any roster
+writes in the handler commit together. A different role or person in the
+handler prevents both writes.
+
+A member can call `space().leave()` without a reviewed control. The call
+removes only the member's own entry. The last owner cannot leave.
 
 In a list, the event can also send other fields of the item that the control is
 in. An example is `onClick={() => reserve({ price: slot.price })}` on a control

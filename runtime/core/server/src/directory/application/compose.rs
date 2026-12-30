@@ -3936,6 +3936,7 @@ type PersonalColumn = (LineageId, SiteId, Id, Labeled);
 
 #[derive(Default)]
 pub(super) struct Effects {
+    pub space_changes: Vec<(PlanHash, commonfabric_core_store::space::HandlerChange)>,
     /// Who signed for the person, if no session takes part in the commit.
     pub writer: Option<commonfabric_core_store::space::Provenance>,
     /// Who created `child` for the person, if no session takes part.
@@ -4045,7 +4046,8 @@ impl Effects {
         fn lenders(effects: &Effects) -> impl Iterator<Item = ([u8; 32], PlanHash)> {
             effects.lenders.iter().map(|(id, plan)| (*id, plan.hash))
         }
-        self.left == other.left
+        self.space_changes == other.space_changes
+            && self.left == other.left
             && self.removed_owners == other.removed_owners
             && self.staged_labels == other.staged_labels
             && self.session_columns == other.session_columns
@@ -4097,7 +4099,8 @@ impl Effects {
         actor: PrincipalId,
         delegate: Option<PrincipalId>,
     ) -> binding::Result<()> {
-        if self.external.is_empty()
+        if self.space_changes.is_empty()
+            && self.external.is_empty()
             && self.flags.is_empty()
             && self.removed_owners.is_empty()
             && self.child.is_none()
@@ -4108,6 +4111,7 @@ impl Effects {
         let Some(batch) = writer.applied_batch(ingress, actor)? else {
             return Ok(());
         };
+        writer.apply_membership(actor, batch, &self.space_changes)?;
         for &target in self.external.values() {
             writer.bind_external_instance(target)?;
         }

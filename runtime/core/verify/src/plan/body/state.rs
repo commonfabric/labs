@@ -648,6 +648,24 @@ impl InstructionCheck<'_, '_, '_> {
                 )?;
                 0
             }
+            Operation::Space { action, subject } => {
+                self.handler_only()?;
+                if let Some(id) = subject {
+                    require(
+                        !matches!(action, SpaceAction::Leave | SpaceAction::Delete),
+                        InvalidBinding,
+                    )?;
+                    self.operand(*id, &TypeDef::Principal)?;
+                }
+                self.exact_result(None)?;
+                require(
+                    effects
+                        .sends
+                        .contains(&EventTarget::Space { action: *action }),
+                    UndeclaredSend,
+                )?;
+                0
+            }
             Operation::SendMember {
                 member,
                 interface,
