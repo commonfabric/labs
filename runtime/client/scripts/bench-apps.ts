@@ -89,7 +89,7 @@ export function messageText(n: number): string {
 }
 
 /** Waits for a page, but not forever for one that never shows what it should. */
-async function within<T>(what: string, step: Promise<T>): Promise<T> {
+export async function within<T>(what: string, step: Promise<T>): Promise<T> {
   const failed = Promise.withResolvers<never>();
   const timer = setTimeout(
     () => failed.reject(new Error(`Nothing after a minute: ${what}`)),
@@ -103,7 +103,7 @@ async function within<T>(what: string, step: Promise<T>): Promise<T> {
 }
 
 /** A person's or a device's page. */
-class Tab {
+export class Tab {
   readonly #page: Page;
   #bytes = 0;
 
@@ -251,7 +251,7 @@ const row = (label: string): Target => ({
 });
 
 /** Types a message in FabriChat, and returns the button that sends it. */
-async function compose({ page }: Tab, text: string) {
+export async function compose({ page }: Tab, text: string) {
   await page.locator("footer cf-textarea textarea").fill(text);
   return page.getByRole("button", { name: "Send", exact: true });
 }
@@ -417,8 +417,11 @@ export interface Prepared {
   /** The directory of the server, which no run changes. */
   home: string;
 
-  /** The key files of the two people. */
-  files: [string, string];
+  /** The DID of the deployment. */
+  deployment: string;
+
+  /** The key files of the voters. The first two people fill the apps. */
+  files: string[];
 
   installed: Record<AppName, Installed>;
 
@@ -426,11 +429,12 @@ export interface Prepared {
   messages: number;
 }
 
-const urlOf = (local: string, path: string) =>
+/** The address in the web page of the instance at `path`. */
+export const urlOf = (local: string, path: string) =>
   `http://${local}` + rowPath("cf://" + local + path, false, local);
 
 /** Runs `step`. When it fails, prints what each open page showed. */
-async function explained(browser: Browser, step: () => Promise<void>) {
+export async function explained(browser: Browser, step: () => Promise<void>) {
   try {
     await step();
   } catch (error) {
@@ -447,7 +451,7 @@ async function explained(browser: Browser, step: () => Promise<void>) {
 }
 
 /** Makes a profile in the person's Home. FabriChat takes the name from it. */
-async function makeProfile(tab: Tab, home: string, name: string) {
+export async function makeProfile(tab: Tab, home: string, name: string) {
   const { page } = tab;
   await page.goto(home);
   // The tab, not the shell's own button for the profile.
@@ -467,7 +471,7 @@ async function makeProfile(tab: Tab, home: string, name: string) {
 }
 
 /** Starts a version's server on `home`. */
-const serve = (
+export const serve = (
   { binary, assets }: Version,
   home: string,
   visit: (local: string) => Promise<void>,
@@ -577,7 +581,8 @@ export async function prepareApps(
   return {
     version,
     home,
-    files: [files[0], files[1]],
+    deployment,
+    files,
     messages,
     installed: installed as Record<AppName, Installed>,
   };

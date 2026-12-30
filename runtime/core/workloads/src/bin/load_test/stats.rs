@@ -14,7 +14,10 @@ pub fn distribution(mut samples: Vec<f64>) -> Value {
         return json!({"n":0});
     }
     let p = |pct: usize| ms(samples[(n * pct).div_ceil(100) - 1]);
-    json!({"n":n,"p50":p(50),"p95":p(95),"p99":p(99),"max":p(100)})
+    json!({
+        "n": n, "min": ms(samples[0]), "mean": ms(samples.iter().sum::<f64>() / n as f64),
+        "p50": p(50), "p75": p(75), "p95": p(95), "p99": p(99), "max": p(100)
+    })
 }
 
 #[derive(Default)]
@@ -102,6 +105,10 @@ mod tests {
         assert_eq!(
             (d["p50"].as_f64(), d["p95"].as_f64(), d["p99"].as_f64()),
             (Some(50.), Some(95.), Some(99.))
+        );
+        assert_eq!(
+            (d["min"].as_f64(), d["mean"].as_f64(), d["p75"].as_f64()),
+            (Some(1.), Some(50.5), Some(75.))
         );
     }
     #[test]

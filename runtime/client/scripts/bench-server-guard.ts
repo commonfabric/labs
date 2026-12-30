@@ -25,6 +25,7 @@ import {
   readOptions,
   type Run,
 } from "./bench-guard.ts";
+import { loadName, steadyLoad, type SteadyTimes } from "./bench-steady-load.ts";
 
 const usage =
   `deno task bench-server-guard [--baseline COMMIT] [--limit PERCENT]
@@ -140,9 +141,28 @@ export function gateARun(workload: string, output: string): Run {
   return timesOf(gateAFigures(workload, output));
 }
 
+/** What a report calls each time of the steady load. */
+const steadyNames = {
+  saved: `save an edit under a steady load, ${loadName}`,
+  seen: `see another person's edit under a steady load, ${loadName}`,
+};
+
+/** The compared times of the steady load. */
+export function steadyRun({ saved, seen }: SteadyTimes): Run {
+  return {
+    values: {
+      [steadyNames.saved]: { ms: saved.p50 },
+      [steadyNames.seen]: { ms: seen.p50 },
+    },
+  };
+}
+
 const actions = Object.fromEntries(
-  [...chartNames, ...Object.values(gateA).flat().map(({ name }) => name)]
-    .map((name) => [name, name]),
+  [
+    ...chartNames,
+    ...Object.values(gateA).flat().map(({ name }) => name),
+    ...Object.values(steadyNames),
+  ].map((name) => [name, name]),
 );
 
 /** Runs a program in `cwd`, with `env` added, and returns what it prints. */
@@ -211,6 +231,9 @@ export function serverBenchmark(
         ...["build", "--release", "--locked", "--target-dir", target],
         ...["--package", "commonfabric-core-workloads"],
         ...["--test", "topics-figures", "--example", "gate-a"],
+        ...["--bin", "load_test"],
+        ...["--package", "commonfabric-core-server"],
+        ...["--bin", "commonfabric-row-server"],
         "--message-format=json-render-diagnostics",
       ], { CARGO_BUILD_BUILD_DIR: target });
       programs.set(root, builtPrograms(messages));
@@ -223,6 +246,8 @@ export function serverBenchmark(
       ...Object.keys(gateA).map((name) => async (root: string) =>
         gateARun(name, await output(core(root), built(root).gateA, [name]))
       ),
+      async (root) =>
+        steadyRun(await steadyLoad(join(core(root), "target/release"))),
     ],
   };
 }

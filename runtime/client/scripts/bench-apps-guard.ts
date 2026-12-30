@@ -1,7 +1,8 @@
 /**
- * Times FabriChat, Lunch Poll and Home in the web page of this checkout against
- * those of an accepted version on the same machine, and fails when a step takes
- * longer, or moves more bytes over the socket, than the limits allow.
+ * Times FabriChat, Lunch Poll and Home in the web page of this checkout, and
+ * bursts of writes by several people, against those of an accepted version on
+ * the same machine. Fails when one takes longer, or moves more bytes over the
+ * socket, than the limits allow.
  */
 
 import { parseArgs } from "@std/cli/parse-args";
@@ -26,6 +27,13 @@ import {
   run,
 } from "./bench-guard.ts";
 import { summarize } from "./bench-stats.ts";
+import {
+  dataName as writersData,
+  type PreparedWriters,
+  prepareWriters,
+  timeWriters,
+  type WriterTimes,
+} from "./bench-writers.ts";
 
 const usage = `deno task bench-apps-guard [--baseline COMMIT] [--limit PERCENT]
   [--bytes-limit PERCENT] [--iterations 7] [--output FILE] [--report-only]
@@ -42,30 +50,56 @@ fail again are written to FILE, with the commits that can hold the cause. The
 search builds and times versions between the baseline and this checkout, first
 the one that --passed names, and starts none that would exceed --search-minutes.`;
 
+/** Names the generated data of all programs. */
+const data = `${dataName}, ${writersData}`;
+
 /** What a report calls each step. The names identify the actions, so keep them. */
-const actions = Object.fromEntries(
-  Object.entries(apps).flatMap(([name, { title, write }]) => [
-    [
-      `${name}.open`,
-      // Signing in opens Home, so no later visit to it is the first one.
-      `Open ${title}` +
-      (name === "home" ? "" : " for the first time on a device"),
-    ],
-    [`${name}.reload`, `Reload ${title}`],
-    [`${name}.author`, `See your own ${write} in ${title}`],
-    [
-      `${name}.other`,
-      name === "home"
-        ? `See your ${write} in ${title} on another device`
-        : `See another person's ${write} in ${title}`,
-    ],
-  ]),
-);
+const actions = {
+  ...Object.fromEntries(
+    Object.entries(apps).flatMap(([name, { title, write }]) => [
+      [
+        `${name}.open`,
+        // Signing in opens Home, so no later visit to it is the first one.
+        `Open ${title}` +
+        (name === "home" ? "" : " for the first time on a device"),
+      ],
+      [`${name}.reload`, `Reload ${title}`],
+      [`${name}.author`, `See your own ${write} in ${title}`],
+      [
+        `${name}.other`,
+        name === "home"
+          ? `See your ${write} in ${title} on another device`
+          : `See another person's ${write} in ${title}`,
+      ],
+    ]),
+  ),
+  "votes.saved": "Save 100 votes that ten people cast at once in Lunch Poll",
+  "votes.seen": "See 100 votes that ten people cast at once in Lunch Poll",
+  "messages.sent":
+    "See your own of eight messages that four people send at once in FabriChat",
+  "messages.seen":
+    "See eight messages that four other people send at once in FabriChat",
+};
+
+/** The middle time and byte count of each end of each burst of writes. */
+export function writersRun(times: WriterTimes): Run {
+  return {
+    data,
+    values: Object.fromEntries(
+      Object.entries(times).flatMap(([burst, ends]) =>
+        Object.entries(ends).map(([end, samples]) => [`${burst}.${end}`, {
+          ms: summarize(samples.map((s) => s.ms)).medianMs,
+          bytes: summarize(samples.map((s) => s.bytes)).medianMs,
+        }])
+      ),
+    ),
+  };
+}
 
 /** The middle time and byte count of each step of each app. */
 export function appsRun(times: AppTimes): Run {
   return {
-    data: dataName,
+    data,
     values: Object.fromEntries(
       Object.entries(times).flatMap(([name, samples]) =>
         steps.map((step) => [`${name}.${step}`, {
@@ -107,7 +141,10 @@ export function appsBenchmark(
   iterations: number,
   temp: string,
 ): Benchmark {
-  const prepared = new Map<string, Prepared>();
+  const prepared = new Map<
+    string,
+    { apps: Prepared; writers: PreparedWriters }
+  >();
   return {
     name: "Apps",
     actions,
@@ -132,10 +169,15 @@ export function appsBenchmark(
         binary: join(target(root), "release/cf"),
         patterns: join(root, "patterns"),
       };
-      prepared.set(root, await prepareApps(version, temp));
+      const apps = await prepareApps(version, temp);
+      const writers = await prepareWriters(apps, temp);
+      prepared.set(root, { apps, writers });
     },
     programs: [
-      async (root) => appsRun(await timeApps(prepared.get(root)!, iterations)),
+      async (root) =>
+        appsRun(await timeApps(prepared.get(root)!.apps, iterations)),
+      async (root) =>
+        writersRun(await timeWriters(prepared.get(root)!.writers, iterations)),
     ],
   };
 }

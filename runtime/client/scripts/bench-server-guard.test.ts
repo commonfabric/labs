@@ -10,6 +10,7 @@ import {
   builtPrograms,
   gateARun,
   serverBenchmark,
+  steadyRun,
   topicsEngineRun,
 } from "./bench-server-guard.ts";
 
@@ -32,12 +33,14 @@ describe("bench-server-guard", () => {
       ).join("\n"),
   };
 
-  describe("topicsEngineRun() and gateARun()", () => {
+  describe("topicsEngineRun(), gateARun() and steadyRun()", () => {
     it("return a time for each action of the comparison", async () => {
       const runs = [topicsEngineRun(await topicsEngine())];
       for (const [name, output] of Object.entries(workloads)) {
         runs.push(gateARun(name, await output()));
       }
+      const distribution = { n: 1, p50: 5 };
+      runs.push(steadyRun({ saved: distribution, seen: distribution }));
       expect(runs.flatMap(({ values }) => Object.keys(values)))
         .toEqual(Object.keys(serverBenchmark(10).actions));
       expect(runs[0].values["search, 100 topics"].ms).toBeGreaterThan(0);

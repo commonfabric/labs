@@ -2,14 +2,8 @@ import { expect } from "@std/expect";
 
 import { describe, it } from "@commonfabric/test-support/test";
 
-import {
-  type AppName,
-  apps,
-  type AppTimes,
-  dataName,
-  steps,
-} from "./bench-apps.ts";
-import { appsBenchmark, appsRun } from "./bench-apps-guard.ts";
+import { type AppName, apps, type AppTimes, steps } from "./bench-apps.ts";
+import { appsBenchmark, appsRun, writersRun } from "./bench-apps-guard.ts";
 
 describe("bench-apps-guard", () => {
   const benchmark = appsBenchmark({ ms: 10, bytes: 5 }, 3, "unused");
@@ -21,10 +15,16 @@ describe("bench-apps-guard", () => {
     ]),
   ) as AppTimes;
 
-  describe("appsRun()", () => {
-    it("returns the middle time and byte count of every compared action", () => {
-      const { data, values } = appsRun(times);
-      expect(data).toBe(dataName);
+  describe("appsRun() and writersRun()", () => {
+    it("return the middle time and byte count of every compared action", () => {
+      const steps = appsRun(times);
+      const bursts = writersRun({
+        votes: { saved: samples, seen: samples },
+        messages: { sent: samples, seen: samples },
+      });
+      // The guard compares only runs of the same data.
+      expect(bursts.data).toBe(steps.data);
+      const values = { ...steps.values, ...bursts.values };
       expect(Object.keys(values)).toEqual(Object.keys(benchmark.actions));
       for (const value of Object.values(values)) {
         expect(value).toEqual({ ms: 3, bytes: 300 });
