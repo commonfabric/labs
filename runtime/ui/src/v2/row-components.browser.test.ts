@@ -119,6 +119,30 @@ test("the row display controls show the values the renderer writes", async () =>
     assertEquals(line.getAttribute("role"), "none");
     assertEquals(separator.getAttribute("orientation"), "vertical");
   }
+  {
+    using progress = await mounted(CFProgress, "cf-progress", {
+      value: 1,
+      max: 4,
+    });
+    assertEquals(progress.getAttribute("aria-valuetext"), "25%");
+    const bar = progress.shadowRoot!.querySelector(".indicator")!;
+    assertEquals((bar as HTMLElement).style.width, "25%");
+    progress.indeterminate = true;
+    await progress.updateComplete;
+    assertEquals(progress.hasAttribute("aria-valuenow"), false);
+  }
+  {
+    using reveal = await mounted(CFHoverReveal, "cf-hover-reveal", {});
+    const actions = reveal.shadowRoot!.querySelector(".actions")!;
+    // Chrome under test reports a pointer that hovers, so the actions hide.
+    if (matchMedia("(hover: hover)").matches) {
+      assertEquals(getComputedStyle(actions).opacity, "0");
+    }
+    reveal.revealed = true;
+    await reveal.updateComplete;
+    assertEquals(reveal.hasAttribute("revealed"), true);
+    assertEquals(getComputedStyle(actions).opacity, "1");
+  }
 });
 
 test("a chip sends a click only when interactive and a removal alone", async () => {

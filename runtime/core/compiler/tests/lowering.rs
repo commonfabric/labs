@@ -6982,6 +6982,7 @@ export default pattern((s:PatternState<State>)=>{const up=add(s);const choose=pi
         ("value={s.count} max", "value={s.picked} max"),
         ("max={10}", r#"max="10""#),
         ("max={10}", "min={1}"),
+        ("max={10}", "max={10} oncf-click={up}"),
         (
             "<cf-progress indeterminate",
             "<cf-progress indeterminate={s.count}",

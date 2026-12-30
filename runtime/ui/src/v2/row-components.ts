@@ -25,8 +25,8 @@ import { CFMap } from "./components/cf-map/cf-map.ts";
 import { RowCFMarkdown as CFMarkdown } from "./components/cf-markdown/row.ts";
 import { CFMessageInput } from "./components/cf-message-input/cf-message-input.ts";
 import { CFPrincipal, CFPrincipalInput } from "./components/principal.ts";
-import { CFSpaceAct } from "./components/space-act.ts";
 import { CFProgress } from "./components/cf-progress/cf-progress.ts";
+import { CFSpaceAct } from "./components/space-act.ts";
 import { CFResizableHandle } from "./components/cf-resizable-handle/cf-resizable-handle.ts";
 import { CFResizablePanel } from "./components/cf-resizable-panel/cf-resizable-panel.ts";
 import { CFResizablePanelGroup } from "./components/cf-resizable-panel-group/cf-resizable-panel-group.ts";
@@ -72,8 +72,8 @@ export function registerRowComponents() {
     "cf-message-input": CFMessageInput,
     "cf-principal": CFPrincipal,
     "cf-principal-input": CFPrincipalInput,
-    "cf-space-act": CFSpaceAct,
     "cf-progress": CFProgress,
+    "cf-space-act": CFSpaceAct,
     "cf-resizable-handle": CFResizableHandle,
     "cf-resizable-panel": CFResizablePanel,
     "cf-resizable-panel-group": CFResizablePanelGroup,
