@@ -157,25 +157,15 @@ jobs:
           deno run --allow-read --allow-write tasks/add-app-benchmarks.ts \
             "$RUNNER_TEMP/apps.json" bench-results/results.json
 
-      # Ten people cast 100 votes at once, and four people send eight messages at
-      # once, while another person has the app open in the web shell.
-      - name: 🏋️ Time bursts of votes and messages
+      # Ten people cast 100 votes at once, four people send eight messages at once,
+      # and people edit shared notes at a fixed rate.
+      - name: 🏋️ Time several people writing at once
         timeout-minutes: 30
         run: |
           deno task bench-writers --iterations 7 \
             --output "$RUNNER_TEMP/writers.json"
           deno run --allow-read --allow-write tasks/add-writer-benchmarks.ts \
-            bursts "$RUNNER_TEMP/writers.json" bench-results/results.json
-
-      # 200 people edit 20 shared notes at a fixed rate, without a browser.
-      - name: 🏋️ Time a steady load
-        timeout-minutes: 20
-        run: |
-          (cd runtime/core && cargo build --release --locked \
-            --bin load_test --bin commonfabric-row-server)
-          deno task bench-steady-load --output "$RUNNER_TEMP/steady.json"
-          deno run --allow-read --allow-write tasks/add-writer-benchmarks.ts \
-            steady "$RUNNER_TEMP/steady.json" bench-results/results.json
+            "$RUNNER_TEMP/writers.json" bench-results/results.json
 
       # Opens pattern pages in the web shell and presses their controls. The times
       # join the report. The counts of rows, bytes and writes are the same on any

@@ -18,13 +18,14 @@ describe("bench-apps-guard", () => {
   describe("appsRun() and writersRun()", () => {
     it("return the middle time and byte count of every compared action", () => {
       const steps = appsRun(times);
-      const bursts = writersRun({
+      const writes = writersRun({
         votes: { saved: samples, seen: samples },
         messages: { sent: samples, seen: samples },
+        edits: { saved: samples, seen: samples },
       });
       // The guard compares only runs of the same data.
-      expect(bursts.data).toBe(steps.data);
-      const values = { ...steps.values, ...bursts.values };
+      expect(writes.data).toBe(steps.data);
+      const values = { ...steps.values, ...writes.values };
       expect(Object.keys(values)).toEqual(Object.keys(benchmark.actions));
       for (const value of Object.values(values)) {
         expect(value).toEqual({ ms: 3, bytes: 300 });

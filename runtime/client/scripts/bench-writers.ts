@@ -1,10 +1,10 @@
 /**
  * Times what people wait for when several of them write at once: 100 votes in
- * Lunch Poll, and eight messages in FabriChat. The apps are the installed ones
- * of `bench-apps.ts`, on a copy of its server, and a further person watches in
- * the web page.
+ * Lunch Poll, eight messages in FabriChat, and steady edits of many shared
+ * notes. The server is a copy of the filled one of `bench-apps.ts`.
  */
 
+import { delay } from "@std/async/delay";
 import { parseArgs } from "@std/cli/parse-args";
 import { fromFileUrl, join, resolve } from "@std/path";
 import type { Browser } from "playwright-core";
@@ -26,6 +26,7 @@ import {
   type Bytes,
   decodeServerMessage,
   encodeMessage,
+  type InterfaceExport,
   interfaceExport,
   type ResultValue,
   spaceArguments,
@@ -54,31 +55,42 @@ import { buildRelease } from "./bench-workloads.ts";
 const usage = `deno task bench-writers [--iterations 7] [--assets DIR]
   [--output FILE] [--quick]
 
-Installs and fills FabriChat and Lunch Poll as bench-apps does, and times two
-bursts of writes, at a round trip of 28 ms and 15 Mbit/s for each page. Ten
-people cast 100 votes at once, and four people send eight messages at once. One
-burst of each is discarded first.
+Installs and fills the apps as bench-apps does, and times several people who
+write at once. Ten people cast 100 votes at once, and four people send eight
+messages at once. A further person watches each burst in the web shell, at a
+round trip of 28 ms and 15 Mbit/s. One burst of each is discarded first. Then
+people edit 20 shared notes at a fixed rate, without a browser.
 --assets reuses the shell's packaged files. CF_RELEASE_DIR reuses release builds.
 --output writes the times as JSON. --quick checks that the benchmark works, with
-40 messages in the room and one burst.`;
+40 messages in the room, one burst and a short steady load.`;
 
 /** The people and writes of each burst. */
 export const bursts = { voters: 10, options: 10, senders: 4, messagesEach: 2 };
 
+/**
+ * The steady load. Every person has each note open over a connection of its
+ * own, and the edits go to one note after the other.
+ */
+export const steady = { notes: 20, editsPerSecond: 60, seconds: 20 };
+
 /** Names the generated data. Change it with the data or a size. */
 export const dataName = "writers-2026-12-30";
 
-/** The timed ends of each burst. Each time starts with the burst's first write. */
+/**
+ * The timed ends. The times of a burst start with its first write, and those of
+ * the steady load with each edit.
+ */
 export const ends = {
   votes: ["saved", "seen"],
   messages: ["sent", "seen"],
+  edits: ["saved", "seen"],
 } as const;
 
-type Burst = keyof typeof ends;
+type Load = keyof typeof ends;
 
-/** The samples of each end, for each burst. */
+/** The samples of each end. */
 export type WriterTimes = {
-  [B in Burst]: Record<typeof ends[B][number], Timed[]>;
+  [L in Load]: Record<typeof ends[L][number], Timed[]>;
 };
 
 const colors = ["green", "yellow"] as const;
@@ -105,28 +117,26 @@ export function burstTexts(n: number): string[] {
 
 const now = () => performance.timeOrigin + performance.now();
 
-/** The poll as a voter's connection addresses it. */
-interface Poll {
+/** An installed app as a writer's connection addresses it. */
+interface Target {
   url: string;
   identity: string;
   space: string;
   instance: string;
   planHash: string;
+
+  /** The view of the app's page. */
   view: number;
 
-  /** The number of each verb, by its name. */
-  verbs: Record<string, number>;
-
-  /** The type of the option in a vote. */
-  optionType: number;
+  exports: readonly InterfaceExport[];
 }
 
-/** Reads what a voter needs to know about the installed poll. */
-async function describePoll(
+/** Reads what a writer needs to know about the instance at `path`. */
+async function describeTarget(
   local: string,
   { deployment, files }: Prepared,
   path: string,
-): Promise<Poll> {
+): Promise<Target> {
   const { space, instance } = idsOf(local, path);
   const url = "http://" + local;
   const driver = await RowDriver.connectDirectory(
@@ -138,14 +148,7 @@ async function describePoll(
   try {
     const description = await driver.describe(instance);
     const ui = interfaceExport({ kind: "row", instance }, description);
-    const cast = description.exports.find(({ name }) => name === "cast");
-    if (!ui || cast?.kind !== "verb" || cast.event.kind !== "record") {
-      throw new Error("Unexpected interface of Lunch Poll");
-    }
-    const option = cast.event.fields.find(({ name }) => name === "option");
-    if (option?.type.kind !== "reference") {
-      throw new Error("Unexpected option of a vote");
-    }
+    if (!ui) throw new Error("The app has no page: " + path);
     return {
       url,
       identity: deployment,
@@ -153,15 +156,23 @@ async function describePoll(
       instance,
       planHash: description.planHash,
       view: ui.id,
-      verbs: Object.fromEntries(
-        description.exports.filter(({ kind }) => kind === "verb")
-          .map(({ name, id }) => [name, id]),
-      ),
-      optionType: option.type.rowType,
+      exports: description.exports,
     };
   } finally {
     await driver.close();
   }
+}
+
+/** The relation that holds the options of a poll. */
+function optionRelation({ exports }: Target): number {
+  const options = exports.find(({ name, kind }) =>
+    name === "options" && kind !== "verb"
+  );
+  const relations = options?.work.relationsScanned ?? [];
+  if (relations.length !== 1) {
+    throw new Error("Expected the options in one relation");
+  }
+  return relations[0];
 }
 
 /** The IDs of the space and the instance at `path`, in hex. */
@@ -182,27 +193,41 @@ interface Signed {
   bytes: Bytes;
 }
 
+/** When a call was saved, and what it made. */
+interface Receipt {
+  at: number;
+
+  /** The size of the message with the receipt. */
+  bytes: number;
+
+  minted: string[];
+}
+
 /**
- * A person who has the poll open and votes without a browser. The server
- * computes the page for this connection as for that of a browser.
+ * A person who has an app open and writes without a browser. The server treats
+ * this connection as that of a web page, so it computes the page for it and
+ * sends it a person's change without waiting for the next delivery tick.
  */
-class Voter implements Disposable {
+class Writer implements Disposable {
   readonly #socket: WebSocket;
-  readonly #poll: Poll;
+  readonly #target: Target;
   readonly #waiting = new Map<
     string,
-    PromiseWithResolvers<{ at: number; minted: string[] }>
+    PromiseWithResolvers<Receipt>
   >();
   readonly #opened = Promise.withResolvers<void>();
   #bytes = 0;
 
-  private constructor(socket: WebSocket, poll: Poll) {
+  /** When each change of the page arrived, and the size of its message. */
+  readonly changes: Timed[] = [];
+
+  private constructor(socket: WebSocket, target: Target) {
     this.#socket = socket;
-    this.#poll = poll;
+    this.#target = target;
     // Nobody awaits this when a later step fails first.
     this.#opened.promise.catch(() => {});
     socket.onmessage = ({ data }) => this.#receive(new Uint8Array(data));
-    socket.onclose = () => this.#fail(new Error("A voter was disconnected"));
+    socket.onclose = () => this.#fail(new Error("A writer was disconnected"));
   }
 
   /** The bytes of the messages so far, in both directions. */
@@ -213,10 +238,14 @@ class Voter implements Disposable {
   /** Signs a call now, so that its signature takes no time in a burst. */
   async sign(verb: string, values: Bytes): Promise<Signed> {
     const id = crypto.getRandomValues(new Uint8Array(32)).toHex();
-    const { verbs, space, instance, planHash } = this.#poll;
+    const { exports, space, instance, planHash } = this.#target;
+    const handler = exports.find(({ name, kind }) =>
+      name === verb && kind === "verb"
+    );
+    if (!handler) throw new Error("Missing verb " + verb);
     const bytes = await signSocketInvocation(this.#socket, {
       kind: "event",
-      handler: verbs[verb],
+      handler: handler.id,
       arguments: values,
       space,
       instance,
@@ -231,7 +260,7 @@ class Voter implements Disposable {
 
   /** Sends a call. Returns when its receipt arrived, and the rows it made. */
   send({ id, bytes }: Signed) {
-    const receipt = Promise.withResolvers<{ at: number; minted: string[] }>();
+    const receipt = Promise.withResolvers<Receipt>();
     this.#waiting.set(id, receipt);
     this.#bytes += bytes.length;
     this.#socket.send(bytes);
@@ -251,11 +280,18 @@ class Voter implements Disposable {
     if (message.kind !== "frame") {
       return this.#fail(new Error("Unexpected message " + message.kind));
     }
+    if (message.deltas.some(({ delta }) => delta.length)) {
+      this.changes.push({ ms: at, bytes: data.length });
+    }
     for (const outcome of message.outcomes) {
       const receipt = this.#waiting.get(outcome.clientEventId);
       this.#waiting.delete(outcome.clientEventId);
       if (outcome.kind === "committed") {
-        receipt?.resolve({ at, minted: outcome.minted.map(({ id }) => id) });
+        receipt?.resolve({
+          at,
+          bytes: data.length,
+          minted: outcome.minted.map(({ id }) => id),
+        });
       } else {
         receipt?.reject(new Error("A call failed: " + Deno.inspect(outcome)));
       }
@@ -272,9 +308,9 @@ class Voter implements Disposable {
   // Static members
   //
 
-  /** Signs in with a key file and opens the poll's page. */
-  static async open(poll: Poll, file: string): Promise<Voter> {
-    const { url, identity, space, instance, view } = poll;
+  /** Signs in with a key file and opens the app's page. */
+  static async open(target: Target, file: string): Promise<Writer> {
+    const { url, identity, space, instance, view } = target;
     const socket = await sessionSocket(url, identity);
     const key = new SigningKey(await Deno.readFile(file));
     try {
@@ -283,7 +319,7 @@ class Voter implements Disposable {
       socket.close();
       throw error;
     }
-    const voter = new Voter(socket, poll);
+    const writer = new Writer(socket, target);
     socket.send(encodeMessage({
       kind: "subscribe",
       requestId: 1,
@@ -298,16 +334,16 @@ class Voter implements Disposable {
       includeChanges: false,
     }));
     try {
-      await within("the poll of a voter", voter.#opened.promise);
+      await within("the page of a writer", writer.#opened.promise);
     } catch (error) {
-      voter[Symbol.dispose]();
+      writer[Symbol.dispose]();
       throw error;
     }
-    return voter;
+    return writer;
   }
 }
 
-/** A filled server with a second poll, and what the bursts need to know. */
+/** A filled server with a second poll and the notes. */
 export interface PreparedWriters {
   apps: Prepared;
 
@@ -319,6 +355,9 @@ export interface PreparedWriters {
 
   /** The IDs of the poll's options, in hex. */
   options: string[];
+
+  /** The addresses of the notes, without the host. */
+  notes: string[];
 }
 
 /** Copies a server's directory, sharing its blocks where the system can. */
@@ -327,8 +366,8 @@ const copyServer = (from: string, to: string) =>
 
 /** The vote of each person for each option, in the order they are sent. */
 async function castAll(
-  voters: Voter[],
-  { optionType }: Poll,
+  voters: Writer[],
+  relation: number,
   options: string[],
   color: number,
 ) {
@@ -337,14 +376,14 @@ async function castAll(
       voters.map(async (voter, i) => {
         // Each person starts at another option.
         const option = options[(i + n) % options.length];
-        const values = vote(optionType, option, color);
+        const values = vote(relation, option, color);
         return { voter, signed: await voter.sign("cast", values) };
       })
     ),
   );
 }
 
-/** Adds a poll and the profiles of the senders to a copy of a filled server. */
+/** Adds a poll, the notes and the profiles of the senders to a copy of a filled server. */
 export async function prepareWriters(
   apps: Prepared,
   temp: string,
@@ -358,6 +397,7 @@ export async function prepareWriters(
   );
   let poll!: string;
   const options: string[] = [];
+  const notes: string[] = [];
   await serve(version, home, async (local) => {
     const cfs = files.map((file): Cf => (...args) =>
       output(version.binary, [
@@ -365,22 +405,36 @@ export async function prepareWriters(
         ...["--journal-dir", file + ".journal", ...args],
       ])
     );
-    const installed = await instantiate(cfs[0], keys[0].did, version.patterns, {
-      entry: "apps/lunch-poll/main.tsx",
-    });
-    poll = new URL(installed).pathname;
-    const target = {
-      url: "http://" + local,
-      identity: deployment,
-      ...idsOf(local, poll),
+    /** Installs an app in a space of person `i`, where everybody can write. */
+    const installFor = async (i: number, entry: string) => {
+      const instance = await instantiate(
+        cfs[i],
+        keys[i].did,
+        version.patterns,
+        { entry },
+      );
+      const path = new URL(instance).pathname;
+      const target = {
+        url: "http://" + local,
+        identity: deployment,
+        ...idsOf(local, path),
+      };
+      await admit(target, keys[i], keys.toSpliced(i, 1));
+      return path;
     };
-    await admit(target, keys[0], keys.slice(1));
-    const described = await describePoll(local, apps, poll);
+    // One person can create only a few spaces.
+    await Promise.all(keys.map(async (_, i) => {
+      for (let n = i; n < steady.notes; n += keys.length) {
+        notes[n] = await installFor(i, "apps/shared-note/main.tsx");
+      }
+    }));
+    poll = await installFor(0, "apps/lunch-poll/main.tsx");
+    const described = await describeTarget(local, apps, poll);
     const text = (value: string): ResultValue => ({ kind: "text", value });
     using resources = new DisposableStack();
-    const voters: Voter[] = [];
+    const voters: Writer[] = [];
     for (const [i, file] of files.slice(0, bursts.voters).entries()) {
-      const voter = resources.use(await Voter.open(described, file));
+      const voter = resources.use(await Writer.open(described, file));
       voters.push(voter);
       await voter.send(
         await voter.sign(
@@ -425,7 +479,7 @@ export async function prepareWriters(
       });
     });
   });
-  return { apps, home, poll, options };
+  return { apps, home, poll, options, notes };
 }
 
 /** Times `iterations` bursts of votes. One burst is discarded. */
@@ -436,12 +490,12 @@ async function timeVotes(
   iterations: number,
 ): Promise<WriterTimes["votes"]> {
   const { apps, poll: path, options } = prepared;
-  const poll = await describePoll(local, apps, path);
+  const poll = await describeTarget(local, apps, path);
   const times: WriterTimes["votes"] = { saved: [], seen: [] };
   using resources = new DisposableStack();
-  const voters: Voter[] = [];
+  const voters: Writer[] = [];
   for (const file of apps.files.slice(0, bursts.voters)) {
-    voters.push(resources.use(await Voter.open(poll, file)));
+    voters.push(resources.use(await Writer.open(poll, file)));
   }
   const watcher = await watch(apps.files[bursts.senders]);
   await watcher.page.goto(urlOf(local, path));
@@ -449,7 +503,7 @@ async function timeVotes(
   for (let n = 0; n <= iterations; n++) {
     // A color that a person chose already would take the vote back.
     const color = n % colors.length;
-    const votes = await castAll(voters, poll, options, color);
+    const votes = await castAll(voters, optionRelation(poll), options, color);
     await watcher.settled();
     await watcher.page.evaluate(arm, {
       selector: "ol li",
@@ -536,10 +590,97 @@ async function timeMessages(
   return times;
 }
 
-/** Times both bursts on a copy of a prepared server. */
+/** The time of each edit after the start of the load, in milliseconds. */
+export function dueTimes(seconds: number): number[] {
+  return Array.from(
+    { length: steady.editsPerSecond * seconds },
+    (_, k) => k * 1000 / steady.editsPerSecond,
+  );
+}
+
+/**
+ * Pairs the edits of one note with the changes that another person received.
+ * Each edit changes the page once, and the server keeps their order.
+ */
+export function deliveries(sent: number[], changes: Timed[]): Timed[] {
+  if (sent.length !== changes.length) {
+    throw new Error(
+      `The server did not keep up with the steady load: ${changes.length} ` +
+        `changes for ${sent.length} edits of a note`,
+    );
+  }
+  return changes.map(({ ms, bytes }, i) => ({ ms: ms - sent[i], bytes }));
+}
+
+/** Times edits at a fixed rate, each until it is saved and until it is seen. */
+async function timeEdits(
+  { apps, notes }: PreparedWriters,
+  local: string,
+  seconds: number,
+): Promise<WriterTimes["edits"]> {
+  using resources = new DisposableStack();
+  const rooms = await Promise.all(notes.map(async (path) => {
+    const target = await describeTarget(local, apps, path);
+    const verb = target.exports.find(({ name }) => name === "setTitle");
+    if (verb?.kind !== "verb" || verb.event.kind !== "record") {
+      throw new Error("Unexpected interface of Shared Note");
+    }
+    const field = verb.event.fields[0].id;
+    const writers = await Promise.all(
+      apps.files.map(async (file) =>
+        resources.use(await Writer.open(target, file))
+      ),
+    );
+    return { field, writers, sent: [] as number[] };
+  }));
+  const edits = [];
+  for (const [k, due] of dueTimes(seconds).entries()) {
+    const room = rooms[k % rooms.length];
+    const { field, writers } = room;
+    // The people of a note take turns.
+    const writer = writers[Math.floor(k / rooms.length) % writers.length];
+    const title: ResultValue = { kind: "text", value: "Meeting " + k };
+    const signed = await writer.sign(
+      "setTitle",
+      spaceArguments(new Map([[field, title]])),
+    );
+    edits.push({ due, room, writer, signed });
+  }
+  const start = now();
+  const saved = await Promise.all(
+    edits.map(async ({ due, room, writer, signed }) => {
+      await delay(start + due - now());
+      const at = now();
+      room.sent.push(at);
+      const receipt = await writer.send(signed);
+      return {
+        ms: receipt.at - at,
+        bytes: signed.bytes.length + receipt.bytes,
+      };
+    }),
+  );
+  // The last changes can reach the others after the writer has its receipt.
+  await delay(500);
+  return {
+    saved,
+    seen: rooms.flatMap(({ writers, sent }) =>
+      writers.flatMap((writer, i) =>
+        // A person's own change arrives with the receipt.
+        deliveries(sent, writer.changes)
+          .filter((_, n) => n % writers.length !== i)
+      )
+    ),
+  };
+}
+
+/**
+ * Times the bursts and the steady load on a copy of a prepared server. The
+ * steady load lasts `seconds`.
+ */
 export async function timeWriters(
   prepared: PreparedWriters,
   iterations: number,
+  seconds = steady.seconds,
 ): Promise<WriterTimes> {
   const temp = await Deno.makeTempDir({ prefix: "bench-writers-" });
   const copy = join(temp, "server");
@@ -571,6 +712,7 @@ export async function timeWriters(
             times = {
               votes: await timeVotes(prepared, local, watch, iterations),
               messages: await timeMessages(prepared, local, watch, iterations),
+              edits: await timeEdits(prepared, local, seconds),
             };
           }),
       );
@@ -617,19 +759,20 @@ async function main() {
     const times = await timeWriters(
       await prepareWriters(apps, temp),
       iterations,
+      flags.quick ? 3 : undefined,
     );
     const lines = [[
-      "Burst and end",
+      "Writes and end",
       "median ms",
       "lowest",
       "highest",
       "bytes",
     ]];
-    for (const [burst, samples] of Object.entries(times)) {
+    for (const [load, samples] of Object.entries(times)) {
       for (const [end, timed] of Object.entries(samples)) {
         const ms = timed.map((s) => s.ms).toSorted((a, b) => a - b);
         lines.push([
-          `${burst}: ${end}`,
+          `${load}: ${end}`,
           ...[summarize(ms).medianMs, ms[0], ms[ms.length - 1]]
             .map((value) => value.toFixed(1)),
           String(summarize(timed.map((s) => s.bytes)).medianMs),
@@ -640,7 +783,13 @@ async function main() {
     if (flags.output) {
       await Deno.writeTextFile(
         flags.output,
-        JSON.stringify({ data: dataName, connection, iterations, times }) +
+        JSON.stringify({
+          data: dataName,
+          connection,
+          steady,
+          iterations,
+          times,
+        }) +
           "\n",
       );
     }

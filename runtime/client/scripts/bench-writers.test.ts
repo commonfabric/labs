@@ -2,7 +2,14 @@ import { expect } from "@std/expect";
 
 import { describe, it } from "@commonfabric/test-support/test";
 
-import { bursts, burstTexts, ranking } from "./bench-writers.ts";
+import {
+  bursts,
+  burstTexts,
+  deliveries,
+  dueTimes,
+  ranking,
+  steady,
+} from "./bench-writers.ts";
 
 describe("bench-writers", () => {
   describe("ranking()", () => {
@@ -26,6 +33,28 @@ describe("bench-writers", () => {
       for (const text of texts) {
         expect(texts.filter((other) => other.includes(text))).toEqual([text]);
       }
+    });
+  });
+
+  describe("dueTimes()", () => {
+    it("spreads the edits evenly over the load", () => {
+      const times = dueTimes(2);
+      expect(times).toHaveLength(2 * steady.editsPerSecond);
+      expect(times[0]).toBe(0);
+      expect(times[steady.editsPerSecond]).toBe(1000);
+    });
+  });
+
+  describe("deliveries()", () => {
+    it("returns the time from each edit to its change", () => {
+      const changes = [{ ms: 13, bytes: 5 }, { ms: 27, bytes: 6 }];
+      expect(deliveries([10, 20], changes))
+        .toEqual([{ ms: 3, bytes: 5 }, { ms: 7, bytes: 6 }]);
+    });
+
+    it("throws when a change is missing", () => {
+      expect(() => deliveries([10, 20], [{ ms: 13, bytes: 5 }]))
+        .toThrow("1 changes for 2 edits");
     });
   });
 });

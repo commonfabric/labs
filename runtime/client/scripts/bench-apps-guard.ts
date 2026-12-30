@@ -1,6 +1,6 @@
 /**
  * Times FabriChat, Lunch Poll and Home in the web page of this checkout, and
- * bursts of writes by several people, against those of an accepted version on
+ * writes by several people at once, against those of an accepted version on
  * the same machine. Fails when one takes longer, or moves more bytes over the
  * socket, than the limits allow.
  */
@@ -79,15 +79,18 @@ const actions = {
     "See your own of eight messages that four people send at once in FabriChat",
   "messages.seen":
     "See eight messages that four other people send at once in FabriChat",
+  "edits.saved": "Save an edit while people steadily edit 20 shared notes",
+  "edits.seen":
+    "See another person's edit while people steadily edit 20 shared notes",
 };
 
-/** The middle time and byte count of each end of each burst of writes. */
+/** The middle time and byte count of each end of the writes. */
 export function writersRun(times: WriterTimes): Run {
   return {
     data,
     values: Object.fromEntries(
-      Object.entries(times).flatMap(([burst, ends]) =>
-        Object.entries(ends).map(([end, samples]) => [`${burst}.${end}`, {
+      Object.entries(times).flatMap(([load, ends]) =>
+        Object.entries(ends).map(([end, samples]) => [`${load}.${end}`, {
           ms: summarize(samples.map((s) => s.ms)).medianMs,
           bytes: summarize(samples.map((s) => s.bytes)).medianMs,
         }])
