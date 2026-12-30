@@ -132,7 +132,7 @@ const TROUBLE_CARDS: Record<
   Trouble,
   Pick<Problem, "cause" | "todo" | "link"> & {
     title: string;
-    unit: string;
+    units: string[];
     grep: string;
   }
 > = {
@@ -141,9 +141,9 @@ const TROUBLE_CARDS: Record<
     cause:
       "A space that is moving to another host, a host that is away, or a client past its limit of spaces. The reports do not say which.",
     todo:
-      "Read the reasons in the journal of a router's host. Many with one reason point to a host or to the directory, not to a client.",
-    unit: "memory-router-directory",
-    grep: "memory-router-placement",
+      "Read the reasons in the journal of a router's host. Many with one reason point to a host or to the directory, not to a client. The lines are fewer than the refusals, because repeats are counted together. Those with not-placed are not among the refusals here.",
+    units: ["memory-router-directory", "memory-router-link"],
+    grep: "memory-router-placement|session-renew-refused",
     link: {
       href: `${ROUTER_README}#placement-and-ownership`,
       text: "what each reason means",
@@ -154,8 +154,8 @@ const TROUBLE_CARDS: Record<
     cause:
       "One session, or the host of a space, has as many streams as the router permits.",
     todo:
-      "See which limit it was. If it is a host's, spaces must move to other hosts, or the limit must rise.",
-    unit: "memory-router-link",
+      "See which limit it was. A line names the host, not the client. If it is a host's limit, spaces must move to other hosts, or the limit must rise.",
+    units: ["memory-router-link"],
     grep: "route-limit",
     link: { href: `${ROUTER_README}#bounds`, text: "the router's limits" },
   },
@@ -164,9 +164,9 @@ const TROUBLE_CARDS: Record<
     cause:
       "In most cases the space moved to another host. The router sends the writes again, and asks the client to repeat the rest.",
     todo:
-      "Nothing, if it ends within the hour. If it goes on, spaces move too often or a host refuses its own spaces.",
-    unit: "memory-router-directory",
-    grep: "memory-router-placement",
+      "Nothing, if it ends within the hour. If it goes on, spaces move too often or a host refuses its own spaces. The journal shows only the requests that failed because of it, so it can show nothing.",
+    units: ["memory-router-directory"],
+    grep: "stream-refused|ownership-changed|requeue-limit",
     link: {
       href: `${ROUTER_README}#placement-and-ownership`,
       text: "how spaces are placed",
@@ -177,28 +177,30 @@ const TROUBLE_CARDS: Record<
     cause:
       "A host that failed or started again. A client that leaves without closing its connection counts too, so some of these may be no fault.",
     todo:
-      "See whether a host started again in this hour. If none did, look at the network between the routers and the hosts.",
-    unit: "memory-router-link",
-    grep: "link-lost",
+      "See whether a host started again in this hour. If none did, look at the network between the routers and the hosts. The journal shows only the requests that waited for the stream, so it can show nothing.",
+    units: ["memory-router-directory"],
+    grep: "stream-lost|link-lost",
     link: { href: `${ROUTER_README}#usage-counts`, text: "what is counted" },
   },
 };
 
 /**
  * The commands that open a shell on the host of `router`, and that read there
- * what `unit` logged in one hour.
+ * what `units` logged in one hour.
  */
 const journal = (
   project: string | undefined,
   router: string,
-  unit: string,
+  units: readonly string[],
   text: string,
   hour: number,
 ): string[] => {
   const of = `--project ${project ?? "PROJECT"}`;
   return [
     `gcloud compute ssh ${router} ${of} --tunnel-through-iap --zone "$(gcloud compute instances list ${of} --filter name=${router} --format 'value(zone.basename())')"`,
-    `sudo journalctl -u ${unit} --since @${hour / 1000} --until @${
+    `sudo journalctl ${
+      units.map((unit) => `-u ${unit}`).join(" ")
+    } --since @${hour / 1000} --until @${
       (hour + HOUR_MS) / 1000
     } | grep -E '${text}'`,
   ];
@@ -258,7 +260,7 @@ function clientProblems(read: UsageRead, now: number): Problem[] {
       commands: journal(
         read.routers?.project,
         most.router,
-        card.unit,
+        card.units,
         card.grep,
         most.report.hour,
       ),
@@ -413,7 +415,7 @@ function findingProblem(finding: Finding, project?: string): Problem {
     ...advice(finding),
     commands: text && router !== undefined && hour !== undefined &&
         kind === "past"
-      ? journal(project, router, "memory-router-link", text, hour)
+      ? journal(project, router, ["memory-router-link"], text, hour)
       : undefined,
   };
 }

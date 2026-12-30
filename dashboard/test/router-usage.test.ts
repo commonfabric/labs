@@ -215,6 +215,8 @@ describe("router-usage", () => {
             scopes: 2,
             max: 20 + index,
           }),
+          report(host, HOUR, "principal", "refusals", { scopes: 1 + index }),
+          report(host, HOUR, "principal", "broken-streams", { scopes: 3 }),
         ]),
       );
       expect(totals(routersOf(usage))).toEqual([{
@@ -224,6 +226,7 @@ describe("router-usage", () => {
         bytesFromClients: 20,
         requests: 0,
         clients: 8,
+        clientsLeast: 4,
         clientMedian: 6,
         clientP99: 50,
         clientMax: 61,
@@ -231,6 +234,14 @@ describe("router-usage", () => {
         connectionsPastLimit: 10,
         addressesFailing: 4,
         signInsFailed: 21,
+        troubled: {
+          "refusals": { least: 2, of: 4 },
+          "route-limit-refusals": { least: 0, of: 4 },
+          "streams-refused-by-host": { least: 0, of: 4 },
+          "broken-streams": { least: 3, of: 4 },
+        },
+        refused: { least: 2, of: 4 },
+        busiestShare: 61 / 2000,
       }]);
     });
   });
@@ -372,6 +383,7 @@ describe("router-usage", () => {
         report(A, HOUR, "everything", "requests", { past_ceiling: 1 }),
       )).toEqual([{
         kind: "past",
+        topic: "limit",
         what: "all clients together passed the limit on requests",
         router: A,
         hour: HOUR,

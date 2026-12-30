@@ -240,7 +240,11 @@ describe("problems()", () => {
     expect(one.cause).toContain("one client received 45% of all data");
     const [login, read] = one.commands!;
     expect(login).toContain(`gcloud compute ssh ${B} --project p `);
-    expect(read).toContain(`--since @${HOUR / 1000} --until`);
+    expect(read).toBe(
+      "sudo journalctl -u memory-router-directory -u memory-router-link " +
+        `--since @${HOUR / 1000} --until @${HOUR / 1000 + 3600} ` +
+        "| grep -E 'memory-router-placement|session-renew-refused'",
+    );
   });
 
   it("tells of a client that loads the system, and not of a lone one", () => {

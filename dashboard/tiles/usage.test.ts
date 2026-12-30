@@ -78,7 +78,11 @@ describe("usage tile", () => {
 
   it("is gray while no report has come", async () => {
     const tile = createUsage(() => NOW);
-    expect(tile.routes!.map(({ live }) => live)).toEqual([true, true]);
+    expect(tile.routes!.map(({ live }) => live)).toEqual([
+      true,
+      true,
+      true,
+    ]);
     expect((await pageOf(tile)).html).toContain("has not read any usage");
     expect(await tile.collect(context(TABLES))).toMatchObject({
       status: "unknown",
