@@ -498,7 +498,13 @@ pub(crate) fn configured(
     let Some(descriptor) = store.installation(lineage)? else {
         return Ok(None);
     };
-    let state: Installation = crate::persistence::decode(&descriptor)?;
+    configured_root(store, &crate::persistence::decode(&descriptor)?)
+}
+
+fn configured_root(
+    store: &Store,
+    state: &Installation,
+) -> HostResult<Option<commonfabric_core_store::instances::Instance>> {
     Ok(store.read(|s| s.instance(Id::from_bytes(state.owner)))?)
 }
 
@@ -554,11 +560,10 @@ pub(crate) fn installed_lock(store: &Store, plan: PlanHash) -> HostResult<Option
 /// have to match.
 fn installation(
     store: &Store,
-    bytes: &[u8],
+    mut state: Installation,
     plan: &ExecutablePlan,
     hash: PlanHash,
 ) -> HostResult<(Installation, Vec<u32>)> {
-    let mut state: Installation = crate::persistence::decode(bytes)?;
     let owner = Id::from_bytes(state.owner);
     let (root, bindings) = store.read(|s| Ok((s.instance(owner)?, s.bindings(owner)?)))?;
     let Some(root) = root.filter(|root| root.lineage == plan.header.lineage) else {
@@ -749,6 +754,26 @@ fn columns(
         .map(|(input, field)| [input.0, field.relation.0, field.field.0])
 }
 
+/// Checks the root and resolves its input columns from one installation
+/// descriptor. The live instance and its bindings still come from the store.
+pub(crate) fn ui_inputs(
+    store: &Store,
+    descriptor: &[u8],
+    plan: &ExecutablePlan,
+    hash: PlanHash,
+    instance: [u8; 32],
+) -> HostResult<Option<Vec<[u32; 3]>>> {
+    let state = crate::persistence::decode(descriptor)?;
+    if configured_root(store, &state)?.is_none_or(|root| root.id.as_bytes() != &instance) {
+        return Ok(None);
+    }
+    if plan.inputs.is_empty() {
+        return Ok(Some(Vec::new()));
+    }
+    let state = installation(store, state, plan, hash)?.0;
+    Ok(Some(state.bindings.into_iter().collect()))
+}
+
 /// Reads the installation for one configured view under the live writer.
 pub(crate) fn local_bindings(
     store: &Store,
@@ -758,7 +783,7 @@ pub(crate) fn local_bindings(
     let Some(bytes) = store.installation(plan.header.lineage)? else {
         return Ok(Bootstrap::default());
     };
-    let state = installation(store, &bytes, plan, hash)?.0;
+    let state = installation(store, crate::persistence::decode(&bytes)?, plan, hash)?.0;
     Ok(Bootstrap {
         inputs: state.bindings.into_iter().collect(),
         members: state.members,
@@ -776,15 +801,16 @@ pub(crate) fn bindings(
     let lineage = plan.header.lineage;
     let mut seed = Bootstrap::default();
     for (current, bytes) in store.installation_descriptors(lineage)? {
+        let state = crate::persistence::decode(&bytes)?;
         let Installation {
             bindings,
             rows,
             members,
             ..
         } = if current {
-            installation(store, &bytes, plan, hash)?.0
+            installation(store, state, plan, hash)?.0
         } else {
-            crate::persistence::decode(&bytes)?
+            state
         };
         seed.inputs.extend(bindings);
         seed.members.extend(members);
@@ -1217,7 +1243,7 @@ impl BrowserBindings {
             }
             let (previous, retired) = descriptor
                 .as_deref()
-                .map(|bytes| installation(store, bytes, plan, *hash))
+                .map(|bytes| installation(store, crate::persistence::decode(bytes)?, plan, *hash))
                 .transpose()?
                 .unzip();
             if previous.is_some() || existing.iter().any(|r| r.lineage == lineage) {

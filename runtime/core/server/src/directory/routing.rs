@@ -5621,16 +5621,8 @@ impl Shared {
                     // that admitted this description, including child instances.
                     d.existence = Some(peer.verified.entry(p.existence)?);
                     if branch.is_none()
-                        && let Some(files) = live
-                            .core
-                            .store()
-                            .source_bundle(p.hash)
-                            .ok()?
-                            .and_then(|v| v.files)
-                        && let Some(text) = files
-                            .modules
-                            .get(&files.entry)
-                            .and_then(|b| std::str::from_utf8(b).ok())
+                        && let Some(entry) = live.core.store().source_entry(p.hash).ok()?
+                        && let Ok(text) = std::str::from_utf8(&entry)
                     {
                         crate::describe::descriptions(&mut d, text);
                     }
