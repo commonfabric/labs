@@ -4141,6 +4141,10 @@ impl Effects {
         ) -> impl Iterator<Item = ([u8; 32], PlanHash)> {
             instances.iter().map(|(id, plan)| (*id, plan.hash))
         }
+        fn owners(effects: &Effects) -> impl Iterator<Item = (LineageId, PlanHash)> {
+            let owners = effects.list_owners.iter();
+            owners.map(|(&lineage, (_, hash))| (lineage, *hash))
+        }
         self.space_changes == other.space_changes
             && self.left == other.left
             && self.removed_owners == other.removed_owners
@@ -4162,6 +4166,7 @@ impl Effects {
             && self.call == other.call
             && plans(&self.destinations).eq(plans(&other.destinations))
             && plans(&self.lenders).eq(plans(&other.lenders))
+            && owners(self).eq(owners(other))
     }
 
     /// The instances beside the event's own that it changes.

@@ -2667,9 +2667,9 @@ export const Page = pattern((s:PatternState<State>)=>{
     server.stop().await;
 }
 
-/// One event can create several instances of a pattern.
+/// One event can create several instances of a pattern, also in a loop.
 #[tokio::test]
-async fn an_event_creates_two_instances() {
+async fn an_event_creates_several_instances() {
     let dir = tempfile::tempdir().unwrap();
     let server = Server::start(dir.path(), 99).await;
     let mut owner = server.connect(1).await;
@@ -2688,6 +2688,10 @@ const two = handler<void,State>((_,s)=>{
     s.shops.push({shop});
     const other:InstanceRef<Shown> = Shop({name:"third"});
     s.shops.push({shop:other});
+    for (const name of ["fourth","fifth"]) {
+        const next:InstanceRef<Shown> = Shop({name});
+        s.shops.push({shop:next});
+    }
 });
 export const Page = pattern((s:PatternState<State>)=>({
     one:one(s), two:two(s), names:s.shops.map(row=>({name:row.shop.name}))
@@ -2701,10 +2705,10 @@ export const Page = pattern((s:PatternState<State>)=>({
     assert_value(&before, text("first"));
     invoke_unit(&mut owner, app, "two", 4).await;
     let after = rows(&mut owner, app, names, None).await;
-    for name in ["first", "second", "third"] {
+    for name in ["first", "second", "third", "fourth", "fifth"] {
         assert_value(&after, text(name));
     }
-    assert_eq!(ids(&after).len(), 3);
+    assert_eq!(ids(&after).len(), 5);
     server.stop().await;
     let data = sharded_path(&dir.path().join("directory/data"), space.0);
     let database = rusqlite::Connection::open(data.join("space.sqlite")).unwrap();
@@ -2713,7 +2717,7 @@ export const Page = pattern((s:PatternState<State>)=>({
         .query_row(query, [app.1.as_slice()], |row| row.get(0))
         .unwrap();
     // The instance of the page is not counted.
-    assert_eq!(made, 3);
+    assert_eq!(made, 5);
 }
 
 /// A main page with a text for everybody and two that only the first person may read, as

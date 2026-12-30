@@ -381,13 +381,13 @@ Call a pattern in a handler to create an instance of it, and keep the reference
 in a row. The instance, its rows and the other changes of the event are saved
 together. If the event is refused, none of them exist.
 
-An event can create one instance, and it must be an event that someone sends:
-from a control on the page, or by calling the verb. When `once` or the response
-to a web request runs the handler, the event is refused with `unsupported`, and
-none of its changes are saved. A handler can create one in several places, such
-as the two branches of an `if`. If it creates them through a `PatternRef`, give
-the constant in each place its own name. An event that reaches more than one of
-these places is refused with `unsupported`, and none of its changes are saved.
+An event can create several instances, also in a loop. It must be an event that
+someone sends: from a control on the page, or by calling the verb. When `once`
+or the response to a web request runs the handler, the event is refused with
+`unsupported`, and none of its changes are saved. The same happens if the
+handler calls an instance that it has just created, because the instance exists
+only when the event is saved. If a handler creates instances through a
+`PatternRef` in several places, give the constant in each place its own name.
 
 When you save a new version of a pattern, the instances that it has created take
 the new version of their own pattern in the same step. A new field gets its

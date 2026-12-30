@@ -570,8 +570,8 @@ impl Execution<'_> {
             args,
             calls.event.ingress,
             labels,
-            // A run without fuel is refused, and says so with its label.
-            fuel.max(1),
+            // Without fuel the first step is refused, with its label.
+            fuel,
             calls.viewer,
         );
         if world.withheld.read().is_some() {
