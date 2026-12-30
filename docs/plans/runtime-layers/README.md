@@ -117,7 +117,6 @@ Changes 1.5 and 13.1 edit `state.rs`. Land them in that order.
 | 1.7 | An undo looks up the version that each row uses | [labs#11040](https://github.com/commonfabric/labs/pull/11040) |  | Built. Rows whose label names the people of an input still refuse an undo, and an event on a branch cannot create an instance |
 | 1.1b | The log states `role`, `session` and `unsupported` | a release that reads them, on every deployment |  | An event that is sent again gets `policy` in their place |
 | 1.3 | Only the kernel says `label` |  |  | Watch the count of faults in the log |
-| 6.2c | A search by meaning works on a server |  |  | Removes the field `sinks`, after `commonfabric/infra` has added `services` for every host |
 | 2.2 | Data of a space carries the clause | 2.1, [labs#11075](https://github.com/commonfabric/labs/pull/11075) |  | An agent that read two private spaces cannot add to a shared list until 8.9, or until 2.5 if the list hides rows, as after [labs#11075](https://github.com/commonfabric/labs/pull/11075). Open pages reload |
 | 2.5b | A replaced value does not limit the other writes | 13.1 | A | A handler that writes a private `Text` again and a shared field stays refused |
 | 3.2 | The kernel's release | 2.1 | specs#157, specs#158 | No caller |
@@ -300,7 +299,7 @@ The plans rely on these, and nobody has verified them:
    with two servers.
 5. 12.1: whether an event for a handler of a sub-pattern passes the comparison
    of plans in `event.rs`.
-6. 6.2c, 6.5, 6.6 and 8.6: which entries the servers of the team have under
+6. 6.5, 6.6 and 8.6: which entries the servers of the team have under
    `sinks`, and that a harness there still starts.
 7. 10.5: which deployed spaces have an entry `everyone: sender` or a named
    sender. Their patterns have to declare the verb `"anyone"` first, or they

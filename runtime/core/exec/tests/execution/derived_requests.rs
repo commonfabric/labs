@@ -201,6 +201,69 @@ impl Host for Requests {
     fn unsettled(&self, _: Asked, _: bool) {}
 }
 
+#[test]
+fn a_large_or_refused_key_does_not_starve_later_search_rows() {
+    use commonfabric_core_exec::{
+        outbox::Recipient, requests::row_embeddings, runtime::EmbeddingBinding,
+    };
+
+    let mut tasks = Tasks::new(
+        r#"
+import {embed, nearest, pattern, type PatternState} from "@commonfabric/pattern-language";
+interface Task { text: string }
+interface State { tasks: Task[] }
+export const Work = pattern((s: PatternState<State>) => {
+  const q = embed({sink: "encoder", text: "needle"});
+  const hits = q.result === undefined ? [] :
+    nearest(s.tasks, task => embed({sink: "encoder", text: task.text}).result, q.result).slice(0, 1);
+  return {hit: hits.map(hit => hit.row.text).join(",")};
+});
+"#,
+    );
+    let public = tasks.labels.public();
+    let requests = Rc::new(Requests::default());
+    tasks.world.requests = Some(requests.clone());
+    tasks.world.embeddings.insert(
+        "encoder".into(),
+        EmbeddingBinding {
+            model: [7; 32],
+            dimension: 2,
+            recipient: Recipient::Service,
+            response: public.clone(),
+        },
+    );
+    // Each of the first two keys fits alone. The third exceeds the whole
+    // allowance even on its own. None may prevent the last row from asking.
+    for (id, len) in [(1, 1400), (2, 1400), (3, 3000), (4, 4)] {
+        let text = id.to_string().repeat(len);
+        tasks.insert(id, &public, &[("text", &text)]);
+    }
+    let keys: Vec<_> = row_embeddings(&tasks.plan).collect();
+    assert_eq!(keys.len(), 1);
+    tasks.plan.rules.get_mut(&keys[0].rule).unwrap().budget.fuel = 2000;
+    let verified = verify_plan(&tasks.plan).unwrap();
+    let alice = session(&tasks.labels, "alice", 1);
+    let (bindings, authority) = Default::default();
+    let eval = Evaluator::new(
+        &verified,
+        &tasks.world,
+        &alice,
+        &tasks.identity,
+        &bindings,
+        &authority,
+    );
+    keys[0].collect(&eval, &mut tasks.labels);
+    let asked = requests.0.borrow();
+    let texts: Vec<_> = asked
+        .iter()
+        .map(|a| a.embedding.as_ref().unwrap().index_key())
+        .collect();
+    assert_eq!(texts.len(), 3);
+    assert_eq!(texts[0], vec![b'1'; 1400]);
+    assert_eq!(texts[1], vec![b'2'; 1400]);
+    assert_eq!(texts[2], b"4444");
+}
+
 const CLASSIFY: &str = r#"
 import {generateText, handler, once, pattern, type PatternState} from "@commonfabric/pattern-language";
 interface State { tasks: {text: string}[]; count: number }

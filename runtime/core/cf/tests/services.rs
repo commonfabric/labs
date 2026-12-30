@@ -171,6 +171,19 @@ impl Provider {
             let message = json!({ "role": "assistant", "content": text });
             let reply = json!({ "choices": [{ "message": message }] }).to_string();
             ("application/json", reply)
+        } else if head.starts_with("POST /v1/embeddings ") {
+            let body: Value = serde_json::from_str(&body).unwrap();
+            assert_eq!(body["model"], "tiny");
+            assert_eq!(body["dimensions"], 2);
+            let embedding = match body["input"].as_str().unwrap() {
+                "feline" | "kitten" => [1, 0],
+                "train" => [0, 1],
+                other => panic!("unexpected input {other}"),
+            };
+            (
+                "application/json",
+                json!({"data": [{"embedding": embedding}]}).to_string(),
+            )
         } else {
             ("text/plain", "Sunny".to_owned())
         };
@@ -427,6 +440,108 @@ fn model(provider: &Provider) -> Value {
         "headers": { "x-caller": "Answer" },
         "models": ["small"],
     })
+}
+
+const SEARCH: &str = r#"import { embed, handler, nearest, pattern, type Confidential, type CurrentPrincipal, type Default, type PatternState, type PerUser } from "@commonfabric/pattern-language";
+type Own = readonly [{ type: "https://commonfabric.org/cfc/atom/User"; subject: CurrentPrincipal }];
+interface Item { title: string }
+interface State { items: Default<Item[], []> }
+const add = handler<{ title: string }, State>(({ title }, s) => { s.items.push({title}); });
+export const Search = pattern((s: PatternState<State>) => {
+  const query = embed({sink: "encoder", text: "feline"});
+  const hits = query.result === undefined ? [] :
+    nearest(s.items, row => embed({sink: "encoder", text: row.title}).result, query.result).slice(0, 1);
+  return {add: add(s), hit: hits.map(hit => hit.row.title).join(",")};
+});"#;
+
+fn search(provider: &Provider, source: &str) -> (Host, String, String) {
+    let host = Host::start(
+        provider,
+        json!({"encoder": {
+            "kind": "embed", "model": "tiny", "dimension": 2,
+            "address": format!("http://{}/v1/embeddings", provider.address),
+            "credential_file": "model.json"
+        }}),
+    );
+    let (space, instance) = host.install(1, &host.file(source));
+    for title in ["train", "kitten"] {
+        let argument = json!({"title": title}).to_string();
+        host.done(1, &["call", &format!("{instance}/add"), &argument]);
+        // A stored row needs its embedding before any page opens.
+        provider.receives(title);
+    }
+    (host, space, format!("{instance}/hit"))
+}
+
+#[test]
+fn semantic_search_ranks_by_meaning_and_reuses_stored_answers() {
+    let provider = Provider::start();
+    let (mut host, _, hit) = search(&provider, SEARCH);
+    host.page(1, &hit).shows("kitten");
+    provider.receives("feline");
+    host.restart();
+    host.page(1, &hit).shows("kitten");
+    provider.received_nothing_else();
+}
+
+#[test]
+fn semantic_search_does_not_show_another_readers_private_hit() {
+    private_search("Confidential<Default<Item[], []>, Own>");
+}
+
+#[test]
+fn semantic_search_indexes_the_writers_personal_list_before_any_page_opens() {
+    private_search("PerUser<Default<Item[], []>>");
+}
+
+fn private_search(items: &str) {
+    let provider = Provider::start();
+    let source = SEARCH.replace("Default<Item[], []>", items);
+    let (host, space, hit) = search(&provider, &source);
+    host.page(1, &hit).shows("kitten");
+    host.admits(1, &space, &did(2), "reader");
+    // The export is a single string, including when the search has no hits.
+    for (person, expected) in [(2, ""), (1, "kitten")] {
+        let reply = host.cf(person, &["read", &hit]);
+        let fields: Vec<_> = reply["edits"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|edit| edit["fields"].as_object())
+            .flat_map(|fields| fields.values())
+            .collect();
+        assert_eq!(fields, [&json!(expected)], "{reply}");
+    }
+}
+
+#[test]
+fn semantic_search_in_a_rule_does_not_wait_for_a_page() {
+    let provider = Provider::start();
+    let host = Host::start(
+        &provider,
+        json!({"encoder": {
+            "kind": "embed", "model": "tiny", "dimension": 2,
+            "address": format!("http://{}/v1/embeddings", provider.address)
+        }}),
+    );
+    let source = r#"import { embed, handler, once, pattern, type Default, type PatternState } from "@commonfabric/pattern-language";
+interface State { term: Default<string, "">; status: Default<string, "waiting"> }
+const ask = handler<{text: string}, State>(({text}, s) => { s.term = text; });
+const save = handler<{text: string}, State>(({text}, s) => { s.status = text; });
+export const Result = pattern((s: PatternState<State>) => {
+  const write = save(s);
+  const query = s.term === "" ? undefined : embed({sink: "encoder", text: s.term});
+  const done = once(write, query === undefined || query.result === undefined ? undefined : {text: "encoded"});
+  return {write, ask: ask(s), pending: done.pending, status: s.status};
+});"#;
+    let (_, instance) = host.install(1, &host.file(source));
+    host.done(
+        1,
+        &["call", &format!("{instance}/ask"), r#"{"text":"feline"}"#],
+    );
+    provider.receives("feline");
+    host.page(1, &format!("{instance}/status")).shows("encoded");
+    provider.received_nothing_else();
 }
 
 #[test]

@@ -17,6 +17,7 @@ use commonfabric_core_exec::{
     firing::{self, Allowance, HOP_LIMIT, Marker, Outcome, Passes, Used},
     issues::{self, Failure, RowSteps, Sent, Turn},
     outbox::idempotency_key,
+    requests::row_embeddings,
 };
 use commonfabric_core_kernel::{FactoredLabel, LabelDictionary};
 use commonfabric_core_store::schema::Value as Stored;
@@ -309,10 +310,11 @@ impl Live {
         overlay: &mut EventOverlay,
     ) -> HostResult<bool> {
         if !overlay.commit_decision.applied()
-            || !plan
+            || !(plan
                 .rules
                 .values()
                 .any(|r| matches!(r.principal, RulePrincipal::Writer { .. }))
+                || self.embedding_keys_enabled(plan))
         {
             return Ok(false);
         }
@@ -1429,6 +1431,70 @@ impl Live {
         reported.insert(key, failure);
     }
 
+    fn embedding_keys_enabled(&self, plan: &ExecutablePlan) -> bool {
+        let services = &self.application.effects;
+        !services.embeddings.is_empty()
+            && row_embeddings(plan).any(|key| {
+                let sink = &plan.effects[&EffectId(key.rule.0)].sink;
+                services
+                    .service(sink)
+                    .is_some_and(|s| services.embeddings.contains_key(&s.spec.sink_id))
+            })
+    }
+
+    /// A row key is a standing consumer of its request, even when no page
+    /// is open. It reads and asks as the writer of this commit.
+    fn embedding_keys(
+        &self,
+        (actor, peer): Person<'_>,
+        payer: PrincipalId,
+        (instance, installed): ([u8; 32], &InstancePlan),
+        unattended: bool,
+    ) -> Option<Vec<super::super::demand::Missing>> {
+        if !self.embedding_keys_enabled(&installed.plan) {
+            return None;
+        }
+        let keys = row_embeddings(&installed.plan);
+        let limit = peer.and_then(|p| p.limit(self));
+        let mut execution = self.execution();
+        execution.began = Some(payer);
+        execution.unattended = unattended;
+        let mut rows = execution.project_with(
+            actor,
+            peer,
+            instance,
+            installed,
+            false,
+            &mut LabelDictionary::new(),
+            None,
+            limit.as_ref(),
+        )?;
+        let requests = rows.requests.as_ref()?;
+        let (session, _) = rows.policy.session(&rows.session, 0, &rows.labels).ok()?;
+        let (bindings, authority) = Default::default();
+        let verified = installed.plan.verified();
+        let eval = commonfabric_core_exec::eval::Evaluator::new(
+            &verified,
+            &rows.world,
+            &session,
+            &self.application.identity,
+            &bindings,
+            &authority,
+        );
+        requests.wait_for_requests();
+        let mut missing = Vec::new();
+        for key in keys {
+            key.collect(&eval, &mut rows.labels);
+            missing.extend(
+                requests
+                    .take_missing()
+                    .into_iter()
+                    .filter(|m| m.rule == key.rule),
+            );
+        }
+        Some(missing)
+    }
+
     /// The rows that the trigger query of `rule` reads, and what it sends for the
     /// rows of `turn`. `whole` loads all rows of the instance.
     fn rule_events(
@@ -1585,6 +1651,29 @@ impl Live {
             self = self.prepare_actor(actor, instance, installed, settings)?;
         }
         let mut changed = false;
+        if source.is_some()
+            && let Some((actor, peer)) = person
+            && self.core.role(actor).is_some_and(Role::can_write)
+            && peer.is_none_or(|p| p.access(&self).is_some_and(Role::can_write))
+            && let Some(missing) =
+                self.embedding_keys((actor, peer), payer, (instance, installed), unattended)
+        {
+            for batch in missing.chunk_by(|a, b| a.rule == b.rule) {
+                let reader = Reader {
+                    actor,
+                    peer,
+                    consumer: Consumer::Rule(batch[0].rule.0.into()),
+                    cause: Some(began),
+                    payer: Some(payer),
+                    unattended,
+                };
+                let (sent, held);
+                (self, sent, held) =
+                    self.send_for_rule(&reader, (instance, installed), batch, settings)?;
+                changed |= sent;
+                retry = retry.into_iter().chain(held).min();
+            }
+        }
         let continues = local.as_ref().is_some_and(|scan| scan.retained.is_some());
         let checking_withdrawal = local.as_ref().is_some_and(|scan| !scan.held.is_empty());
         let mut incomplete = BTreeMap::new();

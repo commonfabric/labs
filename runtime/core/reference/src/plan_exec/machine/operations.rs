@@ -82,6 +82,56 @@ impl Machine<'_, '_, '_> {
         })
     }
 
+    fn embedding(&mut self, frame: &Frame<'_>, sink: &str, text: ValueId) -> Step<Value> {
+        let mut input = self.arg(frame, text)?;
+        let binding = self
+            .environment
+            .world
+            .embeddings
+            .get(sink)
+            .filter(|binding| binding.dimension > 0)
+            .ok_or(RunFault::PolicyUnavailable)?;
+        input.label = self.operation_label()?;
+        let asking = self.environment.clearance;
+        let sent = self
+            .labels
+            .may_send(asking, &input.label, binding.recipient)?;
+        let response = if sent == Access::Allowed {
+            let mut response = self.read(Read::Embedding {
+                sink: sink.to_owned(),
+                model: binding.model,
+                dimension: binding.dimension,
+                text: input,
+            })?;
+            self.use_read_label(&binding.response)?;
+            response.label = self.operation_label()?;
+            response
+        } else {
+            // SEARCH-32 exposes a labeled error without contacting the sink.
+            self.branch_on()?;
+            Datum::new(
+                Value::Text(Text::from("The service may not receive this text")),
+                input.label,
+            )
+        };
+        let label = response.label.clone();
+        let mut fields = BTreeMap::new();
+        let pending = match &*response.value {
+            Value::Undefined => true,
+            Value::Text(_) => {
+                fields.insert(0, response);
+                false
+            }
+            Value::Vector { origin, components } if binding.accepts(origin, components) => {
+                fields.insert(2, response);
+                false
+            }
+            _ => return Err(RunFault::InvalidValue.into()),
+        };
+        fields.insert(1, Datum::new(Value::Bool(pending), label));
+        Ok(Value::Record(fields))
+    }
+
     pub(super) fn operation(
         &mut self,
         frame: &Frame<'_>,
@@ -809,70 +859,28 @@ impl Machine<'_, '_, '_> {
                 arguments,
                 owner,
             } => {
-                if let Some(owner) = owner {
-                    self.arg(frame, *owner)?;
-                }
-                let query = self.plan.rules[rule].query;
-                let arguments = self.frozen_args(frame, arguments)?;
-                let asked = self.query(query, arguments, &Cardinality::Many, calls)?;
-                // No answer is stored here, so the request is pending. Which
-                // request it is depends on everything that it holds.
-                let mut parts = vec![&asked];
-                while let Some(part) = parts.pop() {
-                    self.operand(&part.label)?;
-                    parts.extend(part.children());
-                }
-                Value::Record([(1, Datum::new(Value::Bool(true), self.operation_label()?))].into())
-            }
-            Embedding { sink, text } => {
-                let mut input = self.arg(frame, *text)?;
-                let binding = self
-                    .environment
-                    .world
-                    .embeddings
-                    .get(sink)
-                    .filter(|binding| binding.dimension > 0)
-                    .ok_or(RunFault::PolicyUnavailable)?;
-                input.label = self.operation_label()?;
-                let asking = self.environment.clearance;
-                let sent = self
-                    .labels
-                    .may_send(asking, &input.label, binding.recipient)?;
-                let response = if sent == Access::Allowed {
-                    let mut response = self.read(Read::Embedding {
-                        sink: sink.clone(),
-                        model: binding.model,
-                        dimension: binding.dimension,
-                        text: input,
-                    })?;
-                    self.use_read_label(&binding.response)?;
-                    response.label = self.operation_label()?;
-                    response
+                if let Some(sink) = self.plan.embedding_sink(*rule) {
+                    self.embedding(frame, sink, arguments[0])?
                 } else {
-                    // SEARCH-32 exposes a labeled error without contacting the sink.
-                    self.branch_on()?;
-                    Datum::new(
-                        Value::Text(Text::from("The service may not receive this text")),
-                        input.label,
+                    if let Some(owner) = owner {
+                        self.arg(frame, *owner)?;
+                    }
+                    let query = self.plan.rules[rule].query;
+                    let arguments = self.frozen_args(frame, arguments)?;
+                    let asked = self.query(query, arguments, &Cardinality::Many, calls)?;
+                    // No answer is stored here, so the request is pending. Which
+                    // request it is depends on everything that it holds.
+                    let mut parts = vec![&asked];
+                    while let Some(part) = parts.pop() {
+                        self.operand(&part.label)?;
+                        parts.extend(part.children());
+                    }
+                    Value::Record(
+                        [(1, Datum::new(Value::Bool(true), self.operation_label()?))].into(),
                     )
-                };
-                let label = response.label.clone();
-                let mut fields = BTreeMap::new();
-                let pending = match &*response.value {
-                    Value::Undefined => true,
-                    Value::Text(_) => {
-                        fields.insert(0, response);
-                        false
-                    }
-                    Value::Vector { origin, components } if binding.accepts(origin, components) => {
-                        fields.insert(2, response);
-                        false
-                    }
-                    _ => return Err(RunFault::InvalidValue.into()),
-                };
-                fields.insert(1, Datum::new(Value::Bool(pending), label));
-                Value::Record(fields)
+                }
             }
+            Embedding { sink, text } => self.embedding(frame, sink, *text)?,
             ToVector { numbers } => {
                 let value = self.arg(frame, *numbers)?;
                 self.inspect(&value, true)?;

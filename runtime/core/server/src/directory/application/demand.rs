@@ -49,6 +49,8 @@ pub(crate) struct Missing {
     pub response: [u8; 32],
     /// The caller arguments of the rule's query.
     pub rows: Vec<RowKey>,
+    /// Text from the labeled projection of a page or rule.
+    pub embedding: Option<Text>,
     /// Covers the control flow that reached the request.
     pub label: Label,
     /// When the rate of EFFECT-29 next admits a request of this person.
@@ -185,7 +187,11 @@ pub(super) fn resolve(
     let budget = &verified.executable().rules[&id].budget;
     let limits = Limit::of(&site, service.spec, budget, effects, unattended);
     let sends = service.spec.repeatable && service.spec.serves(&roles);
-    sends.then(|| (site, bind(&service, budget.effects, time), limits))
+    let mut binding = bind(&service, budget.effects, time);
+    if let Some(embed) = effects.embeddings.get(&binding.sink_id) {
+        binding.parameters = embed.parameters();
+    }
+    sends.then_some((site, binding, limits))
 }
 
 /// Finds the site whose requests this handler answers. The service is not needed
@@ -210,6 +216,12 @@ fn find_site<'a>(
     let rule = plan.rules.get(&id).ok_or(UNSUPPORTED)?;
     let def = plan.effects.get(&EffectId(id.0)).ok_or(UNSUPPORTED)?;
     let service = registry.service(&def.sink);
+    if let Some(service) = &service
+        && registry.embeddings.contains_key(&service.spec.sink_id)
+            != plan.embedding_sink(id).is_some()
+    {
+        return Err("Destination");
+    }
     let name = std::str::from_utf8(def.sink.index_key()).map_err(|_| UNSUPPORTED)?;
     let site = Site::from_plan(verified, instance, id, name).map_err(|_| UNSUPPORTED)?;
     if !matches!(rule.principal, RulePrincipal::InstalledBy)
@@ -334,6 +346,7 @@ pub(super) fn check_recomputed_sender(
         rule,
         response: [0; 32],
         rows: vec![],
+        embedding: None,
         label: Label::default(),
         held_until: None,
     };
@@ -507,7 +520,7 @@ impl Activation {
                 .map_err(|_| ReasonClass::Policy)?;
             Ok(record)
         };
-        if self.installed.plan.reply(self.id).is_none() {
+        if self.asked.is_empty() {
             let params = self
                 .parameters
                 .iter()
@@ -537,16 +550,40 @@ impl Activation {
                     .labels
                     .intern(asked.label.clone())
                     .map_err(|_| ReasonClass::Policy)?;
-                let params = asked
-                    .rows
-                    .iter()
-                    .map(|key| {
+                let (params, embed) = if let Some(text) = &asked.embedding {
+                    let binding = execution
+                        .application
+                        .effects
+                        .embeddings
+                        .get(&self.binding.sink_id)
+                        .ok_or(ReasonClass::Invalid)?;
+                    let request = native::Request::embedding(
+                        text,
+                        branch.clone(),
+                        binding.model_id,
+                        binding.dimension,
+                    );
+                    let params = vec![
+                        Datum::new(Value::Text(text.clone()), branch.clone()),
                         Datum::new(
-                            Value::Reference(Reference::Row(key.clone())),
+                            Value::Bytes(Bytes(binding.digest(&request.bytes).to_vec())),
                             branch.clone(),
-                        )
-                    })
-                    .collect::<Vec<_>>();
+                        ),
+                    ];
+                    (params, Some(request))
+                } else {
+                    let params = asked
+                        .rows
+                        .iter()
+                        .map(|key| {
+                            Datum::new(
+                                Value::Reference(Reference::Row(key.clone())),
+                                branch.clone(),
+                            )
+                        })
+                        .collect();
+                    (params, None)
+                };
                 let mut record = compute(&params, &mut viewer.labels)?;
                 record.label = viewer
                     .labels
@@ -556,12 +593,20 @@ impl Activation {
                     return Err(ReasonClass::Invalid);
                 };
                 let payload = fields.get(&0).ok_or(ReasonClass::Invalid)?;
-                let mut request = native::Request::encode(
-                    payload,
-                    &mut viewer.labels,
-                    Some((&self.installed.plan, self.id)),
-                )
-                .ok_or(ReasonClass::Invalid)?;
+                let mut request = if let Some(request) = embed {
+                    if !matches!(&*payload.value, Value::Text(t) if t.index_key() == request.bytes)
+                    {
+                        return Err(ReasonClass::Invalid);
+                    }
+                    request
+                } else {
+                    native::Request::encode(
+                        payload,
+                        &mut viewer.labels,
+                        Some((&self.installed.plan, self.id)),
+                    )
+                    .ok_or(ReasonClass::Invalid)?
+                };
                 if request_fuel(&request.bytes) > whole {
                     return Err(ReasonClass::Invalid);
                 }
@@ -628,9 +673,13 @@ impl Activation {
             Value::Bytes(v) => v.0.clone(),
             _ => return Err(ReasonClass::Invalid),
         };
-        let digest = request_digest(self.binding.sink_id, &[], &bytes);
+        let digest = request_digest(self.binding.sink_id, &self.binding.parameters, &bytes);
         let interval = self.site.freshness_interval_ms.map_or(0, NonZeroU64::get);
-        if payload.label != labels.public() || fields.values().any(|v| !labels.is_public(&v.label))
+        // A client can supply the parameters of an internal view only for a
+        // public request. A server projection carries the text's own label.
+        if self.asked.is_empty()
+            && (payload.label != labels.public()
+                || fields.values().any(|v| !labels.is_public(&v.label)))
         {
             return Err(ReasonClass::Policy);
         }
@@ -640,7 +689,7 @@ impl Activation {
         {
             return Err(ReasonClass::Invalid);
         }
-        Ok((bytes, Vec::new()))
+        Ok((bytes, self.binding.parameters.clone()))
     }
 }
 
@@ -1082,7 +1131,7 @@ impl Requests {
         let routes = plan
             .rules
             .iter()
-            .filter(|&(&id, _)| plan.reply(id).is_some())
+            .filter(|&(&id, _)| plan.response_field(id).is_some())
             .map(|(&id, rule)| {
                 let route = || {
                     if session_binding(plan, policy, rule.query) {
@@ -1330,6 +1379,7 @@ impl Host for Requests {
                 rule: asked.rule,
                 response,
                 rows: asked.rows,
+                embedding: asked.embedding,
                 label,
                 held_until: admitted.err(),
             },

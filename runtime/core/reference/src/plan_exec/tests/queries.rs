@@ -639,13 +639,7 @@ fn summarize(body: &mut Body, index: ConstantId, rows: ValueId) -> [ValueId; 2] 
     [first, count]
 }
 
-// T-EFFECT-23
-/// No response is stored for the reference, so each request is pending. What
-/// the request holds decides which one it is.
-#[test]
-fn a_request_is_pending_with_the_label_of_everything_that_it_holds() {
-    let mut fixture = Fixture::new();
-    let (mut plan, _) = query_fixture(&mut fixture);
+fn demand_rule(plan: &mut ExecutablePlan) -> RuleId {
     let rule = RuleId(0);
     plan.rules.insert(
         rule,
@@ -662,6 +656,83 @@ fn a_request_is_pending_with_the_label_of_everything_that_it_holds() {
             },
         },
     );
+    rule
+}
+
+#[test]
+fn a_request_for_an_embedding_reads_the_service_answer_and_its_label() {
+    let mut fixture = Fixture::new();
+    let (mut plan, _) = query_fixture(&mut fixture);
+    let rule = demand_rule(&mut plan);
+    let bytes = add_type(&mut plan, TypeDef::Bytes);
+    plan.queries.get_mut(&QueryId(2)).unwrap().parameters = [TEXT, bytes]
+        .into_iter()
+        .enumerate()
+        .map(|(i, ty)| Parameter {
+            id: ParameterId(i as u32),
+            ty,
+            source: ParameterSource::Caller,
+        })
+        .collect();
+    let mut body = Body::new(&[TEXT]);
+    let asked = body.add(
+        Operation::Request {
+            rule,
+            arguments: vec![v(0)],
+            owner: None,
+        },
+        Some(ROW),
+    );
+    let main = handler(&mut plan, body.finish(ret(asked.0)), &[]);
+    for sink in ["pending", "failed", "embedder"] {
+        plan.effects.insert(
+            EffectId(rule.0),
+            EffectDef {
+                sink: text(sink),
+                request: FunctionId(0),
+                response: ROW,
+                repeatable: true,
+                receiver: HandlerId(0),
+                request_label: LabelExpr::Dynamic,
+            },
+        );
+        fixture.world.embeddings.insert(
+            sink.into(),
+            EmbeddingBinding {
+                model: [1; 32],
+                dimension: 2,
+                recipient: Recipient::Service,
+                response: fixture.secret.clone(),
+            },
+        );
+        let input = fixture.public(Value::Text(text("query")));
+        let result = fixture.run(&plan, main, vec![input], 256).result.unwrap();
+        let Value::Record(fields) = &*result.value else {
+            panic!()
+        };
+        assert_eq!(*fields[&1].value, Value::Bool(sink == "pending"));
+        assert_eq!(fields[&1].label, fixture.secret);
+        match sink {
+            "pending" => assert_eq!(fields.len(), 1),
+            "failed" => assert_eq!(*fields[&0].value, Value::Text(text("unavailable"))),
+            _ => {
+                assert_eq!(fields[&2].label, fixture.secret);
+                assert!(
+                    matches!(&*fields[&2].value, Value::Vector { components, .. } if components.len() == 2)
+                );
+            }
+        }
+    }
+}
+
+// T-EFFECT-23
+/// No response is stored for the reference, so each request is pending. What
+/// the request holds decides which one it is.
+#[test]
+fn a_request_is_pending_with_the_label_of_everything_that_it_holds() {
+    let mut fixture = Fixture::new();
+    let (mut plan, _) = query_fixture(&mut fixture);
+    let rule = demand_rule(&mut plan);
     let pending = FieldType {
         ty: BOOL,
         optional: false,

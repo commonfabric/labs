@@ -503,6 +503,7 @@ impl SnapshotReader for TestReader {
                     components: vec![Component::new(1.0).unwrap(); 2],
                 }
             }
+            Read::Embedding { sink, .. } if sink == "failed" => Value::Text(text("unavailable")),
             Read::Embedding { .. }
             | Read::QueryRef(_, _, Cardinality::OptionalRow)
             | Read::Output(_, Cardinality::OptionalRow)

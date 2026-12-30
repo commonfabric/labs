@@ -3,6 +3,41 @@
 use super::*;
 
 impl InstructionCheck<'_, '_, '_> {
+    fn embedding(&self, sink: &str, text: ValueId) -> Check<()> {
+        let s = self.schema();
+        require(
+            !sink.is_empty() && sink != "numbers" && self.ty(text)? == &TypeDef::String,
+            OperandType,
+        )?;
+        let TypeDef::Record { fields } = self.outcome()? else {
+            return Err(ResultType);
+        };
+        require(fields.len() == 3, ResultType)?;
+        for index in 0..3 {
+            let field = fields.get(&index).ok_or(ResultType)?;
+            require(
+                field.optional == (index != 1)
+                    && field.requires_integrity.is_none()
+                    && match (index, s.ty(field.ty)?) {
+                        (0, TypeDef::String) | (1, TypeDef::Bool) => true,
+                        (
+                            2,
+                            TypeDef::Vector {
+                                source:
+                                    VectorSource::Embedding {
+                                        sink: source,
+                                        repeatable: true,
+                                    },
+                            },
+                        ) => source == sink,
+                        _ => false,
+                    },
+                ResultType,
+            )?;
+        }
+        Ok(())
+    }
+
     #[cfg_attr(target_arch = "wasm32", inline(never))]
     pub(super) fn state(&self, operation: &Operation) -> Check<u128> {
         let s = self.schema();
@@ -148,52 +183,32 @@ impl InstructionCheck<'_, '_, '_> {
                 owner,
             } => {
                 require(self.body.function.kind == FunctionKind::Pure, InvalidRule)?;
-                let output = s.plan.reply(*rule).ok_or(InvalidRule)?;
-                self.exact_result(Some(output))?;
+                let field = s.plan.response_field(*rule).ok_or(InvalidRule)?;
                 let relation = RelationId(rule.0);
                 require(
                     effects.reads.relations.contains(&relation)
-                        && effects.reads.fields.contains(&FieldUse {
-                            relation,
-                            field: ExecutablePlan::REPLY,
-                        }),
+                        && effects.reads.fields.contains(&FieldUse { relation, field }),
                     UndeclaredRead,
                 )?;
-                self.query_arguments(s.plan.rules[rule].query, arguments)?;
-                self.owner(owner)?;
+                if let Some(sink) = s.plan.embedding_sink(*rule) {
+                    let [text] = arguments.as_slice() else {
+                        return Err(InvalidRule);
+                    };
+                    require(
+                        crate::upgrade::fixed_response(s.plan, relation),
+                        InvalidRule,
+                    )?;
+                    self.owner(owner)?;
+                    self.embedding(sink, *text)?;
+                } else {
+                    self.exact_result(Some(s.plan.reply(*rule).ok_or(InvalidRule)?))?;
+                    self.query_arguments(s.plan.rules[rule].query, arguments)?;
+                    self.owner(owner)?;
+                }
                 0
             }
             Operation::Embedding { sink, text } => {
-                require(
-                    !sink.is_empty() && sink != "numbers" && self.ty(*text)? == &TypeDef::String,
-                    OperandType,
-                )?;
-                let TypeDef::Record { fields } = self.outcome()? else {
-                    return Err(ResultType);
-                };
-                require(fields.len() == 3, ResultType)?;
-                for index in 0..3 {
-                    let field = fields.get(&index).ok_or(ResultType)?;
-                    require(
-                        field.optional == (index != 1)
-                            && field.requires_integrity.is_none()
-                            && match (index, s.ty(field.ty)?) {
-                                (0, TypeDef::String) | (1, TypeDef::Bool) => true,
-                                (
-                                    2,
-                                    TypeDef::Vector {
-                                        source:
-                                            VectorSource::Embedding {
-                                                sink: source,
-                                                repeatable: true,
-                                            },
-                                    },
-                                ) => source == sink,
-                                _ => false,
-                            },
-                        ResultType,
-                    )?;
-                }
+                self.embedding(sink, *text)?;
                 0
             }
             Operation::RowSeek {
