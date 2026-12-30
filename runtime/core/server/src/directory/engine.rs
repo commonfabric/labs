@@ -1583,6 +1583,7 @@ impl Live {
             .ok_or("Directory stopped")?;
         self.attach_head(&directory)?;
         self.application.clear_page();
+        self.application.call_reads.clear();
         self.application.leases.clear();
         self.engine = None;
         // A role or installation change may leave unaffected windows open.
@@ -1855,6 +1856,7 @@ impl Live {
 
     pub(super) fn bindings_changed(mut self, policy: &CreationPolicy) -> HostResult<Self> {
         self.application.clear_page();
+        self.application.call_reads.clear();
         let Some(engine) = &mut self.engine else {
             self.retire_engine()?;
             return Ok(self);

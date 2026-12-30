@@ -171,6 +171,9 @@ pub(super) struct Worker {
     #[cfg(test)]
     pub(super) between_rule_reads: Option<Box<dyn FnOnce() + Send>>,
     pub(super) issue_deadlines: BTreeMap<u64, u64>,
+    /// What the calls of each instance read, or `None` for an instance
+    /// without calls that can read another.
+    pub(super) call_reads: BTreeMap<[u8; 32], Option<event::CallReads>>,
     /// The instance whose rules the next round starts with, because the last one
     /// ended before it.
     next_instance: Option<commonfabric_core_ir::identity::Id>,
@@ -742,6 +745,7 @@ impl Worker {
             supplied: policy.supplied.clone(),
             writer: Default::default(),
             issue_deadlines: Default::default(),
+            call_reads: Default::default(),
             creators: Default::default(),
             failed_triggers: Default::default(),
             unmatched: Default::default(),

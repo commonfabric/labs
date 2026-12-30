@@ -115,7 +115,6 @@ Changes 1.5 and 13.1 edit `state.rs`. Land them in that order.
 | 5.1 | A role belongs to a write |  |  | A reader's act sends no request until 6.2b. The test of labs#11113 stays green |
 | 12.1 | A press names where the control was drawn |  |  |  |
 | 9.3a | Work that waits in its own space needs no open page | [labs#11154](https://github.com/commonfabric/labs/pull/11154), [labs#11168](https://github.com/commonfabric/labs/pull/11168) |  | A call into another space still ends with the session of an agent until 9.3b |
-| 9.12 | Rules that read another instance of their space | [labs#11112](https://github.com/commonfabric/labs/pull/11112) |  |  |
 | 1.7 | An undo looks up the version that each row uses | [labs#11040](https://github.com/commonfabric/labs/pull/11040) |  | Built. Rows whose label names the people of an input still refuse an undo, and an event on a branch cannot create an instance |
 | 1.1b | The log states `role`, `session` and `unsupported` | a release that reads them, on every deployment |  | An event that is sent again gets `policy` in their place |
 | 1.3 | Only the kernel says `label` |  |  | Watch the count of faults in the log |

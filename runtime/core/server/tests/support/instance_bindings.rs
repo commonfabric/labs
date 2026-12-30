@@ -8800,17 +8800,22 @@ async fn a_sender_resolves_only_the_verbs_that_admit_senders() {
 
 #[tokio::test]
 async fn a_rule_sends_its_event_after_an_instance_in_a_row_changes() {
-    check_rule_over_an_instance_in_a_row(1).await;
+    check_rule_over_an_instance_in_a_row(1, false).await;
+}
+
+#[tokio::test]
+async fn a_rule_sees_a_change_in_another_instance_when_the_branch_merges() {
+    check_rule_over_an_instance_in_a_row(1, true).await;
 }
 
 #[tokio::test]
 async fn a_rule_reads_an_instance_in_a_row_as_a_creator_who_is_not_connected() {
-    check_rule_over_an_instance_in_a_row(2).await;
+    check_rule_over_an_instance_in_a_row(2, false).await;
 }
 
 /// Person 1 creates both instances. `member` makes the changes that cause the
 /// event, after the sessions of person 1 have ended.
-async fn check_rule_over_an_instance_in_a_row(member: u8) {
+async fn check_rule_over_an_instance_in_a_row(member: u8, merge: bool) {
     use commonfabric_core_client::{Client, Credentials, Journal, Read, parse_lenient};
     use serde_json::json;
     let dir = tempfile::tempdir().unwrap();
@@ -8870,10 +8875,32 @@ export const List = pattern((s:PatternState<State>)=>{
         (list, "append", piece),
         (list, "touch", json!({})),
         (task, "finish", json!({})),
-        (list, "touch", json!({})),
     ]) {
         let rows = client.read_typed(&saved, Read::default()).await.unwrap();
         assert!(!contains(&rows, "finished"), "{verb}: {rows:?}");
+        if merge && verb == "finish" {
+            let mut owner = server.connect(member).await;
+            let data = sharded_path(&dir.path().join("directory/data"), space.0);
+            let read =
+                commonfabric_core_store::binding::ParkedRead::open(data.join("space.sqlite"));
+            let at = one(read.unwrap().head().batch.to_le_bytes());
+            let fork = invoke(&mut owner, event(space, 20, SpaceVerbId::Branch, at, None)).await;
+            let Value::Bytes(id) = result(&fork).clone() else {
+                panic!("{fork:?}")
+            };
+            let branch = u64::from_le_bytes(id.as_slice().try_into().unwrap());
+            let press = unit_event(&mut owner, target, verb, 21).await;
+            let press = ClientMessage::Event(press).encode_scoped(Some(branch));
+            let reply = exchange(&mut owner, press.unwrap()).await;
+            let (reply, _) = FrameMessage::decode_batch(&reply).unwrap();
+            assert_eq!(refused(&reply.outcomes[0].kind), None);
+            let before = client.read_typed(&saved, Read::default()).await.unwrap();
+            assert!(!contains(&before, "finished"), "{before:?}");
+            let merge = event(space, 22, SpaceVerbId::Merge, one(id), None);
+            let merged = invoke(&mut owner, merge).await;
+            assert_merge(result(&merged), &[None]);
+            continue;
+        }
         let reply = client
             .call(&at(target, &[verb]), args, [n; 32], &mut |_| Ok(false))
             .await
