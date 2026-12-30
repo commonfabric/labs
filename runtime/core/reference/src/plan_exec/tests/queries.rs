@@ -1462,3 +1462,49 @@ fn scalar_distinct_projects_the_canonical_key_after_witnesses_reorder() {
         Value::Array(vec![fixture.public(Value::Int(17))])
     );
 }
+
+#[test]
+fn a_literal_vector_and_a_number_list_have_the_same_distance_as_their_components() {
+    let mut fixture = Fixture::new();
+    let mut plan = plan();
+    let array = add_type(&mut plan, TypeDef::Array { element: NUMBER });
+    let vector = add_type(
+        &mut plan,
+        TypeDef::Vector {
+            source: VectorSource::Numbers,
+        },
+    );
+    let first = plan.constants.len() as u32;
+    plan.constants.push(Constant::Value {
+        ty: array,
+        value: Literal::Array {
+            elements: [4.0, 6.0]
+                .map(|n| Literal::Number {
+                    value: Number::new(n),
+                })
+                .into(),
+        },
+    });
+    plan.constants.push(Constant::Value {
+        ty: vector,
+        value: Literal::Vector {
+            origin: VectorOrigin::Numbers,
+            components: [1.0, 2.0].map(|n| Component::new(n).unwrap()).into(),
+        },
+    });
+    let mut body = Body::new(&[]);
+    let numbers = body.add(constant(first), Some(array));
+    let left = body.add(Operation::ToVector { numbers }, Some(vector));
+    let right = body.add(constant(first + 1), Some(vector));
+    let distance = body.add(
+        Operation::Distance {
+            left,
+            right,
+            metric: Metric::Euclidean,
+        },
+        Some(NUMBER),
+    );
+    let main = handler(&mut plan, body.finish(ret(distance.0)), &[]);
+    let result = fixture.run(&plan, main, vec![], 1024).result.unwrap();
+    assert_eq!(*result.value, Value::Number(Number::new(5.0)));
+}
