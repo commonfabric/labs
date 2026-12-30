@@ -35,6 +35,37 @@ pub fn needed_role(scope: Scope, declared: Option<Role>) -> Option<Role> {
     }
 }
 
+fn field_scope(plan: &ExecutablePlan, column: &FieldUse) -> Scope {
+    plan.interface
+        .field_scopes
+        .get(column)
+        .copied()
+        .unwrap_or(plan.relations[&column.relation].scope)
+}
+
+/// Returns the role for all possible writes of a response. The service must
+/// receive the request before the handler can choose which writes to make.
+pub fn response_role(plan: &ExecutablePlan, receiver: HandlerId) -> Role {
+    let declared = declared_role(plan, receiver);
+    let effects = &plan.handlers[&receiver].effects;
+    let shared =
+        !effects.creates_instances.is_empty() || !effects.writes_through_parameters.is_empty();
+    effects
+        .writes
+        .iter()
+        .map(|field| field_scope(plan, field))
+        .chain(
+            effects
+                .creates
+                .iter()
+                .chain(&effects.removes)
+                .map(|id| plan.relations[id].scope),
+        )
+        .chain(shared.then_some(Scope::PerSpace))
+        .filter_map(|scope| needed_role(scope, declared))
+        .fold(declared.unwrap_or(Role::Reader), Role::max)
+}
+
 /// Returns the scope of a write, including an override on a shared row.
 pub fn write_scope(plan: &ExecutablePlan, change: &crate::runtime::Change) -> Option<Scope> {
     use crate::runtime::Change;
@@ -44,13 +75,7 @@ pub fn write_scope(plan: &ExecutablePlan, change: &crate::runtime::Change) -> Op
                 relation: key.relation,
                 field: *field,
             };
-            Some(
-                plan.interface
-                    .field_scopes
-                    .get(&column)
-                    .copied()
-                    .unwrap_or(plan.relations[&key.relation].scope),
-            )
+            Some(field_scope(plan, &column))
         }
         Change::Create(key, _) | Change::Remove(key) | Change::MoveAfter(key, _) => {
             Some(plan.relations[&key.relation].scope)

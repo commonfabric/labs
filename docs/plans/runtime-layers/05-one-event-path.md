@@ -132,11 +132,10 @@ so that the answer does not depend on a hidden value. An event that changes no
 row and sends nothing commits nothing.
 
 Each write of a rule's event gets the same check, and rules also run after a
-reader's act. A request that a reader's act causes is not sent until plan 6 has
-its limit for each person. Cost is a limit, with the reason `budget`, and no
-role. After that, the role follows from where the answer is written. The
-reader's own write is stored either way. The `PerUser` rows of somebody who may
-not write in the space get a limit of 1 MiB in each instance. It protects the
+reader's act. The writes of the handler that receives the answer determine
+the role needed to send a request. The reader's own write is stored either way.
+The `PerUser` rows of somebody who may not write in the space get a limit of
+1 MiB in each instance. It protects the
 store of a space from people whom nobody can remove as writers. Above it the
 write is refused with `limit`.
 

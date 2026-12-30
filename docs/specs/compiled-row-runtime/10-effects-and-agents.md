@@ -104,7 +104,11 @@ firings with no session-event ancestor).
   (including any originating session event retry record(s) and settled
   outcome(s) from that batch or carried on the local rule activation that
   ran the handler) in the transaction that commits its other writes. A
-  refused event enqueues nothing.
+  refused event enqueues nothing. A press needs the role for every write
+  that the handler receiving the answer can make (SHARE-22). A reader
+  can ask for an answer in a `PerUser` field in a stored plan (EFFECT-88).
+  If a write needs a higher role, the request is left out and the press
+  keeps its own writes.
 - **EFFECT-9.** The payload's label includes the handler's branch label
   (LABEL-30). If the person of the event may not send it to the sink
   (EFFECT-2), the commit check refuses the event.
@@ -119,7 +123,8 @@ firings with no session-event ancestor).
      state, that the payload matches its digest, that the principal may still
      send it to the sink and the sink still takes requests of this space
      (EFFECT-2), that the request has not expired or been canceled, and for the
-     request of a handler that the principal may still write in the space.
+     request of a handler that the principal still has the role for the
+     answer (EFFECT-8).
   3. **Reserve.** An attempt record is written and synced (and journaled in
      [SERVER-48](11-server-host.md#configuration-deployment-and-backup)
      before step 4). It binds the endpoint, the payload digest, the

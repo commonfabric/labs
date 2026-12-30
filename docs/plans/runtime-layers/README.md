@@ -113,7 +113,7 @@ Changes 1.5 and 13.1 edit `state.rs`. Land them in that order.
 
 | Change | What | Needs | Specification | Until a later change |
 | --- | --- | --- | --- | --- |
-| 5.1 | A role belongs to a write |  |  | A reader's act sends no request until 6.2b. The test of labs#11113 stays green |
+| 5.1 | A role belongs to a write |  |  | The test of labs#11113 stays green |
 | 12.1 | A press names where the control was drawn |  |  |  |
 | 9.3a | Work that waits in its own space needs no open page | [labs#11154](https://github.com/commonfabric/labs/pull/11154), [labs#11168](https://github.com/commonfabric/labs/pull/11168) |  | A call into another space still ends with the session of an agent until 9.3b |
 | 9.12 | Rules that read another instance of their space | [labs#11112](https://github.com/commonfabric/labs/pull/11112) |  |  |
@@ -155,7 +155,6 @@ One after the other, because they edit the same file: `event.rs`: 5.1, 1.3 and
 | 8.12 | An agent finds what its person has | 8.2 |  |  |
 | 5.3 | Events that depend on earlier events | 5.2 |  |  |
 | 5.4a | Calls, on the server | 5.3, [labs#10985](https://github.com/commonfabric/labs/pull/10985) |  |  |
-| 6.2b | The role follows from where the answer is written | 5.1 | specs#166 |  |
 | 6.5 | The harness states services |  | specs#166 | Whoever runs a harness changes its configuration |
 | 8.3 | Evidence decides, not the session | 10.2 | B | `cf space delete` asks "Type yes" for an empty space too |
 | 10.5 | `sender` ends | 2.1, 2.2, 5.1, 13.1, 11.5a | B | A space that admits senders stops receiving from strangers until its pattern is updated, and then receives from everybody |

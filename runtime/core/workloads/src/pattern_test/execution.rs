@@ -1821,7 +1821,14 @@ impl Runner<'_> {
                 return Ok(refused(missing(required)));
             }
         }
-        if !can_request {
+        if firing.is_none() {
+            changes.retain(|entry| match &entry.change {
+                Change::Enqueue(id, _) => {
+                    role >= space::response_role(&plan, plan.effects[id].receiver)
+                }
+                _ => true,
+            });
+        } else if !can_request {
             if firing.is_some_and(|f| {
                 changes
                     .iter()
@@ -1983,6 +1990,9 @@ impl Runner<'_> {
                 replay_key: Vec::new(),
                 request_label: class(&label)?,
                 expires_at_ms: i64::MAX,
+                response_role: firing
+                    .is_none()
+                    .then(|| space::response_role(&plan, effect.receiver)),
                 response_target: EventTarget {
                     instance: instance.id,
                     handler: effect.receiver.0,
