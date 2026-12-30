@@ -2,6 +2,7 @@
 
 use std::{fs, io::Write, path::Path};
 
+use commonfabric_core_client::releases::RootPurpose;
 use commonfabric_core_client::{
     Address, Client, Condition, Entity, Failure, Result, Save, SourceBundle, at, fixed, random,
     usage,
@@ -289,10 +290,15 @@ pub async fn home(
             lock,
         }),
     };
+    let advertised = if discover {
+        client.default_root(RootPurpose::Home)?
+    } else {
+        None
+    };
+    let bundled = HOME_ROOT.plan.header.lineage.0;
+    let expected = advertised.as_ref().map_or(bundled, |root| root.lineage);
     let system = discover
-        && client
-            .system_source("home_root", HOME_ROOT.plan.header.lineage.0)
-            .is_some()
+        && (advertised.is_some() || client.system_source("home_root", bundled).is_some())
         && source.as_ref().is_ok_and(|b| {
             b.entry == HOME_ROOT.request.entry && b.modules == HOME_ROOT.request.modules
         })
@@ -302,9 +308,10 @@ pub async fn home(
             .and_then(|b| b.lock.as_deref())
             .map(parse_lock)
             .transpose()?
-            .is_none_or(|lock| lock.lineage == HOME_ROOT.compiled.updated_lock.lineage);
-    let mut home = home_root(client, source, path, system).await?;
-    let system = system && home["lineage"] == HOME_ROOT.compiled.updated_lock.lineage;
+            .is_none_or(|lock| lock.lineage == hex::encode(expected));
+    let default = advertised.as_ref().filter(|_| system);
+    let mut home = home_root(client, source, path, system, default).await?;
+    let system = system && home["lineage"] == hex::encode(expected);
     let base = client.home_address()?;
     let lock = &PROPOSALS.compiled.updated_lock;
     let lineage = fixed(&lock.lineage)?;
@@ -362,18 +369,18 @@ pub async fn home(
             hold_ms: 0,
             keeps_source: true,
         };
-        for (name, id) in [
-            ("home_root", HOME_ROOT.plan.header.lineage.0),
-            ("proposals", lineage),
-        ] {
-            if let Some(source) = client.system_source(name, id)
-                // Setup respects an owner's replacement or withdrawal.
-                && client.catalog_row(&base, "follows", id).await?.is_none()
-            {
-                eprintln!("{}", crate::releases::disclosure(Some(&source), settings));
+        let local = client.system_source("home_root", expected);
+        let proposals = client.system_source("proposals", lineage);
+        for source in [default.or(local.as_ref()), proposals.as_ref()]
+            .into_iter()
+            .flatten()
+        {
+            let id = source.lineage;
+            if client.catalog_row(&base, "follows", id).await?.is_none() {
+                eprintln!("{}", crate::releases::disclosure(Some(source), settings));
                 committed(
                     client
-                        .follow_releases(&base, Some(&source), settings, random()?)
+                        .follow_releases(&base, Some(source), settings, random()?)
                         .await?,
                 )?;
             }
@@ -382,11 +389,87 @@ pub async fn home(
     Ok(home)
 }
 
+/// A fresh installation follows the publication in the signed description.
+/// A resumed installation keeps the release and follow chosen by its owner.
+async fn install_default(
+    client: &mut Client,
+    base: &Address,
+    source: &commonfabric_core_client::releases::Source,
+    path: Option<&Path>,
+) -> Result<Value> {
+    use commonfabric_core_client::releases::{Apply, Mode, Settings};
+    let lineage = source.lineage;
+    if client.installed_lineage(base, lineage).await?.is_none() {
+        let release = client.initial_release(&source.address, lineage).await?;
+        if release["publisher"] != source.publisher.as_str() {
+            return Err("Unexpected root publisher".into());
+        }
+        let number = release["number"]
+            .as_u64()
+            .ok_or("No initial root release")?;
+        let mut settings = Settings {
+            mode: Mode::Review,
+            hold_ms: 0,
+            keeps_source: true,
+        };
+        let fresh = client
+            .catalog_row(base, "follows", lineage)
+            .await?
+            .is_none();
+        if fresh {
+            committed(
+                client
+                    .follow_releases(base, Some(source), settings, random()?)
+                    .await?,
+            )?;
+        } else if !client.follows_source(base, source).await? {
+            return Err("Home setup needs its advertised release. The owner changed or withdrew the follow.".into());
+        }
+        committed(
+            client
+                .apply(base, lineage, Apply::Release(number), random()?)
+                .await?,
+        )?;
+        if fresh {
+            settings.mode = Mode::Auto;
+            eprintln!("{}", crate::releases::disclosure(Some(source), settings));
+            committed(
+                client
+                    .follow_releases(base, Some(source), settings, random()?)
+                    .await?,
+            )?;
+        }
+    }
+    if let Some(path) = path {
+        let (hash, _) = client
+            .installed_lineage(base, lineage)
+            .await?
+            .ok_or("Missing Home plan")?;
+        let source = client.source(base, hash).await?;
+        write_file(path, source["lock"].as_str().ok_or("Missing Home lock")?)?;
+    }
+    let verb = at(base, Entity::SpaceInstance, vec!["instantiate".into()])?;
+    let args = default_arguments(lineage, RootPurpose::Home);
+    let result = committed(
+        client
+            .call(&verb, args, random()?, &mut |_| Ok(false))
+            .await?,
+    )?;
+    Ok(
+        json!({"status":"committed","address":base.to_string(),"instance":result["instance"],"lineage":hex::encode(lineage)}),
+    )
+}
+
+pub(crate) fn default_arguments(lineage: [u8; 32], purpose: RootPurpose) -> Value {
+    json!({"lineage":hex::encode(lineage),"bindings":{},"root":true,"purpose":purpose as u32})
+}
+
 async fn home_root(
     client: &mut Client,
     source: Result<SourceBundle>,
     path: Option<&Path>,
     system: bool,
+    default: Option<&commonfabric_core_client::releases::Source>,
 ) -> Result<Value> {
     let base = client.home_address()?;
     let root = at(&base, Entity::Root, vec![])?;
@@ -416,11 +499,16 @@ async fn home_root(
     }
     // The owner catalog remains available when the root cannot execute.
     if exists && system {
-        let lineage = commonfabric_core_server::directory::system::HOME_ROOT
-            .plan
-            .header
-            .lineage
-            .0;
+        let lineage = default.map_or_else(
+            || {
+                commonfabric_core_server::directory::system::HOME_ROOT
+                    .plan
+                    .header
+                    .lineage
+                    .0
+            },
+            |root| root.lineage,
+        );
         if let Some(row) = client.root_instance(&base, lineage).await? {
             if let Some(path) = path
                 && !path.try_exists()?
@@ -440,6 +528,16 @@ async fn home_root(
                 json!({"status":"found","address":base.to_string(),"instance":at(&base, Entity::Row(instance), vec![])?.to_string(),"lineage":hex::encode(lineage)}),
             );
         }
+    }
+    if let Some(publication) = default {
+        if !exists {
+            committed(
+                client
+                    .create(true, Some(publication.lineage), random()?)
+                    .await?,
+            )?;
+        }
+        return install_default(client, &base, publication, path).await;
     }
     let mut source = source?;
     let lock = source.lock.as_deref().map(parse_lock).transpose()?;
@@ -520,6 +618,8 @@ async fn home_root(
             revisions::write(path, Target::new(&base, None, &lock.lineage)?, revision)?;
         }
     }
+    // A custom Home or a deployment that advertises only lineages
+    // receives the caller's explicit bindings.
     let mut initial = serde_json::Map::new();
     let profile_lineage = commonfabric_core_server::directory::system::PROFILE_ROOT
         .plan

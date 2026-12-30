@@ -16,6 +16,7 @@ use crate::{
     fixed, json, now, parse_lenient, read::not_found, space, usage,
 };
 pub use commonfabric_core_protocol::admin::{Apply, Audience, Mode, Settings};
+pub use commonfabric_core_protocol::lifecycle::RootPurpose;
 
 /// The absence of a target denotes a standing follow.
 pub struct Source {
@@ -328,6 +329,37 @@ impl<A: Fn(&Json) -> bool> Search<A> {
 }
 
 impl Client {
+    /// Returns the publication for a purpose in the signed description.
+    /// An absent list selects the lineage-only setup protocol.
+    pub fn default_root(&self, purpose: RootPurpose) -> Result<Option<Source>> {
+        let Some(roots) = self
+            .system_patterns
+            .as_ref()
+            .and_then(|s| s.get("default_roots"))
+        else {
+            return Ok(None);
+        };
+        let root = &roots[json!(purpose).as_str().expect("purpose name")];
+        let source = &root["source"];
+        if source["publisher"] != self.deployment.as_str() || !root["inputs"].is_object() {
+            return Err("Invalid default root".into());
+        }
+        let space: MlDsa65Did = source["space"]
+            .as_str()
+            .ok_or("Missing root source")?
+            .parse()?;
+        Ok(Some(Source {
+            address: Address::new(
+                self.authority.clone(),
+                Some(space.to_string()),
+                None,
+                vec![],
+            )?,
+            lineage: fixed(root["lineage"].as_str().ok_or("Missing root lineage")?)?,
+            publisher: self.deployment.clone(),
+        }))
+    }
+
     /// Resolves a system publication at this session's signed deployment.
     pub fn system_source(&self, name: &str, lineage: Id) -> Option<Source> {
         let listing = self.system_patterns.as_ref()?;
@@ -494,6 +526,18 @@ impl Client {
         lineage: Id,
     ) -> Result<Option<Json>> {
         self.find_catalog_row(base, name, lineage, |_| true).await
+    }
+
+    /// Only an active follow of this publication can resume its installation.
+    pub async fn follows_source(&mut self, base: &Address, source: &Source) -> Result<bool> {
+        let address = hex::encode(space_id(&source.address)?);
+        let publisher = hex::encode(source.publisher.digest());
+        Ok(self
+            .find_catalog_row(base, "follows", source.lineage, |row| {
+                row["3"] == true && row["5"] == address && row["6"] == publisher
+            })
+            .await?
+            .is_some())
     }
 
     pub async fn root_instance(&mut self, base: &Address, lineage: Id) -> Result<Option<Json>> {

@@ -265,6 +265,53 @@ describe("manifest", () => {
     expect(verified.socket.href).toBe("wss://server.invalid/socket");
   });
 
+  it("takes default roots from the signed description and accepts lineage-only deployments", async () => {
+    const key = new SigningKey();
+    const endpoint = (listing: unknown) => {
+      const description = {
+        identity: key.did,
+        requires: ["base"],
+        socket: "/socket",
+        validFor: 60_000,
+        system_patterns: listing,
+      };
+      const signature = key.sign(
+        joseToBeSigned(descriptionStatement(origin.host, description)),
+      );
+      return directoryEndpoint(origin, key.did, {
+        origin: origin.origin,
+        received: performance.now(),
+        date: Date.now(),
+        body: JSON.stringify({
+          ...description,
+          ...jws(signature, key.publicKey),
+        }),
+      });
+    };
+    const home = "11".repeat(32), profile = "22".repeat(32);
+    const source = { space: new SigningKey().did, publisher: key.did };
+    const declared = {
+      home: {
+        source,
+        lineage: home,
+        inputs: { resident: "creator", card: { constant: profile } },
+      },
+      profile: { source, lineage: profile, inputs: {} },
+    };
+    const current = await endpoint({ default_roots: declared });
+    expect(current.homeRoot).toBe(home);
+    expect(current.profileRoot).toBe(profile);
+    expect(current.defaultRoots).toEqual({ home: source, profile: source });
+    const previous = await endpoint({ home_root: home, profile_root: profile });
+    expect(previous.homeRoot).toBe(home);
+    expect(previous.profileRoot).toBe(profile);
+    expect(previous.defaultRoots).toBeUndefined();
+    await expect(
+      endpoint({ home_root: home, default_roots: { home: declared.home } }),
+    )
+      .rejects.toThrow("Invalid default root");
+  });
+
   it("allows signed cross-origin sockets while preventing HTTPS downgrades and tampering", async () => {
     const key = new SigningKey();
     const makeSigned = (pageOrigin: URL, socket: string) => {

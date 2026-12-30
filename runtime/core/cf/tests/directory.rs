@@ -5304,6 +5304,34 @@ fn read_ui_releases_only_the_requested_view_for_nested_templates() {
 }
 
 #[test]
+fn the_signed_profile_root_uses_the_installed_release() {
+    use commonfabric_core_server::directory::system::PROFILE_ROOT;
+    let s = Server::start();
+    let lock = &PROFILE_ROOT.compiled.updated_lock;
+    fs::write(s.dir.path().join("profile.lock"), lock.to_json().unwrap()).unwrap();
+    let space = s.ok(&["create", "--root", &lock.lineage]);
+    let space = space["address"].as_str().unwrap();
+    let entry =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../patterns/system/profile/main.tsx");
+    s.ok(&[
+        "save",
+        space,
+        entry.to_str().unwrap(),
+        "--first",
+        "--lock",
+        "profile.lock",
+    ]);
+    let instance = s.ok(&["instantiate", space, &lock.lineage, "--root"]);
+    let root = s.ok(&["resolve", &format!("{space}/~root")]);
+    assert_eq!(root["target"]["lineage"], lock.lineage);
+    assert_eq!(root["address"], instance["instance"]);
+    assert_eq!(
+        s.ok(&["read", &format!("{space}/~root/mine")])["status"],
+        "first"
+    );
+}
+
+#[test]
 fn bundled_home_follows_the_deployment_and_keeps_owner_choices() {
     use commonfabric_core_server::directory::system::{HOME_ROOT, PROPOSALS};
     let s = Server::configured(9, json!({"operators":[did(1)]}));
@@ -5339,6 +5367,12 @@ fn bundled_home_follows_the_deployment_and_keeps_owner_choices() {
         .filter(|e| e["op"] == "update")
         .map(|e| &e["fields"])
         .collect();
+    // The review follow that installed the first release remains in history.
+    assert_eq!(rows.len(), 3);
+    let retired = rows.iter().find(|r| r["3"] == false).unwrap();
+    assert_eq!(retired["4"], HOME_ROOT.compiled.updated_lock.lineage);
+    assert_eq!(retired["8"], 1);
+    let rows: Vec<_> = rows.into_iter().filter(|r| r["3"] == true).collect();
     assert_eq!(rows.len(), 2);
     for pattern in [&*HOME_ROOT, &*PROPOSALS] {
         let row = rows

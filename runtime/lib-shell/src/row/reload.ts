@@ -28,6 +28,7 @@ import {
 } from "../../../client/src/host/pending-events.ts";
 import { SessionSockets } from "../../../client/src/host/session-sockets.ts";
 import {
+  type DefaultRoots,
   directoryEndpoint,
   directorySocket,
   discontinuity,
@@ -115,7 +116,14 @@ export interface Deployment {
 
     open(
       login?: boolean,
-    ): Promise<{ socket: WebSocket; homeRoot?: string; profileRoot?: string }>;
+    ): Promise<
+      {
+        socket: WebSocket;
+        homeRoot?: string;
+        profileRoot?: string;
+        defaultRoots?: DefaultRoots;
+      }
+    >;
     refresh(delay?: number): Promise<void>;
     close(): void;
   };
@@ -190,8 +198,13 @@ export async function browserDeployment(
       async open(login) {
         if (refreshing) await refreshing;
         if (closed) throw new Error("Deployment closed");
-        const { socket, homeRoot, profileRoot } = endpoint;
-        return { socket: sockets.open(socket, login), homeRoot, profileRoot };
+        const { socket, homeRoot, profileRoot, defaultRoots } = endpoint;
+        return {
+          socket: sockets.open(socket, login),
+          homeRoot,
+          profileRoot,
+          defaultRoots,
+        };
       },
       refresh(delay = 0) {
         if (!refreshing) {

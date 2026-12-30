@@ -220,6 +220,14 @@ impl PlanLock {
         result
     }
 
+    /// Returns the number of a named input of the entry pattern.
+    pub fn entry_input(&self, name: &str) -> Option<u32> {
+        self.exports.active.iter().find_map(|(path, &id)| {
+            let (_, field) = path.strip_prefix("input:entry#")?.split_once('.')?;
+            (field == name).then_some(id)
+        })
+    }
+
     /// Returns a required principal input on the entry pattern.
     pub fn principal_input(&self, name: &str) -> Option<u32> {
         self.named_exports("principal:")

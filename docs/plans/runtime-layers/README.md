@@ -233,7 +233,7 @@ One after the other, because they edit the same file: `calls.rs`: 3.6, 9.3b,
 | 9.9 | Rules that read another server | 9.8, [labs#11112](https://github.com/commonfabric/labs/pull/11112) | C |  |
 | 9.11 | A handler creates a space | 9.2, 10.3 | B |  |
 | 12.6 | Parts on another server | 12.3, 9.6 | C | The page's server passes the messages on, and `connect-src 'self'` stays |
-| 7.6 | Default roots are data | all of plan 7 |  |  |
+| 7.6 | Default roots are data | landed |  | Signed declarations for Home and Profile |
 | 16.3 to 16.9 | Groups. [Plan 16](16-groups.md) says what each needs. 16.3 can start after 2.3a, and 16.4 after 2.4 and 10.3 | 2.3a, 2.4, 10.3, then 2.5 and 9.6 | G | Until 16.5, somebody who gets in through a group can only read |
 
 ### Later

@@ -190,6 +190,7 @@ pub static PROFILE_ROOT: LazyLock<Pattern> = LazyLock::new(|| {
         BTreeMap::new(),
     )
 });
+pub(crate) mod defaults;
 mod publication;
 pub(crate) use publication::publish;
 #[cfg(feature = "measure")]
