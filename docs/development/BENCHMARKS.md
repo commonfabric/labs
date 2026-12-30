@@ -215,6 +215,11 @@ results for 90 days.
   same report under `match=bench-apps`. "Opening FabriChat, Lunch Poll and Home"
   below describes the task.
 
+- The job times several people writing at once with `deno task bench-writers` and
+  `deno task bench-steady-load`, and `tasks/add-writer-benchmarks.ts` adds the six
+  times to the same report under `match=several%20writers`. "Several people
+  writing at once" below describes the tasks.
+
 The dashboard reads only `bench-results`. The job saves its Rust dependencies in
 a build cache for later runs.
 
@@ -334,6 +339,33 @@ The generated messages are invented. Their lengths are not measured from a real
 room. When you change the data or a size, change `dataName` in
 `runtime/client/scripts/bench-apps.ts` too, so that the new times are not compared
 with the earlier ones. `--quick` checks in a short time that the benchmark works.
+
+## Several people writing at once
+
+Waiting in line appears only when several people write. Two tasks time it.
+
+`deno task bench-writers` times two bursts in the installed apps, on a copy of the
+server that `deno task bench-apps` fills. Another person has the app open in the
+web shell, on the same simulated connection.
+
+| Burst | The writers | Times, from the first write |
+| --- | --- | --- |
+| 100 votes | Ten people vote on ten places in Lunch Poll. They have the poll open over connections of their own, without a browser and without a simulated delay. The votes are signed before the clock starts. | **Saved**: until the last receipt. **Seen**: until the other person's page shows all the votes. |
+| Eight messages | Four people send two messages each in a FabriChat room with 1,000 messages. FabriChat accepts a message only from its page, so each person has two pages open. | **Sent**: until each page shows its own message. **Seen**: until the other person's page shows all eight. |
+
+A whole burst is one sample, and the first burst of each kind is discarded. When
+you change the data or a size, change `dataName` in
+`runtime/client/scripts/bench-writers.ts` too.
+
+`deno task bench-steady-load` times a server that receives edits at a fixed rate.
+It runs the `load_test` program of the Rust workloads, whose people edit Shared
+Note, each in one of several spaces. The load is the constant `load` in
+`runtime/client/scripts/bench-steady-load.ts`. **Saved** is the time from an edit
+until its editor has the receipt, and **seen** the time until another person in
+that space has received it. Neither has a simulated network or a browser. The
+task fails when an edit is lost or a delivery is missing. The largest load that a
+server can hold is a different question, which
+[`load.py`](../../runtime/core/workloads/load.py) answers.
 
 ## How the work of a press grows
 
@@ -481,8 +513,8 @@ for the server's operations, and `deno task bench-server-guard` runs it locally.
 Both checks share `runtime/client/scripts/bench-guard.ts`, so the repeat, the
 search for the cause and `--finding` work alike. These parts differ:
 
-- It compares the Topics engine timings that the dashboard charts, and
-  operations of the `gate-a` program. Operations that take about a microsecond,
+- It compares the Topics engine timings that the dashboard charts, operations of
+  the `gate-a` program, and the middle times of `deno task bench-steady-load`. Operations that take about a microsecond,
   the one that applies a single handler, and adding a favorite to a Home are left
   out, because copies of one program differ too much in them.
 - Each version's programs are built once. Both versions run each program at the
@@ -534,8 +566,8 @@ replaced baseline does not fail a run.
 ## The nightly comparison of FabriChat, Lunch Poll and Home
 
 The Apps timing workflow (`.github/workflows/apps-timing.yml`) compares the times
-of `deno task bench-apps`, and the bytes that each step moves over the page's
-socket. `deno task bench-apps-guard` runs it locally. It orders the runs, repeats
+of `deno task bench-apps` and the two bursts of `deno task bench-writers`, and the
+bytes that each moves over the sockets. `deno task bench-apps-guard` runs it locally. It orders the runs, repeats
 a failure and searches for the cause as the comparison of the server does.
 `runtime/client/bench/apps-timing-baseline.json` names its baseline commit and its
 limits. Its workflow passes `--report-only`, so a slowdown does not fail it.
