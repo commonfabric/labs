@@ -490,7 +490,7 @@ type FollowTarget =
  * the view again from the start if the space moves meanwhile.
  */
 export function stagedFollowRelease(
-  driver: RowDriver,
+  driver: Pick<RowDriver, "describe" | "follow">,
   instance: string,
   target: FollowTarget,
 ) {
@@ -499,7 +499,7 @@ export function stagedFollowRelease(
 
 /** Helper for `stagedFollowRelease()`, which follows the view once. */
 async function followRelease(
-  driver: RowDriver,
+  driver: Pick<RowDriver, "describe" | "follow">,
   instance: string,
   target: FollowTarget,
 ): Promise<{ readonly kind: "bytes"; readonly value: Bytes }> {

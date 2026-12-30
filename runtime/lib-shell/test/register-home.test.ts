@@ -26,7 +26,7 @@ import { describe, it } from "@commonfabric/test-support/test";
 import { SigningKey, welcomeStatement } from "../../client/src/identity/mod.ts";
 import { writeValue } from "../../client/src/protocol/outcome.ts";
 import { decodeSigned } from "../../client/src/trusted/interaction.ts";
-import { registerHome } from "../src/row/connection.ts";
+import { registerHome, stagedFollowRelease } from "../src/row/connection.ts";
 import { DirectoryBusy, spaceDigest } from "../src/row/device-identity.ts";
 import { boundWelcomeBytes } from "./device.fixture.ts";
 
@@ -104,6 +104,16 @@ function baseline(view: number, row: Row | undefined) {
       w.u32(0);
     });
   }
+  return w.finish();
+}
+
+/** Encodes a change that holds only the columns in `row`. */
+function change(view: number, row: Row | undefined) {
+  const w = new FrameWriter("payload");
+  w.u32(1);
+  w.u8(3);
+  // A baseline has the same windows after its empty list of prediction rows.
+  w.bytes(baseline(view, row).subarray(4));
   return w.finish();
 }
 
@@ -604,4 +614,122 @@ describe("registerHome()", () => {
     );
     expect(home.requests).toEqual([]);
   });
+});
+
+describe("stagedFollowRelease()", () => {
+  const lineage = "1a".repeat(32);
+  const source = "1b".repeat(32);
+  const publisher = "1c".repeat(32);
+  const follows: Row = {
+    3: { kind: "bool", value: true },
+    4: bytes(lineage),
+    5: bytes(source),
+    6: bytes(publisher),
+    17: text("unavailable"),
+    22: bytes(release),
+  };
+  const byId = { kind: "id", follow } as const;
+  const bySource = { kind: "match", lineage, source, publisher } as const;
+
+  /** Gives the first of `rows` as the baseline and each other as a change. */
+  function driver(...rows: (Row | undefined)[]) {
+    const read: number[] = [];
+    const binding = new FrameWriter("payload");
+    binding.u32(1);
+    binding.bytes(Uint8Array.fromHex(instance));
+    binding.bytes(Uint8Array.fromHex(plan));
+    binding.u32(17);
+    binding.bool(false);
+    const identifiers = binding.finish();
+    const positions = { generation: 1n, space: 1n };
+    const shared = { plans: none, identifiers, labels: none };
+    return {
+      read,
+      describe: () =>
+        Promise.resolve({
+          kind: "described" as const,
+          seq: 1n,
+          requestId: 1,
+          lineage,
+          planHash: plan,
+          exports: [view(17, follows)],
+        }),
+      async *follow() {
+        const [first, ...changes] = rows;
+        read.push(0);
+        yield await Promise.resolve({
+          subId: 1,
+          message: {
+            kind: "first" as const,
+            seq: 2n,
+            subId: 1,
+            requestId: 1,
+            positions,
+            rows: baseline(17, first),
+            supportRows: none,
+            ...shared,
+          },
+        });
+        for (const [i, row] of changes.entries()) {
+          read.push(i + 1);
+          yield {
+            subId: 1,
+            message: {
+              kind: "frame" as const,
+              seq: BigInt(i + 3),
+              deltas: [{ subId: 1, positions, delta: change(17, row) }],
+              outcomes: [],
+              ...shared,
+            },
+          };
+        }
+      },
+    };
+  }
+
+  for (const [name, target] of Object.entries({ byId, bySource })) {
+    it(`returns the number once the release is staged, for a follow found ${name === "byId" ? "by its ID" : "by its source"}`, async () => {
+      // A change carries only the columns that changed.
+      const server = driver(
+        follows,
+        { 17: text("staged"), 22: bytes(release) },
+        { 3: { kind: "bool", value: false } },
+      );
+      expect(await stagedFollowRelease(server, instance, target))
+        .toEqual(bytes(release));
+      expect(server.read).toEqual([0, 1]);
+    });
+  }
+
+  const failures: [string, string, (Row | undefined)[]][] = [
+    ["the follow is withdrawn while it waits", "Follow withdrawn", [
+      follows,
+      { 3: { kind: "bool", value: false } },
+    ]],
+    ["the release failed", "Release unavailable", [
+      { ...follows, 17: text("refused") },
+    ]],
+    ["there is no such follow", "Missing follow", [undefined]],
+    ["the view ends before a release is staged", "Follows unavailable", [
+      follows,
+    ]],
+  ];
+  for (const [reason, message, rows] of failures) {
+    for (const target of [byId, bySource]) {
+      it(`fails when ${reason}, for a follow found by its ${target.kind}`, async () => {
+        await expect(stagedFollowRelease(driver(...rows), instance, target))
+          .rejects.toThrow(message);
+      });
+    }
+  }
+
+  for (
+    const [field, value] of [[4, "lineage"], [5, "source"], [6, "publisher"]]
+  ) {
+    it(`does not take a follow of another ${value}`, async () => {
+      const other = { ...follows, [field]: bytes("1d".repeat(32)) };
+      await expect(stagedFollowRelease(driver(other), instance, bySource))
+        .rejects.toThrow("Missing follow");
+    });
+  }
 });
