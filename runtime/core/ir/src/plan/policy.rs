@@ -446,6 +446,55 @@ impl ExecutablePlan {
             || self.field_actions(verb.handler).next().is_some()
     }
 
+    /// A principal in an inactive arm has no value. Recognize only the
+    /// compiler's direct read of the present principal, with no fallback.
+    pub fn captured_principal(&self, function: FunctionId) -> Option<FieldId> {
+        let body = &self.functions.get(function.0 as usize)?.body;
+        let [read, present, choose] = body.instructions.as_slice() else {
+            return None;
+        };
+        let Operation::RowGet {
+            row: ValueId(0),
+            field,
+        } = read.operation
+        else {
+            return None;
+        };
+        let Operation::If {
+            condition: ValueId(2),
+            yes,
+            no,
+        } = &choose.operation
+        else {
+            return None;
+        };
+        let [get] = yes.body.instructions.as_slice() else {
+            return None;
+        };
+        let Operation::OptionalGet { value } = get.operation else {
+            return None;
+        };
+        (body.parameters.len() == 1
+            && matches!(self.types.get(choose.result?.0 as usize), Some(TypeDef::Principal))
+            && matches!(present.operation, Operation::OptionalIsSome { value: ValueId(1) })
+            && yes.arguments.get(value.0 as usize) == Some(&ValueId(1))
+            && matches!(yes.body.exit, Exit::Yield { value: Some(id) } if id.0 as usize == yes.body.parameters.len())
+            && no.body.instructions.is_empty()
+            && matches!(no.body.exit, Exit::InvalidValue)
+            && matches!(body.exit, Exit::Return { value: Some(ValueId(3)) }))
+            .then_some(field)
+    }
+
+    /// A change of access requires a reviewed press even when the handler
+    /// writes no field of its own. Leaving needs only the caller's entry.
+    pub fn reviews_membership(&self, id: HandlerId) -> bool {
+        self.handlers.get(&id).is_some_and(|h| {
+            h.effects.sends.iter().any(
+                |s| matches!(s, EventTarget::Space { action } if *action != SpaceAction::Leave),
+            )
+        })
+    }
+
     /// Adds bound field writers to the routing index. An export alone
     /// supplies no evidence of a press.
     pub fn bound_field_writers(&self) -> impl Iterator<Item = HandlerId> {
@@ -454,7 +503,10 @@ impl ExecutablePlan {
             .values()
             .any(|p| p.condition(atom_kind::UI_ACTION).is_some());
         self.handlers.iter().filter_map(move |(&id, h)| {
-            (named && h.bound && self.field_actions(id).next().is_some()).then_some(id)
+            (h.bound
+                && (self.reviews_membership(id)
+                    || named && self.field_actions(id).next().is_some()))
+            .then_some(id)
         })
     }
 

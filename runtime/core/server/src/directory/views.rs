@@ -86,6 +86,7 @@ fn columns(view: u32) -> Option<&'static [(&'static str, &'static str)]> {
             ("cause", "enum"),
             ("evidenceDigest?", "bytes"),
             ("surface?", "enum"),
+            ("pattern?", "bytes"),
         ],
         5 => &[
             ("note", "bytes"),
@@ -1543,6 +1544,7 @@ impl Demand {
                             Some(cause(c.cause)),
                             c.evidence_digest.map(|b| Value::Bytes(b.to_vec())),
                             c.surface.map(|s| Value::Enum(s as u32)),
+                            c.pattern.map(|hash| Value::Bytes(hash.to_vec())),
                         ],
                     );
                 }

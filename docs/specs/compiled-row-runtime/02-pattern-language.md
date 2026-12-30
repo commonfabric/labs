@@ -1315,7 +1315,9 @@ const add = handler<{ kind: CardKind; flavor: Flavor }, { cards: Card[] }>(
   and what a handler decides about a person it decides from `issuer` and
   the pattern's own rows (LANG-30). The list of members is read with
   `members()` (LANG-129). No expression reads whether a space was deleted
-  (SPACE-23), and none makes a space or changes its members (CLIENT-93).
+  (SPACE-23). A handler can call `space().give`, `space().take`, `space().leave`
+  and `space().delete` in its own space (SPACE-25). A reviewed control shows
+  the changes that need evidence (CLIENT-93). Creation uses the shell.
   The spelling is a placeholder.
 - **LANG-129.** `members()` gives the list of members of the space the
   instance is in, and `members(ref)` gives that of the space that holds

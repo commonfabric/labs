@@ -1659,6 +1659,7 @@ impl Runner<'_> {
                 label: self.public,
             }]
         };
+        let mut shown = Vec::new();
         let evidence =
             if let (Some(surface), Some(nonce), Some(positions)) = (review, nonce, positions) {
                 let signer = &self.actors[self.session_principals[actor]];
@@ -1681,32 +1682,45 @@ impl Runner<'_> {
                         node,
                         owner,
                         contract,
-                        disclosed,
-                    } => (
-                        gesture::ActionTarget {
-                            plan: plan.hash(),
-                            handler,
-                            instance: instance.id,
-                            owner,
-                            template: commonfabric_core_exec::cfc::review_hex(&hash),
-                            action: node.to_string(),
-                            disclosed,
-                        },
-                        gesture::Verification::Template(
-                            Box::new(commonfabric_core_exec::cfc::TemplateTarget {
+                        mut disclosed,
+                        acts,
+                    } => {
+                        // The test session signs the disclosure map. Bind the
+                        // resolved acts too, including the identity of "here".
+                        for (index, act) in acts.iter().enumerate() {
+                            disclosed.insert(
+                                format!("act-{index}"),
+                                serde_json::to_string(&(act.space, act.verb, &act.terms))
+                                    .map_err(debug)?,
+                            );
+                        }
+                        shown = acts;
+                        (
+                            gesture::ActionTarget {
                                 plan: plan.hash(),
                                 handler,
                                 instance: instance.id,
-                                template: hash,
-                                node,
                                 owner,
-                                contract,
-                                ingress,
-                            }),
-                            field,
-                        ),
-                        None,
-                    ),
+                                template: commonfabric_core_exec::cfc::review_hex(&hash),
+                                action: node.to_string(),
+                                disclosed,
+                            },
+                            gesture::Verification::Template(
+                                Box::new(commonfabric_core_exec::cfc::TemplateTarget {
+                                    plan: plan.hash(),
+                                    handler,
+                                    instance: instance.id,
+                                    template: hash,
+                                    node,
+                                    owner,
+                                    contract,
+                                    ingress,
+                                }),
+                                field,
+                            ),
+                            None,
+                        )
+                    }
                     gesture::Surface::Named(surface) => {
                         let Some(target) = field else {
                             self.store.0.admission_mut().release(&admission);
@@ -1881,6 +1895,8 @@ impl Runner<'_> {
                 None => Ok(disposition),
             };
         }
+        let mut membership = None;
+        let mut space_changes = vec![];
         let mut touched = std::collections::BTreeSet::new();
         let mut initial_text = Map::new();
         let mut sends = vec![];
@@ -1909,6 +1925,25 @@ impl Runner<'_> {
                 | Change::Remove(k)
                 | Change::Create(k, _)
                 | Change::MoveAfter(k, _) => k,
+                Change::Space(action, subject) => {
+                    let membership = membership.get_or_insert_with(|| {
+                        space::HandlerMembership::new(
+                            self.space_id,
+                            false,
+                            self.store.members(),
+                            self.actors[self.session_principals[actor]].session,
+                            Some(role),
+                        )
+                    });
+                    match membership.prepare(*action, subject.as_ref(), &mut shown, nonce) {
+                        Ok(change) => space_changes.push((plan.hash(), change)),
+                        Err(reason) => {
+                            self.store.0.admission_mut().release(&admission);
+                            return Ok(Disposition::Refused { reason });
+                        }
+                    }
+                    continue;
+                }
                 Change::CreateInstance { .. } => continue,
                 Change::Enqueue(id, payload) if firing.is_some_and(|f| f.asks(&plan, *id)) => {
                     let (bytes, label) = match rules::agent_request(
@@ -2223,8 +2258,10 @@ impl Runner<'_> {
                     .chain(deletes.iter().map(|(rel, _)| rel))
                     .any(|r| plan.relations[&r.relation].scope == scope)
             };
-            positions.space =
-                durable.space_position + u64::from(!first.is_empty() || changed(Scope::PerSpace));
+            positions.space = durable.space_position
+                + u64::from(
+                    !space_changes.is_empty() || !first.is_empty() || changed(Scope::PerSpace),
+                );
             positions.user = (changed(Scope::PerUser) || !flags.is_empty()).then(|| {
                 durable
                     .partition_positions
@@ -2249,6 +2286,18 @@ impl Runner<'_> {
                 Disposition::Refused { .. } | Disposition::Fault
             ),
         });
+        let changes_members = !space_changes.is_empty();
+        if changes_members {
+            let previous = sequencer
+                .store()
+                .last_member_change()
+                .map_err(debug)?
+                .ok_or("missing founder")?
+                .position;
+            overlay
+                .plane_records
+                .push(commonfabric_core_store::log::PlaneRecord::Membership { previous });
+        }
         overlay.personal_columns = personal_columns;
         for (lineage, site, owner, value) in flags {
             overlay
@@ -2280,13 +2329,20 @@ impl Runner<'_> {
             coarse_time_ms: self.time,
             ..Default::default()
         };
-        let created = child.map(|(child, state)| {
+        let (child, created) = child.unzip();
+        if changes_members || child.is_some() {
             options.write_plane = Some(Box::new(move |writer, _| {
-                child.commit(writer, ingress, principal)
+                if let Some(batch) = writer.applied_batch(ingress, principal)? {
+                    writer.apply_membership(principal, batch, &space_changes)?;
+                }
+                if let Some(child) = child {
+                    child.commit(writer, ingress, principal)?;
+                }
+                Ok(())
             }));
-            state
-        });
-        self.rules.caused = durable_change || !requests.is_empty() || created.is_some();
+        }
+        self.rules.caused =
+            changes_members || durable_change || !requests.is_empty() || created.is_some();
         let mut pending = Some(overlay);
         let report = commonfabric_core_exec::outbox::OutboxCheck {
             sinks: &self.effects.sinks,
@@ -2326,6 +2382,16 @@ impl Runner<'_> {
         )
         .map_err(|e| format!("commit: {e:?}"))?;
         if report.outcomes[0].1.applied() {
+            if changes_members {
+                self.members = self
+                    .store
+                    .members()
+                    .snapshot()
+                    .ok_or("missing members")?
+                    .into_iter()
+                    .map(Into::into)
+                    .collect();
+            }
             if let Some(state) = created {
                 if instance.children.sends_events(&state) {
                     self.rules.note(

@@ -821,6 +821,9 @@ pub(crate) fn derive(
                 | Operation::InstanceCreateRef { sub_plan, .. } => {
                     effects.creates_instances.insert(*sub_plan);
                 }
+                Operation::Space { action, .. } => {
+                    effects.sends.insert(EventTarget::Space { action: *action });
+                }
                 Operation::SendMember {
                     interface, verb, ..
                 } => {

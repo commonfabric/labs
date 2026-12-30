@@ -897,6 +897,9 @@ pub fn resolve(
     // The provider checks its own caller requirements on the labeled argument.
     for handler in plan.handlers.values() {
         for target in &handler.effects.sends {
+            if let ir::EventTarget::Space { .. } = target {
+                world.destinations.insert(Destination::Space, write(None)?);
+            }
             if let ir::EventTarget::Member { interface, verb } = *target {
                 world
                     .destinations

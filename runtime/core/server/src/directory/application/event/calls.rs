@@ -1588,6 +1588,7 @@ impl Live {
             }
         }
         issues |= self.stage_created_issues(&queued, person, &effects, &mut overlay)?;
+        let previous_members = self.core.membership_position();
         let report;
         (self, report, _) = self.commit_alone(
             Some(&installed.plan),
@@ -1596,6 +1597,23 @@ impl Live {
             settings,
             None,
         )?;
+        if self.core.membership_position() > previous_members || self.core.deleted() {
+            let mut frames = BTreeMap::new();
+            let mut ended = Vec::new();
+            self =
+                self.after_membership(caller, settings, previous_members, &mut frames, &mut ended)?;
+            self.release_frames(
+                [],
+                frames,
+                true,
+                None,
+                if ended.is_empty() {
+                    Publication::Merge
+                } else {
+                    Publication::DepartedWithWrites(caller.id, ended)
+                },
+            )?;
+        }
         self.application.pending |= !report.outbox.is_empty();
         if !report.changed.is_empty() {
             self.publish_response(call.instance)?;
@@ -1847,7 +1865,8 @@ impl Live {
         author: Option<&mut Author>,
     ) -> HostResult<(Self, BatchReport, BrowserFrames)> {
         let registry = self.application.effects.clone();
-        let rows_alone = effects.removed_owners.is_empty()
+        let rows_alone = effects.space_changes.is_empty()
+            && effects.removed_owners.is_empty()
             && effects.external.is_empty()
             && effects.patterns.is_empty()
             && effects.child.is_none();
