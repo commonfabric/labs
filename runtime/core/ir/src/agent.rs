@@ -33,19 +33,33 @@ impl AgentFailure {
         }
     }
 
-    /// The leading exclamation point keeps a failure distinct from every JSON
-    /// result, including a string or record that looks like an error.
-    pub fn encode(self, message: &str) -> String {
-        format!("!{}\n{message}", self.name())
+    pub fn named(name: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|class| class.name() == name)
     }
+}
 
-    /// A worker may supply just the message. Keep it intact in that case.
-    pub fn decode(text: &str) -> (Self, &str) {
-        if let Some((name, message)) = text.strip_prefix('!').and_then(|s| s.split_once('\n'))
-            && let Some(class) = Self::ALL.into_iter().find(|c| c.name() == name)
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn agent_failure_names_and_plan_numbers_agree() {
+        for (number, name) in [
+            "canceled",
+            "configuration",
+            "gateway",
+            "limit",
+            "other",
+            "refused",
+        ]
+        .into_iter()
+        .enumerate()
         {
-            return (class, message);
+            let class = AgentFailure::ALL[number];
+            assert_eq!(class as usize, number);
+            assert_eq!(class.name(), name);
+            assert_eq!(AgentFailure::named(name), Some(class));
         }
-        (Self::Other, text)
+        assert_eq!(AgentFailure::named("unknown"), None);
     }
 }

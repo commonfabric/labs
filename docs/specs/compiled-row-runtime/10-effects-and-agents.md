@@ -514,11 +514,12 @@ leaves from a handler's commit.
   a run or output limit, `gateway` for a model service failure, `canceled`
   for a canceled request or run, `configuration` for a missing profile or
   unusable settings, `refused` for a refusal and `other` for the rest.
-  A typed request carries a failure as an exclamation point, the class, a
-  newline and the message. This cannot be a JSON result. A plain reason
-  without a class gives `other`. A request without a result type receives
-  the message alone. While no harness holds the requester's chain the call
-  stays pending. After a day the call explains that no agent answered in time.
+  For a typed request the worker sends the class separately from the
+  message. A plain reason without a class gives `other`. A connector that
+  times out, closes or fails gives `gateway`. A request without a result
+  type receives the message alone. While no harness holds the requester's
+  chain the call stays pending. After a day the call explains that no agent
+  answered in time.
 - **EFFECT-63.** Where a request asks for progress, the run is offered
   `report_progress` ([AGENT-16](26-agent-harness.md)), and the harness writes
   each message it reports to the request's row by the verb `report-request`,
@@ -708,9 +709,14 @@ and the server treats its events as it treats any session's.
   | `claim-request` | `requestId`, `leaseMs?` | If the request waits or its lease has ended |
   | `renew-request` | `requestId`, `leaseMs?` | From the holder, before the lease ends |
   | `report-request` | `requestId`, `message` | From the holder, before the lease ends |
-  | `settle-request` | `requestId`, `result` | From the holder, before the lease ends |
+  | `settle-request` | `requestId`, `result`, `stopClass?` | From the holder, before the lease ends |
   | `cancel-request` | `requestId` | If the request waits or is claimed |
   | `remove-request` | `requestId` | Once the pattern that asked has applied the answer |
+
+  With `stopClass` (EFFECT-62), `result` holds the caller's message. The
+  lease and outbox store the byte 0xff, the class name, a newline and the
+  message in UTF-8. Without the class they store the UTF-8 result unchanged.
+  The `requests` view shows the message under the same label as the result.
 
   The holder is the session's signing key. `leaseMs` is 30,000 if absent and at
   most 300,000. The first of `cancel-request` and `settle-request` to commit

@@ -3495,14 +3495,20 @@ fn an_agent_run_waits_for_its_reply_and_reads_a_failure_as_an_error() {
     let body =
         r#"return { addItem, runs: s.items.map(item => agent<string>({ prompt: item.name })) };"#;
     for (reply, error, class) in [
-        (r#"{ error: "Timeout" }"#, "Agent request failed", "other"),
+        (r#"{ error: "Timeout" }"#, "Agent request failed", "gateway"),
+        (r#"{ error: "Closed" }"#, "Agent request failed", "gateway"),
+        (
+            r#"{ error: "Connector" }"#,
+            "Agent request failed",
+            "gateway",
+        ),
         (r#"{ ok: "" }"#, "Agent request failed", "other"),
         (r#"{ ok: "7" }"#, "Agent request failed", "other"),
         (r#"{ ok: "No agent ran." }"#, "No agent ran.", "other"),
         (
             r#"{ ok: "!limit\nRequest limit." }"#,
-            "Request limit.",
-            "limit",
+            r#"!limit\nRequest limit."#,
+            "other",
         ),
         (
             r#"{ ok: "!unknown\nReason." }"#,

@@ -200,57 +200,7 @@ impl Schema<'_> {
                         InvalidRule,
                     )?;
                 }
-                let TypeDef::Record { fields } = self.ty(output)? else {
-                    return Err(InvalidRule);
-                };
-                require(
-                    (if agent {
-                        matches!(fields.len(), 4 | 5)
-                    } else {
-                        fields.len() == 3
-                    }) && fields
-                        .get(&1)
-                        .is_some_and(|f| !f.optional && matches!(self.ty(f.ty), Ok(TypeDef::Bool))),
-                    InvalidRule,
-                )?;
-                let error = fields.get(&0).ok_or(InvalidRule)?;
-                let result = fields.get(&if agent { 3 } else { 2 }).ok_or(InvalidRule)?;
-                require(
-                    error.optional && self.ty(error.ty)? == &TypeDef::String && result.optional,
-                    InvalidRule,
-                )?;
-                if agent {
-                    // A four-field plan reads only the message of a failure.
-                    if fields.len() == 5 {
-                        let class = fields.get(&4).ok_or(InvalidRule)?;
-                        let TypeDef::Enum { cases } = self.ty(class.ty)? else {
-                            return Err(InvalidRule);
-                        };
-                        let classes = commonfabric_core_ir::agent::AgentFailure::ALL;
-                        require(
-                            class.optional
-                                && cases.len() == classes.len()
-                                && classes.into_iter().all(|c| {
-                                    cases
-                                        .get(&(c as u32))
-                                        .is_some_and(|name| name.index_key() == c.name().as_bytes())
-                                }),
-                            InvalidRule,
-                        )?;
-                    }
-                    let milestone = fields.get(&2).ok_or(InvalidRule)?;
-                    let TypeDef::Record { fields: detail } = self.ty(milestone.ty)? else {
-                        return Err(InvalidRule);
-                    };
-                    require(milestone.optional && detail.len() == 3, InvalidRule)?;
-                    for (index, ty) in [TypeDef::String, TypeDef::Number, TypeDef::Number]
-                        .into_iter()
-                        .enumerate()
-                    {
-                        let part = detail.get(&(index as u32)).ok_or(InvalidRule)?;
-                        require(!part.optional && self.ty(part.ty)? == &ty, InvalidRule)?;
-                    }
-                }
+                self.rule_output(output, agent)?;
                 if agent {
                     let effect = self.effect(EffectId(id.0))?;
                     let body = &self.function(handler.function)?.body;
@@ -312,6 +262,63 @@ impl Schema<'_> {
                 rule.budget.fuel > 0 && rule.budget.interval_seconds > 0,
                 InvalidRule,
             )?;
+        }
+        Ok(())
+    }
+
+    /// Fields shared by a run and an event come first. A run also
+    /// carries a milestone and can name the class of a failure.
+    pub(super) fn rule_output(&self, output: TypeId, agent: bool) -> Check {
+        let TypeDef::Record { fields } = self.ty(output)? else {
+            return Err(InvalidRule);
+        };
+        require(
+            (if agent {
+                matches!(fields.len(), 4 | 5)
+            } else {
+                fields.len() == 3
+            }) && fields
+                .get(&1)
+                .is_some_and(|f| !f.optional && matches!(self.ty(f.ty), Ok(TypeDef::Bool))),
+            InvalidRule,
+        )?;
+        let error = fields.get(&0).ok_or(InvalidRule)?;
+        let result = fields.get(&if agent { 3 } else { 2 }).ok_or(InvalidRule)?;
+        require(
+            error.optional && self.ty(error.ty)? == &TypeDef::String && result.optional,
+            InvalidRule,
+        )?;
+        if agent {
+            // A four-field plan reads only the message of a failure.
+            if fields.len() == 5 {
+                let class = fields.get(&4).ok_or(InvalidRule)?;
+                let TypeDef::Enum { cases } = self.ty(class.ty)? else {
+                    return Err(InvalidRule);
+                };
+                let classes = commonfabric_core_ir::agent::AgentFailure::ALL;
+                require(
+                    class.optional
+                        && cases.len() == classes.len()
+                        && classes.into_iter().all(|c| {
+                            cases
+                                .get(&(c as u32))
+                                .is_some_and(|name| name.index_key() == c.name().as_bytes())
+                        }),
+                    InvalidRule,
+                )?;
+            }
+            let milestone = fields.get(&2).ok_or(InvalidRule)?;
+            let TypeDef::Record { fields: detail } = self.ty(milestone.ty)? else {
+                return Err(InvalidRule);
+            };
+            require(milestone.optional && detail.len() == 3, InvalidRule)?;
+            for (index, ty) in [TypeDef::String, TypeDef::Number, TypeDef::Number]
+                .into_iter()
+                .enumerate()
+            {
+                let part = detail.get(&(index as u32)).ok_or(InvalidRule)?;
+                require(!part.optional && self.ty(part.ty)? == &ty, InvalidRule)?;
+            }
         }
         Ok(())
     }

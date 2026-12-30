@@ -520,11 +520,18 @@ pub fn answer(
             OutboxResponse::Error(Failure::Denied) => {
                 (AgentFailure::Refused, "The agent request was refused.")
             }
-            _ => answer
-                .as_deref()
-                .filter(|text| json.is_none() && !text.trim().is_empty())
-                .map(AgentFailure::decode)
+            OutboxResponse::Error(Failure::Timeout | Failure::Closed | Failure::Connector) => {
+                (AgentFailure::Gateway, "Agent request failed")
+            }
+            OutboxResponse::Ok(bytes) => crate::space_instance::requests::failure(bytes)
+                .or_else(|| {
+                    answer
+                        .as_deref()
+                        .filter(|text| json.is_none() && !text.trim().is_empty())
+                        .map(|text| (AgentFailure::Other, text))
+                })
                 .unwrap_or((AgentFailure::Other, "Agent request failed")),
+            _ => (AgentFailure::Other, "Agent request failed"),
         };
         failure(plan, output, value, class, reason);
     }

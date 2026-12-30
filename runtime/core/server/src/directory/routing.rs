@@ -7683,6 +7683,7 @@ pub(super) mod tests {
     use commonfabric_core_abi::session::{ClientKind, Open};
     use commonfabric_core_exec::space_instance::{Genesis, PublishedRoles, SpaceInstance};
     use commonfabric_core_identity::SigningKey;
+    use commonfabric_core_ir::agent::AgentFailure;
     use commonfabric_core_store::daily::{DailyCalls, daily_calls};
     use commonfabric_core_store::{binding::Store, members::Subject};
 
@@ -18793,11 +18794,7 @@ export const Tasks=pattern((s:PatternState<State>)=>({
             );
         }
         let run = |result| (Value::Bytes(peer.session.principal.0.to_vec()), result);
-        let refused = [
-            (0, Value::text(&"unsupported".into())),
-            (1, Value::Bool(false)),
-        ];
-        let refused = run(Value::Record(refused.into()));
+        let refused = run(failed_agent(NO_AGENT, AgentFailure::Other));
         let pending = run(Value::Record([(1, Value::Bool(true))].into()));
         assert_eq!(runs[0], std::slice::from_ref(&refused));
         assert_eq!(runs[1].len(), 2, "{runs:?}");
@@ -19363,6 +19360,18 @@ export const Tasks=pattern((s:PatternState<State>)=>{
 
     /// A run that starts on a server without an agent service ends with this error.
     const NO_AGENT: &str = "unsupported";
+
+    fn failed_agent(reason: &str, class: AgentFailure) -> commonfabric_core_store::schema::Value {
+        use commonfabric_core_store::schema::Value;
+        Value::Record(
+            [
+                (0, Value::text(&reason.into())),
+                (1, Value::Bool(false)),
+                (4, Value::Enum(class as u32)),
+            ]
+            .into(),
+        )
+    }
 
     /// Why a run that waits for its allowance does not start.
     #[derive(Clone, Copy, PartialEq)]
@@ -25211,10 +25220,9 @@ export const Tasks=pattern((s:PatternState<State>)=>({
         let rule = space.plan.rules.keys().next().unwrap();
         let markers = store.read(|s| s.scan_relation(space.key(rule.0)))?;
         assert_eq!(markers.len(), 1);
-        let reason = Value::text(&"budget".into());
         assert_eq!(
             markers[0].fields[&11],
-            Value::Record([(0, reason), (1, Value::Bool(false))].into())
+            failed_agent("budget", AgentFailure::Limit)
         );
         assert_eq!(markers[0].fields[&5], Value::Bytes(vec![]));
         Ok(())
@@ -26130,8 +26138,10 @@ export const Tasks=pattern((s:PatternState<State>)=>{
             if ended {
                 // The call of a person without access reads as an error.
                 let held = before.iter().find(|row| row.id == key[36..]).unwrap();
-                let error = [(0, Value::text(&"role".into())), (1, Value::Bool(false))];
-                assert_eq!(held.fields[&11], Value::Record(error.into()));
+                assert_eq!(
+                    held.fields[&11],
+                    failed_agent("role", AgentFailure::Refused)
+                );
                 assert_eq!(
                     held.fields[&7],
                     Value::Bytes(first.session.principal.0.to_vec())
@@ -27470,8 +27480,7 @@ export const Work=pattern((s:PatternState<State>)=>{
                     // because this server has no queue for agents.
                     assert_eq!(rows.len(), 2);
                     assert!(actors.contains(&Value::Bytes(second.0.to_vec())));
-                    let reason = Value::text(&"unsupported".into());
-                    let failed = Value::Record([(0, reason), (1, Value::Bool(false))].into());
+                    let failed = failed_agent(NO_AGENT, AgentFailure::Other);
                     assert!(rows.iter().all(|row| row.fields[&11] == failed));
                     let attempts = live.core.store().read(|s| {
                         let head = s.image_positions()?;
@@ -27617,12 +27626,14 @@ export const Work=pattern((s:PatternState<State>)=>{
                 // The rule still reads the rows for the reader. Its marker
                 // records the budget refusal without starting a request.
                 let next = Value::Int(4_000_000_000_000);
-                for (reason, refused) in [(NO_AGENT, false), ("budget", true)] {
+                for (reason, class, refused) in [
+                    (NO_AGENT, AgentFailure::Other, false),
+                    ("budget", AgentFailure::Limit, true),
+                ] {
                     let row = rows.iter().find(|row| (row.fields[&6] == next) == refused);
                     let row = row.unwrap();
-                    let error = [(0, Value::text(&reason.into())), (1, Value::Bool(false))];
                     assert_eq!(row.fields[&7], Value::Bytes(first.0.to_vec()));
-                    assert_eq!(row.fields[&11], Value::Record(error.into()));
+                    assert_eq!(row.fields[&11], failed_agent(reason, class));
                 }
                 assert!(live.application.after_rule_read.is_none());
             } else {
@@ -27837,8 +27848,10 @@ export const Work=pattern((s:PatternState<State>)=>{
                 };
                 let rows = live.core.store().read(|s| s.scan_relation(marker))?;
                 assert_eq!(rows.len(), 1);
-                let error = [(0, Value::text(&"budget".into())), (1, Value::Bool(false))];
-                assert_eq!(rows[0].fields[&11], Value::Record(error.into()));
+                assert_eq!(
+                    rows[0].fields[&11],
+                    failed_agent("budget", AgentFailure::Limit)
+                );
                 assert_eq!(rows[0].fields[&5], Value::Bytes(vec![]));
             }
             if matches!(case, AuthorityCase::Revoked) {
