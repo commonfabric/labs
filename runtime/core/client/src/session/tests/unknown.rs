@@ -514,6 +514,47 @@ async fn t_conn_19_the_reading_session_heeds_an_unknown_answer_to_the_writing_on
     Ok(())
 }
 
+/// A session for writes that stays open while the reading session is replaced
+/// does not send again an event about which it got an unknown answer.
+#[tokio::test]
+async fn t_conn_19_a_writing_session_keeps_its_unknown_answer_for_a_new_reading_one() -> Result<()>
+{
+    let id = [7; 32];
+    let dir = tempfile::tempdir()?;
+    let journal = Journal(dir.path().to_owned());
+    cut_off_call(&journal, id).await?;
+    let (mut client, _peer) = journal_session(journal.clone()).await?;
+    let (writer, mut writer_peer) = journal_session(journal.clone()).await?;
+    client.submit_through(Some(writer))?;
+    let mut writer = *client.writer.take().unwrap();
+    let (first, ()) = timeout(TIMEOUT, async {
+        tokio::try_join!(
+            writer.outcome(id),
+            answer_query(&mut writer_peer, 1, id, None)
+        )
+    })
+    .await??;
+    drop(client);
+
+    let (mut client, mut peer) = journal_session(journal).await?;
+    client.submit_through(Some(writer))?;
+    // Attaching the same session again keeps the answer too.
+    let writer = client.writer.as_deref().cloned();
+    client.submit_through(writer)?;
+    let (replayed, ()) = timeout(TIMEOUT, async {
+        tokio::try_join!(
+            client.replay(id),
+            answer_query(&mut peer, 1, id, Some(MISS))
+        )
+    })
+    .await??;
+    for state in [first, replayed] {
+        assert_eq!(state["status"], "uncertain");
+        assert_eq!(state["number"], LATER);
+    }
+    Ok(())
+}
+
 /// Resolves the target of an edit, and returns the edit that is sent then.
 async fn accept_edit(
     peer: &mut Socket,

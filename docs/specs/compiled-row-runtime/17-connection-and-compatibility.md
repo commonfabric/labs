@@ -646,8 +646,8 @@ struct Welcome {
     unknown answer to an `outcome` query, because the event may have taken
     effect. On this session the client neither sends it again nor reports it
     as refused, and does not hold back later events for it. Only later edits
-    of the same value, and an event that carries one, can wait for it,
-    because the server keeps the order of these edits
+    in the same run of edits to one value, and an event that carries one, can
+    wait for it, because the server keeps the order of these edits
     ([STORE-89](06-store-and-commit.md)). It removes the event's prediction,
     and tells the person or the program that it does not know whether the
     action took effect. After that session,
@@ -686,8 +686,8 @@ that it does not know.
 An edit in a run of edits to one value names the edit before it, and the server
 answers `busy` until that one is settled
 ([STORE-89](06-store-and-commit.md)). So if the edit before it is uncertain and
-never reached the server, the later edits of that value wait, and so does an
-event that carries one of them. Other events do not wait. In the next session
+has no recorded outcome, the later edits in that run wait, and so does an event
+that carries one of them. Other events do not wait. In the next session
 the client can send the earlier edit again, and the later ones then follow. It
 can do so only within the retry window, and only if the server's history since
 that edit has no gap. After that, the earlier edit is `Unknowable`

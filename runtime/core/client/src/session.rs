@@ -585,6 +585,10 @@ impl Client {
         writer.space_keys = self.space_keys.clone();
         // An outcome is looked up here, by the generation known at the send.
         writer.generations = self.generations.clone();
+        // The writer can keep its session while this one is new. Its answers are
+        // copied first, because the two can already share one lock.
+        let known = writer.uncertain.lock().unwrap().clone();
+        self.uncertain.lock().unwrap().extend(known);
         writer.uncertain = self.uncertain.clone();
         self.writer = Some(Box::new(writer));
         Ok(())

@@ -856,7 +856,7 @@ impl Client {
     }
 
     // CALL-10. A missing receipt only licenses replay within retained history.
-    // `None` permits to send the entry again.
+    // After `None` the entry can be sent again, unless its answer is uncertain.
     async fn recover_call(&mut self, entry: &Entry) -> Result<Option<LabeledOutcome>> {
         let (created, reviewed) = match ClientMessage::decode_scoped(&entry.request) {
             Ok((ClientMessage::Event(event), _, _)) => {
