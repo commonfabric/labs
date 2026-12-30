@@ -180,6 +180,92 @@ fn preview_names_survive_reopen_and_authority_replay_with_unnamed_invitations() 
 }
 
 #[test]
+fn only_reviewed_owners_can_issue_owner_links_in_an_upgraded_space() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("space");
+    let mut store = setup(dir.path());
+    issue(
+        &mut store,
+        reviewed(Issue {
+            space_name: Some("Garden".into()),
+            ..addressed()
+        }),
+    );
+    drop(store);
+    let db = Connection::open(&path).unwrap();
+    let schema: String = db
+        .query_row(
+            "SELECT sql FROM sqlite_schema WHERE name='invitations'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    db.execute_batch(&format!(
+        "ALTER TABLE invitations RENAME TO original;
+         {};
+         INSERT INTO invitations SELECT * FROM original;
+         DROP TABLE original;
+         CREATE INDEX invitations_by_issuer ON invitations(issuer) WHERE withdrawn_at_position IS NULL;",
+        schema.replace("(1,2,3)", "(1,2)")
+    )).unwrap();
+    drop(db);
+    let mut lifecycle = SpaceLifecycle::new(ParkedSpace::new(&path));
+    lifecycle.open_space(0, |_| Ok(())).unwrap();
+    drop(lifecycle);
+    let db = Connection::open(&path).unwrap();
+    let sql: String = db
+        .query_row(
+            "SELECT sql FROM sqlite_schema WHERE name='invitations'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert!(sql.contains("(1,2,3)"));
+    drop(db);
+    let mut store = Store::open(&path).unwrap();
+    assert_eq!(
+        preview_invitation(&store, SPACE, actor(A), ID, None, None, 2)
+            .unwrap()
+            .space_name
+            .as_deref(),
+        Some("Garden")
+    );
+    let link = |issuer| {
+        reviewed(Issue {
+            issuer,
+            role: Role::Owner,
+            ..open(2)
+        })
+    };
+    for role in [Role::Reader, Role::Writer] {
+        grant(&mut store, B, Some(role));
+        assert!(issue_invitation(&mut store, SPACE, (link(B), Some(SECRET)), ON, 1).is_err());
+    }
+    issue(&mut store, link(OWNER));
+    drop(store);
+    let mut store = Store::open(&path).unwrap();
+    assert_eq!(
+        preview_invitation(&store, SPACE, actor(B), OPEN, Some(SECRET), None, 2)
+            .unwrap()
+            .role,
+        Role::Owner
+    );
+    assert_eq!(redeem(&mut store, B, OPEN, 2).unwrap().role, Role::Owner);
+    withdraw_invitation(&mut store, B, OPEN).unwrap();
+    assert_eq!(redeem(&mut store, C, OPEN, 3), REFUSED);
+    issue(
+        &mut store,
+        Issue {
+            id: [9; 16],
+            ..link(B)
+        },
+    );
+    grant(&mut store, B, None);
+    assert_eq!(redeem(&mut store, B, OPEN, 4).unwrap().role, Role::Owner);
+    assert!(store.members().get(Subject::Principal(B)).is_none());
+}
+
+#[test]
 fn reviewed_owner_terms_and_deployment_bounds_control_issuance() {
     // T-SHARE-1
     let dir = tempfile::tempdir().unwrap();
@@ -188,10 +274,10 @@ fn reviewed_owner_terms_and_deployment_bounds_control_issuance() {
     assert!(invitations(&store, OWNER, 1).unwrap().is_empty());
     assert!(redemptions(&store, OWNER).unwrap().is_empty());
     for bad in [
-        reviewed(Issue {
+        Issue {
             role: Role::Owner,
             ..addressed()
-        }),
+        },
         reviewed(Issue {
             role: Role::Sender,
             ..addressed()

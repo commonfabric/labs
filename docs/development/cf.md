@@ -1088,7 +1088,7 @@ confirmation prevents submission.
   [--inviter-name TEXT] [--addressee DID] [--secret HEX]` requests a reviewed
   invitation. The optional names are your claims, each limited to 200 Unicode
   scalar values. Check both in the review. Use an absolute Unix time
-  in milliseconds and a reader or writer role. The default is one use.
+  in milliseconds and a reader, writer, or owner role. The default is one use.
   Prefer an addressee where possible. Command-line secrets can appear in
   shell history. `withdraw SPACE ID` withdraws the invitation.
 - `preview SPACE_INSTANCE ID [--secret HEX] [--text | --json]` reads an

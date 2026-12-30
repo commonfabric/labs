@@ -59,7 +59,7 @@ do it either, because no stored plan writes the member relation
   | Part | Meaning |
   | --- | --- |
   | Identifier | 16 random bytes, made by the issuing client |
-  | Role | `reader` or `writer`. Never `owner` |
+  | Role | `reader`, `writer`, or `owner` |
   | Addressee | One principal, or none |
   | Secret digest | For an invitation with no addressee: a digest over the space, the identifier, and the secret |
   | Uses | How many principals may redeem it. One when it has an addressee |
@@ -284,7 +284,7 @@ once, and every page that reads it reads it the same way.
 // Shown for illustration only.
 struct Invitation {
     id: [u8; 16],
-    role: Role, // Reader or Writer
+    role: Role, // Reader, Writer, or Owner
     addressee: Option<PrincipalId>,
     secret_digest: Option<[u8; 32]>,
     uses: u32,
@@ -519,7 +519,7 @@ from, and what the engine does not hold for it.
 
 - **T-SHARE-1. An invitation.** An owner issues an addressed and an open
   invitation, and the `invitations` view lists both without a digest. An
-  `invite` with the `owner` role, with a lifetime over the configured
+  `invite` with the `sender` role, with a lifetime over the configured
   bound, without evidence, with evidence that showed another role, and
   from a writer is each refused.
 - **T-SHARE-2. Redemption is one transaction.** A principal with no role
@@ -527,7 +527,10 @@ from, and what the engine does not hold for it.
   change are at one position. The server is stopped at each durable step
   of that batch: after a restart either all four exist or none does, and
   a redelivery completes or returns the recorded outcome.
-- **T-SHARE-3. Once per principal.** A redeemer sends `redeem` again with
+- **T-SHARE-3. Once per principal.** An owner issues a link for the
+  `owner` role. The preview shows that role and redemption grants it.
+  The new owner can withdraw the link and issue another.
+  A redeemer sends `redeem` again with
   a new client event identifier: it commits, the uses are unchanged, and
   the result is equal. The same holds after the invitation is withdrawn,
   after its last use is spent by another principal, and after it expires.

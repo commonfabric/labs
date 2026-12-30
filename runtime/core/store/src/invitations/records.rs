@@ -18,7 +18,7 @@ pub(crate) fn prepare(db: &Database) -> Result<()> {
          CREATE TABLE IF NOT EXISTS invitations(
             id BLOB PRIMARY KEY CHECK(length(id)=16),
             space BLOB NOT NULL CHECK(length(space)=32),
-            role INTEGER NOT NULL CHECK(role IN (1,2)),
+            role INTEGER NOT NULL CHECK(role IN (1,2,3)),
             addressee BLOB, secret_digest BLOB,
             max_uses INTEGER NOT NULL CHECK(max_uses BETWEEN 1 AND 4294967295),
             uses_spent INTEGER NOT NULL DEFAULT 0 CHECK(uses_spent BETWEEN 0 AND max_uses),
@@ -52,6 +52,24 @@ pub(crate) fn prepare(db: &Database) -> Result<()> {
         )?;
     }
     Ok(())
+}
+
+/// Widens the role constraint atomically. Columns are named because
+/// `space_name` and `inviter_name` can come after the position columns.
+pub(crate) fn widen_roles(db: &Database) -> Result<()> {
+    db.batch(
+        "ALTER TABLE invitations RENAME TO narrow_invitations;
+         DROP INDEX IF EXISTS invitations_by_issuer;",
+    )?;
+    prepare(db)?;
+    db.batch(
+        "INSERT INTO invitations
+         SELECT id,space,role,addressee,secret_digest,max_uses,uses_spent,
+                expires_at_ms,note,space_name,inviter_name,issuer,
+                created_at_position,withdrawn_at_position
+         FROM narrow_invitations;
+         DROP TABLE narrow_invitations;",
+    )
 }
 
 pub(super) fn exists(db: &ReadOnlyDb<'_>, table: &str) -> Result<bool> {

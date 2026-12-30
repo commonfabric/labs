@@ -86,6 +86,8 @@ describe("drawAccess()", () => {
   });
 
   it("shows both limits of a link and the ability that it grants", () => {
+    const owner = display({ ...link, accessRole: "owner" }, undefined);
+    expect(owner.textContent).toContain("can do everything, also remove you");
     for (const limit of [1, 20]) {
       const body = display({ ...link, accessLimit: limit }, undefined);
       expect(body.textContent).toContain(
