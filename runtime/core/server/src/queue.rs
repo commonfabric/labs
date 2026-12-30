@@ -554,8 +554,11 @@ impl Queue {
                     return Ok(Some(outcome));
                 }
                 let admission = state.admission.as_mut().expect("active admission");
-                if let Some(scan) = scan {
-                    scan.reserve(&mut admission.events, &mut request)?;
+                if let Some(scan) = scan
+                    && let Err(error) = scan.reserve(&mut admission.events, &mut request)
+                {
+                    admission.events.release(&request.entry);
+                    return Err(error);
                 }
                 admission.last_time = admitted_at_ms;
                 session.clear_busy(&request.message.client_event_id);

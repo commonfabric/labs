@@ -2024,7 +2024,7 @@ impl StageGuard {
         }
     }
 
-    fn begin(space: SpaceId, peer: &Arc<Peer>, live: &Live) -> Self {
+    pub(super) fn begin(space: SpaceId, peer: &Arc<Peer>, live: &Live) -> Self {
         let peers = std::iter::once(peer.clone())
             .chain(
                 live.subscribers

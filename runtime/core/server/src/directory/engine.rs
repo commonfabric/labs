@@ -1701,6 +1701,9 @@ impl Live {
             _ => None,
         };
         self.retire_replaced_root(root)?;
+        // The edit's frame precedes any changes its rules publish to the
+        // same page. Hold both until the scan completes (CLIENT-16).
+        let stage = scan.map(|_| super::routing::StageGuard::begin(id, peer, &self));
         let (store, resume) = self.core.pause_rows()?;
         let opening = self.engine.is_none();
         let event = matches!(message, ClientMessage::Event(_));
@@ -1713,6 +1716,7 @@ impl Live {
         };
         let (mut store, connected) = connecting.connect(peer, store, root, event, writing)?;
         if !connected {
+            drop(stage);
             peer.refuse(&crate::http::socket::Request::View(
                 message,
                 Default::default(),
@@ -1868,8 +1872,9 @@ impl Live {
                     None,
                 ),
             )?;
-            if scan.is_some() {
+            if let Some(stage) = stage {
                 self = self.drain_issues(Some(peer), policy)?.0;
+                stage.flush();
             }
         }
         Ok(self)
