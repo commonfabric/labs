@@ -652,9 +652,11 @@ struct Welcome {
     and tells the person or the program that it does not know whether the
     action took effect. After that session,
     CONN-15 and
-    [CALL-10](20-invocation-and-outcomes.md#the-states-of-an-event) apply. An
-    unknown answer to another request that changes something, such as
-    `create`, is reported as uncertain too.
+    [CALL-10](20-invocation-and-outcomes.md#the-states-of-an-event) apply. Where
+    a client reads on one session and writes on another, the two count as one
+    session here, which ends when both have ended. An unknown answer to another
+    request that changes something, such as `create`, is reported as uncertain
+    too.
 
 A part of CONN-27 is built. A page of the browser shell that opens or shows a
 pattern connects again by itself after a lost connection, `restart` and
