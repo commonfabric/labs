@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use axum::http::{Request, header::CONTENT_TYPE};
 use commonfabric_core_exec::{
-    effects::embed::{EmbeddingBinding, decode_embedding_components},
+    effects::embed::{EmbeddingBinding, decode_embedding_components, encode_embedding_components},
     outbox::{Failure, SinkId},
 };
 use commonfabric_core_ir::bundle::content_hash;
@@ -114,14 +114,8 @@ async fn answer(mut response: Response, dimension: usize) -> Result<Vec<u8>, Exc
 fn decode(bytes: &[u8], dimension: usize) -> Result<Vec<u8>, ExchangeFailure> {
     let Answer { data: [item] } =
         serde_json::from_slice(bytes).map_err(|_| ExchangeFailure::DecodeError)?;
-    if item.embedding.len() != dimension || !item.embedding.iter().all(|v| v.is_finite()) {
-        return Err(ExchangeFailure::DecodeError);
-    }
-    Ok(item
-        .embedding
-        .into_iter()
-        .flat_map(f32::to_be_bytes)
-        .collect())
+    encode_embedding_components(dimension, &item.embedding)
+        .map_err(|_| ExchangeFailure::DecodeError)
 }
 
 #[cfg(test)]

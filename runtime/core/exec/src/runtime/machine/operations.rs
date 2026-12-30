@@ -1556,9 +1556,10 @@ impl Machine<'_, '_, '_> {
             .filter(|binding| binding.dimension > 0);
         input.label = self.operation_label()?;
         #[cfg(not(target_arch = "wasm32"))]
-        if let Some(rule) = site
-            && self.environment.world.requests.is_some()
-        {
+        if let Some(rule) = site {
+            if self.environment.world.requests.is_none() {
+                return Err(Failure::policy_unavailable());
+            }
             // The request host checks each possible sender with their own facts.
             self.branch_on()?;
             return self.embedding_response(rule, input, binding);
@@ -1620,13 +1621,19 @@ impl Machine<'_, '_, '_> {
         };
         let mut label = input.label;
         let reply = if let Some(binding) = binding {
+            // The answer policy governs even the pending bit. The request
+            // itself still carries the label of the text sent to the service.
+            self.use_read_label(&binding.response)?;
             let request = crate::outbox::native::Request::embedding(
                 text,
                 label.clone(),
                 binding.model,
                 binding.dimension,
             );
-            self.stored_response(rule, request, &mut label, vec![], None, Some(text.clone()))?
+            let response =
+                self.stored_response(rule, request, &mut label, vec![], None, Some(text.clone()))?;
+            label = self.operation_label()?;
+            response
         } else {
             Reply::Settled(Err("MissingService".into()))
         };

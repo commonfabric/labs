@@ -138,9 +138,15 @@ pub fn row_embeddings(plan: &ExecutablePlan) -> impl Iterator<Item = RowEmbeddin
                     } if plan.embedding_sink(rule).is_some() => Some(rule),
                     _ => None,
                 })?;
-            let (&relation, _) = plan.relations.iter().find(|(_, r)| {
+            // The compiler gives each stored list its own row type. Never
+            // guess an owner for an ambiguous reference in a supplied plan.
+            let mut sources = plan.relations.iter().filter(|(_, r)| {
                 r.row_type == row_type && matches!(r.scope, Scope::PerSpace | Scope::PerUser)
-            })?;
+            });
+            let (&relation, _) = sources.next()?;
+            if sources.next().is_some() {
+                return None;
+            }
             Some(RowEmbedding {
                 rule,
                 function: FunctionId(i as u32),

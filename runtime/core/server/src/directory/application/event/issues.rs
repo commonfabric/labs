@@ -1452,7 +1452,7 @@ impl Live {
         unattended: bool,
     ) -> Option<Vec<super::super::demand::Missing>> {
         if !self.embedding_keys_enabled(&installed.plan) {
-            return None;
+            return Some(Vec::new());
         }
         let keys = row_embeddings(&installed.plan);
         let limit = peer.and_then(|p| p.limit(self));
@@ -1655,9 +1655,16 @@ impl Live {
             && let Some((actor, peer)) = person
             && self.core.role(actor).is_some_and(Role::can_write)
             && peer.is_none_or(|p| p.access(&self).is_some_and(Role::can_write))
-            && let Some(missing) =
-                self.embedding_keys((actor, peer), payer, (instance, installed), unattended)
         {
+            let missing =
+                self.embedding_keys((actor, peer), payer, (instance, installed), unattended);
+            // Keep the writer and session of the commit until its projection
+            // loads. A space with only search keys has no other rule to wake it.
+            let missing = missing.unwrap_or_else(|| {
+                const PROJECTION_RETRY_MS: u64 = 1000;
+                retry = Some(now().saturating_add(PROJECTION_RETRY_MS));
+                Vec::new()
+            });
             for batch in missing.chunk_by(|a, b| a.rule == b.rule) {
                 let reader = Reader {
                     actor,

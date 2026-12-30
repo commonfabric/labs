@@ -2446,3 +2446,51 @@ fn numbers_that_only_one_lock_uses_are_listed() {
     assert_eq!(new.describe(2), Some((LockScope::View, None)));
     assert_eq!(new.describe(5), None);
 }
+
+#[test]
+fn an_embedding_request_and_a_direct_embedding_name_the_same_recipient() {
+    let mut demand = plan();
+    let rule = RuleId(REQUEST.0);
+    let mut definition = demand.rules.remove(&RULE).unwrap();
+    definition.trigger = RuleTrigger::Demand { view: VIEW };
+    demand.rules.insert(rule, definition);
+    let bytes = TypeId(demand.types.len() as u32);
+    demand.types.push(TypeDef::Bytes);
+    demand.queries.get_mut(&QUERY).unwrap().parameters = [TEXT, bytes]
+        .into_iter()
+        .enumerate()
+        .map(|(i, ty)| Parameter {
+            id: ParameterId(i as u32),
+            ty,
+            source: ParameterSource::Caller,
+        })
+        .collect();
+    request(&mut demand).repeatable = true;
+    let mut direct = demand.clone();
+    let append = |plan: &mut ExecutablePlan, operation| {
+        plan.functions[0].body.instructions.push(Instruction {
+            result: None,
+            operation,
+        });
+    };
+    append(
+        &mut direct,
+        Operation::Embedding {
+            sink: "https".into(),
+            text: ValueId(0),
+        },
+    );
+    append(
+        &mut demand,
+        Operation::Request {
+            rule,
+            arguments: vec![ValueId(0)],
+            owner: None,
+        },
+    );
+    let changed =
+        |plan: &ExecutablePlan| between(&direct, plan).contains(&(Sends, "embedding", None));
+    assert!(!changed(&demand));
+    request(&mut demand).sink = "another".into();
+    assert!(changed(&demand));
+}
