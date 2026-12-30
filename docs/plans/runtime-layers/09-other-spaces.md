@@ -180,8 +180,8 @@ operator blocked the server.
 
 ## Changes
 
-Tests are in `server/tests/`. Sizes are estimates. Change 10 can start now, and 3a
-after labs#11154 and labs#11168.
+Tests are in `server/tests/`. Sizes are estimates. Change 3a can start after
+labs#11154 and labs#11168.
 
 | Change | Needs | Lines | Tests | A person notices |
 | --- | --- | --- | --- | --- |
@@ -194,7 +194,6 @@ after labs#11154 and labs#11168.
 | 7. Calls to another server | 2, 6 | +650, −100 | The connection ends before the call, the answer and the settlement; the space moves in between; a server sends a signed act a second time, and is refused | Ordering from a bakery on another server works |
 | 8. Complete reads | 6, plan 1, changes 7 and 8 of plan 5 | +650, −400 | The reading rows of the first table; a removed reader sees nothing after the renewal; a handler does not store a value older than `LEASE` | Totals and photos work with a list on another server |
 | 9. Rules that read another server | 8, labs#11112 | +300, −150 | The source changes while nobody is there; a restart in between; the creator loses access, and nothing runs | A rule runs while they are away |
-| 10. Remove the unused part of the old protocol | nothing | +50, −9,000 with tests | The tests of following stay green | nothing |
 | 11. A handler creates a space | 2, change 3 of plan 10 | +300, −1,000 | "New room" makes the room, invites Ben and lists the room; a restart after each step makes one room | One press instead of a dialog with seven steps |
 | 12. Rules that read another instance of their space | labs#11112 | +100 | The rule of `OneSpace` in `places.rs`, with the page open and with nobody there | A rule runs when the list that it reads changes |
 
@@ -286,18 +285,6 @@ after labs#11154 and labs#11168.
    (`directory/remote.rs:627`) evaluates the rule with the creator's statement.
    When that ends, the creator sees "Sign in to continue". A rule on one server
    needs no statement (`application/event/issues.rs:662`) and goes on.
-10. Following needs only the releases and their source from `peers/`. First
-    decide about `peers/client.rs` and `peers/node.rs`, which also use the
-    leases, stages and subscriptions of `exec/src/remote/` and
-    `exec/src/mirror/`: delete each file if following does not need it, or move
-    what it uses to `peers/`, together with `Failure`, `Missing`, `Key` and
-    `Outcome`. Then delete `directory/federation.rs`, `exec/src/remote/`,
-    `exec/src/mirror/`, `exec/src/across/read.rs`, in `peers/` the files
-    `membership`, `topology`, `watch`, `proxy` and `federation`, `RuleWatch` in
-    `directory/catalog.rs`, their arms in `follow/exchange.rs`, the fence check
-    (`application/event.rs:3418`), and their tests
-    `server/tests/two_servers.rs`, `d51_cross_server.rs` and
-    `exec/tests/remote_mirror.rs`.
 11. `createSpace(root)` replaces the steps in `lib-shell/src/row/space-run.ts`
     and `shell/src/row/space-act.ts`. It signs the genesis with a new key, which
     it discards, and returns the reference. The genesis is the first row for the

@@ -1738,7 +1738,6 @@ impl EnginePublication {
             directory.chains.lock().unwrap().remove(&id);
             drop(waves);
             directory.commits.committed(id);
-            directory.push_watches(id);
             directory
                 .cold
                 .lock()
@@ -3690,7 +3689,6 @@ impl Shared {
         // A deletion publishes no cut, and peer streams have to see it.
         self.commits.committed(home);
         if cut.is_some() {
-            self.push_watches(home);
             self.cold.lock().unwrap().advanced(home, &self.catalog)?;
         }
         Ok(())

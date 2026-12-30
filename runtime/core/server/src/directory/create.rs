@@ -1049,7 +1049,6 @@ pub(crate) struct Shared {
     pub(super) refreshes: Mutex<BTreeMap<SpaceId, usize>>,
     #[cfg(test)]
     pub(super) completed_rules: Mutex<BTreeMap<(super::catalog::RuleCut, SpaceId), usize>>,
-    pub(super) federation: super::federation::Federation,
     pub(super) waves: Arc<Mutex<super::routing::Waves>>,
     pub(super) failed_effects: Mutex<BTreeSet<SpaceId>>,
     /// The refreshes that wait until the gate admits their reader, by the
@@ -1316,7 +1315,6 @@ impl Directory {
             refreshes: Default::default(),
             #[cfg(test)]
             completed_rules: Default::default(),
-            federation: Default::default(),
             waves: Default::default(),
             published: Default::default(),
             pressed: Default::default(),
