@@ -116,7 +116,7 @@ that CFC already forbids needs neither a ruling nor a marker.
    | 1.3 | LABEL-74 | A check that lacks an input ends with a fault, not with the reason `label` |
    | 3.4 | LABEL-98 | A press on a declared control can release a wished value |
    | 6.5 | TOOL-8, TOOL-44 | A setting does not lower a label. The kernel decides from evidence |
-   | 8.1 | LABEL-54 | An agent's session gets changes when a person's does |
+   | 8.2 | LABEL-54 | An agent's session gets changes when a person's does |
    | 8.3 | FOLLOW-4 | The signature of the release decides, not the kind of session |
    | 8.7 | AGENT-33, AH-CFC-9 | No mode in which labels do not decide. Only an act outside the space needs a command |
    | 8.7 | AGENT-30, 39, 49 and 55, AH-TOOL-4, T-AGENT-4, 7 and 19 | As plan 8 says under Specification |

@@ -18,9 +18,9 @@ use crate::directory::{
 use crate::exec_core::{
     Handles, PublishedSpaceHead, columns::flag_key, readable_field, wished_handles,
 };
-use commonfabric_core_kernel::Label;
 #[cfg(test)]
 use commonfabric_core_kernel::Recipient;
+use commonfabric_core_kernel::{Label, ReadLimit};
 use std::sync::Weak;
 
 type Space = [u8; 32];
@@ -1525,7 +1525,13 @@ impl Live {
                 let trail = trail.apart();
                 let mut execution = self.execution();
                 execution.capture = Some(Capture::Member);
-                nested = execution.composed(peer, &installed, true, labels, &trail, None)?;
+                nested = execution.composed(
+                    peer,
+                    &installed,
+                    labels,
+                    &trail,
+                    ProjectionFor::View(peer.limit(self).as_ref()),
+                )?;
                 expiry.include(nested.provider_expiry);
                 wrapper.2.append(&mut nested.dependencies);
                 extra = nested.frame(installed.hash)?;
@@ -1613,6 +1619,7 @@ impl Live {
             true,
             &mut LabelDictionary::new(),
             None,
+            peer.limit(self).as_ref(),
         )?;
         let Some(mut nested) = self.compose_projection(peer, &target, true, current, trail) else {
             return Some(Err("Provider composition failed".into()));
@@ -1756,6 +1763,7 @@ impl Live {
                 true,
                 &mut LabelDictionary::new(),
                 None,
+                peer.limit(live).as_ref(),
             )?;
             // Isolate this composition's reads from the provider's own events.
             let previous = live.notes.observed.take();
@@ -1786,7 +1794,13 @@ impl Live {
             let labels = &mut LabelDictionary::new();
             let mut execution = live.execution();
             execution.capture = Some(Capture::Member);
-            execution.composed(peer, &target, true, labels, &trail.apart(), None)?
+            execution.composed(
+                peer,
+                &target,
+                labels,
+                &trail.apart(),
+                ProjectionFor::View(peer.limit(live).as_ref()),
+            )?
         };
         let frame = nested.frame(target.hash)?;
         let members = if external.is_some() && reader.reads_space_members() {
@@ -2409,6 +2423,13 @@ impl Trail {
     }
 }
 
+/// A view may skip rows its session cannot read. A handler needs all
+/// rows and reads as the person who sent the event (CALL-15).
+pub(super) enum ProjectionFor<'a> {
+    View(Option<&'a ReadLimit>),
+    Handler(Option<[u8; 32]>),
+}
+
 impl Execution<'_> {
     /// Composes an instance that the last one of `trail` refers to, once for all
     /// paths of the read that give the same result. Its readers take only the
@@ -2466,7 +2487,13 @@ impl Execution<'_> {
             })
         };
         below.once(trail, &below.kept.by_instance, usable, fits, || {
-            let mut current = self.composed(peer, installed, true, labels, &below, None)?;
+            let mut current = self.composed(
+                peer,
+                installed,
+                labels,
+                &below,
+                ProjectionFor::View(peer.limit(self.live?).as_ref()),
+            )?;
             let mut frame = current.frame(installed.hash);
             *labels = current.labels;
             let bytes = frame.as_mut().map(|frame| frame.world.projection_bytes());
@@ -2485,11 +2512,14 @@ impl Execution<'_> {
         &self,
         peer: &Peer,
         installed: &InstancePlan,
-        skip: bool,
         labels: &mut LabelDictionary,
         trail: &Trail,
-        written: Option<[u8; 32]>,
+        purpose: ProjectionFor<'_>,
     ) -> Option<Projection> {
+        let (skip, written, limit) = match purpose {
+            ProjectionFor::View(limit) => (true, None, limit),
+            ProjectionFor::Handler(written) => (false, written, None),
+        };
         #[cfg(feature = "measure")]
         COMPOSITIONS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let mut current = self.project_with(
@@ -2500,9 +2530,10 @@ impl Execution<'_> {
             skip,
             labels,
             None,
+            limit,
         )?;
         let live = self.live?;
-        live.attach_exports(peer, installed, written, &mut current, &trail.root);
+        live.attach_exports(peer, installed, written, &mut current, &trail.root, limit);
         let composed = live.compose_handles(peer, installed, skip, &mut current, trail);
         if composed.is_none() {
             *labels = current.labels;
@@ -3175,7 +3206,15 @@ impl Live {
         mut current: Projection,
         trail: &Trail,
     ) -> Option<Projection> {
-        self.attach_exports(peer, installed, None, &mut current, &trail.root);
+        let limit = peer.limit(self);
+        self.attach_exports(
+            peer,
+            installed,
+            None,
+            &mut current,
+            &trail.root,
+            limit.as_ref(),
+        );
         self.compose_handles(peer, installed, skip, &mut current, trail)?;
         Some(current)
     }

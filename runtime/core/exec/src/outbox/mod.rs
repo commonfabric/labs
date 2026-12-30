@@ -123,7 +123,7 @@ impl<'a> Senders<'a> {
         let facts = sender_facts(self.space, &self.roles, person);
         let now = u64::try_from(now_ms / 1000).unwrap_or(0);
         let person = make_principal(now, &facts);
-        let asking = Clearance::new(&person, &[], self.labels.position());
+        let asking = Clearance::new(&person, &[], self.labels.position(), None);
         self.labels.may_send(&asking, value, sink.recipient) == Ok(Access::Allowed)
     }
 }

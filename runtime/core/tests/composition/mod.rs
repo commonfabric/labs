@@ -234,7 +234,7 @@ fn session(public: &TimedLabel, granted: bool, position: MemoPosition) -> Sessio
     Session::authenticated(
         Text::from("alice"),
         public.clone(),
-        Clearance::new(&make_principal(0, &facts), &[], position),
+        Clearance::new(&make_principal(0, &facts), &[], position, None),
         vec![],
         vec![],
         0,
