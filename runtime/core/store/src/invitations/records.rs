@@ -10,12 +10,7 @@ use super::{
     PrincipalId, Redeemed, Redemption, Result, Role, SpaceId, State, Store, matches_digest,
 };
 
-/// Installs the invitation and redemption tables in the space schema.
-pub(crate) fn prepare(db: &Database) -> Result<()> {
-    db.batch(
-        "CREATE TABLE IF NOT EXISTS invitation_log(
-            position INTEGER PRIMARY KEY, event BLOB NOT NULL);
-         CREATE TABLE IF NOT EXISTS invitations(
+const INVITATIONS: &str = "CREATE TABLE IF NOT EXISTS invitations(
             id BLOB PRIMARY KEY CHECK(length(id)=16),
             space BLOB NOT NULL CHECK(length(space)=32),
             role INTEGER NOT NULL CHECK(role IN (1,2,3)),
@@ -28,9 +23,29 @@ pub(crate) fn prepare(db: &Database) -> Result<()> {
             created_at_position INTEGER NOT NULL, withdrawn_at_position INTEGER,
             CHECK((addressee IS NOT NULL AND length(addressee)=32 AND max_uses=1 AND secret_digest IS NULL)
                OR (addressee IS NULL AND secret_digest IS NOT NULL AND length(secret_digest)=32))
-         ) WITHOUT ROWID;
-         CREATE INDEX IF NOT EXISTS invitations_by_issuer ON invitations(issuer)
-            WHERE withdrawn_at_position IS NULL;
+         ) WITHOUT ROWID;";
+
+/// Installs the invitation and redemption tables in the space schema.
+pub(crate) fn prepare(db: &Database) -> Result<()> {
+    db.batch(INVITATIONS)?;
+    // The replacement keeps its issuer index across the atomic rename.
+    if db
+        .query(
+            "SELECT 1 FROM sqlite_schema WHERE type='index' AND tbl_name='invitations'
+           AND name='wide_invitations_by_issuer'",
+            [],
+            |_| Ok(()),
+        )?
+        .is_empty()
+    {
+        db.batch(
+            "CREATE INDEX IF NOT EXISTS invitations_by_issuer ON invitations(issuer)
+            WHERE withdrawn_at_position IS NULL;",
+        )?;
+    }
+    db.batch(
+        "CREATE TABLE IF NOT EXISTS invitation_log(
+            position INTEGER PRIMARY KEY, event BLOB NOT NULL);
          CREATE TABLE IF NOT EXISTS redemptions(
             invitation_id BLOB NOT NULL, principal BLOB NOT NULL,
             position INTEGER NOT NULL UNIQUE, redeemed_at_ms INTEGER NOT NULL,
@@ -54,22 +69,55 @@ pub(crate) fn prepare(db: &Database) -> Result<()> {
     Ok(())
 }
 
-/// Widens the role constraint atomically. Columns are named because
-/// `space_name` and `inviter_name` can come after the position columns.
-pub(crate) fn widen_roles(db: &Database) -> Result<()> {
-    db.batch(
-        "ALTER TABLE invitations RENAME TO narrow_invitations;
-         DROP INDEX IF EXISTS invitations_by_issuer;",
-    )?;
-    prepare(db)?;
-    db.batch(
-        "INSERT INTO invitations
-         SELECT id,space,role,addressee,secret_digest,max_uses,uses_spent,
-                expires_at_ms,note,space_name,inviter_name,issuer,
-                created_at_position,withdrawn_at_position
-         FROM narrow_invitations;
-         DROP TABLE narrow_invitations;",
-    )
+/// Keeps the old table live until the complete replacement is durable.
+/// Another writer could have spent or withdrawn a link since a crash, so
+/// rebuild the copy from the live table on each attempt.
+pub(crate) fn widen_roles(db: &Database, mut batch: impl FnMut(&str) -> Result<u64>) -> Result<()> {
+    if !db
+        .query(
+            "SELECT 1 FROM sqlite_schema WHERE name='invitations' AND sql LIKE '%role IN (1,2)%'",
+            [],
+            |_| Ok(()),
+        )?
+        .is_empty()
+    {
+        if exists(&db.read_only(), "wide_invitations")? {
+            while batch(
+                "DELETE FROM wide_invitations WHERE id IN
+                      (SELECT id FROM wide_invitations LIMIT 512)",
+            )? != 0
+            {}
+        }
+        batch(&INVITATIONS.replace("invitations", "wide_invitations"))?;
+        batch(
+            "CREATE INDEX IF NOT EXISTS wide_invitations_by_issuer
+               ON wide_invitations(issuer) WHERE withdrawn_at_position IS NULL",
+        )?;
+        // Older spaces added the names after the position columns.
+        while batch(
+            "INSERT INTO wide_invitations
+             SELECT id,space,role,addressee,secret_digest,max_uses,uses_spent,
+                    expires_at_ms,note,space_name,inviter_name,issuer,
+                    created_at_position,withdrawn_at_position
+             FROM invitations WHERE id > coalesce((SELECT max(id) FROM wide_invitations), X'')
+             ORDER BY id LIMIT 512",
+        )? != 0
+        {}
+        batch(
+            "ALTER TABLE invitations RENAME TO narrow_invitations;
+               ALTER TABLE wide_invitations RENAME TO invitations;",
+        )?;
+    }
+    // Secure deletion writes every old page, too.
+    if exists(&db.read_only(), "narrow_invitations")? {
+        while batch(
+            "DELETE FROM narrow_invitations WHERE id IN
+                   (SELECT id FROM narrow_invitations LIMIT 512)",
+        )? != 0
+        {}
+        batch("DROP TABLE narrow_invitations")?;
+    }
+    Ok(())
 }
 
 pub(super) fn exists(db: &ReadOnlyDb<'_>, table: &str) -> Result<bool> {

@@ -200,12 +200,25 @@ fn only_reviewed_owners_can_issue_owner_links_in_an_upgraded_space() {
             |row| row.get(0),
         )
         .unwrap();
+    // Leave an interrupted copy whose registered name has since changed.
+    // Five hundred two-byte characters push each WITHOUT ROWID record
+    // onto an overflow page, exceeding one WAL turn before the issuer index.
     db.execute_batch(&format!(
-        "ALTER TABLE invitations RENAME TO original;
+        "{};
+         INSERT INTO wide_invitations SELECT * FROM invitations;
+         UPDATE wide_invitations SET space_name='Stale';
+         ALTER TABLE invitations RENAME TO original;
          {};
          INSERT INTO invitations SELECT * FROM original;
          DROP TABLE original;
-         CREATE INDEX invitations_by_issuer ON invitations(issuer) WHERE withdrawn_at_position IS NULL;",
+         CREATE INDEX invitations_by_issuer ON invitations(issuer) WHERE withdrawn_at_position IS NULL;
+         WITH RECURSIVE seq(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM seq WHERE n<13000)
+         INSERT INTO invitations
+         SELECT cast(printf('%016x', n) AS BLOB),space,role,addressee,secret_digest,max_uses,uses_spent,
+                expires_at_ms,replace(hex(zeroblob(250)), '0', 'é'),space_name,inviter_name,issuer,
+                created_at_position,withdrawn_at_position
+         FROM (SELECT * FROM invitations LIMIT 1), seq;",
+        schema.replace("invitations", "wide_invitations"),
         schema.replace("(1,2,3)", "(1,2)")
     )).unwrap();
     drop(db);
@@ -221,8 +234,23 @@ fn only_reviewed_owners_can_issue_owner_links_in_an_upgraded_space() {
         )
         .unwrap();
     assert!(sql.contains("(1,2,3)"));
+    let count: i64 = db
+        .query_row("SELECT count(*) FROM invitations", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(count, 13_001);
     drop(db);
     let mut store = Store::open(&path).unwrap();
+    let db = Connection::open(&path).unwrap();
+    let indexes: i64 = db
+        .query_row(
+            "SELECT count(*) FROM sqlite_schema WHERE type='index' AND tbl_name='invitations'
+           AND name IN ('invitations_by_issuer', 'wide_invitations_by_issuer')",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(indexes, 1);
+    drop(db);
     assert_eq!(
         preview_invitation(&store, SPACE, actor(A), ID, None, None, 2)
             .unwrap()

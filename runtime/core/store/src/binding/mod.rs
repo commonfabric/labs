@@ -947,13 +947,13 @@ impl Store {
             checkpointer.truncate()?;
         }
         let head = Self::initialize(db, page_size, validate)?;
-        if !db.query(
-            "SELECT 1 FROM sqlite_schema WHERE name='invitations' AND sql LIKE '%role IN (1,2)%'",
-            [],
-            |_| Ok(()),
-        )?.is_empty() {
-            bounded_transaction(db, page_size, COMMIT_PAGES, crate::invitations::records::widen_roles)?;
-        }
+        crate::invitations::records::widen_roles(db, |sql| {
+            checkpointer.truncate()?;
+            bounded_transaction(db, page_size, COMMIT_PAGES, |db| {
+                db.batch(sql)?;
+                db.run(|conn| Ok(conn.changes()))
+            })
+        })?;
         // An existing catalog can need more frames than a metadata batch.
         // Keep parked readers on their snapshots while SQLite builds the index.
         if !plan_headers_ready(db)? {
@@ -2273,6 +2273,7 @@ fn current_metadata(db: &Database, allow_narrow_counts: bool) -> Result<bool> {
          AND coalesce((SELECT v IS X'01' FROM meta WHERE k='wide_blob_counts'), ?1)
          AND EXISTS (SELECT 1 FROM meta WHERE k='store_instance_id')
          AND EXISTS (SELECT 1 FROM meta WHERE k='projection_indexes')
+         AND NOT EXISTS (SELECT 1 FROM sqlite_schema WHERE name='narrow_invitations')
          AND EXISTS (SELECT 1 FROM sqlite_schema WHERE name='invitations'
                      AND sql NOT LIKE '%role IN (1,2)%')
          AND EXISTS (SELECT 1 FROM pragma_table_info('invitations') WHERE name='space_name')
