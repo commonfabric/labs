@@ -2307,6 +2307,19 @@ fn retained_binding_blocks_followed_release_without_row_work() {
 }
 
 #[test]
+fn a_removed_instance_does_not_block_a_followed_release() {
+    let fixture = Fixture::new();
+    let (a, b) = (retained_input(), plan());
+    let (a, b) = (verify_plan(&a).unwrap(), verify_plan(&b).unwrap());
+    let locks = lock(&[]);
+    let mut store = fixture.populate(&a, 1);
+    store.write(|w| create_reader(w, a.hash())).unwrap();
+    let input = check(&a, &b, &locks, &locks);
+    let removed = |instance| instance == Id::from_bytes(id(90));
+    assert!(follow::Migration::begin(&mut store, &removed, &input).is_ok());
+}
+
+#[test]
 fn retained_instance_rejects_a_retyped_verb_and_dispatches_with_an_added_optional_argument() {
     use commonfabric_core_store::instances::Source;
     let fixture = Fixture::new();

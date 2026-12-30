@@ -413,7 +413,12 @@ async fn a_save_can_drop_what_only_a_removed_instance_used() {
             (" ${s.card.title} ${s.card.note}", ""),
         ],
     );
-    for (remove_frame, restart) in [(false, true), (true, false), (true, true)] {
+    for (remove_frame, restart, drop_input) in [
+        (false, true, false),
+        (false, true, true),
+        (true, false, true),
+        (true, true, true),
+    ] {
         let mut desk = Desk::open().await;
         let (owner, space) = (&mut desk.owner, desk.space);
         let card_lock = pattern(owner, space, CARD, 21).await;
@@ -441,9 +446,9 @@ async fn a_save_can_drop_what_only_a_removed_instance_used() {
             desk = desk.restart().await;
         }
         assert!(desk.accepts(&bare_card, &card_lock).await);
-        // A frame that is left still has the input.
-        assert_eq!(desk.accepts(&bare_frame, &frame_lock).await, remove_frame);
-        if !remove_frame {
+        if drop_input {
+            assert!(desk.accepts(&bare_frame, &frame_lock).await);
+        } else {
             // The slot still declares the note, which the provider no
             // longer exports. The removed provider supplies no value.
             assert!(desk.accepts(&title_only, &frame_lock).await);

@@ -1021,7 +1021,7 @@ impl Live {
     /// Whether this evaluation read the rows that `cut` left in its space, or no
     /// rows of that space.
     fn read_at(&self, cut: RuleCut) -> bool {
-        let observed = self.application.observed.borrow();
+        let observed = self.notes.observed.borrow();
         observed.get(&cut.source).is_none_or(|read| {
             read.cut.head().is_some_and(|head| {
                 let p = head.root.positions();
@@ -1719,8 +1719,8 @@ impl Live {
                 }
                 let time = now() / 1000;
                 let mut elapsed = std::time::Duration::ZERO;
-                let before = self.application.busy_sources.take();
-                let others = self.application.remote_dependencies.take();
+                let before = self.notes.busy_sources.take();
+                let others = self.notes.remote_dependencies.take();
                 let check = crate::exec_core::cursor::check_loads();
                 #[cfg(test)]
                 let between = self.application.between_rule_reads.take();
@@ -1739,13 +1739,12 @@ impl Live {
                         if let Some(act) = between {
                             act();
                             // The full load asks for the space again.
-                            self.application.foreign.borrow_mut().clear();
+                            self.notes.foreign.borrow_mut().clear();
                         }
-                        let worker = &self.application;
-                        let mut asked = worker.remote_dependencies.borrow().clone();
-                        asked.extend(&*worker.busy_sources.borrow());
-                        let again = worker.comparable(&asked).then(|| evaluate(compare, true));
-                        if let Some(again) = again.filter(|_| worker.comparable(&asked)) {
+                        let mut asked = self.notes.remote_dependencies.borrow().clone();
+                        asked.extend(&*self.notes.busy_sources.borrow());
+                        let again = self.notes.comparable(&asked).then(|| evaluate(compare, true));
+                        if let Some(again) = again.filter(|_| self.notes.comparable(&asked)) {
                             let [some, all] = [&rows, &again].map(|rows| {
                                 let (projected, sent) = rows.as_ref()?;
                                 Some(comparable(plan, id, sent, &projected.labels))
@@ -1755,9 +1754,9 @@ impl Live {
                     }
                     rows
                 })?;
-                let busy = self.application.busy_sources.replace(before);
-                let read = self.application.remote_dependencies.replace(others);
-                self.application.remote_dependencies.get_mut().extend(&read);
+                let busy = self.notes.busy_sources.replace(before);
+                let read = self.notes.remote_dependencies.replace(others);
+                self.notes.remote_dependencies.get_mut().extend(&read);
                 #[cfg(test)]
                 if let Some(act) = self.application.after_rule_read.take() {
                     act();
@@ -1775,7 +1774,7 @@ impl Live {
                     let mut added = BTreeSet::new();
                     if let Some((projected, sent)) = &rows {
                         let person = sources::by_person(plan, rule, &projected.policy);
-                        let open = read.is_disjoint(&self.application.remote.borrow().closed);
+                        let open = read.is_disjoint(&self.notes.remote.borrow().closed);
                         let whole = full
                             && busy.is_empty()
                             && closed.is_empty()
@@ -1803,7 +1802,7 @@ impl Live {
                         continue;
                     }
                 }
-                self.application.busy_sources.get_mut().extend(busy);
+                self.notes.busy_sources.get_mut().extend(busy);
                 let Some((mut projected, sent)) = rows else {
                     let cause = if full {
                         "the rows could not be loaded for the principal it runs as"
@@ -2139,7 +2138,7 @@ impl Live {
                             .exported_verb
                             .is_some_and(|verb| settings.reviews(installed.hash, verb));
                         let mut observed = shape.clone();
-                        let before = self.application.busy_sources.take();
+                        let before = self.notes.busy_sources.take();
                         let mut over_rate = None;
                         let prepared = if let Some((reason, label)) = &refused {
                             observed = label.clone();
@@ -2175,7 +2174,7 @@ impl Live {
                             over_rate = execution.over_rate.get();
                             prepared
                         };
-                        let busy = self.application.busy_sources.replace(before);
+                        let busy = self.notes.busy_sources.replace(before);
                         // No marker consumes a creator's call while the role for
                         // its write is missing. A later membership change retries it.
                         if !personal
@@ -2203,7 +2202,7 @@ impl Live {
                             }
                             break;
                         }
-                        self.application.busy_sources.get_mut().extend(busy);
+                        self.notes.busy_sources.get_mut().extend(busy);
                         // Like an event over the rate of its rule, this one is
                         // kept for a later interval.
                         if let Some(at) = over_rate {

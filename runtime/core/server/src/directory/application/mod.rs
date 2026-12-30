@@ -93,6 +93,48 @@ pub(super) type RuleRun = (
     bool,
 );
 
+/// What a read records about the other spaces it asks for. The reads of one
+/// turn share the notes of their space, so that each uses what an earlier one
+/// found.
+#[derive(Default)]
+pub(super) struct ReadNotes {
+    /// The turns of other spaces that a read can use.
+    pub sources: RefCell<BTreeMap<super::SpaceId, super::create::Turn>>,
+    /// The source turns shared by a selected read and its complete check.
+    checked_sources: RefCell<Option<compose::Comparison>>,
+    /// The cut at which each other space was read.
+    pub observed: RefCell<BTreeMap<super::SpaceId, compose::Observation>>,
+    /// The instances of other spaces that were read. They stay for later turns
+    /// as long as a view depends on them and they are current.
+    pub foreign: RefCell<compose::ForeignReads>,
+    /// The spaces that were asked for.
+    pub remote_dependencies: RefCell<std::collections::BTreeSet<super::SpaceId>>,
+    /// While a page is computed, what was read for the instances on it that
+    /// failed. A change there can repair them.
+    failed_reads: RefCell<Option<std::collections::BTreeSet<super::SpaceId>>>,
+    /// The spaces that could not be read, and the blocked providers.
+    pub busy_sources: RefCell<std::collections::BTreeSet<super::SpaceId>>,
+    /// The providers that a space behind them blocked for the current reads.
+    pub blocked: RefCell<BTreeMap<super::SpaceId, Blocked>>,
+    /// The spaces whose turns the callers of the current read hold,
+    /// outermost first. Empty while this space reads for itself.
+    pub held: RefCell<Vec<super::SpaceId>>,
+    /// The images the current read has consulted.
+    pub remote: RefCell<super::remote::Pass>,
+    /// The edges the current read did not complete, because of `held` or
+    /// because the provider failed. Its result cannot answer another read.
+    pub cuts: RefCell<std::collections::BTreeSet<super::SpaceId>>,
+}
+
+impl ReadNotes {
+    /// Records what a failed projection has read.
+    fn failed(&self, read: std::collections::BTreeSet<super::SpaceId>) {
+        if let Some(failed) = &mut *self.failed_reads.borrow_mut() {
+            failed.extend(read);
+        }
+    }
+}
+
 /// Why an instance cannot use a place of a list.
 type Unmet = (super::SpaceId, RelationId, Option<FieldId>, event::Lack);
 
@@ -163,30 +205,11 @@ pub(super) struct Worker {
     mounts: RefCell<bindings::Mounts>,
     pub home: bool,
     pub directory: std::sync::Weak<super::create::Shared>,
-    pub sources: RefCell<BTreeMap<super::SpaceId, super::create::Turn>>,
-    checked_sources: RefCell<Option<compose::Comparison>>,
-    pub observed: RefCell<BTreeMap<super::SpaceId, compose::Observation>>,
-    pub foreign: RefCell<compose::ForeignReads>,
     pub leases: BTreeMap<crate::exec_core::Target, super::SpaceId>,
     pub catalog_edges: BTreeMap<super::SpaceId, super::catalog::EdgeKind>,
     pub watching: std::collections::BTreeSet<super::SpaceId>,
-    pub remote_dependencies: RefCell<std::collections::BTreeSet<super::SpaceId>>,
-    /// While a page is computed, what was read for the instances on it that
-    /// failed. A change there can repair them.
-    failed_reads: RefCell<Option<std::collections::BTreeSet<super::SpaceId>>>,
-    pub busy_sources: RefCell<std::collections::BTreeSet<super::SpaceId>>,
     /// The refused writes and the unavailable lists that the log already names.
     pub unmet: RefCell<std::collections::BTreeSet<Unmet>>,
-    /// The providers that a space behind them blocked for the current reads.
-    pub blocked: RefCell<BTreeMap<super::SpaceId, Blocked>>,
-    /// The spaces whose turns the callers of the current read hold,
-    /// outermost first. Empty while this space reads for itself.
-    pub held: RefCell<Vec<super::SpaceId>>,
-    /// The images the current read has consulted.
-    pub remote: RefCell<super::remote::Pass>,
-    /// The edges the current read did not complete, because of `held` or
-    /// because the provider failed. Its result cannot answer another read.
-    pub cuts: RefCell<std::collections::BTreeSet<super::SpaceId>>,
     /// How often `project_with()` ran since the work log last took the number.
     pub projections: std::cell::Cell<u64>,
     pub homes: crate::exec_core::roots::Homes,
@@ -228,7 +251,7 @@ struct Sequencing {
 /// the page that shows it as failed.
 struct Dependencies<'a> {
     read: std::collections::BTreeSet<super::SpaceId>,
-    application: &'a Worker,
+    notes: &'a ReadNotes,
 }
 
 impl std::ops::Deref for Dependencies<'_> {
@@ -247,7 +270,7 @@ impl std::ops::DerefMut for Dependencies<'_> {
 
 impl Drop for Dependencies<'_> {
     fn drop(&mut self) {
-        self.application.failed(std::mem::take(&mut self.read));
+        self.notes.failed(std::mem::take(&mut self.read));
     }
 }
 
@@ -441,13 +464,6 @@ impl Worker {
         }
         #[cfg(not(test))]
         None
-    }
-
-    /// Records what a failed projection has read.
-    fn failed(&self, read: std::collections::BTreeSet<super::SpaceId>) {
-        if let Some(failed) = &mut *self.failed_reads.borrow_mut() {
-            failed.extend(read);
-        }
     }
 
     pub(super) fn clear_page(&mut self) {
@@ -741,21 +757,10 @@ impl Worker {
             mounts: Default::default(),
             home: false,
             directory: Default::default(),
-            sources: Default::default(),
-            observed: Default::default(),
-            foreign: Default::default(),
             leases: Default::default(),
             catalog_edges: Default::default(),
             watching: Default::default(),
-            remote_dependencies: Default::default(),
-            checked_sources: Default::default(),
-            failed_reads: Default::default(),
-            busy_sources: Default::default(),
             unmet: Default::default(),
-            blocked: Default::default(),
-            held: Default::default(),
-            remote: Default::default(),
-            cuts: Default::default(),
             projections: Default::default(),
             homes: Default::default(),
             identity: Arc::new(store.space_identity()?),
@@ -962,6 +967,8 @@ struct Execution<'a> {
     store: &'a Store,
     reader: &'a std::cell::RefCell<commonfabric_core_store::binding::Reader>,
     application: &'a Worker,
+    /// What this evaluation reads outside its space.
+    notes: &'a ReadNotes,
     generation: u64,
 }
 
@@ -1215,6 +1222,7 @@ impl Live {
             store: self.core.store(),
             reader: &self.reader,
             application: &self.application,
+            notes: &self.notes,
             generation: self.generation,
         }
     }
@@ -1622,7 +1630,7 @@ impl Execution<'_> {
         };
         let mut dependencies = Dependencies {
             read: Default::default(),
-            application: self.application,
+            notes: self.notes,
         };
         let mut borrowed = event::Borrowed::new();
         let mut restricted = BTreeMap::new();

@@ -66,7 +66,7 @@ impl Evaluator<'_> {
         counts: &mut EvalCounters,
         mut done: impl FnMut(Id, Result<TimedLabel, (Refusal, &EvalCounters)>, &mut LabelDictionary),
     ) -> Result<(Turn, BTreeSet<Id>), Refusal> {
-        let public = labels.public();
+        let public = labels.observed_public();
         let mut read = Read {
             evaluator: self,
             observation: public.clone(),
@@ -90,7 +90,7 @@ impl Evaluator<'_> {
         let prepared = read.prepare(query, steps, list.clone().next().is_none());
         let mut prepared = prepared.map_err(|refusal| read.refused(refusal))?;
         let shared = read.observation.clone();
-        let mut common = Common::new(&shared, read.labels)?;
+        let mut common = Common::new(&read.computed(), read.labels)?;
         let responses = self
             .world
             .issues
@@ -147,7 +147,7 @@ impl Evaluator<'_> {
                     .and_then(|()| read.scan_row(&key, row, true))
                     .and_then(|row| read.steps(row, &mut prepared));
                 match result.map_err(|refusal| read.refused(refusal)) {
-                    Ok(()) => done(key.id, Ok(read.observation.clone()), read.labels),
+                    Ok(()) => done(key.id, Ok(read.computed()), read.labels),
                     Err(refusal) => done(key.id, Err((refusal, &*read.counts)), read.labels),
                 }
                 *after = Some(key.id);

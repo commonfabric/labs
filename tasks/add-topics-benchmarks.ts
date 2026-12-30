@@ -41,6 +41,8 @@ const actions = {
   shellSave: "save a comment in the web page",
   "commentNext.local":
     "save a comment in the test page, second person on the same topic",
+  "commentThird.local":
+    "save a comment in the test page, second and third person on the same topic",
   saveAlone: "save a comment without a page",
 };
 

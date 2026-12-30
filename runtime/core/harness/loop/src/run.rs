@@ -324,7 +324,10 @@ impl RunState {
                 self.receipts.extend(record.receipts.iter().cloned());
                 let raw = outcome.raw.as_ref();
                 self.resources.extend(call_resources(outcome));
-                self.sources.add(outcome);
+                self.sources.add(
+                    outcome,
+                    event.labels.as_ref().and_then(|l| l.event.as_ref()),
+                );
                 if record.outcome.disposition != Disposition::Ok {
                     return Ok(());
                 }
@@ -515,7 +518,11 @@ impl crate::Observations for CallFiles<'_> {
                 if visitor(crate::Observation {
                     tool: &out.record.tool,
                     shown: &view,
-                    label: &label,
+                    label: event
+                        .labels
+                        .as_ref()
+                        .and_then(|l| l.event.as_ref())
+                        .unwrap_or(&label),
                     origin: &origin,
                     raw: &value,
                 }) {
@@ -1768,6 +1775,7 @@ impl Run {
                 receipts: Vec::new(),
             },
             raw: Some(ToolCallRaw {
+                part_view: None,
                 input,
                 outcome: None,
                 label: None,
@@ -1810,7 +1818,10 @@ impl Run {
             if let EventBody::ToolCallOutcome(outcome) = &event.body {
                 closed += 1;
                 resources.extend(call_resources(outcome));
-                sources.add(outcome);
+                sources.add(
+                    outcome,
+                    event.labels.as_ref().and_then(|l| l.event.as_ref()),
+                );
             }
         }
         let mut spent = self.state.usage.clone();

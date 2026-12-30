@@ -149,6 +149,10 @@ pub(super) struct Live {
     // The large parts are in boxes, because each step of an evaluation moves this
     // value.
     pub application: Box<super::application::Worker>,
+    /// What the reads of this space found in other spaces. All but `foreign` is
+    /// for the current turn.
+    pub notes: Box<super::application::ReadNotes>,
+
     pub reader: Box<std::cell::RefCell<commonfabric_core_store::binding::Reader>>,
     pub instance: SpaceId,
     pub generation: u64,
@@ -213,6 +217,7 @@ impl Live {
         Self {
             core,
             application: Box::new(application),
+            notes: Default::default(),
 
             reader: Box::new(std::cell::RefCell::new(reader)),
             instance,
@@ -236,6 +241,7 @@ impl Live {
         drop(self.engine);
         drop(self.reader);
         drop(self.application);
+        drop(self.notes);
         self.core.into_store()?.park()?;
         Ok(dirty)
     }
