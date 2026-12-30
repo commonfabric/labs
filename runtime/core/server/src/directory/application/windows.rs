@@ -2,7 +2,7 @@
 //! collections stay in the authenticated host world, including their order,
 //! membership labels and per-user columns.
 
-use super::*;
+use super::{compose::ProjectionFor, *};
 use crate::{
     exec_core::{Handles, composition::Frame, mounts, wished_handles},
     http::{PlanAssets, root_view},
@@ -42,9 +42,11 @@ pub(super) struct Windows {
 
 impl Windows {
     pub(super) fn new(installed: &InstancePlan, time: u64) -> Self {
+        let branch = installed.branch.as_ref().map(|(view, _)| view.branch_id);
         Self {
             time,
-            branch: installed.branch.as_ref().map(|(view, _)| view.branch_id),
+            branch,
+            patterns: pattern::Patterns::on(branch),
             ..Default::default()
         }
     }
@@ -139,8 +141,17 @@ impl DirectoryWindows<'_> {
         }
         let names = root::names(part.hash(), part, open.iter().copied(), world);
         let windows = &mut *self.windows;
-        live.read_exports(peer, names, None, world, labels, &windows.root)
-            .track(&mut windows.dependencies, &mut windows.expiry);
+        let limit = peer.limit(live);
+        live.read_exports(
+            peer,
+            names,
+            None,
+            world,
+            labels,
+            &windows.root,
+            limit.as_ref(),
+        )
+        .track(&mut windows.dependencies, &mut windows.expiry);
         Some(())
     }
 }
@@ -207,7 +218,16 @@ impl mounts::Source for DirectoryWindows<'_> {
         execution.capture = Some(Capture::Member);
         // Its values are those of its own page, whichever page draws it.
         let trail = trail.restart(*id.as_bytes());
-        let projection = execution.composed(peer, &installed, true, labels, &trail, None)?;
+        let projection = {
+            let limit = peer.limit(live);
+            execution.composed(
+                peer,
+                &installed,
+                labels,
+                &trail,
+                ProjectionFor::View(limit.as_ref()),
+            )?
+        };
         self.windows.dependencies.extend(projection.dependencies);
         self.windows.expiry.include(projection.provider_expiry);
         self.windows.add_origins(*id.as_bytes(), projection.origins);
@@ -226,7 +246,13 @@ impl mounts::Source for DirectoryWindows<'_> {
             // The page is read again when one of these changes, also while the
             // reference cannot be used.
             self.windows.dependencies.extend(origin.instances());
-            return self.windows.patterns.find(self.live, origin);
+            let program = self.windows.patterns.find(self.live, self.peer, origin)?;
+            // The store has no plan that was saved on a branch only.
+            for (hash, assets) in program.plans() {
+                let known = self.windows.assets.entry(hash);
+                known.or_insert_with(|| assets.clone());
+            }
+            return Some(program);
         }
         self.windows.dependencies.insert(id);
         let source = self
@@ -239,6 +265,7 @@ impl mounts::Source for DirectoryWindows<'_> {
         &mut self,
         part: &VerifiedPlan,
         open: &BTreeSet<InputId>,
+        instances: &Handles,
         page: &Evaluator,
         world: &mut World,
         labels: &mut LabelDictionary,
@@ -264,7 +291,7 @@ impl mounts::Source for DirectoryWindows<'_> {
         let supplied = home
             .bind_selected(part, world, page.session, page.identity, labels, Some(open))
             .ok()?;
-        let mut handles = Handles::new();
+        let mut handles = instances.clone();
         {
             let bindings = BTreeMap::new();
             let authority = BTreeMap::new();
@@ -352,6 +379,8 @@ impl mounts::Source for DirectoryWindows<'_> {
 /// Rebuilds only bindings of a currently mounted control under the viewer's display ceiling.
 pub(in crate::directory) struct Action {
     pub contract: commonfabric_core_ir::plan::UiContract,
+    /// The whole text of the control, or the name of its action.
+    pub words: Option<String>,
     pub disclosed: BTreeMap<String, String>,
     pub acts: Vec<commonfabric_core_kernel::trusted::interaction::Act>,
     pub bindings: BTreeMap<String, (Vec<u8>, Vec<u8>)>,
@@ -540,8 +569,16 @@ impl Live {
         let mut execution = self.execution();
         execution.render_positions = Some(action.positions);
         let labels = &mut LabelDictionary::new();
-        let mut original =
-            execution.composed(peer, installed, true, labels, &Trail::new(instance), None)?;
+        let mut original = {
+            let (trail, limit) = (Trail::new(instance), peer.limit(self));
+            execution.composed(
+                peer,
+                installed,
+                labels,
+                &trail,
+                ProjectionFor::View(limit.as_ref()),
+            )?
+        };
         self.review_action(
             peer,
             instance,
@@ -569,9 +606,13 @@ impl Live {
         let (projection, dictionary) = match source {
             Review::Fresh(dictionary) => {
                 let trail = Trail::new(instance);
-                fresh = self
-                    .execution()
-                    .composed(peer, &installed, true, dictionary, &trail, None)?;
+                fresh = self.execution().composed(
+                    peer,
+                    &installed,
+                    dictionary,
+                    &trail,
+                    ProjectionFor::View(peer.limit(self).as_ref()),
+                )?;
                 (&mut fresh, Some(dictionary))
             }
             Review::Shared(hash, projection) => {
@@ -757,10 +798,9 @@ impl Live {
         let mut projection = execution.composed(
             peer,
             &page,
-            true,
             &mut LabelDictionary::new(),
             &Trail::new(at.instance),
-            None,
+            ProjectionFor::View(peer.limit(self).as_ref()),
         )?;
         let mut windows = Windows::new(&page, projection.policy.time);
         windows.position = projection.positions.space;
@@ -1031,6 +1071,9 @@ fn action_for(
     }
     Some(Action {
         contract,
+        words: template.reviewed_words(action.action_node, &plan.constants, &|hole| {
+            disclosed.get(&hole.0.to_string()).cloned()
+        }),
         // Text disclosures cannot stand in for a typed access control.
         acts: vec![],
         disclosed,

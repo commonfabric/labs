@@ -13,15 +13,6 @@ procedure](../../development/cfc-spec-correspondence.md) says both.
 
 ## Today
 
-**Markers.** 35 of the 60 permitted `SPEC-PENDING` markers are in use, 25 for
-specs#126. Three name merged pull requests: `loop/src/calls.rs:743`,
-`loop/src/session.rs:1992` and `cf-harness/src/service.rs:1292` in `harness/`.
-Paths are in `runtime/core/`.
-
-**Rule 7** (`08-labels-and-policy.md`, "Rulings needed") puts each relaxation
-behind a setting that is off, lists five such settings, and holds back a
-deployment while a marker has no ruling. `decisions.md:73` says the same.
-
 **A page is evaluated three times.** `bindings.rs` in
 `server/src/directory/application/` computes it. `views::check` or
 `check_window` evaluates the scene of the delivered values (line 1343).
@@ -81,9 +72,8 @@ whether it can move. The code conforms to specs#165 already. specs#168 uses the
 gate of A and follows it.
 
 Each pull request has one marker, at the function of the kernel that decides.
-Change 1 frees three, and the merge of specs#126 frees 25. A change of what CFC
-decides that carries out no ruling still waits for one. The repair of a leak
-that CFC already forbids needs neither a ruling nor a marker.
+A change to what CFC decides waits for a ruling. A repair of a leak that CFC
+already forbids needs neither a ruling nor a marker.
 
 ### Checks
 
@@ -97,11 +87,6 @@ that CFC already forbids needs neither a ruling nor a marker.
 
 ## Changes
 
-1. **Text that is out of date.** Remove the three markers, and in rule 7 and
-   `decisions.md:73` the settings and the condition on a deployment. Each row of
-   the table of settings goes with its code (plans 3, 10, 11). Move the answered
-   rows out of "Rulings needed"; 16 stay.  +60 −150. With 11.1. Depends on
-   nothing.
 2. **Specs pull requests** as ordered above, each with prose, pseudocode, Lean
    and paper. Depends on nothing.
 3. **Requirements that contradict the guide.** This change edits text only:
@@ -115,7 +100,7 @@ that CFC already forbids needs neither a ruling nor a marker.
    | --- | --- | --- |
    | 3.4 | LABEL-98 | A press on a declared control can release a wished value |
    | 6.5 | TOOL-8, TOOL-44 | A setting does not lower a label. The kernel decides from evidence |
-   | 8.1 | LABEL-54 | An agent's session gets changes when a person's does |
+   | 8.2 | LABEL-54 | An agent's session gets changes when a person's does |
    | 8.3 | FOLLOW-4 | The signature of the release decides, not the kind of session |
    | 8.7 | AGENT-33, AH-CFC-9 | No mode in which labels do not decide. Only an act outside the space needs a command |
    | 8.7 | AGENT-30, 39, 49 and 55, AH-TOOL-4, T-AGENT-4, 7 and 19 | As plan 8 says under Specification |
@@ -125,7 +110,7 @@ that CFC already forbids needs neither a ruling nor a marker.
    | 11.6 | LABEL-103 | The template belongs to the handler's plan. No deployment policy admits it |
 
    REPLICA-38 stays until specs#143 says whether a device may keep rows; nothing
-   is built. +40 −90. Depends on 1.
+   is built. +40 −90. Depends on nothing.
 4. **Postponed: citations.** 60 of the 116 requirements of module 08 say what a
    label means. Each names its section, and the pull request lists them. One
    without a section goes into a table "No section yet" at the end, with the

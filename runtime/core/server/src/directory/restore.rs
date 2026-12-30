@@ -1289,6 +1289,7 @@ impl IssueWriter {
             actor: self.actor,
             session: self.session,
             proof: self.proof.clone(),
+            presses: vec![],
         }
     }
 
@@ -2815,6 +2816,7 @@ async fn independent_journal_writers_schedule_checkpoints() -> HostResult<()> {
                         principal: id,
                         binding: Binding {
                             idempotent: true,
+                            response_role: None,
                             response_label: Default::default(),
                             instance: [5; 32],
                             handler: 0,

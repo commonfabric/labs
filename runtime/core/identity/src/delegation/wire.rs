@@ -1,7 +1,7 @@
 //! Canonical little-endian payloads. Each domain fixes the field order,
 //! DIDs are fixed ASCII, and lengths count bytes or elements. A record is a
 //! `COSE_Sign1` that carries the payload, and then the key that signed it.
-//! RULING-PENDING(IDENT-5) RULING-PENDING(IDENT-23)
+//! RULING-PENDING(IDENT-5)
 
 use super::*;
 use crate::{DID_LEN, Form, PRINCIPAL_SIGNATURE_LEN, PUBLIC_KEY_LEN, Signature, cose};

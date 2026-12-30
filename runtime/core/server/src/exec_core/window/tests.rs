@@ -14,7 +14,7 @@ fn two_scans_agree_on_the_check_even_when_their_label_ids_differ() {
                 integrity: vec![],
             })
             .unwrap();
-        let reader = Clearance::new(&make_principal(0, &[]), &[], Default::default());
+        let reader = Clearance::new(&make_principal(0, &[]), &[], Default::default(), None);
         let failure = |access| ReadFailure {
             cause: Refusal::checked(access).unwrap_err(),
             bound: None,

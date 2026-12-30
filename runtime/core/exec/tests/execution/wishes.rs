@@ -450,7 +450,12 @@ fn from_bob() -> Clearance {
     let pattern = IntegrityPattern::RepresentsPrincipal {
         subject: "Bob".into(),
     };
-    Clearance::new(&make_principal(0, &[]), &[pattern], MemoPosition::default())
+    Clearance::new(
+        &make_principal(0, &[]),
+        &[pattern],
+        MemoPosition::default(),
+        None,
+    )
 }
 
 #[test]

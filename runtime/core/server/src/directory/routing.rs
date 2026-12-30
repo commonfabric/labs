@@ -438,6 +438,12 @@ impl Peer {
         })
     }
 
+    /// The limit that the session states for what it is shown of a space.
+    pub(super) fn limit(&self, live: &Live) -> Option<commonfabric_core_kernel::ReadLimit> {
+        let members = commonfabric_core_exec::roles::SpaceRoles::new(live.core.store().members());
+        self.verified.limit(live.core.space_id(), &members)
+    }
+
     pub(super) fn read_access(&self, live: &Live) -> Option<Role> {
         self.direct_read(live)
             .max(self.reader(live).map(|_| Role::Reader))
@@ -484,10 +490,9 @@ impl Peer {
     }
 
     /// Whether a page with this clearance shows what the readers of another space
-    /// share, whose label is `audience`. A session that reads the space for a person
-    /// (IDENT-24) needs a page that may show the person's values, and a grant whose
-    /// bound holds them. For any other page it reads the space as its own profile.
-    /// The label can also have an expiry, and the page decides about that.
+    /// share, whose label is `audience`. The clearance has the person whom the session
+    /// reads for (IDENT-24) if the page may show the person's values, with the limit of
+    /// the grant. For any other page the session reads the space as its own profile.
     pub(super) fn shares(
         &self,
         audience: &commonfabric_core_kernel::Label,
@@ -497,8 +502,7 @@ impl Peer {
         let own = Atom::User(crate::auth::did(&self.session.principal.0));
         let clauses = &audience.confidentiality;
         clauses.iter().all(|readers| readers.contains(&own))
-            || (!self.verified.has_read_grant() || self.verified.admits_read_label(audience))
-                && FactoredLabel::try_from(audience.clone()).is_ok_and(|label| page.allows(&label))
+            || FactoredLabel::try_from(audience.clone()).is_ok_and(|label| page.allows(&label))
     }
 
     pub(super) fn authenticated(&self) -> bool {
@@ -1395,11 +1399,31 @@ pub(super) const NOBODY: PrincipalId = PrincipalId([0; 32]);
 
 // Only a live verified session can supply narrowed authority. Persist
 // its identity and attribution, never a reusable credential.
-#[derive(Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub(super) struct RuleWriter {
     pub actor: PrincipalId,
     pub session: Option<SpaceId>,
     pub proof: Option<commonfabric_core_store::space::Provenance>,
+    /// The presses that began the chain of the change, by their `press_id`.
+    /// The rule queue stores them in a column of their own.
+    #[serde(skip)]
+    pub presses: Vec<String>,
+}
+
+/// Two are equal if the changes came from the same person and session, whatever
+/// presses began them.
+impl PartialEq for RuleWriter {
+    fn eq(&self, other: &Self) -> bool {
+        (self.actor, self.session, &self.proof) == (other.actor, other.session, &other.proof)
+    }
+}
+
+impl Eq for RuleWriter {}
+
+/// Names the event of a press. A space never uses an event number twice, also
+/// not after a restore.
+pub(super) fn press_id(space: SpaceId, ingress: u64) -> String {
+    format!("{}/{ingress}", crate::auth::hex(&space))
 }
 
 impl RuleWriter {
@@ -1414,6 +1438,7 @@ impl RuleWriter {
                 })
                 .map(|p| p.id),
             proof: peer.and_then(Peer::provenance),
+            presses: vec![],
         }
     }
 
@@ -1424,6 +1449,7 @@ impl RuleWriter {
             actor,
             session: Some(Self::ENDED),
             proof: None,
+            presses: vec![],
         }
     }
 
@@ -1740,7 +1766,7 @@ struct RuleTurn {
 #[derive(Clone)]
 enum Rules {
     /// Those that wait for one change, which a wave brings.
-    Wave(RuleTurn),
+    Wave(Box<RuleTurn>),
     Run(Attempt),
 }
 
@@ -3561,6 +3587,8 @@ impl Shared {
         Ok(targets)
     }
 
+    /// The engine queue accepts no reviewed event. A press goes through the
+    /// directory even on a mounted engine, and publishes through `invalidate_from`.
     pub(super) fn stage_engine_rules(
         self: &Arc<Self>,
         store: &commonfabric_core_store::binding::Store,
@@ -3589,7 +3617,7 @@ impl Shared {
     pub(super) fn invalidate_from(
         self: &Arc<Self>,
         home: SpaceId,
-        writer: Option<RuleCause>,
+        mut writer: Option<RuleCause>,
     ) -> HostResult<()> {
         let cut = self.unpublished_cut(home);
         let (ranks, rule_targets) = self.delivery_graph(home, cut.is_some())?;
@@ -3600,6 +3628,29 @@ impl Shared {
         }
         // Publication and admission to overlapping waves follow queue order.
         let mut waves = self.waves.lock().unwrap();
+        // A refresh without a writer can see the head before the writer has
+        // queued its rules. Leave those presses and their position for the
+        // writer. A later head can already have presses of its own.
+        let known = self.published.lock().unwrap().get(&home).copied();
+        let cut = cut.filter(|&cut| {
+            if Some(cut) <= known {
+                return false;
+            }
+            let pressed = self.pressed.lock().unwrap();
+            let Some(presses) = pressed.get(&home) else {
+                return true;
+            };
+            let mut new = presses
+                .iter()
+                .filter(|(at, _)| at.0 == cut.0 && Some(*at) > known && *at <= cut);
+            let Some(cause) = &mut writer else {
+                return new.next().is_none();
+            };
+            for (_, press) in new {
+                super::catalog::add_presses(&mut cause.writer.presses, std::slice::from_ref(press));
+            }
+            true
+        });
         let mut pending = Vec::new();
         if let Some(cut) = cut {
             if let Some(cause) = &writer
@@ -3618,6 +3669,17 @@ impl Shared {
             }
             self.published.lock().unwrap().insert(home, cut);
             self.end_chain(home);
+        }
+        // A failed queue write leaves the presses for a retry. An edit to
+        // personal rows alone can leave the shared position unchanged.
+        if let Some(through) = cut.or(known) {
+            let mut pressed = self.pressed.lock().unwrap();
+            if let Some(presses) = pressed.get_mut(&home) {
+                presses.retain(|(at, _)| *at > through);
+                if presses.is_empty() {
+                    pressed.remove(&home);
+                }
+            }
         }
         let peer = writer.and_then(|cause| cause.peer);
         let pending = self.start_runs(&mut waves, pending, &mounted, &peer);
@@ -3914,7 +3976,7 @@ impl Shared {
                         let wake = rule_targets.contains(&id);
                         let cause = pending.iter().find(|c| c.consumer == id);
                         let rules = cause.map(|cause| {
-                            Rules::Wave(RuleTurn {
+                            Rules::Wave(Box::new(RuleTurn {
                                 cause: cause.clone(),
                                 peer: peer.clone(),
                                 current,
@@ -3922,7 +3984,7 @@ impl Shared {
                                 deferred: deferred.clone(),
                                 #[cfg(test)]
                                 executed: executed.clone(),
-                            })
+                            }))
                         });
                         // Refuse a superseded cut without consuming newer rows.
                         if !current && rules.is_none() {
@@ -4444,7 +4506,7 @@ impl Shared {
                     let mut live = live.refresh_home(homes, &directory.policy)?;
                     match rules {
                         Some(Rules::Wave(turn)) => {
-                            (live, busy) = directory.fire_queued(live, turn, &held)?;
+                            (live, busy) = directory.fire_queued(live, *turn, &held)?;
                         }
                         Some(Rules::Run(attempt)) => {
                             (live, busy, refreshed) = attempt.fire(&directory, live, &held)?;
@@ -5247,6 +5309,15 @@ impl Shared {
                         &self.policy,
                         access == Role::Sender,
                     );
+                    // Only dispatch diverts a press. The check for a Home
+                    // dependency can classify it again before it runs.
+                    #[cfg(feature = "measure")]
+                    if invocation.is_none()
+                        && let Some(count) = &self.policy.force_directory
+                    {
+                        count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        invocation = Some(super::engine::Invocation::Action);
+                    }
                     // A handler number may resolve to an exported verb even
                     // when the signed request did not explicitly name one.
                     if !matches!(invocation, Some(super::engine::Invocation::Export(_)))
@@ -7769,7 +7840,9 @@ pub(super) mod tests {
             scope,
             client: None,
         };
-        let grant = if let AuthorityCase::ReadsFor(issuer, space) = case {
+        let grant = if let AuthorityCase::ReadsFor(issuer, space)
+        | AuthorityCase::ReadsPublicFor(issuer, space) = case
+        {
             use commonfabric_core_identity::{ReadDelegation, ReadsFor, Role};
             let start = crate::lifecycle::now() / 1000 * 1000;
             let grant = ReadDelegation::issue(
@@ -7782,7 +7855,7 @@ pub(super) mod tests {
                     role: Role::Reader,
                     further: false,
                     verbs: Covered::Only(vec![]),
-                    reads: None,
+                    reads: matches!(case, AuthorityCase::ReadsPublicFor(..)).then(Vec::new),
                 },
                 start,
                 Some(start + 60000),
@@ -7909,6 +7982,51 @@ pub(super) mod tests {
         ) -> HostResult<()> {
             unreachable!()
         }
+    }
+
+    /// A publication can leave presses pending until a writer retries it.
+    /// Only the live space can still publish them.
+    #[tokio::test]
+    async fn retiring_a_space_forgets_only_its_own_pending_presses() -> HostResult<()> {
+        let host = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
+        let (_lease, peer, _output) = connect(&host);
+        let dir = tempfile::tempdir()?;
+        let directory = super::super::Directory::open(
+            dir.path(),
+            super::super::CreationPolicy {
+                default: Some(4),
+                ..Default::default()
+            },
+        )?;
+        let shared = &directory.shared;
+        let (live, _) = create_seeded(&directory, &peer, 2)?;
+        let (closed, _) = create_seeded(&directory, &peer, 3)?;
+        let (deleted, _) = create_seeded(&directory, &peer, 4)?;
+        let active = shared.turn(live).await.unwrap();
+        let mut closing = shared.turn(closed).await.unwrap();
+        closing.slot.wake(shared, closed)?;
+        let mut deleting = shared.turn(deleted).await.unwrap();
+        let retired = [8; 32];
+        let press = ((0, 1), "pending".to_owned());
+        for source in [live, closed, deleted, retired] {
+            shared
+                .pressed
+                .lock()
+                .unwrap()
+                .insert(source, [press.clone()].into());
+        }
+        shared.close(closing)?;
+        assert!(!shared.pressed.lock().unwrap().contains_key(&closed));
+        shared.delete(deleted, &mut deleting.slot)?;
+        assert!(!shared.pressed.lock().unwrap().contains_key(&deleted));
+        drop(deleting);
+        directory.park_idle(std::time::Duration::ZERO)?;
+        assert_eq!(
+            *shared.pressed.lock().unwrap(),
+            [(live, [press].into())].into()
+        );
+        drop(active);
+        Ok(())
     }
 
     #[tokio::test]
@@ -22976,6 +23094,7 @@ export const Reader=pattern((s:PatternState<State>)=>{
             actor: person(peer),
             session: Some([9; 32]),
             proof: None,
+            presses: vec![],
         };
         type Writer<'a> = &'a dyn Fn(&Peer) -> RuleWriter;
         let writers: [(Writer<'_>, usize); 3] = [
@@ -23189,6 +23308,7 @@ export const Page=pattern((s:PatternState<State>)=>({
             actor,
             session: Some(peer.id),
             proof: None,
+            presses: vec![],
         };
         assert_eq!(writer.began(Some(&peer)), actor);
         drop(lease);
@@ -23530,6 +23650,40 @@ export const Watcher=pattern((s:PatternState<State>)=>{
         rules_have_run(shared).await?;
         assert_eq!(watcher.sent(dir.path())?, 1);
         Ok(())
+    }
+
+    /// Two presses change the board before the rule that reads it can run. The
+    /// rule runs once for both, so both began what it sends.
+    #[tokio::test]
+    async fn a_rule_that_answers_two_changes_has_the_presses_of_both() -> HostResult<()> {
+        let host = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
+        let (_lease, peer, _output) = connect(&host);
+        let dir = tempfile::tempdir()?;
+        let directory = open_watched(dir.path())?;
+        let shared = &directory.shared;
+        let (board, [watcher, _]) = watched_board(&directory, &peer).await?;
+        let mut rules = shared.turn(watcher.id).await.unwrap();
+        rules.slot.wake(shared, watcher.id)?;
+        let mut turn = shared.turn(board.id).await.unwrap();
+        for event in [2, 3] {
+            board.act(shared, &mut turn, (event, &peer), "add", None)?;
+        }
+        drop(turn);
+        let waiting = || shared.catalog.waiting_rules(watcher.id, board.id);
+        for (rule, press) in waiting()?.iter().zip(["first", "second"]) {
+            shared.catalog.keep_presses(rule.id, &[press.into()])?;
+        }
+        let attempt = Attempt::new((watcher.id, board.id));
+        let held = [watcher.id].into();
+        rules
+            .slot
+            .update(|live| Ok(attempt.fire(shared, live, &held)?.0))?;
+        // The queue keeps both changes until the evaluation is settled.
+        let waiting = waiting()?.into_iter().map(|rule| rule.writer.presses);
+        let waiting: Vec<_> = waiting.collect();
+        assert_eq!(waiting, [vec!["first"], vec!["second", "first"]]);
+        drop(rules);
+        rules_have_run(shared).await
     }
 
     /// Two people change the board one after the other. The rule was to run for
@@ -25815,7 +25969,8 @@ export const Tasks=pattern((s:PatternState<State>)=>{
         let dir = tempfile::tempdir()?;
         let source = [1; 32];
         let target = [2; 32];
-        let first = RuleWriter::new(PrincipalId([3; 32]), None);
+        let mut first = RuleWriter::new(PrincipalId([3; 32]), None);
+        first.presses = vec![press_id(source, 7)];
         let next = RuleWriter::new(PrincipalId([4; 32]), None);
         let catalog = Catalog::open(dir.path(), false)?;
         for (cut, writer) in [(1, &first), (1, &next), (2, &next)] {
@@ -25825,8 +25980,10 @@ export const Tasks=pattern((s:PatternState<State>)=>{
         let catalog = Catalog::open(dir.path(), false)?;
         let causes = catalog.pending_rules(None)?;
         assert_eq!(causes.len(), 2);
-        assert_eq!(causes[0].writer.actor, first.actor);
-        assert_eq!(causes[1].writer.actor, next.actor);
+        for (cause, writer) in causes.iter().zip([&first, &next]) {
+            assert!(cause.writer == *writer);
+            assert_eq!(cause.writer.presses, writer.presses);
+        }
         Ok(())
     }
 
@@ -25853,6 +26010,8 @@ export const Tasks=pattern((s:PatternState<State>)=>{
         Direct,
         Agent,
         ReadsFor(u8, SpaceId),
+        /// The same with a limit that names nobody.
+        ReadsPublicFor(u8, SpaceId),
         Delegate,
         UnboundedDelegate,
         DelegateWriter,
@@ -26691,6 +26850,12 @@ export const Work=pattern((s:PatternState<State>)=>{
                     let mut turn = shared.turn(source).await.unwrap();
                     turn.slot.wake(shared, source)?;
                     shared.published.lock().unwrap().insert(source, (0, 0));
+                    let press = ((0, 1), "pending".to_owned());
+                    shared
+                        .pressed
+                        .lock()
+                        .unwrap()
+                        .insert(source, [press.clone()].into());
                     let db = rusqlite::Connection::open(dir.path().join("catalog.sqlite"))?;
                     db.execute_batch(
                         "CREATE TRIGGER refuse_queue BEFORE INSERT ON rule_queue
@@ -26712,6 +26877,7 @@ export const Work=pattern((s:PatternState<State>)=>{
                     assert!(output.try_recv().is_err());
                     assert_eq!(shared.published.lock().unwrap()[&source], (0, 0));
                     assert!(shared.catalog.pending_rules(None)?.is_empty());
+                    assert!(shared.pressed.lock().unwrap()[&source].contains(&press));
                     db.execute_batch("DROP TRIGGER refuse_queue")?;
                 } else {
                     if let Some((damaged, from, to)) = damage {
@@ -26743,6 +26909,18 @@ export const Work=pattern((s:PatternState<State>)=>{
                     let mut turn = shared.turn(space).await.unwrap();
                     turn.slot.wake(shared, space)?;
                     shared.published.lock().unwrap().insert(space, (0, 0));
+                    // The readers already know the change of the first press.
+                    let later = ((0, 2), "later".to_owned());
+                    let presses = [
+                        ((0, 0), "known".into()),
+                        ((0, 1), "new".into()),
+                        later.clone(),
+                    ];
+                    shared.pressed.lock().unwrap().insert(space, presses.into());
+                    // A refresh races the publication by the writer.
+                    shared.invalidate_from(space, None)?;
+                    assert_eq!(shared.published.lock().unwrap()[&space], (0, 0));
+                    assert_eq!(shared.pressed.lock().unwrap()[&space].len(), 2);
                     shared.invalidate_from(
                         space,
                         Some(RuleCause {
@@ -26750,8 +26928,24 @@ export const Work=pattern((s:PatternState<State>)=>{
                             peer: None,
                         }),
                     )?;
+                    assert_eq!(
+                        shared.pressed.lock().unwrap()[&space],
+                        [later.clone()].into()
+                    );
+                    // A personal edit leaves the shared position unchanged.
+                    shared
+                        .pressed
+                        .lock()
+                        .unwrap()
+                        .get_mut(&space)
+                        .unwrap()
+                        .insert(((0, 1), "personal".into()));
+                    shared.invalidate_from(space, None)?;
+                    assert_eq!(shared.pressed.lock().unwrap()[&space], [later].into());
                 }
-                assert_eq!(shared.catalog.pending_rules(None)?.len(), 2);
+                let pending = shared.catalog.pending_rules(None)?;
+                let presses: Vec<_> = pending.iter().map(|rule| &rule.writer.presses).collect();
+                assert_eq!(presses, [&["new".to_owned()], &["new".to_owned()]]);
                 drop(hold);
                 // The current-thread executor has reserved both waves but
                 // has yet to poll either. The ancestor turn itself is free.

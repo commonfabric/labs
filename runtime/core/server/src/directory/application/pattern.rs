@@ -5,6 +5,7 @@ use super::*;
 use crate::{exec_core::composition::Declaration, http::PlanAssets, protocol::ReasonClass};
 use commonfabric_core_exec::{Datum, Reference, RowKey, Value};
 use commonfabric_core_ir::identity::SiteId;
+use commonfabric_core_kernel::TimedLabel;
 use commonfabric_core_store::{
     binding::{self, Writer},
     instances::{InstanceSource, Labeled, PatternReference, StateKey},
@@ -31,29 +32,29 @@ fn key(lineage: LineageId) -> StateKey<'static> {
 }
 
 impl Configuration {
-    /// Describes the reference that `origin` bound at `site` of its plan `source`.
+    /// Describes a reference for the store. `source` is the plan that bound it.
     pub(super) fn new(
         live: &Live,
         peer: &Peer,
         source: &InstancePlan,
-        (origin, site): ([u8; 32], SubPlanUseId),
-        value: &Datum,
-        labels: &LabelDictionary,
-        classes: &LabelStore,
+        origin: &Origin,
+        class: impl Fn(&TimedLabel) -> Option<u32>,
     ) -> Option<Self> {
-        let Value::Reference(Reference::Pattern { bindings, .. }) = &*value.value else {
-            return None;
+        let described = |reference| Self {
+            origin: origin.supplier,
+            site: origin.site,
+            reference,
         };
-        let SubPlanTarget::Plan { hash } = source.plan.sub_plans.get(&site)?.target else {
-            return None;
-        };
+        if let Some(record) = &origin.record {
+            return Some(described(record.clone()));
+        }
         let mut inputs = BTreeMap::new();
-        for (input, datum) in bindings {
+        for (input, datum) in &origin.bindings {
             let Value::Reference(Reference::Handle(id)) = *datum.value else {
                 return None;
             };
             let provider = live.instance_plan(peer, *id.as_bytes(), None)?;
-            let label = classes.find_class(labels.resolve(&datum.label).ok()?)?;
+            let label = class(&datum.label)?;
             let interface = source.plan.interface.requires.values().find_map(|c| {
                 let field = c.inputs.get(&ExportFieldId(input.0))?;
                 let TypeDef::Reference {
@@ -80,16 +81,12 @@ impl Configuration {
                 },
             );
         }
-        Some(Self {
-            origin: Id::from_bytes(origin),
-            site,
-            reference: PatternReference {
-                home: live.core.space_id(),
-                hash: hash.0,
-                lineage: source.plan.header.lineage.0,
-                inputs,
-            },
-        })
+        Some(described(PatternReference {
+            home: live.core.space_id(),
+            hash: origin.hash.0,
+            lineage: origin.lineage.0,
+            inputs,
+        }))
     }
 
     pub(super) fn value(&self) -> Result<Stored, ReasonClass> {
@@ -120,9 +117,10 @@ impl Configuration {
     }
 }
 
-/// A pattern reference that another instance has bound. It names a pattern of its
+/// A pattern reference that an instance has bound. It names a pattern of its
 /// author's source, and needs nothing from the instance that supplied it
 /// (DATA-72).
+#[derive(Clone)]
 pub(super) struct Origin {
     pub lineage: LineageId,
     /// The pattern that the reference was made from.
@@ -131,11 +129,36 @@ pub(super) struct Origin {
     /// The place in the supplier's plan that names the pattern.
     pub site: SubPlanUseId,
     pub supplier: Id,
-    /// The stored form. Absent if an event has just brought the reference.
+    /// The stored form. Absent until an instance stores the reference.
+    pub record: Option<PatternReference>,
+    /// The key of the record in the world's own source. Absent if an event has just
+    /// brought the reference.
     pub digest: Option<[u8; 32]>,
 }
 
 impl Origin {
+    /// Describes a reference that an instance of `plan` binds to one of the
+    /// patterns of its own source.
+    fn own(
+        plan: &ExecutablePlan,
+        instance: Id,
+        site: SubPlanUseId,
+        bindings: &BTreeMap<InputId, Datum>,
+    ) -> Option<Self> {
+        let SubPlanTarget::Plan { hash } = plan.sub_plans.get(&site)?.target else {
+            return None;
+        };
+        Some(Self {
+            lineage: plan.header.lineage,
+            hash,
+            bindings: bindings.clone(),
+            site,
+            supplier: instance,
+            record: None,
+            digest: None,
+        })
+    }
+
     /// References with the same content are equal. Who bound an input is part of
     /// the content, and the place is not (DATA-72).
     fn same(&self, other: &Self) -> bool {
@@ -143,7 +166,9 @@ impl Origin {
     }
 
     /// Derives a number from the content, so that a page gets the same one each
-    /// time that it is read.
+    /// time that it is read. A view can export only a stored reference, so a number
+    /// that another instance reads is one of these, and not one of a plan's own
+    /// patterns.
     fn number(&self, attempt: u32, labels: &LabelDictionary) -> SubPlanUseId {
         let mut content = b"CF/directory/reference/1".to_vec();
         content.extend(self.lineage.0);
@@ -212,7 +237,22 @@ impl Origins {
         }
     }
 
-    /// Finds a reference. The patterns of the world's own plan have none.
+    /// Finds a reference that a value of the world holds. `own` is the world's plan
+    /// and its instance.
+    pub(super) fn find(
+        &self,
+        number: SubPlanUseId,
+        bindings: &BTreeMap<InputId, Datum>,
+        (plan, instance): (&ExecutablePlan, Id),
+    ) -> Option<Origin> {
+        match self.known.get(&number) {
+            Some(known) if known.bindings == *bindings => Some(known.clone()),
+            Some(_) => None,
+            None => Origin::own(plan, instance, number, bindings),
+        }
+    }
+
+    /// Finds a reference that the world has from the store or from an event.
     pub(super) fn get(&self, number: SubPlanUseId) -> Option<&Origin> {
         self.known.get(&number)
     }
@@ -229,7 +269,7 @@ pub(super) struct Loaded {
 }
 
 pub(super) fn extract(
-    store: &Store,
+    reader: &mut commonfabric_core_store::binding::Reader,
     plan: &ExecutablePlan,
     rows: &mut [ConfirmedRow],
 ) -> Option<Vec<Loaded>> {
@@ -249,7 +289,7 @@ pub(super) fn extract(
                 return None;
             };
             let id = Id::from_bytes(digest);
-            let values = store
+            let values = reader
                 .read(|s| s.owned_state(key(plan.header.lineage), &[id]))
                 .ok()?;
             let Stored::Record(m) = &values.get(&id)?.value else {
@@ -261,7 +301,7 @@ pub(super) fn extract(
                 return None;
             };
             let site = SubPlanUseId((*site).try_into().ok()?);
-            let reference = store.read(|s| s.pattern_reference(*slot)).ok()??;
+            let reference = reader.read(|s| s.pattern_reference(*slot)).ok()??;
             if reference.digest().ok()? != digest {
                 return None;
             }
@@ -283,44 +323,68 @@ pub(super) fn extract(
 }
 
 /// The patterns that references name, in the version of their source that the
-/// space runs (DATA-78). A read looks up a source and a pattern once, and only for
-/// a reference that it applies.
+/// space or the branch runs (DATA-78). A read looks up a source and a pattern once,
+/// and only for a reference that it applies.
 #[derive(Default)]
 pub(super) struct Patterns {
+    branch: Option<u64>,
     sources: BTreeMap<LineageId, Option<Program>>,
     patterns: BTreeMap<(LineageId, PlanHash), Option<Arc<Program>>>,
     /// The plans of the bound instances.
     providers: BTreeMap<PlanHash, Option<Arc<PlanAssets>>>,
+    /// The bound instances as the branch has them.
+    on_branch: BTreeMap<Id, Option<InstancePlan>>,
 }
 
 pub(super) use crate::exec_core::composition::CaptureError;
 
 impl Patterns {
+    /// The patterns as `branch` has them, or as the space has them.
+    pub(super) fn on(branch: Option<u64>) -> Self {
+        Self {
+            branch,
+            ..Default::default()
+        }
+    }
+
     /// A view needs only the presence of the configured pattern (DATA-78).
-    pub(super) fn find(&mut self, live: &Live, origin: &Origin) -> Option<Arc<Program>> {
-        self.pattern(live, origin).ok()
+    pub(super) fn find(
+        &mut self,
+        live: &Live,
+        peer: &Peer,
+        origin: &Origin,
+    ) -> Option<Arc<Program>> {
+        self.resolve(live, peer, origin).ok()
     }
 
     /// An event also needs to know why a reference cannot be used.
     pub(super) fn resolve(
         &mut self,
         live: &Live,
+        peer: &Peer,
         origin: &Origin,
     ) -> Result<Arc<Program>, CaptureError> {
-        let program = self.pattern(live, origin)?;
+        let program = self.pattern(live, peer, origin)?;
         for (&input, value) in &origin.bindings {
-            self.fits(live, &program.declaration(), input, value)?;
+            self.fits(live, peer, &program.declaration(), input, value)?;
         }
         Ok(program)
     }
 
-    fn pattern(&mut self, live: &Live, origin: &Origin) -> Result<Arc<Program>, CaptureError> {
+    fn pattern(
+        &mut self,
+        live: &Live,
+        peer: &Peer,
+        origin: &Origin,
+    ) -> Result<Arc<Program>, CaptureError> {
         let program = match self.patterns.entry((origin.lineage, origin.hash)) {
             Entry::Occupied(known) => known.into_mut(),
             Entry::Vacant(entry) => {
                 let source = match self.sources.entry(origin.lineage) {
                     Entry::Occupied(known) => known.into_mut(),
-                    Entry::Vacant(source) => source.insert(running(live, origin.lineage)?),
+                    Entry::Vacant(source) => {
+                        source.insert(running(live, peer, self.branch, origin.lineage)?)
+                    }
                 };
                 let source = source.as_ref().ok_or(CaptureError::Gone)?;
                 let found = if let Some(program) = source.with(origin.hash) {
@@ -345,6 +409,7 @@ impl Patterns {
     pub(super) fn fits(
         &mut self,
         live: &Live,
+        peer: &Peer,
         pattern: &Declaration,
         input: InputId,
         value: &Datum,
@@ -355,12 +420,23 @@ impl Patterns {
         let input = pattern
             .contract_input(ExportFieldId(input.0))
             .map_err(|_| CaptureError::Invalid)?;
-        let TypeDef::Reference {
-            kind: RefKind::Instance { interface },
-        } = pattern.plan.types[pattern.plan.inputs[&input].ty.0 as usize]
-        else {
+        let Some(interface) = commonfabric_core_exec::space_instance::instance_interface(
+            &pattern.plan,
+            &pattern.plan.inputs[&input],
+        ) else {
             return Err(CaptureError::Invalid);
         };
+        if self.branch.is_some() {
+            let provider = self.on_branch.entry(id);
+            let provider =
+                provider.or_insert_with(|| live.instance_plan(peer, *id.as_bytes(), self.branch));
+            let provider = provider.as_ref().ok_or(CaptureError::Gone)?;
+            return pattern
+                .plan
+                .accepts_mount(interface, &provider.plan.verified())
+                .then_some(())
+                .ok_or(CaptureError::Invalid);
+        }
         let store = live.core.store();
         let instance = store
             .read(|s| s.instance(id))
@@ -389,18 +465,44 @@ impl Patterns {
     }
 }
 
-/// The source of a lineage in the version that the space runs.
-fn running(live: &Live, lineage: LineageId) -> Result<Option<Program>, CaptureError> {
-    let Some(active) = live.core.running(lineage) else {
-        return Ok(None);
-    };
-    let hash = active.plan_hash;
-    let Some(lock) = live
-        .core
-        .lineage_lock(lineage)
-        .map_err(CaptureError::fault)?
-    else {
-        return Err(CaptureError::Unavailable);
+/// The source of a lineage in the version that the space or the branch runs.
+fn running(
+    live: &Live,
+    peer: &Peer,
+    branch: Option<u64>,
+    lineage: LineageId,
+) -> Result<Option<Program>, CaptureError> {
+    let _held;
+    let (hash, lock) = if let Some(branch) = branch {
+        let view = live
+            .private_branch(peer, branch)
+            .ok_or(CaptureError::Gone)?;
+        let image = crate::directory::branch::Image::load(live, view)
+            .map_err(|error| CaptureError::fault(error.to_string()))?;
+        let version = image.version(lineage).ok_or(CaptureError::Gone)?;
+        let (hash, private) = version.binding_plan();
+        if let Some(private) = private {
+            // Lets `assets` find a plan that was saved on the branch only.
+            let plans = &live.application.plans;
+            _held = plans
+                .private(live.core.store(), hash, private)
+                .map_err(CaptureError::fault)?
+                .ok_or(CaptureError::Unavailable)?;
+        }
+        (hash, version.lock.clone().ok_or(CaptureError::Unavailable)?)
+    } else {
+        let Some(active) = live.core.running(lineage) else {
+            return Ok(None);
+        };
+        let hash = active.plan_hash;
+        let Some(lock) = live
+            .core
+            .lineage_lock(lineage)
+            .map_err(CaptureError::fault)?
+        else {
+            return Err(CaptureError::Unavailable);
+        };
+        (hash, lock)
     };
     let assets = live
         .application
@@ -446,6 +548,7 @@ impl Loaded {
                     bindings,
                     site: self.site,
                     supplier: self.supplier,
+                    record: Some(self.reference),
                     digest: Some(self.digest),
                 };
                 origins.add(&plan.sub_plans, origin, labels)
@@ -457,6 +560,10 @@ impl Loaded {
             Value::Reference(Reference::Pattern { use_id, bindings }),
             v.label.clone(),
         );
+        world.patterns.insert(
+            use_id,
+            (origins.get(use_id)?.lineage, origins.get(use_id)?.hash),
+        );
         // Many rows can hold one reference.
         let admitted = world.configured.entry((self.interface, use_id));
         admitted.or_insert_with(|| v.clone());
@@ -467,7 +574,7 @@ impl Loaded {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use commonfabric_core_kernel::{IntegrityAtom, Label, TimedLabel};
+    use commonfabric_core_kernel::{IntegrityAtom, Label};
 
     #[test]
     fn a_reference_has_a_number_for_its_content() {
@@ -495,6 +602,7 @@ mod tests {
                 hash: PlanHash([7; 32]),
                 bindings: [(InputId(0), Datum::new(handle, label.clone()))].into(),
                 supplier: Id::from_bytes([1; 32]),
+                record: None,
                 digest: None,
             }
         };

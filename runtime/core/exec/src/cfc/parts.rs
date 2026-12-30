@@ -382,7 +382,12 @@ mod tests {
         let session = Session::authenticated(
             "viewer".into(),
             labels.public(),
-            Clearance::new(&make_principal(0, &user), &[], MemoPosition::default()),
+            Clearance::new(
+                &make_principal(0, &user),
+                &[],
+                MemoPosition::default(),
+                None,
+            ),
             Vec::new(),
             Vec::new(),
             0,

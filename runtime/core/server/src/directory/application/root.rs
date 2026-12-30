@@ -13,7 +13,7 @@ use commonfabric_core_ir::{
         VerbId, ViewId, ViewInput, WishSource,
     },
 };
-use commonfabric_core_kernel::{LabelDictionary, TimedLabel};
+use commonfabric_core_kernel::{LabelDictionary, ReadLimit, TimedLabel};
 use commonfabric_core_store::events::PrincipalId;
 use commonfabric_core_verify::VerifiedPlan;
 use std::{
@@ -115,7 +115,7 @@ impl Live {
         if names.is_empty() || installed.branch.is_some() {
             return Ok(());
         }
-        let reading = self.read_root(peer, &names, written, labels);
+        let reading = self.read_root(peer, &names, written, labels, None);
         reading.attach(self, world);
         match reading.found {
             Found::Failed(class) => Err(class),
@@ -133,6 +133,7 @@ impl Live {
         written: Option<[u8; 32]>,
         current: &mut Projection,
         readings: &Readings,
+        limit: Option<&ReadLimit>,
     ) {
         if installed.branch.is_some() {
             return;
@@ -141,12 +142,22 @@ impl Live {
         let inputs = plan.inputs.keys().copied();
         let names = names(installed.hash, plan, inputs, &current.world);
         let labels = &mut current.labels;
-        self.read_exports(peer, names, written, &mut current.world, labels, readings)
-            .track(&mut current.dependencies, &mut current.provider_expiry);
+        self.read_exports(
+            peer,
+            names,
+            written,
+            &mut current.world,
+            labels,
+            readings,
+            limit,
+        )
+        .track(&mut current.dependencies, &mut current.provider_expiry);
     }
 
     /// Attaches the exports `names` of the space's root to the world of a read.
     /// A root that cannot be read leaves only the wishes for it without a value.
+    /// All reads that share `readings` have the same `limit`.
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn read_exports(
         &self,
         peer: &Peer,
@@ -155,6 +166,7 @@ impl Live {
         world: &mut World,
         labels: &mut LabelDictionary,
         readings: &Readings,
+        limit: Option<&ReadLimit>,
     ) -> Reading {
         if names.is_empty() {
             return Reading::default();
@@ -163,7 +175,7 @@ impl Live {
         let reading = match known {
             Some((label, reading)) if labels.resolve(&label).is_ok() => reading,
             _ => {
-                let reading = self.read_root(peer, &names, written, labels);
+                let reading = self.read_root(peer, &names, written, labels, limit);
                 let entry = (labels.public(), reading.clone());
                 readings.0.borrow_mut().insert(names, entry);
                 reading
@@ -183,6 +195,7 @@ impl Live {
         names: &Names,
         written: Option<[u8; 32]>,
         labels: &mut LabelDictionary,
+        limit: Option<&ReadLimit>,
     ) -> Reading {
         let mut reading = Reading::default();
         if !peer.read_access(self).is_some_and(|role| role.can_read()) {
@@ -244,6 +257,7 @@ impl Live {
                 true,
                 labels,
                 cursor::exports(&provider.plan, views),
+                limit,
             )
         };
         // A read without rows tells first whether the peer may read the root's

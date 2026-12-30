@@ -132,13 +132,15 @@ so that the answer does not depend on a hidden value. An event that changes no
 row and sends nothing commits nothing.
 
 Each write of a rule's event gets the same check, and rules also run after a
-reader's act. A request that a reader's act causes is not sent until plan 6 has
-its limit for each person. Cost is a limit, with the reason `budget`, and no
-role. After that, the role follows from where the answer is written. The
-reader's own write is stored either way. The `PerUser` rows of somebody who may
-not write in the space get a limit of 1 MiB in each instance. It protects the
-store of a space from people whom nobody can remove as writers. Above it the
-write is refused with `limit`.
+reader's act. For a press or a call, a request needs both the role for the
+act and the role for the possible writes of the handler that receives the
+answer, including its declared role. A rule has its own allowance. The
+limits of plan 6 apply separately. A request over its limit is refused with
+`budget`. The reader's own write is stored either way.
+
+The `PerUser` rows of somebody who may not write in the space get a limit of
+1 MiB in each instance. It protects the store of a space from people whom
+nobody can remove as writers. Above it the write is refused with `limit`.
 
 Two faults of people who may only send are repaired here. An instance that a
 sender's event creates has a creator who may not write. Today none of its `once`

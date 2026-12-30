@@ -430,6 +430,7 @@ impl Activation {
         // The page does not wait for what the request waits for.
         let before = (notes.busy_sources.take(), notes.blocked.take());
         notes.remote.borrow_mut().request = true;
+        let limit = peer.limit(live);
         let rows = live.projection_of(
             peer,
             instance,
@@ -438,6 +439,7 @@ impl Activation {
             named,
             &windows,
             None,
+            limit.as_ref(),
             true,
             reader.payer,
         );

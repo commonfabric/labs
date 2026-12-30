@@ -738,7 +738,12 @@ impl Snapshot {
             .filter_map(|index| labels.grant(&grant_id(viewer, generation, index)))
             .map(|grant| grant.grantee.clone())
             .collect();
-        Clearance::new(&make_principal(now as u64, &active), &[], labels.position())
+        Clearance::new(
+            &make_principal(now as u64, &active),
+            &[],
+            labels.position(),
+            None,
+        )
     }
 }
 
@@ -954,7 +959,7 @@ fn execute(
             .map_err(backend)?;
         let facts = [user(actor)];
         let principal = make_principal(request.at as u64, &facts);
-        let clearance = Clearance::new(&principal, &[], Default::default());
+        let clearance = Clearance::new(&principal, &[], Default::default(), None);
         Ok(
             match dictionary
                 .check_read(&clearance, &policy)

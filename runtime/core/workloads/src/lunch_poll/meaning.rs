@@ -669,6 +669,7 @@ pub fn recomputation(
                     &make_principal((day * 86_400) as u64, &facts),
                     &[],
                     Default::default(),
+                    None,
                 );
                 check_delivery_privacy(
                     &actual.deliveries,

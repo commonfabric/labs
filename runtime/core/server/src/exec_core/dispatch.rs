@@ -668,6 +668,7 @@ impl Transaction<'_, '_> {
                 self.labels,
                 actor,
                 self.request.admitted_at_ms(),
+                None,
             )?;
             if let std::collections::btree_map::Entry::Vacant(slot) =
                 participants.entry(destination)
@@ -721,8 +722,15 @@ impl Transaction<'_, '_> {
                     Err(error) => return Ok(stopped(error)),
                 }
             };
-            let (mut session, display) =
-                checked(policy.session(&host.browser(actor), 0, dictionary))?;
+            let connection = host.browser(actor);
+            let (mut session, actor_display) = checked(policy.session(&connection, 0, dictionary))?;
+            let display = checked(super::told(
+                &policy,
+                host.roots.limit(actor),
+                &connection,
+                dictionary,
+            ))?
+            .unwrap_or(actor_display);
             if let Some(directory) = &host.installations[&policy.instance].selection.directory {
                 session.bind_owner(subject(directory.creator).as_str().into());
             }
@@ -965,6 +973,7 @@ export default pattern((s:PatternState<Note>)=>({body:s.body,[UI]:<cf-code-edito
                             &labels,
                             actor,
                             0,
+                            None,
                         )
                         .unwrap();
                     let before = commonfabric_core_store::binding::thread_io();
@@ -1085,6 +1094,7 @@ export default pattern((s:PatternState<Note>)=>({body:s.body,[UI]:<cf-code-edito
                 &labels,
                 actor,
                 0,
+                None,
             )
             .unwrap();
         let mut reopened = world::load(&store).unwrap();

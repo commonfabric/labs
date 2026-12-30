@@ -281,6 +281,7 @@
     "presses": {
       "Mark 1.3": {
         "local": false,
+        "firstRows": 33,
         "bytes": 5861,
         "rows": 34,
         "syncs": 1,

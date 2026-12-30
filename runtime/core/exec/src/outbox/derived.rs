@@ -711,7 +711,7 @@ impl DerivedRequests {
             for input in std::mem::take(asked) {
                 let person = input.asking.person;
                 if let Some(sink) = sink
-                    && senders.admits(person, true)
+                    && senders.admits(person, super::Role::Reader)
                     && senders.may_send(sink, person, &label, time)?
                         == commonfabric_core_kernel::Access::Allowed
                 {
@@ -815,6 +815,7 @@ impl DerivedRequests {
                         replay_key: Vec::new(),
                         request_label: input.class,
                         expires_at_ms: binding.expires_at_ms,
+                        response_role: None,
                         response_target: EventTarget {
                             instance: key.instance,
                             handler: self.site.receiver,

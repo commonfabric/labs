@@ -174,7 +174,7 @@ export default pattern((s:PatternState<State>)=>({update:update(s),clear:clear(s
     let session = Session::authenticated(
         "Ada".into(),
         public.clone(),
-        Clearance::new(&make_principal(0, &[]), &[], Default::default()),
+        Clearance::new(&make_principal(0, &[]), &[], Default::default(), None),
         vec![],
         vec![],
         0,
@@ -329,7 +329,7 @@ export default pattern((state:PatternState<State>)=>{
     let viewer = Session::authenticated(
         "Ada".into(),
         public.clone(),
-        Clearance::new(&make_principal(0, &[]), &[], Default::default()),
+        Clearance::new(&make_principal(0, &[]), &[], Default::default(), None),
         vec![],
         vec![],
         0,
@@ -549,6 +549,7 @@ export default pattern((s:PatternState<State>)=>({
             &make_principal(0, std::slice::from_ref(&ada)),
             &[],
             Default::default(),
+            None,
         ),
         vec![],
         vec![],

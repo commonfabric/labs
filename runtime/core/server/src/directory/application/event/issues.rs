@@ -7,7 +7,7 @@ use crate::{
     directory::{
         catalog::{PendingRule, RuleCut},
         restore::{self, DeferredScan, HeldCall, Holder},
-        routing::{HeldBy, RuleWriter},
+        routing::{HeldBy, RuleWriter, press_id},
     },
     exec_core::reads_call,
 };
@@ -60,7 +60,7 @@ fn comparable(
 
 struct LocalScan {
     batch: u64,
-    /// Whose commit asked for the scan.
+    /// Whose commit asked for the scan, with the presses that began its chain.
     writer: RuleWriter,
     /// The rules that failed in the scan which this one continues.
     retained: Option<BTreeSet<u32>>,
@@ -400,6 +400,9 @@ impl Live {
                 homes: Default::default(),
                 due: None,
             };
+            let presses = self.core.store().chain_presses(batch)?.into_iter();
+            let presses = presses.map(|ingress| press_id(self.core.space_id(), ingress));
+            scan.writer.presses = presses.collect();
             let hash = PlanHash(target.owning_row.ok_or("Missing issue plan")?);
             let key = commonfabric_core_ir::identity::Id::from_bytes(target.instance);
             let installed = match self.installed_plan(key, hash)? {
@@ -1372,7 +1375,7 @@ impl Live {
         let actor = peer.map_or(actor, |peer| peer.session.principal);
         let labels = &mut LabelDictionary::new();
         let mut projected =
-            execution.project_with(actor, peer, instance, installed, false, labels, named)?;
+            execution.project_with(actor, peer, instance, installed, false, labels, named, None)?;
         if let Some(peer) = peer {
             let trail = Trail::new(instance);
             projected = self.compose_projection(peer, installed, false, projected, &trail)?;
@@ -1434,6 +1437,9 @@ impl Live {
         let source = local.as_ref().map(|scan| scan.batch);
         let causer = local.as_ref().map(|scan| scan.writer.clone());
         let causer = causer.or_else(|| remote.as_ref().map(|remote| remote.cause.writer.clone()));
+        // A run that starts because a page is read has no press.
+        let presses = causer.as_ref().map(|writer| writer.presses.clone());
+        let presses = presses.unwrap_or_default();
         // Requests count for this person also after their session has ended.
         let payer = causer.as_ref().map_or(began, |writer| writer.actor);
         let unattended = began == NOBODY;
@@ -1940,6 +1946,7 @@ impl Live {
                                     marker,
                                     &arg,
                                     &projected.labels,
+                                    &presses,
                                     can_request,
                                 ),
                                 installed,
@@ -2113,6 +2120,7 @@ impl Live {
                         let applied = report.outcomes.iter().any(|(_, o)| o.applied());
                         if applied {
                             crate::directory::restore::materialized_issue(store.path(), target)?;
+                            self.application.pressed(&report.durable, &presses);
                         }
                         self.application.pending |= !report.outbox.is_empty();
                         // A refusal counts, because the event of another call

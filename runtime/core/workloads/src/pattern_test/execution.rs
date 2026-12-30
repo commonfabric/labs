@@ -1829,16 +1829,16 @@ impl Runner<'_> {
                 (vec![], d)
             }
         };
-        for entry in &changes {
-            if let Some(scope) = space::write_scope(&plan, &entry.change)
-                && let Some(required) = space::needed_role(scope, declared)
-                && role < required
-            {
-                self.store.0.admission_mut().release(&admission);
-                return Ok(refused(missing(required)));
-            }
+        let required = changes
+            .iter()
+            .filter_map(|entry| space::write_scope(&plan, &entry.change))
+            .filter_map(|scope| space::needed_role(scope, declared))
+            .fold(declared.unwrap_or(space::Role::Reader), space::Role::max);
+        if role < required {
+            self.store.0.admission_mut().release(&admission);
+            return Ok(refused(missing(required)));
         }
-        if !can_request {
+        if firing.is_some() && !can_request {
             if firing.is_some_and(|f| {
                 changes
                     .iter()
@@ -1940,10 +1940,19 @@ impl Runner<'_> {
                         }
                     };
                     let label = self.labels.join_ids(&label, &staged.label).map_err(debug)?;
-                    sends.push((*id, bytes, label));
+                    sends.push((*id, bytes, label, None));
                     continue;
                 }
                 Change::Enqueue(id, payload) => {
+                    let origin = if firing.is_some() {
+                        required.max(space::Role::Writer)
+                    } else {
+                        required
+                    };
+                    let needed = origin.max(space::response_role(&plan, plan.effects[id].receiver));
+                    if role < needed {
+                        continue;
+                    }
                     let req = commonfabric_core_exec::outbox::native::Request::encode(
                         payload,
                         &mut self.labels,
@@ -1954,7 +1963,7 @@ impl Runner<'_> {
                         .labels
                         .join_ids(&req.label, &staged.label)
                         .map_err(debug)?;
-                    sends.push((*id, req.bytes, label));
+                    sends.push((*id, req.bytes, label, Some(needed)));
                     continue;
                 }
                 _ => return Err("unsupported non-row handler effect".into()),
@@ -1989,7 +1998,7 @@ impl Runner<'_> {
                 .map_err(debug)
         };
         let mut requests = vec![];
-        for (id, bytes, label) in sends {
+        for (id, bytes, label, response_role) in sends {
             let effect = &plan.effects[&id];
             let sink_id = content_hash(text(&effect.sink).as_bytes());
             requests.push(commonfabric_core_exec::outbox::OutboxRequest {
@@ -2001,6 +2010,7 @@ impl Runner<'_> {
                 replay_key: Vec::new(),
                 request_label: class(&label)?,
                 expires_at_ms: i64::MAX,
+                response_role,
                 response_target: EventTarget {
                     instance: instance.id,
                     handler: effect.receiver.0,

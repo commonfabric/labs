@@ -44,6 +44,7 @@ pub struct Viewer<'a> {
     pub user: &'a str,
     pub grant: GrantId,
     pub facts: &'a [Atom],
+    pub limit: Option<&'a commonfabric_core_kernel::ReadLimit>,
     pub now: u64,
     pub required: &'a BTreeMap<FieldId, Vec<IntegrityPattern>>,
 }
@@ -353,7 +354,7 @@ impl Binding<'_> {
         let mut facts = viewer.facts.to_vec();
         facts.push(user);
         let principal = make_principal(viewer.now, &facts);
-        let clearance = Clearance::new(&principal, &[], labels.position());
+        let clearance = Clearance::new(&principal, &[], labels.position(), viewer.limit);
         let mut local = LabelDictionary::new();
         let plan = self.export.plan.executable();
         let relation = RelationKey {
@@ -620,6 +621,7 @@ impl Projection<'_> {
                 &make_principal(viewer.now, facts),
                 required,
                 self.labels.position(),
+                viewer.limit,
             );
             Refusal::checked(self.reader.check_read(&clearance, &label)?)?;
             // Each slot gets a separate handle even when two deadlines share a class.
