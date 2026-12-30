@@ -11,6 +11,7 @@ import {
   type CfcPromptSlotBoundAtom,
   type CfcStamp,
   type CfcUserAtom,
+  type CommandByAction,
   type Confidential,
   type CurrentPrincipal,
   type Default,
@@ -359,6 +360,7 @@ type DraftRoom = {
     "AddNote",
     "Room"
   >;
+  asked: CommandByAction<string, typeof addNote, "AddNote", "Room">;
 };
 
 const addNote: (state: DraftRoom) => Verb<{ text: string }> = handler<
@@ -367,6 +369,7 @@ const addNote: (state: DraftRoom) => Verb<{ text: string }> = handler<
 >(
   ({ text }, room) => {
     room.notes.push({ text });
+    room.asked = text;
   },
 );
 
@@ -498,6 +501,14 @@ export function issuedTasks(
       key: { version: task.version },
       ceiling: [],
     });
+    const stopClass:
+      | "limit"
+      | "gateway"
+      | "configuration"
+      | "refused"
+      | "canceled"
+      | "other"
+      | undefined = run.stopClass;
     const message: string | undefined = run.progress?.message;
     const value: ConnectorRating | undefined = run.result;
     // @ts-expect-error A verb that accepts text cannot receive a number.
@@ -507,6 +518,7 @@ export function issuedTasks(
     return {
       pending: sent.pending || perUser.pending,
       error: run.error,
+      stopClass,
       message,
       value,
     };

@@ -129,6 +129,10 @@ impl<'a> Checker<'a, '_> {
                 let message = format!("the event {}", not_always(name));
                 return Err(self.error(span, &message));
             }
+            if source.ty == T::Dropped {
+                self.require(&source.ty, &field.ty, span)?;
+                continue;
+            }
             self.event_data(&source.ty.present(), &field.ty.present(), span)?;
         }
         Ok(())
@@ -738,10 +742,11 @@ impl<'a> Checker<'a, '_> {
                     if k.starts_with("data-ui-")
                         && !matches!(&a.value,Some(JSXAttributeValue::StringLiteral(l)) if !l.value.trim().is_empty())
                     {
-                        return Err(c.error(a.span, "use literal trusted surface metadata"));
-                    }
-                    if tag == "cf-cfc-authorship" && k == "avatar" {
-                        return Err(c.error(a.span, "remove avatar, which draws nothing"));
+                        let message = format!(
+                            "write `{k}` as a quoted text. A person reviews this control by its \
+                             name, so the pattern cannot compute it"
+                        );
+                        return Err(c.error(a.span, &message));
                     }
                     if tag == "cf-url-param"
                         && k == "name"
@@ -817,15 +822,7 @@ impl<'a> Checker<'a, '_> {
                                 }
                                 continue;
                             }
-                            if special.get(k) == Some(&"AuthorshipClaim") {
-                                let claim = T::record([
-                                    ("kind", T::Literal("authored-by".into())),
-                                    ("subject", T::Union(vec![T::String, T::Principal].into())),
-                                ]);
-                                c.expr(expr, Some(&claim))?
-                            } else {
-                                c.expr(expr, want)?
-                            }
+                            c.expr(expr, want)?
                         }
                         Some(JSXAttributeValue::StringLiteral(l)) => {
                             T::Literal(crate::frontend::jsx_attribute(l))
@@ -863,7 +860,10 @@ impl<'a> Checker<'a, '_> {
                     if let Some(w) = want {
                         c.require(&actual, w, a.span)?;
                         if tag == "cf-map" && !map_columns(k, &actual.present()) {
-                            return Err(c.error(a.span, "project map markers and positions to their declared fields"));
+                            return Err(c.error(
+                                a.span,
+                                "project map markers and positions to their declared fields",
+                            ));
                         }
                     } else if !match special.get(k) {
                         Some(&"readonly { id: number; value: string | number | boolean }[]") => {
@@ -872,14 +872,27 @@ impl<'a> Checker<'a, '_> {
                                 && fields.get("value").is_some_and(|f| matches!(f.ty.wide(),T::String | T::Number | T::Bool))
                             ))
                         }
-                        Some(&"CfcBinding") => matches!(&a.value, Some(JSXAttributeValue::ExpressionContainer(_)))
-                            && matches!(actual.wide(), T::String | T::Principal | T::Number | T::Bool | T::Record(_) | T::Row(..)),
-                        Some(&"AuthorshipClaim") => actual.policy_fields().is_some_and(|fields| {
-                            fields.len() == 2
-                                && matches!(fields.get("kind").map(|v| &v.ty), Some(T::Literal(k)) if k.index_key() == b"authored-by")
-                                && fields.get("subject").is_some_and(|v| matches!(v.ty.wide(), T::String | T::Principal))
-                        }),
-                        Some(&"link") => matches!(actual.present().wide(),T::String|T::Undefined|T::Instance(_)|T::Row(..)|T::Ref(_)|T::Record(_)),
+                        Some(&"CfcBinding") => {
+                            matches!(&a.value, Some(JSXAttributeValue::ExpressionContainer(_)))
+                                && matches!(
+                                    actual.wide(),
+                                    T::String
+                                        | T::Principal
+                                        | T::Number
+                                        | T::Bool
+                                        | T::Record(_)
+                                        | T::Row(..)
+                                )
+                        }
+                        Some(&"link") => matches!(
+                            actual.present().wide(),
+                            T::String
+                                | T::Undefined
+                                | T::Instance(_)
+                                | T::Row(..)
+                                | T::Ref(_)
+                                | T::Record(_)
+                        ),
                         Some(&"style") => {
                             matches!(actual.present().wide(), T::String | T::Record(_))
                         }
@@ -966,9 +979,11 @@ impl<'a> Checker<'a, '_> {
         {
             return Err(c.error(open.span, "principal controls have no children"));
         }
-        if tag == "cf-cfc-authorship" && supplied.contains("author") == supplied.contains("$author")
-        {
-            return Err(c.error(open.span, "supply one author claim"));
+        if tag == "cf-author" && !x.children.is_empty() {
+            return Err(c.error(
+                open.span,
+                "cf-author draws the author from the label and takes no children",
+            ));
         }
         if choices > 1 {
             // One binary region per internal node of the binding tree.
@@ -1204,6 +1219,12 @@ fn sent_data(tag: &str, attribute: &str, open: &JSXOpeningElement) -> Ty {
         {
             place_data()
         }
+        ("cf-drop-zone", "oncf-drop") => {
+            let row = || ("sourceCell", T::Dropped);
+            let detail = ("detail", T::record([row()]));
+            let [x, y] = PLACE.map(|name| (name, T::Number.optional()));
+            T::record([row(), detail, x, y])
+        }
         ("cf-input" | "cf-textarea", "oncf-input" | "oncf-change" | "oncf-submit")
         | ("cf-select", "oncf-change" | "onChange")
         | ("cf-tabs" | "cf-image-input" | "cf-url-param", "oncf-change") => text_data(),
@@ -1272,8 +1293,11 @@ fn sent_data(tag: &str, attribute: &str, open: &JSXOpeningElement) -> Ty {
 /// follows from the text that is shown there and would lose that text's label.
 /// So is the place in the window: two of them with their fractions give the size.
 fn place_data() -> Ty {
-    T::record(["fractionX", "fractionY"].map(|name| (name, T::Number.optional())))
+    T::record(PLACE.map(|name| (name, T::Number.optional())))
 }
+
+/// The names under which an event sends its place in the element.
+const PLACE: [&str; 2] = ["fractionX", "fractionY"];
 
 /// A compiled detail argument wraps the same scalar as a direct value.
 fn text_data() -> Ty {

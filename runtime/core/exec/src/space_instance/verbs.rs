@@ -123,25 +123,23 @@ impl SpaceInstance {
         let settled = (|| {
             let decision = if verb == SpaceVerb::Leave {
                 self.check(session, verb, None).map(|_| None)
-            } else if !role.is_owner()
-                && (matches!(verb, SpaceVerb::Withdraw(_))
-                    || matches!(verb, SpaceVerb::Delete(_)) && evidence.is_none())
-            {
-                let missing = ReasonClass::missing_role(Some(role), Role::Owner);
-                Err(Reason::new(missing))
             } else if matches!(verb, SpaceVerb::Withdraw(_)) {
-                Ok(None)
-            } else if matches!(verb, SpaceVerb::Delete(_)) && evidence.is_none() {
-                // Without evidence of a gesture, an owner deletes only what no
-                // other subject can read (SPACE-26).
-                match self.shared(actor, now_ms) {
-                    Ok(false) => self.check(session, verb, None).map(|_| None),
-                    Ok(true) => Err(Reason::new(ReasonClass::Evidence)),
-                    Err(class) => Err(Reason::new(class)),
-                }
+                role.is_owner()
+                    .then_some(None)
+                    .ok_or_else(|| Reason::new(ReasonClass::missing_role(Some(role), Role::Owner)))
             } else {
                 self.permit(crypto, session, verb, evidence, now_ms)
                     .and_then(|(proof, allowed)| {
+                        if matches!(
+                            verb,
+                            SpaceVerb::DeleteWithGuard {
+                                only_if_unshared: true,
+                                ..
+                            }
+                        ) && self.shared(actor, now_ms).map_err(Reason::new)?
+                        {
+                            return Err(Reason::new(ReasonClass::Guard));
+                        }
                         if !matches!(verb, SpaceVerb::Invite(_)) {
                             self.check(session, verb, Some(proof))?;
                         }
@@ -174,7 +172,9 @@ impl SpaceInstance {
                             tx.set_member(review.expect("reviewed change").1)?
                         }
                         SpaceVerb::Leave => tx.leave()?,
-                        SpaceVerb::Delete(_) => tx.record_admin(AdminChange::Delete)?,
+                        SpaceVerb::Delete(_) | SpaceVerb::DeleteWithGuard { .. } => {
+                            tx.record_admin(AdminChange::Delete)?
+                        }
                         SpaceVerb::Withdraw(i) => tx.withdraw(i)?,
                         _ => unreachable!(),
                     }
@@ -262,7 +262,7 @@ impl SpaceInstance {
             }
             SpaceVerb::Revoke(subject) => (subject, None, ChangeCause::Revoke),
             SpaceVerb::Leave => (Subject::Principal(actor), None, ChangeCause::Leave),
-            SpaceVerb::Delete(confirm) => {
+            SpaceVerb::Delete(confirm) | SpaceVerb::DeleteWithGuard { space: confirm, .. } => {
                 if confirm != self.space_id() || self.other_owner(Subject::Principal(actor)) {
                     return Err(guard());
                 }

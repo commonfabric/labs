@@ -31,7 +31,7 @@ use ref_writes::Writer;
 pub mod text;
 pub mod trusted;
 
-pub use clearance::Clearance;
+pub use clearance::{Clearance, ReadLimit};
 pub use command::CommandCapture;
 pub use decisions::{
     atom_le, can_access, can_write, is_more_restrictive_cnf, join_confidentiality, join_integrity,
@@ -39,8 +39,8 @@ pub use decisions::{
 };
 pub use denied::{Access, Check, Checked, Denied, Recipient};
 pub use dictionary::{
-    KernelFault, LabelClass, LabelDictionary, LabelId, MemoPosition, PrincipalClaim, TimedLabel,
-    Trace,
+    KernelFault, LabelClass, LabelDictionary, LabelId, LedBy, MemoPosition, Observed,
+    PrincipalClaim, TimedLabel, Trace,
 };
 pub use factored::{ExchangeUnit, FactoredLabel};
 pub use flows::{DeclaredPolicy, FlowVerdict, LabelExpr, UnknownPolicy, check_flows};

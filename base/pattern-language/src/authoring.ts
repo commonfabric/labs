@@ -767,6 +767,15 @@ interface AgentRequest {
 
 /** The latest milestone stays available after the run settles. */
 interface AgentResult<T> extends DemandResult<T> {
+  /** Why the request ended without a result. The caller's message is in `.error`. */
+  stopClass?:
+    | "limit"
+    | "gateway"
+    | "canceled"
+    | "configuration"
+    | "refused"
+    | "other";
+
   progress?: { message: string; sequence: number; time: number };
 }
 

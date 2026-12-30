@@ -142,7 +142,7 @@ impl SignedStatement {
 }
 
 /// Checks the expected publisher or server. The source checks revocation
-/// at session admission. Historical links use the source's recorded time.
+/// at publication. Historical links use the source's recorded time.
 pub fn verify_statement(
     signed: &SignedStatement,
     previous: Option<&SignedStatement>,

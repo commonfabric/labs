@@ -34,35 +34,60 @@ section says what is missing to connect servers that do not know each other.
 Paths start in `runtime/core/server/src/` unless they name another crate.
 `calls.rs` is `directory/application/event/calls.rs`.
 
-**Calls.** `make_call` (`calls.rs:980`) commits a row in `outgoing_calls`.
-`deliver_along` (`directory/calls.rs:110`) takes the turn of the called space,
-`receive_call` (1152) runs the verb as an event of its own, and `settle_call`
-(1469) records the outcome.
+**Calls.** `make_call` (`calls.rs`) commits a row in `outgoing_calls`.
+`deliver_along` (`directory/calls.rs`) takes the turn of the called space,
+`receive_call` runs the verb as an event of its own, and `settle_call`
+records the outcome.
 
 **Reads.** From another server, `peer_protocol/` sends images of exports over
-`cf-peer/1`. An image counts for 15 seconds (`LEASE`, `consumer/images.rs:36`).
-As evidence, `forwarded` (`interconnect.rs:751`) sends the client's signed
+`cf-peer/1`. An image counts for 15 seconds (`LEASE`, `consumer/images.rs`).
+As evidence, `forwarded` (`interconnect.rs`) sends the client's signed
 `open`. It names the server it was opened on and the receiver's authority, so it
-counts only inside one authority, and it has no end.
+counts only within one deployment and authority. It has no end.
 
 _Build_: infrastructure is missing. _Remove_: no label requires the restriction.
 
 | What | Where | Today | Kind |
 | --- | --- | --- | --- |
-| Two calls, or a call and a write | `calls.rs:423` | Refused | build |
-| Call from a rule, a response or a branch | `calls.rs:453` | `unsupported` | build |
-| Argument with a reference, file or vector | `portable`, `calls.rs:326` | `unsupported` | build |
-| Call of an agent or a device after a restart | `limited`, `calls.rs:1197` | `unavailable` | build |
-| Run of an agent that waits in its own space after the tab was closed | `RuleWriter`, `directory/routing.rs:1141` | Refused | remove, build |
-| Call to a verb that asks for a signed act | `calls.rs:1240` | `evidence` | build |
-| Any call to another server | `hosts`, `calls.rs:1707` | `not-found` | build |
-| Handler reads a value of another server | `project_remote`, `application/compose.rs:929` | Withheld | remove |
-| Role at another server | `peer_protocol/evidence.rs:96` | At most `reader` | remove |
+| Two calls, or a call and a write | `outgoing`, `calls.rs` | Refused | build |
+| Call from a rule, a response or a branch | `outgoing`, `calls.rs` | `unsupported` | build |
+| Argument with a reference, file or vector | `portable`, `calls.rs` | `unsupported` | build |
+| Call of an agent or a device after a restart | `limited`, `receive_call` | `unavailable` | build |
+| Run of an agent that waits in its own space after the tab was closed | `RuleWriter`, `directory/routing.rs` | Refused | remove, build |
+| Call to a verb that asks for a signed act | `receive_call` | `evidence` | build |
+| Any call to another node or server | `hosts`, `calls.rs` | `not-found` | build |
+| Handler reads a value of another server | `project_remote`, `directory/application/compose.rs` | Withheld | remove |
+| Role at another server | `peer_protocol/evidence.rs` | At most `reader` | remove |
 | Rows, parameters, a record with one failed field from another server | `directory/remote.rs`, `peer_protocol/stream.rs` | Nothing | build |
-| File of another space on a page | `fetch_from`, `directory/files.rs:376` | Refused unless the reader has a role in the file's space at that moment. This check stays ([plan 16](16-groups.md#who-gets-an-answer)). Never from another server | build |
-| Storing a file of another space | `store/src/binding/files.rs:47` | Refused at commit | build |
-| Home on another server | `load_home`, `directory/create.rs:2296` | `busy` for the whole page | build |
-| Rule that reads another server | `directory/routing.rs:2530`, `2602` | Never runs | build |
+| File of another space on a page | `fetch_from`, `directory/files.rs` | Refused unless the reader has a role in the file's space at that moment. This check stays ([plan 16](16-groups.md#who-gets-an-answer)). Never from another server | build |
+| Storing a file of another space | `change_values`, `store/src/binding/files.rs` | Refused at commit | build |
+| Home on another server | `load_home`, `directory/create.rs` | `busy` for the whole page | build |
+| Rule that reads another server | `rule_consumers`, `directory/routing.rs` | Never runs | build |
+
+`server/tests/places.rs` runs the same steps on the pattern's own page, in a
+second instance, in a second space, on a second node of the same deployment,
+and on a server with its own key and authority. A read in either of the last
+two places must open a peer stream for the pattern's space. Between servers
+the test first checks the refusal to bind. It then binds on two nodes and
+moves the page back to its own server before running the steps. Each
+exception names the change that removes it.
+
+| Act | Where it fails | Answer | Change |
+| --- | --- | --- | --- |
+| Bind the pattern to the page | Another deployment | `not-found` | 9.6 |
+| Read a number, text or selection | Another deployment | `not-found` | 9.6 |
+| Call a verb, even as owner | Both peer cases | `not-found` | 9.7 |
+| Read a list | Another node of one deployment | `not-found` | 9.8 |
+| Read a list | Another deployment | `not-found` | 9.6, 9.8 |
+| Wake a rule with a change to its source | Both peer cases | No value | 9.8, 9.9 |
+| See why the called handler failed | One space | `policy` | 1.3 |
+| See why a value is hidden | All five places | `not-found` | 1.5 |
+| Read while the peer is away | Both peer cases | `not-found` | 1.5 |
+| Store a change from a rule's source | Two spaces on one node | `policy` | 2.5 |
+| Draw a page inside another | Two spaces on one node | Page missing | 12.3 |
+| Draw a page inside another | Both peer cases | Page missing | 12.6 |
+
+The inventory above also covers paths outside the five tests.
 
 ## Target
 
@@ -154,12 +179,11 @@ operator blocked the server.
 
 ## Changes
 
-Tests are in `server/tests/`. Sizes are estimates. 1 and 10 can start now, and
-3a after labs#11154 and labs#11168.
+Tests are in `server/tests/`. Sizes are estimates. Change 3a can start after
+labs#11154 and labs#11168.
 
 | Change | Needs | Lines | Tests | A person notices |
 | --- | --- | --- | --- | --- |
-| 1. The fifth place of `places` | nothing | +120 | It is the test | nothing |
 | 2. Several calls, and calls with writes | Change 4a of plan 5; signed acts: change 2 of plan 10 | +600, −250 | `support/cross_space_verbs.rs`: two boards and a write, the second refuses; a restart after each step; the same event twice; after stops at random, each call has one receipt; a person without access to the second board learns only "not found"; an act for one space is refused in another | "Order" fills both lists |
 | 3a. Work that waits in its own space | labs#11154, labs#11168 | +250, −150 | 200 new rows with an `agent` call each: the tab closes, or the server restarts, and all runs start; the same in the session of an agent, whose runs keep its limits; the person unlinks the device in between, and all runs still start; the delegation of the agent is revoked or ends in between, and the calls that wait read as `session`; the person loses access, and they read as `role` | A long list gets done with no page open |
 | 3b. Calls that no open page makes | 2, 3a | +300, −200 | A waiting call by an agent runs after a restart, and is refused if the delegation was revoked; a waiting call continues when only the calling space opens, when only the called one does, and when that one is a Home; a rule calls a board once | A reminder reaches the family list |
@@ -169,13 +193,8 @@ Tests are in `server/tests/`. Sizes are estimates. 1 and 10 can start now, and
 | 7. Calls to another server | 2, 6 | +650, −100 | The connection ends before the call, the answer and the settlement; the space moves in between; a server sends a signed act a second time, and is refused | Ordering from a bakery on another server works |
 | 8. Complete reads | 6, plan 1, changes 7 and 8 of plan 5 | +650, −400 | The reading rows of the first table; a removed reader sees nothing after the renewal; a handler does not store a value older than `LEASE` | Totals and photos work with a list on another server |
 | 9. Rules that read another server | 8, labs#11112 | +300, −150 | The source changes while nobody is there; a restart in between; the creator loses access, and nothing runs | A rule runs while they are away |
-| 10. Remove the unused part of the old protocol | nothing | +50, −9,000 with tests | The tests of following stay green | nothing |
 | 11. A handler creates a space | 2, change 3 of plan 10 | +300, −1,000 | "New room" makes the room, invites Ben and lists the room; a restart after each step makes one room | One press instead of a dialog with seven steps |
-| 12. Rules that read another instance of their space | labs#11112 | +100 | The rule of `OneSpace` in `places.rs`, with the page open and with nobody there | A rule runs when the list that it reads changes |
 
-1. `places` (`support/places.rs`) runs a test in four places. This change adds
-   the fifth, two nodes of one deployment, and the list of the rows of the first
-   table that fail. Later changes empty the list.
 2. `run_event` returns `Vec<Outgoing>`. `outgoing_calls` gets an `ordinal`, also
    in its unique key. A called verb may call on; the count of steps (VIEW-70)
    ends a circle. Receipts stay for two days, because the clocks of two servers
@@ -264,29 +283,12 @@ Tests are in `server/tests/`. Sizes are estimates. 1 and 10 can start now, and
    (`directory/remote.rs:627`) evaluates the rule with the creator's statement.
    When that ends, the creator sees "Sign in to continue". A rule on one server
    needs no statement (`application/event/issues.rs:662`) and goes on.
-10. Following needs only the releases and their source from `peers/`. First
-    decide about `peers/client.rs` and `peers/node.rs`, which also use the
-    leases, stages and subscriptions of `exec/src/remote/` and
-    `exec/src/mirror/`: delete each file if following does not need it, or move
-    what it uses to `peers/`, together with `Failure`, `Missing`, `Key` and
-    `Outcome`. Then delete `directory/federation.rs`, `exec/src/remote/`,
-    `exec/src/mirror/`, `exec/src/across/read.rs`, in `peers/` the files
-    `membership`, `topology`, `watch`, `proxy` and `federation`, `RuleWatch` in
-    `directory/catalog.rs`, their arms in `follow/exchange.rs`, the fence check
-    (`application/event.rs:3418`), and their tests
-    `server/tests/two_servers.rs`, `d51_cross_server.rs` and
-    `exec/tests/remote_mirror.rs`.
 11. `createSpace(root)` replaces the steps in `lib-shell/src/row/space-run.ts`
     and `shell/src/row/space-act.ts`. It signs the genesis with a new key, which
     it discards, and returns the reference. The genesis is the first row for the
     new space in `outgoing_calls`, so later calls wait for it, and a repeated
     `create` changes nothing (SPACE-7). It needs no press, because nobody else
     gets access.
-12. Today a rule that reads another instance of its space does not run when that
-    instance changes. It runs at the next event in its own instance. With this
-    change, a commit runs the rules of every instance in the space that read
-    what it changed, as labs#11112 does for an instance of another space. The
-    exception for `OneSpace` in `places.rs` goes.
 
 ## Stored data, clients and cost
 

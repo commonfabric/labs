@@ -1132,6 +1132,27 @@ pub(super) fn transfer_engine_intent(
     Ok(cut)
 }
 
+/// The limits of a scan caused by a change in another instance.
+#[derive(Clone, Serialize, Deserialize)]
+pub(super) struct Follow {
+    /// A read or a change in another space can start a chain without a
+    /// press in the local batch.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub presses: Vec<String>,
+    /// An immediate scan has no timer to restore.
+    pub immediate: bool,
+    /// A forwarded event changed the instance itself.
+    pub changed: bool,
+    /// A superseded cause can send only the creator's events.
+    pub personal: bool,
+    /// The depth of the next event, also when a retry keeps only some rules.
+    pub depth: u32,
+    /// Other changes that happened while this scan waited. Only a call
+    /// that reads such a change follows it in the chain (VIEW-70).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub inputs: BTreeMap<[u8; 32], u32>,
+}
+
 // The internal event retains the original batch and plan. Its ingress
 // identifies the exact candidates still eligible on a later projection.
 #[derive(Serialize, Deserialize)]
@@ -1157,7 +1178,18 @@ pub(super) struct DeferredScan {
     /// The rule firings that a scan follows which runs as a whole (VIEW-70).
     #[serde(default)]
     pub depth: u32,
+    /// The rules that have rows of their list left for a later turn, and where each
+    /// of them goes on.
+    #[serde(default)]
+    pub unfinished: Unfinished,
+    /// The change that queued this scan. Positional records must keep
+    /// the writer, deadline and targets first.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub follow: Option<Follow>,
 }
+
+/// For each rule, the last common row and the last other row that had a turn.
+pub(super) type Unfinished = BTreeMap<u32, [Option<[u8; 32]>; 2]>;
 
 // Only a still-pending local source identifies a withdrawn candidate.
 // Refused events consume the source and retain their writer pin.
@@ -1289,6 +1321,7 @@ impl IssueWriter {
             actor: self.actor,
             session: self.session,
             proof: self.proof.clone(),
+            presses: vec![],
         }
     }
 
@@ -2407,6 +2440,7 @@ mod tests {
         let scan: DeferredScan = rmp_serde::from_slice(&bytes)?;
         assert_eq!((scan.deadline, scan.targets), (3, targets));
         assert!(scan.failed.is_empty());
+        assert!(scan.follow.is_none());
         Ok(())
     }
 
@@ -2815,6 +2849,7 @@ async fn independent_journal_writers_schedule_checkpoints() -> HostResult<()> {
                         principal: id,
                         binding: Binding {
                             idempotent: true,
+                            response_role: None,
                             response_label: Default::default(),
                             instance: [5; 32],
                             handler: 0,

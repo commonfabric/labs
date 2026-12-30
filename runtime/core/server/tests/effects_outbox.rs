@@ -247,6 +247,7 @@ fn request() -> OutboxRequest {
         replay_key: vec![],
         request_label: 2,
         expires_at_ms: DEADLINE,
+        response_role: None,
         response_target: EventTarget {
             instance: [6; 32],
             handler: 7,
@@ -447,6 +448,38 @@ fn losing_the_writer_role_stops_dispatch() {
 }
 
 #[test]
+fn a_personal_answer_needs_read_access_again_after_restart() {
+    for access in [Some(Role::Reader), None] {
+        let dir = tempfile::tempdir().unwrap();
+        setup(dir.path());
+        let mut d = open(dir.path(), spec(true));
+        let ask = OutboxRequest {
+            response_role: Some(Role::Reader),
+            ..request()
+        };
+        let id = submit(&mut d, spec(true), 1, vec![ask]).outbox[0].idempotency_key;
+        d.store_mut()
+            .set_member(Subject::Principal(WRITER), access)
+            .unwrap();
+        drop(d);
+        let mut d = open(dir.path(), spec(true));
+        let mut sink = TestSink::new(dir.path(), true);
+        d.dispatch(&mut sink, 1010).unwrap();
+        assert_eq!(sink.record().received.len(), usize::from(access.is_some()));
+        if access.is_some() {
+            assert_settled(&d, id, State::Completed, OutboxResponse::Ok(b"ok".to_vec()));
+        } else {
+            assert_settled(
+                &d,
+                id,
+                State::Canceled,
+                OutboxResponse::Error(Failure::Canceled),
+            );
+        }
+    }
+}
+
+#[test]
 fn expiry_stops_dispatch_at_the_deadline() {
     stopped(|_, _| {}, DEADLINE, Failure::Expired);
 }
@@ -577,6 +610,7 @@ fn a_handler_requiring_author_integrity_refuses_a_write_from_the_response() {
             message_id: None,
         }],
         labels.position(),
+        None,
     );
     let allowed = |class| {
         labels

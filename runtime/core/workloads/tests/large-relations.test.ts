@@ -24,7 +24,11 @@ import {
   browserSample,
   calibrate,
 } from "../../../client/scripts/bench-chrome.ts";
-import { core, type Demo } from "../../../client/scripts/bench-fixtures.ts";
+import {
+  core,
+  type Demo,
+  topicsPeople,
+} from "../../../client/scripts/bench-fixtures.ts";
 import {
   compile,
   install,
@@ -88,7 +92,7 @@ describe("large-relations", () => {
       build,
       app,
       name === "chat" ? conversation() : [],
-      2,
+      name === "topics" ? topicsPeople : 2,
       name === "chat"
         ? await compile(
           join(temp, "home-plan-" + size),

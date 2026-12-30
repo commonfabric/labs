@@ -1260,6 +1260,18 @@ impl Harness {
             })
     }
 
+    /// Only opened providers can speak for a person. An optional provider
+    /// left out at opening contributes no identity to a typed command.
+    pub fn delegation_issuers(&self, session: &SessionId) -> Result<Vec<String>, Failure> {
+        let live = self.live(session)?;
+        let issuers: BTreeSet<_> = live
+            .providers
+            .iter()
+            .filter_map(|opened| opened.provider.delegation_issuer())
+            .collect();
+        Ok(issuers.into_iter().map(str::to_owned).collect())
+    }
+
     /// The run in flight of a session this process holds, or `None`.
     pub fn view(&self, session: &SessionId) -> Option<RunView> {
         let live = self.live(session).ok()?;
@@ -1370,7 +1382,7 @@ impl Harness {
                 Some(prior) => labels::join(&prior, &label),
                 None => label.clone(),
             });
-            // A slot binding must come from a configured surface, cover the
+            // A slot binding must match a held capture, cover the
             // bytes of this part, and name a capture unused by other turns.
             let evidence = part
                 .evidence
@@ -1983,7 +1995,6 @@ fn differing(current: &SnapshotProfile, snapshot: &SnapshotProfile) -> Option<&'
         ("enforcement", current.enforcement == snapshot.enforcement),
         (
             "prompt_confidentiality",
-            // SPEC-PENDING https://github.com/commonfabric/specs/pull/132
             labels::same_prompt(
                 &current.prompt_confidentiality,
                 &snapshot.prompt_confidentiality,

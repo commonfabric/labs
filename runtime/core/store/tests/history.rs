@@ -602,7 +602,7 @@ fn a_branch_takes_the_first_row_of_a_person() {
     let written = writes(vec![first.clone()], &[]);
     branch.record(&mut store, event(1), written).unwrap();
     assert!(branch.events()[0].outcome.applied());
-    let public = Clearance::new(&make_principal(10, &[]), &[], Default::default());
+    let public = Clearance::new(&make_principal(10, &[]), &[], Default::default(), None);
     let read = branch.get(&store, WRITER, &public, R, &first.id).unwrap();
     assert_eq!(read, Some(&first));
 }
@@ -684,7 +684,7 @@ fn a_value_for_the_current_person_keeps_the_label_that_it_has() {
     // The label of the value withholds it from everybody else.
     let read = |person: &str, id: u8| {
         let user = Atom::User(person.into());
-        let clearance = Clearance::new(&make_principal(10, &[user]), &[], Default::default());
+        let clearance = Clearance::new(&make_principal(10, &[user]), &[], Default::default(), None);
         branch.get(&store, OWNER, &clearance, R, &[id; 32])
     };
     for person in ["writer", "other"] {
@@ -723,7 +723,7 @@ fn a_branch_reads_a_row_with_a_value_declared_for_somebody_else() {
     let clearance = |names: &[&str]| {
         let users = names.iter().map(|&name| Atom::User(name.into()));
         let users = users.collect::<Vec<_>>();
-        Clearance::new(&make_principal(10, &users), &[], Default::default())
+        Clearance::new(&make_principal(10, &users), &[], Default::default(), None)
     };
     let other = clearance(&["other"]);
     let read = branch.get(&store, OWNER, &other, R, &[1; 32]).unwrap();
@@ -842,6 +842,65 @@ fn undo_row_lifetimes() {
     for (id, n) in [(1, 1), (2, 20), (4, 40)] {
         assert_eq!(get(&s, id).unwrap().fields, row(id, n).fields);
     }
+}
+
+/// A table without rows takes another type for a field. The rows that it lost
+/// have the old one, so neither an undo nor a recovery brings them back.
+#[test]
+fn a_deleted_row_does_not_return_to_a_field_with_another_type() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut s = setup(&dir.path().join("test"));
+    let mut written = row(1, 1);
+    written.fields.insert(2, Value::Int(2));
+    submit(&mut s, 1, writes(vec![written], &[]));
+    submit(&mut s, 2, writes(vec![], &[1]));
+    let mut p = plan();
+    let fields = &mut p.relations.get_mut(&R.relation).unwrap().fields;
+    fields.get_mut(&FieldId(2)).unwrap().ty.ty = TypeId(1);
+    let mut row_type = BTreeMap::new();
+    row_type.extend(fields.iter().map(|(&id, field)| (id, field.ty.clone())));
+    p.types[2] = TypeDef::Row { fields: row_type };
+    s.install_plan(&p).unwrap();
+    for restored in [
+        undo(&mut s, 2, input(3)).map(|_| ()),
+        recover(&mut s, 1, input(4)).map(|_| ()),
+    ] {
+        assert!(
+            matches!(&restored, Err(Error::LayoutChanged(at)) if *at == location(1, None)),
+            "{restored:?}"
+        );
+    }
+    assert!(get(&s, 1).is_none());
+}
+
+/// The store keeps the default of an added column for the rows from before. It
+/// does not apply to a field that has another type now.
+#[test]
+fn a_recovery_ignores_the_default_of_a_field_with_another_type() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut s = setup(&dir.path().join("test"));
+    submit(&mut s, 1, writes(vec![row(1, 1)], &[]));
+    submit(&mut s, 2, writes(vec![], &[1]));
+    let mut p = plan();
+    p.constants.push(plan::Constant::Value {
+        ty: TypeId(0),
+        value: plan::Literal::Int { value: 42 },
+    });
+    for (ty, default) in [(TypeId(0), Some(plan::ConstantId(0))), (TypeId(1), None)] {
+        let fields = &mut p.relations.get_mut(&R.relation).unwrap().fields;
+        let mut added = fields[&FieldId(2)].clone();
+        added.ty.ty = ty;
+        added.ty.optional = false;
+        added.default = default;
+        fields.insert(FieldId(4), added);
+        s.install_plan(&p).unwrap();
+    }
+    recover(&mut s, 2, input(3)).unwrap();
+    let restored = undo(&mut s, 2, input(4));
+    assert!(
+        matches!(&restored, Err(Error::LayoutChanged(at)) if *at == location(1, None)),
+        "{restored:?}"
+    );
 }
 
 fn sender(mut overlay: EventOverlay, limits: SenderLimits) -> EventOverlay {
@@ -1382,7 +1441,7 @@ fn a_branch_names_a_failed_floor_only_to_a_reader() {
     let proposed = declaration(&["member"], Some("author"));
     b.tighten(&mut s, OWNER, P, proposed).unwrap();
     let read = |people: &[Atom]| {
-        let clearance = Clearance::new(&make_principal(10, people), &[], Default::default());
+        let clearance = Clearance::new(&make_principal(10, people), &[], Default::default(), None);
         b.get(&s, WRITER, &clearance, R, &[1; 32]).map(|_| ())
     };
     assert!(matches!(read(&[]), Err(Error::Unauthorized(WRITER))));
@@ -1404,7 +1463,7 @@ fn branch_snapshot_and_live_authority() {
     let mut b = Branch::fork(&mut s, WRITER, 7, 1).unwrap();
     let stale = Branch::open(&s, WRITER, 7).unwrap();
     submit(&mut s, 2, writes(vec![row(1, 100)], &[]));
-    let public = Clearance::new(&make_principal(10, &[]), &[], Default::default());
+    let public = Clearance::new(&make_principal(10, &[]), &[], Default::default(), None);
     assert_eq!(
         b.get(&s, WRITER, &public, R, &[1; 32])
             .unwrap()
@@ -1466,6 +1525,7 @@ fn branch_snapshot_and_live_authority() {
         &make_principal(10, &[Atom::User("member".into())]),
         &[],
         Default::default(),
+        None,
     );
     assert_eq!(b.base_batch(), 1);
     assert_eq!(
@@ -1769,6 +1829,7 @@ fn bind_effect(s: &mut Store) {
             false,
             &outbox::Binding {
                 idempotent: true,
+                response_role: None,
                 response_label: Default::default(),
                 instance: [1; 32],
                 handler: 1,
@@ -1863,6 +1924,8 @@ fn a_request_is_ready_from_its_binding_until_its_answer_is_settled() {
         ..
     } = effect();
     let ready = [(key, sink.try_into().unwrap())];
+    let pinned = binding::ParkedRead::open(queue.store().path()).unwrap();
+    assert!(queue.fenced().unwrap().is_empty());
     assert_eq!(queue.ready_sinks().unwrap(), ready);
     let answer = Egress {
         response: OutboxResponse::Ok(vec![22]),
@@ -1882,6 +1945,10 @@ fn a_request_is_ready_from_its_binding_until_its_answer_is_settled() {
     queue.settle(&request, answer.response).unwrap();
     assert!(queue.ready().unwrap().is_empty());
 
+    let original = Outbox::at(&pinned.snapshot(), key).unwrap().unwrap();
+    assert_eq!((original.request_id, original.sink_id), ready[0]);
+    assert_eq!(original.attempt, 0);
+    assert_eq!(request.attempt, 1);
     let ingress = queue.response(key).unwrap().unwrap().ingress;
     let stored = queue.response_for_ingress(ingress).unwrap().unwrap();
     assert_eq!(stored.request_id, key);
@@ -2292,7 +2359,7 @@ fn embedded_branch_steps_recover_without_a_source_blob() {
             .unwrap();
         let restored = Branch::open(&dest, WRITER, 7).unwrap();
         assert_eq!(restored.events(), branch.events());
-        let public = Clearance::new(&make_principal(10, &[]), &[], Default::default());
+        let public = Clearance::new(&make_principal(10, &[]), &[], Default::default(), None);
         let recovered = restored
             .get(&dest, WRITER, &public, R, &local.id)
             .unwrap()
@@ -2318,7 +2385,7 @@ fn branch_member_absence_respects_a_separate_membership_ceiling() {
         .set_member(Subject::Principal(OWNER), Some(Role::Owner))
         .unwrap();
     let mut branch = Branch::fork(&mut store, OWNER, 9, 0).unwrap();
-    let public = Clearance::new(&make_principal(10, &[]), &[], Default::default());
+    let public = Clearance::new(&make_principal(10, &[]), &[], Default::default(), None);
     assert!(
         branch
             .member_source(&store, OWNER, &public, R, &[7; 32])
@@ -2718,7 +2785,7 @@ fn the_text_of_an_error_names_places_by_number_only() {
         floor: 45,
         head: 46,
     };
-    let errors: [(Error, &[u32]); 19] = [
+    let errors: [(Error, &[u32]); 20] = [
         (binding::Error::WalBudgetExceeded.into(), &[]),
         (KernelFault::LabelIdsExhausted.into(), &[]),
         (Error::Unauthorized(PERSON), &[]),
@@ -2730,6 +2797,7 @@ fn the_text_of_an_error_names_places_by_number_only() {
         (Error::Undecoded(row.relation.lineage), &[]),
         (Error::WriteDenied(row), &[41]),
         (Error::WriteDenied(field), &[41, 42]),
+        (Error::LayoutChanged(row), &[41]),
         (Error::Undeclared(field), &[41, 42]),
         (Error::Floors(failures(row)), &[41]),
         (Error::Floors(vec![]), &[]),

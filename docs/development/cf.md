@@ -244,9 +244,10 @@ that. Use a service of the kind `post` for such a webhook, or keep the whole
 address in a field of the pattern and send to that field, as in `url: s.hook`.
 The lock then shows only the field's name.
 
-No server can run an agent for a pattern yet. A call of `agent` fails at once
-with the error `unsupported`, and no entry changes that. The name `harness` is
-reserved for these calls.
+The built-in service `harness` needs no entry. An `agent` call puts a request
+in the outbox of the space that asked. The person's harness claims the request
+there and sends progress and an answer. If no harness answers within a day,
+the page shows why the request ended. See [Agent requests](#agent-requests).
 
 If a handler names a missing service, the server logs the reason without the
 name. A page reads `MissingService` for a missing entry. For a configured
@@ -661,6 +662,32 @@ which principal reads it.
   did not reach and to learn how the others ended. The wake itself grants
   no upgrade authority. Each space uses its own follow.
 
+### When a release changes a created pattern
+
+A handler can create instances of another pattern in the same source, for
+example the cards of a board. A release installs the new board. It does not move
+the cards that the board has already created. If the release added a field to the
+card's pattern or changed the type of one, the board can create no other card in
+that space. The event is refused with `unsupported`. Existing cards keep their
+version and their data.
+
+An owner repairs this with a save. A followed lineage refuses a save, so stop
+following first with `unfollow`. `cf source` prints the lock, the revision and
+the released modules if the release offers its source and the follow has
+`--keep-source`. Save one of these with that lock, `--update-lock` and
+`--revision`:
+
+- The released source as it is, if the existing cards can take it, for example
+  because the new field has a default. The save moves them.
+- The modules from before the release, if the cards cannot take it, for example
+  because a field has another type. `cf source` serves only the present bundle,
+  so take them from the publisher or from version control.
+- The released source with another name for the card's pattern. Retire the old
+  names with `--retire`. Existing cards keep their version, and the board creates
+  new ones from the renamed pattern.
+
+The space takes no later release until an owner follows again.
+
 ## Share through the pattern index
 
 The pattern index lists patterns people share anonymously, under a
@@ -897,28 +924,31 @@ can be sent back unchanged. The Rust client returns such text as
 
 ## Agent requests
 
-A pattern can ask the caller's agent harness for a run. Each such request is a
-row in the queue of the space where it was made, and the caller's home lists it
-with the queue's address. These commands show only the caller's own requests.
-No server has such a queue yet, so a call of `agent` fails and the list stays
-empty.
+A pattern can ask your harness for a run. The space that asked holds the
+prompt, progress and result in its outbox. The request waits up to a day for
+your harness. A failed run records its reason.
 
-- `cf agent ls` prints every request the home lists as `id`, `queue` and
-  `status`. The status is `pending`, `claimed`, `completed` or `canceled`.
+- `cf agent ls` lists your requests in the spaces of this server that your
+  session covers. Each has an `id`, a `queue` (the address of the space
+  instance) and a `status` of `pending`, `claimed`, `completed` or `canceled`.
+  An expired request counts as canceled. A label can hide the status.
 - `cf agent show ID` adds the prompt, claimant, lease, progress and result.
-- `cf agent cancel ID` stops a pending or claimed request for good. A worker
-  that runs it stops when it reads the change. The pattern that asked receives
-  a `canceled` error. A request that has already ended is rejected (exit 24).
-- `cf agent remove ID` deletes a completed or canceled request with its prompt,
-  progress and result. Cancel an active request first.
+- `cf agent cancel ID` stops a waiting or running request. A worker stops
+  when it reads the change. Of a cancellation and an answer, the first to
+  commit stands. An ended request refuses cancellation (exit 26).
+- `cf agent remove ID` deletes the prompt, progress and result once the pattern
+  has received its answer. Cancel an active request first.
 
-Pass `--queue INSTANCE` to any of them to use a queue directly, for example when
-there is no home. `cancel` and `remove` print the receipt of the call with a
-`request` object that gives the status afterwards, `removed` once the row is
-gone. An ID the caller has no request for returns `not-found` (exit 11). Only the
-requester can cancel or remove: another member and an owner of the space are
-refused. The person's own devices can use these commands. A session with an
-acts-for delegation cannot use any of them (exit 2).
+Pass `--queue SPACE` to any of them to use a single space, for example when
+your session does not cover your home. Both `cancel` and `remove` print the
+receipt with a `request` object that gives the status afterwards, `removed`
+once the row is gone. An unknown request returns `not-found` (exit 11).
+
+A session acting for you has your requests within the spaces and read bound
+of its delegation. It can cancel or remove one if the delegation names
+`cancel-request` or `remove-request` respectively. The server gives the same
+refusal for a missing verb as for a missing request. Another member, even an
+owner of the space, has only their own requests.
 
 ## Complete commands in a shell
 
@@ -1141,23 +1171,22 @@ treat it as an active delegation.
 
 `identity retire --confirm DID`, also written `id retire`, deletes the
 spaces the home space lists that the principal owns and nobody else can
-read, then the home space, with nobody present. `DID` must be the
+read, then the home space. `DID` must be the
 principal's DID, which guards against retiring the wrong identity by
 mistake. The command refuses `--scope` and `--delegation`: it runs only on
-a session of the principal's own key. Use it only where the person agreed
-to this deletion in advance, such as on a host made for them that is being
-removed.
+a session of the principal's own key. The terminal asks you to type `yes` for
+each deletion, including that of the home space. Without a terminal the
+command cannot confirm a deletion.
 
 The command reads the home space's `spaces` and `profiles` lists, and the
-principal's role in each space they name. It sends `delete` with no
-evidence of a gesture for each space the principal owns. The server
-admits that only for a space in which no other subject has an entry of
-any role, which has no publication, and to which no invitation is active
-(SPACE-26). In the home space a `sender` entry does not count, since a
+principal's role in each space they name. For each space the principal
+owns, the signed `delete` includes `onlyIfUnshared`. At commit the server
+checks that no other subject has an entry of any role, that the space has
+no publication, and that no invitation is active (SPACE-18). In the home space a `sender` entry does not count, since a
 sender there only delivers to the person. The command keeps every other listed space: one shared with
 another person, a public profile, a space with a publication, one the
 principal does not own, and one on another server. It does not touch a
-space the home space does not list. It needs no terminal.
+space the home space does not list.
 
 The reply lists the deleted addresses, the home space last, names each
 kept space with its reason, `read-by-others`, `not-owner` or `elsewhere`,

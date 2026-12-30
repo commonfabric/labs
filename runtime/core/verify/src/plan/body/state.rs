@@ -977,7 +977,7 @@ impl InstructionCheck<'_, '_, '_> {
                         let relation = self.schema().first_rows(fields, remote, row)?;
                         require(filled.insert(relation), InvalidBinding)?;
                     } else {
-                        self.schema().import_type(ty, remote, expected.ty)?;
+                        self.schema().export_type(ty, remote, expected.ty)?;
                     }
                 }
             }

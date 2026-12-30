@@ -1177,7 +1177,7 @@ impl Schema<'_> {
                 )?;
                 for (&id, binding) in bindings {
                     let expected = remote.inputs.get(&id).ok_or(UnknownInput(id))?;
-                    self.import_type(self.binding(binding, row, bound)?, remote, expected.ty)?;
+                    self.export_type(self.binding(binding, row, bound)?, remote, expected.ty)?;
                 }
             }
         }
@@ -1376,6 +1376,7 @@ impl Schema<'_> {
                     && bound("author")
                     && (attr("requiredTextIntegrity").is_none() || bound("requiredTextIntegrity"))
             }
+            b"cf-author" => bound("value") && children.is_empty(),
             b"cf-cfc-render-boundary" => {
                 self.public_children(template, children)?;
                 matches!(attr("maxConfidentiality").and_then(constant), Some(Constant::Value{value:Literal::Array{elements},..}) if elements.is_empty())
@@ -1408,6 +1409,7 @@ impl Schema<'_> {
                             | b"allowLiteralText"
                             | b"requiredTextIntegrity",
                     )
+                    | (b"cf-author", b"value")
             );
             require(allowed, InvalidTemplate)?;
         }
@@ -1855,7 +1857,10 @@ impl Schema<'_> {
                     InvalidTemplate,
                 )?;
                 // No client draws this element. Stored plans can hold it.
-                self.list_attribute(tag.index_key() != b"cf-link-preview");
+                self.list_attribute(!matches!(
+                    tag.index_key(),
+                    b"cf-link-preview" | b"cf-cfc-authorship"
+                ));
                 if tag.index_key() == b"cf-file" {
                     // Progress and object locations belong exclusively to the browser host.
                     for (name, attribute) in attributes {
@@ -1945,6 +1950,7 @@ impl Schema<'_> {
                 let editor = self.editor(node);
                 let cfc = [
                     b"cf-cfc-label".as_slice(),
+                    b"cf-author",
                     b"cf-cfc-authorship",
                     b"cf-cfc-render-boundary",
                     b"cf-custody-answer",
@@ -1998,6 +2004,12 @@ impl Schema<'_> {
                         Attribute::Hole { hole } | Attribute::Named { hole, .. } => {
                             let id = *hole;
                             let hole = template.holes.get(&id).ok_or(UnknownHole(id))?;
+                            // A hole has one value at every destination. A byline
+                            // replaces its value with the author, so it cannot
+                            // also supply a control that shows the value itself.
+                            if tag.index_key() == b"cf-author" && name.index_key() == b"value" {
+                                require(!scene.shown.contains(&id), InvalidTemplate)?;
+                            }
                             if let Attribute::Named { shape, .. } = attribute {
                                 require(
                                     !native
@@ -2651,9 +2663,22 @@ impl Schema<'_> {
             EventArgument::Constant { value } => self.value_constant(*value)?,
             EventArgument::GuestRow { .. } => return Err(InvalidEventBinding),
             EventArgument::Handle { name } => {
+                let reference = match self.ty(expected.ty)? {
+                    TypeDef::Reference { .. } => true,
+                    // A handler can take a dropped row in the event's `detail`.
+                    TypeDef::Record { fields } if fields.len() == 1 => {
+                        let field = fields.values().next().expect("one field");
+                        matches!(
+                            self.ty(field.ty)?,
+                            TypeDef::Reference {
+                                kind: RefKind::RowRef { .. }
+                            }
+                        )
+                    }
+                    _ => false,
+                };
                 require(
-                    !name.index_key().is_empty()
-                        && matches!(self.ty(expected.ty)?, TypeDef::Reference { .. }),
+                    !name.index_key().is_empty() && reference,
                     InvalidReferenceOrigin,
                 )?;
                 expected.ty
@@ -3102,7 +3127,7 @@ fn allowed_tag(tag: &Text, native: bool) -> bool {
         track u ul var video wbr
     ";
     const COMPONENTS: &str = "
-        cf-access cf-avatar cf-badge cf-button cf-card cf-cell-link cf-cfc-authorship cf-cfc-label
+        cf-access cf-author cf-avatar cf-badge cf-button cf-card cf-cell-link cf-cfc-authorship cf-cfc-label
         cf-cfc-render-boundary cf-checkbox cf-chip cf-code-editor cf-collapsible cf-copy-button
         cf-custody-answer cf-drag-source cf-drop-zone cf-empty-state cf-fab cf-file cf-heading
         cf-hstack cf-image-input cf-input cf-keybind cf-link-preview cf-list-item
@@ -3333,10 +3358,6 @@ fn listed_attribute(tag: &Text, name: &Text, sink: Option<&SinkClass>, native: b
     // an address.
     if key == b"src" {
         return sink == Some(&SinkClass::BlobSource);
-    }
-    // The address of a face, which nothing draws.
-    if tag.index_key() == b"cf-cfc-authorship" && key == b"avatar" {
-        return false;
     }
     if common_attribute(&key) || matches!(sink, Some(SinkClass::ComponentProperty { .. })) {
         return true;

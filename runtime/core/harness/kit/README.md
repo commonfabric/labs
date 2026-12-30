@@ -249,8 +249,11 @@ turn an expectation off.
   `text` or an `image`, an optional `label`, and optional `evidence`. An image
   is `{ "media_type": "image/png", "file": "loaf.png" }`, where `file` is a path
   of the sandbox fixture (AGENT-50). `{ "kit": { "subject": "..." } }` asks the
-  kit to bind the part as the surface the session's configuration names. Each
-  bound part is a capture of its own (AGENT-50). Two parts that state the same
+  kit to present that subject on the kit's own surface. No setting names the
+  surface. The harness records the session's sole delegation issuer as the
+  subject, or `local` when there is no issuer. With several distinct issuers the
+  harness removes the command evidence and the text supplies context. Each bound
+  part is a capture of its own (AGENT-50). Two parts that state the same
   `capture` name in their evidence present one capture, which is how a scenario
   states a capture that is presented a second time, and `"no_capture": true`
   binds the part with evidence that names no capture. A part that states the
@@ -331,9 +334,8 @@ each run. Every other header is compared with its name as it was received.
 `src/binary.rs` is the driver of the harness's own binary. It writes a home
 under the run's private directory, starts `cf-harness serve --stdio` over it,
 and speaks the control protocol. The configuration names the scripted gateway
-and its format under the profile's gateway name, and the kit as the surface
-`kit` of the subject `did:key:z6MkKitOwner`. The kit started the process, so it
-may give that subject's commands (RUN-26, HTEST-10), and it makes no key.
+and its format under the profile's gateway name. The kit started the process, so
+it may report captures on standard input (RUN-26, HTEST-10). It makes no key.
 
 The driver opens the session from the profile itself, sends every named profile
 with it, and gives the opening an idempotency key, by which a process that is

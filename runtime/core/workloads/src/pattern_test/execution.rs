@@ -960,7 +960,7 @@ impl Runner<'_> {
             }
             evaluator.query_bindings = Some(&inputs);
             let output =
-                evaluator.read_view(id, &args, None, &mut self.labels, FUEL, &mut counters);
+                evaluator.read_view(id, &args, None, &mut self.labels, QUERY_FUEL, &mut counters);
             let mut output = if let Some(window) = window {
                 let output = output.and_then(|rows| {
                     evaluator.template_window(
@@ -969,7 +969,7 @@ impl Runner<'_> {
                         &args,
                         &rows,
                         &mut self.labels,
-                        FUEL,
+                        QUERY_FUEL,
                         &mut counters,
                     )
                 });
@@ -1756,7 +1756,7 @@ impl Runner<'_> {
         } else {
             eval.origin = EventOrigin::Session;
             eval.from_view = from_view;
-            FUEL
+            HANDLER_BASE_FUEL
         };
         let mut args = vec![arg];
         for &input in definition.state.values() {
@@ -1782,6 +1782,10 @@ impl Runner<'_> {
             &snap.display,
         ) {
             Ok((run, d)) => {
+                if client::tab_lists::leaves_row(&plan, &run) {
+                    self.store.0.admission_mut().release(&admission);
+                    return Ok(refused(ReasonClass::Invalid));
+                }
                 if let Some(firing) = firing {
                     let result = commonfabric_core_exec::firing::returned(
                         &plan,
@@ -1812,16 +1816,16 @@ impl Runner<'_> {
                 (vec![], d)
             }
         };
-        for entry in &changes {
-            if let Some(scope) = space::write_scope(&plan, &entry.change)
-                && let Some(required) = space::needed_role(scope, declared)
-                && role < required
-            {
-                self.store.0.admission_mut().release(&admission);
-                return Ok(refused(missing(required)));
-            }
+        let required = changes
+            .iter()
+            .filter_map(|entry| space::write_scope(&plan, &entry.change))
+            .filter_map(|scope| space::needed_role(scope, declared))
+            .fold(declared.unwrap_or(space::Role::Reader), space::Role::max);
+        if role < required {
+            self.store.0.admission_mut().release(&admission);
+            return Ok(refused(missing(required)));
         }
-        if !can_request {
+        if firing.is_some() && !can_request {
             if firing.is_some_and(|f| {
                 changes
                     .iter()
@@ -1922,10 +1926,19 @@ impl Runner<'_> {
                         }
                     };
                     let label = self.labels.join_ids(&label, &staged.label).map_err(debug)?;
-                    sends.push((*id, bytes, label));
+                    sends.push((*id, bytes, label, None));
                     continue;
                 }
                 Change::Enqueue(id, payload) => {
+                    let origin = if firing.is_some() {
+                        required.max(space::Role::Writer)
+                    } else {
+                        required
+                    };
+                    let needed = origin.max(space::response_role(&plan, plan.effects[id].receiver));
+                    if role < needed {
+                        continue;
+                    }
                     let req = commonfabric_core_exec::outbox::native::Request::encode(
                         payload,
                         &mut self.labels,
@@ -1936,7 +1949,7 @@ impl Runner<'_> {
                         .labels
                         .join_ids(&req.label, &staged.label)
                         .map_err(debug)?;
-                    sends.push((*id, req.bytes, label));
+                    sends.push((*id, req.bytes, label, Some(needed)));
                     continue;
                 }
                 _ => return Err("unsupported non-row handler effect".into()),
@@ -1971,7 +1984,7 @@ impl Runner<'_> {
                 .map_err(debug)
         };
         let mut requests = vec![];
-        for (id, bytes, label) in sends {
+        for (id, bytes, label, response_role) in sends {
             let effect = &plan.effects[&id];
             let sink_id = content_hash(text(&effect.sink).as_bytes());
             requests.push(commonfabric_core_exec::outbox::OutboxRequest {
@@ -1983,6 +1996,7 @@ impl Runner<'_> {
                 replay_key: Vec::new(),
                 request_label: class(&label)?,
                 expires_at_ms: i64::MAX,
+                response_role,
                 response_target: EventTarget {
                     instance: instance.id,
                     handler: effect.receiver.0,
@@ -2155,7 +2169,11 @@ impl Runner<'_> {
             );
             records.push((
                 relation,
-                marker.row(self.store.indexes(relation).map_err(debug)?),
+                marker.row(
+                    &plan,
+                    firing.rule,
+                    self.store.indexes(relation).map_err(debug)?,
+                ),
             ));
         }
         let owners = deletes.iter().map(|(_, id)| *id).collect();
@@ -2468,7 +2486,7 @@ export const add = test("create a row", t => {
         &Map::new(),
         &Map::new(),
     )
-    .trace_handler(handler, vec![event], 1, labels, FUEL)
+    .trace_handler(handler, vec![event], 1, labels, HANDLER_BASE_FUEL)
     .unwrap();
     let expected = reference::interpret_handler(
         decl.plan.executable(),
@@ -2485,7 +2503,7 @@ export const add = test("create a row", t => {
             ingress: 1,
         },
         labels,
-        FUEL,
+        HANDLER_BASE_FUEL,
     )
     .unwrap();
     assert_eq!(actual.result.unwrap().label, expected.result.unwrap().label);
@@ -2700,7 +2718,7 @@ export const add = test("create a card", t => {
         &Map::new(),
         &Map::new(),
     )
-    .trace_handler(handler, events, 1, labels, FUEL)
+    .trace_handler(handler, events, 1, labels, HANDLER_BASE_FUEL)
     .unwrap();
     // The library operations that the loops call.
     let library = Map::from(
@@ -2735,7 +2753,7 @@ export const add = test("create a card", t => {
             ingress: 1,
         },
         labels,
-        FUEL,
+        HANDLER_BASE_FUEL,
     )
     .unwrap();
     assert_eq!(actual.result.unwrap().label, expected.result.unwrap().label);

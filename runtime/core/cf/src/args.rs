@@ -186,7 +186,7 @@ pub enum Delegation {
 pub struct AgentRequest {
     /// Request ID, as `cf agent ls` prints it
     pub id: String,
-    /// The queue's instance address, for a request the home does not list
+    /// The address of the space that made the request
     #[arg(long, value_hint = clap::ValueHint::Url)]
     pub queue: Option<String>,
 }
@@ -195,7 +195,7 @@ pub struct AgentRequest {
 pub enum Agent {
     /// List your agent requests
     Ls {
-        /// List your requests in this queue instance instead of the home's
+        /// List only your requests in this space
         #[arg(long, value_hint = clap::ValueHint::Url)]
         queue: Option<String>,
     },
@@ -253,7 +253,7 @@ pub struct Follow {
 #[derive(Subcommand)]
 pub enum Identity {
     /// Delete each space the home lists that nobody else can read, then the
-    /// home, with consent given in advance and nobody present
+    /// home, confirming each deletion at the terminal
     Retire {
         /// The signing key's DID, to confirm which identity is retired
         #[arg(long)]

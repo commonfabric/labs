@@ -4,14 +4,15 @@
 use super::{
     Peer, SpaceId,
     create::{CreationPolicy, Live, Shared, SpaceSlot},
+    routing::Publication,
 };
 use crate::session::DeliveryOrigin;
 use crate::{
     HostResult,
-    exec_core::{ExecSpaceCore, RetrySubscriptions, Worlds, embedded, install},
+    exec_core::{ExecSpaceCore, RetrySubscriptions, Worlds, answers::Kept, embedded, install},
     http::PlanAssets,
     plans::verified::SpacePlans,
-    protocol::{ClientMessage, ServerMessage, with_generation},
+    protocol::{ClientMessage, EventOutcome, Outcome, ServerMessage, call, with_generation},
     queue::{EventBatch, FrameDelivery, Limits, Paused, Queue, Running, SpaceConfig},
     session::{Outbound, Session},
 };
@@ -401,6 +402,21 @@ impl Drop for Engine {
 }
 
 impl Engine {
+    pub(super) fn mounted_controllers(
+        &self,
+        peer: &Peer,
+        instance: SpaceId,
+        hash: commonfabric_core_ir::plan::PlanHash,
+        plan: &ExecutablePlan,
+    ) -> commonfabric_core_ir::plan::PlanKeys<commonfabric_core_ir::plan::ViewId> {
+        let Some(client) = self.clients.get(&peer.id) else {
+            return Default::default();
+        };
+        self.core
+            .borrow()
+            .mounted_controllers(client.session.acting.id, instance, hash, plan)
+    }
+
     pub(super) fn mounted_controls(
         &self,
         peer: &Peer,
@@ -423,7 +439,7 @@ impl Engine {
         batch: u64,
         edits: Option<&super::application::Controls>,
         call: Option<u64>,
-        returned: Option<commonfabric_core_exec::client::SessionResult>,
+        returned: Option<Kept>,
         columns_changed: bool,
     ) {
         if let Some(client) = self.clients.get(&peer.id) {
@@ -767,12 +783,9 @@ impl Live {
         for (space, head) in reads.observed {
             self.record_head(space, &head);
         }
-        self.application.remote.get_mut().absorb(reads.remote);
-        self.application
-            .remote_dependencies
-            .get_mut()
-            .extend(&reads.busy);
-        self.application.busy_sources.get_mut().extend(reads.busy);
+        self.notes.remote.get_mut().absorb(reads.remote);
+        self.notes.remote_dependencies.get_mut().extend(&reads.busy);
+        self.notes.busy_sources.get_mut().extend(reads.busy);
     }
 }
 
@@ -1069,15 +1082,15 @@ impl crate::exec_core::DirectoryLinks for Destinations {
         };
         // Both the primary projection and inherited owners can consult
         // another space. Return their exact observations to the reader.
-        let worker = &remote.application;
-        let previous = worker.observed.take();
+        let notes = &remote.notes;
+        let previous = notes.observed.take();
         let mut attempt = super::application::Attempt::default();
-        attempt.swap(worker);
-        let reserved = worker.sources.replace(std::mem::take(&mut reads.reserved));
-        let path = worker.held.replace(vec![self.space]);
-        let cuts = worker.cuts.take();
+        attempt.swap(notes);
+        let reserved = notes.sources.replace(std::mem::take(&mut reads.reserved));
+        let path = notes.held.replace(vec![self.space]);
+        let cuts = notes.cuts.take();
         let touched = std::mem::take(&mut reads.remote.touched);
-        worker.remote.replace(std::mem::take(&mut reads.remote));
+        notes.remote.replace(std::mem::take(&mut reads.remote));
         let result = remote.project_external_handle(
             &peer,
             reader,
@@ -1092,14 +1105,14 @@ impl crate::exec_core::DirectoryLinks for Destinations {
         // field in an otherwise successful projection. Both loads of the
         // refresh must then run again for the departed recipient.
         self.record_departure(&peer);
-        reads.reserved.extend(worker.sources.replace(reserved));
-        worker.held.replace(path);
-        worker.cuts.replace(cuts);
-        reads.remote = worker.remote.take();
+        reads.reserved.extend(notes.sources.replace(reserved));
+        notes.held.replace(path);
+        notes.cuts.replace(cuts);
+        reads.remote = notes.remote.take();
         let images = std::mem::replace(&mut reads.remote.touched, touched);
         reads.remote.touched.extend(&images);
-        let observed = worker.observed.replace(previous);
-        attempt.swap(worker);
+        let observed = notes.observed.replace(previous);
+        attempt.swap(notes);
         if held {
             reads.reserved.insert(target.space, turn);
         }
@@ -1207,9 +1220,7 @@ pub(super) fn invocation(
     };
     // Only system verbs bind the worker or delegate to its signing key.
     // A browser must pass the same checks as a directory client.
-    if live.application.effects.harness_target(instance).is_some()
-        || live.application.supplied.contains(installed.hash)
-    {
+    if live.application.supplied.contains(installed.hash) {
         return Some(export);
     }
     // Directory subscriptions retain their checked controls for both
@@ -1525,7 +1536,7 @@ impl Connecting<'_> {
                     reads: engine.link_reads.clone(),
                     peer: Arc::downgrade(peer),
                     space: self.space,
-                    directory: self.application.directory.clone(),
+                    directory: self.application.directory.downgrade(),
                 }),
             );
             slot.insert(Client {
@@ -1588,6 +1599,7 @@ impl Live {
             .ok_or("Directory stopped")?;
         self.attach_head(&directory)?;
         self.application.clear_page();
+        self.application.call_reads.clear();
         self.application.leases.clear();
         self.engine = None;
         // A role or installation change may leave unaffected windows open.
@@ -1696,7 +1708,18 @@ impl Live {
         let target = target.map(<[u8; 32]>::try_from).transpose()?;
         let writing =
             matches!(&message, ClientMessage::Event(m) if !crate::exec_core::is_refresh(m));
+        let scan = match (&message, target) {
+            (ClientMessage::Event(event), Some(instance))
+                if event.handler == commonfabric_core_abi::collaborative::EDIT =>
+            {
+                self.edit_scan(peer, instance)?
+            }
+            _ => None,
+        };
         self.retire_replaced_root(root)?;
+        // The edit's frame precedes any changes its rules publish to the
+        // same page. Hold both until the scan completes (CLIENT-16).
+        let stage = scan.map(|_| super::routing::StageGuard::begin(id, peer, &self));
         let (store, resume) = self.core.pause_rows()?;
         let opening = self.engine.is_none();
         let event = matches!(message, ClientMessage::Event(_));
@@ -1707,8 +1730,9 @@ impl Live {
             generation: self.generation,
             journal_gap_gen: self.journal_gap_gen,
         };
-        let (store, connected) = connecting.connect(peer, store, root, event, writing)?;
+        let (mut store, connected) = connecting.connect(peer, store, root, event, writing)?;
         if !connected {
+            drop(stage);
             peer.refuse(&crate::http::socket::Request::View(
                 message,
                 Default::default(),
@@ -1753,7 +1777,17 @@ impl Live {
         } else {
             crate::queue::ViewMode::Live
         };
-        queue.request_with_mode(session.clone(), message, size, mode)?;
+        queue.request_with_mode(
+            session.clone(),
+            message,
+            size,
+            mode,
+            scan.map(|handler| crate::queue::RuleScan {
+                handler,
+                paused,
+                store: &mut store,
+            }),
+        )?;
         if writing {
             let directory = self
                 .application
@@ -1840,7 +1874,7 @@ impl Live {
                 let directory = self.application.directory.upgrade();
                 *repeats = directory.is_some_and(|directory| directory.returns(space));
                 self.finish_links();
-                self.application.forget_reads();
+                self.notes.forget_reads();
             }
             self.release_frames(
                 replies.into_iter().map(|reply| (peer.as_ref(), reply)),
@@ -1854,12 +1888,17 @@ impl Live {
                     None,
                 ),
             )?;
+            if let Some(stage) = stage {
+                self = self.drain_issues(Some(peer), policy)?.0;
+                stage.flush();
+            }
         }
         Ok(self)
     }
 
     pub(super) fn bindings_changed(mut self, policy: &CreationPolicy) -> HostResult<Self> {
         self.application.clear_page();
+        self.application.call_reads.clear();
         let Some(engine) = &mut self.engine else {
             self.retire_engine()?;
             return Ok(self);
@@ -1880,6 +1919,44 @@ impl Live {
         self = self.sync_external(policy)?;
         let (store, resume) = self.core.pause_rows()?;
         self.core = resume(Self::pump(&mut self.engine, store, self.generation)?)?;
+        Ok(self)
+    }
+
+    /// Sends the outcome of an event again, together with what the event left in
+    /// the tab of `peer`. Without a page that shows the instance it sends
+    /// nothing.
+    pub(super) fn answer_again(
+        mut self,
+        peer: &Peer,
+        kept: Kept,
+        receipt: call::Outcome,
+    ) -> HostResult<Self> {
+        let outcome = EventOutcome {
+            client_event_id: kept.result.event.clone(),
+            kind: Outcome::Receipt(Box::new(receipt)),
+        };
+        if self.return_again(peer, &kept) {
+            let publication = Publication::Session(kept.instance, DeliveryOrigin::Other);
+            self.release([(peer, outcome)], true, None, publication)?;
+            return Ok(self);
+        }
+        let Some(engine) = &mut self.engine else {
+            return Ok(self);
+        };
+        let Some(client) = engine.clients.get(&peer.id) else {
+            return Ok(self);
+        };
+        let session = client.session.acting.id;
+        if !engine.core.get_mut().return_again(session, kept) {
+            return Ok(self);
+        }
+        engine.paused().repeat(Some((session, outcome)));
+        engine.queue.source_changed(session);
+        let (store, resume) = self.core.pause_rows()?;
+        self.core = resume(Self::pump(&mut self.engine, store, self.generation)?)?;
+        if let Some(engine) = &mut self.engine {
+            engine.paused().repeat(None);
+        }
         Ok(self)
     }
 
@@ -2128,12 +2205,12 @@ impl Live {
             }
             if let Some(directory) = self.application.directory.upgrade() {
                 for &source in &needed {
-                    if self.application.sources.get_mut().contains_key(&source) {
+                    if self.notes.sources.get_mut().contains_key(&source) {
                         continue;
                     }
                     match directory.available(source) {
                         Ok(turn) => {
-                            self.application.sources.get_mut().insert(source, turn);
+                            self.notes.sources.get_mut().insert(source, turn);
                         }
                         Err(super::create::Unavailable::Busy) => {
                             waiting.insert(source);
@@ -2142,13 +2219,10 @@ impl Live {
                     }
                 }
             }
-            self.application.busy_sources.get_mut().extend(&waiting);
+            self.notes.busy_sources.get_mut().extend(&waiting);
             // A retry reserves the inputs that were free as well.
             if !waiting.is_empty() {
-                self.application
-                    .remote_dependencies
-                    .get_mut()
-                    .extend(&needed);
+                self.notes.remote_dependencies.get_mut().extend(&needed);
             }
             for (session, inputs) in pending {
                 if inputs.is_disjoint(&waiting) {
@@ -2157,9 +2231,9 @@ impl Live {
             }
             let (store, resume) = self.core.pause_rows()?;
             engine.link_reads.lock().unwrap().reserved =
-                std::mem::take(self.application.sources.get_mut());
+                std::mem::take(self.notes.sources.get_mut());
             self.core = resume(Self::pump(&mut self.engine, store, self.generation)?)?;
-            *self.application.sources.get_mut() = std::mem::take(
+            *self.notes.sources.get_mut() = std::mem::take(
                 &mut self
                     .engine
                     .as_ref()
@@ -2258,6 +2332,7 @@ impl Engine {
         // Recovery also opens a new engine to replay admitted events.
         core.bind_effects(directory.effects.clone());
         core.bind_columns(directory.columns.clone());
+        core.bind_answers(directory.answers.clone());
         core.opening_actor(actor);
         core.bind_directory_instances(&space)?;
         store = space.into_store()?;
@@ -2309,7 +2384,7 @@ impl Engine {
         mut self,
         mut store: Store,
         mut state: Option<commonfabric_core_store::sequencer::SequencerState>,
-        report: commonfabric_core_store::sequencer::BatchReport,
+        report: Option<commonfabric_core_store::sequencer::BatchReport>,
         combine: std::collections::BTreeSet<SpaceId>,
         origin: DeliveryOrigin,
     ) -> HostResult<(
@@ -2340,6 +2415,12 @@ impl Engine {
             let paused = self.paused.as_mut().expect("paused engine");
             paused.sequencing().take_newer_epoch(current);
             let mut sequencer = Sequencer::resume(&mut store, paused.sequencing());
+            // A refresh changes only the tab's controls at the current head.
+            let report =
+                report.unwrap_or_else(|| commonfabric_core_store::sequencer::BatchReport {
+                    durable: sequencer.durable().clone(),
+                    ..Default::default()
+                });
             let mut run = || {
                 self.core.get_mut().row_committed(
                     crate::queue::SpaceResources {
@@ -2945,7 +3026,7 @@ impl Peer {
         shared: &Arc<super::create::Shared>,
         state: &Arc<crate::http::HttpState>,
     ) {
-        self.closed.cancel();
+        self.end_calls();
         let id = self.id;
         let spaces = self
             .subs
@@ -3521,6 +3602,17 @@ mod recovery {
     /// for a plan, and a response after them still runs.
     #[tokio::test]
     async fn responses_that_wait_for_their_plan_do_not_hold_up_another() -> HostResult<()> {
+        deliver_past_a_refused_plan(false).await
+    }
+
+    /// EFFECT-83. After the tenth turn lets a response run, expired requests
+    /// still need a turn even when every response so far waits for a plan.
+    #[tokio::test]
+    async fn a_turn_for_responses_does_not_strand_the_remaining_requests() -> HostResult<()> {
+        deliver_past_a_refused_plan(true).await
+    }
+
+    async fn deliver_past_a_refused_plan(single_response: bool) -> HostResult<()> {
         use super::super::routing::tests::{RuleSpace, connect};
         use commonfabric_core_store::events::pending_internal;
         use commonfabric_core_verify::PlanRejection;
@@ -3535,6 +3627,7 @@ export const Count=pattern((s:PatternState<State>)=>({add:add(s),count:s.count})
         let (_lease, peer, _out) = connect(&host);
         let dir = tempfile::tempdir()?;
         let policy = CreationPolicy {
+            single_response,
             default: Some(1),
             ..Default::default()
         };
@@ -4066,6 +4159,7 @@ export const Count=pattern((s:PatternState<State>)=>({add:add(s),count:s.count})
         // reply changes no rows.
         let binding = Binding {
             idempotent: false,
+            response_role: None,
             response_label: Default::default(),
             instance,
             handler: 99,

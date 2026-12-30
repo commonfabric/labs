@@ -75,6 +75,42 @@ fn refused<T: std::fmt::Debug>(result: Result<T>, reason: &str) {
 }
 
 #[test]
+fn the_order_of_two_visits_to_a_page_does_not_change_its_instance_reads() -> Result<()> {
+    let (dir, mut store) = space();
+    let cards = [consumer(), provider(), instance(30, PROVIDER, None)];
+    for card in cards {
+        store.write(|w| w.create_instance(card, &BTreeMap::new()))?;
+    }
+    let other = rusqlite::Connection::open(dir.path().join("space"))?;
+    for second in [cards, [cards[2], cards[0], cards[1]]] {
+        let mut reader = store.reader()?;
+        reader.read(|_| Ok(()))?;
+        reader.take_work();
+        reader.read(|s| {
+            for card in cards.into_iter().chain(second) {
+                assert_eq!(s.instance(card.id)?, Some(card));
+            }
+            Ok(())
+        })?;
+        // One row of version numbers and one row per instance.
+        assert_eq!(reader.take_work().rows_read, 1 + cards.len() as u64);
+    }
+    let mut reader = store.reader()?;
+    reader.read(|s| {
+        for card in cards {
+            assert_eq!(s.instance(card.id)?, Some(card));
+        }
+        other.execute("DELETE FROM instances", [])?;
+        assert_eq!(s.instance(cards[0].id)?, Some(cards[0]));
+        Ok(())
+    })?;
+    for card in cards {
+        assert_eq!(reader.read(|s| s.instance(card.id))?, None);
+    }
+    Ok(())
+}
+
+#[test]
 fn a_reader_reuses_inputs_only_for_the_same_instance_and_snapshot() -> Result<()> {
     let (dir, mut store) = space();
     let id = consumer().id;

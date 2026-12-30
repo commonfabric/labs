@@ -12,7 +12,7 @@ import {
 } from "@commonfabric/client/protocol";
 
 import { addArguments, committed } from "../../client/conformance/matrix.ts";
-import { run, withServer } from "../../client/integration/browser.ts";
+import { browserWasm, withServer } from "../../client/integration/browser.ts";
 import {
   createSpace,
   instantiate,
@@ -69,18 +69,23 @@ export async function publishFiles(
 
 type Installed = Deployment & { space: string; instance: string };
 
+/** The build of the core that `installBuild()` started, if it did. */
+let core: ReturnType<typeof browserWasm> | undefined;
+
 /**
  * Returns an installer that builds `entry` as the page module, with the
  * dedicated worker and the core from the same checkout, and publishes them
- * as the deployment's signed build.
+ * as the deployment's signed build. The core is the same for every deployment
+ * and takes many seconds to optimize, so all tests of a file share one build.
+ * Each deployment gets its own copy of the files.
  */
 export function installBuild(entry: string) {
   return async (dir: string, identity: string) => {
     await Deno.mkdir(dir);
     const wasm = "commonfabric_core_wasm.wasm";
-    const [{ js, worker, map }] = await Promise.all([
+    const [{ js, worker, map }, binary] = await Promise.all([
       buildShell(entry),
-      run("bash", ["runtime/core/wasm/build-browser.sh", dir + "/" + wasm]),
+      core ??= browserWasm(),
     ]);
     const files = {
       "index.html": new TextEncoder().encode(
@@ -93,10 +98,10 @@ export function installBuild(entry: string) {
       "main.js": js,
       "map.js": map,
       "worker.js": worker,
-      [wasm]: await Deno.readFile(dir + "/" + wasm),
+      [wasm]: binary,
     };
     for (const [name, bytes] of Object.entries(files)) {
-      if (name !== wasm) await Deno.writeFile(dir + "/" + name, bytes);
+      await Deno.writeFile(dir + "/" + name, bytes);
     }
     return publishFiles(dir, files);
   };
