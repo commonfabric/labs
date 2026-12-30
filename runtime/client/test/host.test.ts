@@ -944,17 +944,23 @@ describe("host", () => {
       await f.host.close();
     });
 
-    it("returns no text whose result the server does not disclose", async () => {
-      const f = send({ event: event("mine"), changes: [] });
-      f.answer({
-        kind: "undisclosed",
-        clientEventId: id("mine"),
-        generation: 1n,
+    for (
+      const [answer, outcome] of [
+        ["result the server does not disclose", {
+          kind: "undisclosed",
+          generation: 1n,
+        }],
+        ["answer the client does not know (T-CONN-19)", { kind: "unknown" }],
+      ] as const
+    ) {
+      it("returns no text whose " + answer, async () => {
+        const f = send({ event: event("mine"), changes: [] });
+        f.answer({ ...outcome, clientEventId: id("mine") });
+        f.answer(committed("other"), refused("mine", { class: "policy" }));
+        expect(f.texts.restored).toBe(0);
+        await f.host.close();
       });
-      f.answer(committed("other"), refused("mine", { class: "policy" }));
-      expect(f.texts.restored).toBe(0);
-      await f.host.close();
-    });
+    }
 
     it("returns no text to a handler that only changes the page", async () => {
       // The reply also has the late refusal of another message.
@@ -2998,6 +3004,31 @@ describe("host", () => {
       expect(f.entries.filter((entry) => entry === "deliver")).toHaveLength(2);
       expect(f.errors).toEqual([]);
     });
+
+    for (const cause of ["sequence gap", "position reset"] as const) {
+      it(`sends an event with an unknown answer again only in the next session, and not after a ${cause} (T-CONN-19)`, async () => {
+        const f = fixture();
+        f.show();
+        const [unclear, later] = [event("unclear"), event("later")];
+        f.submit({ event: unclear, changes: [] });
+        f.submit({ event: later, changes: [] });
+        const { clientEventId } = unclear;
+        f.transport.receive(frame(2n, [{ kind: "unknown", clientEventId }]));
+        if (cause === "sequence gap") f.transport.receive(frame(4n));
+        else {
+          f.transport.listener!.connected(false);
+          f.transport.listener!.connected(true, "positionReset");
+        }
+        f.transport.receive(first(f.transport.subscriptions().at(-1)!, 5n));
+        expect(f.transport.events()).toEqual([unclear, later, later]);
+
+        f.transport.setConnected(false);
+        f.transport.setConnected(true);
+        f.transport.receive(first(f.transport.subscriptions().at(-1)!));
+        expect(f.transport.events().slice(3)).toEqual([unclear, later]);
+        await f.host.close();
+      });
+    }
 
     it("correlates subscribe catch-up deltas on reconnect and gap recovery", () => {
       const f = fixture();

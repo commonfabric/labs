@@ -113,3 +113,10 @@ fn other_handlers_have_no_notice() {
         .replace("press(k)", "k.go");
     assert_eq!(notices(&own), [""; 0]);
 }
+
+#[test]
+fn a_stored_field_passed_to_a_handler_needs_no_notice() {
+    let source = page("n: number | k.n += 1; | <Part n={s.total} />")
+        .replace("t: PerSession<Default<number, 0>>;", "");
+    assert!(notices(&source).is_empty());
+}

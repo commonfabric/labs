@@ -224,7 +224,7 @@ impl ExportImage {
             labels,
             world,
             session,
-            |name, ty, shape, labels| {
+            |name, ty, shape, _, labels| {
                 if self.pending.contains(name) {
                     return Ok(Err(Unreadable::Syncing(labels.public())));
                 }
@@ -233,6 +233,7 @@ impl ExportImage {
                     member::rename(&mut value, &space);
                     Exported {
                         value,
+                        rows: Default::default(),
                         plain: false,
                     }
                 });

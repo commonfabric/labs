@@ -3569,6 +3569,9 @@ impl Execution<'_> {
             } else {
                 EventOrigin::Session
             };
+            // Replay restores the page from the branch's session captures.
+            // The same handler can also be called through its exported verb.
+            evaluator.from_view = installed.ui.is_some();
             delegate
         } else {
             None
@@ -4252,9 +4255,15 @@ impl Execution<'_> {
             if let Some(id) = classes.find_class(shape) {
                 return Ok(id);
             }
-            // Branches record rows without installing staged classes.
             if installed.branch.is_some() {
-                return Err(ReasonClass::Unsupported(Unsupported::Branch));
+                // SPEC-PENDING https://github.com/commonfabric/specs/pull/172
+                // A branch adds no class. If the space has none for a text with the
+                // mark that a person entered it, the branch stores the text
+                // without the mark, and an address in it does not open there.
+                return shape
+                    .without_direct_event()
+                    .and_then(|shape| classes.find_class(&shape))
+                    .ok_or(ReasonClass::Unsupported(Unsupported::Branch));
             }
             let mut staged = staged_labels.borrow_mut();
             let index = staged.iter().position(|v| v == shape).unwrap_or_else(|| {
@@ -4376,6 +4385,7 @@ impl Execution<'_> {
                         }
                     }
                     let ordinal = ordinals.entry(*id).or_default();
+                    let mut replay_key = Vec::new();
                     requests.push(OutboxRequest {
                         sink_id: sink.sink_id,
                         person: actor,
@@ -4430,6 +4440,7 @@ impl Execution<'_> {
                                         payload,
                                     )
                                     .ok_or(ReasonClass::Invalid)?
+                                    .bytes
                                 }
                                 Value::Record(_) => {
                                     let Input::Demand(_, activation) = input else {
@@ -4442,7 +4453,9 @@ impl Execution<'_> {
                                     {
                                         return Err(ReasonClass::Invalid);
                                     }
-                                    activation.payload(payload, &labels)?
+                                    let bytes;
+                                    (bytes, replay_key) = activation.payload(payload, &labels)?;
+                                    bytes
                                 }
                                 _ if matches!(input, Input::Demand(..)) => {
                                     return Err(ReasonClass::Invalid);
@@ -4452,6 +4465,7 @@ impl Execution<'_> {
                                 _ => return Err(ReasonClass::Invalid),
                             }
                         },
+                        replay_key,
                         // RULING-PENDING(IDENT-26) A declared read bound
                         // must admit the payload before it can bound writes.
                         request_label: if let Input::Issue(_, rule, ..) = input
@@ -6124,6 +6138,7 @@ fn a_delivery_that_is_replaced_before_the_commit_bounds_the_press() -> HostResul
                     snapshot_digest: [0; 32],
                     discloses_digest: [0; 32],
                     inputs_digest: [0; 32],
+                    acts: vec![],
                 })),
             })),
         }),
@@ -6665,6 +6680,7 @@ fn unrecorded(error: &AdminError) -> Option<ReasonClass> {
         | HistoryError::Labels(_)
         | HistoryError::OutsideHistory { .. }
         | HistoryError::NoEventAtGenesis
+        | HistoryError::LayoutChanged(_)
         | HistoryError::RecoveryRefused(_) => None,
     }
 }

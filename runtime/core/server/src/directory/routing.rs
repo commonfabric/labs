@@ -181,19 +181,10 @@ pub(crate) struct Peer {
 }
 
 pub(super) fn needs_person(verb: SpaceVerbId) -> bool {
-    reviewed_verb(verb as u32).is_some()
+    verb.reviewed()
         || matches!(
             verb,
-            SpaceVerbId::Grant
-                | SpaceVerbId::Revoke
-                | SpaceVerbId::Delete
-                | SpaceVerbId::Leave
-                | SpaceVerbId::Recover
-                | SpaceVerbId::Invite
-                | SpaceVerbId::Withdraw
-                | SpaceVerbId::RecordDelegation
-                | SpaceVerbId::RevokeDelegation
-                | SpaceVerbId::Redeem
+            SpaceVerbId::RecordDelegation | SpaceVerbId::RevokeDelegation
         )
 }
 
@@ -588,7 +579,8 @@ impl Peer {
         let Some((name, _)) = SPACE_VERBS.iter().find(|(_, v)| *v == verb) else {
             return false;
         };
-        self.verified.permits(views::LINEAGE.0, name)
+        self.verified
+            .permits_role(views::LINEAGE.0, name, views::required_role(verb))
             && (self.verified.owner_metadata() || matches!(verb, SpaceVerbId::Leave))
             && !(self.session.acts_for && needs_person(verb))
     }
@@ -1555,7 +1547,7 @@ enum HeldRetry {
     Waits(u64),
 }
 
-pub(super) fn retryable_wake(error: &(dyn std::error::Error + 'static)) -> bool {
+pub(crate) fn retryable_wake(error: &(dyn std::error::Error + 'static)) -> bool {
     use commonfabric_core_store::binding::Error;
     use rusqlite::ErrorCode::{DatabaseBusy, DatabaseLocked};
     let sqlite = match error.downcast_ref::<Error>() {
@@ -5113,7 +5105,8 @@ impl Shared {
             }
             _ => peer.access(live),
         };
-        let invitation = matches!(&request,Request::View(ClientMessage::Subscribe(m),o) if m.instance == live.instance && m.view==5 && o.once)
+        let preview = matches!(&request,Request::View(ClientMessage::Subscribe(m),o) if m.instance == live.instance && m.view==5 && o.once);
+        let invitation = preview
             || matches!(&request,Request::View(ClientMessage::Event(m),_) if m.instance == live.instance && m.handler==SpaceVerbId::Redeem as u32);
         let publication = branch.is_none()
             && peer.verified.covers(&id)
@@ -5136,7 +5129,10 @@ impl Shared {
         if peer.registry.principal(&peer.token).is_none()
             || membership.is_none() && !invitation && !publication
             || invitation
-                && (branch.is_some() || peer.session.acts_for || !peer.verified.owner_metadata())
+                && (branch.is_some()
+                    || !peer.verified.covers(&id)
+                    || preview && peer.session.acts_for
+                    || !peer.verified.owner_metadata())
             || branch.is_some_and(|id| live.branch(peer, id).is_none())
         {
             peer.refuse(&request);
@@ -6583,25 +6579,36 @@ impl Live {
                 return Ok(None);
             }
         };
-        // Only a plan of another compiler is worth decoding here.
+        // Only plans of another compiler are worth decoding here.
         let current = commonfabric_core_compiler::VERSION.to_string();
-        let (plan, never_relax) = if source.compiler_version == current {
-            (None, false)
-        } else {
-            let read = self.core.plan(plan).and_then(|plan| {
-                let never_relax = self.core.never_relaxes(&plan)?;
-                Ok((Some(plan), never_relax))
-            });
-            match read {
-                Ok(read) => read,
+        let mut plans = Vec::new();
+        let mut hashes = vec![plan];
+        let mut next = 0;
+        while source.compiler_version != current
+            && let Some(&hash) = hashes.get(next)
+        {
+            next += 1;
+            let plan = match self.core.plan(hash) {
+                Ok(plan) => plan,
                 // The save itself answers that the plan is unavailable (LIFE-98).
                 Err(commonfabric_core_store::binding::Error::Plan(_)) => return Ok(None),
                 Err(error) => return Err(error.into()),
+            };
+            for link in commonfabric_core_store::binding::linked_plans(&plan.sub_plans) {
+                if !hashes.contains(&link) {
+                    hashes.push(link);
+                }
             }
-        };
+            plans.push(plan);
+        }
+        let never_relax = plans
+            .first()
+            .map(|plan| self.core.never_relaxes(plan))
+            .transpose()?
+            .unwrap_or(false);
         Ok(Some(super::source::Installed {
             lineage,
-            plan,
+            plans,
             source,
             never_relax,
         }))
@@ -15990,7 +15997,7 @@ export default pattern((s: PatternState<State>)=>({save:save(s),note:s.title + S
         role: Role,
     ) -> HostResult<()> {
         use commonfabric_core_exec::space_instance::{
-            Review, ReviewEvidence, ReviewSurface, SpaceVerb, Subject, space_review_signing_bytes,
+            Review, ReviewSurface, SignedReview, SpaceVerb, Subject, space_review_signing_bytes,
         };
         let verb = SpaceVerb::Grant(Subject::Principal(recipient.session.principal), role);
         let space_id = live.core.space_id();
@@ -16016,7 +16023,7 @@ export default pattern((s: PatternState<State>)=>({save:save(s),note:s.title + S
             surface: ReviewSurface::Terminal,
         };
         let signer = SigningKey::from_seed(&[seed; 32]);
-        let proof = ReviewEvidence {
+        let proof = SignedReview {
             review,
             key: signer.public_key().to_vec(),
             signature: signer
@@ -17073,10 +17080,10 @@ export default pattern((s: PatternState<State>) => {{
         let lock = space.1.to_json().unwrap();
         let mut installed = live.replaced(Some(lock.as_bytes()), base)?.unwrap();
         installed.source.compiler_version = "0.0.0".into();
-        installed.plan = Some(
+        installed.plans = vec![
             live.core
                 .plan(commonfabric_core_ir::plan::PlanHash(space.2))?,
-        );
+        ];
         let original = installed.lineage;
         drop(turn);
 
@@ -17346,8 +17353,8 @@ export default pattern((s: PatternState<State>) => {{
         let directory = super::super::Directory::open(root.path(), policy)?;
         let (id, _) = create_space(&directory, &writer)?;
         let shared = &directory.shared;
-        assert!(shared.may_download(shared.turn(id).await?, &writer));
-        assert!(shared.may_download(shared.turn(id).await?, &agent));
+        assert!(shared.may_download(shared.turn(id).await?, &writer)?);
+        assert!(shared.may_download(shared.turn(id).await?, &agent)?);
         let stored = shared.upload(
             shared.turn(id).await?,
             &agent,
@@ -23134,8 +23141,8 @@ export const Reader=pattern((s:PatternState<State>)=>{
         Ok(())
     }
 
-    /// The model is asked about a card whose page has a later version by now. All
-    /// lines are in one table, which has the fields of that version.
+    /// The model reads a card that took the new version of its pattern with
+    /// its page. The line that it already had now has a color too.
     #[test]
     fn a_rule_asks_a_model_about_a_card_from_before_a_save() {
         crate::directory::on_directory_stack(check_card_from_before_a_save);
@@ -23190,11 +23197,15 @@ export const Page=pattern((s:PatternState<State>)=>({
         assert!(tables.next().unwrap().active.contains_key("color"));
         assert!(tables.next().is_none());
         let version = |live: &Live, id| live.core.store().read(|s| s.instance(id));
-        let earlier = version(live, card)?.unwrap().plan;
+        let [link] = compiled.links.as_slice() else {
+            panic!("Expected the card")
+        };
+        let next_card = link.plan_hash;
+        assert_ne!(version(live, card)?.unwrap().plan.0, next_card);
         live.save_system(peer.session, owner.plan.header.lineage, request, compiled)?;
         let page = commonfabric_core_ir::identity::Id::from_bytes(owner.instance);
         assert_eq!(version(live, page)?.unwrap().plan.0, later);
-        assert_eq!(version(live, card)?.unwrap().plan, earlier);
+        assert_eq!(version(live, card)?.unwrap().plan.0, next_card);
         drop(turn);
         directory.park_idle(std::time::Duration::ZERO)?;
         owner.open_to_all(dir.path())?;

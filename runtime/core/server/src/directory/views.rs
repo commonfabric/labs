@@ -188,7 +188,7 @@ fn export(id: u32, name: &str, kind: ExportKind) -> Export {
             "unname" => "Release a name.",
             "invite" => "Issue the reviewed invitation.",
             "redeem" => "Join using an invitation.",
-            "recover" => "Restore retained state after review.",
+            "recover" => "Restore retained state to this point.",
             "undo" => "Reverse the changes still owned by an event.",
             "merge" => "Replay the branch inputs in order.",
             _ => return export,
@@ -456,7 +456,8 @@ struct Located {
     hash: PlanHash,
     bytes: Vec<u8>,
     lock: Option<Vec<u8>>,
-    /// Whether the instance keeps its plan when its lineage is saved.
+    /// Whether another pattern created the instance, so that it has a plan of
+    /// its own.
     linked: bool,
     branch: Option<(
         commonfabric_core_exec::space_instance::BranchView,
@@ -851,7 +852,15 @@ impl Live {
             }
             let endpoint = self.reader.borrow_mut().read(|s| s.binding_endpoint(id));
             (_, linked) = endpoint.ok()??;
-            if !linked {
+            if linked {
+                // A later save can have moved the instance on the main line.
+                let base = view.base_batch;
+                let earlier = self
+                    .reader
+                    .borrow_mut()
+                    .read(|s| s.plan_before_move(id, base));
+                hash = earlier.ok()?.unwrap_or(hash);
+            } else {
                 let v = image.version(row.lineage)?;
                 hash = PlanHash(v.hash);
                 bytes = v.executable.clone();

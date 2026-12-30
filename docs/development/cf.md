@@ -661,6 +661,32 @@ which principal reads it.
   did not reach and to learn how the others ended. The wake itself grants
   no upgrade authority. Each space uses its own follow.
 
+### When a release changes a created pattern
+
+A handler can create instances of another pattern in the same source, for
+example the cards of a board. A release installs the new board. It does not move
+the cards that the board has already created. If the release added a field to the
+card's pattern or changed the type of one, the board can create no other card in
+that space. The event is refused with `unsupported`. Existing cards keep their
+version and their data.
+
+An owner repairs this with a save. A followed lineage refuses a save, so stop
+following first with `unfollow`. `cf source` prints the lock, the revision and
+the released modules if the release offers its source and the follow has
+`--keep-source`. Save one of these with that lock, `--update-lock` and
+`--revision`:
+
+- The released source as it is, if the existing cards can take it, for example
+  because the new field has a default. The save moves them.
+- The modules from before the release, if the cards cannot take it, for example
+  because a field has another type. `cf source` serves only the present bundle,
+  so take them from the publisher or from version control.
+- The released source with another name for the card's pattern. Retire the old
+  names with `--retire`. Existing cards keep their version, and the board creates
+  new ones from the renamed pattern.
+
+The space takes no later release until an owner follows again.
+
 ## Share through the pattern index
 
 The pattern index lists patterns people share anonymously, under a
@@ -859,8 +885,10 @@ can be sent back unchanged. The Rust client returns such text as
   - `cf session --relay-review` adds `call_reviewed`, for an action that needs a
     person's decision, such as granting access to a space. It takes the fields of
     `call` and a `surface`, `native` or `terminal`. The session writes a
-    `question` whose `terms` are the exact action. Show them to the person,
-    outside any pattern's web view, and answer with their decision. The server
+    `question` whose `terms` are the exact action. Show them to the person
+    outside any pattern's web view and answer by `confirm_by_ms`. If confirmed,
+    the signed act expires at `expires_at_ms`, one day after `created_at_ms`.
+    All three times are Unix milliseconds. The server
     cannot check that a person decided. The evidence it receives states that they
     did, so use this flag only in a program that you trust with the key. One
     review is open at a time, and `call` still declines.
@@ -976,7 +1004,7 @@ would end more than 30 seconds after the write began.
 `branch SPACE POSITION` creates one at a numeric history position and
 returns its `branch` number. `merge SPACE N` merges it and `discard SPACE N`
 drops it. `undo SPACE EVENT_ID [--sender DID]` targets an event.
-`recover SPACE POSITION` requests reviewed recovery at a history position.
+`recover SPACE POSITION` lets an owner restore state at a history position without a review prompt.
 Searches match the restored rows after either command. After `recover`, the
 server rebuilds a pattern's search indexes when someone next opens or writes
 to it, which takes longer for a large collection.
@@ -1040,10 +1068,10 @@ It cannot supply evidence.
 
 ## Membership and sharing
 
-For reviewed actions the client requests a nonce, displays the principal,
-target, exact action terms and expiry, and signs terminal evidence after
-you type `yes`. The server supplies the nonce and expiry. The client derives
-the displayed terms from the same canonical arguments it signs. Standard
+For a reviewed membership action the client displays the principal, target,
+exact terms and confirmation deadline. It uses the session's render validity
+interval for that deadline. After you type `yes`, the client signs the act
+with the same terms, valid for one day from that moment. Standard
 input must be a terminal. Use `--confirm-stdin` to confirm there when
 standard error is redirected. Piped input, a declined review or an expired
 confirmation prevents submission.

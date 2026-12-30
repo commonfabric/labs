@@ -129,9 +129,9 @@ pub enum Unsupported {
     /// A new instance from a rule or a response, or more than one in an event
     /// (change 4a of plan 5).
     Instance = 6,
-    /// A new instance of a pattern whose tables the space holds in an earlier
-    /// layout, or a row that does not fit its table. No plan changes the
-    /// tables.
+    /// A new instance whose plan has a field that the space's table lacks or
+    /// stores with another type, or a row that does not fit its table. No plan
+    /// changes this.
     Tables = 7,
     /// A request to a service that this server does not offer (change 2a of plan
     /// 6).

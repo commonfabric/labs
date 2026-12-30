@@ -14,7 +14,8 @@ import {
 } from "./bench-server-guard.ts";
 
 describe("bench-server-guard", () => {
-  // The checked-in measurements have the format that the programs print.
+  // The checked-in measurements have the format that the programs print. The
+  // `labels` workload has none, so its lines are written here.
   const recorded = (path: string) =>
     Deno.readTextFile(
       new URL("../../core/workloads/" + path, import.meta.url),
@@ -25,6 +26,10 @@ describe("bench-server-guard", () => {
     server: () => recorded("document_control/figures.release.jsonl"),
     fabrichat: () => recorded("fabrichat/figures.release.jsonl"),
     home: () => recorded("home/figures.release.jsonl"),
+    labels: () =>
+      [10, 100, 1000].map((size) =>
+        JSON.stringify({ arm: "rows", operation: "commit", size, median_ms: 8 })
+      ).join("\n"),
   };
 
   describe("topicsEngineRun() and gateARun()", () => {

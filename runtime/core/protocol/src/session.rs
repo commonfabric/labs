@@ -174,6 +174,7 @@ pub enum Closing {
     Expired,
     Authority,
     Features,
+    Protocol,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -459,6 +460,7 @@ impl Control {
                     [1] => Closing::Expired,
                     [2] => Closing::Authority,
                     [3] => Closing::Features,
+                    [4] => Closing::Protocol,
                     _ => return Err(Error::Encoding),
                 },
                 retry_after_ms: f.optional_u32(2)?,

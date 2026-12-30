@@ -326,17 +326,19 @@ pub(crate) fn partition(principal: PrincipalId) -> u32 {
     u32::from_le_bytes(principal.0[..4].try_into().unwrap()).max(1)
 }
 
-/// Resolves index joins against the writer's installed dictionary.
+/// Resolves index joins against the writer's installed dictionary. `find`
+/// returns the class of a joined label.
 pub(crate) fn index_classes(
     row: &mut Row,
     def: &RelationDef,
     labels: &LabelStore,
+    find: impl Fn(&FactoredLabel) -> Option<u32>,
 ) -> HostResult<()> {
     for index in row.visibility.keys().copied().collect::<Vec<_>>() {
         let shape = row
             .index_label(def, index, |id| labels.class_shape(id))
             .ok_or("Unknown index label")?;
-        let class = labels.find_class(&shape).ok_or("Uninstalled index class")?;
+        let class = find(&shape).ok_or("Uninstalled index class")?;
         row.visibility.insert(index, class);
     }
     Ok(())
@@ -1180,6 +1182,24 @@ impl BrowserBindings {
         report(Some(hash), view, phase, "evaluate", error);
     }
 
+    /// Whether a page of this session shows `instance` through plan `hash`.
+    fn mounted(&self, id: SessionId, instance: [u8; 32], hash: PlanHash) -> bool {
+        self.peers.get(&id).is_some_and(|peer| {
+            peer.demand
+                .values()
+                .filter(|d| d.withdrawn.is_none())
+                .any(|d| {
+                    d.subscription.instance == instance && d.subscription.plan == hash
+                        || d.applied.get(&Id::from_bytes(instance)) == Some(&hash)
+                        || d.children.contains(&hash)
+                            && self.assets.installed_plan(hash).is_some_and(|asset| {
+                                self.configured_state(asset.installed.verified().header.lineage)
+                                    .is_some_and(|state| state.owner == instance)
+                            })
+                })
+        })
+    }
+
     fn evaluate(
         &mut self,
         verified: commonfabric_core_exec::VerifiedPlan,
@@ -1524,6 +1544,9 @@ impl BrowserBindings {
         let bindings = BTreeMap::new();
         let authority = BTreeMap::new();
         let allocations = Default::default();
+        // A program can send the number of a control that no page showed it.
+        let shown = request.message.plan.map_or(verified.hash(), PlanHash);
+        let from_view = self.mounted(actor.id, request.target.instance, shown);
         let mut evaluator = Evaluator::new(
             &verified,
             &stated,
@@ -1541,6 +1564,7 @@ impl BrowserBindings {
         }
         if rule.is_none() {
             evaluator.origin = EventOrigin::Session;
+            evaluator.from_view = from_view;
         }
         evaluator.allocations = Some(&allocations);
         evaluator.session_inputs = Some(&values.fields);
@@ -1740,6 +1764,14 @@ impl BrowserBindings {
         let refusal = match staged {
             Ok(refusal) => refusal,
             Err(error) if error.is::<binding::Error>() => return Err(error),
+            Err(error) if error.is::<dispatch::NewClasses>() => {
+                worlds.batch.decide(false);
+                worlds.invalidate_instance(request.target.instance);
+                if let Some(upload) = upload {
+                    worlds.uploads.insert(request.ingress(), upload);
+                }
+                return Err(error);
+            }
             Err(error) => {
                 self.report_event(verified.hash(), request, &*error);
                 Some(refused(ReasonClass::Policy))
@@ -3681,6 +3713,17 @@ impl Bindings for BrowserBindings {
         let result = self
             .evaluate(verified, request, overlay, labels, worlds)
             .map_err(|error| {
+                let error = match error.downcast::<dispatch::NewClasses>() {
+                    Ok(new) => {
+                        // The next attempt can write different controls or
+                        // return no session values at all.
+                        self.session_edits.remove(&request.ingress());
+                        self.session_results.remove(&request.ingress());
+                        worlds.new_classes = new.0;
+                        return binding::Error::Format("Missing label classes");
+                    }
+                    Err(error) => error,
+                };
                 self.report_event(hash, request, &*error);
                 error
                     .downcast::<binding::Error>()
@@ -4244,18 +4287,7 @@ impl ExecSpaceCore {
     }
 
     pub(crate) fn mounted(&self, id: SessionId, instance: [u8; 32], hash: PlanHash) -> bool {
-        self.bindings.peers.get(&id).is_some_and(|peer| {
-            peer.demand.values().any(|d| {
-                d.subscription.instance == instance && d.subscription.plan == hash
-                    || d.applied.get(&Id::from_bytes(instance)) == Some(&hash)
-                    || d.children.contains(&hash)
-                        && self.assets.installed_plan(hash).is_some_and(|asset| {
-                            self.bindings
-                                .configured_state(asset.installed.verified().header.lineage)
-                                .is_some_and(|state| state.owner == instance)
-                        })
-            })
-        })
+        self.bindings.mounted(id, instance, hash)
     }
 
     /// A review binds the root template and its session controls to the
@@ -4952,14 +4984,22 @@ impl<B: Bindings> SpaceCore for ExecSpaceCore<B> {
                 _ => &asset.installed,
             };
             let invalid = |_| binding::Error::Format("Cannot stage upload labels");
-            let Some(classes) = &mut staged else {
-                return self.bindings.invoke(
-                    installed.verified(),
-                    request,
-                    overlay,
-                    resources.labels,
-                    resources.worlds,
-                );
+            let classes = match &mut staged {
+                Some(classes) => classes,
+                None => {
+                    let result = self.bindings.invoke(
+                        installed.verified(),
+                        request,
+                        overlay,
+                        resources.labels,
+                        resources.worlds,
+                    );
+                    if resources.worlds.new_classes.is_empty() {
+                        return result;
+                    }
+                    let labels = LabelStore::load(overlay.durable_snapshot()).map_err(invalid)?;
+                    staged.insert(labels)
+                }
             };
             // A late refusal frees its provisional IDs for the next event.
             if provisional
@@ -4974,13 +5014,35 @@ impl<B: Bindings> SpaceCore for ExecSpaceCore<B> {
                 }
             }
             let first = classes.next_class(0).map_err(invalid)?;
-            let mut result = self.bindings.invoke(
-                installed.verified(),
-                request,
-                overlay,
-                classes,
-                resources.worlds,
-            )?;
+            // An event that stores a label for the first time runs again once
+            // the batch has staged its class. Every other event runs once.
+            let mut runs = 1;
+            let mut result = loop {
+                for shape in std::mem::take(&mut resources.worlds.new_classes) {
+                    classes.stage_class(&shape).map_err(invalid)?;
+                }
+                let result = self.bindings.invoke(
+                    installed.verified(),
+                    request,
+                    overlay,
+                    classes,
+                    resources.worlds,
+                );
+                // The class of a field decides the class of an index, so a second
+                // run can name another one. More runs would only repeat it.
+                if resources.worlds.new_classes.is_empty() {
+                    break result?;
+                }
+                if runs == 3 {
+                    resources.worlds.new_classes.clear();
+                    let refused = refused(ReasonClass::Policy);
+                    break EventOverlay::new(EventOutcome::Invocation {
+                        receipt: Box::new(receipt(request, generation, refused)),
+                        applied: false,
+                    });
+                }
+                runs += 1;
+            };
             let end = classes.next_class(0).map_err(invalid)?;
             if first < end {
                 result.classes = (first..end)

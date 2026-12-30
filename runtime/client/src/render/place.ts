@@ -110,14 +110,28 @@ export function hasPlace(event: Event): event is MouseEvent {
     x >= left && x <= right && y >= top && y <= bottom;
 }
 
+/** The point of the window to which the event belongs. */
+function pointOf(event: Event) {
+  if (event.type !== "cf-drop") {
+    const placed = PLACED.has(event.type) && hasPlace(event);
+    return placed ? { x: event.clientX, y: event.clientY } : undefined;
+  }
+  // A drop zone sends its own event when the person lets go of a row.
+  const detail: unknown = event instanceof CustomEvent && event.detail;
+  if (!detail || typeof detail !== "object") return undefined;
+  if (!("pointerX" in detail) || !("pointerY" in detail)) return undefined;
+  const { pointerX: x, pointerY: y } = detail;
+  return typeof x === "number" && typeof y === "number" ? { x, y } : undefined;
+}
+
 /** Where in `element` the person pointed. A DOM adapter has no layout. */
 export function eventPlace(
   element: unknown,
   event: Event,
 ): EventPlace | undefined {
   if (
-    !PLACED.has(event.type) || typeof HTMLElement === "undefined" ||
-    !(element instanceof HTMLElement) || !hasPlace(event)
+    typeof HTMLElement === "undefined" || !(element instanceof HTMLElement)
   ) return undefined;
-  return placeAt(element, event.clientX, event.clientY);
+  const point = pointOf(event);
+  return point && placeAt(element, point.x, point.y);
 }

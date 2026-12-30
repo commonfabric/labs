@@ -215,6 +215,7 @@ describe("router-usage", () => {
             scopes: 2,
             max: 20 + index,
           }),
+          report(host, HOUR, "principal", "broken-streams", { scopes: 3 }),
         ]),
       );
       expect(totals(routersOf(usage))).toEqual([{
@@ -224,6 +225,7 @@ describe("router-usage", () => {
         bytesFromClients: 20,
         requests: 0,
         clients: 8,
+        clientsLeast: 4,
         clientMedian: 6,
         clientP99: 50,
         clientMax: 61,
@@ -231,6 +233,8 @@ describe("router-usage", () => {
         connectionsPastLimit: 10,
         addressesFailing: 4,
         signInsFailed: 21,
+        broken: { least: 3, of: 4 },
+        busiestShare: 61 / 2000,
       }]);
     });
   });
@@ -312,10 +316,10 @@ describe("router-usage", () => {
         report(A, HOUR, "space", "requests", near),
         report(A, HOUR, "everything", "requests", near),
       )).toEqual([
-        ["near", "the busiest client at 80% of the ceiling on requests"],
-        ["near", "the busiest address at 80% of the ceiling on requests"],
-        ["near", "the busiest space at 80% of the ceiling on requests"],
-        ["near", "all clients together at 80% of the ceiling on requests"],
+        ["near", "the busiest client used 80% of the limit on requests"],
+        ["near", "the busiest address used 80% of the limit on requests"],
+        ["near", "the busiest space used 80% of the limit on requests"],
+        ["near", "all clients together used 80% of the limit on requests"],
       ]);
     });
 
@@ -325,9 +329,9 @@ describe("router-usage", () => {
         report(A, HOUR, "everything", "requests", { past_ceiling: 1 }),
         report(A, HOUR, "principal", "connections-past-limit", { scopes: 3 }),
       )).toEqual([
-        ["past", "2 clients passed the ceiling on requests"],
-        ["past", "all clients together passed the ceiling on requests"],
-        ["past", "3 past the limit on connections"],
+        ["past", "2 clients passed the limit on requests"],
+        ["past", "all clients together passed the limit on requests"],
+        ["past", "3 keys passed the limit on connections"],
       ]);
     });
 
@@ -337,7 +341,7 @@ describe("router-usage", () => {
       for (const parts of [[past, rest], [rest, past]]) {
         expect(found(
           ...parts.map((part) => report(A, HOUR, "space", "requests", part)),
-        )).toEqual([["past", "1 space passed the ceiling on requests"]]);
+        )).toEqual([["past", "1 space passed the limit on requests"]]);
       }
     });
 
@@ -356,7 +360,7 @@ describe("router-usage", () => {
       const minutes = (count: number) => NOW - count * 60_000;
       const passed = [
         "past",
-        "all clients together passed the ceiling on requests",
+        "all clients together passed the limit on requests",
       ];
       expect(found(ceilingLine(A, HOUR + HOUR_MS, minutes(1)))).toEqual([
         passed,
@@ -372,7 +376,8 @@ describe("router-usage", () => {
         report(A, HOUR, "everything", "requests", { past_ceiling: 1 }),
       )).toEqual([{
         kind: "past",
-        what: "all clients together passed the ceiling on requests",
+        topic: "limit",
+        what: "all clients together passed the limit on requests",
         router: A,
         hour: HOUR,
       }]);

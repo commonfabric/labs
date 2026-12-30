@@ -144,7 +144,8 @@ A client holds an event in one of these states:
 - **CALL-10.** A client that may need to find an outcome or resend (whether
   on the same session after a `busy` or `expired-burst` response or after a
   reconnect or process restart) retains the complete logical invocation of
-  CALL-2 until durable settlement: `client_event_id`, `target`,
+  CALL-2 until durable settlement, or until its person gives it up:
+  `client_event_id`, `target`,
   `created_at_ms`, `sent_generation: Option<u64>` (the space generation
   last observed on `first`, `frame`, `described`, or `settled` before
   sending, or `None` if none was observed), `plan` hash, `arguments`, any
@@ -240,7 +241,7 @@ enum Shown<T> { Value(T), Withheld }
   | `policy` | A commit check refused a write or a flow | The record of LABEL-88 | Refused |
   | `guard` | A guard on a row version failed (STORE-22), or a home already records the delegation (IDENT-19) | The row, where a guard on it failed | Refused, and `rejected` for a delegation |
   | `evidence` | A trusted action's evidence is absent or does not verify (CLIENT-66), or the event names a predicted row that the server's run did not create in the predicted place (CLIENT-46) | Which covered field, for a trusted action | Refused |
-  | `stale-render` | A reviewed action names a delivery that the server replaced by a later one more than `render_validity_ms` ago, or one that the session did not receive, so the shell must refresh and ask for a fresh gesture (CLIENT-68). An act on a space is created more than `render_validity_ms` ago (SPACE-25) | None | Refused |
+  | `stale-render` | A reviewed action names a delivery that the server replaced by a later one more than `render_validity_ms` ago, or one that the session did not receive, so the shell must refresh and ask for a fresh gesture (CLIENT-68). A signed space act is more than one day old (SPACE-25) | None | Refused |
   | `budget` | The handler used its fuel, the event passed the hop bound (SERVER-27), a run or its commit reached another bound of the server, or the message (or `sealed_burst` pair) is larger than one event or one batch may be | The bound and its value (CALL-29) | Refused, and `rejected` for a message or pair rejected before admission |
   | `unavailable` | The commit relied on state of another space or server that could not be confirmed in time (XSPACE-34), or the server cannot run the plan of the target, of the instance to create or of the instance that made a call (LIFE-98) | None | Refused, and `rejected` for an event to an instance whose plan cannot run |
   | `role` | The act needs a role that the person does not have, and the session may read the space | The role | `rejected`, and Refused for a verb of the space instance or a role lost before the commit |
@@ -265,7 +266,7 @@ enum Shown<T> { Value(T), Withheld }
   | `file` | Store a file that belongs to another space |
   | `linked` | Change a field or a collection that belongs to another instance, or link an input to a field in the user or the session scope (DATA-23) |
   | `instance` | Create an instance from a rule or a response, or more than one in an event |
-  | `tables` | Create an instance of a pattern whose tables the space holds in an earlier layout, or write a row that does not fit its table (STORE-23) |
+  | `tables` | Create an instance whose plan has a field that the space's table lacks or stores with another type (LIFE-15), or write a row that does not fit its table (STORE-23) |
   | `service` | Send a request to a service that the server does not offer |
   | `agent-queue` | Send this event to the queue of agent requests |
   | `proposal` | Send this event to the pattern for proposals |

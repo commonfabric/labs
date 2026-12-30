@@ -4,7 +4,8 @@
 use super::*;
 use crate::{
     exec_core::composition::{
-        Declaration, Exported, Frame, MemberSelection, SpaceAccess, Unreadable, transfer_export,
+        Declaration, Exported, Frame, MemberSelection, RowOrigin, SpaceAccess, Unreadable,
+        transfer_export,
     },
     http::PlanAssets,
 };
@@ -732,7 +733,7 @@ impl Program {
             || provider.query_plan(None),
             identity,
             labels,
-            source,
+            source.map(|labels| (labels, RowOrigin::Here)),
             world,
             session,
         )?;
@@ -1181,7 +1182,7 @@ impl Live {
                         labels,
                         &mut host.world,
                         &host.session,
-                        |name, ty, shape, labels| {
+                        |name, ty, shape, _, labels| {
                             let schema = if shape.is_some() { reader } else { &pd.plan };
                             let (field, plain) =
                                 exports.fields.get(name).ok_or("Uncached member")?;
@@ -1190,6 +1191,7 @@ impl Live {
                                 .map_err(|error| format!("Invalid cached projection: {error:?}"))?;
                             Ok(Ok(Exported {
                                 value,
+                                rows: Default::default(),
                                 plain: *plain,
                             }))
                         },
@@ -1205,7 +1207,7 @@ impl Live {
                         || source.program.query_plan(Some(&source.identity)),
                         &source.identity,
                         labels,
-                        Some(&mut dictionary),
+                        Some((&mut dictionary, RowOrigin::Elsewhere(handle))),
                         &mut host.world,
                         &host.session,
                     ) {
@@ -1407,6 +1409,7 @@ impl Live {
         peer: &Peer,
         reader: &commonfabric_core_exec::VerifiedPlan,
         instance: Space,
+        origin: RowOrigin,
         wrapper: (
             &Frame,
             &mut LabelDictionary,
@@ -1523,7 +1526,7 @@ impl Live {
                 || program.query_plan(Some(&self.application.identity)),
                 &self.application.identity,
                 labels,
-                Some(source),
+                Some((source, origin)),
                 world,
                 session,
             ) {
@@ -1610,6 +1613,7 @@ impl Live {
                 peer,
                 reader,
                 *address.instance.as_bytes(),
+                RowOrigin::Elsewhere(handle),
                 (&frame, &mut nested.labels, &mut nested.dependencies),
                 site,
                 world,
@@ -1627,7 +1631,7 @@ impl Live {
             || provider.query_plan(Some(&self.application.identity)),
             &self.application.identity,
             labels,
-            Some(&mut nested.labels),
+            Some((&mut nested.labels, RowOrigin::Elsewhere(handle))),
             world,
             session,
         ) {
@@ -1805,6 +1809,7 @@ impl Live {
                 peer,
                 reader,
                 *id.as_bytes(),
+                RowOrigin::Here,
                 (&frame, &mut nested.labels, &mut nested.dependencies),
                 site(),
                 &mut host.world,
@@ -1826,6 +1831,7 @@ impl Live {
                     peer,
                     reader,
                     *id.as_bytes(),
+                    RowOrigin::Elsewhere(handle),
                     (&frame, &mut nested.labels, &mut nested.dependencies),
                     site(),
                     &mut host.world,
@@ -1863,7 +1869,7 @@ impl Live {
                 labels,
                 &mut host.world,
                 &host.session,
-                |name, ty, shape, labels| {
+                |name, ty, shape, _, labels| {
                     let export = frame.export_member(
                         &pd,
                         &identity,
@@ -1872,7 +1878,15 @@ impl Live {
                         shape,
                         &mut counters,
                     )?;
-                    let export = match transfer_export(export, &nested.labels, labels, &audience)? {
+                    let export =
+                        frame.with_rows(&pd, export, &identity, None, &mut nested.labels)?;
+                    let export = match transfer_export(
+                        export,
+                        RowOrigin::Elsewhere(handle),
+                        &nested.labels,
+                        labels,
+                        &audience,
+                    )? {
                         Ok(export) => export,
                         // The cache holds values. It has no reason labels.
                         Err(reason) => {
@@ -1881,8 +1895,8 @@ impl Live {
                         }
                     };
                     let schema = if shape.is_some() { reader } else { &pd.plan };
-                    // The scalar field cache does not encode occurrence IDs.
-                    if shape.is_some_and(|s| s.sequence) {
+                    // The scalar field cache does not encode occurrence IDs or rows.
+                    if shape.is_some_and(|s| s.sequence) || !export.rows.is_empty() {
                         cacheable = false;
                         return Ok(Ok(export));
                     }
@@ -1956,7 +1970,14 @@ impl Live {
                 || provider.query_plan(Some(&identity)),
                 &identity,
                 labels,
-                Some(&mut nested.labels),
+                Some((
+                    &mut nested.labels,
+                    if external.is_some() {
+                        RowOrigin::Elsewhere(handle)
+                    } else {
+                        RowOrigin::Here
+                    },
+                )),
                 &mut host.world,
                 &host.session,
             )
@@ -3820,6 +3841,13 @@ impl Live {
                     shape.as_ref(),
                     counters,
                 )?;
+                let export_value = frame.with_rows(
+                    &pd,
+                    export_value,
+                    &self.application.identity,
+                    Some(&host.world),
+                    &mut current.labels,
+                )?;
                 let mut value = match export_value {
                     Ok(value) => value,
                     Err(Unreadable::Refused(reason)) => {
@@ -3854,6 +3882,14 @@ impl Live {
                 };
                 let label = &mut value.datum.label;
                 *label = current.labels.observe(label, existence)?;
+                commonfabric_core_exec::eval::member::receive(
+                    &mut host.world,
+                    &host.session,
+                    id,
+                    std::mem::take(&mut value.rows),
+                    &mut current.labels,
+                )
+                .map_err(refused)?;
                 match host.project(d, row, field, &pd, &value, &mut current.labels) {
                     Ok(true) => {
                         exports.insert((id, interface, export), value);
@@ -3890,7 +3926,7 @@ impl Live {
 
 use commonfabric_core_exec::runtime::{Change, Staged};
 use commonfabric_core_store::{
-    binding::{self, LayoutChange, Writer},
+    binding::{self, Writer},
     events::PrincipalId,
     instances::{Instance, InstanceSource, Labeled},
     space::AdminChange,
@@ -4320,36 +4356,32 @@ impl Child {
         Ok(())
     }
 
-    /// Whether the space can hold the new instance. A save changes only the
-    /// tables of the pattern itself. Those of a pattern that it creates keep
-    /// the layout that the first instance brought.
+    /// Whether the space can hold the new instance. A save gives the tables of a
+    /// created pattern the fields of the new version (LIFE-15). They keep an
+    /// earlier type if instances that cannot take that version use them.
     pub(super) fn fits(
         &self,
         store: &Store,
         reported: &mut std::collections::BTreeSet<PlanHash>,
     ) -> binding::Result<bool> {
-        let changes = store.layout_changes(&self.plan)?;
-        if changes.is_empty() {
+        let unfit = store.unfit_tables(&self.plan)?;
+        if unfit.is_empty() {
             return Ok(true);
         }
         if reported.insert(self.instance.plan) {
             // An author names the modules and the lists.
             const PATH: usize = 200;
-            let changes = changes.into_iter().map(|(relation, change)| {
+            let lists = unfit.into_iter().map(|relation| {
                 let path = self.paths.get(&relation).map_or("", String::as_str);
                 let path = path.chars().take(PATH).collect::<String>();
-                let what = match change {
-                    LayoutChange::Fields => "fields",
-                    LayoutChange::Indexes => "indexes",
-                };
-                format!("the {what} of {path} (relation {})", relation.0)
+                format!("{path} (relation {})", relation.0)
             });
             crate::auth::log_error(
                 "Refused a new instance",
                 format!(
-                    "The space holds tables of an earlier version of its pattern, and this one \
-                     changed {}",
-                    changes.collect::<Vec<_>>().join(", ")
+                    "The space holds tables of another version of its pattern, with other fields \
+                     in {}",
+                    lists.collect::<Vec<_>>().join(", ")
                 ),
             );
         }
@@ -4521,11 +4553,13 @@ export const Note = pattern((s: PatternState<State>) => ({{
     // Only the first rows of a sorted list need an index.
     let top = format!("{sorted}.slice(0, 5)");
     let wider = format!("{ranked}; done: Default<boolean, false>");
-    for (rows, view, what) in [
-        (ranked, "s.lines", None),
-        (wider.as_str(), "s.lines", Some("fields")),
-        (ranked, sorted, None),
-        (ranked, top.as_str(), Some("indexes")),
+    for (rows, view, fits) in [
+        (ranked, "s.lines", true),
+        (wider.as_str(), "s.lines", false),
+        // The table has a field that this version lacks.
+        ("text: string", "s.lines", true),
+        (ranked, sorted, true),
+        (ranked, top.as_str(), true),
     ] {
         let (plan, lock) = compile(rows, view, Some(lock.clone()));
         let hash = commonfabric_core_ir::plan::executable_hash(&plan)?;
@@ -4550,16 +4584,13 @@ export const Note = pattern((s: PatternState<State>) => ({{
         };
         let mut reported = Default::default();
         crate::auth::LOGGED.with_borrow_mut(Vec::clear);
-        let fits = child.fits(&store, &mut reported)?;
-        assert_eq!(fits, what.is_none(), "{rows} {view}");
+        assert_eq!(child.fits(&store, &mut reported)?, fits, "{rows} {view}");
         // A second press adds no line.
-        assert_eq!(child.fits(&store, &mut reported)?, what.is_none());
+        assert_eq!(child.fits(&store, &mut reported)?, fits);
         let lines = crate::auth::LOGGED.with_borrow_mut(std::mem::take);
-        assert_eq!(lines.len(), usize::from(what.is_some()), "{lines:?}");
-        if let Some(what) = what {
-            let change = format!("changed the {what} of entry#Note.lines (relation ");
-            assert!(lines[0].contains(&change), "{lines:?}");
-        }
+        assert_eq!(lines.len(), usize::from(!fits), "{lines:?}");
+        let named = "other fields in entry#Note.lines (relation ";
+        assert!(lines.iter().all(|line| line.contains(named)), "{lines:?}");
     }
     Ok(())
 }
