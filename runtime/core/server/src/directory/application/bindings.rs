@@ -849,7 +849,7 @@ pub(super) fn restore_controls(
 }
 
 /// A live subscription owns the only strong reference to its controls.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(super) struct Mounts(BTreeMap<Key, Weak<Mutex<Mounted>>>);
 
 impl Live {
@@ -1359,17 +1359,24 @@ impl Subscription {
             let token = self.window.token.clone();
             let labels = std::mem::take(labels);
             let (policy, session, request) = (policy.clone(), session.clone(), request.clone());
-            live.projection_worker()
-                .ok()?
-                .run(move |worlds| {
-                    Ok(worlds.project_window(
-                        token, installed, identity, labels, inputs, policy, session, request,
-                        browser, project,
-                    ))
-                })
-                .ok()??
-                .inspect_err(|&error| *failure = Some(error))
-                .ok()?
+            let draw = move |worlds: &mut crate::exec_core::Worlds| {
+                worlds.project_window(
+                    token, installed, identity, labels, inputs, policy, session, request, browser,
+                    project,
+                )
+            };
+            // A one-time read has its own worker and snapshot. Sharing the
+            // live projection cache would put saves behind this read again.
+            if live.application.directory.copied.is_some() {
+                draw(&mut crate::exec_core::Worlds::default())
+            } else {
+                live.projection_worker()
+                    .ok()?
+                    .run(move |worlds| Ok(draw(worlds)))
+                    .ok()?
+            }?
+            .inspect_err(|&error| *failure = Some(error))
+            .ok()?
         } else {
             let (caller, display) = policy.session(session, 0, labels).ok()?;
             let bindings = BTreeMap::new();

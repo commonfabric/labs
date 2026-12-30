@@ -1157,6 +1157,9 @@ impl Store {
     /// Reads the current existence class in one statement on the store's
     /// read connection. This lookup needs no relation layout.
     pub fn instance_label(&self, instance: Id) -> Result<Option<LabelClassId>> {
+        if self.copied().is_some() {
+            return self.read_accounted(|snapshot| snapshot.instance_label(instance));
+        }
         let (label, work) = self.with_reader(|reader| {
             reader.query_metadata(|db| {
                 Ok(db

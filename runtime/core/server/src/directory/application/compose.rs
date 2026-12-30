@@ -256,7 +256,7 @@ impl ReadNotes {
     // Keep the first cut and retry through the edge the consumer watches.
     fn record_observation(
         &self,
-        directory: &Weak<crate::directory::Shared>,
+        directory: &super::Reach,
         provider: Space,
         observation: Observation,
     ) -> Option<()> {
@@ -356,12 +356,7 @@ impl ReadNotes {
 
     // A retry takes a local source at its latest cut. An image keeps its
     // cut until a newer one arrives, which also refreshes the view.
-    fn disagree(
-        &self,
-        directory: &Weak<crate::directory::Shared>,
-        provider: Space,
-        cuts: [&SourceCut; 2],
-    ) {
+    fn disagree(&self, directory: &super::Reach, provider: Space, cuts: [&SourceCut; 2]) {
         let mut remote = self.remote.borrow_mut();
         if remote.display
             && let Some(directory) = directory.upgrade()
@@ -378,7 +373,7 @@ impl ReadNotes {
     /// Records the image's own cut and every cut it was computed from.
     fn record_image(
         &self,
-        directory: &Weak<crate::directory::Shared>,
+        directory: &super::Reach,
         space: Space,
         image: &Arc<ExportImage>,
     ) -> Option<()> {
@@ -3191,8 +3186,11 @@ impl Live {
         &self,
         external: Option<commonfabric_core_store::instances::ExternalInstance>,
     ) -> UnavailableReason {
-        let (Some(target), Some(directory)) = (external, self.application.directory.upgrade())
-        else {
+        // An instance of this space needs nothing of the directory.
+        let Some(target) = external else {
+            return UnavailableReason::Refused;
+        };
+        let Some(directory) = self.application.directory.upgrade() else {
             return UnavailableReason::Refused;
         };
         let busy = self.notes.busy_sources.borrow();
