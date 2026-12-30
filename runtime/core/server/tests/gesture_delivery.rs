@@ -105,6 +105,68 @@ async fn check_counter(source: &str, public: bool) {
     assert_eq!(reloaded, "1");
 }
 
+#[tokio::test]
+async fn a_child_writes_a_passed_field_in_the_pages_scope() {
+    let source = r#"
+import {pattern, handler, UI, type PatternState, type Default, type PerSpace, type PerUser} from "@commonfabric/pattern-language";
+interface Props { value: PerSpace<number> }
+const bump = handler<void, Props>((_, s) => { s.value = s.value + 1; });
+const Card = pattern((s: PatternState<Props>) => ({
+  [UI]: <button onClick={bump(s)}>Bump</button>
+}));
+interface State { count: PerSpace<Default<number, 0>> }
+export default pattern((s: PatternState<State>) => ({
+  [UI]: <div><span>{s.count}</span><Card value={s.count} /></div>
+}));"#;
+    for (scope, second) in [("PerSpace", "1"), ("PerUser", "0")] {
+        let source = source.replace("PerSpace<", &format!("{scope}<"));
+        let compiled = compile(&source);
+        let dir = tempfile::tempdir().unwrap();
+        install_source(dir.path(), &source, &compiled);
+        installed::writer(dir.path(), 7, 2);
+        use commonfabric_core_store::{binding::Store, members::Subject};
+        Store::open(installed::path(dir.path(), 7))
+            .unwrap()
+            .set_member(Subject::Everyone, Some(Role::Reader))
+            .unwrap();
+        let mut app = Harness::start(dir, compiled, &[1, 2, 3]).await;
+        assert_eq!(texts(app.view(0), "span"), ["0"]);
+        let press = app.fire(0, click("Bump")).await;
+        assert!(
+            matches!(press.outcome, Some(Outcome::Committed { .. })),
+            "{scope}: {:?}",
+            press.outcome
+        );
+        assert_eq!(texts(app.view(0), "span"), ["1"]);
+        assert_eq!(texts(app.view(1), "span"), [second]);
+        let shared = scope == "PerSpace";
+        if shared {
+            let refused = app.fire(2, click("Bump")).await;
+            assert!(
+                matches!(refused.outcome, Some(Outcome::Refused { .. })),
+                "{:?}",
+                refused.outcome
+            );
+            assert_eq!(texts(app.view(0), "span"), ["1"]);
+        }
+        let other = app.fire(1, click("Bump")).await;
+        assert!(
+            matches!(other.outcome, Some(Outcome::Committed { .. })),
+            "{:?}",
+            other.outcome
+        );
+        app.reload(0).await;
+        app.reload(1).await;
+        for viewer in [0, 1] {
+            assert_eq!(
+                texts(app.view(viewer), "span"),
+                [if shared { "2" } else { "1" }]
+            );
+        }
+        app.shutdown().await;
+    }
+}
+
 /// The page can show a static child before and after it obtains a list.
 /// The child's button needs no output row to supply its arguments.
 #[tokio::test]
