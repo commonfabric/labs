@@ -876,8 +876,6 @@ export interface RowTransport {
  * replacement on reconnect.
  */
 export class WebSocketRowTransport implements RowTransport {
-  readonly requiresStoredOwner = true;
-
   #listener: RowTransportListener | undefined;
   #socket: WebSocket | undefined;
   #removeSocketListeners: (() => void) | undefined;
@@ -898,6 +896,11 @@ export class WebSocketRowTransport implements RowTransport {
   #deployment?: string;
   #retry?: ReturnType<typeof setTimeout>;
   #attempt = 0;
+
+  /** @inheritDoc */
+  get requiresStoredOwner() {
+    return true;
+  }
 
   /** @inheritDoc */
   get welcome() {

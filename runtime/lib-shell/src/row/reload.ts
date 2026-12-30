@@ -477,6 +477,13 @@ export class RowSession {
       this.#opened = opened;
       this.#store.nextSession();
     }
+    // With no receipt to look up, the connection can be ready while the
+    // worker still loads. A view joining a check can still get its answers
+    // after the last action has left the journal.
+    if (!this.#joining && !this.pending.length) {
+      this.#store.stopRecovery();
+      return Promise.resolve();
+    }
     if (subscribed) this.#subscribing.add(subscribed);
     return this.#joining ??= this.#resumeViews();
   }

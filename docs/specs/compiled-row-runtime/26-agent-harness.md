@@ -373,20 +373,22 @@ word _provider_ alone always means a tool provider.
 - **AGENT-26.** A session has a _ceiling_: a bound on the label of anything
   its model may be shown. It is in the snapshot. A child's ceiling is
   within its parent's (AGENT-39).
-- **AGENT-27.** An outcome's model view enters a model request only if the
-  outcome's label is within the ceiling, tested by the kernel. Otherwise the
-  model is shown a _withheld_ outcome: a fixed text, a class, and a handle that
-  names the held value (AGENT-38), with nothing of the content (AH-CFC-6). The
-  handle is derived from the call's identifier and not from the value, so it is
-  the same whatever the value is. An outcome withheld because it has no label is
-  shown with the fixed text and the class and no handle: a value with no label
-  cannot be passed on. The check is the loop's and runs for every tool provider.
+- **AGENT-27.** The loop asks the kernel whether the outer label of an outcome
+  is within the session's ceiling. If it is, the loop checks each labeled part
+  of the view (TOOL-6) within the limits of its enclosing parts. It replaces a
+  part above the ceiling with a withheld marker and a handle for that part
+  before shortening the view. The handle identifies the call and position,
+  independent of the content. Its label covers the entire held part, including
+  any parts inside it. The loop records each decision for replay. If the outer
+  label is above the ceiling, the model sees only fixed text, a class and the
+  handle of the whole outcome (AGENT-38, AH-CFC-6). An outcome without a
+  label is withheld without a handle.
 - **AGENT-28.** The _conversation's label_ is the join of the labels of
   everything that has entered the session's model context: prompt parts, the
   descriptions of the session's tools, and the model views of outcomes. A tool
   whose description is above the ceiling is not offered. It only grows, through
   every turn of the session and through a replacement of context. A withheld
-  outcome adds nothing to it (AH-CFC-7). Its value after each event is recorded.
+  outcome or part adds nothing to it (AH-CFC-7). Its value after each event is recorded.
 - **AGENT-54.** Which inputs a bound prompt shaped is recorded as the
   kernel's `PromptSlotInfluence` atom, apart from the labels a caller
   stated for its inputs. It adds no confidentiality and authorizes nothing
@@ -423,8 +425,10 @@ word _provider_ alone always means a tool provider.
   the same check as a result's text (AGENT-27).
 - **AGENT-32.** The loop substitutes handles and removes identifiers in every
   model view, of a result and of a failure alike (AH-TOOL-10, AH-REF-4). It
-  removes each identity an outcome lists as a referent, and each identity the
-  loop itself put into the call's input in place of a handle, so a tool that
+  removes each identity the visible view lists as a referent. A reference
+  named only inside a withheld part cannot affect visible text. A referent
+  with no typed position belongs to the outer view. The loop also removes each
+  identity it put into the call's input in place of a handle, so a tool that
   repeats its input shows the model no address. Other text of the form of an
   address is text: it mints no handle (AGENT-35), a reference position refuses
   it (AGENT-36), and it carries the outcome's label. No path carries a
@@ -584,11 +588,10 @@ govern them. The proposed arrangements are subject to the rulings below.
 | What is needed | Where it belongs | Proposed |
 | --- | --- | --- |
 | A bound on what an agent's session writes. IDENT-13 runs an event of such a session as the person. Nothing gives its arguments a confidentiality for what the agent's model had read, and CALL-2 leaves no part of an event to carry one. | [Identity and delegation](22-identity-and-delegation.md), as a row of [Rulings needed](08-labels-and-policy.md#rulings-needed) beside the two rows on an agent's session | The server gives every argument of every event of a session that stated a bound on reads (IDENT-17) a confidentiality of at least that bound. A server that does this lists a feature by name, and the Fabric provider requires the feature when it opens ([CONN-8](17-connection-and-compatibility.md#opening-a-session)). A session that states no bound gets no floor, so under an enforcing mode the provider opens none (TOOL-13). |
-| A label with a verb's result. `Outcome` carries none, and a read's rows do ([CLIENT-20](09-client-and-rendering.md)). | [Invocation and outcomes](20-invocation-and-outcomes.md) | An outcome's result and its reason's detail carry label identifiers as a row does. Until they do, the Fabric provider gives each the engine session's bound on reads as its label, which is sound because the server sends such a session nothing above it (TOOL-18). The cost is that the conversation's label reaches the ceiling at the first result a verb returns. |
 | A label for a description. LABEL-96 gives a bundle no label of its own, and who may read an instance's interface is an open row of module 08. | That row of [Rulings needed](08-labels-and-policy.md#rulings-needed) | Until it is ruled, a description has the label of its instance's existence (TOOL-16). |
 | Labels a client can compute with. A row's label identifiers are local to an engine session, and entries are redacted for the viewer (CLIENT-20). The harness joins and tests labels from several engine sessions, a sandbox, and tool endpoints. | [Client and rendering](09-client-and-rendering.md), and the client library | The client library returns the kernel's `Label` for each row and each result. An entry the viewer may not see whole is an atom that joins and compares by its identity. |
 | Where a proposal is kept, and how a client learns that a verb needs a person's confirmation. EFFECT-45 says a tool call that needs one is stored as a proposal, and no module says where, how the Common Fabric shell finds it, or how the sender learns that the person's own event settled it. | [Effects and agents](10-effects-and-agents.md#tools), [Interface and reads](19-interface-and-reads.md) | `described` says of a verb that it needs a person's evidence. A proposal is a row in the person's home space, written by a verb that a delegation to an agent may cover. The shell lists it there, and the person's event names it. The harness follows the row (TOOL-19). |
-| What the harness's sink does with a request, and the pattern that holds requests. EFFECT-48 names the sink, and [Surfaces](24-surfaces.md#the-agent-harness) has a worker follow a view of requests and claim one by a verb. Nothing connects the two, and no module states the view, the verb that claims, or the verb that records a result. | [Effects and agents](10-effects-and-agents.md#the-agent-harness) | The sink's connector is part of the server and writes each request as a row of a pattern that ships with the engine, with the sink's integrity and with the part of the request the person authored marked as theirs. The harness accepts no connection from a server (RUN-15). |
+| How a harness finds and answers a request from a pattern | [Effects and agents](10-effects-and-agents.md#the-agent-harness) | The space that asks keeps the request in its outbox. A worker follows the person's requests and uses the space instance's verbs to take a lease and record the result (EFFECT-84, EFFECT-85). The harness accepts no connection from a server (RUN-15). |
 | Which instances an agent made. LIFE-68 lists the principal that made each, and under IDENT-13 that is the person. | [Lifecycle and migration](13-lifecycle-and-migration.md) | The listing also states the delegate that IDENT-16 recorded (TOOL-20). |
 | Three things of the kernel: checking a `PromptSlotBound` record, the `PromptSlotInfluence` atom, and the label of an external ingest by its origin, which module 08 lists as an open row. | [Labels and policy](08-labels-and-policy.md), and the kernel crate | The kernel holds all three, under the correspondence procedure. |
 | A client library that links no server. This is a change to a crate and not to a module: the Rust client library depends on the server, the executor, and the compiler (G-047). | The contracts lane | The library is split so that a client links none of them (AGENT-4). |

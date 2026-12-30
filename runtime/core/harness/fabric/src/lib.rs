@@ -830,6 +830,74 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_binding_uses_a_released_reference_at_its_declared_position() {
+        let context = CallContext {
+            call: "call_1".into(),
+            session: "session_1".into(),
+            run: "run_1".into(),
+            ceiling: Label::default(),
+            conversation: Label::default(),
+            evidence: vec![],
+            delegate: None,
+            deadline: Timestamp(client::now() + 60_000),
+        };
+        let address = row(10, 3).to_string();
+        let order = row(10, 4).to_string();
+        let reference = |pointer: &str, identity: &str| Reference {
+            pointer: pointer.into(),
+            referent: Referent {
+                identity: identity.into(),
+                kind: "instance".into(),
+                space: None,
+                label: Some(people(&["ada"])),
+                shape: "an order".into(),
+            },
+            held: None,
+        };
+        let references = [
+            reference("/reference", &address),
+            reference("/handles/0", &order),
+        ];
+        let canceled = Canceled::new();
+        let tool = ToolName::new("fabric_call").unwrap();
+        let input = json!({});
+        let call = Call {
+            observations: None,
+            ifc: None,
+            context: &context,
+            tool: &tool,
+            input: &input,
+            references: &references,
+            canceled: &canceled,
+            files: &Unused,
+            progress: &Unused,
+        };
+        let mut args = json!({"reference":"h_instance"});
+        views::bindings(call, "bind", &mut args).unwrap();
+        assert_eq!(args, json!({"binding":address}));
+        assert!(views::bindings(call, "bind", &mut json!({"binding":address})).is_err());
+        assert!(
+            views::bindings(
+                call,
+                "bind",
+                &mut json!({"reference":"h_instance","binding":"another"})
+            )
+            .is_err()
+        );
+        let mut args =
+            json!({"bindings":{"count":3},"handles":["h_order"],"references":{"order":0}});
+        views::bindings(call, "create", &mut args).unwrap();
+        assert_eq!(args, json!({"bindings":{"count":3,"order":order}}));
+        for mut args in [
+            json!({"references":{"order":1}}),
+            json!({"references":{"order":0},"bindings":{"order":3}}),
+            json!({"bindings":{"order":address}}),
+        ] {
+            assert!(views::bindings(call, "create", &mut args).is_err());
+        }
+    }
+
     #[tokio::test]
     async fn a_closed_provider_answers_no_call() {
         let configured = Configured::valid();

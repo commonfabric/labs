@@ -2106,6 +2106,22 @@ describe("Compiled-row shell", () => {
     }
   });
 
+  it("reconnects before the view is ready when no action needs an answer", async () => {
+    const { original, events, commits } = run(disk());
+    const view = Promise.withResolvers<void>();
+    try {
+      await original.boot();
+      original.disconnected();
+      await original.reconnected(undefined, undefined, view.promise);
+      view.resolve();
+      original.submit(events[0], "Edit");
+      expect(commits).toEqual(["e1"]);
+    } finally {
+      view.resolve();
+      original.close();
+    }
+  });
+
   it("asks for outcomes only after every view that moves has subscribed", async () => {
     const { original, peer, events } = run(disk());
     let asked = 0;

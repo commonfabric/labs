@@ -1208,9 +1208,7 @@ pub(super) fn invocation(
     };
     // Only system verbs bind the worker or delegate to its signing key.
     // A browser must pass the same checks as a directory client.
-    if live.application.effects.harness_target(instance).is_some()
-        || live.application.supplied.contains(installed.hash)
-    {
+    if live.application.supplied.contains(installed.hash) {
         return Some(export);
     }
     // Directory subscriptions retain their checked controls for both

@@ -2368,8 +2368,10 @@ export class RowClientHost {
           }
         }
         const opening = delivery.kind === "first" && !live &&
-          this.#subscriptions.get(delivery.subId)?.opened === undefined &&
-          !this.#recoveringSubs.size && !this.#deferredFrames.size;
+            this.#subscriptions.get(delivery.subId)?.opened === undefined &&
+            !this.#recoveringSubs.size && !this.#deferredFrames.size
+          ? delivery.subId
+          : undefined;
         return this.#deliver(
           delivery,
           epoch,
@@ -2553,19 +2555,6 @@ export class RowClientHost {
       }
     }
     const fragment = codec.encodeDelivery(passed, ordinal, mode, answer);
-    if (drawn && delivery.kind === "first") {
-      // A press can precede the worker's reply for the page already on screen.
-      if (epoch === this.#recoveryEpoch) {
-        const seq = this.#renderSequences.get(delivery.rows) ?? delivery.seq;
-        this.#shown = new Map(this.#shown).set(delivery.subId, seq);
-      }
-      this.#apply(drawn);
-      this.#drawing = {
-        subId: delivery.subId,
-        replaced: false,
-        checks: [],
-      };
-    }
     const accept = (payload: Bytes) => {
       this.#heldPlanHashes = [
         ...codec.decodeDelivery(
@@ -2588,7 +2577,31 @@ export class RowClientHost {
         return done?.();
       });
     }
-    return this.#enter("deliver", () => core.deliver(fragment), (payload) => {
+    const deliver = () => {
+      // Let the worker check the drawing while the host mounts it. The
+      // reply still enters the host only after the drawing owns its gestures.
+      const reply = core.deliver(fragment);
+      if (!drawn || delivery.kind !== "first") return reply;
+      try {
+        // A press can precede the worker's reply for the page already on screen.
+        if (epoch === this.#recoveryEpoch) {
+          const seq = this.#renderSequences.get(delivery.rows) ?? delivery.seq;
+          this.#shown = new Map(this.#shown).set(delivery.subId, seq);
+        }
+        this.#apply(drawn);
+        this.#drawing = {
+          subId: delivery.subId,
+          replaced: false,
+          checks: [],
+        };
+      } catch (error) {
+        // A failed mount ends the session, including any outstanding call.
+        if (reply instanceof Promise) reply.catch(() => {});
+        throw error;
+      }
+      return reply;
+    };
+    return this.#enter("deliver", deliver, (payload) => {
       accept(payload);
       this.#dirty = true;
       return done?.();
@@ -2596,7 +2609,7 @@ export class RowClientHost {
   }
 
   /** Releases a space's deferred frames before scheduling paint or replay. */
-  #resumeAfterBaseline(epoch: number, opening = false): void | Promise<void> {
+  #resumeAfterBaseline(epoch: number, opening?: number): void | Promise<void> {
     if (this.#closing || epoch !== this.#recoveryEpoch) return;
     for (const frame of this.#deferredFrames) {
       const { ready, deferred } = this.#partitionFrame(
@@ -2629,11 +2642,21 @@ export class RowClientHost {
     // opening replies have drained so the browser can observe the page's
     // parts on the next frame. A slow part never holds up its siblings.
     if (
-      opening && this.#options.core.deliverAndTick && !this.#queue.length &&
-      !this.#tickQueued && !this.#closing
+      opening !== undefined && this.#options.core.deliverAndTick &&
+      !this.#closing
     ) {
+      // A tick queued by the frame can sit behind replies for the next
+      // screen. Paint the visible parts now. The queued tick will see only
+      // work received after this paint.
+      const visible = this.#parts.openedOnScreen(opening);
+      if (!visible && (this.#tickQueued || this.#queue.length)) {
+        return this.#requestPaint();
+      }
       for (const sub of this.#subscriptions.values()) {
-        if (sub.view.page !== undefined && sub.opened === undefined) {
+        if (
+          sub.view.page !== undefined && sub.opened === undefined &&
+          (!visible || this.#parts.openedOnScreen(sub.view.subId))
+        ) {
           return this.#requestPaint();
         }
       }

@@ -543,7 +543,7 @@ impl Execution<'_> {
         let (Some(live), Input::Verb(peer, _, _, Origin::Live(_))) = (self.live, input) else {
             return Err(ReasonClass::Unsupported(Unsupported::Call));
         };
-        if paired || installed.branch.is_some() || self.request.is_some() {
+        if paired || installed.branch.is_some() {
             return Err(ReasonClass::Unsupported(Unsupported::Call));
         }
         live.application
@@ -1450,9 +1450,8 @@ impl Live {
             principal: actor,
             role,
             delegated: session.is_some_and(|peer| peer.session.acts_for),
-            signer: &call.session_key,
         };
-        if let Err(class) = self.system_admits(&registry, row.plan, call.instance, verb.0, acting) {
+        if let Err(class) = self.system_admits(row.plan, verb.0, acting) {
             return Ok((self, Delivered::refused(class)));
         }
         let mut labels = LabelDictionary::new();
@@ -1475,26 +1474,6 @@ impl Live {
         {
             let refused = ReasonClass::Unsupported(Unsupported::Proposal);
             return Ok((self, Delivered::refused(refused)));
-        }
-        let mut request = None;
-        if registry.harness_target(call.instance).is_some() {
-            let fields = fields.iter().map(|(&id, value)| (id, value.clone()));
-            let arguments =
-                encode_resolved(&fields.collect()).map_err(|_| "Unencodable request arguments")?;
-            let opened = registry.open_request(
-                self.core.store(),
-                actor,
-                session
-                    .and_then(|peer| peer.verified.write_bound())
-                    .as_ref(),
-                call.instance,
-                verb.0,
-                &arguments,
-            )?;
-            match opened {
-                Ok(opened) => request = Some(opened),
-                Err(class) => return Ok((self, Delivered::refused(class))),
-            }
         }
         self = self.prepare_actor(actor, call.instance, &installed, settings)?;
         if reads_home(&installed.plan) {
@@ -1542,9 +1521,7 @@ impl Live {
         let mut seed = [0; 32];
         getrandom::fill(&mut seed)?;
         let queued = entry.queue(row.plan.0, vec![], None, time, seed);
-        let notice = request.as_ref().map(|request| *request.row.id.as_bytes());
-        let mut execution = self.execution();
-        execution.request = request;
+        let execution = self.execution();
         let prepared = execution.run(
             Input::Call(&Received {
                 session: caller,
@@ -1598,10 +1575,7 @@ impl Live {
         }
         effects.writer = call.provenance.clone();
         effects.creator_delegate = call.delegate;
-        let mut others = effects.others().map(|(id, _)| *id).collect::<Vec<_>>();
-        if let Some(id) = notice {
-            others.extend(self.stage_notice(&queued, target, id, &mut overlay, &mut effects)?);
-        }
+        let others = effects.others().map(|(id, _)| *id).collect::<Vec<_>>();
         let person = (actor, maker.as_deref());
         let mut issues = causes_rules(&overlay, &requests, &effects)
             && self.stage_issues(&queued, person, call.instance, &installed, &mut overlay)?;
@@ -1619,9 +1593,7 @@ impl Live {
             settings,
             None,
         )?;
-        // The queue of an agent's harness reads the new request itself.
-        self.application.pending |=
-            !report.outbox.is_empty() || notice.is_some() && !report.changed.is_empty();
+        self.application.pending |= !report.outbox.is_empty();
         if !report.changed.is_empty() {
             self.publish_response(call.instance)?;
             for other in others {
@@ -1651,14 +1623,9 @@ impl Live {
         self.application
             .receipts
             .deliver_to(self.core.store(), actor, target, &mut receipt)?;
-        // The label describes a result or a detail, so it goes only with one
-        // that this space shows the person, as for a direct call.
-        let shown = match &receipt.disposition {
-            Disposition::Committed { result, .. } => matches!(result, call::Shown::Value(_)),
-            Disposition::Refused { reason } => reason.detail().is_some(),
-            _ => false,
-        };
-        let observation = observation.filter(|_| shown);
+        // Even a refusal without detail can depend on a private row.
+        let observation =
+            observation.filter(|_| !matches!(receipt.disposition, Disposition::Undisclosed));
         Ok(match receipt.disposition {
             Disposition::Committed { .. } => Answer {
                 refusal: None,
@@ -1673,6 +1640,7 @@ impl Live {
             // so a changed plan does not say that it did not run.
             hidden => Answer {
                 unknown: hidden != Disposition::Fault,
+                observation,
                 ..Answer::unchanged(hidden)
             },
         })

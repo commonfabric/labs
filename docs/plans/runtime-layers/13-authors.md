@@ -56,8 +56,7 @@ the space: Home, with 13 lists in `patterns/system/home/model.ts:112-152` and 2
 in `home/inbox.ts:57-58`; `memberships` in
 `patterns/system/fabrichat/directory.tsx:36`; and `reviews` in
 `patterns/examples/bakery-reviews/main.tsx:45`, safe because its event has the
-labels too. `home/main.tsx:139-155` gives out two of Home's lists, as
-`agentNotices` and `agentRuns`, without asking who reads.
+labels too. `home/main.tsx` gives out `agentRuns` without asking who reads.
 
 Only the owner can read a Home today, also through their devices and agents.
 `SpaceInstance::check` (`exec/src/space_instance/verbs.rs:269`) lets nobody else

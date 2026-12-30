@@ -320,10 +320,28 @@ describe("protocol", () => {
     }
   });
 
+  it("round trips the label of a refusal without a detail", () => {
+    const reply = {
+      kind: "refused",
+      generation: 1n,
+      reason: { class: "budget" },
+      dispositionLabel: { id: 1, label: "0000000000000000" },
+    } as const;
+    const w = new FrameWriter("payload");
+    writeResponse(w, reply);
+    expect(readResponse(new FrameReader(w.finish(), "payload"))).toEqual(reply);
+    expect(() =>
+      writeResponse(new FrameWriter("payload"), {
+        ...reply,
+        kind: "undisclosed",
+      })
+    ).toThrow();
+  });
+
   it("validates observations even when it skips a future bound", async () => {
     const path = new URL("../../core/server/tests/limits.hex", import.meta.url);
     const vectors = (await Deno.readTextFile(path)).trim().split("\n");
-    expect(vectors.length).toBe(limits.length + 4);
+    expect(vectors.length).toBe(limits.length + 6);
     for (const [index, vector] of vectors.entries()) {
       const w = new FrameWriter("payload");
       w.blob(Uint8Array.fromHex(vector));
