@@ -8,7 +8,7 @@ use std::{
     },
 };
 
-use commonfabric_core_ir::plan::{ExecutablePlan, FieldUse, HandlerId, Scope};
+use commonfabric_core_ir::plan::{ExecutablePlan, FieldUse, HandlerId, RefKind, Scope, TypeDef};
 use commonfabric_core_kernel::{Atom, Clearance, FactoredLabel};
 use commonfabric_core_store::schema::outcome::ReasonClass;
 
@@ -47,23 +47,55 @@ fn field_scope(plan: &ExecutablePlan, column: &FieldUse) -> Scope {
 /// receive the request before the handler can choose which writes to make.
 pub fn response_role(plan: &ExecutablePlan, receiver: HandlerId) -> Role {
     let declared = declared_role(plan, receiver);
-    let effects = &plan.handlers[&receiver].effects;
-    let shared =
-        !effects.creates_instances.is_empty() || !effects.writes_through_parameters.is_empty();
-    effects
-        .writes
-        .iter()
-        .map(|field| field_scope(plan, field))
-        .chain(
-            effects
-                .creates
-                .iter()
-                .chain(&effects.removes)
-                .map(|id| plan.relations[id].scope),
-        )
-        .chain(shared.then_some(Scope::PerSpace))
-        .filter_map(|scope| needed_role(scope, declared))
-        .fold(declared.unwrap_or(Role::Reader), Role::max)
+    let handler = &plan.handlers[&receiver];
+    let effects = &handler.effects;
+    let mut required = declared.unwrap_or(Role::Reader);
+    let mut include = |scope| {
+        if let Some(role) = needed_role(scope, declared) {
+            required = required.max(role);
+        }
+    };
+    for field in &effects.writes {
+        include(field_scope(plan, field));
+    }
+    for id in effects.creates.iter().chain(&effects.removes) {
+        include(plan.relations[id].scope);
+    }
+    if !effects.creates_instances.is_empty() {
+        include(Scope::PerSpace);
+    }
+    // A reference can point to any relation with its row type. The answer
+    // has not arrived yet, so the handler has not chosen a row.
+    for (parameter, fields) in &effects.writes_through_parameters {
+        let input = handler
+            .state
+            .get(parameter)
+            .and_then(|id| plan.inputs.get(id));
+        let ty = input.map(|input| &plan.types[input.ty.0 as usize]);
+        let Some(TypeDef::Reference {
+            kind:
+                RefKind::RowRef { row_type }
+                | RefKind::FieldRef { row_type, .. }
+                | RefKind::Writable { row_type, .. },
+        }) = ty
+        else {
+            include(Scope::PerSpace);
+            continue;
+        };
+        let mut found = false;
+        for (&relation, def) in &plan.relations {
+            if def.row_type == *row_type {
+                found = true;
+                for &field in fields {
+                    include(field_scope(plan, &FieldUse { relation, field }));
+                }
+            }
+        }
+        if !found {
+            include(Scope::PerSpace);
+        }
+    }
+    required
 }
 
 /// Returns the scope of a write, including an override on a shared row.

@@ -4224,28 +4224,27 @@ impl Execution<'_> {
                 Change::Enqueue(id, payload) => {
                     let effect = &plan.effects[id];
                     let response_role = match input {
-                        Input::Demand(..) | Input::Issue(.., true) => None,
+                        Input::Demand(..) => None,
                         Input::Issue(.., false) => {
                             note("Request refused (budget): the rule has no allowance".into());
                             continue;
                         }
-                        Input::Member(..) | Input::Response(..) => {
-                            if !access.is_some_and(Role::can_write) {
-                                note("Request refused (role): the request needs a writer".into());
-                                continue;
-                            }
-                            None
-                        }
-                        Input::Verb(..) | Input::Call(..) => {
-                            let required = response_role(plan, effect.receiver);
-                            if access.is_none_or(|role| role < required) {
+                        // The marker gets the result directly. No handler runs.
+                        Input::Issue(_, rule, ..) if rule.0 == id.0 => None,
+                        _ => {
+                            let origin = match input {
+                                Input::Verb(..) | Input::Call(..) => required,
+                                _ => required.max(Role::Writer),
+                            };
+                            let needed = origin.max(response_role(plan, effect.receiver));
+                            if access.is_none_or(|role| role < needed) {
                                 note(format!(
-                                    "Request refused (role): the answer needs {}",
-                                    required.name()
+                                    "Request refused (role): the request needs {}",
+                                    needed.name()
                                 ));
                                 continue;
                             }
-                            Some(required)
+                            Some(needed)
                         }
                     };
                     let service = self.service(registry, &effect.sink)?;

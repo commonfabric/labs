@@ -869,6 +869,47 @@ fn the_answer_uses_the_scope_of_each_field_and_the_declared_role() {
     assert_eq!(response_role(&plan, RECEIVER), Role::Owner);
 }
 
+#[test]
+fn the_answer_checks_every_possible_destination_of_a_reference() {
+    use commonfabric_core_exec::space_instance::response_role;
+    use fixture::*;
+
+    let mut plan = application_with_answer(false, Some(Scope::PerSpace));
+    let input = InputId(1);
+    plan.inputs.insert(
+        input,
+        InputDef {
+            ty: REF,
+            kind: InputKind::Reference {
+                reads: Default::default(),
+                writes: [KEY].into(),
+            },
+            default: None,
+            requires_integrity: None,
+            wish: None,
+            scope: None,
+        },
+    );
+    let handler = plan.handlers.get_mut(&RECEIVER).unwrap();
+    handler.effects.creates.clear();
+    handler.state.insert(ParameterId(1), input);
+    handler
+        .effects
+        .writes_through_parameters
+        .insert(ParameterId(1), [KEY].into());
+    plan.interface.field_scopes.insert(
+        FieldUse {
+            relation: REL,
+            field: KEY,
+        },
+        Scope::PerUser,
+    );
+    assert_eq!(response_role(&plan, RECEIVER), Role::Reader);
+    plan.relations
+        .insert(RelationId(99), plan.relations[&REL].clone());
+    assert_eq!(response_role(&plan, RECEIVER), Role::Writer);
+}
+
 #[tokio::test]
 async fn a_readers_press_sends_only_when_the_answer_is_theirs_to_write() {
     timeout(LIMIT, async {
