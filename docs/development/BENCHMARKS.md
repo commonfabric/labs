@@ -353,10 +353,11 @@ times that in the installed apps, on a copy of the server that
 | Steady edits | People change the titles of 20 shared notes at a fixed rate. Each note is open for ten people. | From each edit, until its editor has the receipt (**saved**) and until each other person has received the change (**seen**). |
 
 The pages run in the web shell on the simulated connection of `bench-apps`. The
-voters and the editors of notes have no browser and no simulated delay. The server
-treats their connections as those of web pages, and their writes are signed before
-the clock starts. A connection of a service would measure something else: the
-server holds a change for it until the next delivery tick, up to 16 ms later.
+voters and the editors of notes have no browser and no simulated delay. Their
+writes are signed before the clock starts. They connect as a web page does, open
+the app's page, and name the page's own handler, as a press on the page does. The
+server then sends the change at once. It holds the change of a program's call, which
+names an exported verb, until its next delivery, up to 16 ms later.
 
 A whole burst is one sample, and the first burst of each kind is discarded. The
 server can answer a call with "busy" during a burst. The writer then sends the call
