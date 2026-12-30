@@ -7,7 +7,7 @@ import { type AllUsage, readUsage } from "../router-usage.ts";
 import { usagePage } from "../usage-overview.ts";
 import type { UsageRead } from "../usage-page.ts";
 import { nearestLimit, problems, projections } from "../usage-problems.ts";
-import { trend } from "../usage-refusals.ts";
+import { refusalStatus, trend } from "../usage-refusals.ts";
 import { finalLines, soFarLine, startLine } from "./ai-usage-lines.ts";
 import { HOUR_MS, report, settingsLine } from "./router-usage-reports.ts";
 
@@ -96,7 +96,7 @@ describe("usagePage()", () => {
     const read = readOf(hourOf(A, HOUR, 3, { refusals: 3 }));
     const { body, status } = pageOf(read, HOUR + 6 * HOUR_MS);
     expect(headline(body)).toBe(
-      "No report for 4h. In the last one, at least 3 clients had requests refused for a reason not known here",
+      "No report for 5h. In the last one, at least 3 clients had requests refused for a reason not known here",
     );
     expect(status).toBe("unknown");
     expect(body).toContain("this is no fault by itself");
@@ -207,36 +207,44 @@ describe("usagePage()", () => {
 });
 
 describe("refusals on the page", () => {
+  const refusing = settingsLine(A, "applied", HOUR, {
+    connections: { enforce: true },
+  });
+
   it("is not alarmed by a limit that turns a few away", () => {
-    const { body, status } = pageOf(readOf(
-      hourOf(A, HOUR, 40, { "route-limit-refusals": 2 }),
-    ));
-    expect(headline(body)).toBe(
-      "At least 2 clients (5%) had requests refused by a limit",
-    );
-    expect(status).toBe("good");
-    expect(body).not.toContain("<article");
+    expect(refusalStatus("limit", { least: 0, of: 40 })).toBe("good");
+    expect(refusalStatus("limit", { least: 2, of: 40 })).toBe("good");
+    expect(refusalStatus("limit", { least: 40, of: 40 })).toBe("warn");
   });
 
   it("warns of a limit that turns many away, and is never red for it", () => {
-    const { body, status } = pageOf(readOf(
-      hourOf(A, HOUR, 40, { "route-limit-refusals": 40 }),
-    ));
+    const { body, status } = pageOf(readOf([
+      refusing,
+      ...hourOf(A, HOUR, 40, { "connections-past-limit": 40 }),
+    ]));
     expect(status).toBe("warn");
     expect(body).toContain("is probably wrong. The clients are not.");
   });
 
   it("is never red for a reason that is not known", () => {
-    expect(pageOf(readOf(hourOf(A, HOUR, 9, { refusals: 9 }))).status)
-      .toBe("warn");
+    for (const resource of ["refusals", "route-limit-refusals"]) {
+      const { body, status } = pageOf(
+        readOf(hourOf(A, HOUR, 9, { [resource]: 9 })),
+      );
+      expect(status).toBe("warn");
+      expect(headline(body)).toContain("for a reason not known here");
+    }
   });
 
   it("names each group in the first sentence, our own fault first", () => {
-    const { body } = pageOf(readOf(hourOf(A, HOUR, 9, {
-      "route-limit-refusals": 1,
-      refusals: 2,
-      "streams-refused-by-host": 6,
-    })));
+    const { body } = pageOf(readOf([
+      refusing,
+      ...hourOf(A, HOUR, 9, {
+        "connections-past-limit": 1,
+        refusals: 2,
+        "streams-refused-by-host": 6,
+      }),
+    ]));
     expect(headline(body)).toBe(
       "At least 6 clients had requests refused through a fault of ours, 2 for a reason not known here, and 1 by a limit",
     );
@@ -370,7 +378,7 @@ describe("problems()", () => {
     expect(first).toBeUndefined();
     expect(one.todo).toMatch(/^It has gone on for 2 hours\. Read the reasons/);
     expect(one.who).toContain("In every hour since 2026-12-22 08:00 UTC");
-    expect(one.cause).toContain("one client received 45% of all data");
+    expect(one.cause).not.toContain("one client received");
     const [login, read] = one.commands!;
     expect(login).toContain(`gcloud compute ssh ${B} --project p `);
     expect(read).toBe(

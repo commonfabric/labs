@@ -497,14 +497,14 @@ describe("usageDetailsPage()", () => {
       const reached = reachedLine(HOUR, 0, "loom", 600, 500, true);
       const start = startLine(later(1), 1);
       const { status, found } = now(reached, start);
-      expect(status).toBe("bad");
+      expect(status).toBe("warn");
       expect(found).toContain(
         "passed the daily limit of 500 tokens at 05:00 UTC. The counter has started again since",
       );
       expect(found).not.toContain("refused");
       const soFar = (ceiling: number) =>
         now(reached, start, soFarLine(later(2), 1, ENDS, "loom", 10, ceiling));
-      expect(soFar(500).status).toBe("bad");
+      expect(soFar(500).status).toBe("warn");
       // An operator raised the limit.
       expect(soFar(5000)).toMatchObject({ status: "good" });
     });
@@ -513,7 +513,7 @@ describe("usageDetailsPage()", () => {
       const { status, found } = now(
         soFarLine(HOUR, 0, ENDS, "loom", 1200, 1000),
       );
-      expect(status).toBe("bad");
+      expect(status).toBe("warn");
       expect(found).toContain("AI: loom passed the daily limit of 1,000 tokens,");
       expect(found).not.toContain("near");
       expect(found).not.toContain("120%");
@@ -553,7 +553,13 @@ describe("usageDetailsPage()", () => {
           .body,
         `${max} of 100`,
       )[0].match(/<b class="(\w+)"/)?.[1];
-    expect([bar(79), bar(80), bar(100)]).toEqual(["green", "amber", "red"]);
+    expect([bar(79), bar(80), bar(100)]).toEqual(["green", "amber", "amber"]);
+    const ai = (refusing: boolean) =>
+      rowsWith(
+        page([], [soFarLine(HOUR, 0, ENDS, "loom", 100, 100, { refusing })]).body,
+        "100 of 100",
+      )[0].match(/<b class="(\w+)"/)?.[1];
+    expect([ai(false), ai(true)]).toEqual(["amber", "red"]);
   });
 
   it("tells routers without a limit from routers without a report", () => {
@@ -584,7 +590,22 @@ describe("usageDetailsPage()", () => {
     expect(usageDetailsPage({}, NOW).body).not.toContain("Nothing is near a limit");
   });
 
-  it("is red when the source that answered says that a limit is passed", () => {
+  it("says what each kind of refusal means, and how many met it", () => {
+    const { body } = page([
+      report(A, HOUR, "principal", "refusals", { scopes: 2, max: 30 }),
+    ]);
+    const kinds = body.split("<article ").slice(1);
+    expect(kinds).toHaveLength(6);
+    const [met, ...others] = [
+      ...kinds.filter((kind) => kind.startsWith('id="refusals"')),
+      ...kinds.filter((kind) => !kind.startsWith('id="refusals"')),
+    ];
+    expect(met).toContain("at least 2 clients, up to 30 by one of them");
+    for (const kind of others) expect(kind).toContain("<dd>none</dd>");
+    expect(body).toContain("or would have: it only reports");
+  });
+
+  it("says that a limit is passed also when the other source fails", () => {
     const failure = { since: NOW, reason: "HTTP 403" };
     const past = report(A, HOUR, "principal", "requests", { past_ceiling: 1 });
     const near = report(A, HOUR, "principal", "requests", {
@@ -597,13 +618,13 @@ describe("usageDetailsPage()", () => {
         ai: readAiUsage([]),
         [which]: failure,
       }, NOW).status;
-    expect(status(past, "aiFailure")).toBe("bad");
+    expect(status(past, "aiFailure")).toBe("warn");
     expect(status(near, "aiFailure")).toBe("unknown");
     // What was read before the fault may no longer hold.
     expect(status(past, "routersFailure")).toBe("unknown");
     expect(usageDetailsPage({
       routersFailure: failure,
-      ai: readAiUsage([reachedLine(HOUR, 0, "loom", 6, 5)]),
+      ai: readAiUsage([reachedLine(HOUR, 0, "loom", 6, 5, true)]),
     }, NOW).status).toBe("bad");
   });
 
@@ -612,7 +633,7 @@ describe("usageDetailsPage()", () => {
       [ceilingLine(A, HOUR + HOUR_MS, NOW - 60_000)],
       [reachedLine(NOW - 60_000, 0, "loom", 600, 500)],
     );
-    expect(status).toBe("bad");
+    expect(status).toBe("warn");
     expect(body).toContain("The count starts again at 07:00 UTC.");
     expect(body).toContain("The count starts again at 00:00 UTC.");
   });

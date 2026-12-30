@@ -107,15 +107,15 @@ export const REFUSAL_KINDS: readonly RefusalKind[] = [
   {
     resource: "route-limit-refusals",
     scope: "principal",
-    group: "limit",
+    group: "unknown",
     name: "Too many streams",
     did: "could not open a further stream to a host",
     meaning:
-      "One session, or the host of a space, has as many streams as the router permits.",
+      "A session, the host of a space, or the whole router has as many streams as it may. The reports do not say which.",
     right: "One program opens very many spaces at once.",
-    wrong: "Many clients meet it. Then a host is full, or the limit is too low.",
+    wrong: "Many clients meet it. Then a host or the router is full, which is a fault of ours, or the limit is too low.",
     todo:
-      "See which limit it was. A line names the host, not the client. If it is a host's limit, spaces must move to other hosts, or the limit must rise.",
+      "See which limit it was. A line names the host, not the client. With session-route-limit, one program has too many. With host-route-limit or route-limit, spaces must move to other hosts, or the limit must rise.",
     units: [LINK],
     grep: "route-limit",
     link: { href: `${README}#bounds`, text: "the router's limits" },

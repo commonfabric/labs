@@ -156,12 +156,12 @@ describe("usage tile", () => {
       .toMatchObject({ sub: "2 without one in 72 hours" });
   });
 
-  it("is red for a passed ceiling before the first report", async () => {
+  it("is orange for a passed ceiling before the first report", async () => {
     answers.x_usage = () =>
       queryResult([ceilingLine(HOST, HOUR + HOUR_MS, NOW)]);
     expect(await createUsage(() => NOW).collect(context(TABLES)))
       .toMatchObject({
-        status: "bad",
+        status: "warn",
         value: "past a limit",
         sub: "no report in 72 hours",
       });
@@ -238,7 +238,26 @@ describe("usage tile", () => {
       .toMatchObject({ value: "10 clients" });
   });
 
-  it("is orange near a limit or with faulty reports, and red past one", async () => {
+  it("is red when a fault of ours turned many clients away", async () => {
+    answers.y_usage = () =>
+      queryResult([report("memory-router-y-bbbb", HOUR, "space", "requests")]);
+    const view = (resource: string, scopes: number) => {
+      answers.x_usage = () =>
+        queryResult([report(HOST, HOUR, "principal", resource, { scopes })]);
+      return createUsage(() => NOW).collect(context(TABLES));
+    };
+    expect(await view("streams-refused-by-host", 3)).toMatchObject({
+      status: "bad",
+      value: "requests refused",
+      sub: "report 25m ago",
+    });
+    expect(await view("streams-refused-by-host", 2))
+      .toMatchObject({ status: "good" });
+    expect(await view("route-limit-refusals", 30))
+      .toMatchObject({ status: "good" });
+  });
+
+  it("is orange near a limit, past one, and with faulty reports", async () => {
     answers.y_usage = () =>
       queryResult([report("memory-router-y-bbbb", HOUR, "space", "requests")]);
     const view = (numbers: Record<string, unknown>) => {
@@ -252,7 +271,7 @@ describe("usage tile", () => {
       sub: "report 25m ago",
     });
     expect(await view({ max: 101, ceiling: 100, past_ceiling: 1 }))
-      .toMatchObject({ status: "bad", value: "past a limit" });
+      .toMatchObject({ status: "warn", value: "past a limit" });
     expect(await view({ max: null })).toMatchObject({
       status: "warn",
       value: "needs a look",
@@ -290,7 +309,7 @@ describe("usage tile", () => {
       expect(html).toContain('href="/usage-details#ai"');
     });
 
-    it("is orange near an AI ceiling and red past one", async () => {
+    it("is red past an AI ceiling only when that refuses calls", async () => {
       answers.ai_usage = () => queryResult([soFar(800)]);
       const view = () => createUsage(() => NOW).collect(context(TABLES, AI));
       expect(await view()).toMatchObject({
@@ -299,6 +318,12 @@ describe("usage tile", () => {
       });
       answers.ai_usage = () =>
         queryResult([reachedLine(NOW - 60_000, 0, "loom", 7, 5)]);
+      expect(await view()).toMatchObject({
+        status: "warn",
+        value: "past a limit",
+      });
+      answers.ai_usage = () =>
+        queryResult([reachedLine(NOW - 60_000, 0, "loom", 7, 5, true)]);
       expect(await view()).toMatchObject({
         status: "bad",
         value: "past a limit",
@@ -350,7 +375,7 @@ describe("usage tile", () => {
       expect((await pageOf(other, "/usage-details")).html).toContain("120 of 1,000");
     });
 
-    it("is red for a passed limit also while the other source fails", async () => {
+    it("tells of a passed limit also while the other source fails", async () => {
       const fail = () => new Response("", { status: 403 });
       const view = () => createUsage(() => NOW).collect(context(TABLES, AI));
       answers.ai_usage = () =>
@@ -358,7 +383,7 @@ describe("usage tile", () => {
       const reports = answers.x_usage;
       answers.x_usage = fail;
       expect(await view()).toMatchObject({
-        status: "bad",
+        status: "warn",
         value: "past a limit",
         sub: "routers cannot be read",
       });
@@ -369,7 +394,7 @@ describe("usage tile", () => {
         ]);
       answers.ai_usage = fail;
       expect(await view()).toMatchObject({
-        status: "bad",
+        status: "warn",
         sub: "AI counter cannot be read",
       });
     });
