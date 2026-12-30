@@ -1556,14 +1556,9 @@ impl Live {
         self.application
             .receipts
             .deliver_to(self.core.store(), actor, target, &mut receipt)?;
-        // The label describes a result or a detail, so it goes only with one
-        // that this space shows the person, as for a direct call.
-        let shown = match &receipt.disposition {
-            Disposition::Committed { result, .. } => matches!(result, call::Shown::Value(_)),
-            Disposition::Refused { reason } => reason.detail().is_some(),
-            _ => false,
-        };
-        let observation = observation.filter(|_| shown);
+        // Even a refusal without detail can depend on a private row.
+        let observation =
+            observation.filter(|_| !matches!(receipt.disposition, Disposition::Undisclosed));
         Ok(match receipt.disposition {
             Disposition::Committed { .. } => Answer {
                 refusal: None,
@@ -1578,6 +1573,7 @@ impl Live {
             // so a changed plan does not say that it did not run.
             hidden => Answer {
                 unknown: hidden != Disposition::Fault,
+                observation,
                 ..Answer::unchanged(hidden)
             },
         })
