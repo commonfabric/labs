@@ -715,6 +715,9 @@ impl<'a> Checker<'a, '_> {
                 T::Blob if name == "type" => return Ok(T::String),
                 T::Blob if name == "size" => return Ok(T::Number),
                 T::Text if name=="version"=>return Ok(T::Number),
+                T::Builtin(owner) if owner == "space" => {
+                    return Ok(T::Method(obj.into(), name.into()));
+                }
                 T::Builtin(owner) if owner == "Temporal" => {
                     return Temporal::named(name)
                         .map(T::Constructor)

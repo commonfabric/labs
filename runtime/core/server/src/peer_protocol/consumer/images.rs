@@ -35,6 +35,10 @@ pub(super) type Viewer = (PrincipalId, [u8; 32]);
 /// How long an image may be shown after the renewal that confirmed it was
 /// sent. It bounds what a viewer sees after losing access when no message
 /// arrives (XSPACE-50).
+///
+/// RULING-PENDING(XSPACE-21) The consumer measures this interval from its
+/// own request on the authenticated stream. The source supplies no signed
+/// expiry that would require comparing the two servers' clocks.
 pub const LEASE: Duration = Duration::from_secs(15);
 
 /// How often a stream renews its images.

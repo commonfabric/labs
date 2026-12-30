@@ -6,6 +6,8 @@ mod checkpoint;
 mod columns;
 pub(crate) use columns::LaterColumns;
 mod connection;
+mod copied;
+pub use copied::{Copied, Refused};
 pub(crate) mod files;
 mod origins;
 pub(crate) use origins::EFFECT_ORIGINS;
@@ -76,6 +78,7 @@ use crate::sequencer::SpacePositions;
 
 use self::{
     checkpoint::{BACKPRESSURE_PAGES, CHECKPOINT_PAGES, Checkpointer},
+    copied::Lent,
     read_gate::ReadGate,
 };
 
@@ -646,6 +649,9 @@ pub struct Store {
     pub(crate) retry_limits: crate::events::RetryLimits,
     lock: Option<lock::SpaceLock>,
     projection: bool,
+    /// Set if this is a copy. It is the last field, so that the copy counts as
+    /// a read until `db` has closed.
+    copied: Option<Copied>,
 }
 
 /// Numbers the openings of a store and the transactions that change rows
@@ -762,6 +768,7 @@ impl Store {
             reference_publisher: None,
             lock: None,
             projection: false,
+            copied: None,
         };
         store.take_work();
         Ok(store)
@@ -877,6 +884,7 @@ impl Store {
             reference_publisher: None,
             lock: Some(lock),
             projection: false,
+            copied: None,
         };
         if store.checkpointer.is_some() {
             store.ensure_projection_indexes()?;
@@ -1031,6 +1039,9 @@ impl Store {
     }
 
     fn ensure_writable_connection(&mut self) -> Result<()> {
+        if let Some(copied) = &self.copied {
+            return copied.refuse_write("a transaction");
+        }
         if self.lock.is_some() && self.checkpointer.is_none() {
             synced::prepare(&self.path)?;
             // SQLite shares the WAL index by inode. Release the lease before
@@ -1677,6 +1688,11 @@ impl Store {
         &self,
         query: impl FnOnce(&Snapshot<'_>) -> Result<T>,
     ) -> Result<(T, Work)> {
+        if let Some(copied) = &self.copied {
+            // One connection serves nested reads too, since all of them have
+            // the position of the copy.
+            return copied.read_counted(self, query);
+        }
         self.with_reader(|reader| reader.read(query))
     }
 
@@ -1704,6 +1720,9 @@ impl Store {
 
     /// Opens a separate read-only connection to the same space.
     pub fn reader(&self) -> Result<Reader> {
+        if let Some(reader) = self.copied_reader() {
+            return reader;
+        }
         let mut reader = Reader::open(
             &self.path,
             self.readers.clone(),
@@ -1717,6 +1736,9 @@ impl Store {
     /// Opens a read-only connection for a bulk load at a durable position.
     pub fn relation_reader(&self) -> Result<Reader> {
         let reader = self.reader()?;
+        if self.copied.is_some() {
+            return Ok(reader);
+        }
         reader.db.run(|db| {
             db.pragma_update(None, "mmap_size", 256 * 1024 * 1024)?;
             Ok(())
@@ -2102,6 +2124,7 @@ impl Store {
                 reference_publisher: None,
                 lock: None,
                 projection: true,
+                copied: None,
             },
         })
     }
@@ -2583,7 +2606,7 @@ pub struct Reader {
     pinned: Option<Pinned>,
     // A request can hold several readers while it follows a binding
     // into another space. Keep the connection and its caches off its stack.
-    db: Box<Database>,
+    db: Box<Lent>,
     catalog: Option<(i64, Catalog)>,
     gate: Arc<ReadGate>,
     commits_can_end: bool,
@@ -2598,19 +2621,37 @@ impl Drop for Reader {
 impl Reader {
     fn open(path: &Path, gate: Arc<ReadGate>, memory: bool) -> Result<Self> {
         Ok(Self {
-            db: Box::new(if memory {
+            db: Box::new(Lent::own(if memory {
                 let db = Database::memory(path)?;
                 db.batch("PRAGMA query_only = ON")?;
                 db
             } else {
                 Database::open(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?
-            }),
+            })),
             catalog: None,
             reader_id: gate.combined.reader(),
             pinned: None,
             commits_can_end: false,
             gate,
         })
+    }
+
+    /// A reader whose connection already has the snapshot that it reads. Its gate
+    /// is its own, because the copy that it belongs to counts as one read.
+    fn at(db: Lent, time: u64) -> Self {
+        let gate = Arc::<ReadGate>::default();
+        Self {
+            db: Box::new(db),
+            catalog: None,
+            reader_id: gate.combined.reader(),
+            pinned: Some(Pinned {
+                time,
+                epoch: gate.combined.epoch(),
+                catalog_ready: false,
+            }),
+            commits_can_end: false,
+            gate,
+        }
     }
 
     /// Whether a commit ends a read of this connection that keeps the log from
@@ -2689,7 +2730,7 @@ impl Reader {
         let &[(data, schema)] = versions.as_slice() else {
             return Err(Error::Format("Missing SQLite snapshot versions"));
         };
-        if !db.same_snapshot(data, epoch) {
+        if catalog.is_none() || !db.same_snapshot(data, epoch) {
             if catalog
                 .as_ref()
                 .is_none_or(|(previous, _)| *previous != schema)
@@ -3712,7 +3753,7 @@ mod tests {
             let mut reader = store.reader().unwrap();
             // Open another connection through exactly the same path as the worker.
             let checkpoint = Database::open(&path, OpenFlags::SQLITE_OPEN_READ_WRITE).unwrap();
-            for db in [&store.db, reader.db.as_ref(), &checkpoint] {
+            for db in [store.db.as_ref(), reader.db.as_ref(), &checkpoint] {
                 let mode = db
                     .query("PRAGMA journal_mode", [], |row| row.get::<_, String>(0))
                     .unwrap();

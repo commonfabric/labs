@@ -1110,6 +1110,7 @@ impl<'a> Checker<'a, '_> {
                 }
                 T::Array(row.into(), Mode::Readonly)
             }
+            ("space", [], []) => T::Builtin("space".into()),
             ("myRole" | "members", [], [] | [_]) => {
                 if let [reference] = args
                     && !matches!(
@@ -1270,6 +1271,17 @@ impl<'a> Checker<'a, '_> {
                         .optional(),
                     ),
                     ("result", result.clone().optional()),
+                    (
+                        "stopClass",
+                        self.union(
+                            commonfabric_core_ir::agent::AgentFailure::ALL
+                                .into_iter()
+                                .map(|c| T::Literal(c.name().into()))
+                                .collect(),
+                            s,
+                        )?
+                        .optional(),
+                    ),
                 ])
             }
             ("generateObject" | "fetchJson", [_], [x])
@@ -1480,6 +1492,32 @@ impl<'a> Checker<'a, '_> {
         s: Span,
         expected: Option<&Ty>,
     ) -> Result<Ty> {
+        if matches!(obj, T::Builtin(name) if name == "space") {
+            match (n, args) {
+                ("take", [subject]) | ("give", [subject, _]) => {
+                    if !matches!(subject.get_inner_expression(), Expression::StringLiteral(l) if l.value == "everyone")
+                    {
+                        self.checked(subject, &T::Principal)?;
+                    }
+                    if let [_, role] = args
+                        && matches!(subject.get_inner_expression(), Expression::StringLiteral(l) if l.value == "everyone")
+                        && matches!(role.get_inner_expression(), Expression::StringLiteral(l) if l.value == "owner")
+                    {
+                        return Err(self.error(s, "everyone cannot be an owner"));
+                    }
+                    if let [_, role] = args
+                        && !matches!(role.get_inner_expression(), Expression::StringLiteral(l) if matches!(l.value.as_str(), "reader" | "writer" | "owner"))
+                    {
+                        return Err(self.error(s, "give expects a literal role"));
+                    }
+                }
+                ("delete" | "leave", []) => {}
+                _ => return Err(self.error(s, "expected give, take, delete or leave on the space")),
+            }
+            self.facts.writes.insert((self.file.clone(), s.start));
+            self.write(s);
+            return Ok(T::Void);
+        }
         let owner = match obj {
             T::Array(_, Mode::Collection) if self.table.members["Collection"].contains_key(n) => {
                 "Collection"
