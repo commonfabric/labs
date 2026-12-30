@@ -19,6 +19,7 @@ import type { LivePageContent } from "./live-page.ts";
 import {
   type Held,
   HOUR_MS,
+  humanBytes,
   lastWritten,
   settingsHeld,
   type Totals,
@@ -36,26 +37,25 @@ import { themedChartSeries } from "./theme.ts";
 import type { Status } from "./types.ts";
 import { usageEvents, utc } from "./usage-events.ts";
 import {
-  connectionsRefuse,
   GROUP_NAMES,
+  groupName,
+  highest,
+  kindLast,
+  lastRefusals,
+  ofClients,
   REFUSAL_KINDS,
   type RefusalKind,
-  refusalStatus,
-  refusedHours,
-  refusedLast,
+  refusalHours,
+  type Refusals,
   refusedText,
-  refuses,
   trend,
 } from "./usage-refusals.ts";
-import {
-  LEVELS,
-  USAGE_DETAILS_PATH,
-  usageFindings,
-  type UsageRead,
-} from "./usage-page.ts";
+import { routersOf, usageFindings, type UsageRead } from "./usage-findings.ts";
+import { LEVELS, USAGE_DETAILS_PATH } from "./usage-page.ts";
 import {
   atLeast,
   hourText,
+  isHeavy,
   lastOfEach,
   lastReported,
   nearestLimit,
@@ -63,7 +63,7 @@ import {
   type Problem,
   problems,
   reportedHours,
-  routersOf,
+  usageStatus,
   verdict,
 } from "./usage-problems.ts";
 
@@ -90,12 +90,14 @@ const leastOf = ({ clients, clientsLeast }: Totals) =>
   `${clients > clientsLeast ? "at least " : ""}${groupDigits(clientsLeast)}`;
 
 function top(read: UsageRead, found: readonly Problem[], now: number): string {
-  const { status, text, about } = verdict(read, found, now);
+  const { text, about } = verdict(read, found, now);
+  const status = usageStatus(read, now, found);
   const last = lastReported(read, now);
   const nearest = nearestLimit(read, now);
-  const broken = last?.troubled["broken-streams"].least ?? 0;
+  const broken = last?.broken.least ?? 0;
   const age = last ? now - last.hour - HOUR_MS : 0;
-  const refused = last?.refused.least ?? 0;
+  const refusals = lastRefusals(routersOf(read), now);
+  const refused = refusals ? highest(ofClients(refusals))?.least ?? 0 : 0;
   return `<section class="verdict ${STATUS_DOT[status]}"><h1>${dot(status)}${
     escapeHtml(text)
   }</h1><p>${escapeHtml(about)}</p></section>
@@ -117,7 +119,7 @@ function top(read: UsageRead, found: readonly Problem[], now: number): string {
         ? ""
         : broken === 0
         ? "no stream broke"
-        : `a stream broke for ${atLeast(last.troubled["broken-streams"], last)}`,
+        : `a stream broke for ${atLeast(last.broken, last)}`,
     )
   }${figure("response time", "—", "not measured yet")}${
     figure(
@@ -163,19 +165,23 @@ const HIGH = 96;
 const LOW = 64;
 const GAP = 30;
 
+const NONE: Refusals = { hour: 0, served: 0, met: [] };
+
 /**
  * What the hours together show of one client's load and others' trouble. The
  * two are compared only with enough hours of either kind.
  */
-function together(hours: readonly Totals[]): string {
-  const trouble = hours.filter(({ refused }) => refused.least > 0);
-  const calm = hours.filter(({ refused }) => refused.least === 0);
-  const heavy = (some: readonly Totals[]) =>
-    some.filter(({ clients, busiestShare }) =>
-      clients > 1 && (busiestShare ?? 0) >= USAGE_HEAVY_PART
-    ).length;
+function together(
+  hours: readonly Totals[],
+  refusals: ReadonlyMap<number, Refusals>,
+): string {
+  const refused = ({ hour }: Totals) =>
+    ofClients(refusals.get(hour) ?? NONE).length > 0;
+  const trouble = hours.filter(refused);
+  const calm = hours.filter((hour) => !refused(hour));
+  const heavy = (some: readonly Totals[]) => some.filter(isHeavy).length;
   const said = trouble.length === 0
-    ? `No requests were refused in the ${
+    ? `No client had requests refused in the ${
       plural(hours.length, "hour")
     } that the routers reported.`
     : `Clients had requests refused in ${trouble.length} of the ${
@@ -189,12 +195,28 @@ function together(hours: readonly Totals[]): string {
   } of the ${calm.length} others. Hours that agree do not show that one is the cause of the other.`;
 }
 
+/** How much the clients of the last hour differ in what they received. */
+function spread(read: UsageRead, now: number): string {
+  const last = lastReported(read, now);
+  if (!last || last.clientMax === 0) return "";
+  return ` In the last hour reported, half of the clients received ${
+    humanBytes(last.clientMedian)
+  } or less, 99 of 100 received ${
+    humanBytes(last.clientP99)
+  } or less, and the busiest received ${
+    humanBytes(last.clientMax)
+  }. Response times are not measured yet.`;
+}
+
 /** Clients in trouble, and the busiest client's part, hour by hour. */
 function effect(read: UsageRead, now: number): string {
   const end = Math.ceil(now / HOUR_MS) * HOUR_MS;
   const start = end - ROUTER_USAGE_HOURS * HOUR_MS;
   const hours = reportedHours(read).filter(({ hour }) => hour >= start);
   if (hours.length === 0) return "";
+  const refusals = new Map(
+    refusalHours(routersOf(read)).map((one) => [one.hour, one]),
+  );
   const most = maxOf([1, ...hours.map(({ clientsLeast }) => clientsLeast)]);
   const step = WIDTH / ROUTER_USAGE_HOURS;
   const third = (step - 2) / 3;
@@ -215,18 +237,18 @@ function effect(read: UsageRead, now: number): string {
   const columns = hours.map((one) => {
     const x = (one.hour - start) / HOUR_MS * step;
     const tall = (count: number) => (HIGH - 6) * count / most;
-    const broken = one.troubled["broken-streams"].least;
-    const ours = one.troubled["streams-refused-by-host"].least;
-    const others = Math.max(
-      one.troubled["refusals"].least,
-      one.troubled["route-limit-refusals"].least,
-    );
+    const broken = one.broken.least;
+    const met = ofClients(refusals.get(one.hour) ?? NONE);
+    const least = (ours: boolean) =>
+      highest(met.filter(({ group }) => (group === "ours") === ours))?.least ??
+        0;
+    const [ours, others] = [least(true), least(false)];
     const share = one.busiestShare;
     const text = [
       `${utc(one.hour)} UTC`,
       `clients: ${leastOf(one)}`,
       `refused by a fault of ours: at least ${groupDigits(ours)}`,
-      `refused by a limit, or not known why: at least ${groupDigits(others)}`,
+      `refused by a limit, as a space moved, or not known why: at least ${groupDigits(others)}`,
       `with a stream that broke: at least ${groupDigits(broken)}`,
       share === undefined
         ? "nothing was sent"
@@ -237,7 +259,7 @@ function effect(read: UsageRead, now: number): string {
       rect("refused", x + 1 + third, third, HIGH, tall(others)) +
       rect("broken", x + 1 + 2 * third, third, HIGH, tall(broken)) +
       rect(
-        one.refused.least > 0 ? "share also" : "share",
+        met.length > 0 ? "share also" : "share",
         x + 1,
         step - 2,
         HIGH + GAP + LOW,
@@ -251,12 +273,12 @@ function effect(read: UsageRead, now: number): string {
   const legend = [
     ["all", "clients"],
     ["ours", "refused by a fault of ours"],
-    ["refused", "refused by a limit, or not known why"],
+    ["refused", "refused by a limit, as a space moved, or not known why"],
     ["broken", "had a stream that broke, or left without closing"],
     ["share", "the busiest client's part of all data sent"],
   ].map(([kind, text]) => `<span><i class="${kind}"></i>${text}</span>`);
   return `<section><h2>effect on clients, hour by hour</h2>
-    <p class="said">${together(hours)}</p>
+    <p class="said">${together(hours, refusals)}${escapeHtml(spread(read, now))}</p>
     <figure><div class="scale"><span>clients in each hour, at least · highest ${
     groupDigits(most)
   }</span></div><div class="plot"><span>the busiest client's part of all data sent, at least</span><svg viewBox="0 0 ${WIDTH} ${
@@ -272,43 +294,50 @@ function effect(read: UsageRead, now: number): string {
 }
 
 /** One line on one kind of refusal, which links to what it means. */
-function kindRow(kind: RefusalKind, read: UsageRead, now: number): string {
+function kindRow(
+  kind: RefusalKind,
+  read: UsageRead,
+  hours: readonly Refusals[],
+  now: number,
+): string {
   const routers = routersOf(read);
-  const { count } = refusedLast(kind, routers, now)!;
-  const hours = refusedHours(kind, routers);
-  const acts = refuses(kind, routers);
-  const line = sparkline(
-    hours.map((hour) => hour.count.least),
-    SHARE_COLOR,
-    undefined,
-    true,
+  const last = lastRefusals(routers, now);
+  const { acts, count, status } = kindLast(kind, last, routers);
+  const met = last?.met.find((one) => one.kind === kind);
+  const counts = hours.map(({ met }) =>
+    highest(met.filter((one) => one.kind === kind))?.least ?? 0
   );
   return `<tr><td class="part">${
-    dot(acts ? refusalStatus(kind.group, count) : "good")
-  }<a href="${USAGE_DETAILS_PATH}#${kind.resource}">${
+    dot(status)
+  }<a href="${USAGE_DETAILS_PATH}#${kind.id}">${
     escapeHtml(kind.name)
   }</a></td><td>${
-    acts ? GROUP_NAMES[kind.group] : "would have been refused"
+    !acts
+      ? "would have been refused"
+      : met
+      ? GROUP_NAMES[met.group]
+      : groupName(kind.group)
   }</td><td>${
-    count.least === 0
-      ? "none"
-      : `at least ${refusedText(kind, count.least)}`
-  }</td><td class="trend">${line}</td><td>${trend(hours)}</td></tr>`;
+    count === 0 ? "none" : `at least ${refusedText(kind, count)}`
+  }</td><td class="trend">${
+    sparkline(counts, SHARE_COLOR, undefined, true)
+  }</td><td>${trend(counts)}</td></tr>`;
 }
 
 /** Every kind of refusal that occurred, and the names of the others. */
 function refusals(read: UsageRead, now: number): string {
-  const routers = routersOf(read);
   if (!lastReported(read, now)) return "";
-  const occurred = (kind: RefusalKind) =>
-    refusedHours(kind, routers).some(({ count }) => count.least > 0);
-  const seen = REFUSAL_KINDS.filter(occurred);
-  const others = REFUSAL_KINDS.filter((kind) => !occurred(kind))
+  const hours = refusalHours(routersOf(read));
+  const occurred = new Set(
+    hours.flatMap(({ met }) => met.map(({ kind }) => kind)),
+  );
+  const seen = REFUSAL_KINDS.filter((kind) => occurred.has(kind));
+  const others = REFUSAL_KINDS.filter((kind) => !occurred.has(kind))
     .map(({ name }) => name.toLowerCase());
   const table = seen.length === 0
     ? ""
     : `<div class="wide"><table class="kinds"><thead><tr><th>kind</th><th>what it says</th><th>last hour reported</th><th colspan="2">the last ${ROUTER_USAGE_HOURS} hours</th></tr></thead><tbody>${
-      seen.map((kind) => kindRow(kind, read, now)).join("")
+      seen.map((kind) => kindRow(kind, read, hours, now)).join("")
     }</tbody></table></div>`;
   const none = others.length === 0
     ? ""
@@ -330,20 +359,18 @@ function heavyUse(read: UsageRead, now: number): string {
     );
   const rows: [Status, string][] = [
     [
-      (share ?? 0) >= USAGE_HEAVY_PART && last.clients > 1 ? "warn" : "good",
+      isHeavy(last) ? "warn" : "good",
       share === undefined
         ? "No data was sent in the last hour reported."
         : `The busiest client received ${
           percent(share)
         } or more of all data in the last hour reported.`,
     ],
-    ...near.map(({ topic, what, router }): [Status, string] => [
+    ...near.map(({ what, router }): [Status, string] => [
       "warn",
-      `${what[0].toUpperCase()}${what.slice(1)} at ${router}. ${
-        topic === "connections" && connectionsRefuse(routersOf(read))
-          ? "This limit refuses."
-          : "This limit only reports."
-      }`,
+      `${what[0].toUpperCase()}${
+        what.slice(1)
+      } at ${router}. This limit only reports.`,
     ]),
     ...(near.length === 0
       ? [["good", "No client was near a limit in the last two hours."] as [
@@ -385,6 +412,9 @@ function parts(read: UsageRead, now: number): string {
   const last = lastReported(read, now);
   const written = routers && lastWritten(routers);
   const rows: [string, Status, string][] = [];
+  const reported = new Map(
+    routersOf(read).map(({ name, hours }) => [name, hours.at(-1)?.written]),
+  );
   for (const { deployment, held } of routers
     ? settingsHeld(routers.history, now)
     : []) {
@@ -393,14 +423,32 @@ function parts(read: UsageRead, now: number): string {
       `Routers of ${name}`,
       held.length > 0 ? "good" : "unknown",
       held.length > 0
-        ? `${plural(held.length, "router")} known to run.`
+        ? `${plural(held.length, "router")} known to run. ${
+          held.map(({ router }) => {
+            const at = reported.get(router);
+            return `${router.slice(deployment.length + 1)} ${
+              at === undefined
+                ? `has sent no hourly report in ${ROUTER_USAGE_HOURS} hours`
+                : `last reported ${compactSpan(now - at)} ago`
+            }`;
+          }).join(", ")
+        }.`
         : "No router is known to run.",
     ]);
     const [status, text] = blocksHeld(held);
     rows.push([`Blocks in ${name}`, status, text]);
   }
-  const hosts = last?.troubled["streams-refused-by-host"].least ?? 0;
-  const broken = last?.troubled["broken-streams"].least ?? 0;
+  const hosts = highest(
+    lastRefusals(routersOf(read), now)?.met.filter(({ kind }) =>
+      kind.id === "streams-refused-by-host"
+    ) ?? [],
+  )?.least ?? 0;
+  const broken = last?.broken.least ?? 0;
+  rows.push([
+    "Before sign-in",
+    "unknown",
+    "Not seen from here: connections that a router closes before sign-in because too many are open, and a router that cannot start.",
+  ]);
   rows.push([
     "Space hosts",
     "unknown",
@@ -476,13 +524,13 @@ function lately({ routers, ai }: UsageRead): string {
   const table = rows.length === 0
     ? `<p class="empty">Nothing important happened.</p>`
     : `<table>${rows.join("")}</table>`;
-  return `<section><h2>lately</h2>${table}<p class="more"><a href="${USAGE_DETAILS_PATH}#history">the whole history</a></p></section>`;
+  return `<section id="history"><h2>lately</h2>${table}<p class="more"><a href="${USAGE_DETAILS_PATH}#history">the whole history</a></p></section>`;
 }
 
 const DETAILS = `<section><h2>details</h2><nav>${
   [
     [`${USAGE_DETAILS_PATH}#limits`, "All limits and blocks in force"],
-    [`${USAGE_DETAILS_PATH}#refusals`, "What each kind of refusal means"],
+    [`${USAGE_DETAILS_PATH}#kinds`, "What each kind of refusal means"],
     [`${USAGE_DETAILS_PATH}#ai`, "AI use by service and day"],
     [`${USAGE_DETAILS_PATH}#history`, "History, with filters"],
     [ROUTER_USAGE_PATH, "Hourly charts of each router"],
@@ -546,7 +594,7 @@ export function usagePage(read: UsageRead, now: number): LivePageContent {
     title: "Usage and limits",
     styles: STYLES,
     head: last ? `last hour reported: ${hourText(last.hour)}` : "",
-    status: verdict(read, found, now).status,
+    status: usageStatus(read, now, found),
     body: top(read, found, now) + attention(found) + refusals(read, now) +
       heavyUse(read, now) + effect(read, now) +
       parts(read, now) + lately(read) + DETAILS,

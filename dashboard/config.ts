@@ -145,6 +145,13 @@ export const USAGE_NEAR = 0.8;
 export const USAGE_MANY_CLIENTS = 3;
 export const USAGE_MANY_PART = 0.1;
 
+// A refusal of unknown cause is bad from this part of one router's clients.
+export const USAGE_UNKNOWN_PART = 0.5;
+
+// From how many addresses failing sign-ins need attention. Anybody on the
+// internet can cause a few.
+export const USAGE_MANY_ADDRESSES = 5;
+
 // While there are few users, every kind of refusal that occurs needs a look in the
 // history, to see that nobody is refused by mistake. Without this, only a fault
 // of ours that reaches many clients does.

@@ -13,7 +13,6 @@ import {
   type AiToday,
   aiToday,
   type AiUsage,
-  ALERT_TEST,
   DAY_MS,
   EVERYTHING,
   serviceName,
@@ -25,8 +24,6 @@ import {
   type Blocks,
   type DeploymentHeld,
   type Finding,
-  FINDING_KINDS,
-  findings,
   findingStatus,
   HOUR_MS,
   humanBytes,
@@ -46,12 +43,14 @@ import {
 import { themedChartSeries } from "./theme.ts";
 import type { Status } from "./types.ts";
 import {
-  GROUP_NAMES,
+  groupName,
   REFUSAL_KINDS,
-  refusedLast,
+  kindLast,
+  lastRefusals,
   refusedText,
-  refuses,
 } from "./usage-refusals.ts";
+import { routersOf, usageFindings, type UsageRead } from "./usage-findings.ts";
+import { usageStatus } from "./usage-problems.ts";
 import {
   clock,
   dayOf,
@@ -82,94 +81,12 @@ const KINDS: Record<string, string> = {
   router: "routers",
 };
 
-/** What the tile last read, and why it could not read the rest. */
-export interface UsageRead {
-  routers?: AllUsage;
-  ai?: AiUsage;
-  routersFailure?: ReadFailure;
-  aiFailure?: ReadFailure;
-}
-
 /**
  * What the AI counter's totals say is near a ceiling now, or past one. The
  * counter compares a ceiling with its present run. A ceiling that an earlier run
  * reached today still counts, unless the day's tokens are below the present one.
  */
-export function aiFindings(usage: AiUsage, now: number): Finding[] {
-  const { ends, run, totals } = aiToday(usage, now);
-  const day = aiDays(usage).find((one) => one.ends === ends);
-  const found: Finding[] = [];
-  for (const [service, spent] of day?.tokens ?? []) {
-    if (service === ALERT_TEST) continue;
-    const who = `AI: ${serviceName(service)}`;
-    const again = "The count starts again at 00:00 UTC";
-    const total = totals.find((one) => one.service === service);
-    const { tokens = 0, ceiling, refusing, reached } = total ?? {};
-    const earlier = day?.runs.findLast((one) =>
-      one.run !== run && one.totals.get(service)?.reached
-    )?.totals.get(service)?.reached;
-    if (ceiling !== undefined && tokens >= ceiling) {
-      const at = reached ? ` at ${clock(reached.at)} UTC` : "";
-      const effect = refusing
-        ? "and further calls are refused"
-        : "and calls go on, because the limit only reports";
-      const what = `${who} passed the daily limit of ${
-        groupDigits(ceiling)
-      } tokens${at}, ${effect}. ${again}`;
-      found.push({ kind: "past", topic: "ai", what, service, refusing });
-    } else if (earlier && spent >= (ceiling ?? earlier.ceiling)) {
-      const what = `${who} passed the daily limit of ${
-        groupDigits(earlier.ceiling)
-      } tokens at ${
-        clock(earlier.at)
-      } UTC. The counter has started again since, and counts from zero`;
-      found.push({ kind: "past", topic: "ai", what, service, refusing: false });
-    } else if (ceiling !== undefined && tokens >= USAGE_NEAR * ceiling) {
-      const share = Math.floor(100 * tokens / ceiling);
-      const what = `${who} used ${share}% of the daily limit. ${again}`;
-      found.push({ kind: "near", topic: "ai", what, service, refusing });
-    }
-  }
-  return found;
-}
-
-/**
- * Everything that is near a limit now, past one, or wrong with the reports, the
- * worst first.
- */
-export function usageFindings(
-  { routers, ai }: UsageRead,
-  now: number,
-): Finding[] {
-  return [
-    ...(routers ? findings(routers, now) : []),
-    ...(ai ? aiFindings(ai, now) : []),
-  ].sort((a, b) =>
-    Number(findingStatus(b) === "bad") - Number(findingStatus(a) === "bad") ||
-    FINDING_KINDS.indexOf(a.kind) - FINDING_KINDS.indexOf(b.kind)
-  );
-}
-
-/**
- * The status of what was `read`, and the finding that gives it. While a source
- * cannot be read the status is unknown, unless the other one says that a limit
- * is passed.
- */
-export function usageStatus(
-  read: UsageRead,
-  now: number,
-): { status: Status; worst?: Finding } {
-  const { routers, ai, routersFailure, aiFailure } = read;
-  const [worst] = usageFindings({
-    routers: routersFailure ? undefined : routers,
-    ai: aiFailure ? undefined : ai,
-  }, now);
-  const whole = routers && !routersFailure && !aiFailure;
-  if (!whole && worst?.kind !== "past") return { status: "unknown" };
-  return { status: worst ? findingStatus(worst) : "good", worst };
-}
-
-const dot = (status: Status) =>
+export const dot = (status: Status) =>
   `<span class="dot ${STATUS_DOT[status]}"></span>`;
 
 const item = (status: Status, text: string) =>
@@ -306,26 +223,29 @@ function blocks({ history }: AllUsage, now: number): string {
 }
 
 /** What each kind of refusal means, and how to judge and look into it. */
-function refusalSection({ routers }: UsageRead, now: number): string {
-  if (!routers) return "";
-  const all = routers.deployments.flatMap((one) => one.routers);
+function refusalSection(read: UsageRead, now: number): string {
+  if (!read.routers) return "";
+  const routers = routersOf(read);
+  const last = lastRefusals(routers, now);
   const rows = REFUSAL_KINDS.map((kind) => {
-    const last = refusedLast(kind, all, now);
+    const { acts, count, most, status } = kindLast(kind, last, routers);
     const row = (name: string, text: string) =>
       `<dt>${name}</dt><dd>${text}</dd>`;
-    return `<article id="${kind.resource}"><h3>${escapeHtml(kind.name)}</h3><dl>${
+    return `<article id="${kind.id}"><h3>${dot(status)}${
+      escapeHtml(kind.name)
+    }</h3><dl>${
       row(
         "It says",
-        refuses(kind, all)
-          ? GROUP_NAMES[kind.group]
-          : `${GROUP_NAMES[kind.group]}, or would have: it only reports`,
+        acts
+          ? groupName(kind.group)
+          : `${groupName(kind.group)}, or would have: it only reports`,
       )
     }${
       row(
         "Last hour",
-        last && last.count.least > 0
-          ? `at least ${refusedText(kind, last.count.least)}, up to ${
-            groupDigits(last.most)
+        count > 0
+          ? `at least ${refusedText(kind, count)}, up to ${
+            groupDigits(most)
           } by one of them`
           : "none",
       )
@@ -340,7 +260,7 @@ function refusalSection({ routers }: UsageRead, now: number): string {
       )
     }</dl></article>`;
   });
-  return `<section id="refusals"><h2>kinds of refusal</h2>${
+  return `<section id="kinds"><h2>kinds of refusal</h2>${
     rows.join("")
   }<p class="note">The reports do not count the clients that a block turned away.</p></section>`;
 }
@@ -638,7 +558,7 @@ export function usageDetailsPage(
     title: "Usage details",
     styles: STYLES,
     head: `routers and AI · times are in UTC`,
-    status: usageStatus(read, now).status,
+    status: usageStatus(read, now),
     body: nowSection(read, now) + refusalSection(read, now) +
       aiSection(read, now) +
       historySection(usageEvents(read.routers?.history, read.ai), params),

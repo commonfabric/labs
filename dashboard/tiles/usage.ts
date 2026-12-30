@@ -7,9 +7,9 @@
  * `usage-page.ts` shows where every limit stands and a history of events.
  * `router-usage-page.ts` draws the routers' reports hour by hour.
  *
- * An old report is no fault: a router writes an hour's report when the next
- * use arrives. So the tile says how old the last one is, and is gray only when
- * a deployment has none in the hours it reads.
+ * The tile and its pages have one status, `usageStatus()`. A router writes an
+ * hour's report when the next use arrives. So an old report is no fault, but it
+ * does not say how things stand: after two hours all of them are gray.
  */
 
 import {
@@ -25,7 +25,6 @@ import { compactSpan, sparkline } from "../lib.ts";
 import { livePageResponse } from "../live-page.ts";
 import {
   fetchUsage,
-  type FindingKind,
   humanBytes,
   lastHour,
   lastWritten,
@@ -40,22 +39,11 @@ import {
 import { themedChartSeries } from "../theme.ts";
 import type { Tile, TileView } from "../types.ts";
 import { USAGE_PATH, usagePage } from "../usage-overview.ts";
-import { turnsManyAway } from "../usage-problems.ts";
-import {
-  USAGE_DETAILS_PATH,
-  usageDetailsPage,
-  type UsageRead,
-  usageStatus,
-} from "../usage-page.ts";
+import { isOld, problems, sinceText, usageStatus } from "../usage-problems.ts";
+import type { UsageRead } from "../usage-findings.ts";
+import { USAGE_DETAILS_PATH, usageDetailsPage } from "../usage-page.ts";
 
 const BYTES_COLOR = "#6ea8fe";
-
-const HEADLINES: Record<FindingKind, string> = {
-  past: "past a limit",
-  near: "near a limit",
-  fault: "needs a look",
-  silent: "report missing",
-};
 
 /** How much of the ceiling on all AI services together is used today. */
 function aiShare({ ai, aiFailure }: UsageRead, now: number): string {
@@ -82,27 +70,19 @@ export function usageView(read: UsageRead, now: number): TileView {
     undefined,
     true,
   );
-  const { status, worst } = usageStatus(read, now);
-  const fault = !read.routersFailure && turnsManyAway(read, now);
+  const found = problems(read, now);
+  const status = usageStatus(read, now, found);
   const unread = read.routersFailure
     ? "routers cannot be read"
     : read.aiFailure
     ? "AI counter cannot be read"
     : undefined;
-  if (fault && status !== "bad") {
-    return {
-      status: "bad",
-      value: "requests refused",
-      sub: (unread ?? age) + aiShare(read, now),
-      extra,
-      ...link,
-    };
-  }
-  if (worst && (last || worst.kind !== "silent")) {
+  const [worst] = found;
+  if (worst && (last || worst.status !== "unknown")) {
     return {
       status,
-      value: HEADLINES[worst.kind],
-      sub: worst.kind === "silent"
+      value: worst.short,
+      sub: worst.status === "unknown"
         ? `${usage.silent.length} without one in ${ROUTER_USAGE_HOURS} hours`
         : (unread ?? age) + aiShare(read, now),
       extra,
@@ -110,9 +90,20 @@ export function usageView(read: UsageRead, now: number): TileView {
     };
   }
   if (!last) return { status: "unknown", value: "—", sub: age, ...link };
+  if (written !== undefined && isOld(read, now)) {
+    return {
+      status,
+      value: "no report",
+      sub: `since ${sinceText(written, now)}: no use, or no reporting${
+        aiShare(read, now)
+      }`,
+      extra,
+      ...link,
+    };
+  }
   const bytes = humanBytes(last.bytesToClients + last.bytesFromClients);
   return {
-    status: "good",
+    status,
     value: `${last.clients} client${last.clients === 1 ? "" : "s"}`,
     sub: `${bytes} an hour · ${age}${aiShare(read, now)}`,
     extra,
@@ -161,8 +152,7 @@ export function createUsage(clock: () => number = Date.now): Tile {
         read.aiFailure = failed(read.aiFailure, ai.reason);
       }
       const view = usageView(read, clock());
-      const { worst } = usageStatus(read, clock());
-      if (view.status !== "bad" && worst?.kind !== "past") {
+      if (view.status !== "bad" && view.status !== "warn") {
         if (routers.status === "rejected") throw routers.reason;
         if (ai.status === "rejected") throw ai.reason;
       }

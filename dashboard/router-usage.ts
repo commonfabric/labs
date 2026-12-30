@@ -504,14 +504,8 @@ export interface Totals {
   addressesFailing: number;
   signInsFailed: number;
 
-  /** How many clients met each of `TROUBLES`. */
-  troubled: Record<Trouble, Count>;
-
-  /**
-   * How many clients were refused something. The reports count the clients of
-   * each kind of refusal alone, so this is the number of the highest kind.
-   */
-  refused: Count;
+  /** How many clients had a stream that broke. */
+  broken: Count;
 
   /**
    * The least part of what all clients received that went to one of them, or
@@ -528,17 +522,6 @@ export interface Count {
   /** How many clients that router had. */
   of: number;
 }
-
-/** What the router refuses a client, and the resource that counts it. */
-export const REFUSALS = [
-  "refusals",
-  "route-limit-refusals",
-  "streams-refused-by-host",
-] as const;
-
-/** What can go wrong for a client. */
-export const TROUBLES = [...REFUSALS, "broken-streams"] as const;
-export type Trouble = typeof TROUBLES[number];
 
 /** Several routers' reports taken together, as one on `hour`. */
 function together(hour: number, reports: readonly RouterHour[]): Totals {
@@ -564,8 +547,6 @@ function together(hour: number, reports: readonly RouterHour[]): Totals {
     const of = clients.filter((_, index) => numbers[index] === least);
     return { least, of: minOf(of) };
   };
-  const clientsWith = (trouble: Trouble) =>
-    counted(all("principal", trouble, "scopes"));
   const bytesToClients = sum(all("everything", "bytes-to-client", "max"));
   const clientMax = highest(received.map((usage) => usage.max));
   return {
@@ -585,17 +566,7 @@ function together(hour: number, reports: readonly RouterHour[]): Totals {
     ),
     addressesFailing: sum(all("address", "sign-ins-failed", "scopes")),
     signInsFailed: highest(all("address", "sign-ins-failed", "max")),
-    troubled: {
-      "refusals": clientsWith("refusals"),
-      "route-limit-refusals": clientsWith("route-limit-refusals"),
-      "streams-refused-by-host": clientsWith("streams-refused-by-host"),
-      "broken-streams": clientsWith("broken-streams"),
-    },
-    refused: counted(reports.map(({ usage }) =>
-      highest(REFUSALS.map((resource) =>
-        usage.get(usageKey("principal", resource))?.scopes ?? 0
-      ))
-    )),
+    broken: counted(all("principal", "broken-streams", "scopes")),
     busiestShare: bytesToClients > 0
       ? Math.min(1, clientMax / bytesToClients)
       : undefined,

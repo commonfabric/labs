@@ -14,6 +14,7 @@ import {
   report,
 } from "../test/router-usage-reports.ts";
 import { finalLines, reachedLine, soFarLine } from "../test/ai-usage-lines.ts";
+import { faviconHref } from "../favicon.ts";
 import type { Ctx, Tile } from "../types.ts";
 import { createUsage } from "./usage.ts";
 
@@ -40,6 +41,11 @@ const pageOf = async (tile: Tile, address = "/router-usage") => {
   const response = await route.handler(new Request(url), url);
   return { status: response.status, html: await response.text() };
 };
+
+/** The status that a page shows as its icon. A gray page has an empty one. */
+const shown = (html: string) =>
+  (["bad", "warn", "good"] as const)
+    .find((status) => html.includes(faviconHref(status))) ?? "unknown";
 
 describe("usage tile", () => {
   const realFetch = globalThis.fetch;
@@ -243,7 +249,10 @@ describe("usage tile", () => {
       queryResult([report("memory-router-y-bbbb", HOUR, "space", "requests")]);
     const view = (resource: string, scopes: number) => {
       answers.x_usage = () =>
-        queryResult([report(HOST, HOUR, "principal", resource, { scopes })]);
+        queryResult([
+          report(HOST, HOUR - HOUR_MS, "principal", resource, { scopes }),
+          report(HOST, HOUR, "principal", resource, { scopes }),
+        ]);
       return createUsage(() => NOW).collect(context(TABLES));
     };
     expect(await view("streams-refused-by-host", 3)).toMatchObject({
@@ -252,9 +261,53 @@ describe("usage tile", () => {
       sub: "report 25m ago",
     });
     expect(await view("streams-refused-by-host", 2))
-      .toMatchObject({ status: "good" });
-    expect(await view("route-limit-refusals", 30))
-      .toMatchObject({ status: "good" });
+      .toMatchObject({ status: "warn", value: "requests refused" });
+  });
+
+  it("says that an old report can mean that nobody used the routers", async () => {
+    answers.x_usage = answers.y_usage = () =>
+      queryResult([report(HOST, HOUR, "principal", "requests")]);
+    const at = (now: number) => createUsage(() => now).collect(context(TABLES));
+    expect(await at(NOW + 3 * HOUR_MS)).toMatchObject({
+      status: "unknown",
+      value: "no report",
+      sub: "since 06:01 UTC: no use, or no reporting",
+    });
+    expect(await at(NOW)).toMatchObject({ status: "good" });
+  });
+
+  it("has the same status as both its pages", async () => {
+    answers.y_usage = () =>
+      queryResult([report("memory-router-y-bbbb", HOUR, "space", "requests")]);
+    const seen = new Set<string>();
+    for (
+      const [scope, resource, scopes, others] of [
+        ["principal", "refusals", 30, 30],
+        ["principal", "refusals", 2, 30],
+        ["principal", "streams-refused-by-host", 9, 30],
+        ["principal", "connections-past-limit", 1, 30],
+        ["address", "sign-ins-failed", 40, 0],
+        ["address", "sign-ins-failed", 40, 30],
+        ["address", "sign-ins-failed", 1, 30],
+      ] as const
+    ) {
+      for (const now of [NOW, NOW + 3 * HOUR_MS]) {
+        answers.x_usage = () =>
+          queryResult([
+            report(HOST, HOUR, scope, resource, { scopes }),
+            ...(others > 0
+              ? [report(HOST, HOUR, "principal", "requests", { scopes: others })]
+              : []),
+          ]);
+        const tile = createUsage(() => now);
+        const { status } = await tile.collect(context(TABLES));
+        for (const path of ["/usage", "/usage-details"]) {
+          expect(shown((await pageOf(tile, path)).html)).toBe(status);
+        }
+        seen.add(status);
+      }
+    }
+    expect([...seen].sort()).toEqual(["bad", "good", "unknown", "warn"]);
   });
 
   it("is orange near a limit, past one, and with faulty reports", async () => {
@@ -305,7 +358,7 @@ describe("usage tile", () => {
       });
       expect((await pageOf(tile, "/usage-details")).html).toContain("120 of 1,000");
       const { html } = await pageOf(tile, "/usage");
-      expect(html).toContain("No requests were refused");
+      expect(html).toContain("No client had requests refused");
       expect(html).toContain('href="/usage-details#ai"');
     });
 

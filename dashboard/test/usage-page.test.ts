@@ -595,7 +595,7 @@ describe("usageDetailsPage()", () => {
       report(A, HOUR, "principal", "refusals", { scopes: 2, max: 30 }),
     ]);
     const kinds = body.split("<article ").slice(1);
-    expect(kinds).toHaveLength(6);
+    expect(kinds).toHaveLength(7);
     const [met, ...others] = [
       ...kinds.filter((kind) => kind.startsWith('id="refusals"')),
       ...kinds.filter((kind) => !kind.startsWith('id="refusals"')),
@@ -619,7 +619,9 @@ describe("usageDetailsPage()", () => {
         [which]: failure,
       }, NOW).status;
     expect(status(past, "aiFailure")).toBe("warn");
-    expect(status(near, "aiFailure")).toBe("unknown");
+    expect(status(near, "aiFailure")).toBe("warn");
+    expect(status(report(A, HOUR, "principal", "requests"), "aiFailure"))
+      .toBe("unknown");
     // What was read before the fault may no longer hold.
     expect(status(past, "routersFailure")).toBe("unknown");
     expect(usageDetailsPage({

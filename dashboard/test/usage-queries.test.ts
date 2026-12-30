@@ -101,8 +101,10 @@ describe("routerSql()", () => {
     expect(asked(hourly({}))).toBe(true);
     expect(asked(ceilingLine(HOST, HOUR, HOUR)[2])).toBe(true);
     expect(asked(settingsLine(HOST, "applied", HOUR)[2])).toBe(true);
-    const other = { event: "memory-router-usage-times", from: 1 };
-    expect(asked(line(HOST, HOUR, other)[2])).toBe(false);
+    for (const kind of ["times", "refusals"]) {
+      const other = { event: `memory-router-usage-${kind}`, from: 1 };
+      expect(asked(line(HOST, HOUR, other)[2])).toBe(false);
+    }
   });
 });
 
