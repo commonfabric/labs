@@ -497,14 +497,11 @@ with that plan (FOLLOW-38).
   view and the material are read from a snapshot, as the follow's issuer
   (XSPACE-4). Nothing is copied but the material of a release that is
   staged.
-- **FOLLOW-40.** Where the source is on another server, the `releases`
-  view is a mirror under a lease
-  ([XSPACE-20](12-across-spaces-and-servers.md#mirrors-and-leases)), which
-  exists while a following space on the reading server is in memory
-  (XSPACE-26). A retraction reaches a follower as a revocation reaches a
-  mirror
-  ([Revocation](12-across-spaces-and-servers.md#revocation)), and an
-  upgrade under a follow takes no freshness fence.
+- **FOLLOW-40.** Where the source is on another server, the follower
+  reads the `releases` view over a mutually pinned connection. The source
+  authorizes each request. While a following space is in memory, the
+  follower refreshes the list and learns of retractions from the source's
+  answer. It needs no signed lease or freshness fence to stage a release.
 - **FOLLOW-41.** Material is read between servers by a _material request_
   that names the source space, the lineage, and a hash, and its response
   carries the bytes or the refusal of FOLLOW-7. Both have a byte encoding
@@ -833,10 +830,10 @@ claim that a follower is safe from a publisher it chose to follow.
 - **T-FOLLOW-11. Two servers.** Two processes with a socket between them
   and a stated delay. A release published on the first is staged on the
   second within the delay plus a stated bound while a following space is
-  in memory, and at the next wake otherwise. The mirror of `releases` is
-  released when the last following space parks. A material response whose
-  bytes do not hash to the request is discarded. A retraction reaches the
-  follower within the lease. Every message between the servers is
+  in memory, and at the next wake otherwise. Refreshes stop when the last
+  following space parks. A material response whose
+  bytes do not hash to the request is discarded. The next successful refresh
+  reports a retraction. Every message between the servers is
   captured: none names a following space or an instance, and for
   `everyone` none names a principal. For `members`, a request without the
   issuer's proof, and one whose proof lapsed, are refused (FOLLOW-39 to
