@@ -1147,9 +1147,9 @@ impl Evaluator<'_> {
     /// Mounts both sides of a reference filter from the same snapshot when
     /// possible. Otherwise the query reads that same scoped world.
     /// The class table must cover every label on the hydrated rows.
-    /// Supply a scope only for complete per-space collections whose decoded
-    /// references all resolve to live rows. Borrowed collections may have
-    /// different scopes.
+    /// Supply a scope only for complete per-space or per-user collections
+    /// whose decoded references all resolve to live rows. A borrowed
+    /// collection uses its supplier's scope.
     #[cfg(not(target_arch = "wasm32"))]
     pub fn with_instance_lookup<'a>(
         &'a self,

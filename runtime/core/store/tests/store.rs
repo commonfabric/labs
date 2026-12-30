@@ -2943,6 +2943,7 @@ fn upgraded_projection_indexes_isolate_colliding_partitions() -> binding::Result
         "UPDATE meta SET v=X'01' WHERE k='projection_indexes';
          DROP INDEX {table}_x17_scoped;
          DROP INDEX {table}_x17_rev_scoped;
+         DROP INDEX {table}_scoped_exp;
          DROP INDEX {table}_admit_exist;
          CREATE INDEX {table}_x17_scoped ON {table} (v_x17, owner, f_2, id, expiry) WHERE part=0;
          CREATE INDEX {table}_x17_rev_scoped ON {table} (owner, v_x17, f_2 DESC, id) WHERE part=0;

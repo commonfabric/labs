@@ -1983,21 +1983,26 @@ pub(crate) mod tests {
         let relation = key(plan, REL);
         store.install_plan(plan).unwrap();
         let indexes = store.indexes(relation).unwrap();
-        store
-            .write(|w| {
-                for n in 0..rows {
-                    let mut id = [0; 32];
-                    id[..4].copy_from_slice(&n.wrapping_mul(0x9E37_79B1).to_be_bytes());
-                    let person = u32::from(n % 5 == 0);
-                    let mut row = empty(id, [(n % 3) as u8; 32], person, &indexes);
-                    let value = format!("alpha w{} n{n}", n % 7);
-                    row.fields
-                        .insert(KEY.0, Stored::text(&Text::from(value.as_str())));
-                    w.upsert(relation, &row)?;
-                }
-                Ok(())
-            })
-            .unwrap();
+        // The fixture populates every index, including those for personal
+        // rows. Keep each seed transaction inside the WAL budget.
+        const BATCH: u32 = 32;
+        for start in (0..rows).step_by(BATCH as usize) {
+            store
+                .write(|w| {
+                    for n in start..rows.min(start + BATCH) {
+                        let mut id = [0; 32];
+                        id[..4].copy_from_slice(&n.wrapping_mul(0x9E37_79B1).to_be_bytes());
+                        let person = u32::from(n % 5 == 0);
+                        let mut row = empty(id, [(n % 3) as u8; 32], person, &indexes);
+                        let value = format!("alpha w{} n{n}", n % 7);
+                        row.fields
+                            .insert(KEY.0, Stored::text(&Text::from(value.as_str())));
+                        w.upsert(relation, &row)?;
+                    }
+                    Ok(())
+                })
+                .unwrap();
+        }
         store
     }
 

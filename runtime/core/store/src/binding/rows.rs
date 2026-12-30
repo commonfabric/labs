@@ -447,8 +447,9 @@ impl Snapshot<'_> {
                 .is_empty()
             {
                 // No row has expired, so the IDs are independent of the
-                // reader's time. Bound retention to one unfiltered page.
-                if window.prefix.is_empty()
+                // reader's time. Keep one unfiltered per-space page.
+                if owner.partition == 0
+                    && window.prefix.is_empty()
                     && window.limit <= 64
                     && let Some(reads) = self.collection_reads()
                 {
@@ -888,12 +889,7 @@ pub(super) fn projection_upgrade(
     old: &BTreeMap<String, bool>,
 ) -> Vec<(String, Option<String>)> {
     let table = schema.table(relation);
-    let mut indexes = vec![(
-        format!(
-            "CREATE INDEX IF NOT EXISTS {table}_scoped_exp ON {table} (owner, part, expiry) WHERE expiry IS NOT NULL"
-        ),
-        None,
-    )];
+    let mut indexes = vec![(Schema::scoped_expiry_index(&table), None)];
     let mut add = |name: String, columns: String, cover: Option<String>| {
         let drop = if old.contains_key(&name) {
             format!("DROP INDEX {name}; ")

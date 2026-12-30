@@ -638,10 +638,18 @@ impl Schema {
         }))
     }
 
+    /// Both new relations and upgraded ones probe deadlines inside one scope.
+    pub(crate) fn scoped_expiry_index(table: &str) -> String {
+        format!(
+            "CREATE INDEX IF NOT EXISTS {table}_scoped_exp ON {table} (owner, part, expiry) WHERE expiry IS NOT NULL"
+        )
+    }
+
     pub(crate) fn create_indexes(&self, table: &str) -> Vec<String> {
-        let mut indexes = vec![format!(
-            "CREATE INDEX {table}_exp ON {table} (expiry) WHERE expiry IS NOT NULL"
-        )];
+        let mut indexes = vec![
+            format!("CREATE INDEX {table}_exp ON {table} (expiry) WHERE expiry IS NOT NULL"),
+            Self::scoped_expiry_index(table),
+        ];
         // A handler can append on a miss without loading the prefix.
         if self.has_lookup() {
             indexes.push(format!(

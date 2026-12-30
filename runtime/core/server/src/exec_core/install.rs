@@ -64,10 +64,7 @@ impl Selection {
         actor: PrincipalId,
     ) -> Option<[u8; 32]> {
         if let Some(inputs) = &self.directory {
-            let instance = inputs.collection_instance(relation);
-            Some(crate::directory::application::owner(
-                instance, actor.0, scope,
-            ))
+            Some(inputs.collection_scope(relation, scope, actor).owner)
         } else {
             (scope == Scope::PerUser).then_some(actor.0)
         }
@@ -158,6 +155,8 @@ impl DirectoryInputs {
             && self.references.as_ref().is_some_and(|refs| refs.is_empty())
     }
 
+    /// Directory rows are keyed by the supplying instance. Configured rows
+    /// have no DirectoryInputs and use the actor directly in Selection::owner.
     pub(super) fn collection_scope(
         &self,
         relation: RelationId,
