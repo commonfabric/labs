@@ -2272,16 +2272,22 @@ impl Execution<'_> {
                     })
                     .ok()??;
                 dependencies.extend(reference.role_lenders.iter().map(|id| *id.as_bytes()));
-                let label = reference
-                    .label(&did(&actor.0))
-                    .filter(|_| !reference.expired(policy.time));
-                if root_read {
-                    // Only a wish that reads this field goes without it.
-                    if label.is_none_or(|label| home_only && !clearance.allows(&label)) {
-                        reference.withhold()?;
+                // A reference reads another instance. Even in a handler
+                // the session's limit applies to that read (IDENT-17).
+                let own = peer.is_none_or(|p| p.direct_read(live).is_some_and(|r| r.can_read()));
+                let bound = peer.and_then(|p| p.limit(live));
+                let own_clearance =
+                    crate::describe::clearance_at(actor, &store, time, bound.as_ref());
+                let admits = |label: &FactoredLabel| {
+                    own && own_clearance.allows(label)
+                        || as_person.as_ref().is_some_and(|grant| grant.allows(label))
+                };
+                if !reference.readable(&did(&actor.0), admits, policy.time) {
+                    if !root_read {
+                        return None;
                     }
-                } else if !label.is_some_and(|label| admits(&label)) {
-                    return None;
+                    // Only a wish that reads this field goes without it.
+                    reference.withhold()?;
                 }
                 references.insert(input, reference);
             } else {

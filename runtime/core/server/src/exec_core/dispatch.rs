@@ -699,12 +699,13 @@ impl Transaction<'_, '_> {
                 Member { instance, plan }.resolve_send(&reader, &provider, &entry, source),
             )?;
             let owner = definition.interface.owner_handlers.contains(&handler);
+            // A rule can fire without a verb in the scope. A handler's call
+            // to another instance still needs the receiving verb (IDENT-14).
             if let Some(session) = host.roots.sessions.get(&actor.id)
                 && (owner && !session.cap().is_owner()
-                    || self.request.rule.is_none()
-                        && !crate::directory::application::permits_control(
-                            session, definition, handler, None,
-                        ))
+                    || !crate::directory::application::permits_control(
+                        session, definition, handler, None,
+                    ))
             {
                 return Ok(Some(refused(ReasonClass::SCOPE)));
             }

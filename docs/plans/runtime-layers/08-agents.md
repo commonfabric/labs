@@ -357,7 +357,7 @@ result, for example: "Invited Ben to Family. You wrote: 'Invite Ben to Family'."
    `evidence` without one; an agent with the role `writer` invites nobody; Ben
    cannot read the reason; `cf-harness/tests/worker/`: a run that a rule started
    states nothing. _A person notices:_ "Invite Ben to Family", said to an agent
-   in a terminal, is done. +700 −150. Depends on 2, changes 1 and 2 of plan 3
+   in a terminal, is done. +700 −150. Depends on changes 1 and 2 of plan 3
    and change 2 of plan 10.
 10. **`agent()` compares the command with the act.** From change 9 on, a run
     needs a command for a statement, but any command of the run covers every act
@@ -394,7 +394,7 @@ result, for example: "Invited Ben to Family. You wrote: 'Invite Ben to Family'."
     a list that Ana made and renames it; one in a space outside the delegation
     is not listed; a second conversation reads the skill; a skill from a private
     address keeps that limit. _A person notices:_ "Add it to my shopping list"
-    works, although the agent did not make the list. +350 −200. Depends on 2.
+    works, although the agent did not make the list. +350 −200.
 
 **Later.**
 
@@ -407,9 +407,10 @@ result, for example: "Invited Ben to Family. You wrote: 'Invite Ben to Family'."
 
 ## Stored data and running clients
 
-- Stored rows and delegations stay as they are. The server with change 2 needs
-  the `cf` and harness of its first part: the number of an unmarked call can
-  also name a handler.
+- Stored rows and delegations stay as they are. Deploy the `cf` and harness
+  that sign `Authority::Export` ([labs#11712](https://github.com/commonfabric/labs/pull/11712))
+  before the server that applies the mount test to every session. The number
+  of an unmarked call can also name a control.
 - The audit of runs
   recorded before 7 needs the binary that recorded them.
 

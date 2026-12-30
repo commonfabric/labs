@@ -1273,33 +1273,28 @@ impl BrowserBindings {
         let bound = authority
             .filter(|_| repeatable)
             .and_then(|auth| auth.write_bound());
-        let refresh = request.rule.is_none() && is_refresh(&request.message);
+        let rule = request.rule.map(|id| &plan.rules[&id]);
+        let handler = match rule {
+            Some(rule) => rule.handler,
+            None => HandlerId(request.target.handler),
+        };
+        let refresh = rule.is_none() && is_refresh(&request.message);
         let required = if refresh { Role::Reader } else { Role::Writer };
         let person = role(actor.principal, &self.roots.roles);
         if let Some(auth) = authority
             && (!auth.covers(&self.roots.space)
                 || auth.cap() < required
-                || plan
-                    .interface
-                    .owner_handlers
-                    .contains(&HandlerId(request.target.handler))
-                    && !auth.cap().is_owner())
+                || plan.interface.owner_handlers.contains(&handler) && !auth.cap().is_owner())
         {
             return decline(ReasonClass::SCOPE);
         }
         if person.is_none_or(|r| r < required) {
-            let handler = match request.rule {
-                Some(id) => plan.rules[&id].handler.0,
-                None => request.target.handler,
-            };
-            return decline(missing_role(person, required, plan, handler));
+            return decline(missing_role(person, required, plan, handler.0));
         }
         if request.rule.is_none()
             && !refresh
             && request.message.handler != EDIT
-            && verified
-                .session_handler(HandlerId(request.target.handler))
-                .is_none()
+            && verified.session_handler(handler).is_none()
         {
             return decline(ReasonClass::NotFound);
         }
@@ -1348,11 +1343,6 @@ impl BrowserBindings {
         if request.message.evidence.is_some() {
             return decline(ReasonClass::Evidence);
         }
-        let rule = request.rule.map(|id| &plan.rules[&id]);
-        let handler = match rule {
-            Some(rule) => rule.handler,
-            None => HandlerId(request.target.handler),
-        };
         // A reviewed handler needs an authenticated claim in the same
         // transaction, including for an event formed under an older plan.
         if plan.interface.reviewed_writers.contains(&handler) {
