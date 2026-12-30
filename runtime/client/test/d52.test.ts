@@ -39,6 +39,7 @@ import {
   FrameWriter,
   withoutDelivery,
 } from "../src/protocol/mod.ts";
+import type { Change } from "../src/render/change.ts";
 import { testDom } from "./dom.ts";
 import { Setter, VisibleRows } from "../src/trusted/burst.ts";
 import {
@@ -89,7 +90,12 @@ function fixture() {
 
 function recoveryHost(
   throwOnError = false,
-  options?: Pick<RowClientHostOptions, "recoverEvents" | "onOutcome">,
+  options?: Pick<
+    RowClientHostOptions,
+    "recoverEvents" | "onOutcome" | "onUnreturned" | "awaitingOutcome"
+  >,
+  changes: () => Change[] = () => [],
+  delivery?: (bytes: Bytes) => Promise<void> | void,
 ) {
   const { document, root } = testDom();
   const sent: Bytes[] = [];
@@ -97,6 +103,12 @@ function recoveryHost(
   const times: (bigint | undefined)[] = [];
   let now = 123;
   const retries = new Set<() => void>();
+  let frame: (() => void) | undefined;
+  const paint = () => {
+    const run = frame;
+    frame = undefined;
+    run?.();
+  };
   const advance = (ms: number) => {
     now += ms;
     for (const run of Array.from(retries)) {
@@ -105,6 +117,7 @@ function recoveryHost(
     }
   };
   let listener: RowTransportListener;
+  const modes: string[] = [];
   const queried = Promise.withResolvers<Bytes>();
   const success = () => {
     const w = new FrameWriter();
@@ -159,7 +172,7 @@ function recoveryHost(
       close() {},
     },
     core: {
-      deliver: success,
+      deliver: (bytes) => delivery?.(bytes)?.then(success) ?? success(),
       submit: success,
       tick: success,
       unsubscribe: success,
@@ -169,13 +182,19 @@ function recoveryHost(
       encodeLocate: () => bytes(),
       decodeLocate: () => [],
       decodeSubmit: () => ({ subId: 1, event, changes: [] }),
-      decodeChanges: () => ({ changes: [] }),
-      encodeDelivery: (b) => b,
+      decodeChanges: () => ({ changes: changes() }),
+      encodeDelivery: (b, _ordinal, mode) => {
+        modes.push(mode);
+        return b;
+      },
       decodeDelivery: () => [],
     },
     clock: { now: () => now },
     scheduler: {
-      requestFrame: () => () => {},
+      requestFrame: (run) => {
+        frame = run;
+        return () => frame = undefined;
+      },
       delay: (run) => {
         retries.add(run);
         return () => retries.delete(run);
@@ -199,7 +218,25 @@ function recoveryHost(
     eventType: "click",
     handles: {},
   };
+  const baseline = (seq = 1n) => {
+    const request = decodeClientMessage(sent.at(-1)!);
+    if (request.kind !== "subscribe") throw new Error("Expected a read");
+    listener.receive(encodeMessage({
+      kind: "first",
+      seq,
+      subId: request.subId,
+      requestId: request.requestId,
+      positions: { space: 1n },
+      rows: bytes(0),
+      supportRows: bytes(0),
+      plans: bytes(0),
+      identifiers: bytes(0),
+      labels: bytes(0),
+    }));
+  };
   return {
+    baseline,
+    modes,
     subscribe,
     click,
     errors,
@@ -210,6 +247,7 @@ function recoveryHost(
     sent,
     times,
     advance,
+    paint,
   };
 }
 
@@ -316,6 +354,200 @@ describe("D52 session-bound interactions", () => {
     generation: 1n,
     clientEventId: bytes(32, 4).toHex(),
   } as const;
+
+  it("reports a commit once when its plain receipt arrives while the worker applies the frame", async () => {
+    const applied = Promise.withResolvers<void>();
+    const drained = Promise.withResolvers<void>();
+    const outcomes: EventOutcome[] = [];
+    const {
+      host,
+      listener,
+      event,
+      subscribe,
+      click,
+      baseline,
+      queried,
+      errors,
+    } = recoveryHost(
+      false,
+      {
+        onOutcome: (reply) => outcomes.push(reply),
+      },
+      undefined,
+      (bytes) => {
+        const message = decodeServerMessage(bytes);
+        if (message.kind !== "frame") return;
+        if (message.seq === 4n) drained.resolve();
+        else return applied.promise;
+      },
+    );
+    try {
+      subscribe();
+      host.submit(click);
+      listener.connected(false);
+      listener.connected(true);
+      baseline();
+      const query = decodeOutcomeQuery(await queried.promise);
+      const outcome = {
+        kind: "committed",
+        clientEventId: event.clientEventId,
+        generation: 1n,
+        positions: { space: 1n },
+        minted: [],
+        result: { kind: "value", value: { kind: "unit" } },
+      } as const;
+      const frame = {
+        kind: "frame" as const,
+        deltas: [],
+        plans: bytes(0),
+        identifiers: bytes(0),
+        labels: bytes(0),
+      };
+      listener.receive(
+        encodeMessage({ ...frame, seq: 2n, outcomes: [outcome] }),
+      );
+      listener.receive(encodeSettled({
+        kind: "settled",
+        seq: 3n,
+        requestId: query.requestId,
+        state: { kind: "found", outcome },
+      }));
+      listener.receive(encodeMessage({ ...frame, seq: 4n, outcomes: [] }));
+      applied.resolve();
+      await drained.promise;
+      expect(errors).toEqual([]);
+      expect(outcomes).toHaveLength(1);
+      expect(outcomes[0]).toMatchObject(outcome);
+    } finally {
+      applied.resolve();
+      await host.close();
+    }
+  });
+
+  for (const path of ["live", "query", "retry", "gap"]) {
+    const lost = path === "query" || path === "gap";
+    const name = path === "gap"
+      ? "uses the receipt of a press whose frame revealed a sequence gap"
+      : path === "retry"
+      ? "treats an event sent again by the journal as a live press"
+      : lost
+      ? "says that a saved action left values which the page did not get"
+      : "says nothing where the first answer to an action has no values";
+    it(name, async () => {
+      let told = 0;
+      let changes: Change[] = [];
+      let painted = 0;
+      const {
+        host,
+        listener,
+        baseline,
+        queried,
+        event,
+        errors,
+        subscribe,
+        click,
+        paint,
+        modes,
+      } = recoveryHost(false, {
+        onUnreturned: () => told++,
+        ...(path === "retry"
+          ? {
+            recoverEvents: () => Promise.resolve(),
+            awaitingOutcome: () => false,
+          }
+          : {}),
+      }, () => {
+        painted += changes.length;
+        return changes;
+      });
+      const outcome = {
+        kind: "committed",
+        clientEventId: event.clientEventId,
+        generation: 1n,
+        positions: { space: 1n },
+        minted: [],
+        result: { kind: "value", value: { kind: "unit" } },
+      } as const;
+      try {
+        subscribe();
+        host.submit(click);
+        if (path === "query" || path === "retry") {
+          listener.connected(false);
+          listener.connected(true);
+          baseline();
+        }
+        if (path === "query") {
+          const query = decodeOutcomeQuery(await queried.promise);
+          changes = [{ kind: "Unreturned", event: event.clientEventId }];
+          listener.receive(encodeSettled({
+            kind: "settled",
+            seq: 2n,
+            requestId: query.requestId,
+            state: { kind: "found", outcome },
+          }));
+        } else {
+          changes = [{ kind: "Unreturned", event: event.clientEventId }];
+          listener.receive(encodeMessage({
+            kind: "frame",
+            seq: path === "live" ? 1n : 2n,
+            deltas: [],
+            outcomes: [outcome],
+            plans: bytes(0),
+            identifiers: bytes(0),
+            labels: bytes(0),
+          }));
+          if (path === "gap") baseline(3n);
+        }
+        expect(host.accessForTestingOnly.pendingEventSpace(event.clientEventId))
+          .toBeUndefined();
+        paint();
+        expect(modes.at(-1)).toBe(lost ? "answer" : "live");
+        expect(painted).toBe(1);
+        expect(told).toBe(lost ? 1 : 0);
+        expect(errors).toEqual([]);
+      } finally {
+        await host.close();
+      }
+    });
+  }
+
+  it("lets a journal ask only after the page subscribed or lost its connection", async () => {
+    const asked: number[] = [];
+    const ready: Promise<void>[] = [];
+    const { host, listener, sent, subscribe, baseline, advance } = recoveryHost(
+      false,
+      {
+        recoverEvents(_settle, newSession, subscribed) {
+          expect(newSession).toBe(true);
+          const call = subscribed.then(() => void asked.push(sent.length));
+          ready.push(call);
+          return call;
+        },
+      },
+    );
+    subscribe();
+    listener.connected(false);
+    listener.connected(true);
+    const request = decodeClientMessage(sent.at(-1)!);
+    if (request.kind !== "subscribe") throw new Error("Expected a read");
+    listener.receive(encodeMessage({
+      kind: "refusal",
+      seq: 1n,
+      subId: 1,
+      requestId: request.requestId,
+      reason: "busy",
+      retryAfterMs: 100,
+    }));
+    await Promise.resolve();
+    expect(asked).toEqual([]);
+    advance(100);
+    baseline(2n);
+    await ready[0];
+    expect(sent.map((b) => b[5])).toEqual([0, 0, 0]);
+    expect(asked).toEqual([3]);
+    await host.close();
+    await Promise.all(ready);
+  });
 
   it("sends the next action after an outcome that only the journal received", async () => {
     const outcomes: EventOutcome[] = [];
@@ -529,6 +761,7 @@ describe("D52 session-bound interactions", () => {
       listener,
       event,
       sent,
+      baseline,
       queried,
       errors,
       advance,
@@ -555,12 +788,13 @@ describe("D52 session-bound interactions", () => {
       expect(sent.map((b) => b[5])).toEqual([0, 3]);
       listener.connected(false);
       listener.connected(true);
+      baseline();
       const query = decodeOutcomeQuery(await queried.promise);
       expect(query.clientEventId).toBe(first);
       listener.receive(
         encodeSettled({
           kind: "settled",
-          seq: 1n,
+          seq: 2n,
           requestId: query.requestId,
           state: {
             kind: "found",
@@ -593,6 +827,7 @@ describe("D52 session-bound interactions", () => {
           errors,
           host,
           listener,
+          baseline,
           queried,
           event,
           sent,
@@ -604,13 +839,15 @@ describe("D52 session-bound interactions", () => {
           host.submit(click, bytes(16));
           listener!.connected(false);
           listener!.connected(true);
+          expect(sent.map((b) => b[5])).toEqual([0, 3, 0]);
+          baseline();
           const { requestId } = decodeOutcomeQuery(await queried.promise);
           const before = sent.length;
           listener!.receive(
             answer === "refusal"
               ? encodeMessage({
                 kind: "refusal",
-                seq: 1n,
+                seq: 2n,
                 subId: 0,
                 requestId,
                 reason: "refused",
@@ -618,7 +855,7 @@ describe("D52 session-bound interactions", () => {
               })
               : encodeSettled({
                 kind: "settled",
-                seq: 1n,
+                seq: 2n,
                 requestId,
                 state: { kind: "unknown" },
               }),
@@ -644,6 +881,7 @@ describe("D52 session-bound interactions", () => {
           errors,
           host,
           listener,
+          baseline,
           queried,
           event,
           sent,
@@ -656,6 +894,7 @@ describe("D52 session-bound interactions", () => {
           listener!.connected(false);
           listener!.connected(true);
           expect(sent.map((b) => b[5])).toEqual([0, 3, 0]);
+          baseline();
           const query = decodeOutcomeQuery(await queried.promise);
           expect(query.clientEventId).toBe(event.clientEventId);
           const receive = () =>
@@ -663,7 +902,7 @@ describe("D52 session-bound interactions", () => {
               reason === "not-found"
                 ? encodeMessage({
                   kind: "refusal",
-                  seq: 1n,
+                  seq: 2n,
                   subId: 0,
                   requestId: query.requestId,
                   reason: "refused",
@@ -671,7 +910,7 @@ describe("D52 session-bound interactions", () => {
                 })
                 : encodeSettled({
                   kind: "settled",
-                  seq: 1n,
+                  seq: 2n,
                   requestId: query.requestId,
                   state: {
                     kind: "not-recorded",

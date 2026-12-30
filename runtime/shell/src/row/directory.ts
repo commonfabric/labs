@@ -1,5 +1,6 @@
 /** Reads the personal directory's projected lists and invokes its public verbs. */
 
+import { parseDid } from "@commonfabric/identity/peer";
 import { isPersonAddress, type PeopleProvider } from "@commonfabric/client";
 import {
   Backoff,
@@ -407,6 +408,19 @@ export function directoryPeople(
       });
     },
     async search(text, options) {
+      const address = text.trim();
+      // A full identity can be picked without resolving a name. The badge
+      // still asks the host for the name and marks an unknown identity.
+      if (parseDid(address)) {
+        options.signal?.throwIfAborted();
+        const excluded = options.exclude?.some((ref) =>
+          ("principal" in ref ? ref.principal : ref.address) === address
+        );
+        if (excluded || (!options.includeSelf && address === principal)) {
+          return [];
+        }
+        return [{ reference: { principal: address }, adds: address }];
+      }
       const { yours, proved } = await peopleNames(options.signal);
       const names = new Map(proved);
       for (const [id, name] of yours) {
@@ -414,7 +428,7 @@ export function directoryPeople(
       }
       if (!options.includeSelf) names.delete(principal);
       for (const ref of options.exclude ?? []) {
-        if ("principal" in ref) names.delete(ref.principal);
+        names.delete("principal" in ref ? ref.principal : ref.address);
       }
       const query = text.trim().toLowerCase();
       if (!query) return;
@@ -424,7 +438,6 @@ export function directoryPeople(
         reference: { principal },
         adds,
       }));
-      const address = text.trim();
       if (
         !found.length && options.allowAddress && isPersonAddress(address) &&
         !options.exclude?.some((ref) =>
