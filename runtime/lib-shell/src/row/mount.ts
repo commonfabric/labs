@@ -794,7 +794,7 @@ export async function mountAddress(
   let ending = false;
   let restartDelay: number | undefined;
   let unstored: UnconfirmedAction[] = [];
-  let unentered: readonly LostAction[] = [];
+  const unentered: LostAction[] = [];
   let connected = true;
   const backoff = new Backoff();
 
@@ -804,12 +804,19 @@ export async function mountAddress(
     options.onConnectionChange?.(now);
   }
 
-  function release() {
+  /** Closes the view, and keeps what `ended` has to name of it. */
+  function closeView() {
     const active = pattern;
     pattern = undefined;
+    if (!active) return;
+    for (const action of active.unentered) unentered.push(action);
+    return active.close().catch(report);
+  }
+
+  function release() {
     current?.retire();
     current = undefined;
-    return active?.close().catch(report);
+    return closeView();
   }
 
   function finish(cause: EndCause, listed?: readonly UnconfirmedAction[]) {
@@ -819,12 +826,10 @@ export async function mountAddress(
     // The view holds the actions made without a connection. The session takes
     // them only until it closes.
     pattern?.journalUnsent();
-    const unconfirmed = [
-      ...(listed ?? session.unsaved),
-      ...(pattern?.unentered ?? unentered),
-    ];
+    const unanswered = listed ?? session.unsaved;
     session.close(pattern?.subscriptions);
     const closing = release();
+    const unconfirmed = [...unanswered, ...unentered];
     unsaved.close();
     element.replaceChildren();
     ended.resolve({ ...cause, unconfirmed });
@@ -853,7 +858,6 @@ export async function mountAddress(
       await entered;
       if (done) return;
     }
-    unentered = pattern?.unentered ?? [];
     // An action made from now on could not be saved for the next build.
     release();
     let replacing: boolean;
@@ -934,9 +938,7 @@ export async function mountAddress(
   function onWithdrawn(code: RefusalCode) {
     const kept = current;
     if (code !== "unknown" || !kept) return reopen();
-    const active = pattern;
-    pattern = undefined;
-    active?.close().catch(report);
+    closeView();
     const { socket } = kept.connection;
     const closed = () => {
       if (current !== kept || done || ending) return;
