@@ -359,7 +359,9 @@ the clock starts. A connection of a service would measure something else: the
 server holds a change for it until the next delivery tick, up to 16 ms later.
 
 A whole burst is one sample, and the first burst of each kind is discarded. The
-task fails when a write is lost, or when a note's readers do not receive one change
+server can answer a call with "busy" during a burst. The writer then sends the call
+again after the delay that the server asks for, as a web page does, and the delay is
+part of the time. The task fails when a write is lost, or when a note's readers do not receive one change
 for each edit. The largest load that a server can hold is a different question,
 which [`load.py`](../../runtime/core/workloads/load.py) answers.
 
