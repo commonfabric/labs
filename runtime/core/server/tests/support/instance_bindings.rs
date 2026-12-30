@@ -2667,10 +2667,9 @@ export const Page = pattern((s:PatternState<State>)=>{
     server.stop().await;
 }
 
-/// A handler can create a pattern in several places, but one event creates one
-/// instance.
+/// One event can create several instances of a pattern.
 #[tokio::test]
-async fn an_event_that_creates_two_instances_stores_nothing() {
+async fn an_event_creates_two_instances() {
     let dir = tempfile::tempdir().unwrap();
     let server = Server::start(dir.path(), 99).await;
     let mut owner = server.connect(1).await;
@@ -2700,14 +2699,12 @@ export const Page = pattern((s:PatternState<State>)=>({
     let names = page.views.active["entry#Page.names"];
     let before = rows(&mut owner, app, names, None).await;
     assert_value(&before, text("first"));
-    let call = unit_event(&mut owner, app, "two", 4).await;
-    let reply = invoke(&mut owner, call).await;
-    let Outcome::Refused { reason } = &reply.outcomes[0].kind else {
-        panic!("{reply:?}")
-    };
-    let unsupported = ReasonClass::Unsupported(Unsupported::Instance);
-    assert_eq!(reason.class(), unsupported);
-    assert_eq!(ids(&rows(&mut owner, app, names, None).await), ids(&before));
+    invoke_unit(&mut owner, app, "two", 4).await;
+    let after = rows(&mut owner, app, names, None).await;
+    for name in ["first", "second", "third"] {
+        assert_value(&after, text(name));
+    }
+    assert_eq!(ids(&after).len(), 3);
     server.stop().await;
     let data = sharded_path(&dir.path().join("directory/data"), space.0);
     let database = rusqlite::Connection::open(data.join("space.sqlite")).unwrap();
@@ -2716,7 +2713,7 @@ export const Page = pattern((s:PatternState<State>)=>({
         .query_row(query, [app.1.as_slice()], |row| row.get(0))
         .unwrap();
     // The instance of the page is not counted.
-    assert_eq!(made, 1);
+    assert_eq!(made, 3);
 }
 
 /// A main page with a text for everybody and two that only the first person may read, as

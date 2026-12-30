@@ -2032,6 +2032,7 @@ impl Runner<'_> {
                 request_label: class(&label)?,
                 expires_at_ms: i64::MAX,
                 response_role,
+                response_plan: None,
                 response_target: EventTarget {
                     instance: instance.id,
                     handler: effect.receiver.0,

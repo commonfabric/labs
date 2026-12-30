@@ -4033,7 +4033,7 @@ pub(super) struct Effects {
     pub space_changes: Vec<(PlanHash, commonfabric_core_store::space::HandlerChange)>,
     /// Who signed for the person, if no session takes part in the commit.
     pub writer: Option<commonfabric_core_store::space::Provenance>,
-    /// Who created `child` for the person, if no session takes part.
+    /// Who created `children` for the person, if no session takes part.
     pub creator_delegate: Option<PrincipalId>,
     pub issue_result: Option<(
         Option<commonfabric_core_store::schema::Value>,
@@ -4045,16 +4045,19 @@ pub(super) struct Effects {
     pub removed_owners: Vec<Id>,
     pub staged_labels: Vec<commonfabric_core_kernel::FactoredLabel>,
     pub session_columns: SessionColumns,
-    pub child: Option<Child>,
+    pub children: Vec<Child>,
     pub edits: Vec<commonfabric_core_exec::runtime::collaborative::durable::Write>,
     pub part_text: Vec<PartText>,
     /// Full operation and value labels for the comparison of independent loads.
     pub edit_labels: Vec<commonfabric_core_kernel::FactoredLabel>,
     pub patterns: Vec<(LineageId, pattern::Configuration)>,
-    pub destination: Option<([u8; 32], InstancePlan)>,
+    /// The instances whose verbs this event calls, with their plans.
+    pub destinations: Vec<([u8; 32], InstancePlan)>,
     /// The other instances whose lists this event changes, with their plans.
     pub lenders: Vec<([u8; 32], InstancePlan)>,
-
+    /// The plans of the instances that own the lent lists which this event changes.
+    pub list_owners:
+        BTreeMap<LineageId, (std::sync::Arc<crate::plans::verified::PlanAsset>, PlanHash)>,
     /// How many requests the event makes for a person, by the limit that they
     /// count against.
     pub asked: BTreeMap<
@@ -4133,21 +4136,17 @@ impl Effects {
     /// Append hints belong only to the selective loader. Every committed
     /// change, including edits outside the row overlay, must agree.
     pub(super) fn same_changes(&self, other: &Self) -> bool {
-        let destination = |effects: &Self| {
-            effects
-                .destination
-                .as_ref()
-                .map(|(id, plan)| (*id, plan.hash))
-        };
-        fn lenders(effects: &Effects) -> impl Iterator<Item = ([u8; 32], PlanHash)> {
-            effects.lenders.iter().map(|(id, plan)| (*id, plan.hash))
+        fn plans(
+            instances: &[([u8; 32], InstancePlan)],
+        ) -> impl Iterator<Item = ([u8; 32], PlanHash)> {
+            instances.iter().map(|(id, plan)| (*id, plan.hash))
         }
         self.space_changes == other.space_changes
             && self.left == other.left
             && self.removed_owners == other.removed_owners
             && self.staged_labels == other.staged_labels
             && self.session_columns == other.session_columns
-            && self.child == other.child
+            && self.children == other.children
             && self.edits == other.edits
             && self.part_text.len() == other.part_text.len()
             && self.part_text.iter().zip(&other.part_text).all(|(a, b)| {
@@ -4161,20 +4160,21 @@ impl Effects {
             && self.parts == other.parts
             && self.shared_state == other.shared_state
             && self.call == other.call
-            && destination(self) == destination(other)
-            && lenders(self).eq(lenders(other))
+            && plans(&self.destinations).eq(plans(&other.destinations))
+            && plans(&self.lenders).eq(plans(&other.lenders))
     }
 
     /// The instances beside the event's own that it changes.
     pub(super) fn others(&self) -> impl Iterator<Item = &([u8; 32], InstancePlan)> {
-        self.destination.iter().chain(&self.lenders)
+        self.destinations.iter().chain(&self.lenders)
     }
 
-    /// The instance that this event creates, with its plan.
-    pub(super) fn created(&self) -> Option<([u8; 32], (&ExecutablePlan, PlanHash))> {
-        let child = self.child.as_ref()?;
-        let id = *child.instance.id.as_bytes();
-        Some((id, (&child.plan, child.instance.plan)))
+    /// The instances that this event creates, with their plans.
+    pub(super) fn created(&self) -> impl Iterator<Item = ([u8; 32], (&ExecutablePlan, PlanHash))> {
+        self.children.iter().map(|child| {
+            let id = *child.instance.id.as_bytes();
+            (id, (&child.plan, child.instance.plan))
+        })
     }
 
     /// The values that [`Self::commit`] stores outside the row overlay.
@@ -4182,7 +4182,7 @@ impl Effects {
         &self,
     ) -> impl Iterator<Item = &commonfabric_core_store::schema::Value> {
         let arguments = self
-            .child
+            .children
             .iter()
             .flat_map(|child| child.bindings.values())
             .filter_map(|binding| match &binding.source {
@@ -4211,7 +4211,7 @@ impl Effects {
             && self.part_text.is_empty()
             && self.parts.is_empty()
             && self.removed_owners.is_empty()
-            && self.child.is_none()
+            && self.children.is_empty()
             && self.patterns.is_empty()
         {
             return Ok(());
@@ -4251,7 +4251,11 @@ impl Effects {
             };
             writer.handle_state(key, *owner, value, |_, _| Ok(value.clone()))?;
         }
-        if let Some(child) = &self.child {
+        let mut installed = std::collections::BTreeSet::new();
+        for child in &self.children {
+            if installed.insert(child.instance.plan) {
+                writer.install_child(&child.plan)?;
+            }
             child.install(writer, batch, actor, delegate)?;
         }
         Ok(())
@@ -4445,11 +4449,13 @@ impl Child {
         actor: PrincipalId,
     ) -> binding::Result<()> {
         if let Some(batch) = writer.applied_batch(ingress, actor)? {
+            writer.install_child(&self.plan)?;
             self.install(writer, batch, actor, None)?;
         }
         Ok(())
     }
 
+    /// Records the instance. Its plan is installed already.
     fn install(
         &self,
         writer: &Writer<'_>,
@@ -4462,7 +4468,6 @@ impl Child {
                 "Starting rows require a top-level instance",
             ));
         }
-        writer.install_child(&self.plan)?;
         writer.create_linked(self.instance, &self.bindings)?;
         if self.label != 0 {
             writer.label_instance(self.instance.id, self.label)?;

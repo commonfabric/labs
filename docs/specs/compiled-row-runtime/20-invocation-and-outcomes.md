@@ -260,12 +260,12 @@ enum Shown<T> { Value(T), Withheld }
   | Entry of `unsupported` | What the runtime cannot do yet |
   | --- | --- |
   | `branch` | Record this change in a rehearsal branch, or carry it out in a merge |
-  | `call` | Call another instance from a rule, a response, a branch, an agent's session or a called handler, or together with other changes |
+  | `call` | Call another instance from the handler of a response, call an instance that the same event creates, or call an instance of another space from a rule, a branch, an agent's session or a called handler, or together with other changes (XSPACE-70) |
   | `argument` | Send a reference, a file or a vector to another space |
   | `tab-value` | Use a value of a tab in an event that no page of the instance sent |
   | `file` | Store a file that belongs to another space |
   | `linked` | Change a field or a collection that belongs to another instance, or link an input to a field in the user or the session scope (DATA-23) |
-  | `instance` | Create an instance from a rule or a response, or more than one in an event |
+  | `instance` | Create an instance from a rule or a response |
   | `tables` | Create an instance whose plan has a field that the space's table lacks or stores with another type (LIFE-15), or write a row that does not fit its table (STORE-23) |
   | `service` | Send a request to a service that the server does not offer |
   | `agent-queue` | Send this event to the queue of agent requests |

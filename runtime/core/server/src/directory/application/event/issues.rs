@@ -301,10 +301,11 @@ impl Live {
         effects: &Effects,
         overlay: &mut EventOverlay,
     ) -> HostResult<bool> {
-        let Some((instance, plan)) = effects.created() else {
-            return Ok(false);
-        };
-        self.stage_issue_scan(source, person, instance, plan, overlay)
+        let mut staged = false;
+        for (instance, plan) in effects.created() {
+            staged |= self.stage_issue_scan(source, person, instance, plan, overlay)?;
+        }
+        Ok(staged)
     }
 
     /// A text edit runs on the queue that owns the editor's version. It owes

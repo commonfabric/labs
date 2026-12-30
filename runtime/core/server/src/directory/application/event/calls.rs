@@ -468,14 +468,12 @@ impl Execution<'_> {
     }
 
     /// Lets a handler's calls take along the labels of what it read. The
-    /// field that receives a value in another space decides whether it admits
-    /// the label. A space that knows no instance elsewhere keeps the ceiling.
+    /// field that receives a value decides whether it admits the label.
     pub(super) fn admit_calls(
         &self,
         plan: &ExecutablePlan,
         handler: HandlerId,
         world: &mut World,
-        known: &BTreeMap<Id, ExternalInstance>,
         labels: &mut LabelDictionary,
     ) -> Option<()> {
         let sends = &plan.handlers.get(&handler)?.effects.sends;
@@ -487,10 +485,6 @@ impl Execution<'_> {
         });
         let mut calls = calls.peekable();
         calls.peek()?;
-        let mut reader = self.reader.borrow_mut();
-        if known.is_empty() && !reader.read(|s| s.has_external_instances()).ok()? {
-            return None;
-        }
         // Every label is within a clause that nobody satisfies.
         let ceiling = labels.intern(Label {
             confidentiality: vec![vec![]],
@@ -1869,7 +1863,7 @@ impl Live {
             && effects.removed_owners.is_empty()
             && effects.external.is_empty()
             && effects.patterns.is_empty()
-            && effects.child.is_none();
+            && effects.children.is_empty();
         let settles = effects.settles.as_ref().map(|settled| settled.sequence);
         let refusable = settles.is_none();
         let mut decision = overlay.commit_decision.clone();
