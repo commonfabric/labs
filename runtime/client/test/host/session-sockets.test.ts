@@ -557,6 +557,23 @@ describe("SessionSockets", () => {
         expect(c.channel.readyState).toBe(WebSocket.OPEN);
       });
 
+      it("ends only the session that a `closing` for a protocol error names", () => {
+        const { open, peers } = fixture();
+        const first = open();
+        peers[0].authenticate(0, {
+          maxSessions: 2,
+          offers: ["release-session"],
+        });
+        const second = open();
+        peers[0].authenticate(1);
+        const bytes = encodeControl({ kind: "closing", reason: "protocol" });
+        peers[0].deliver(bytes);
+        expect(first.received.at(-1)).toEqual(bytes);
+        expect(first.channel.readyState).toBe(WebSocket.CLOSED);
+        expect(second.channel.readyState).toBe(WebSocket.OPEN);
+        expect(peers[0].socket.readyState).toBe(WebSocket.OPEN);
+      });
+
       it("ignores late refusals for a retired slot even during another proof", () => {
         for (const duringProof of [false, true]) {
           const { open, peers } = fixture();

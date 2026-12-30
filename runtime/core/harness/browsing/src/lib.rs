@@ -61,11 +61,9 @@ struct Session {
     prompt: Option<harness_records::Confidentiality>,
 }
 
-/// A role's private page. The loop supplies the destination label from
-/// deployment configuration and mediates every returned origin (TOOL-8).
+/// A role's private page. The site can receive only public input.
 pub struct Browsing {
     policy: Policy,
-    release: Label,
     session: OnceLock<Session>,
     page: AsyncMutex<Option<Page>>,
     inputs: Mutex<Label>,
@@ -82,17 +80,10 @@ impl Drop for Flight<'_> {
 }
 
 impl Browsing {
-    /// Requires an explicit release policy even for an optional host.
-    pub fn new(entry: &ProviderEntry, destination: Option<Label>) -> Result<Self, Fault> {
-        let policy = Policy::parse(entry)?;
-        let release =
-            destination.ok_or_else(|| configuration("Missing browser destination label."))?;
-        if !policy.permits(&release) {
-            return Err(configuration("The open internet admits only public input."));
-        }
+    /// Binds the page to the site the profile names.
+    pub fn new(entry: &ProviderEntry) -> Result<Self, Fault> {
         Ok(Self {
-            policy,
-            release,
+            policy: Policy::parse(entry)?,
             session: OnceLock::new(),
             page: AsyncMutex::new(None),
             inputs: Mutex::default(),
@@ -127,7 +118,7 @@ impl Browsing {
             };
             sent = Label(join_labels(&sent.0, &held.label.0));
         }
-        if !within_ceiling(&sent.0, &self.release.0) {
+        if !commonfabric_core_kernel::Recipient::Everyone.may_send(&sent.0) {
             return Ok(refused(LoopClass::Destination.into()));
         }
         let mut slot = self.page.lock().await;

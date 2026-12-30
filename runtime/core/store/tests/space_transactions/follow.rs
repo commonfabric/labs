@@ -1247,30 +1247,18 @@ fn sequencer_restores_the_complete_space_including_private_projections_and_deliv
     call.review = Some(evidence);
     call.arguments_digest = digest;
     submit(&mut store, &call, |tx| {
-        let review = Review {
-            role: Role::Writer,
-            addressee: None,
-            max_uses: 2,
-            expires_at_ms: 200,
-            shows_member_access: true,
-            space_name: None,
-            inviter_name: None,
-        };
         tx.invite(
-            Issue {
-                issuer: OWNER,
-                acts_for: false,
+            permit(SpaceVerb::Invite(Invite {
                 id: INV,
-                role: review.role,
+                role: Role::Writer,
                 addressee: None,
                 max_uses: 2,
                 expires_at_ms: 200,
-                note: "Join us".into(),
+                note: "Join us",
                 space_name: None,
                 inviter_name: None,
-                reviewed: Some(review),
-            },
-            Some(digest),
+                secret: Some(SECRET),
+            })),
             Settings {
                 invitation_by_secret: true,
                 max_lifetime_ms: 200,

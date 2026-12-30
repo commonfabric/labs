@@ -30,6 +30,9 @@ function storage() {
       if (records === undefined) data.delete(key);
       else data.set(key, structuredClone(records));
     },
+    update(key: string, change: (records?: Queue) => Queue | undefined) {
+      return this.write(key, change(this.read(key)));
+    },
   };
 }
 
@@ -157,6 +160,43 @@ describe("pending-events", () => {
         expect(flush().sent).toEqual(ids.slice(next, next + 1));
       });
       expect(queue.pending).toBe(false);
+    });
+
+    it("names the events that the server may not have read on this connection", () => {
+      const { queue, flush } = waiting();
+      expect(queue.unread).toEqual(new Set());
+      flush();
+      expect(queue.unread).toEqual(new Set(ids.slice(0, EVENT_WINDOW)));
+      // A reply shows that the server has read the events before it.
+      queue.settle([committed(ids[5])], 1);
+      expect(queue.unread).toEqual(new Set(ids.slice(6, EVENT_WINDOW)));
+      queue.disconnect([]);
+      queue.resend();
+      expect(queue.unread).toEqual(new Set());
+    });
+
+    it("names the later events that depend on one it may not have read", () => {
+      const { queue, flush } = waiting();
+      flush();
+      const later = (clientEventId: string, dependencies: string[]) =>
+        queue.add(0, {
+          kind: "event",
+          clientEventId,
+          space: "aa",
+          instance: "bb",
+          handler: 1,
+          createdAtMs: 100,
+          planHash: "10".repeat(32),
+          arguments: new Uint8Array(),
+          sessionValues: new Uint8Array(),
+          dependencies,
+        }, "Save");
+      later("e0", [ids[0]]);
+      later("e1", [ids[EVENT_WINDOW]]);
+      later("e2", ["e0"]);
+      expect(queue.unread).toEqual(
+        new Set([...ids.slice(0, EVENT_WINDOW), "e0", "e2"]),
+      );
     });
 
     it("sends no more than a window of the backlog on a new connection", () => {

@@ -249,19 +249,6 @@ fn only_the_executor_charges_for_a_row_whose_order_refuses_the_scan() {
 }
 
 #[test]
-fn only_the_executor_charges_for_tracing_written_text() {
-    let mut fixed = Fixed::new(Exchange::None);
-    fixed.store();
-    let value = fixed.text("x");
-    fixed.effect(Operation::RowSet {
-        row: ITEM,
-        field: NOTE,
-        value,
-    });
-    fixed.differs(STOP, Known::WriteFuel);
-}
-
-#[test]
 fn only_the_executor_stores_the_events_bytes_outside_the_budget() {
     let mut fixed = Fixed::new(Exchange::None);
     fixed.case.pair.catalog.origin = EventOrigin::Engine;

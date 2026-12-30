@@ -39,6 +39,7 @@ import {
   providePeople,
 } from "../../../client/src/bindings/people.ts";
 import { registerComponents } from "../../../client/src/boot/components.ts";
+import { RowDisconnected } from "../../../client/src/driver/connection.ts";
 import { guestSession } from "../../../client/src/guest/compiled.ts";
 import type { UnconfirmedAction } from "../../../client/src/host/pending-events.ts";
 import { closeInOrder } from "../../../client/src/host/signing-queue.ts";
@@ -51,7 +52,7 @@ import {
 } from "./connection.ts";
 import { type DeviceIdentity, spaceDigest } from "./device-identity.ts";
 import { pageNotice } from "./notice.ts";
-import { unsavedNotices } from "./notices.ts";
+import { LimitNotice, unsavedNotices } from "./notices.ts";
 import {
   type Deployment,
   type Recovered,
@@ -298,9 +299,12 @@ export async function mountPattern(
     live.connect(socket, view);
     worker ??= startWorker();
     const notice = new RefusalNotice(pageNotice(root));
+    const names = new Map<string, string>();
+    let pageName: string | undefined;
     const refused = (reason: Reason) => {
       if (!closed && root.isConnected) notice.show(refusalMessage(reason));
     };
+    const limit = new LimitNotice(root, document.createElement("p"));
     const unsaved = callbacks.unsaved ?? unsavedNotices(root);
     const guests = guestSession(
       server.base,
@@ -354,6 +358,7 @@ export async function mountPattern(
           }
         },
         onTitleChange(title) {
+          pageName = title?.trim();
           if (!closed && root.isConnected) callbacks.onTitleChange?.(title);
         },
         urlParameters: callbacks.urlParameters && {
@@ -376,7 +381,8 @@ export async function mountPattern(
 
         // The receipt reports the reason for a reconciled event once.
         onRefused: ({ event, reason }) => {
-          if (event === undefined) refused(reason);
+          // The message about a limit says more than the uniform one.
+          if (event === undefined && !limit.shown) refused(reason);
         },
       },
       entryCounter: {
@@ -409,9 +415,10 @@ export async function mountPattern(
               sub.branch === undefined || message.space !== sub.space
                 ? message
                 : { ...message, branch: sub.branch },
-              "Pattern action",
+              names.get(message.clientEventId) ?? "Pattern action",
               independentOf,
             );
+            names.delete(message.clientEventId);
           }
           return true;
         },
@@ -426,9 +433,16 @@ export async function mountPattern(
         });
       },
       hasPendingReplay: (wake) => session.hasPendingReplay(wake),
-      onInvocation: notice.made.bind(notice),
+      onInvocation(id, time, controlName) {
+        notice.made(id, time);
+        const name = [pageName, controlName].flatMap((part) =>
+          part ? [excerpt(part)] : []
+        ).join(" · ");
+        if (name) names.set(id, name);
+      },
       onOutcome(outcome) {
         if (closed) return;
+        names.delete(outcome.clientEventId);
         view.acknowledge(outcome.clientEventId, outcome.kind);
         notice.settle(
           outcome,
@@ -458,12 +472,22 @@ export async function mountPattern(
       onRedrawn: () =>
         console.warn("The server's first screen differed and was drawn again"),
       onSubscriptionRefused(_, request, bound, code) {
+        const ended = request === "subscribe" && !closed;
+        if (ended && bound) {
+          // The host draws the view again once it is within the limit.
+          limit.show(bound);
+          return;
+        }
         report(new Error(viewRefusalMessage(bound, code)));
-        if (request === "subscribe" && !closed) withdraw();
+        if (ended) withdraw();
+      },
+      onLoadingChange(id, loading) {
+        if (id === sub.subId) limit.update(loading);
       },
     });
     // The person may no longer read what the view shows.
     const withdraw = () => {
+      limit.remove();
       drawing.unmount(sub.subId);
       callbacks.onWithdrawn?.();
     };
@@ -493,6 +517,7 @@ export async function mountPattern(
         session.releaseRecovered(forwardRecovered);
         detach();
         notice.hide();
+        limit.remove();
         if (!callbacks.unsaved) unsaved.close();
         provider.remove();
         return closing;
@@ -568,6 +593,13 @@ export function interfaceView(
   };
 }
 
+/** Whether an attempt lost its connection, or could not make one. */
+function lostConnection(error: unknown) {
+  return error instanceof DeviceHandshakeInterrupted ||
+    error instanceof DeploymentUnavailable ||
+    error instanceof RowDisconnected;
+}
+
 /** What ended a mount. */
 export type MountEnd =
   /** The caller closed it. */
@@ -575,10 +607,19 @@ export type MountEnd =
   /**
    * The server ended the session and the mount opens no other: an
    * `authority` closing when the device's delegation expired or was revoked,
-   * or a refusal: `authentication` for a chain that does not hold, or
-   * `features`.
+   * a `protocol` closing when the server could not read a message, or a
+   * refusal: `authentication` for a chain that does not hold, or `features`.
+   * `unconfirmed` lists actions that are lost unless the server has run them.
+   * Actions restored from `journal` are not in it, because they are still
+   * saved there, and a mount with the same `journal` sends them again. After
+   * `protocol`, one of them can be the message that the server could not read.
+   * If the next mount ends in the same way, mount with a new `journal`.
    */
-  | { kind: "ended"; message: EndSession }
+  | {
+    kind: "ended";
+    message: EndSession;
+    unconfirmed: readonly UnconfirmedAction[];
+  }
   /**
    * The mount needs a newer build, which is verified here. The host
    * serves it and mounts again with `journal`, which sends the actions saved
@@ -669,11 +710,11 @@ export interface Mount {
  * says that it is unavailable, the first session waits too. If the element
  * leaves the page meanwhile, the mount fails when that wait is over. When the
  * server refuses the view, the mount opens the address again and draws it from
- * the start. Either way the journal checks
- * unconfirmed actions and retries eligible ordinary writes under their
- * original identifiers. Reviewed actions require a fresh gesture after a
- * conclusive miss. Any other end of a session ends the mount, and `ended`
- * says why, also when the server refused the first session.
+ * the start, and tries that again too while the server cannot be reached. Either
+ * way the journal checks unconfirmed actions and retries eligible ordinary
+ * writes under their original identifiers. Reviewed actions require a fresh
+ * gesture after a conclusive miss. Any other end of a session ends the mount,
+ * and `ended` says why, also when the server refused the first session.
  *
  * @throws Error when the address is on another deployment, the element is
  * not in a page, the server cannot be reached, or the address resolves to
@@ -759,7 +800,8 @@ export async function mountAddress(
     release();
     return session.end(message).then(
       (replacing) => {
-        if (!replacing) finish({ kind: "ended", message });
+        if (replacing) return;
+        finish({ kind: "ended", message, unconfirmed: session.unsaved });
       },
       (error) => finish({ kind: "failed", error }),
     );
@@ -793,9 +835,10 @@ export async function mountAddress(
   };
 
   /**
-   * Boots the session, again after each restart the server announces. With
-   * `again`, the host had a view, and hears that it has no connection when the
-   * server is unavailable.
+   * Boots the session, again after each restart the server announces and
+   * while the server is unavailable. With `again`, the host had a view. It then
+   * hears that it has no connection, and a lost connection does not end the
+   * mount.
    */
   async function open(again = false) {
     while (!done && !ending) {
@@ -814,9 +857,11 @@ export async function mountAddress(
         ) return;
         if (error instanceof ServerUnavailable) {
           restartDelay = error.retryAfterMs ?? 0;
-          if (again && !done && !ending) sayConnected(false);
+        } else if (again && lostConnection(error)) {
+          restartDelay ??= 0;
         }
         if (restartDelay === undefined) throw error;
+        if (again && !done && !ending) sayConnected(false);
       }
     }
   }
@@ -877,8 +922,7 @@ export async function mountAddress(
         if (
           restartDelay === undefined &&
           !(error instanceof ServerUnavailable) &&
-          !(error instanceof DeviceHandshakeInterrupted) &&
-          !(error instanceof DeploymentUnavailable)
+          !lostConnection(error)
         ) throw error;
       }
     }

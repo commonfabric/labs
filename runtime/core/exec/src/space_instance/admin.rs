@@ -16,10 +16,10 @@ use commonfabric_core_ir::{
     plan::{
         ExecutablePlan, InputDef, InputId, InputKind, InterfaceId, LineageId, PlanHash, RefKind,
         SiteId, SubPlanTarget, TypeDef, TypeId, VectorSource, decode_executable, encode_executable,
-        executable_hash,
+        executable_hash, executable_lineage,
     },
 };
-use commonfabric_core_kernel::{Clearance, LabelDictionary, trusted::SessionCrypto};
+use commonfabric_core_kernel::{Clearance, LabelDictionary};
 use commonfabric_core_store::space::writer_audit::{SaveApproval, WriterChanges};
 use commonfabric_core_store::{
     binding::{
@@ -49,8 +49,8 @@ use commonfabric_core_verify::{
 };
 
 use super::{
-    PrincipalId, ReviewEvidence, Role, Session, SpaceInstance, SpaceVerbId, projection,
-    recompile::RECOMPILES, transaction::Invocation,
+    PrincipalId, Role, Session, SpaceInstance, SpaceVerbId, projection, recompile::RECOMPILES,
+    transaction::Invocation,
 };
 use crate::upgrade::can_upgrade_plan;
 use commonfabric_core_store::space::AdminChange;
@@ -1275,27 +1275,94 @@ impl SpaceInstance {
             .collect())
     }
 
-    /// RULING-PENDING(LIFE-72). The owner can read an uninstantiated lineage.
-    pub fn can_read_lineage_source(&self, role: Role, lineage: LineageId) -> bool {
-        !self.fenced
-            && !self.deleted()
-            && role.is_owner()
-            && self
-                .admin
-                .current(lineage)
-                .is_some_and(|s| s.bundle_id.is_some())
+    /// Finds the revision that supplies a plan or one of its imports.
+    /// The session provides its effective role and the visibility of each
+    /// instance, including its existence label (LABEL-96).
+    /// RULING-PENDING(LIFE-72). An owner can read an unused lineage.
+    pub fn readable_revision(
+        &self,
+        role: Role,
+        plan: PlanHash,
+        mut visible: impl FnMut(Id) -> Option<PlanHash>,
+    ) -> binding::Result<Option<Saved>> {
+        if self.fenced || self.deleted() || !role.can_read() {
+            return Ok(None);
+        }
+        let head = self.admin.running().find(|s| s.plan_hash == plan);
+        let head = if let Some(saved) = head {
+            saved
+        } else {
+            let Some(bytes) = self.executable_bytes(plan)? else {
+                return Ok(None);
+            };
+            if content_hash(&bytes) != plan.0 {
+                return Err(INVALID);
+            }
+            let Some(saved) = self.admin.current(executable_lineage(&bytes)?) else {
+                return Ok(None);
+            };
+            saved
+        };
+        let versions = || self.admin.newest_first(head.lineage);
+        let mut instances = self
+            .admin
+            .instances
+            .values()
+            .filter(|i| i.lineage == head.lineage)
+            .filter_map(|i| visible(i.instance_id).map(|hash| (hash, i.created_at_position)));
+        if let Some(saved) = versions().find(|s| s.plan_hash == plan) {
+            let readable =
+                role.is_owner() && saved == head || instances.any(|(hash, _)| hash == plan);
+            return Ok(readable.then_some(saved));
+        }
+        // Several revisions may import the same declaration. Check visibility
+        // once per instance and return the newest readable installation.
+        let mut visible_plans = None;
+        for saved in versions() {
+            let imports = self.lineage_imports(saved)?;
+            let linked = if saved.position == 0 {
+                saved.bundle_id.is_some()
+                    && saved.bundle_id == self.store.source_bundle_hash(plan)?
+            } else {
+                imports.contains(&plan.0)
+            };
+            if !linked {
+                continue;
+            }
+            if role.is_owner() && saved == head {
+                return Ok(Some(saved));
+            }
+            let plans = visible_plans.get_or_insert_with(|| instances.by_ref().collect::<Vec<_>>());
+            for &(hash, position) in plans.iter() {
+                if hash == saved.plan_hash {
+                    return Ok(Some(saved));
+                }
+                // A handler-created instance keeps its plan across a save
+                // (LIFE-15). Its dependencies come from the same installation.
+                if self.admin.version_at(saved.lineage, position) == Some(saved)
+                    && (imports.contains(&hash.0)
+                        || (saved.position == 0
+                            && self.store.source_bundle_hash(hash)? == saved.bundle_id))
+                {
+                    return Ok(Some(saved));
+                }
+            }
+        }
+        Ok(None)
     }
 
+    /// Reads the current bundle for an administrative operation on the lineage.
     pub fn source(
         &self,
         actor: PrincipalId,
         lineage: LineageId,
     ) -> Result<(Saved, StoredSourceBundle)> {
-        if !self.can_read_lineage_source(self.require_role(actor)?, lineage) {
-            return Err(ReasonClass::NotFound.into());
-        }
-        let saved = self.admin.current(lineage).ok_or(INVALID)?;
-        let bundle = saved.bundle_id.ok_or(INVALID)?;
+        let role = self.require_role(actor)?;
+        let saved = self.admin.current(lineage).ok_or(ReasonClass::NotFound)?;
+        let saved = self
+            .readable_revision(role, saved.plan_hash, |_| None)?
+            .ok_or(ReasonClass::NotFound)?;
+        let bundle = saved.bundle_id.ok_or(ReasonClass::NotFound)?;
         let source = self.saved_source(saved.plan_hash, bundle)?.ok_or(INVALID)?;
         Ok((saved, source))
     }
@@ -3447,27 +3514,15 @@ impl SpaceInstance {
         )?)
     }
 
-    /// SPACE-25 binds the gesture to the exact little-endian batch number.
+    /// Restores data at the chosen batch without changing membership.
     pub fn recover(
         &mut self,
-        crypto: &dyn SessionCrypto,
         session: Session,
         target: u64,
-        evidence: Option<&ReviewEvidence>,
         now_ms: i64,
     ) -> Result<RecoveryReport> {
         let actor = session.principal;
         self.owner(actor)?;
-        let proof = self
-            .verify(
-                crypto,
-                session,
-                SpaceVerbId::Recover,
-                recovery_digest(target),
-                evidence,
-                now_ms,
-            )
-            .map_err(|r| r.class())?;
         let call = self.invocation(
             actor,
             SpaceVerbId::Recover,
@@ -3478,7 +3533,7 @@ impl SpaceInstance {
         Ok(history::recover_event(
             &mut self.store,
             target,
-            &call.event(Some(proof.into())),
+            &call.event(None),
             |report| recovery_result(report).into(),
         )?)
     }
@@ -3545,7 +3600,7 @@ pub fn recovery_result(report: &RecoveryReport) -> Value {
     )
 }
 
-/// SPACE-25 event record with one bytes field. The fixed eight-byte
+/// LIFE-69 recovery record with one bytes field. The fixed eight-byte
 /// payload preserves the entire unsigned batch range in the ABI.
 pub fn recovery_digest(target: u64) -> Hash {
     let mut arguments = Vec::with_capacity(21);

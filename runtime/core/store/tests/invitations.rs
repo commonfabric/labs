@@ -105,7 +105,6 @@ fn redeem(
         store,
         SPACE,
         principal,
-        false,
         id,
         (id == OPEN).then_some(SECRET),
         now,
@@ -450,10 +449,7 @@ fn refusals_and_preview_disclose_only_redeemable_terms() {
             preview_invitation(store, space, actor(B), id, secret, lineage, now),
             None
         );
-        assert_eq!(
-            redeem_invitation(store, space, B, false, id, secret, now),
-            REFUSED
-        );
+        assert_eq!(redeem_invitation(store, space, B, id, secret, now), REFUSED);
     };
     refuse(&mut store, SPACE, [99; 16], None, 2);
     refuse(&mut store, SPACE, ID, None, 2);
@@ -466,7 +462,7 @@ fn refusals_and_preview_disclose_only_redeemable_terms() {
         State::Expired
     );
     assert_eq!(
-        redeem_invitation(&mut store, [0; 32], A, false, ID, None, 2),
+        redeem_invitation(&mut store, [0; 32], A, ID, None, 2),
         REFUSED
     );
     assert!(redemptions(&store, OWNER).unwrap().is_empty());
@@ -546,14 +542,14 @@ fn only_the_space_and_invitation_bound_digest_reaches_storage() {
     issue_invitation(&mut other, space, (open(1), Some(SECRET)), ON, 1).unwrap();
     assert_ne!(stored_digest(other.path()), digest);
     assert_eq!(
-        redeem_invitation(&mut other, space, A, false, OPEN, Some(&digest), 2),
+        redeem_invitation(&mut other, space, A, OPEN, Some(&digest), 2),
         REFUSED
     );
     assert_eq!(
-        redeem_invitation(&mut other, SPACE, A, false, OPEN, Some(SECRET), 2),
+        redeem_invitation(&mut other, SPACE, A, OPEN, Some(SECRET), 2),
         REFUSED
     );
-    redeem_invitation(&mut other, space, A, false, OPEN, Some(SECRET), 2).unwrap();
+    redeem_invitation(&mut other, space, A, OPEN, Some(SECRET), 2).unwrap();
 }
 
 fn setup_other(dir: &Path) -> Store {
@@ -615,7 +611,7 @@ fn owner_loss_withdraws_only_that_issuers_invitations_at_the_member_position() {
 }
 
 #[test]
-fn delegated_sessions_cannot_issue_preview_redeem_or_retry() {
+fn delegated_sessions_cannot_issue_or_preview() {
     // T-SHARE-7
     let dir = tempfile::tempdir().unwrap();
     let mut store = setup(dir.path());
@@ -633,15 +629,8 @@ fn delegated_sessions_cannot_issue_preview_redeem_or_retry() {
         preview_invitation(&store, SPACE, agent, ID, None, None, 2),
         None
     );
-    assert_eq!(
-        redeem_invitation(&mut store, SPACE, A, true, ID, None, 2),
-        REFUSED
-    );
-    redeem(&mut store, A, ID, 2).unwrap();
-    assert_eq!(
-        redeem_invitation(&mut store, SPACE, A, true, ID, None, 2),
-        REFUSED
-    );
+    let first = redeem(&mut store, A, ID, 2).unwrap();
+    assert_eq!(redeem(&mut store, A, ID, 3).unwrap(), first);
 }
 
 #[test]
@@ -730,11 +719,11 @@ fn retry_returns_the_original_root_after_revocation_and_redesignation() {
     grant(&mut store, A, None);
     assert_eq!(redeem(&mut store, A, OPEN, 3), expected);
     assert_eq!(
-        redeem_invitation(&mut store, SPACE, A, false, OPEN, None, 3),
+        redeem_invitation(&mut store, SPACE, A, OPEN, None, 3),
         REFUSED
     );
     assert_eq!(
-        redeem_invitation(&mut store, [42; 32], A, false, OPEN, Some(SECRET), 3),
+        redeem_invitation(&mut store, [42; 32], A, OPEN, Some(SECRET), 3),
         REFUSED
     );
     withdraw_invitation(&mut store, B, OPEN).unwrap();

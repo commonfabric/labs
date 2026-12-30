@@ -125,6 +125,26 @@ describe("the server's drawing", { ignore: unitOnly }, () => {
       await page.locator("cf-part", { hasText: "33554432 bytes" }).waitFor();
       expect((await page.evaluate(state)).reports).toEqual([]);
     }));
+  it("opens a part again after a limit without a notice on its parent", () =>
+    drawing(async (page) => {
+      await page.goto("https://shop.example/retry");
+      const notice = page.locator("cf-part").getByRole("status");
+      await notice.waitFor();
+      await page.evaluate(() => Reflect.get(globalThis, "fixture").retryPart());
+      await page.waitForFunction(() =>
+        Reflect.get(globalThis, "fixture").reopened
+      );
+      await page.evaluate(() =>
+        Reflect.get(globalThis, "fixture").drawPart(false)
+      );
+      expect(await notice.count()).toBe(0);
+      const result = await page.evaluate(state);
+      expect(result.reports).toEqual([]);
+      expect(result.texts[0]?.[0]).toBe("Current");
+      expect(
+        await page.evaluate(() => Reflect.get(globalThis, "fixture").retired),
+      ).toEqual([]);
+    }));
   it("keeps the part when the server refuses a window change", () =>
     drawing(async (page) => {
       await openDrawing(page, "part");
@@ -132,7 +152,7 @@ describe("the server's drawing", { ignore: unitOnly }, () => {
         Reflect.get(globalThis, "fixture")?.waits()
       );
       await page.evaluate(() =>
-        Reflect.get(globalThis, "fixture").changeWindow()
+        Reflect.get(globalThis, "fixture").drawPart(true)
       );
       await page.locator("cf-part").getByRole("status").waitFor();
       const result = await page.evaluate(state);

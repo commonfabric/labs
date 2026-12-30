@@ -534,13 +534,105 @@ async fn t_effect_20_expired_upload_cannot_create_a_row() {
 }
 
 #[tokio::test]
+async fn t_effect_20_a_reader_can_store_a_picture_in_their_draft_but_not_in_the_shared_list() {
+    let dir = tempfile::tempdir().unwrap();
+    let plan = gesture::compile(
+        r#"
+import { BlobRef, Default, PerSpace, PerUser, handler, pattern, PatternState, UI } from "@commonfabric/pattern-language";
+type Photo={file:BlobRef};
+type State={drafts:PerUser<Default<Photo[],[]>>; photos:PerSpace<Default<Photo[],[]>>};
+const save=handler<Photo,State>(({file},s)=>{s.drafts.push({file});});
+const publish=handler<Photo,State>(({file},s)=>{s.photos.push({file});});
+export const Photos=pattern((s:PatternState<State>)=>{
+  const draft=save(s);
+  const share=publish(s);
+  return {draft, share, shared:s.photos.map(f=>({file:f.file})),
+    [UI]:<div>{s.drafts.map(f=><img src={f.file} alt="Draft"/>)}</div>};
+});
+"#,
+    );
+    let site = Site::install(dir.path(), 60_000, &plan).await;
+    let (mut reader, token, rows) = site.connect(3).await;
+    assert!(site.locations(&rows).is_empty());
+    let bytes = b"picture";
+    let (status, _, body) = site.post(token, "upload", bytes, "").await;
+    assert_eq!(status, 200);
+    let reply: Json = serde_json::from_slice(&body).unwrap();
+    let code = hex::decode(reply["receipt"].as_str().unwrap()).unwrap();
+    let argument = || {
+        Some(Argument::Blob(
+            Box::new(BlobRef {
+                space: installed::id(7),
+                hash: commonfabric_core_ir::bundle::content_hash(bytes),
+                size: bytes.len() as u64,
+                media_type: "image/png".into(),
+                upload: None,
+            }),
+            code.clone(),
+        ))
+    };
+    let denied = site
+        .send(&mut reader, site.verbs["share"], None, argument())
+        .await;
+    assert!(
+        matches!(&denied, Outcome::Refused {reason} if reason.class() == ReasonClass::Role(Role::Writer)),
+        "{denied:?}"
+    );
+    let saved = site.invoke(&mut reader, "draft", argument()).await;
+    assert!(matches!(saved, Outcome::Committed { .. }), "{saved:?}");
+    let (again, fresh, rows) = site.connect(3).await;
+    let at = site.locations(&rows)[0].to_string();
+    assert_eq!(site.post(fresh, "fetch", at.as_bytes(), "").await.2, bytes);
+    let (writer, other, rows) = site.connect(2).await;
+    assert!(site.locations(&rows).is_empty());
+    assert_eq!(site.post(other, "fetch", at.as_bytes(), "").await.0, 404);
+    // The deployment allows 18 bytes for this person, including the seven held.
+    assert_eq!(site.post(fresh, "upload", &[1; 12], "").await.0, 429);
+    assert_eq!(site.post(fresh, "upload", &[1; 11], "").await.0, 200);
+    assert_eq!(site.post(other, "upload", &[1; 12], "").await.0, 200);
+    drop((reader, again, writer));
+    site.stop().await;
+}
+
+#[tokio::test]
+async fn t_effect_20_only_a_temporary_storage_failure_asks_the_uploader_to_retry() {
+    let dir = tempfile::tempdir().unwrap();
+    let site = Site::start(dir.path()).await;
+    let (reader, token, _) = site.connect(3).await;
+    assert_eq!(site.post(token, "upload", b"first", "").await.0, 200);
+    let db =
+        rusqlite::Connection::open(installed::path(dir.path(), 7).with_file_name("files.sqlite"))
+            .unwrap();
+    db.execute_batch(
+        "CREATE TRIGGER disk_full BEFORE INSERT ON files
+        BEGIN SELECT RAISE(ABORT, 'database or disk is full'); END;",
+    )
+    .unwrap();
+    let (status, _, body) = site.post(token, "upload", b"next", "").await;
+    assert_eq!(status, 500);
+    assert!(body.is_empty());
+    db.execute_batch("DROP TRIGGER disk_full; BEGIN EXCLUSIVE")
+        .unwrap();
+    let (status, headers, body) = site.post(token, "upload", b"next", "").await;
+    assert_eq!(status, 503);
+    assert!(headers.to_ascii_lowercase().contains("retry-after: 1"));
+    assert!(body.is_empty());
+    db.execute_batch("ROLLBACK").unwrap();
+    assert_eq!(site.post(token, "upload", b"next", "").await.0, 200);
+    drop((db, reader));
+    site.stop().await;
+}
+
+#[tokio::test]
 async fn t_effect_20_upload_and_recheck_each_fetch() {
     let dir = tempfile::tempdir().unwrap();
     let site = Site::start(dir.path()).await;
     let (mut writer, token, _) = site.connect(2).await;
-    let (reader, other, _) = site.connect(3).await;
+    let (reader, _, _) = site.connect(3).await;
     let data = b"picture";
-    assert_eq!(site.post(other, "upload", data, "").await.0, 403);
+    let (outsider, absent) = socket::open_engine(format!("ws://{}/ws", site.addr), 4).await;
+    assert_eq!(site.post(absent, "upload", data, "").await.0, 403);
+    drop(outsider);
     assert_eq!(site.post(token, "upload", &[0; 17], "").await.0, 413);
     assert!(
         !installed::path(dir.path(), 7)
@@ -1932,14 +2024,16 @@ async fn t_effect_20_an_address_that_yields_no_picture_stores_nothing() {
 }
 
 #[tokio::test]
-async fn t_effect_20_only_a_writer_has_the_server_request_an_address() {
+async fn t_effect_20_a_reader_can_request_an_address_until_they_leave() {
     let dir = tempfile::tempdir().unwrap();
     let pictures = PictureSite::start(dir.path(), PICTURE.len()).await;
     let address = "http://pictures.example/loaf";
-    let (reader, token, _) = pictures.site.connect(3).await;
+    let (mut reader, token, _) = pictures.site.connect(3).await;
+    assert_eq!(pictures.add(token, address).await.0, 200);
+    pictures.site.leave(&mut reader).await;
     assert_eq!(pictures.add(token, address).await.0, 403);
     assert_eq!(pictures.add([9; 32], address).await.0, 401);
-    assert_eq!(pictures.dialed(), 0);
+    assert_eq!(pictures.dialed(), 1);
     drop(reader);
     pictures.stop().await;
 

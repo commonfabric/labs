@@ -45,6 +45,50 @@ const CORE = "commonfabric_core_wasm.wasm";
 const UNREADABLE = "This page needs another version of Common Fabric, " +
   "which could not be loaded. Reload the page to try again.";
 
+/** Where a tab keeps which builds it has loaded because a server asked. */
+const UPDATES = "cf.row.updates";
+
+/** The builds in the tab's record at `key`. */
+function loadedBuilds(key: string) {
+  return sessionStorage.getItem(key)?.split(" ") ?? [];
+}
+
+/** Adds a build to the tab's record at `key`. */
+function recordBuild(key: string, build: string) {
+  sessionStorage.setItem(key, [...loadedBuilds(key), build].join(" "));
+}
+
+/** The server asks for a newer build, and the tab has loaded the newest. */
+export class AnotherVersionNeeded extends Error {
+  /** Constructs an instance with the message for the person. */
+  constructor(options?: ErrorOptions) {
+    super("This page needs another version of Common Fabric.", options);
+  }
+}
+
+/** Whether a session ended because the page needs a newer build (CONN-21). */
+export function asksForUpdate(message: EndSession) {
+  return message.kind === "closing"
+    ? message.reason === "features"
+    : message.reason === "update-required";
+}
+
+/**
+ * Records that the tab loads `build` because a server asked for a newer one.
+ * Throws `AnotherVersionNeeded` if the tab has done so before, or if it cannot
+ * keep the record: a build that does not help must not load forever.
+ */
+export function claimUpdate({ manifest }: VerifiedBuild) {
+  try {
+    if (!loadedBuilds(UPDATES).includes(manifest.identifier)) {
+      return recordBuild(UPDATES, manifest.identifier);
+    }
+  } catch (cause) {
+    throw new AnotherVersionNeeded({ cause });
+  }
+  throw new AnotherVersionNeeded();
+}
+
 /** Verified assets, including the worker and core. */
 export type VerifiedBuild = Awaited<ReturnType<typeof newestBuild>>;
 
@@ -236,7 +280,9 @@ export class RowSession {
   >();
   #wake?: () => void;
   #paused = false;
+  #closed = false;
   #leaving = false;
+  #replacing?: Promise<boolean>;
   #connecting = false;
   #retry?: ReturnType<typeof setTimeout>;
 
@@ -267,6 +313,19 @@ export class RowSession {
   /** Actions still waiting for terminal receipts, in submission order. */
   get pending() {
     return this.#store.actions;
+  }
+
+  /**
+   * The waiting actions that the server may not have read on the connection
+   * that the view uses, and the later ones that depend on them.
+   */
+  get unread() {
+    return this.#store.unread;
+  }
+
+  /** The waiting actions that are lost with this page. */
+  get unsaved() {
+    return this.#store.unsaved;
   }
 
   /** The actions without a final answer, grouped by space, oldest first. */
@@ -317,6 +376,20 @@ export class RowSession {
     const count = before - this.pending.length;
     for (const view of this.#views) view(outcome);
     return count;
+  }
+
+  /**
+   * Gives up the waiting actions `ids`, also in storage, so that no later page
+   * sends them. If the server has run an action already, its effect stays.
+   */
+  async forget(ids: ReadonlySet<string>) {
+    await this.#store.forget(ids);
+    this.#changed();
+  }
+
+  /** Records that the connection of the view is lost, and its sends with it. */
+  disconnected() {
+    this.#store.disconnected();
   }
 
   /** Whether the person discarded the action, so that no reason is shown. */
@@ -399,6 +472,7 @@ export class RowSession {
       this.#report(error);
     }
     this.#paused = true;
+    this.#closed = true;
     this.#store.stopRecovery();
     clearTimeout(this.#retry);
     for (const receipt of this.#receipts.values()) {
@@ -574,10 +648,7 @@ export class RowSession {
         if (!current) return;
         if (!build) return report(new Error(UNREADABLE));
         // A plan that no build can read must not reload the page forever.
-        sessionStorage.setItem(
-          this.#tried,
-          [...this.#builds(), build].join(" "),
-        );
+        recordBuild(this.#tried, build);
         await current.update();
       } catch (cause) {
         if (open()) report(new Error(UNREADABLE, { cause }));
@@ -595,34 +666,37 @@ export class RowSession {
     const same = manifest.files.some((f) =>
       f.name === CORE && f.path === pathname
     );
-    if (!same && !this.#builds().includes(manifest.identifier)) {
+    if (!same && !loadedBuilds(this.#tried).includes(manifest.identifier)) {
       return manifest.identifier;
     }
   }
 
-  /** The builds that this page has loaded to read a plan. */
-  #builds() {
-    return sessionStorage.getItem(this.#tried)?.split(" ") ?? [];
-  }
-
-  /** Loads the page again for an end that asks for an update of the page. */
-  end(message: EndSession) {
-    if (
-      message.kind === "closing"
-        ? message.reason !== "features"
-        : message.reason !== "update-required"
-    ) return Promise.resolve(false);
-    return this.reload();
+  /**
+   * Loads the page again for an end that asks for an update of the page.
+   * `accept` can refuse the build, as for `reload()`.
+   */
+  end(message: EndSession, accept?: (build: VerifiedBuild) => void) {
+    if (!asksForUpdate(message)) return Promise.resolve(false);
+    return this.reload(accept);
   }
 
   /**
    * Stores the unconfirmed actions and loads the newest build in place of the
    * page, which sends them again. Freezes submissions until replacement or a
-   * failed verification. Returns false if the session has stopped taking
-   * actions.
+   * failed verification. `accept` gets the verified build first, and the page
+   * stays if it throws. If the actions cannot be stored, the person gets their
+   * list and decides, and a later call tries to store them again. A call while
+   * another one runs, or after the page began to leave, shares its result.
+   * Returns false, and does nothing, if the session is closed.
    */
-  async reload() {
-    if (this.#paused) return false;
+  reload(accept?: (build: VerifiedBuild) => void): Promise<boolean> {
+    if (this.#replacing) return this.#replacing;
+    if (this.#leaving) return Promise.resolve(true);
+    if (this.#closed) return Promise.resolve(false);
+    return this.#replacing = this.#replace(accept);
+  }
+
+  async #replace(accept?: (build: VerifiedBuild) => void) {
     this.#paused = true;
     this.#store.stopRecovery();
     clearTimeout(this.#retry);
@@ -631,6 +705,7 @@ export class RowSession {
         this.#deployment,
         this.#peer.buildScope,
       );
+      accept?.(build);
       await storeThenReload(
         this.#store,
         () => {
@@ -641,9 +716,11 @@ export class RowSession {
       );
       return true;
     } catch (error) {
-      this.#paused = false;
+      this.#paused = this.#closed;
       this.#leaving = false;
       throw error;
+    } finally {
+      this.#replacing = undefined;
     }
   }
 
