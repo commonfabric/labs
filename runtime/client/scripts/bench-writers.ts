@@ -118,7 +118,41 @@ export function burstTexts(n: number): string[] {
   );
 }
 
-const now = () => performance.timeOrigin + performance.now();
+/** The time on the system's clock, in milliseconds. */
+export const now = () => performance.timeOrigin + performance.now();
+
+/** An app that was installed on a server. */
+export interface Installed {
+  /** The address of the instance, without the host. */
+  path: string;
+
+  /** The IDs of the page's handlers. Each installation has its own. */
+  handlers: Record<string, number>;
+}
+
+const lockSchema = z.object({
+  handlers: z.object({ active: z.record(z.string(), z.number()) }),
+});
+
+/** Installs the app at `entry` in a new space. */
+export async function installApp(
+  cf: Cf,
+  me: string,
+  patterns: string,
+  entry: string,
+): Promise<Installed> {
+  const dir = await Deno.makeTempDir({ prefix: "bench-lock-" });
+  try {
+    const lock = join(dir, "root.lock");
+    const instance = await instantiate(cf, me, patterns, { entry }, lock);
+    const { handlers } = lockSchema.parse(
+      JSON.parse(await Deno.readTextFile(lock)),
+    );
+    return { path: new URL(instance).pathname, handlers: handlers.active };
+  } finally {
+    await Deno.remove(dir, { recursive: true });
+  }
+}
 
 /** An installed app as a writer's connection addresses it. */
 export interface Target {
@@ -132,13 +166,14 @@ export interface Target {
   view: number;
 
   exports: readonly InterfaceExport[];
+  handlers: Installed["handlers"];
 }
 
-/** Reads what a writer needs to know about the instance at `path`. */
+/** Reads what a writer needs to know about an installed app. */
 export async function describeTarget(
   local: string,
-  { deployment, files }: Prepared,
-  path: string,
+  { deployment, files }: Pick<Prepared, "deployment" | "files">,
+  { path, handlers }: Installed,
 ): Promise<Target> {
   const { space, instance } = idsOf(local, path);
   const url = "http://" + local;
@@ -160,6 +195,7 @@ export async function describeTarget(
       planHash: description.planHash,
       view: ui.id,
       exports: description.exports,
+      handlers,
     };
   } finally {
     await driver.close();
@@ -179,7 +215,7 @@ function optionRelation({ exports }: Target): number {
 }
 
 /** The IDs of the space and the instance at `path`, in hex. */
-function idsOf(local: string, path: string) {
+export function idsOf(local: string, path: string) {
   const { space, entity } = parseAddressStrict("cf://" + local + path);
   if (!space || entity?.kind !== "row") {
     throw new Error("Unexpected address " + path);
@@ -188,6 +224,40 @@ function idsOf(local: string, path: string) {
     space: parseDid(space)!.toHex(),
     instance: entity.id.toHex(),
   };
+}
+
+/** Connects a person as a web page does. */
+export async function signedIn(
+  { url, identity }: Target,
+  key: SigningKey,
+): Promise<WebSocket> {
+  // The server's first message can arrive right after the socket is made, so
+  // nothing may wait between these two calls.
+  const socket = await sessionSocket(url, identity);
+  try {
+    await authenticateSocket(socket, { identity, key, core: browserSupport });
+  } catch (error) {
+    socket.close();
+    throw error;
+  }
+  return socket;
+}
+
+/** The message with which a connection opens the app's page. */
+export function pageRequest({ space, instance, view }: Target): Bytes {
+  return encodeMessage({
+    kind: "subscribe",
+    requestId: 1,
+    subId: 1,
+    space,
+    instance,
+    view,
+    parameters: new Uint8Array(),
+    // The window that the web shell asks for.
+    window: { cursor: new Uint8Array(), count: 65536 },
+    heldPlanHashes: [],
+    includeChanges: false,
+  });
 }
 
 /** A signed event that is ready to be sent. */
@@ -238,17 +308,19 @@ export class Writer implements Disposable {
     return this.#bytes;
   }
 
-  /** Signs a call now, so that its signature takes no time in a burst. */
-  async sign(verb: string, values: Bytes): Promise<Signed> {
+  /**
+   * Signs a use of the page's handler `name` now, so that its signature takes
+   * no time in a burst. The server sends the change at once. It holds the
+   * change of a program's call until its next delivery, up to 16 ms later.
+   */
+  async sign(name: string, values: Bytes): Promise<Signed> {
     const id = crypto.getRandomValues(new Uint8Array(32)).toHex();
-    const { exports, space, instance, planHash } = this.#target;
-    const handler = exports.find(({ name, kind }) =>
-      name === verb && kind === "verb"
-    );
-    if (!handler) throw new Error("Missing verb " + verb);
+    const { handlers, space, instance, planHash } = this.#target;
+    const handler = handlers["entry#" + name];
+    if (handler === undefined) throw new Error("Missing handler " + name);
     const bytes = await signSocketInvocation(this.#socket, {
       kind: "event",
-      handler: handler.id,
+      handler,
       arguments: values,
       space,
       instance,
@@ -329,31 +401,10 @@ export class Writer implements Disposable {
 
   /** Signs in with a key file and opens the app's page. */
   static async open(target: Target, file: string): Promise<Writer> {
-    const { url, identity, space, instance, view } = target;
     const key = new SigningKey(await Deno.readFile(file));
-    // The server's first message can arrive right after the socket is made, so
-    // nothing may wait between these two calls.
-    const socket = await sessionSocket(url, identity);
-    try {
-      await authenticateSocket(socket, { identity, key, core: browserSupport });
-    } catch (error) {
-      socket.close();
-      throw error;
-    }
+    const socket = await signedIn(target, key);
     const writer = new Writer(socket, target);
-    socket.send(encodeMessage({
-      kind: "subscribe",
-      requestId: 1,
-      subId: 1,
-      space,
-      instance,
-      view,
-      parameters: new Uint8Array(),
-      // The window that the web shell asks for.
-      window: { cursor: new Uint8Array(), count: 65536 },
-      heldPlanHashes: [],
-      includeChanges: false,
-    }));
+    socket.send(pageRequest(target));
     try {
       await within("the page of a writer", writer.#opened.promise);
     } catch (error) {
@@ -371,14 +422,12 @@ export interface PreparedWriters {
   /** The directory of the server, which no run changes. */
   home: string;
 
-  /** The address of the poll, without the host. */
-  poll: string;
+  poll: Installed;
 
   /** The IDs of the poll's options, in hex. */
   options: string[];
 
-  /** The addresses of the notes, without the host. */
-  notes: string[];
+  notes: Installed[];
 }
 
 /** Copies a server's directory, sharing its blocks where the system can. */
@@ -416,9 +465,9 @@ export async function prepareWriters(
   const keys = await Promise.all(
     files.map(async (file) => new SigningKey(await Deno.readFile(file))),
   );
-  let poll!: string;
+  let poll!: Installed;
   const options: string[] = [];
-  const notes: string[] = [];
+  const notes: Installed[] = [];
   await serve(version, home, async (local) => {
     const cfs = files.map((file): Cf => (...args) =>
       output(version.binary, [
@@ -428,20 +477,19 @@ export async function prepareWriters(
     );
     /** Installs an app in a space of person `i`, where everybody can write. */
     const installFor = async (i: number, entry: string) => {
-      const instance = await instantiate(
+      const app = await installApp(
         cfs[i],
         keys[i].did,
         version.patterns,
-        { entry },
+        entry,
       );
-      const path = new URL(instance).pathname;
       const target = {
         url: "http://" + local,
         identity: deployment,
-        ...idsOf(local, path),
+        ...idsOf(local, app.path),
       };
       await admit(target, keys[i], keys.toSpliced(i, 1));
-      return path;
+      return app;
     };
     // One person can create only a few spaces.
     await Promise.all(keys.map(async (_, i) => {
@@ -510,8 +558,8 @@ async function timeVotes(
   watch: (file: string) => Promise<Tab>,
   iterations: number,
 ): Promise<WriterTimes["votes"]> {
-  const { apps, poll: path, options } = prepared;
-  const poll = await describeTarget(local, apps, path);
+  const { apps, options } = prepared;
+  const poll = await describeTarget(local, apps, prepared.poll);
   const times: WriterTimes["votes"] = { saved: [], seen: [] };
   using resources = new DisposableStack();
   const voters: Writer[] = [];
@@ -519,7 +567,7 @@ async function timeVotes(
     voters.push(resources.use(await Writer.open(poll, file)));
   }
   const watcher = await watch(apps.files[bursts.senders]);
-  await watcher.page.goto(urlOf(local, path));
+  await watcher.page.goto(urlOf(local, prepared.poll.path));
   await watcher.settled();
   for (let n = 0; n <= iterations; n++) {
     // A color that a person chose already would take the vote back.
@@ -645,8 +693,8 @@ async function timeEdits(
   seconds: number,
 ): Promise<WriterTimes["edits"]> {
   using resources = new DisposableStack();
-  const rooms = await Promise.all(notes.map(async (path) => {
-    const target = await describeTarget(local, apps, path);
+  const rooms = await Promise.all(notes.map(async (note) => {
+    const target = await describeTarget(local, apps, note);
     const verb = target.exports.find(({ name }) => name === "setTitle");
     if (verb?.kind !== "verb" || verb.event.kind !== "record") {
       throw new Error("Unexpected interface of Shared Note");
