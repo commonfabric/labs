@@ -17,7 +17,6 @@ import {
 } from "./config.ts";
 import type { LivePageContent } from "./live-page.ts";
 import {
-  FINDING_STATUS,
   type Held,
   HOUR_MS,
   lastWritten,
@@ -44,6 +43,7 @@ import {
   refusalStatus,
   refusedHours,
   refusedLast,
+  refusedText,
   refuses,
   trend,
 } from "./usage-refusals.ts";
@@ -271,41 +271,29 @@ function effect(read: UsageRead, now: number): string {
     <p class="note">A client is a key. A person can have several, and a client of two routers counts at each, so each number is the highest of one router: at least so many. A gap is an hour that no router reported, as when nobody used it. The reports do not say whether the busiest client is among those in trouble.</p></section>`;
 }
 
-/** One kind of refusal: what it means, how many met it, and how to judge it. */
+/** One line on one kind of refusal, which links to what it means. */
 function kindRow(kind: RefusalKind, read: UsageRead, now: number): string {
   const routers = routersOf(read);
+  const { count } = refusedLast(kind, routers, now)!;
   const hours = refusedHours(kind, routers);
-  const { count, most } = refusedLast(kind, routers, now)!;
   const acts = refuses(kind, routers);
-  const [one, several] = kind.scope === "address"
-    ? ["address", "addresses"]
-    : kind.resource === "connections-past-limit"
-    ? ["key", "keys"]
-    : ["client", "clients"];
-  const number = count.least === 0
-    ? "none"
-    : `at least ${plural(count.least, one, several)}`;
-  const status = acts ? refusalStatus(kind.group, count) : "good";
   const line = sparkline(
     hours.map((hour) => hour.count.least),
     SHARE_COLOR,
     undefined,
     true,
   );
-  const occurred = hours.filter((hour) => hour.count.least > 0).length;
-  return `<tr><td>${dot(status)}<b>${escapeHtml(kind.name)}</b><small>${
-    acts ? GROUP_NAMES[kind.group] : "only reports: would have been refused"
-  }</small></td><td><b>${number}</b><small>${
-    most > 0 ? `up to ${groupDigits(most)} by one ${one}` : ""
-  }</small></td><td class="trend">${line}<small>${trend(hours)}; in ${
-    plural(occurred, "hour")
-  } of ${hours.length}</small></td><td>${escapeHtml(kind.meaning)}<small><i>Right when:</i> ${
-    escapeHtml(kind.right)
-  }</small><small><i>Wrong when:</i> ${escapeHtml(kind.wrong)}</small><small><i>Look into it:</i> ${
-    escapeHtml(kind.todo)
-  } <a href="${escapeHtml(kind.link.href)}">${
-    escapeHtml(kind.link.text)
-  }</a></small></td></tr>`;
+  return `<tr><td class="part">${
+    dot(acts ? refusalStatus(kind.group, count) : "good")
+  }<a href="${USAGE_DETAILS_PATH}#${kind.resource}">${
+    escapeHtml(kind.name)
+  }</a></td><td>${
+    acts ? GROUP_NAMES[kind.group] : "would have been refused"
+  }</td><td>${
+    count.least === 0
+      ? "none"
+      : `at least ${refusedText(kind, count.least)}`
+  }</td><td class="trend">${line}</td><td>${trend(hours)}</td></tr>`;
 }
 
 /** Every kind of refusal that occurred, and the names of the others. */
@@ -319,7 +307,7 @@ function refusals(read: UsageRead, now: number): string {
     .map(({ name }) => name.toLowerCase());
   const table = seen.length === 0
     ? ""
-    : `<div class="wide"><table class="kinds"><thead><tr><th>kind</th><th>last hour reported</th><th>${ROUTER_USAGE_HOURS} hours</th><th>what it means</th></tr></thead><tbody>${
+    : `<div class="wide"><table class="kinds"><thead><tr><th>kind</th><th>what it says</th><th>last hour reported</th><th colspan="2">the last ${ROUTER_USAGE_HOURS} hours</th></tr></thead><tbody>${
       seen.map((kind) => kindRow(kind, read, now)).join("")
     }</tbody></table></div>`;
   const none = others.length === 0
@@ -327,7 +315,7 @@ function refusals(read: UsageRead, now: number): string {
     : `<p class="note">Not in ${ROUTER_USAGE_HOURS} hours: ${
       escapeHtml(others.join("; "))
     }.</p>`;
-  return `<section><h2>refusals by kind</h2><p class="said">Limits refuse requests in normal use, so a refusal is no fault by itself. The routers report the kind, and not yet the reason.</p>${table}${none}<p class="note">The reports do not count the clients that a block turned away.</p></section>`;
+  return `<section><h2>refusals by kind</h2><p class="said">Limits refuse requests in normal use, so a refusal is no fault by itself.</p>${table}${none}</section>`;
 }
 
 /** What loads the system without being stopped by a limit. */
@@ -349,8 +337,8 @@ function heavyUse(read: UsageRead, now: number): string {
           percent(share)
         } or more of all data in the last hour reported.`,
     ],
-    ...near.map(({ kind, topic, what, router }): [Status, string] => [
-      FINDING_STATUS[kind] === "bad" ? "warn" : FINDING_STATUS[kind],
+    ...near.map(({ topic, what, router }): [Status, string] => [
+      "warn",
       `${what[0].toUpperCase()}${what.slice(1)} at ${router}. ${
         topic === "connections" && connectionsRefuse(routersOf(read))
           ? "This limit refuses."
@@ -494,6 +482,7 @@ function lately({ routers, ai }: UsageRead): string {
 const DETAILS = `<section><h2>details</h2><nav>${
   [
     [`${USAGE_DETAILS_PATH}#limits`, "All limits and blocks in force"],
+    [`${USAGE_DETAILS_PATH}#refusals`, "What each kind of refusal means"],
     [`${USAGE_DETAILS_PATH}#ai`, "AI use by service and day"],
     [`${USAGE_DETAILS_PATH}#history`, "History, with filters"],
     [ROUTER_USAGE_PATH, "Hourly charts of each router"],
@@ -541,11 +530,8 @@ const STYLES = `
   .when{color:var(--text-muted);font-variant-numeric:tabular-nums}
   .wide{overflow-x:auto}
   th{font-size:11px;font-weight:600;color:var(--text-faint);text-align:left;padding:0 16px 6px 0}
-  .kinds td{vertical-align:top;line-height:1.45}.kinds td:first-child{width:21%;padding-left:19px;position:relative}
-  .kinds td:first-child .dot{position:absolute;left:0;top:11px}
-  .kinds td:nth-child(2){width:15%}.kinds small{display:block;color:var(--text-muted);font-size:12px;margin-top:2px}
-  .kinds small i{font-style:normal;color:var(--text)}.kinds b{font-weight:600}.kinds a{color:var(--accent);text-decoration:none}
-  .trend{width:17%}.trend svg{display:block;width:100%;height:26px}
+  .kinds a{color:var(--accent);text-decoration:none}
+  .trend{width:170px}.trend svg{display:block;width:150px;height:20px}
   ul{list-style:none;margin:0;padding:0;font-size:14px}li{display:flex;align-items:baseline;gap:9px;padding:4px 0}
   .more{font-size:13px;margin:8px 0 0}
   nav{display:flex;flex-wrap:wrap;gap:10px}

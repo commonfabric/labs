@@ -52,6 +52,9 @@ export interface RefusalKind {
 
   /** What to do about it, and which lines of a router's journal show more. */
   todo: string;
+
+  /** What to do instead while it has lasted for one hour alone. */
+  atFirst?: string;
   units: readonly string[];
   grep: string;
   link: { href: string; text: string };
@@ -73,7 +76,8 @@ export const REFUSAL_KINDS: readonly RefusalKind[] = [
     right: "A space moves, and it ends within the hour.",
     wrong: "It goes on. Then spaces move too often, or a host refuses its own.",
     todo:
-      "Nothing, if it ends within the hour. If it goes on, find which spaces move. The journal shows only the requests that failed because of it, so it can show nothing.",
+      "Find which spaces move. The journal shows only the requests that failed because of it, so it can show nothing.",
+    atFirst: "Nothing yet. It is a fault only if it goes on.",
     units: [DIRECTORY],
     grep: "stream-refused|ownership-changed|requeue-limit",
     link: {
@@ -165,6 +169,19 @@ export const REFUSAL_KINDS: readonly RefusalKind[] = [
     link: { href: `${README}#usage-counts`, text: "what is counted" },
   },
 ];
+
+/** `count` of those that `kind` counts, such as "2 addresses". */
+export function refusedText(
+  { scope, resource }: RefusalKind,
+  count: number,
+): string {
+  const [one, several] = scope === "address"
+    ? ["address", "addresses"]
+    : resource === "connections-past-limit"
+    ? ["key", "keys"]
+    : ["client", "clients"];
+  return `${count} ${count === 1 ? one : several}`;
+}
 
 /** How many met one kind of refusal in one hour. */
 export interface Refused {
@@ -276,10 +293,8 @@ export const refusalFindings = ({ hours }: Router): HourFinding[] =>
       const { hour, written } = report;
       const { count } = refusedIn(kind, hour, [report]);
       if (count.least === 0) return [];
-      const [one, several] = kind.scope === "address"
-        ? ["address", "addresses"]
-        : ["client", "clients"];
-      const number = `${count.least} ${count.least === 1 ? one : several}`;
+      const number = refusedText(kind, count.least);
+      const several = kind.scope === "address" ? "addresses" : "clients";
       const look = USAGE_EARLY_USERS ||
         refusalStatus(kind.group, count) === "bad";
       return [{

@@ -26,8 +26,8 @@ import {
   type DeploymentHeld,
   type Finding,
   FINDING_KINDS,
-  FINDING_STATUS,
   findings,
+  findingStatus,
   HOUR_MS,
   humanBytes,
   limitsNow,
@@ -45,6 +45,13 @@ import {
 } from "./tile-render-values.ts";
 import { themedChartSeries } from "./theme.ts";
 import type { Status } from "./types.ts";
+import {
+  GROUP_NAMES,
+  REFUSAL_KINDS,
+  refusedLast,
+  refusedText,
+  refuses,
+} from "./usage-refusals.ts";
 import {
   clock,
   dayOf,
@@ -116,7 +123,7 @@ export function aiFindings(usage: AiUsage, now: number): Finding[] {
       } tokens at ${
         clock(earlier.at)
       } UTC. The counter has started again since, and counts from zero`;
-      found.push({ kind: "past", topic: "ai", what, service, refusing });
+      found.push({ kind: "past", topic: "ai", what, service, refusing: false });
     } else if (ceiling !== undefined && tokens >= USAGE_NEAR * ceiling) {
       const share = Math.floor(100 * tokens / ceiling);
       const what = `${who} used ${share}% of the daily limit. ${again}`;
@@ -126,7 +133,10 @@ export function aiFindings(usage: AiUsage, now: number): Finding[] {
   return found;
 }
 
-/** Everything that is near a limit now, past one, or wrong with the reports. */
+/**
+ * Everything that is near a limit now, past one, or wrong with the reports, the
+ * worst first.
+ */
 export function usageFindings(
   { routers, ai }: UsageRead,
   now: number,
@@ -135,6 +145,7 @@ export function usageFindings(
     ...(routers ? findings(routers, now) : []),
     ...(ai ? aiFindings(ai, now) : []),
   ].sort((a, b) =>
+    Number(findingStatus(b) === "bad") - Number(findingStatus(a) === "bad") ||
     FINDING_KINDS.indexOf(a.kind) - FINDING_KINDS.indexOf(b.kind)
   );
 }
@@ -155,7 +166,7 @@ export function usageStatus(
   }, now);
   const whole = routers && !routersFailure && !aiFailure;
   if (!whole && worst?.kind !== "past") return { status: "unknown" };
-  return { status: worst ? FINDING_STATUS[worst.kind] : "good", worst };
+  return { status: worst ? findingStatus(worst) : "good", worst };
 }
 
 const dot = (status: Status) =>
@@ -165,7 +176,8 @@ const item = (status: Status, text: string) =>
   `<li>${dot(status)}<span>${escapeHtml(text)}</span></li>`;
 
 /** The hourly limits start again when their hour ends. */
-function findingItem({ kind, what, router, hour }: Finding, now: number) {
+function findingItem(finding: Finding, now: number) {
+  const { kind, what, router, hour } = finding;
   const again = hour === undefined ? 0 : hour + HOUR_MS;
   const when = hour === undefined || (kind !== "past" && kind !== "near")
     ? ""
@@ -173,13 +185,13 @@ function findingItem({ kind, what, router, hour }: Finding, now: number) {
     ? `. The count starts again at ${clock(again)} UTC`
     : `, in the hour from ${clock(hour)} UTC. The count has started again since`;
   const where = router === undefined ? "" : `${router}: `;
-  return item(FINDING_STATUS[kind], `${where}${what}${when}.`);
+  return item(findingStatus(finding), `${where}${what}${when}.`);
 }
 
-/** A bar that shows how much of a limit is used. */
-function meter(used: number, limit: number): string {
+/** A bar that shows how much of a limit is used. Red says that it refuses. */
+function meter(used: number, limit: number, refusing = false): string {
   const share = used / limit;
-  const status: Status = share >= 1
+  const status: Status = share >= 1 && refusing
     ? "bad"
     : share >= USAGE_NEAR
     ? "warn"
@@ -293,6 +305,46 @@ function blocks({ history }: AllUsage, now: number): string {
   }</tbody></table></div>`;
 }
 
+/** What each kind of refusal means, and how to judge and look into it. */
+function refusalSection({ routers }: UsageRead, now: number): string {
+  if (!routers) return "";
+  const all = routers.deployments.flatMap((one) => one.routers);
+  const rows = REFUSAL_KINDS.map((kind) => {
+    const last = refusedLast(kind, all, now);
+    const row = (name: string, text: string) =>
+      `<dt>${name}</dt><dd>${text}</dd>`;
+    return `<article id="${kind.resource}"><h3>${escapeHtml(kind.name)}</h3><dl>${
+      row(
+        "It says",
+        refuses(kind, all)
+          ? GROUP_NAMES[kind.group]
+          : `${GROUP_NAMES[kind.group]}, or would have: it only reports`,
+      )
+    }${
+      row(
+        "Last hour",
+        last && last.count.least > 0
+          ? `at least ${refusedText(kind, last.count.least)}, up to ${
+            groupDigits(last.most)
+          } by one of them`
+          : "none",
+      )
+    }${row("Meaning", escapeHtml(kind.meaning))}${
+      row("Right when", escapeHtml(kind.right))
+    }${row("Wrong when", escapeHtml(kind.wrong))}${
+      row(
+        "Look into it",
+        `${escapeHtml(kind.todo)} <a href="${escapeHtml(kind.link.href)}">${
+          escapeHtml(kind.link.text)
+        }</a>`,
+      )
+    }</dl></article>`;
+  });
+  return `<section id="refusals"><h2>kinds of refusal</h2>${
+    rows.join("")
+  }<p class="note">The reports do not count the clients that a block turned away.</p></section>`;
+}
+
 function todayTable(today: AiToday): string {
   const all = today.totals.find(({ service }) => service === EVERYTHING);
   const services = today.totals.filter((total) => total !== all);
@@ -300,7 +352,7 @@ function todayTable(today: AiToday): string {
     const { ceiling } = total;
     const used = ceiling === undefined
       ? `<td></td><td class="number">—</td>`
-      : meter(total.tokens, ceiling);
+      : meter(total.tokens, ceiling, total.refusing);
     const at = total.refusing === undefined
       ? "—"
       : total.refusing
@@ -566,6 +618,10 @@ const STYLES = `
   .chip small{color:var(--text-faint)}.gap{width:10px}
   .events .day th{padding-top:14px;font-size:12px;color:var(--text)}
   .events td{white-space:nowrap}.events td:nth-child(4){white-space:normal;width:100%;min-width:260px}
+  article{padding:12px 0;border-bottom:1px solid var(--divider)}article h3{font-size:14px;color:var(--text);margin:0 0 6px}
+  article:target{background:var(--surface);box-shadow:-12px 0 0 var(--surface),12px 0 0 var(--surface)}
+  dl{display:grid;grid-template-columns:96px 1fr;gap:3px 14px;margin:0;font-size:13px;line-height:1.45}
+  dt{color:var(--text-muted)}dd{margin:0}dd a{color:var(--accent);text-decoration:none}
   .events a{color:var(--accent);text-decoration:none}
   .when{font-variant-numeric:tabular-nums;color:var(--text-muted)}
   .level .dot{margin-right:7px}
@@ -583,7 +639,8 @@ export function usageDetailsPage(
     styles: STYLES,
     head: `routers and AI · times are in UTC`,
     status: usageStatus(read, now).status,
-    body: nowSection(read, now) + aiSection(read, now) +
+    body: nowSection(read, now) + refusalSection(read, now) +
+      aiSection(read, now) +
       historySection(usageEvents(read.routers?.history, read.ai), params),
   };
 }

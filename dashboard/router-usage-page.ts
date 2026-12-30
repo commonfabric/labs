@@ -13,8 +13,8 @@ import type { LivePageContent } from "./live-page.ts";
 import {
   type Deployment,
   type Finding,
-  FINDING_STATUS,
   findings,
+  findingStatus,
   humanBytes,
   lastWritten,
   type RecentUsage,
@@ -243,10 +243,11 @@ export interface ReadFailure {
 const item = (status: Status, text: string) =>
   `<li><span class="dot ${STATUS_DOT[status]}"></span>${escapeHtml(text)}</li>`;
 
-const itemFor = ({ kind, what, router, hour }: Finding) => {
+const itemFor = (finding: Finding) => {
+  const { what, router, hour } = finding;
   const when = hour === undefined ? "" : `, hour from ${utc(hour)} UTC`;
   const where = router === undefined ? "" : `${router}${when}: `;
-  return item(FINDING_STATUS[kind], where + what);
+  return item(findingStatus(finding), where + what);
 };
 
 /** The page for `usage`, or for no reading yet, as it stands at `now`. */
@@ -289,7 +290,7 @@ export function routerUsagePage(
     status: failure
       ? "unknown"
       : found.length > 0
-      ? FINDING_STATUS[found[0].kind]
+      ? findingStatus(found[0])
       : "good",
     body: `<ul class="found">${failed}${list}</ul>${damaged}${
       usage.deployments.map((one) => deployment(one, now, end)).join("")

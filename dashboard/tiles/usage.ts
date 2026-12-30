@@ -40,6 +40,7 @@ import {
 import { themedChartSeries } from "../theme.ts";
 import type { Tile, TileView } from "../types.ts";
 import { USAGE_PATH, usagePage } from "../usage-overview.ts";
+import { turnsManyAway } from "../usage-problems.ts";
 import {
   USAGE_DETAILS_PATH,
   usageDetailsPage,
@@ -82,11 +83,21 @@ export function usageView(read: UsageRead, now: number): TileView {
     true,
   );
   const { status, worst } = usageStatus(read, now);
+  const fault = !read.routersFailure && turnsManyAway(read, now);
   const unread = read.routersFailure
     ? "routers cannot be read"
     : read.aiFailure
     ? "AI counter cannot be read"
     : undefined;
+  if (fault && status !== "bad") {
+    return {
+      status: "bad",
+      value: "requests refused",
+      sub: (unread ?? age) + aiShare(read, now),
+      extra,
+      ...link,
+    };
+  }
   if (worst && (last || worst.kind !== "silent")) {
     return {
       status,
@@ -149,11 +160,13 @@ export function createUsage(clock: () => number = Date.now): Tile {
       } else {
         read.aiFailure = failed(read.aiFailure, ai.reason);
       }
-      if (usageStatus(read, clock()).worst?.kind !== "past") {
+      const view = usageView(read, clock());
+      const { worst } = usageStatus(read, clock());
+      if (view.status !== "bad" && worst?.kind !== "past") {
         if (routers.status === "rejected") throw routers.reason;
         if (ai.status === "rejected") throw ai.reason;
       }
-      return usageView(read, clock());
+      return view;
     },
     routes: [{
       path: USAGE_PATH,

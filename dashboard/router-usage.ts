@@ -656,8 +656,8 @@ export const FINDING_KINDS = ["past", "near", "fault", "silent"] as const;
 export type FindingKind = typeof FINDING_KINDS[number];
 
 /** What each kind of finding makes of the tile's status. */
-export const FINDING_STATUS: Record<FindingKind, Status> = {
-  past: "bad",
+const FINDING_STATUS: Record<FindingKind, Status> = {
+  past: "warn",
   near: "warn",
   fault: "warn",
   silent: "unknown",
@@ -679,6 +679,13 @@ export interface Finding {
   router?: string;
   hour?: number;
 }
+
+/**
+ * How bad a finding is. A passed limit did its work, or only reports. Only when
+ * an AI limit refuses calls does a service of ours stop for the people using it.
+ */
+export const findingStatus = ({ kind, topic, refusing }: Finding): Status =>
+  kind === "past" && topic === "ai" && refusing ? "bad" : FINDING_STATUS[kind];
 
 /** What one scope of each kind is called, and several. */
 const SCOPES: Record<string, { one: string; several: string }> = {

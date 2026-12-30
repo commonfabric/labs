@@ -7,6 +7,7 @@ import { type AllUsage, readUsage } from "../router-usage.ts";
 import { usagePage } from "../usage-overview.ts";
 import type { UsageRead } from "../usage-page.ts";
 import { nearestLimit, problems, projections } from "../usage-problems.ts";
+import { trend } from "../usage-refusals.ts";
 import { finalLines, soFarLine, startLine } from "./ai-usage-lines.ts";
 import { HOUR_MS, report, settingsLine } from "./router-usage-reports.ts";
 
@@ -60,11 +61,11 @@ describe("usagePage()", () => {
 
   it("takes the number and the part from the router with the most", () => {
     const { body, status } = pageOf(readOf([
-      ...hourOf(A, HOUR, 20, { refusals: 4, "route-limit-refusals": 2 }),
-      ...hourOf(B, HOUR, 30, { refusals: 6 }),
+      ...hourOf(A, HOUR, 20, { "streams-refused-by-host": 4 }),
+      ...hourOf(B, HOUR, 30, { "streams-refused-by-host": 6 }),
     ]));
     expect(headline(body)).toBe(
-      "At least 6 clients (20% of one router's) had requests refused",
+      "At least 6 clients (20% of one router's) had requests refused through a fault of ours",
     );
     expect(body).toContain("at least 30");
     expect(status).toBe("bad");
@@ -73,7 +74,7 @@ describe("usagePage()", () => {
   it("calls trouble bad by the part of the clients of that router", () => {
     const of = (clients: number) =>
       pageOf(readOf([
-        ...hourOf(A, HOUR, clients, { refusals: 3 }),
+        ...hourOf(A, HOUR, clients, { "streams-refused-by-host": 3 }),
         ...hourOf(B, HOUR, 60),
       ]));
     expect(headline(of(30).body)).toContain("(10% of one router's)");
@@ -85,7 +86,9 @@ describe("usagePage()", () => {
 
   it("only warns of few clients, and gives no part of them", () => {
     const { body, status } = pageOf(readOf(hourOf(A, HOUR, 3, { refusals: 1 })));
-    expect(headline(body)).toBe("At least 1 client had requests refused");
+    expect(headline(body)).toBe(
+      "At least 1 client had requests refused for a reason not known here",
+    );
     expect(status).toBe("warn");
   });
 
@@ -93,7 +96,7 @@ describe("usagePage()", () => {
     const read = readOf(hourOf(A, HOUR, 3, { refusals: 3 }));
     const { body, status } = pageOf(read, HOUR + 6 * HOUR_MS);
     expect(headline(body)).toBe(
-      "No report for 4h. In the last one, at least 3 clients had requests refused",
+      "No report for 4h. In the last one, at least 3 clients had requests refused for a reason not known here",
     );
     expect(status).toBe("unknown");
     expect(body).toContain("this is no fault by itself");
@@ -120,7 +123,7 @@ describe("usagePage()", () => {
     const calm = { ...readOf(hourOf(A, HOUR, 3)), aiFailure };
     expect(pageOf(calm).status).toBe("unknown");
     expect(pageOf(calm).body).toContain("Cannot be read: denied.");
-    const bad = readOf(hourOf(A, HOUR, 3, { refusals: 3 }));
+    const bad = readOf(hourOf(A, HOUR, 3, { "streams-refused-by-host": 3 }));
     expect(pageOf({ ...bad, aiFailure }).status).toBe("bad");
   });
 
@@ -196,10 +199,109 @@ describe("usagePage()", () => {
     const lately = pageOf(readOf(rows)).body.split("<h2>lately</h2>")[1];
     expect(lately.match(/<tr>/g)).toHaveLength(5);
     expect(lately).toContain(
-      "At least 1 client had requests refused, from 09:00 to 10:00 UTC.",
+      "1 client had requests refused, or had to try again, from 09:00 to 10:00 UTC.",
     );
-    expect(lately).toContain("At least 5 clients");
-    expect(lately).not.toContain("At least 6 clients");
+    expect(lately).toContain("5 clients had");
+    expect(lately).not.toContain("6 clients had");
+  });
+});
+
+describe("refusals on the page", () => {
+  it("is not alarmed by a limit that turns a few away", () => {
+    const { body, status } = pageOf(readOf(
+      hourOf(A, HOUR, 40, { "route-limit-refusals": 2 }),
+    ));
+    expect(headline(body)).toBe(
+      "At least 2 clients (5%) had requests refused by a limit",
+    );
+    expect(status).toBe("good");
+    expect(body).not.toContain("<article");
+  });
+
+  it("warns of a limit that turns many away, and is never red for it", () => {
+    const { body, status } = pageOf(readOf(
+      hourOf(A, HOUR, 40, { "route-limit-refusals": 40 }),
+    ));
+    expect(status).toBe("warn");
+    expect(body).toContain("is probably wrong. The clients are not.");
+  });
+
+  it("is never red for a reason that is not known", () => {
+    expect(pageOf(readOf(hourOf(A, HOUR, 9, { refusals: 9 }))).status)
+      .toBe("warn");
+  });
+
+  it("names each group in the first sentence, our own fault first", () => {
+    const { body } = pageOf(readOf(hourOf(A, HOUR, 9, {
+      "route-limit-refusals": 1,
+      refusals: 2,
+      "streams-refused-by-host": 6,
+    })));
+    expect(headline(body)).toBe(
+      "At least 6 clients had requests refused through a fault of ours, 2 for a reason not known here, and 1 by a limit",
+    );
+  });
+
+  it("tells a limit that refuses from one that only reports", () => {
+    const of = (enforce: boolean) =>
+      pageOf(readOf([
+        settingsLine(A, "applied", HOUR, { connections: { enforce } }),
+        ...hourOf(A, HOUR, 9, { "connections-past-limit": 1 }),
+      ])).body;
+    expect(headline(of(false))).toBe(
+      "No requests were refused, but 1 thing needs attention",
+    );
+    expect(of(false)).toContain("would have been refused");
+    expect(of(false)).toContain("This limit only reports.");
+    expect(headline(of(true))).toBe(
+      "At least 1 client had requests refused by a limit",
+    );
+    expect(of(true)).not.toContain("would have been refused");
+    expect(of(true)).toContain("This limit refuses.");
+  });
+
+  it("lists the kinds that occurred, and names the others", () => {
+    const { body } = pageOf(readOf([
+      ...hourOf(A, HOUR, 9, { refusals: 1 }),
+      report(A, HOUR, "address", "sign-ins-failed", { scopes: 2, max: 7 }),
+    ]));
+    const table = body.split("<h2>refusals by kind</h2>")[1].split("</table>");
+    expect([...table[0].matchAll(/href="([^"]*)"/g)].map(([, to]) => to))
+      .toEqual(["/usage-details#refusals", "/usage-details#sign-ins-failed"]);
+    expect(table[0]).toContain("at least 2 addresses");
+    expect(table[1]).toContain("Not in 72 hours: the host of a space refused;");
+    const none = pageOf(readOf(hourOf(A, HOUR, 9))).body;
+    expect(none).not.toContain('class="kinds"');
+  });
+
+  it("says whether one client loads the system, and who is near a limit", () => {
+    const heavy = (share: number, ...more: Rows) =>
+      pageOf(readOf([...hourOf(A, HOUR, 5, {}, share), ...more])).body
+        .split("<h2>heavy use that nothing stops</h2>")[1].split("</ul>")[0];
+    expect(heavy(49)).toContain("received 49% or more");
+    expect(heavy(49)).toContain("No client was near a limit");
+    expect(heavy(49)).not.toContain("amber");
+    expect(heavy(50)).toContain("amber");
+    const near = report(A, HOUR, "principal", "requests", { max: 9, ceiling: 10 });
+    expect(heavy(5, near)).toContain("used 90% of the limit on requests at");
+  });
+});
+
+describe("trend()", () => {
+  const of = (...counts: number[]) =>
+    trend(counts.map((least, hour) => ({
+      hour,
+      count: { least, of: 9 },
+      most: 1,
+    })));
+  const six = (count: number) => Array(6).fill(count);
+
+  it("compares the last six hours with the six before", () => {
+    expect(of(...six(1), ...six(2))).toBe("rising");
+    expect(of(...six(2), ...six(1))).toBe("falling");
+    expect(of(...six(2), ...six(2))).toBe("steady");
+    expect(of(5, ...six(0), ...six(0))).toBe("none lately");
+    expect(of(...six(1))).toBe("too few hours to say");
   });
 });
 
@@ -207,16 +309,37 @@ describe("problems()", () => {
   const titles = (read: UsageRead) =>
     problems(read, NOW).map(({ title }) => title);
 
-  it("puts what affects the most clients first", () => {
+  it("puts our own faults first, and then what affects the most clients", () => {
     expect(titles(readOf(hourOf(A, HOUR, 10, {
       refusals: 1,
       "route-limit-refusals": 5,
       "broken-streams": 4,
+      "streams-refused-by-host": 3,
     })))).toEqual([
+      "At least 3 clients had a stream refused by the host of a space",
       "At least 5 clients could not open a further stream to a host",
       "At least 4 clients had a stream to a host that broke",
       "At least 1 client had requests refused, or had to try again",
     ]);
+  });
+
+  it("asks for nothing yet while a space has just moved", () => {
+    const [one] = problems(
+      readOf(hourOf(A, HOUR, 9, { "streams-refused-by-host": 1 })),
+      NOW,
+    );
+    expect(one.todo).toBe("Nothing yet. It is a fault only if it goes on.");
+    expect(one.who).toContain("not in the hour before");
+  });
+
+  it("is red for an AI limit that refuses, and not for one that reports", () => {
+    const of = (refusing: boolean) =>
+      problems(
+        readOf([], [soFarLine(NOW, 0, ENDS, "loom", 9, 9, { refusing })]),
+        NOW,
+      ).map(({ status }) => status);
+    expect(of(true)).toEqual(["bad"]);
+    expect(of(false)).toEqual(["warn"]);
   });
 
   it("has no card for streams that broke for few clients", () => {
@@ -226,8 +349,16 @@ describe("problems()", () => {
     }
   });
 
+  it("has one card for what holds in several hours of one router", () => {
+    const past = (hour: number) =>
+      report(A, hour, "principal", "requests", { past_ceiling: 1 });
+    const found = problems(readOf([past(HOUR - HOUR_MS), past(HOUR)]), NOW);
+    expect(found).toHaveLength(1);
+    expect(found[0].who).toContain("09:00 to 10:00 UTC");
+  });
+
   it("says since when, and names the router that has the most to tell", () => {
-    const [one] = problems(
+    const [one, first] = problems(
       readOf([
         ...hourOf(A, HOUR - 3 * HOUR_MS, 5, { refusals: 1 }),
         ...hourOf(A, HOUR - HOUR_MS, 5, { refusals: 1 }),
@@ -236,6 +367,8 @@ describe("problems()", () => {
       ]),
       NOW,
     );
+    expect(first).toBeUndefined();
+    expect(one.todo).toMatch(/^It has gone on for 2 hours\. Read the reasons/);
     expect(one.who).toContain("In every hour since 2026-12-22 08:00 UTC");
     expect(one.cause).toContain("one client received 45% of all data");
     const [login, read] = one.commands!;

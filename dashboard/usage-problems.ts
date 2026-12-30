@@ -27,7 +27,7 @@ import {
   type Count,
   COUNTS_MS,
   type Finding,
-  FINDING_STATUS,
+  findingStatus,
   HOUR_MS,
   lastHour,
   lastReports,
@@ -204,7 +204,14 @@ function clientProblems(read: UsageRead, now: number): Problem[] {
   const card = (
     kind: Pick<
       RefusalKind,
-      "resource" | "scope" | "did" | "todo" | "units" | "grep" | "link"
+      | "resource"
+      | "scope"
+      | "did"
+      | "todo"
+      | "atFirst"
+      | "units"
+      | "grep"
+      | "link"
     >,
     status: Status,
     count: Count,
@@ -226,7 +233,9 @@ function clientProblems(read: UsageRead, now: number): Problem[] {
           hourText(hour)
         }.`,
       cause: cause + besides(last),
-      todo: kind.todo,
+      todo: first === hour
+        ? kind.atFirst ?? kind.todo
+        : `It has gone on for ${(hour - first) / HOUR_MS + 1} hours. ${kind.todo}`,
       commands: journal(
         read.routers?.project,
         most.router,
@@ -421,8 +430,7 @@ function findingProblem(finding: Finding, project?: string): Problem {
   const { kind, what, router, hour, topic } = finding;
   const text = JOURNAL[topic];
   return {
-    // A limit that is passed did its work, or only reports.
-    status: kind === "past" ? "warn" : FINDING_STATUS[kind],
+    status: findingStatus(finding),
     title: router === undefined ? capital(what) : `${capital(what)} (${router})`,
     ...advice(finding),
     commands: text && router !== undefined && hour !== undefined &&
@@ -460,6 +468,10 @@ export function problems(read: UsageRead, now: number): Problem[] {
   );
 }
 
+/** Whether a fault of ours turned many clients away in the last hour. */
+export const turnsManyAway = (read: UsageRead, now: number): boolean =>
+  clientProblems(read, now).some(({ status }) => status === "bad");
+
 /** The limit that is nearest to being passed. */
 export interface Nearest {
   what: string;
@@ -495,7 +507,7 @@ export function nearestLimit(read: UsageRead, now: number): Nearest | undefined 
 }
 
 const BY: Record<Group, string> = {
-  ours: "by a fault of ours",
+  ours: "through a fault of ours",
   unknown: "for a reason not known here",
   limit: "by a limit",
 };
@@ -523,16 +535,18 @@ export function verdict(
   const requests = groups.length === 0
     ? "no requests were refused"
     : groups.length === 1
-    ? `${atLeast(groups[0].count, last)} had requests refused, ${
+    ? `${atLeast(groups[0].count, last)} had requests refused ${
       BY[groups[0].group]
     }`
-    : `requests were refused for at least ${
+    : `at least ${
+      plural(groups[0].count.least, "client")
+    } had requests refused ${
       groups.map(({ group, count }, index) =>
-        `${
-          index === 0
-            ? plural(count.least, "client")
-            : groupDigits(count.least)
-        } ${BY[group]}`
+        index === 0
+          ? BY[group]
+          : `${index === groups.length - 1 ? "and " : ""}${
+            groupDigits(count.least)
+          } ${BY[group]}`
       ).join(", ")
     }`;
   const day = dayOf(hour) === dayOf(now) ? "" : `${dayOf(hour)}, `;
