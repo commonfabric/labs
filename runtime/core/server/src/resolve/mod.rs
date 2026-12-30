@@ -364,7 +364,7 @@ impl Resolver<'_> {
         admitted.then_some(role)
     }
 
-    /// RULING-PENDING(ADDR-15) All absent and unreadable designations have
+    /// All absent and unreadable designations have
     /// one wire result. Storage failure asks the caller to retry.
     pub fn resolve(&self, store: &Store, text: &str) -> Resolved {
         let Ok(address) = parse_strict(text) else {
