@@ -483,6 +483,12 @@ describe("Compiled-row shell", () => {
     );
   });
 
+  it("suggests no retry after a refusal with an unknown reason (CONN-28)", () => {
+    expect(refusalMessage({ class: "unknown" })).toBe(
+      "The server refused this action for a reason that this version of the page does not know.",
+    );
+  });
+
   it("suggests a retry for a late action or a temporary outage", () => {
     expect(refusalMessage({ class: "expired", detail: 123n })).toBe(
       "This action arrived too late. Try it again.",
@@ -954,7 +960,7 @@ describe("Compiled-row shell", () => {
     while (attempts.length < 3) await time.nextAsync();
     for (const [i, attempt] of attempts.slice(1).entries()) {
       expect(attempt - attempts[i]).toBeGreaterThanOrEqual(3000);
-      expect(attempt - attempts[i]).toBeLessThanOrEqual(4500);
+      expect(attempt - attempts[i]).toBeLessThanOrEqual(6000);
     }
     element.isConnected = false;
     while (!over) await time.nextAsync();
@@ -1178,6 +1184,44 @@ describe("Compiled-row shell", () => {
     expect(ended).toEqual([]);
     expect(socket.readyState).toBe(WebSocket.CLOSED);
   });
+
+  for (const retryAfterMs of [undefined, 1000]) {
+    const stated = retryAfterMs === undefined ? "no time" : "a time";
+    it(
+      "handles a refusal with an unknown reason that states " + stated +
+        " (T-CONN-18)",
+      async () => {
+        const { server, device, listening, deliver } = await handshake();
+        const ended: string[] = [];
+        const opening = connectDevice(
+          server,
+          device,
+          device.principal,
+          (message) => {
+            ended.push(message.reason);
+            return Promise.resolve();
+          },
+        ).catch((error) => error);
+        await listening;
+        deliver({
+          kind: "refused",
+          reason: "unknown",
+          features: [],
+          ...(retryAfterMs !== undefined && { retryAfterMs }),
+        });
+        const error = await opening;
+        if (retryAfterMs === undefined) {
+          expect(error).not.toBeInstanceOf(ServerUnavailable);
+          expect(error.message).toBe("Session ended (unknown)");
+          expect(ended).toEqual(["unknown"]);
+        } else {
+          expect(error).toBeInstanceOf(ServerUnavailable);
+          expect(error.retryAfterMs).toBe(retryAfterMs);
+          expect(ended).toEqual([]);
+        }
+      },
+    );
+  }
 
   it("rejects with the stated time when the owner's session is unavailable (CONN-11)", async () => {
     const listening = Promise.withResolvers<(event: MessageEvent) => void>();
@@ -1666,6 +1710,130 @@ describe("Compiled-row shell", () => {
       expect(queries).toEqual(["e1"]);
       expect(sent).toHaveLength(1);
       expect(original.pending).toEqual([]);
+    } finally {
+      original.close();
+    }
+  });
+
+  it("reports a saved action with an unknown answer after a page load, and does not wait for it (T-CONN-19)", async () => {
+    const storage = disk();
+    const { original, open, peer, events, sent } = run(storage);
+    const reported: string[] = [];
+    let lookups = 0;
+    peer.report = (error) => reported.push(String(error));
+    peer.queryOutcome = () => {
+      lookups++;
+      return Promise.resolve({ kind: "unknown" });
+    };
+    await original.boot();
+    original.submit(events[0], "Edit");
+    await original.reload();
+    original.close();
+
+    const next = open();
+    try {
+      await next.boot();
+      expect(reported).toEqual([
+        "Error: The server’s answer is one that this version of the page " +
+        "does not know. The action may or may not have been saved.",
+      ]);
+      expect(next.waiting).toEqual([]);
+      expect(next.hasPendingReplay(() => {})).toBe(false);
+      expect(next.pending).toHaveLength(1);
+
+      // The session goes on after a gap, so the action is left alone.
+      await next.reconnected();
+      expect(lookups).toBe(1);
+      expect(sent).toHaveLength(1);
+      expect(reported).toHaveLength(1);
+
+      // Views that move to one new session ask about it once in all.
+      const heard: string[] = [];
+      const socket = new EventTarget() as WebSocket;
+      const view = ({ kind }: EventOutcome) => void heard.push(kind);
+      await next.reconnected(view, socket);
+      await next.reconnected(view, socket);
+      expect(lookups).toBe(2);
+      expect(heard).toEqual(["unknown"]);
+      // No view of this page made it, so the session tells the person again.
+      expect(reported).toHaveLength(2);
+      expect(sent).toHaveLength(1);
+    } finally {
+      next.close();
+    }
+  });
+
+  it("reports a saved action whose answer becomes unknown while a view is open (T-CONN-19)", async () => {
+    const { original, open, peer, events } = run(disk());
+    const reported: string[] = [];
+    let state: "busy" | "unknown" = "busy";
+    peer.report = (error) => reported.push(String(error));
+    peer.queryOutcome = () =>
+      Promise.resolve(
+        state === "busy"
+          ? { kind: state, retryAfterMs: 60_000 }
+          : { kind: state },
+      );
+    await original.boot();
+    original.submit(events[0], "Edit");
+    await original.reload();
+    original.close();
+
+    const next = open();
+    try {
+      await next.boot();
+      // The busy space does not hold back an action in another one.
+      next.submit({ ...events[2], space: "cc" }, "Edit");
+      expect(reported).toEqual([]);
+      state = "unknown";
+      const heard: string[] = [];
+      await next.reconnected(
+        ({ clientEventId }) => void heard.push(clientEventId),
+        new EventTarget() as WebSocket,
+      );
+      // The view that made the second action says so itself.
+      expect(heard).toEqual(["e1", "e3"]);
+      expect(reported).toHaveLength(1);
+      expect(reported[0]).toContain("may or may not have been saved");
+    } finally {
+      next.close();
+    }
+  });
+
+  it("reports an unknown answer to an action that is sent without a view (T-CONN-19)", async () => {
+    const { original, peer, events } = run(disk());
+    const reported: string[] = [];
+    peer.report = (error) => reported.push(String(error));
+    peer.send = (bytes) => {
+      const event = decodeClientMessage(bytes);
+      if (event.kind !== "event") throw new Error("Expected event");
+      const { clientEventId } = event;
+      return Promise.resolve({ kind: "unknown", clientEventId });
+    };
+    try {
+      await original.boot();
+      // The caller gets this answer, and says what became of its action.
+      expect((await original.invoke(events[0], "Edit")).kind).toBe("unknown");
+      expect(reported).toEqual([]);
+      original.submit(events[2], "Edit");
+      await new Promise((resolve) => setTimeout(resolve));
+      expect(reported).toHaveLength(1);
+      expect(original.waiting).toEqual([]);
+    } finally {
+      original.close();
+    }
+  });
+
+  it("stops waiting for an action when its answer is unknown (T-CONN-19)", async () => {
+    const { original, events } = run(disk());
+    try {
+      await original.boot();
+      original.submit(events[0], "Edit");
+      let woke = false;
+      expect(original.hasPendingReplay(() => woke = true)).toBe(true);
+      await original.settle({ kind: "unknown", clientEventId: "e1" });
+      expect(woke).toBe(true);
+      expect(original.pending).toHaveLength(1);
     } finally {
       original.close();
     }

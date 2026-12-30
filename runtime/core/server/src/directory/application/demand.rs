@@ -556,8 +556,12 @@ impl Activation {
                     return Err(ReasonClass::Invalid);
                 };
                 let payload = fields.get(&0).ok_or(ReasonClass::Invalid)?;
-                let mut request = native::Request::encode(payload, &mut viewer.labels)
-                    .ok_or(ReasonClass::Invalid)?;
+                let mut request = native::Request::encode(
+                    payload,
+                    &mut viewer.labels,
+                    Some((&self.installed.plan, self.id)),
+                )
+                .ok_or(ReasonClass::Invalid)?;
                 if request_fuel(&request.bytes) > whole {
                     return Err(ReasonClass::Invalid);
                 }
@@ -593,12 +597,13 @@ impl Activation {
         }
     }
 
-    /// Checks the request tuple against the bound sink and freshness.
+    /// Checks the request tuple against the bound sink and freshness. Returns
+    /// the bytes to send and the author's key.
     pub(super) fn payload(
         &self,
         payload: &Datum,
         labels: &LabelDictionary,
-    ) -> Result<Vec<u8>, ReasonClass> {
+    ) -> Result<(Vec<u8>, Vec<u8>), ReasonClass> {
         let Value::Record(fields) = &*payload.value else {
             return Err(ReasonClass::Invalid);
         };
@@ -614,7 +619,9 @@ impl Activation {
                 return Err(ReasonClass::Invalid);
             }
             let data = fields.get(&0).ok_or(ReasonClass::Invalid)?;
-            return native::Request::of_page(data).ok_or(ReasonClass::Invalid);
+            let request = native::Request::of_page(data, Some((&self.installed.plan, self.id)))
+                .ok_or(ReasonClass::Invalid)?;
+            return Ok((request.bytes, request.key));
         }
         let bytes = match field(0)? {
             Value::Text(v) => v.index_key().to_vec(),
@@ -633,7 +640,7 @@ impl Activation {
         {
             return Err(ReasonClass::Invalid);
         }
-        Ok(bytes)
+        Ok((bytes, Vec::new()))
     }
 }
 
@@ -851,10 +858,12 @@ impl Live {
             let mut unanswered = BTreeSet::new();
             let mut keys = vec![];
             for request in requests {
+                let bytes = &request.payload_bytes;
+                let digest = request_digest(call.binding.sink_id, &request.replay_key, bytes);
                 let key = DerivedRequestKey {
                     instance: target.instance,
                     call_site: call.site.call_site,
-                    digest: request_digest(call.binding.sink_id, &[], &request.payload_bytes),
+                    digest,
                     label_class: request.request_label,
                     freshness_bucket: call.site.freshness_bucket(time as u64),
                 };
@@ -872,7 +881,7 @@ impl Live {
                 // request. Check the recomputed value for an answer too.
                 if let Some(dest) = previous {
                     let old = key
-                        .with_sink(dest.sink, &request.payload_bytes)
+                        .with_sink(dest.sink, &request.replay_key, &request.payload_bytes)
                         .row_id(&self.application.identity);
                     if self
                         .reader
@@ -888,7 +897,7 @@ impl Live {
                 }
                 unanswered.insert(row);
                 keys.push((key, row));
-                derived.demand(
+                derived.demand_answer(
                     Demand {
                         consumer: reader.consumer,
                         row,
@@ -899,7 +908,7 @@ impl Live {
                         person: people.get(&row).copied().unwrap_or(reader.actor),
                         payer: payer.person,
                     },
-                    request.request_label,
+                    (request.request_label, digest),
                     request.payload_bytes,
                     time as u64,
                 );

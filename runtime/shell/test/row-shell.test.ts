@@ -1843,10 +1843,10 @@ describe("Row shell browser", () => {
     ]);
     const waits = run.opened.slice(1).map((time, i) => time - run.opened[i]);
     expect(waits).toHaveLength(4);
-    // Each wait is up to half longer at random.
-    for (const [i, least] of [0, 250, 3000, 1000].entries()) {
+    // Each wait is up to twice as long at random.
+    for (const [i, least] of [250, 500, 3000, 2000].entries()) {
       expect(waits[i]).toBeGreaterThanOrEqual(least);
-      expect(waits[i]).toBeLessThanOrEqual(least * 1.5);
+      expect(waits[i]).toBeLessThanOrEqual(least * 2);
     }
     expect(run.discoveries).toBe(5);
     expect(await run.step()).toBe(false);
@@ -2983,7 +2983,7 @@ describe("Row shell browser", () => {
         "connect",
         "connect",
       ]);
-      expect(waits.every((ms) => ms! >= 1000 && ms! <= 1500)).toBe(true);
+      expect(waits.every((ms) => ms! >= 1000 && ms! <= 2000)).toBe(true);
       expect(shown).toEqual(
         Array(3).fill("The server is busy. Trying again…"),
       );

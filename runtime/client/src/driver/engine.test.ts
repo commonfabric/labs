@@ -38,6 +38,7 @@ function openingView() {
     () => ++request,
     () => true,
     () => {},
+    () => {},
   );
   const receive = (message: FirstMessage | RefusalMessage) =>
     view.receive(message, encodeMessage(message));

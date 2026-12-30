@@ -1987,7 +1987,7 @@ impl<'a, 'r> Neighbors<'a, 'r> {
                 || provider.query_plan(None),
                 read.identity,
                 labels,
-                Some(dictionary),
+                Some((dictionary, composition::RowOrigin::Here)),
                 world,
                 session,
             );

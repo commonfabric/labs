@@ -386,7 +386,8 @@ impl Runner<'_> {
         // Replies are given in this order.
         let order = row_order(&snap.world);
         let place = |row: &Option<_>| row.map(|row| order.get(&row).copied());
-        // Rows with equal prompts share a request, which has the first one's place.
+        // Rows with equal prompts and keys share a request, which has the first
+        // one's place.
         // Requests outside a list have the order of their rules.
         asked.sort_by_cached_key(|(_, request)| {
             let first = request.owners.iter().map(place).min();
@@ -447,8 +448,9 @@ impl Runner<'_> {
                     // An earlier projection can have left it over the rate.
                     requests.release(demand(key));
                 } else {
-                    let (class, payload) = (key.label_class, request.payload.clone());
-                    requests.demand(demand(key), asking, class, payload, now);
+                    let answer = (key.label_class, key.digest);
+                    let payload = request.payload.clone();
+                    requests.demand_answer(demand(key), asking, answer, payload, now);
                 }
             }
             if released {
@@ -472,7 +474,8 @@ impl Runner<'_> {
             let site = &projected.sites[&id].0;
             let requests = self.effects.requests.get_mut(&(index, id));
             let requests = requests.ok_or("missing request site")?;
-            requests.demand(demand(key), asking, class, request.payload.clone(), now);
+            let payload = request.payload.clone();
+            requests.demand_answer(demand(key), asking, (class, key.digest), payload, now);
             self.effects
                 .fire(&mut self.store, self.time, plan.hash().0, (index, id), site)?;
             let requests = self.effects.requests.get_mut(&(index, id));
