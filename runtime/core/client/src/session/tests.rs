@@ -436,6 +436,9 @@ async fn further_sessions_route_overlapping_subscriptions_and_survive_refusal_an
             .await?;
         assert_eq!((a.session(), b.session()), (0, 7));
         assert_eq!(b.principal(), profile.signer.did());
+        assert_eq!(a.requester_home()?, a.home_address()?);
+        assert_eq!(b.requester_home()?, a.home_address()?);
+        assert_ne!(b.requester_home()?, b.home_address()?);
         assert_ne!(a.token(), b.token());
         assert_ne!(a.journal.0, b.journal.0);
         let Err(error) = a.open_further_session(person.clone()).await else {
@@ -2800,4 +2803,37 @@ async fn a_session_leaves_room_in_the_mailbox_of_its_server() -> Result<()> {
     next.await?;
     Ok(())
 }
+
+#[tokio::test]
+async fn request_lists_stay_on_the_authenticated_deployment() -> Result<()> {
+    use crate::{Address, Entity, Read};
+    use commonfabric_core_protocol::argument::{Argument, encode_parameters};
+
+    let (mut client, _peer) = journal_session(Journal(Default::default())).await?;
+    let elsewhere = Address::new(
+        Authority::new("other.test", None)?,
+        client.requester_home()?.space().map(str::to_owned),
+        Some(Entity::SpaceInstance),
+        vec!["requests".into()],
+    )?;
+    let list = Read::all_requests();
+    let history = Read::request_history();
+    assert_eq!(
+        list.parameters,
+        encode_parameters(&[Argument::Bool(true)]).unwrap()
+    );
+    assert_eq!(
+        history.parameters,
+        encode_parameters(&[Argument::Bool(true), Argument::Bool(true)]).unwrap()
+    );
+    let err = client.read(&elsewhere, list).await.unwrap_err();
+    assert!(err.to_string().contains("another deployment"), "{err}");
+    let err = client
+        .follow(&elsewhere, history, |_| panic!("unexpected row"))
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("another deployment"), "{err}");
+    Ok(())
+}
+
 mod unknown;

@@ -1984,7 +1984,21 @@ fn a_new_plan_can_number_the_contracts_of_stored_references_differently() {
         interface: InterfaceId(id),
     };
     store.install_plan(&kinds(pattern(1), instance(2))).unwrap();
+    let mut original = row(1, GRANTED);
+    for (field, target) in [(61, 5), (62, 6)] {
+        original.fields.insert(field, Value::Ref(id(target)));
+        original.visibility.insert(Index::Inverse(field), GRANTED);
+    }
+    store.write(|tx| tx.upsert(RELATION, &original)).unwrap();
     store.install_plan(&kinds(pattern(4), instance(3))).unwrap();
+    assert_eq!(
+        store
+            .reader()
+            .unwrap()
+            .read(|r| r.window(RELATION, window(ORDERED)))
+            .unwrap(),
+        [original]
+    );
     assert!(matches!(
         store.install_plan(&kinds(instance(4), instance(3))),
         Err(Error::Format(

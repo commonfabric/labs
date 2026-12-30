@@ -46,6 +46,21 @@ impl Client {
         )?)
     }
 
+    /// The first issuer owns the requests in a session acting for a person.
+    pub fn requester_home(&self) -> Result<Address> {
+        let person = self
+            .credentials
+            .chain
+            .first()
+            .map_or(self.principal(), |link| &link.issuer);
+        Ok(Address::new(
+            self.authority.clone(),
+            Some(person.to_string()),
+            None,
+            vec![],
+        )?)
+    }
+
     /// Returns the installed hash and conditional save revision, if present.
     pub async fn installed_lineage(
         &mut self,

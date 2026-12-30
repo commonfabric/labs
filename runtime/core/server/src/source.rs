@@ -1,6 +1,7 @@
 //! Keeps source reads on demand and admits a completed compile as one
 //! operation on the space's exclusive writer.
 
+pub(crate) mod created;
 mod lower;
 pub(crate) mod wire;
 
@@ -19,7 +20,9 @@ use commonfabric_core_compiler::{
     Severity, SourceBundle, lock::Namespace,
 };
 use commonfabric_core_exec::{
-    roles::SpaceRoles, space_instance::SpaceInstance, upgrade::record_writer_changes,
+    roles::SpaceRoles,
+    space_instance::{CompiledSave, CreatedPlans, CreatedSources, SaveRefusal, SpaceInstance},
+    upgrade::record_writer_changes,
 };
 use commonfabric_core_ir::plan::{PlanHash, SubPlanTarget, decode_plan, executable_hash};
 use commonfabric_core_store::space::writer_audit::WriterChanges;
@@ -292,7 +295,7 @@ impl PatternCommand {
                 reply,
             } => {
                 let mut offer = *offer;
-                let changes = match offer.prepare(store, space, admission.principal()) {
+                let (changes, upgrades) = match offer.prepare(store, space, admission.principal()) {
                     Ok(changes) => changes,
                     Err(error) => {
                         let _ = reply.send(Err(error));
@@ -317,6 +320,7 @@ impl PatternCommand {
                         &offer.files,
                         Some(receipt),
                     )
+                    .map(|install| install.with_created(upgrades))
                 });
                 let install = match install {
                     Ok(install) if install.byte_len() <= max_bytes => install,
@@ -357,6 +361,15 @@ impl PatternCommand {
                                 minted: Vec::new(),
                             },
                         };
+                        if !offer.saved.sub_plan_hashes.is_empty() {
+                            // The commit stands even if a notice cannot be made.
+                            match offer.held_back(sequencer.store()) {
+                                Ok(notices) => offer.saved.diagnostics.extend(notices),
+                                Err(error) => eprintln!(
+                                    "Created instances of a save were not compared: {error:?}"
+                                ),
+                            }
+                        }
                         let saved = offer.saved;
                         let _ = reply.send(Ok(Saved {
                             outcome,
@@ -627,7 +640,7 @@ impl Offer {
         store: &Store,
         mut space: PatternSpace,
         actor: PrincipalId,
-    ) -> Result<WriterChanges, SaveError> {
+    ) -> Result<(WriterChanges, Vec<binding::CreatedUpgrade>), SaveError> {
         space.roles = space.roles.with_members(store.members());
         let PlanSource {
             lineage,
@@ -679,10 +692,94 @@ impl Offer {
                 return Err(SaveError::SourceChanged);
             }
         }
-        match active {
-            Some(hash) if hash != plan_hash => self.check_update(store, hash, retained),
-            _ => Ok(record_writer_changes(&[])),
+        let Some(previous) = active else {
+            return Ok((record_writer_changes(&[]), vec![]));
+        };
+        let mut changes = if previous == plan_hash {
+            record_writer_changes(&[])
+        } else {
+            self.check_update(store, previous, retained)?
+        };
+        let created = CreatedPlans { store };
+        if !store.read(|s| s.tracks_instances())?
+            || (self.saved.sub_plan_hashes.is_empty()
+                && store.read(|s| s.created_plans(lineage))?.is_empty())
+        {
+            return Ok((changes, vec![]));
         }
+        let upgrades = self.with_created(&created, |compiled| {
+            let verified = self
+                .plans
+                .iter()
+                .map(|d| d.installed.verified())
+                .collect::<Vec<_>>();
+            match created.worker_upgrades(compiled, previous, &verified, &mut changes)? {
+                Ok(upgrades) => Ok(upgrades),
+                Err(SaveRefusal::Created { plan, reason }) => {
+                    let message = created::refusal_message(store, plan, reason, &self.saved.lock)?;
+                    Err(SaveError::Diagnostics(vec![Diagnostic {
+                        file: self.files.entry.clone(),
+                        line: 1,
+                        column: 1,
+                        rule: created::created_rule(reason).into(),
+                        severity: Severity::Error,
+                        message,
+                    }]))
+                }
+                Err(_) => Err(SaveError::Refused),
+            }
+        })?;
+        Ok((changes, upgrades))
+    }
+
+    fn with_created<T>(
+        &self,
+        created: &CreatedPlans<'_>,
+        run: impl FnOnce(&CompiledSave<'_>) -> Result<T, SaveError>,
+    ) -> Result<T, SaveError> {
+        let locks = created::parse_locks(created.created_locks(self.saved.source.lineage)?);
+        let lock = self
+            .saved
+            .lock
+            .upgrade_snapshot()
+            .map_err(|_| SaveError::LockConflict)?;
+        run(&CompiledSave {
+            plans: &self.source_plans(),
+            files: &self.files,
+            compiler_version: &self.source.compiler_version,
+            lock: &lock,
+            previous_lock: None,
+            recompiled: None,
+            created: CreatedSources {
+                locks: &created::lock_snapshots(&locks),
+                recompiled: &[],
+            },
+            consumers: &[],
+            diagnostics: vec![],
+        })
+    }
+
+    fn held_back(&self, store: &Store) -> Result<Vec<Diagnostic>, SaveError> {
+        if !store.read(|s| s.tracks_instances())? {
+            return Ok(vec![]);
+        }
+        let created = CreatedPlans { store };
+        self.with_created(&created, |compiled| {
+            let held =
+                created.created_held_back(compiled, |i| Ok(self.plans[i].installed.verified()))?;
+            held.into_iter()
+                .map(|held| {
+                    Ok(Diagnostic {
+                        file: self.files.entry.clone(),
+                        line: 1,
+                        column: 1,
+                        rule: created::created_rule(held.reason).into(),
+                        severity: Severity::Notice,
+                        message: created::held_message(store, held, &self.saved.lock)?,
+                    })
+                })
+                .collect()
+        })
     }
 
     fn check_update(
