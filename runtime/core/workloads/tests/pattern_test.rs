@@ -4195,6 +4195,74 @@ export const endless = test("endless", t => {
     assert_eq!(report.kind, ResultKind::Passed, "{report}");
 }
 
+/// A round costs 67 units, so the server's budget of 1,000,000 is enough for
+/// 14,924 rounds.
+#[test]
+fn a_handler_has_the_budget_that_the_server_gives_it() {
+    let app = r#"import {handler, pattern, type Default, type PatternState} from "@commonfabric/pattern-language";
+type State = { total: Default<number, 0> };
+const count = handler<{ rounds: number }, State>(({ rounds }, s) => {
+  let n = 0;
+  for (let i = 0; i < rounds; i++) n = n + 1;
+  s.total = n;
+});
+export default pattern((s: PatternState<State>) => ({ count: count(s), total: s.total }));"#;
+    let tests = r#"import {test} from "@commonfabric/pattern-language/test";
+import App from "./main.tsx";
+export const budget = test("budget", t => {
+  const ada = t.owner("Ada");
+  const app = App({});
+  return [
+    ada.sends(app.count, { rounds: 14_800 }),
+    ada.sees(app.total, 14_800),
+    ada.sends(app.count, { rounds: 15_100 }).refused("budget"),
+    ada.sees(app.total, 14_800),
+  ];
+});"#;
+    let report = list_test(app, tests);
+    assert_eq!(report.kind, ResultKind::Passed, "{report}");
+}
+
+#[test]
+fn a_stored_row_cannot_refer_to_a_row_of_a_tab() {
+    let app = r#"import {handler, pattern, type Default, type PatternState, type PerSession} from "@commonfabric/pattern-language";
+interface Draft { title: string }
+interface State {
+  drafts: PerSession<Default<Draft[], []>>;
+  saved: Default<{ draft: Draft }[], []>;
+  picked: PerSession<Default<{ draft: Draft }[], []>>;
+}
+const save = handler<{ title: string }, State>(({ title }, s) => {
+  s.drafts.push({ title });
+  const draft = s.drafts.at(-1);
+  if (draft === undefined) throw new Error("There is no draft.");
+  s.saved.push({ draft });
+});
+const pick = handler<{ title: string }, State>(({ title }, s) => {
+  s.drafts.push({ title });
+  const draft = s.drafts.at(-1);
+  if (draft === undefined) throw new Error("There is no draft.");
+  s.picked.push({ draft });
+});
+export default pattern((s: PatternState<State>) => ({
+  save: save(s), pick: pick(s), saved: s.saved.length, picked: s.picked.length,
+}));"#;
+    let tests = r#"import {test} from "@commonfabric/pattern-language/test";
+import App from "./main.tsx";
+export const rows = test("rows", t => {
+  const ada = t.owner("Ada");
+  const app = App({});
+  return [
+    ada.sends(app.save, { title: "Bread" }).refused("invalid"),
+    ada.sees(app.saved, 0),
+    ada.sends(app.pick, { title: "Bread" }),
+    ada.sees(app.picked, 1),
+  ];
+});"#;
+    let report = list_test(app, tests);
+    assert_eq!(report.kind, ResultKind::Passed, "{report}");
+}
+
 #[test]
 fn an_endless_loop_in_a_function_of_a_view_refuses_the_query_of_that_view() {
     let app = r#"import {handler, pattern, type Default, type PatternState} from "@commonfabric/pattern-language";
