@@ -131,7 +131,6 @@ Changes 1.5 and 13.1 edit `state.rs`. Land them in that order.
 | 7.1 | Home takes questions | 11.3 |  |  |
 | 5.2 | Compare the two implementations | [labs#10959](https://github.com/commonfabric/labs/pull/10959) |  |  |
 | 12.7b, 12.7c, 12.7d | A sub-pattern writes a passed field; keeps state of its own; also in computed lists | branch `claude/child-session-state-66b773` |  | A trusted control inside such a part waits for 12.1 |
-| 8.6 | No setting names who may give a command |  | specs#169 | Fields that it removes stop a harness from starting, with their names |
 | 1.10 | A component says that a value is withheld | 1.5 |  | Until it lands, an input whose value is withheld looks empty, and typing replaces the value |
 | 7.7 | A name beside a text comes from the label | 7.1 |  |  |
 
@@ -153,7 +152,7 @@ One after the other, because they edit the same file: `event.rs`: 5.1, 1.3 and
 | 5.4a | Calls, on the server | 5.3, [labs#10985](https://github.com/commonfabric/labs/pull/10985) |  |  |
 | 6.5 | The harness states services |  | specs#166 | Whoever runs a harness changes its configuration |
 | 10.5 | `sender` ends | 2.1, 2.2, 5.1, 13.1, 11.5a | B | A space that admits senders stops receiving from strangers until its pattern is updated, and then receives from everybody |
-| 8.9 | An agent states what it releases or whom it invites | 3.1, 3.2, 8.2, 8.6, 10.2 | F | From here on, an agent that read something private needs a reason to create, rename or remove something that people see who may not read what it read. A text that a connected agent read can talk it into a release. Each one is recorded with its reason. In a run of `agent()`, one command covers every act of the run until 8.10. A released argument can go wherever the handler sends it, as typed text can |
+| 8.9 | An agent states what it releases or whom it invites | 3.1, 3.2, 8.2, 10.2 | F | From here on, an agent that read something private needs a reason to create, rename or remove something that people see who may not read what it read. A text that a connected agent read can talk it into a release. Each one is recorded with its reason. In a run of `agent()`, one command covers every act of the run until 8.10. A released argument can go wherever the handler sends it, as typed text can |
 | 14.3 | The address is shown | 2.1, 2.2, 3.2 | specs#172 | A private value in a Markdown link leaves unseen until this change. Open pages reload |
 
 One after the other, because they edit the same file: `event.rs`: 5.3, 5.4a,
@@ -216,8 +215,8 @@ One after the other, because they edit the same file: `calls.rs`: 3.6, 9.3b,
 | 7.4 | Remove the rest of the recognition | 7.3 | specs#158 |  |
 | 11.6b | Remove `Surface` and the endorsements | 7.3 | specs#158 |  |
 | 8.4 | A browser that belongs to an agent | 8.2, 3.5, [labs#10917](https://github.com/commonfabric/labs/pull/10917) |  |  |
-| 8.8 | Standing instructions | 8.6, 8.7, 7.2 | specs#169 |  |
-| 8.10 | `agent()` checks that the words ask for the act | 8.6, 8.7, 8.9, 7.2 | F | Measure how often it asks without need |
+| 8.8 | Standing instructions | 8.7, 7.2 | specs#169 |  |
+| 8.10 | `agent()` checks that the words ask for the act | 8.7, 8.9, 7.2 | F | Measure how often it asks without need |
 | 3.9 | No lookup of a host name in WebKit | 3.7 |  | Try to get around it from a guest before it lands |
 | 11.10 | Publishing and following, and a release beside an invitation | 11.9, 10.2 | D, B |  |
 | 10.4 | The sidebar shows Home | 10.3, 9.2, 12.1, 12.3 | B | Deploy it when no Home records an unfinished join or leave |
@@ -299,7 +298,7 @@ The plans rely on these, and nobody has verified them:
    with two servers.
 5. 12.1: whether an event for a handler of a sub-pattern passes the comparison
    of plans in `event.rs`.
-6. 6.2c, 6.5, 6.6 and 8.6: which entries the servers of the team have under
+6. 6.2c, 6.5 and 6.6: which entries the servers of the team have under
    `sinks`, and that a harness there still starts.
 7. 10.5: which deployed spaces have an entry `everyone: sender` or a named
    sender. Their patterns have to declare the verb `"anyone"` first, or they

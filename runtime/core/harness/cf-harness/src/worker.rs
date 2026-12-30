@@ -714,20 +714,6 @@ fn origin(surface: &str) -> String {
     )
 }
 
-/// The rights of a run whose prompt is `parts`: those of the worker, and to give
-/// exactly the commands that the labels of the request record.
-fn granted(worker: &Grant, parts: &[PromptPart]) -> Grant {
-    let mut grant = worker.clone();
-    for evidence in parts.iter().filter_map(|part| part.evidence.as_ref()) {
-        let slot = &evidence.influence.0;
-        let subjects = grant.commands.0.entry(slot.surface.clone()).or_default();
-        if !subjects.contains(&slot.subject) {
-            subjects.push(slot.subject.clone());
-        }
-    }
-    grant
-}
-
 /// Whether `plan` is the request pattern that the deployment signed as its own.
 fn is_request_pattern(engine: &Delegated, plan: Id) -> bool {
     engine.client.system_lineage("harness_requests_plan") == Some(plan)
@@ -1431,7 +1417,7 @@ impl Worker {
             }
             self.service
                 .start_with(
-                    &granted(&self.grant, &parts),
+                    &self.grant,
                     TurnStartParams {
                         prompt_confidentiality: prompt,
                         session: session.clone(),
@@ -2199,6 +2185,7 @@ pub(crate) fn serve(
             queue.clone(),
             ceiling,
             Grant {
+                captures: true,
                 any_owner: true,
                 ..Grant::default()
             },
@@ -2895,15 +2882,12 @@ mod stock_tests {
             assert!(*role == expected && text.contains(part), "{said:?}");
         }
 
-        let worker = Grant::default();
-        let surface = pressed("", "").1;
-        let IntegrityAtom::PromptSlotBound(press) = &surface.0.integrity[0] else {
-            panic!()
-        };
-        let grant = granted(&worker, &parts);
-        assert_eq!(grant.commands.0.len(), 1);
-        assert_eq!(grant.commands.0[&press.surface], ["Ada"]);
-        assert!(granted(&worker, &parts[..3]).commands.0.is_empty());
+        let captures: Vec<_> = parts
+            .iter()
+            .filter_map(|part| part.evidence.as_ref()?.capture())
+            .collect();
+        assert_eq!(captures.len(), 2);
+        assert_ne!(captures[0], captures[1]);
 
         let other = Worker::parts(&request, "Ben", &Label::default());
         assert!(other.iter().all(|part| part.evidence.is_none()));
@@ -2932,17 +2916,12 @@ mod stock_tests {
                     .contains(&governed.0.confidentiality[0])
             );
         }
-        assert_eq!(
-            granted(&worker, &private).commands.0[&press.surface],
-            ["Ada"]
-        );
 
         // A plain queue can still hold the words and label of an earlier press.
         request.task = None;
         (request.prompt, request.label) = pressed("Order rye", "first");
         let plain = Worker::parts(&request, "Ada", &Label::default());
         assert!(plain.iter().all(|part| part.evidence.is_none()));
-        assert!(granted(&worker, &plain).commands.0.is_empty());
     }
 
     /// A queue can store the text of a press without recording which press
@@ -2972,7 +2951,6 @@ mod stock_tests {
         let parts = Worker::parts(&plain, "Ada", &Label::default());
         assert_eq!(parts.len(), 1);
         assert!(parts[0].evidence.is_none());
-        assert!(granted(&Grant::default(), &parts).commands.0.is_empty());
     }
 
     /// A different requester or a row with misplaced labels cannot supply
