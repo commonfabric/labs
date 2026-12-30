@@ -24,7 +24,13 @@ import {
   withdraw,
 } from "./asks.tsx";
 import { forgetPiece, savePiece, selectPiece } from "./saved-pieces.ts";
-import { InboxNotice, NoteCard, SpaceDetails, TaskCard } from "./cards.tsx";
+import {
+  agentRuns,
+  InboxNotice,
+  NoteCard,
+  SpaceDetails,
+  TaskCard,
+} from "./cards.tsx";
 import {
   acceptOffer,
   acknowledgeSpaceAct,
@@ -33,7 +39,6 @@ import {
   addProfile,
   addSpace,
   adoptSpace,
-  agentRuns,
   announceAgent,
   changeMembership,
   chooseProfile,
@@ -53,7 +58,7 @@ import {
   openSpace,
   pin,
   profileLabel,
-  profileName,
+  profileNames,
   recordPersona,
   recordSpace,
   registerSharedSpace,
@@ -142,16 +147,12 @@ export const Home = pattern((state: PatternState<HomeInput>, { viewer }) => {
     pruneQuestions: pruneQuestions(state),
     asks: questionsView(pending),
     profile: viewer === state.owner ? chosen?.target : undefined,
-    profileNames: state.profiles.filter((entry) =>
-      viewer === state.owner && !entry.retired
-    ).flatMap((entry) => {
-      const name = profileName(entry);
-      return name === undefined ? [] : [{
-        isDefault: entry === chosen,
-        name: name.name,
-        principal: name.principal,
-      }];
-    }),
+    profileNames: profileNames(
+      state.profiles.filter((entry) =>
+        viewer === state.owner && !entry.retired
+      ),
+      chosen,
+    ),
     profiles: state.profiles.filter(() => viewer === state.owner).map((
       row,
     ) => ({
