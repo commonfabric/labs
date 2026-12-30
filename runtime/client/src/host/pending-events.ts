@@ -294,6 +294,20 @@ export class PendingEvents {
     return [...spaces.values()];
   }
 
+  /**
+   * The events that the server may not have read on this connection, and the
+   * later ones that depend on them. If the server ended the session because it
+   * could not read an event, that event is one of these.
+   */
+  get unread(): Set<string> {
+    const unread = new Set(this.#unread.map(({ id }) => id));
+    const ids = new Set<string>();
+    for (const [id, { dependencies }] of this.#events) {
+      if (unread.has(id) || dependencies.some((d) => ids.has(d))) ids.add(id);
+    }
+    return ids;
+  }
+
   /** Whether an action still has to be sent, for the first time or again. */
   get hasUnsent(): boolean {
     for (const { action, transmission } of this.#events.values()) {
@@ -503,14 +517,19 @@ export class PendingEvents {
     return { ids, unsent };
   }
 
+  /** Forgets which events the lost connection carried. */
+  disconnected(): void {
+    this.#unread = [];
+    this.#answered.clear();
+  }
+
   /**
    * Marks all outstanding events for retransmission on a new connection. The
    * delays that the server stated on the last one end with it, because the
    * server can have been restarted to repair what they waited for.
    */
   resend(): void {
-    this.#unread = [];
-    this.#answered.clear();
+    this.disconnected();
     for (const { transmission } of this.#events.values()) {
       if (!transmission) continue;
       transmission.sent = false;
@@ -608,6 +627,11 @@ export class PendingEvents {
     return nextRetry;
   }
 
+  /** Removes events that are not to be sent again, whatever becomes of them. */
+  forget(ids: ReadonlySet<string>): void {
+    for (const id of ids) this.#events.delete(id);
+  }
+
   /** Drops the session's cached events. */
   clear(): void {
     this.#events.clear();
@@ -688,6 +712,8 @@ export interface EventStorage {
     key: string,
     records: ReturnType<PendingEvents["snapshot"]> | undefined,
   ): unknown;
+  /** Replaces a record by what `change` returns for it, in one transaction. */
+  update(key: string, change: (records: unknown) => unknown): unknown;
 }
 
 /** A failed read leaves the session usable but prevents replacing its queue. */
@@ -699,6 +725,8 @@ export class PendingEventsStore {
   readonly #storage?: EventStorage;
   #queue = new PendingEvents();
   #restored = new Set<string>();
+  /** The actions whose removal from storage has begun. */
+  readonly #forgetting = new Set<string>();
   #cancelCheck?: () => void;
   #epoch = 0;
   #loaded = false;
@@ -735,6 +763,22 @@ export class PendingEventsStore {
   /** The actions without a final answer, grouped by space, oldest first. */
   get waiting(): WaitingActions[] {
     return this.#queue.waiting;
+  }
+
+  /**
+   * The actions that the server may not have read on this connection, and the
+   * later ones that depend on them.
+   */
+  get unread(): UnconfirmedAction[] {
+    const ids = this.#queue.unread;
+    return this.actions.filter((action) => ids.has(action.clientEventId));
+  }
+
+  /** The actions that no earlier page has stored. */
+  get unsaved(): UnconfirmedAction[] {
+    return this.actions.filter((action) =>
+      !this.#restored.has(action.clientEventId)
+    );
   }
 
   /** Whether an action still has to be sent, for the first time or again. */
@@ -808,6 +852,34 @@ export class PendingEventsStore {
     }
   }
 
+  /**
+   * Gives up the actions `ids`, in storage first. No write stores them from
+   * now on, unless the removal fails. The record keeps the actions that
+   * another page has stored under the same key.
+   */
+  async forget(ids: ReadonlySet<string>) {
+    this.stopRecovery();
+    for (const id of ids) this.#forgetting.add(id);
+    try {
+      if (this.#saved || this.#restored.size) {
+        await (this.#storage ?? binaryRecords()).update(
+          this.#key,
+          (records) => {
+            if (!Array.isArray(records)) return records;
+            const kept = records.filter((action) =>
+              !ids.has(action.clientEventId)
+            );
+            return kept.length ? kept : undefined;
+          },
+        );
+      }
+    } finally {
+      for (const id of ids) this.#forgetting.delete(id);
+    }
+    this.#queue.forget(ids);
+    for (const id of ids) this.#restored.delete(id);
+  }
+
   /** Recovers an uncertain action from its exact journaled invocation. */
   async recover(
     id: string,
@@ -879,6 +951,11 @@ export class PendingEventsStore {
       only: this.#restored,
       limit: Infinity,
     });
+  }
+
+  /** Forgets which events the lost connection carried. */
+  disconnected(): void {
+    this.#queue.disconnected();
   }
 
   /** Makes unsettled retries ready on the next authenticated connection. */
@@ -1010,7 +1087,8 @@ export class PendingEventsStore {
   #saveQueue() {
     return this.#write(
       this.#queue.snapshot().filter((action) =>
-        this.#saved || this.#restored.has(action.clientEventId)
+        !this.#forgetting.has(action.clientEventId) &&
+        (this.#saved || this.#restored.has(action.clientEventId))
       ),
     );
   }

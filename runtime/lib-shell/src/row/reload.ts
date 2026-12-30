@@ -280,7 +280,9 @@ export class RowSession {
   >();
   #wake?: () => void;
   #paused = false;
+  #closed = false;
   #leaving = false;
+  #replacing?: Promise<boolean>;
   #connecting = false;
   #retry?: ReturnType<typeof setTimeout>;
 
@@ -311,6 +313,19 @@ export class RowSession {
   /** Actions still waiting for terminal receipts, in submission order. */
   get pending() {
     return this.#store.actions;
+  }
+
+  /**
+   * The waiting actions that the server may not have read on the connection
+   * that the view uses, and the later ones that depend on them.
+   */
+  get unread() {
+    return this.#store.unread;
+  }
+
+  /** The waiting actions that are lost with this page. */
+  get unsaved() {
+    return this.#store.unsaved;
   }
 
   /** The actions without a final answer, grouped by space, oldest first. */
@@ -361,6 +376,20 @@ export class RowSession {
     const count = before - this.pending.length;
     for (const view of this.#views) view(outcome);
     return count;
+  }
+
+  /**
+   * Gives up the waiting actions `ids`, also in storage, so that no later page
+   * sends them. If the server has run an action already, its effect stays.
+   */
+  async forget(ids: ReadonlySet<string>) {
+    await this.#store.forget(ids);
+    this.#changed();
+  }
+
+  /** Records that the connection of the view is lost, and its sends with it. */
+  disconnected() {
+    this.#store.disconnected();
   }
 
   /** Whether the person discarded the action, so that no reason is shown. */
@@ -443,6 +472,7 @@ export class RowSession {
       this.#report(error);
     }
     this.#paused = true;
+    this.#closed = true;
     this.#store.stopRecovery();
     clearTimeout(this.#retry);
     for (const receipt of this.#receipts.values()) {
@@ -654,11 +684,19 @@ export class RowSession {
    * Stores the unconfirmed actions and loads the newest build in place of the
    * page, which sends them again. Freezes submissions until replacement or a
    * failed verification. `accept` gets the verified build first, and the page
-   * stays if it throws. Returns false if the session has stopped taking
-   * actions.
+   * stays if it throws. If the actions cannot be stored, the person gets their
+   * list and decides, and a later call tries to store them again. A call while
+   * another one runs, or after the page began to leave, shares its result.
+   * Returns false, and does nothing, if the session is closed.
    */
-  async reload(accept?: (build: VerifiedBuild) => void) {
-    if (this.#paused) return false;
+  reload(accept?: (build: VerifiedBuild) => void): Promise<boolean> {
+    if (this.#replacing) return this.#replacing;
+    if (this.#leaving) return Promise.resolve(true);
+    if (this.#closed) return Promise.resolve(false);
+    return this.#replacing = this.#replace(accept);
+  }
+
+  async #replace(accept?: (build: VerifiedBuild) => void) {
     this.#paused = true;
     this.#store.stopRecovery();
     clearTimeout(this.#retry);
@@ -678,9 +716,11 @@ export class RowSession {
       );
       return true;
     } catch (error) {
-      this.#paused = false;
+      this.#paused = this.#closed;
       this.#leaving = false;
       throw error;
+    } finally {
+      this.#replacing = undefined;
     }
   }
 
