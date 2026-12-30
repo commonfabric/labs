@@ -88,15 +88,18 @@ export function transport({ rtt, mbps }: { rtt: number; mbps: number }) {
   };
 }
 
-/** Sets HTTP latency on the actual Chrome target. */
-export async function network(page: Page, rtt: number) {
-  if (!rtt) return;
+/**
+ * Sets HTTP latency on the actual Chrome target. With `mbps`, Chrome also limits
+ * the download rate of files and of socket messages.
+ */
+export async function network(page: Page, rtt: number, mbps = 0) {
+  if (!rtt && !mbps) return;
   const session = await page.context().newCDPSession(page);
   await session.send("Network.enable");
   await session.send("Network.emulateNetworkConditions", {
     offline: false,
     latency: rtt,
-    downloadThroughput: -1,
+    downloadThroughput: mbps ? mbps * 1e6 / 8 : -1,
     uploadThroughput: -1,
   });
 }
@@ -104,13 +107,15 @@ export async function network(page: Page, rtt: number) {
 /**
  * Checks unmodified and shaped WebSocket exchanges before recording a run. An
  * empty message measures latency and a large one the download rate.
- * Port 0 takes any free port.
+ * Port 0 takes any free port. With `files`, `network()` sets the download rate,
+ * for files too, and `transport()` only the latency.
  */
 export async function calibrate(
   browser: Browser,
   port: number,
   rtt: number,
   mbps = 0,
+  files = false,
 ) {
   const server = Deno.serve(
     { hostname: "127.0.0.1", port, onListen() {} },
@@ -128,7 +133,7 @@ export async function calibrate(
   try {
     const page = await browser.newPage();
     try {
-      await network(page, rtt);
+      await network(page, rtt, files ? mbps : 0);
       await page.goto("http://127.0.0.1:" + server.addr.port);
       const echo = (bytes = 0) =>
         page.evaluate((bytes) =>
@@ -153,7 +158,7 @@ export async function calibrate(
       };
       const nativeMs = await fastest();
       const delay = rtt && nativeMs < rtt * 0.8 ? rtt : 0;
-      await page.evaluate(transport, { rtt: delay, mbps });
+      await page.evaluate(transport, { rtt: delay, mbps: files ? 0 : mbps });
       const measuredMs = await fastest();
       if (measuredMs < rtt * 0.95) {
         throw new Error("WebSocket RTT below configured latency");

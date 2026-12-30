@@ -55,7 +55,8 @@ export const steps = ["open", "reload", "author", "other"] as const;
 
 type Step = typeof steps[number];
 
-type Target = Parameters<typeof arm>[0];
+/** What a page draws when a step is complete. */
+export type Target = Parameters<typeof arm>[0];
 
 /** What one step took, and the bytes that it moved over the page's socket. */
 export interface Timed {
@@ -103,7 +104,7 @@ async function within<T>(what: string, step: Promise<T>): Promise<T> {
 }
 
 /** A person's or a device's page. */
-class Tab {
+export class Tab {
   readonly #page: Page;
   #bytes = 0;
 
@@ -169,6 +170,16 @@ class Tab {
         await document.rowBench.paint - performance.timeOrigin
       ),
     );
+    return { ms, bytes: this.#bytes - before };
+  }
+
+  /** Clicks a control, and times the page until it draws `target`. */
+  async press(act: () => Promise<unknown>, target: Target): Promise<Timed> {
+    await this.#page.evaluate(arm, { ...target, event: "click" });
+    const before = this.#bytes;
+    await act();
+    const ms = await this.painted() -
+      await this.#page.evaluate(() => document.rowBench.start);
     return { ms, bytes: this.#bytes - before };
   }
 }
@@ -426,11 +437,12 @@ export interface Prepared {
   messages: number;
 }
 
-const urlOf = (local: string, path: string) =>
+/** Returns the URL of an address, given its path, on the server at `local`. */
+export const urlOf = (local: string, path: string) =>
   `http://${local}` + rowPath("cf://" + local + path, false, local);
 
 /** Runs `step`. When it fails, prints what each open page showed. */
-async function explained(browser: Browser, step: () => Promise<void>) {
+export async function explained(browser: Browser, step: () => Promise<void>) {
   try {
     await step();
   } catch (error) {
@@ -467,7 +479,7 @@ async function makeProfile(tab: Tab, home: string, name: string) {
 }
 
 /** Starts a version's server on `home`. */
-const serve = (
+export const serve = (
   { binary, assets }: Version,
   home: string,
   visit: (local: string) => Promise<void>,
