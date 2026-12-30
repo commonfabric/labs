@@ -703,7 +703,7 @@ async fn what_a_bounded_agent_states_and_chooses_keeps_its_bound_in_the_called_i
     let policy = Some(ReasonClass::Policy);
     for (scope, verb, argument, class) in [
         (None, "relayNote", stated(), None),
-        (Some(&bounded), "relayNote", stated(), policy.clone()),
+        (Some(&bounded), "relayNote", stated(), policy),
         (Some(&bounded), "relayKeep", stated(), None),
         (None, "chosenNote", chosen(), None),
         (Some(&bounded), "chosenNote", chosen(), policy),

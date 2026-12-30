@@ -2940,7 +2940,6 @@ impl Execution<'_> {
     }
 
     /// `seen` gets the label of what the outcome tells, once a handler has run.
-
     #[allow(clippy::too_many_arguments)]
     fn prepare_event(
         &self,
