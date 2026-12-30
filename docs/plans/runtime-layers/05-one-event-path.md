@@ -52,10 +52,10 @@ rules and the commit.
 | A called handler that uses a `PerSession` value | "Unbound provider session" | `unsupported` | "unsupported" |
 | An instance on another server, a call into another space | no | yes | no |
 | An event of a rule (`once`, `agent`), as creator or as the person | no | yes, needs a writer | yes, needs a writer |
-| A row made by an unsettled event (`dependencies`) | yes | `invalid` | not needed |
+| A row made by an unsettled event (`dependencies`) | yes | a press on a page outside a branch, excluding control refreshes | not needed |
 | Edits of collaborative text (`EDIT`) | yes | no | own code |
 | A handler whose result opens an instance (`opened_handlers`) | no | yes | no code for it |
-| A refresh of a control (`is_refresh`) | its pages | its pages | no |
+| A refresh of a control (`is_refresh`) | its pages | every mounted page | no |
 | An event formed under an earlier plan (`upgraded_plan`, which finds each argument by its name where both plans state names) | yes | yes | no |
 
 **Roles.** `page_role` asks for `writer` before it runs a handler that is not an
@@ -78,9 +78,9 @@ stored reference that cannot be read is marked unavailable. One in the argument
 of an event still refuses the event.
 
 **The front page.** `cf instantiate --root` stores a descriptor (`Installation`
-in `exec_core/install.rs`). A row that an event adds to a shared list belongs to
-the person who added it, shared state to the instance, a `PerUser` row to its
-person, and a state row has the ID from `state_id`. In every other instance,
+in `exec_core/install.rs`). A new shared row belongs to the instance,
+a `PerUser` row to its person, and a state row has the ID from `state_id`.
+In every other instance,
 rows belong to `application::owner(instance, person, scope)`, and a state row
 has the ID from `session_key`. Code in more than ten files asks `configured`.
 
@@ -110,8 +110,8 @@ enum RowOwner { Instance, Author }
 ## Changes
 
 Tests are in `runtime/core/server/tests/`. Sizes are estimates. Pages keep the
-present choice until 7, so each change leaves `main` working. 1 needs nothing, 2
-to 4b are in order, 5 needs 2, 6 needs 4a and 5, 7 needs all of 2 to 6, 7 to 9
+present choice until 7, so each change leaves `main` working. 1 needs nothing, 2,
+4a and 4b are in order, 5 needs 2, 6 needs 4a and 5, 7 needs all of 2 to 6, 7 to 9
 are in order, and 10 and 11 come later: 10 at the end, because no person notices
 it, and 11 after a trial. Open pull requests that come first: labs#10959 before
 2, labs#10985 before 4a, labs#11056 before 8.
@@ -183,12 +183,7 @@ Remove `AdmitsSender` from the handlers of `m1-tracker`, and from `hide` and
 
 **2. Compare the implementations.** (+500) A test-only setting forces the
 directory. `event_paths.rs` sends one case for each row of the first table
-through both, and compares rows, receipt and frames. 3 to 5 repair what fails.
-
-**3. Events that depend on earlier events.** (+250/-60) `invoke_application`
-accepts `dependencies` and finds their rows in the receipts of the same session.
-`is_refresh` works for every mounted page. Otherwise "Add" and "Rename" pressed
-quickly would fail after 7.
+through both, and compares rows, receipt and frames. 4 and 5 repair what fails.
 
 **4a. Calls, on the server.** (+650/-450) Replace the branch for a single
 `SendMember` in `prepare` by a loop over `Participant`s that share one amount of

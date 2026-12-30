@@ -1361,6 +1361,13 @@ impl SharedPage {
         report: &commonfabric_core_store::sequencer::BatchReport,
     ) {
         let Some(page) = slot else { return };
+        // A control refresh republishes the current head for one tab.
+        if report.changed.is_empty()
+            && page.generation == report.durable.generation
+            && page.batch == report.durable.batch
+        {
+            return;
+        }
         if page.generation != report.durable.generation
             || page.batch.checked_add(1) != Some(report.durable.batch)
             || report.changed.iter().any(|(key, _)| *key == page.key)

@@ -401,6 +401,21 @@ impl Drop for Engine {
 }
 
 impl Engine {
+    pub(super) fn mounted_controllers(
+        &self,
+        peer: &Peer,
+        instance: SpaceId,
+        hash: commonfabric_core_ir::plan::PlanHash,
+        plan: &ExecutablePlan,
+    ) -> commonfabric_core_ir::plan::PlanKeys<commonfabric_core_ir::plan::ViewId> {
+        let Some(client) = self.clients.get(&peer.id) else {
+            return Default::default();
+        };
+        self.core
+            .borrow()
+            .mounted_controllers(client.session.acting.id, instance, hash, plan)
+    }
+
     pub(super) fn mounted_controls(
         &self,
         peer: &Peer,
@@ -2301,7 +2316,7 @@ impl Engine {
         mut self,
         mut store: Store,
         mut state: Option<commonfabric_core_store::sequencer::SequencerState>,
-        report: commonfabric_core_store::sequencer::BatchReport,
+        report: Option<commonfabric_core_store::sequencer::BatchReport>,
         combine: std::collections::BTreeSet<SpaceId>,
         origin: DeliveryOrigin,
     ) -> HostResult<(
@@ -2332,6 +2347,12 @@ impl Engine {
             let paused = self.paused.as_mut().expect("paused engine");
             paused.sequencing().take_newer_epoch(current);
             let mut sequencer = Sequencer::resume(&mut store, paused.sequencing());
+            // A refresh changes only the tab's controls at the current head.
+            let report =
+                report.unwrap_or_else(|| commonfabric_core_store::sequencer::BatchReport {
+                    durable: sequencer.durable().clone(),
+                    ..Default::default()
+                });
             let mut run = || {
                 self.core.get_mut().row_committed(
                     crate::queue::SpaceResources {
