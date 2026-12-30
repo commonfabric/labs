@@ -77,7 +77,7 @@ following space has none in the publisher's.
   | Previous | The digest of the statement of the release before, or none for the first |
   | Base | The lowest release number from which this release upgrades in one event (FOLLOW-23) |
   | Publisher | The publisher's principal |
-  | Signature | By the signing key of the session that published, with that session's chain |
+  | Signature | By the publisher or its representative, with the signing key's chain |
 
   The chain holds `represents` links only
   ([IDENT-9](22-identity-and-delegation.md#representing-a-principal)), and
@@ -94,13 +94,17 @@ following space has none in the publisher's.
   installed, if a release cannot be published, or if the storage fails.
 - **FOLLOW-4.** The verb `publish` of the source's space instance takes a
   release statement and, the first time, the audience. It is admitted from
-  an owner of the source whose session's principal is the publisher and
-  whose chain has no `acts-for` link. It commits only where the statement
-  verifies (FOLLOW-8), its number and its previous digest continue the
-  publication, and its plans are the plans the source runs for the lineage
-  at that commit. Otherwise it is refused with class `guard` and records
-  nothing. What a publisher releases is therefore what the publisher's own
-  space runs, and it has passed that space's installation.
+  an owner of the source whose session's principal is the publisher.
+  Any session with that authority may deliver the publisher's signed
+  statement. At admission the source checks that each link of the signing
+  chain is live and that its scope covers the space, the owner role and
+  the verb. If the source cannot check revocation, it refuses the statement.
+  The statement commits only where it verifies (FOLLOW-8), its number and
+  its previous digest continue the publication, and its plans are the plans
+  the source runs for the lineage at that commit. Otherwise the source
+  refuses it with class `guard` and records nothing. What a publisher
+  releases is therefore what the publisher's own space runs, and it has
+  passed that space's installation.
 - **FOLLOW-5.** The source records, with each statement, the time of the
   batch that committed it. It keeps the _material_ of each release for as
   long as the publication exists: the plans, the lock, and the bundle
@@ -497,14 +501,11 @@ with that plan (FOLLOW-38).
   view and the material are read from a snapshot, as the follow's issuer
   (XSPACE-4). Nothing is copied but the material of a release that is
   staged.
-- **FOLLOW-40.** Where the source is on another server, the `releases`
-  view is a mirror under a lease
-  ([XSPACE-20](12-across-spaces-and-servers.md#mirrors-and-leases)), which
-  exists while a following space on the reading server is in memory
-  (XSPACE-26). A retraction reaches a follower as a revocation reaches a
-  mirror
-  ([Revocation](12-across-spaces-and-servers.md#revocation)), and an
-  upgrade under a follow takes no freshness fence.
+- **FOLLOW-40.** Where the source is on another server, the follower
+  reads the `releases` view over a mutually pinned connection. The source
+  authorizes each request. While a following space is in memory, the
+  follower refreshes the list and learns of retractions from the source's
+  answer. It needs no signed lease or freshness fence to stage a release.
 - **FOLLOW-41.** Material is read between servers by a _material request_
   that names the source space, the lineage, and a hash, and its response
   carries the bytes or the refusal of FOLLOW-7. Both have a byte encoding
@@ -643,7 +644,7 @@ pattern to the other.
 
   | Verb | Arguments | Admitted from | Effect |
   | --- | --- | --- | --- |
-  | `publish` | A release statement, and the audience the first time | An owner who is the publisher, with no `acts-for` link | FOLLOW-4 |
+  | `publish` | A release statement, and the audience the first time | An owner with the publisher’s signed statement, acting for that publisher | FOLLOW-4 |
   | `retract`, `deprecate`, `hand-over` | The statement | As `publish` | FOLLOW-6 |
   | `follow` | The source, the lineage, the publisher, the mode, the hold, and whether source is kept. With no lineage: the mode, the hold, and whether source is kept | An owner | FOLLOW-10, FOLLOW-55 |
   | `unfollow` | A lineage, or the standing follow | An owner | FOLLOW-11 |
@@ -677,7 +678,7 @@ claim that a follower is safe from a publisher it chose to follow.
 | A publisher maps the grants of a trusted pattern onto another pattern | Only the followed publisher's map takes effect with no owner, and that publisher could put the same code in a release (FOLLOW-57). What passes is the table of FOLLOW-58 | A delegated verb of one pattern can hold for a pattern the owner has not seen |
 | An operator wakes spaces to force a release | A wake is an occasion and installs only what the space's own follow admits (FOLLOW-54) | An operator decides when the cost of a wake is paid, as it decides when a server restarts |
 | An agent hands a space to a publisher | The agent's delegation has to hold the `owner` role and the verb `follow` in its scope (IDENT-14). The follow records the delegate (FOLLOW-9), shows in the `follows` view, and is withdrawn by any owner | By the owner's ruling an agent with that scope makes a space follow any publisher, whose releases are then installed whole. An agent with the `owner` role in scope can also `save` and `apply`, as LIFE-59 lets it. Tying the follow to what the person asked for is not specified |
-| A revoked device publishes | `publish` needs a session, which a revoked chain does not open (IDENT-20) | A release published before the revocation stands until the publisher retracts it |
+| A revoked device publishes | The source checks revocation on the signing chain and the delivering session (IDENT-20, FOLLOW-4) | A release published before the revocation stands until the publisher retracts it |
 
 ## Failure modes this design rules out
 
@@ -712,13 +713,16 @@ claim that a follower is safe from a publisher it chose to follow.
   previous digest, and the lineage (FOLLOW-3, FOLLOW-6, FOLLOW-8).
 - **T-FOLLOW-2. Publishing.** An owner publishes a lineage. A `save` alone
   publishes nothing. A `publish` is refused from an owner who is not the
-  publisher, from a session with an `acts-for` link, with a statement the
+  publisher, with a statement signed only by an agent, with one the
   server would have had to sign, with plans other than those the source
   runs, and with a number or a previous digest that does not continue.
-  Two `publish` events in one batch commit one. After an upgrade of the
-  source, the material of each earlier release is still read, and `forget`
-  is refused. After a hand-over, a statement signed for the first
-  publisher is refused (FOLLOW-1, FOLLOW-2, FOLLOW-4, FOLLOW-5, FOLLOW-6).
+  An agent with the verb and owner role in scope delivers a valid
+  statement from the publisher. The same agent cannot publish a statement
+  signed by a revoked device. Two `publish` events in one batch commit one.
+  After an upgrade of the source, the material of each earlier release is
+  still read, and `forget` is refused. After a hand-over, a statement
+  signed for the first publisher is refused (FOLLOW-1, FOLLOW-2, FOLLOW-4,
+  FOLLOW-5, FOLLOW-6).
 - **T-FOLLOW-3. Who reads a publication.** With the audience `members`, a
   reader of the source reads `releases` and material, and a principal with
   no role gets a refusal equal in bytes, counts, and fuel to the refusal
@@ -833,10 +837,10 @@ claim that a follower is safe from a publisher it chose to follow.
 - **T-FOLLOW-11. Two servers.** Two processes with a socket between them
   and a stated delay. A release published on the first is staged on the
   second within the delay plus a stated bound while a following space is
-  in memory, and at the next wake otherwise. The mirror of `releases` is
-  released when the last following space parks. A material response whose
-  bytes do not hash to the request is discarded. A retraction reaches the
-  follower within the lease. Every message between the servers is
+  in memory, and at the next wake otherwise. Refreshes stop when the last
+  following space parks. A material response whose
+  bytes do not hash to the request is discarded. The next successful refresh
+  reports a retraction. Every message between the servers is
   captured: none names a following space or an instance, and for
   `everyone` none names a principal. For `members`, a request without the
   issuer's proof, and one whose proof lapsed, are refused (FOLLOW-39 to

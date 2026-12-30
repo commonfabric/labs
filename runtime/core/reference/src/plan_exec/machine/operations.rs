@@ -781,6 +781,14 @@ impl Machine<'_, '_, '_> {
                 )?;
                 return Ok(None);
             }
+            Space { action, subject } => {
+                let subject = subject.map(|id| self.frozen_arg(frame, id)).transpose()?;
+                if let Some(value) = &subject {
+                    self.inspect(value, true)?;
+                }
+                self.stage(frame, Destination::Space, Change::Space(*action, subject))?;
+                return Ok(None);
+            }
             SendMember {
                 member,
                 interface,

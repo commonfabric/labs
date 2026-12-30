@@ -256,7 +256,7 @@ impl ReadNotes {
     // Keep the first cut and retry through the edge the consumer watches.
     fn record_observation(
         &self,
-        directory: &Weak<crate::directory::Shared>,
+        directory: &super::Reach,
         provider: Space,
         observation: Observation,
     ) -> Option<()> {
@@ -356,12 +356,7 @@ impl ReadNotes {
 
     // A retry takes a local source at its latest cut. An image keeps its
     // cut until a newer one arrives, which also refreshes the view.
-    fn disagree(
-        &self,
-        directory: &Weak<crate::directory::Shared>,
-        provider: Space,
-        cuts: [&SourceCut; 2],
-    ) {
+    fn disagree(&self, directory: &super::Reach, provider: Space, cuts: [&SourceCut; 2]) {
         let mut remote = self.remote.borrow_mut();
         if remote.display
             && let Some(directory) = directory.upgrade()
@@ -378,7 +373,7 @@ impl ReadNotes {
     /// Records the image's own cut and every cut it was computed from.
     fn record_image(
         &self,
-        directory: &Weak<crate::directory::Shared>,
+        directory: &super::Reach,
         space: Space,
         image: &Arc<ExportImage>,
     ) -> Option<()> {
@@ -3191,8 +3186,11 @@ impl Live {
         &self,
         external: Option<commonfabric_core_store::instances::ExternalInstance>,
     ) -> UnavailableReason {
-        let (Some(target), Some(directory)) = (external, self.application.directory.upgrade())
-        else {
+        // An instance of this space needs nothing of the directory.
+        let Some(target) = external else {
+            return UnavailableReason::Refused;
+        };
+        let Some(directory) = self.application.directory.upgrade() else {
             return UnavailableReason::Refused;
         };
         let busy = self.notes.busy_sources.borrow();
@@ -4024,8 +4022,15 @@ use commonfabric_core_store::{
 
 type PersonalColumn = (LineageId, SiteId, Id, Labeled);
 
+pub(super) struct PartText {
+    pub field: commonfabric_core_store::sequencer::text::Field,
+    pub plan: Arc<crate::plans::verified::PlanAsset>,
+    pub row: binding::Row,
+}
+
 #[derive(Default)]
 pub(super) struct Effects {
+    pub space_changes: Vec<(PlanHash, commonfabric_core_store::space::HandlerChange)>,
     /// Who signed for the person, if no session takes part in the commit.
     pub writer: Option<commonfabric_core_store::space::Provenance>,
     /// Who created `child` for the person, if no session takes part.
@@ -4037,12 +4042,12 @@ pub(super) struct Effects {
     pub issue_failure: Option<commonfabric_core_store::schema::outcome::ReasonClass>,
     pub external: BTreeMap<Id, commonfabric_core_store::instances::ExternalInstance>,
     pub basis: Vec<commonfabric_core_store::log::RemoteBasisEntry>,
-    pub membership: Vec<super::super::federation::Fence>,
     pub removed_owners: Vec<Id>,
     pub staged_labels: Vec<commonfabric_core_kernel::FactoredLabel>,
     pub session_columns: SessionColumns,
     pub child: Option<Child>,
     pub edits: Vec<commonfabric_core_exec::runtime::collaborative::durable::Write>,
+    pub part_text: Vec<PartText>,
     /// Full operation and value labels for the comparison of independent loads.
     pub edit_labels: Vec<commonfabric_core_kernel::FactoredLabel>,
     pub patterns: Vec<(LineageId, pattern::Configuration)>,
@@ -4070,6 +4075,8 @@ pub(super) struct Effects {
     pub left: BTreeMap<RowKey, super::Place>,
     /// The instance that owns a list pays for its personal fields.
     flags: BTreeMap<[u8; 32], Vec<PersonalColumn>>,
+    pub shared_state: Vec<PersonalColumn>,
+    pub parts: Vec<(Id, SiteId, LineageId, [u8; 32], LineageId)>,
 }
 
 /// A checked creation staged for the parent invocation's transaction.
@@ -4135,15 +4142,24 @@ impl Effects {
         fn lenders(effects: &Effects) -> impl Iterator<Item = ([u8; 32], PlanHash)> {
             effects.lenders.iter().map(|(id, plan)| (*id, plan.hash))
         }
-        self.left == other.left
+        self.space_changes == other.space_changes
+            && self.left == other.left
             && self.removed_owners == other.removed_owners
             && self.staged_labels == other.staged_labels
             && self.session_columns == other.session_columns
             && self.child == other.child
             && self.edits == other.edits
+            && self.part_text.len() == other.part_text.len()
+            && self.part_text.iter().zip(&other.part_text).all(|(a, b)| {
+                a.field == b.field
+                    && a.row == b.row
+                    && a.plan.verified().hash() == b.plan.verified().hash()
+            })
             && self.edit_labels == other.edit_labels
             && self.patterns == other.patterns
             && self.flags == other.flags
+            && self.parts == other.parts
+            && self.shared_state == other.shared_state
             && self.call == other.call
             && destination(self) == destination(other)
             && lenders(self).eq(lenders(other))
@@ -4176,6 +4192,7 @@ impl Effects {
         self.flags
             .values()
             .flatten()
+            .chain(&self.shared_state)
             .map(|(.., value)| &value.value)
             .chain(arguments)
     }
@@ -4187,8 +4204,12 @@ impl Effects {
         actor: PrincipalId,
         delegate: Option<PrincipalId>,
     ) -> binding::Result<()> {
-        if self.external.is_empty()
+        if self.space_changes.is_empty()
+            && self.external.is_empty()
             && self.flags.is_empty()
+            && self.shared_state.is_empty()
+            && self.part_text.is_empty()
+            && self.parts.is_empty()
             && self.removed_owners.is_empty()
             && self.child.is_none()
             && self.patterns.is_empty()
@@ -4198,6 +4219,7 @@ impl Effects {
         let Some(batch) = writer.applied_batch(ingress, actor)? else {
             return Ok(());
         };
+        writer.apply_membership(actor, batch, &self.space_changes)?;
         for &target in self.external.values() {
             writer.bind_external_instance(target)?;
         }
@@ -4206,6 +4228,20 @@ impl Effects {
         }
         for (lineage, pattern) in &self.patterns {
             pattern.save(writer, *lineage)?;
+        }
+        for part in &self.part_text {
+            writer.own_text(Id::from_bytes(part.row.owner), part.field)?;
+        }
+        for &(owner, site, page, instance, child) in &self.parts {
+            writer.record_part(owner, site, page, instance, child)?;
+        }
+        for (lineage, site, owner, value) in &self.shared_state {
+            let key = StateKey {
+                lineage: *lineage,
+                site: *site,
+                partition: &[0],
+            };
+            writer.handle_state(key, *owner, value, |_, _| Ok(value.clone()))?;
         }
         for (lineage, site, owner, value) in self.flags.values().flatten() {
             let key = StateKey {
@@ -4522,6 +4558,10 @@ impl Effects {
     /// Writes that spend the person's allowance in this instance.
     pub(super) fn personal_columns(&self, instance: [u8; 32]) -> &[PersonalColumn] {
         self.flags.get(&instance).map_or(&[], Vec::as_slice)
+    }
+
+    pub(super) fn personal_state(&mut self, instance: [u8; 32], value: PersonalColumn) {
+        self.flags.entry(instance).or_default().push(value);
     }
 
     pub(super) fn flag(

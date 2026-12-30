@@ -14,7 +14,7 @@ pub struct Faults {
     /// The process kills itself once its store has recorded this many
     /// events.
     halt_after_events: Option<u64>,
-    /// Evidence of any surface is accepted (RUN-26).
+    /// Evidence without a capture is accepted (RUN-26).
     evidence_from_anyone: bool,
     /// Each event is sent to a follow twice (RUN-8).
     pub(crate) event_sent_twice: bool,
@@ -67,7 +67,7 @@ impl Faults {
         store: &mut StoreOptions,
         options: &mut Options,
     ) {
-        surfaces.accepts_any = self.evidence_from_anyone;
+        surfaces.invents_capture = self.evidence_from_anyone;
         options.defect = self.defect;
         store.faults.halt_after_events = self.halt_after_events;
         store.faults.halt_ends_process = true;

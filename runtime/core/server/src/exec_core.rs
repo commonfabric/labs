@@ -1,5 +1,6 @@
 //! Installs verified instances and sequences their authenticated events.
 
+pub(crate) mod answers;
 pub(crate) mod collaborative;
 pub(crate) mod columns;
 pub mod composition;
@@ -41,6 +42,7 @@ pub(crate) mod embedded;
 mod links;
 pub(crate) mod lookups;
 pub(crate) mod mounts;
+pub(crate) mod part_state;
 pub(crate) trait DirectoryLinks: Send + Sync {
     /// The public identifier of the connection that owns these subscriptions.
     fn session_id(&self) -> [u8; 32];
@@ -122,6 +124,7 @@ pub(crate) use text::tests::{assert_matches_scan, search_plan};
 mod world;
 use commonfabric_core_exec::client::views;
 pub use world::Worlds;
+pub(crate) use world::loaders;
 
 use crate::{
     HostResult,
@@ -240,12 +243,22 @@ struct Peer {
 }
 
 impl Peer {
-    /// Returns `result` with the next frame of a subscription that shows
-    /// `instance`. The core finds the event by its identifier, so any of them
-    /// serves. A nested instance can be known only by its plan.
-    fn give_back(&mut self, instance: [u8; 32], result: client::SessionResult) {
+    /// Returns the answer through the view that sent the event. The views of
+    /// one session can run in separate workers. Without a stated control, a
+    /// nested instance can be known only by its plan.
+    ///
+    /// Gives false if no matching subscription shows the instance.
+    fn give_back(&mut self, kept: answers::Kept) -> bool {
+        let answers::Kept {
+            instance,
+            result,
+            subscription,
+        } = kept;
         let member = Id::from_bytes(instance);
         let shown = self.demand.iter().filter_map(|(&sub, d)| {
+            if subscription.is_some_and(|id| id != sub) {
+                return None;
+            }
             let certainty = if d.subscription.instance == instance {
                 0
             } else if d.applied.contains_key(&member) {
@@ -257,9 +270,11 @@ impl Peer {
             };
             Some((certainty, sub))
         });
-        if let Some((_, sub)) = shown.min() {
+        let shown = shown.min();
+        if let Some((_, sub)) = shown {
             self.returned.entry(sub).or_default().push(result);
         }
+        shown.is_some()
     }
 }
 
@@ -307,6 +322,7 @@ pub struct BrowserBindings {
     sites: text::Sites,
     columns: columns::Pending,
     sessions: Arc<columns::Sessions>,
+    answers: Arc<answers::Answers>,
     // Authenticated verb batches supply their own receipts. A session
     // field can change even when the report has no durable row edits.
     session_change: Option<(SessionId, Option<[u8; 32]>)>,
@@ -570,6 +586,7 @@ impl BrowserBindings {
             sites: Default::default(),
             columns: Default::default(),
             sessions: Default::default(),
+            answers: Default::default(),
             session_change: None,
             unread: Default::default(),
             session_edits: Default::default(),
@@ -1422,19 +1439,79 @@ impl BrowserBindings {
             {
                 return decline(ReasonClass::NotFound);
             }
-            if policy
-                .inputs
-                .get(&input)
-                .is_some_and(|f| self.installations[&policy.instance].external(f.relation, f.field))
+            let mut result = EventOverlay::new(EventOutcome::Accepted(vec![]));
+            let identity = self.identity.as_ref().ok_or("Missing mint")?;
+            let (bindings, authority) = Default::default();
+            let mut part;
+            let child;
+            let mut owned = None;
+            let disclose;
+            let (verified, world, session) = if submission
+                .editor
+                .at
+                .as_ref()
+                .is_some_and(|at| !at.path.is_empty())
             {
-                return decline(ReasonClass::Unsupported(Unsupported::Linked));
-            }
-            if !world.may_receive_presence(dictionary, &actor_display, input) {
-                return decline(ReasonClass::Policy);
-            }
+                let page =
+                    Evaluator::new(&verified, world, &session, identity, &bindings, &authority);
+                let Some(found) = self.part_editor(
+                    actor,
+                    &submission.editor,
+                    input,
+                    &page,
+                    &viewer,
+                    dictionary,
+                    labels,
+                    snapshot,
+                ) else {
+                    return decline(ReasonClass::NotFound);
+                };
+                part = found;
+                if !part
+                    .world
+                    .may_receive_presence(dictionary, &actor_display, input)
+                {
+                    return decline(ReasonClass::Policy);
+                }
+                disclose = part.world.may_receive_presence(dictionary, &viewer, input);
+                owned = Some(part.seed_editor(
+                    overlay,
+                    &mut result,
+                    &projection.history,
+                    labels,
+                    dictionary,
+                    input,
+                    actor.principal,
+                )?);
+                child = part.plan.verified();
+                (&child, &part.world, &part.session)
+            } else {
+                if policy.inputs.get(&input).is_some_and(|f| {
+                    self.installations[&policy.instance].external(f.relation, f.field)
+                }) {
+                    return decline(ReasonClass::Unsupported(Unsupported::Linked));
+                }
+                if !world.may_receive_presence(dictionary, &actor_display, input) {
+                    return decline(ReasonClass::Policy);
+                }
+                disclose = world.may_receive_presence(dictionary, &viewer, input);
+                dispatch::Edits::seed_text(
+                    &dispatch::Transaction {
+                        host: self,
+                        request,
+                        labels,
+                        overlay,
+                        allocations: &Default::default(),
+                    },
+                    plan,
+                    projection,
+                    input,
+                    &mut result,
+                )?;
+                (&verified, &projection.world, &session)
+            };
             // An edit can run without telling its sender the version of
             // the text or whether the supplied base was current.
-            let disclose = world.may_receive_presence(dictionary, &viewer, input);
             let declined = |reason| {
                 if disclose {
                     decline(reason)
@@ -1442,37 +1519,16 @@ impl BrowserBindings {
                     finish(Disposition::Undisclosed)
                 }
             };
-            let mut result = EventOverlay::new(EventOutcome::Accepted(vec![]));
-            dispatch::Edits::seed_text(
-                &dispatch::Transaction {
-                    host: self,
-                    request,
-                    labels,
-                    overlay,
-                    allocations: &Default::default(),
-                },
-                plan,
-                projection,
-                input,
-                &mut result,
-            )?;
             let dictionary = &mut projection.dictionary;
-            let world = &projection.world;
             let version = match dispatch::edit_text(
-                &Evaluator::new(
-                    &verified,
-                    world,
-                    &session,
-                    self.identity.as_ref().ok_or("Missing mint")?,
-                    &Default::default(),
-                    &Default::default(),
-                ),
+                &Evaluator::new(verified, world, session, identity, &bindings, &authority),
                 dictionary,
                 labels,
                 overlay,
                 &mut result,
                 dispatch::Edit {
                     input,
+                    part: owned.is_some(),
                     base: submission.base,
                     changes: submission.changes,
                     history: &projection.history,
@@ -1487,6 +1543,13 @@ impl BrowserBindings {
                 Err(_) => return declined(ReasonClass::Policy),
             };
             let partition = result.upserts.last().ok_or("Missing text row")?.1.partition;
+            if let Some(mut edit) = owned {
+                let (_, row) = result.upserts.pop().ok_or("Missing edited text")?;
+                edit.write.value.value = row.fields[&edit.field.field].clone();
+                edit.write.value.label = row.field_labels[&edit.field.field];
+                result.upserts.pop().ok_or("Missing initial text")?;
+                result.part_text.push(edit);
+            }
             let disposition = Disposition::Committed {
                 positions: call::Positions {
                     space: head.space_position + u64::from(partition == 0),
@@ -1505,6 +1568,9 @@ impl BrowserBindings {
                 applied: true,
                 receipt: Box::new(receipt(request, head.generation, disposition)),
             };
+            if let Some(scan) = request.scan.as_deref() {
+                result.rule_firings.push(scan.clone());
+            }
             return Ok(result);
         }
         let mut home_inputs = homes.bind(
@@ -3022,6 +3088,8 @@ impl Bindings for BrowserBindings {
 
     fn source_changed(&mut self, read: CoreRead, id: SessionId) -> HostResult<BatchDelivery> {
         let mut delivery = BatchDelivery::default();
+        let returns = |peer: &Peer| !peer.returned.is_empty();
+        let returns = self.peers.get(&id).is_some_and(returns);
         if let Some(peer) = self.peers.get_mut(&id) {
             for demand in peer.demand.values_mut() {
                 demand.links = Default::default();
@@ -3032,7 +3100,7 @@ impl Bindings for BrowserBindings {
             }
         }
         let delivery_time = policy_time(read.sequencer)?;
-        if !self.peers.get(&id).is_some_and(|peer| {
+        let depends = self.peers.get(&id).is_some_and(|peer| {
             peer.demand.values().any(|d| {
                 self.assets.root(d.subscription.plan).is_some_and(|asset| {
                     let plan = asset.installed.verified();
@@ -3051,7 +3119,8 @@ impl Bindings for BrowserBindings {
                     || !d.missing_requests.is_empty()
                     || d.expiry.passed(delivery_time.div_euclid(1000))
             })
-        }) {
+        });
+        if !returns && !depends {
             return Ok(delivery);
         }
         match self.refresh(
@@ -3609,7 +3678,7 @@ impl Bindings for BrowserBindings {
                 let plan = verified.executable();
                 return Err(missing_role(person, required, plan, message.handler));
             }
-            let plan_hash = message.plan.ok_or(ReasonClass::Invalid)?;
+            let mut plan_hash = message.plan.ok_or(ReasonClass::Invalid)?;
             let supplier = supplied
                 .read()
                 .map_err(|_| ReasonClass::Unavailable)?
@@ -3638,9 +3707,17 @@ impl Bindings for BrowserBindings {
                     || message.owning_row.is_some()
                     || !message.dependencies.is_empty()
                     || !message.session_values.is_empty()
-                    || Submission::decode(&message.arguments).is_none()
                 {
                     return Err(ReasonClass::Invalid);
+                }
+                let edit = Submission::decode(&message.arguments).ok_or(ReasonClass::Invalid)?;
+                if let Some(at) = edit.editor.at.filter(|at| !at.path.is_empty()) {
+                    if at.plan != plan_hash || at.instance != message.instance.as_slice() {
+                        return Err(ReasonClass::Invalid);
+                    }
+                    // The log replays the containing page. The submission
+                    // retains the child hash to check at the end of its path.
+                    plan_hash = hash.0;
                 }
             } else if plan_hash == hash.0 {
                 verified
@@ -3932,9 +4009,17 @@ impl BrowserBindings {
             if matches!(stored.disposition, Disposition::Committed { .. })
                 && let Some(result) = session_results.remove(&ingress)
                 && always_shown(resources.sequencer.store(), &request.message)?
-                && let Some(peer) = self.peers.get_mut(&request.session.id)
             {
-                peer.give_back(request.target.instance, result);
+                let kept = answers::Kept::new(&request.message, request.target.instance, result);
+                if let Some(session) = self.roots.sessions.get(&request.session.id)
+                    && let Some(asked) =
+                        answers::Asked::by(session, request.session.principal, &request.message)
+                {
+                    self.answers.keep(asked, kept.clone());
+                }
+                if let Some(peer) = self.peers.get_mut(&request.session.id) {
+                    peer.give_back(kept);
+                }
             }
             if !matches!(stored.disposition, Disposition::PlanChanged)
                 && let Some(peer) = self.peers.get_mut(&request.session.id)
@@ -3998,9 +4083,23 @@ impl BrowserBindings {
         }
         let delivery_time = policy_time(resources.sequencer)?;
         let mut jobs = Vec::new();
-        for id in self.peers.keys().copied() {
+        for (&id, peer) in &mut self.peers {
+            let mut part_changed = false;
+            for &(instance, scope) in &report.parts {
+                if scope == 0 || scope == partition(peer.actor.principal) {
+                    for demand in peer.demand.values_mut() {
+                        if demand.subscription.instance == instance
+                            || demand.applied.contains_key(&Id::from_bytes(instance))
+                        {
+                            demand.cache.park();
+                            part_changed = true;
+                        }
+                    }
+                }
+            }
             // A local wish can lose its supplier without a row write.
             if !exports_changed
+                && !part_changed
                 && report.changed.is_empty()
                 && changed_session != Some(id)
                 && !replies.contains_key(&id)
@@ -4391,6 +4490,27 @@ impl ExecSpaceCore {
         self.bindings.mounted(id, instance, hash)
     }
 
+    pub(crate) fn mounted_controllers(
+        &self,
+        id: SessionId,
+        instance: [u8; 32],
+        hash: PlanHash,
+        plan: &ExecutablePlan,
+    ) -> commonfabric_core_ir::plan::PlanKeys<ViewId> {
+        self.bindings
+            .peers
+            .get(&id)
+            .into_iter()
+            .flat_map(|peer| peer.demand.values())
+            .filter(|d| {
+                d.subscription.instance == instance
+                    && d.subscription.plan == hash
+                    && d.withdrawn.is_none()
+            })
+            .flat_map(|d| views::controllers(plan, d.subscription.view, d.remote.iter().copied()))
+            .collect()
+    }
+
     /// A review binds the root template and its session controls to the
     /// subscription that actually delivered it on this connection.
     pub(crate) fn mounted_controls(
@@ -4486,13 +4606,13 @@ impl ExecSpaceCore {
         batch: u64,
         edits: Option<&crate::directory::application::Controls>,
         call: Option<u64>,
-        returned: Option<client::SessionResult>,
+        returned: Option<answers::Kept>,
         columns_changed: bool,
     ) {
         self.bindings.session_change = Some((id, columns_changed.then_some(instance)));
         if let Some(peer) = self.bindings.peers.get_mut(&id) {
-            if let Some(result) = returned {
-                peer.give_back(instance, result);
+            if let Some(kept) = returned {
+                peer.give_back(kept);
             }
             for demand in peer.demand.values_mut() {
                 if let Some(edits) = edits
@@ -4684,6 +4804,17 @@ impl ExecSpaceCore {
 
     pub(crate) fn bind_columns(&mut self, sessions: Arc<columns::Sessions>) {
         self.bindings.sessions = sessions;
+    }
+
+    pub(crate) fn bind_answers(&mut self, answers: Arc<answers::Answers>) {
+        self.bindings.answers = answers;
+    }
+
+    /// Returns what an earlier event left in its tab with the next frame of the
+    /// session. Gives false if the session does not show the instance.
+    pub(crate) fn return_again(&mut self, id: SessionId, kept: answers::Kept) -> bool {
+        let peer = self.bindings.peers.get_mut(&id);
+        peer.is_some_and(|peer| peer.give_back(kept))
     }
 
     pub(crate) fn directory_links(&mut self) -> &mut BTreeMap<SessionId, Arc<dyn DirectoryLinks>> {
@@ -5595,6 +5726,11 @@ impl Receipts {
         always_shown(store, event)
     }
 
+    /// The calling space has already checked the target of the recorded call.
+    pub(crate) fn call_always_shown(&self, store: &Store, instance: [u8; 32]) -> HostResult<bool> {
+        instance_always_shown(store, Id::from_bytes(instance))
+    }
+
     pub(crate) fn deliver_in(
         &self,
         store: &Store,
@@ -5829,7 +5965,11 @@ pub(crate) fn told(
 /// delivered (CALL-16).
 fn always_shown(store: &Store, event: &EventMessage) -> HostResult<bool> {
     let instance = Id::from_bytes(event.instance.as_slice().try_into()?);
-    Ok(event.outcome_target().is_some() && store.read(|s| s.instance_label(instance))?.is_none())
+    Ok(event.outcome_target().is_some() && instance_always_shown(store, instance)?)
+}
+
+fn instance_always_shown(store: &Store, instance: Id) -> HostResult<bool> {
+    Ok(store.read(|s| s.instance_label(instance))?.is_none())
 }
 
 /// Applies the current instance and row ceilings to the observations that

@@ -3,6 +3,7 @@
 //! membership labels and per-user columns.
 
 use super::{compose::ProjectionFor, *};
+use crate::exec_core::part_state;
 use crate::{
     exec_core::{Handles, composition::Frame, mounts, wished_handles},
     http::{PlanAssets, root_view},
@@ -13,12 +14,15 @@ use commonfabric_core_exec::{
     client::{BrowserSubscription, projected, views},
     eval::Evaluator,
 };
+use commonfabric_core_kernel::FactoredLabel;
 use commonfabric_core_kernel::{Clearance, Label};
+use commonfabric_core_store::events::PrincipalId;
 use std::collections::BTreeSet;
 
 #[derive(Default)]
 pub(super) struct Windows {
     branch: Option<u64>,
+    classes: Option<LabelStore>,
     /// The stored pattern references of each instance on the page.
     origins: BTreeMap<[u8; 32], pattern::Origins>,
     patterns: pattern::Patterns,
@@ -157,6 +161,81 @@ impl DirectoryWindows<'_> {
 }
 
 impl mounts::Source for DirectoryWindows<'_> {
+    fn restore_part_text(
+        &mut self,
+        world: &mut commonfabric_core_exec::World,
+        plan: &ExecutablePlan,
+        field: commonfabric_core_store::sequencer::text::Field,
+        labels: &mut commonfabric_core_kernel::LabelDictionary,
+    ) -> Option<()> {
+        let store = self.live.core.store();
+        let classes = &mut self.windows.classes;
+        store
+            .read_accounted(|snapshot| {
+                if classes.is_none() {
+                    *classes = Some(LabelStore::load(snapshot).map_err(|_| {
+                        commonfabric_core_store::binding::Error::Format("Missing text labels")
+                    })?);
+                }
+                // A view needs the version and current offsets. A handler
+                // that names an older version loads its edits on demand.
+                crate::exec_core::collaborative::restore_field(
+                    world,
+                    plan,
+                    classes.as_ref().unwrap(),
+                    snapshot,
+                    field,
+                    labels,
+                    &mut None,
+                    false,
+                )
+            })
+            .ok()
+    }
+
+    fn reader(&self) -> Option<PrincipalId> {
+        Some(self.peer.session.principal)
+    }
+
+    fn field(
+        &mut self,
+        at: &part_state::Address,
+        scope: Scope,
+        field: &FieldUse,
+    ) -> Option<Option<(commonfabric_core_store::schema::Value, FactoredLabel)>> {
+        let store = self.live.core.store();
+        let value = if scope == Scope::PerSession {
+            let key = at.tab(self.live.core.space_id(), field);
+            self.peer
+                .columns
+                .lock()
+                .expect("session columns")
+                .get(&key)
+                .cloned()
+        } else {
+            store
+                .read_accounted(|s| at.read(s, self.peer.session.principal, scope, field))
+                .ok()?
+        };
+        let Some(value) = value else {
+            return Some(None);
+        };
+        if self.windows.classes.is_none() {
+            self.windows.classes = Some(
+                store
+                    .read_accounted(|s| Ok(LabelStore::load(s)))
+                    .ok()?
+                    .ok()?,
+            );
+        }
+        let classes = self.windows.classes.as_ref()?;
+        classes.label(value.label)?;
+        Some(Some((
+            value.value,
+            classes.class_shape(value.label)?.clone(),
+        )))
+    }
+
     fn opens_parts(&self) -> bool {
         self.peer.verified.parts
     }
@@ -169,7 +248,13 @@ impl mounts::Source for DirectoryWindows<'_> {
         let installed = self
             .live
             .instance_plan(self.peer, id, self.windows.branch)?;
-        let bytes = installed.lock.as_deref()?;
+        let Some(bytes) = installed.lock.as_deref() else {
+            return crate::exec_core::install::installed_lock(
+                self.live.core.store(),
+                installed.hash,
+            )
+            .ok()?;
+        };
         commonfabric_core_compiler::PlanLock::parse(std::str::from_utf8(bytes).ok()?).ok()
     }
 
@@ -632,8 +717,8 @@ impl Live {
             projection,
             |eval, request, display, image, labels, positions| {
                 action_for(
-                    peer, handler, action, instance, eval, request, display, image, labels,
-                    positions,
+                    &self.core, peer, handler, action, instance, eval, request, display, image,
+                    labels, positions,
                 )
             },
         )?;
@@ -764,6 +849,8 @@ impl Live {
 
 /// The view and execution inputs of the handler at an application site.
 pub(super) struct Application {
+    pub parent: (Arc<PlanAsset>, bool),
+    pub state: part_state::Rows,
     pub page: PlanHash,
     pub plan: Arc<PlanAsset>,
     pub projection: Projection,
@@ -881,6 +968,7 @@ impl Live {
                             return None;
                         }
                         Some(action_for(
+                            &self.core,
                             peer,
                             handler,
                             &action,
@@ -928,8 +1016,11 @@ impl Live {
         projection.home_inputs = part.inputs;
         projection.external_fields.clear();
         projection.borrowed.clear();
+        let parent = (page.plan, projection.configured);
         projection.configured = false;
         Some(Application {
+            parent,
+            state: part.state,
             page: page.hash,
             plan: part.plan,
             projection,
@@ -955,6 +1046,7 @@ fn template_id(
 
 #[allow(clippy::too_many_arguments)]
 fn action_for(
+    core: &SpaceInstance,
     peer: &Peer,
     handler: HandlerId,
     action: &commonfabric_core_abi::space::TemplateReview,
@@ -1063,6 +1155,15 @@ fn action_for(
             EventArgument::Column { field: column } => {
                 captures.insert(field.0, row.as_ref()?.field(*column).ok()?.clone());
             }
+            EventArgument::Compute { function } => {
+                let value = commonfabric_core_exec::space_instance::captured_principal(
+                    plan,
+                    *function,
+                    row.as_ref()?,
+                    labels,
+                )?;
+                captures.insert(field.0, value);
+            }
             EventArgument::Constant { value } => {
                 captures.insert(field.0, eval.constant(*value, labels).ok()?);
             }
@@ -1074,8 +1175,12 @@ fn action_for(
         words: template.reviewed_words(action.action_node, &plan.constants, &|hole| {
             disclosed.get(&hole.0.to_string()).cloned()
         }),
-        // Text disclosures cannot stand in for a typed access control.
-        acts: vec![],
+        acts: commonfabric_core_exec::space_instance::access_acts(
+            core.space_id(),
+            || core.queue_roles().count(),
+            template,
+            &disclosed,
+        )?,
         disclosed,
         bindings,
         inputs,

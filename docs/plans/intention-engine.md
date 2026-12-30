@@ -215,10 +215,9 @@ one before you start.
    harness names the profile, and the pattern gets the reason with item 4.
    _Done when_ one harness serves two requests of one person with two profiles,
    and a wrong name reaches the pattern as an error.
-4. [ ] **The class of a failure.** The worker records the reason as text.
-   Give the pattern a class as well, so it can distinguish a model request
-   limit from a service outage. The engine tries again
-   after an outage, and asks Ana after a limit.
+4. [x] **The class of a failure.** A pattern reads the reason in `error` and
+   the class in `stopClass`. The engine can try again after a model service
+   failure (`gateway`) and ask Ana after a request limit (`limit`).
    _Done when_ a pattern shows the class for a run that reached a limit, a run
    whose model service failed, and a canceled one.
 5. [x] **Child runs beside each other.** To prepare a trip, one child reads mail,

@@ -1132,6 +1132,27 @@ pub(super) fn transfer_engine_intent(
     Ok(cut)
 }
 
+/// The limits of a scan caused by a change in another instance.
+#[derive(Clone, Serialize, Deserialize)]
+pub(super) struct Follow {
+    /// A read or a change in another space can start a chain without a
+    /// press in the local batch.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub presses: Vec<String>,
+    /// An immediate scan has no timer to restore.
+    pub immediate: bool,
+    /// A forwarded event changed the instance itself.
+    pub changed: bool,
+    /// A superseded cause can send only the creator's events.
+    pub personal: bool,
+    /// The depth of the next event, also when a retry keeps only some rules.
+    pub depth: u32,
+    /// Other changes that happened while this scan waited. Only a call
+    /// that reads such a change follows it in the chain (VIEW-70).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub inputs: BTreeMap<[u8; 32], u32>,
+}
+
 // The internal event retains the original batch and plan. Its ingress
 // identifies the exact candidates still eligible on a later projection.
 #[derive(Serialize, Deserialize)]
@@ -1161,6 +1182,10 @@ pub(super) struct DeferredScan {
     /// of them goes on.
     #[serde(default)]
     pub unfinished: Unfinished,
+    /// The change that queued this scan. Positional records must keep
+    /// the writer, deadline and targets first.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub follow: Option<Follow>,
 }
 
 /// For each rule, the last common row and the last other row that had a turn.
@@ -2415,6 +2440,7 @@ mod tests {
         let scan: DeferredScan = rmp_serde::from_slice(&bytes)?;
         assert_eq!((scan.deadline, scan.targets), (3, targets));
         assert!(scan.failed.is_empty());
+        assert!(scan.follow.is_none());
         Ok(())
     }
 
@@ -2672,6 +2698,35 @@ fn legacy_history_covers_the_authority_checkpoint() -> HostResult<()> {
         params![record.position, rmp_serde::to_vec(&record)?],
     )?;
     assert!(covers(&log, &state)?);
+    Ok(())
+}
+
+#[test]
+fn a_membership_change_without_a_pattern_covers_its_checkpoint() -> HostResult<()> {
+    let dir = tempfile::tempdir()?;
+    let log = entries(&dir.path().join("log"))?;
+    // Positional history has eight fields for a change with no sending plan.
+    let mut change = (
+        1u64,
+        [0u8; 16],
+        None::<u8>,
+        "Everyone",
+        None::<u8>,
+        Some("Reader"),
+        "Projection",
+        None::<u8>,
+    );
+    let bytes = rmp_serde::to_vec(&([0u8; 32], 1u64, Some(change), None::<u8>))?;
+    let state = Restore {
+        authority: vec![rmp_serde::from_slice(&bytes)?],
+        ..Default::default()
+    };
+    log.execute("INSERT INTO history VALUES(1,?)", [bytes])?;
+    assert!(covers(&log, &state)?);
+    change.5 = Some("Writer");
+    let wrong = rmp_serde::to_vec(&([0u8; 32], 1u64, Some(change), None::<u8>))?;
+    log.execute("UPDATE history SET record=?", [wrong])?;
+    assert!(!covers(&log, &state)?);
     Ok(())
 }
 

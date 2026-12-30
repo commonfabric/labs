@@ -432,6 +432,9 @@ pub fn rebuild_render(
     let mut boundary = None;
     let rows = rewind(snapshot, head, batch, relations, None, |record| {
         for plane in &record.plane_records {
+            if let super::PlaneRecord::Membership { previous } = plane {
+                boundary = Some(previous.saturating_add(1));
+            }
             if let super::PlaneRecord::Space { record, .. } = plane
                 && let Some(position) = crate::space::replay::Changes::first_member_change(record)?
             {

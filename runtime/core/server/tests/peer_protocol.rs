@@ -345,7 +345,7 @@ async fn t_addr_15_a_withheld_a_deleted_and_an_unknown_space_look_alike() {
     watching.watch(1, &deleted, ["name"]).await;
     assert_eq!(text(&watching.image().await, "name"), "Ada");
     let reply = owner
-        .delete_unshared(&deleted.base, [30; 32])
+        .delete_unshared(&deleted.base, [30; 32], &mut |_| Ok(true))
         .await
         .unwrap()
         .json;

@@ -1022,8 +1022,17 @@ pub(super) fn session_inputs(
     lock: &PlanLock,
     inputs: &mut BTreeMap<InputId, FieldUse>,
 ) -> super::HostResult<()> {
+    part_inputs(plan, lock, inputs, true)
+}
+
+pub(super) fn part_inputs(
+    plan: &ExecutablePlan,
+    lock: &PlanLock,
+    inputs: &mut BTreeMap<InputId, FieldUse>,
+    session_only: bool,
+) -> super::HostResult<()> {
     for (root, number, relation, def) in singletons(plan, lock) {
-        if def.scope != Scope::PerSession {
+        if session_only && def.scope != Scope::PerSession {
             continue;
         }
         let fields = lock
@@ -1304,7 +1313,7 @@ impl Viewer<'_> {
             .find(|&class| !self.allows(class)))
     }
 
-    fn allows(&self, id: u32) -> bool {
+    pub(crate) fn allows(&self, id: u32) -> bool {
         let shape = resolved_class(self.store, id);
         portable_class(id, shape)
             && shape.is_some_and(|shape| {
@@ -1352,6 +1361,13 @@ impl SharedPage {
         report: &commonfabric_core_store::sequencer::BatchReport,
     ) {
         let Some(page) = slot else { return };
+        // A control refresh republishes the current head for one tab.
+        if report.changed.is_empty()
+            && page.generation == report.durable.generation
+            && page.batch == report.durable.batch
+        {
+            return;
+        }
         if page.generation != report.durable.generation
             || page.batch.checked_add(1) != Some(report.durable.batch)
             || report.changed.iter().any(|(key, _)| *key == page.key)

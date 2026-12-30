@@ -1328,7 +1328,7 @@ async function approve(page: Page, ...values: string[]) {
 function spaceReceipt(
   page: Page,
   verb: number,
-  authority: "space" | "export" = "space",
+  authority: "space" | "export" | "review" = "space",
 ) {
   const committed = Promise.withResolvers<string>();
   page.on("websocket", (socket) => {
@@ -1337,8 +1337,10 @@ function spaceReceipt(
       if (typeof payload === "string" || payload[5] !== 41) return;
       const event = decodeSigned(new Uint8Array(payload));
       if (
-        event.kind === "event" && event.target.handler === verb &&
-        event.authority.kind === authority
+        event.kind === "event" && event.authority.kind === authority &&
+        (event.authority.kind === "review"
+          ? event.authority.acts.some((act) => act.verb === verb)
+          : event.target.handler === verb)
       ) {
         target = {
           id: event.clientEventId.toHex(),
@@ -1385,9 +1387,9 @@ it("FabriChat creates a space, shares a file and thread, and enforces ownership 
             directInput: inputId("direct"),
           }),
         );
-        const granted = spaceReceipt(ada, spaceVerbs.grant);
-        const revoked = spaceReceipt(ada, spaceVerbs.revoke);
-        const deleted = spaceReceipt(ada, spaceVerbs.delete);
+        const granted = spaceReceipt(ada, spaceVerbs.grant, "review");
+        const revoked = spaceReceipt(ada, spaceVerbs.revoke, "review");
+        const deleted = spaceReceipt(ada, spaceVerbs.delete, "review");
         await open(manager);
         await ada.locator("cf-principal").filter({ hasText: did }).first()
           .waitFor();
@@ -1415,11 +1417,13 @@ it("FabriChat creates a space, shares a file and thread, and enforces ownership 
         await ada.getByRole("heading", { name: group, exact: true }).waitFor();
         await ada.locator("cf-principal").filter({ hasText: did }).first()
           .waitFor();
-        await ada.getByRole("link", { name: "Members", exact: true }).click();
-        await ada.getByLabel("Principal DID").fill(peer.did);
-        await ada.getByLabel("Role").selectOption("2");
-        await button(ada, "Grant").click();
-        await approve(ada, peer.did, "writer");
+        await ada.getByText("Invite a writer", { exact: true }).click();
+        await ada.locator("cf-person-input input").fill(peer.did);
+        await ada.locator("cf-person-input [role=option]").click();
+        await settled(ada);
+        await ada.locator("details button:has(cf-access article[data-shown])")
+          .click();
+        expect(await ada.getByRole("dialog").count()).toBe(0);
         expect(await withStuckNet(granted, "Room grant")).toBe(space);
         await open(room);
         await ada.getByRole("heading", { name: group, exact: true }).waitFor();
@@ -1494,10 +1498,10 @@ it("FabriChat creates a space, shares a file and thread, and enforces ownership 
           .waitFor();
         expect(await ada.getByText("Invite people", { exact: true }).count())
           .toBe(0);
-        await ada.getByRole("link", { name: "Members", exact: true }).click();
-        await ada.locator("p").filter({ hasText: peer.did })
-          .getByRole("button", { name: "Revoke", exact: true }).click();
-        await approve(ada, peer.did);
+        await ada.locator("p").filter({ hasText: peer.did }).locator(
+          "button:has(cf-access article[data-shown])",
+        ).click();
+        expect(await ada.getByRole("dialog").count()).toBe(0);
         expect(await withStuckNet(revoked, "Room revocation")).toBe(space);
         await bea.reload();
         await bea.getByText(
@@ -1507,8 +1511,10 @@ it("FabriChat creates a space, shares a file and thread, and enforces ownership 
         expect(await bea.locator("article").count()).toBe(0);
         await open(room);
         await ada.getByRole("heading", { name: group, exact: true }).waitFor();
-        await button(ada, "delete…").click();
-        await approve(ada, "Delete this space");
+        await ada.locator("button:has(cf-access article[data-shown])").filter({
+          hasText: "Delete ",
+        }).click();
+        expect(await ada.getByRole("dialog").count()).toBe(0);
         expect(await withStuckNet(deleted, "Room deletion")).toBe(space);
         await ada.reload();
         await ada.getByText(

@@ -381,3 +381,93 @@ fn call_18_restore_evidence_and_settled_stale_render() {
     invalid[gap..].copy_from_slice(&6u64.to_le_bytes());
     assert!(Settled::decode(&invalid).is_none());
 }
+
+fn invocation(authority: Authority, owning_row: Option<[u8; 32]>) -> Signed {
+    Signed {
+        request_id: 1,
+        session_slot: 0,
+        space: vec![12; 1952],
+        body: Body::Invoke(Invocation {
+            branch: None,
+            client_event_id: vec![1; 16],
+            event_seq: 1,
+            created_at_ms: 42,
+            action: Action::Event(Box::new(Event {
+                target: Target {
+                    instance: [2; 32],
+                    handler: 3,
+                    owning_row,
+                },
+                plan_hash: [4; 32],
+                after_burst_id: None,
+                sealed_burst: None,
+                arguments: vec![],
+                dependencies: vec![],
+                session_scope_values: vec![],
+                authority,
+                statement: vec![],
+            })),
+        }),
+        signature: vec![0; 3309],
+    }
+}
+
+#[test]
+fn a_verb_signature_binds_the_export_and_its_owning_row() {
+    let signer = SigningKey::from_seed(&[7; 32]);
+    let verifier = Verifier {
+        anchor: [8; 32],
+        slot: 0,
+        space_digest: space_digest(&[12; 1952]),
+    };
+    let verify =
+        |message: &Signed| message.verify(&verifier, signer.public_key(), [0; 32], [0; 32], None);
+    for row in [None, Some([5; 32])] {
+        let mut call = invocation(Authority::Export, row);
+        let payload = call.payload(verifier.anchor, None, sha256).unwrap();
+        call.signature = signer.try_sign_cose(&payload).unwrap().to_vec();
+        let received = Signed::decode(&call.encode().unwrap()).unwrap();
+        assert_eq!(received, call);
+        verify(&received).unwrap();
+
+        for mut changed in [
+            invocation(Authority::Ordinary, row),
+            invocation(Authority::Export, Some([6; 32])),
+        ] {
+            changed.signature.clone_from(&call.signature);
+            assert!(verify(&changed).is_err());
+        }
+    }
+}
+
+#[test]
+fn a_verb_call_neither_follows_nor_seals_a_burst() {
+    let burst = SealedBurst::Live(LiveBurst {
+        burst_slot: 1,
+        burst_id: [2; 16],
+        after_burst_id: None,
+        plan_hash: [4; 32],
+        created_at_ms: 40,
+        to_seq: 1,
+        chain_head: [5; 32],
+    });
+    for (after, seal) in [(Some([2; 16]), None), (None, Some(burst))] {
+        let mut message = invocation(Authority::Ordinary, Some([6; 32]));
+        let Body::Invoke(Invocation {
+            action: Action::Event(event),
+            ..
+        }) = &mut message.body
+        else {
+            unreachable!()
+        };
+        event.after_burst_id = after;
+        event.sealed_burst = seal;
+        let mut bytes = message.encode().unwrap();
+        // The authority tag immediately precedes the signature and empty
+        // trailing field list.
+        let tag = bytes.len() - 4 - message.signature.len() - 1;
+        assert_eq!(bytes[tag], 0);
+        bytes[tag] = 4;
+        assert!(Signed::decode(&bytes).is_err());
+    }
+}

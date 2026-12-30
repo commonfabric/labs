@@ -123,6 +123,7 @@ fn group_entries_survive_backup_and_authority_replay_without_admitting_a_reader(
                 after: Some(Role::Writer),
                 cause: Cause::Grant,
                 evidence: None,
+                pattern: None,
             }),
             invitation: None,
         });
