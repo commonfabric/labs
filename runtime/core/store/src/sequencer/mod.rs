@@ -160,6 +160,15 @@ pub struct OwnedWrite {
     pub value: crate::instances::Labeled,
 }
 
+/// A part's editor history and sparse value advance together.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PartEdit {
+    pub field: text::Field,
+    pub instance: [u8; 32],
+    pub principal: Option<[u8; 32]>,
+    pub write: OwnedWrite,
+}
+
 /// An event's uncommitted writes and effects. All are discarded on refusal.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct EventOverlay {
@@ -175,6 +184,10 @@ pub struct EventOverlay {
     /// Shared occurrences whose personal columns change, and the acting
     /// person's partition. Only that partition advances.
     pub personal_columns: Vec<(RowKey, u32)>,
+    /// Instances with a change in a part and the partitions that advance.
+    pub parts: BTreeSet<([u8; 32], u32)>,
+    /// Shared texts in a part, with their sparse addresses and history keys.
+    pub part_text: Vec<PartEdit>,
     pub owned: Vec<OwnedWrite>,
     pub remove_owned: Vec<commonfabric_core_ir::identity::Id>,
     pub outbox: Vec<OutboxEntry>,
@@ -198,6 +211,8 @@ impl EventOverlay {
             deletes: Vec::new(),
             version_guards: Vec::new(),
             personal_columns: Vec::new(),
+            parts: BTreeSet::new(),
+            part_text: Vec::new(),
             owned: Vec::new(),
             remove_owned: Vec::new(),
             outbox: Vec::new(),
@@ -358,6 +373,8 @@ pub struct BatchReport {
     pub refused: usize,
     /// Upserts and deletes submitted by accepted handlers, before coalescing.
     pub handler_row_writes: usize,
+    /// Page instances and partitions with changed application state.
+    pub parts: BTreeSet<([u8; 32], u32)>,
     /// Net row keys published by this turn.
     pub changed: Vec<RowKey>,
     /// Owners removed at this cut, including creations deleted in the batch.
@@ -1169,6 +1186,7 @@ impl<'a> Sequencer<'a> {
                     BatchMode::Replay(record, _) => Some(&record.plane_records),
                 },
                 text: &pending.text,
+                part_text: &pending.part_text,
                 owned: &pending.owned,
                 predecessors: &pending.events,
                 base: BatchView {
@@ -1238,12 +1256,21 @@ impl<'a> Sequencer<'a> {
                 pending.classes.extend(overlay.classes);
                 pending.externals.extend(overlay.externals);
                 pending.remove_owned.extend(overlay.remove_owned);
+                pending.part_text.extend(overlay.part_text);
                 pending.owned.extend(
                     overlay
                         .owned
                         .into_iter()
                         .map(|write| (event.principal, write)),
                 );
+                for (instance, partition) in overlay.parts {
+                    pending
+                        .rows
+                        .touched
+                        .entry(partition)
+                        .or_insert((partition != 0).then_some(event.principal));
+                    pending.rows.parts.insert((instance, partition));
+                }
                 for (key, partition) in overlay.personal_columns {
                     if partition == 0 {
                         return Err(Error::Format("Missing personal column partition"));

@@ -2,7 +2,7 @@
 
 use super::*;
 use crate::exec_core::{empty, fixture::*};
-use commonfabric_core_kernel::{Atom, make_principal};
+use commonfabric_core_kernel::{Atom, ReadLimit, make_principal};
 use commonfabric_core_store::{
     binding::{Reader, Store},
     log::EventOutcome,
@@ -627,7 +627,7 @@ fn seek(number: f64, private: bool, skipped: u8) -> Option<Vec<Row>> {
             Ok(())
         })
         .unwrap();
-    let clearance = Clearance::new(&make_principal(42, &[]), &[], labels.position());
+    let clearance = Clearance::new(&make_principal(42, &[]), &[], labels.position(), None);
     store
         .read(|s| {
             let viewer = Viewer {
@@ -635,8 +635,6 @@ fn seek(number: f64, private: bool, skipped: u8) -> Option<Vec<Row>> {
                 clearance: &clearance,
                 has_read_grant: false,
                 grant: None,
-                admits: &|_| true,
-                delegated: &|_| false,
             };
             window_rows(s, &viewer, key, &window(), 42, &[1; 32], &[])
         })
@@ -702,7 +700,7 @@ fn a_direct_local_verb_is_bounded() {
 
 #[test]
 fn an_unresolved_class_requires_all_rows() {
-    assert!(!admits_class(1, None, |_| true));
+    assert!(!portable_class(1, None));
 }
 
 #[test]
@@ -710,7 +708,7 @@ fn an_exchange_needs_the_per_row_check() {
     use commonfabric_core_kernel::{ExchangeUnit, FactoredLabel};
     let unit = ExchangeUnit::new(vec![vec![Atom::User("reader".into())]], vec![], vec![]).unwrap();
     let label = FactoredLabel::new(Label::default(), vec![unit]).unwrap();
-    assert!(!admits_class(1, Some(&label), |_| true));
+    assert!(!portable_class(1, Some(&label)));
 }
 
 #[test]
@@ -724,13 +722,8 @@ fn a_nonpublic_class_zero_requires_all_rows() {
         vec![],
     )
     .unwrap();
-    assert!(admits_class(1, Some(&label), |_| true));
-    assert!(!admits_class(0, Some(&label), |_| true));
-}
-
-#[test]
-fn a_peer_who_cannot_admit_a_label_needs_the_complete_load() {
-    assert!(!admits_class(1, Some(&Default::default()), |_| false));
+    assert!(portable_class(1, Some(&label)));
+    assert!(!portable_class(0, Some(&label)));
 }
 
 #[test]
@@ -896,14 +889,12 @@ fn t_view_26_expiry_in_the_current_second_and_ties_in_input_order() {
             Ok(())
         })
         .unwrap();
-    let clearance = Clearance::new(&make_principal(42, &[]), &[], labels.position());
+    let clearance = Clearance::new(&make_principal(42, &[]), &[], labels.position(), None);
     let viewer = Viewer {
         store: &labels,
         clearance: &clearance,
         has_read_grant: false,
         grant: None,
-        admits: &|_| true,
-        delegated: &|_| false,
     };
     let found = page(&store, key, &viewer, 3).unwrap();
     assert_eq!(found.iter().map(|r| r.id[7]).collect::<Vec<_>>(), [4, 3, 2]);
@@ -927,37 +918,36 @@ fn t_view_26_clearance_and_read_bound_both_apply_to_each_index_class() {
             w.upsert(key, &secret)
         })
         .unwrap();
-    let public = Clearance::new(&make_principal(42, &[]), &[], labels.position());
-    let reader = Clearance::new(
-        &make_principal(42, &[Atom::User("reader".into())]),
-        &[],
-        labels.position(),
-    );
+    let nobody = ReadLimit::default();
+    let clearance = |facts: &[Atom], limit| {
+        Clearance::new(&make_principal(42, facts), &[], labels.position(), limit)
+    };
+    let person = [Atom::User("reader".into())];
+    let [public, reader] = [clearance(&[], None), clearance(&person, None)];
+    let limited = clearance(&person, Some(&nobody));
     let mut viewer = Viewer {
         store: &labels,
         clearance: &public,
         has_read_grant: false,
         grant: None,
-        admits: &|_| true,
-        delegated: &|_| false,
     };
     let mut connection = store.reader().unwrap();
     connection.take_work();
     assert!(reader_page(&mut connection, key, &viewer, 2).is_none());
     assert_eq!(connection.take_work().rows_decoded, 0);
     viewer.has_read_grant = true;
-    viewer.grant = Some(reader.clone());
+    viewer.grant = Some(&limited);
     assert!(viewer.admits_projection_class(0));
     assert!(!viewer.admits_projection_class(1));
     assert!(page(&store, key, &viewer, 2).is_none());
-    viewer.delegated = &|_| true;
+    viewer.grant = Some(&reader);
     assert!(viewer.admits_projection_class(1));
     assert_eq!(page(&store, key, &viewer, 2).unwrap().len(), 2);
-    viewer.clearance = &reader;
-    viewer.admits = &|label| label.confidentiality.is_empty();
+    viewer.grant = None;
+    viewer.clearance = &limited;
     assert!(!viewer.admits_projection_class(1));
     assert!(page(&store, key, &viewer, 2).is_none());
-    viewer.admits = &|_| true;
+    viewer.clearance = &reader;
     assert_eq!(page(&store, key, &viewer, 2).unwrap().len(), 2);
 }
 
@@ -1008,14 +998,13 @@ fn check_work(store: Store, sizes: &[u64]) {
                 &make_principal(42, &[Atom::User(actor.into())]),
                 &[],
                 labels.position(),
+                None,
             );
             let viewer = Viewer {
                 store: &labels,
                 clearance: &clearance,
                 has_read_grant: false,
                 grant: None,
-                admits: &|_| true,
-                delegated: &|_| false,
             };
             reader.take_work();
             let found = reader_page(reader, key, &viewer, 50).unwrap();
@@ -1093,14 +1082,13 @@ fn t_view_26_merged_class_heads_and_resumed_seeks_stay_in_scope() {
         &make_principal(42, &[Atom::User("reader".into())]),
         &[],
         labels.position(),
+        None,
     );
     let viewer = Viewer {
         store: &labels,
         clearance: &reader,
         has_read_grant: false,
         grant: None,
-        admits: &|_| true,
-        delegated: &|_| false,
     };
     let mut connection = store.reader().unwrap();
     connection.take_work();
@@ -1176,14 +1164,12 @@ export const Feed=pattern((s:PatternState<{items:Default<Item[],[]>}>)=>({
     classes
         .write(&mut store, |tx| tx.intern_class(Label::default()))
         .unwrap();
-    let clearance = Clearance::new(&make_principal(42, &[]), &[], classes.position());
+    let clearance = Clearance::new(&make_principal(42, &[]), &[], classes.position(), None);
     let viewer = Viewer {
         store: &classes,
         clearance: &clearance,
         has_read_grant: false,
         grant: None,
-        admits: &|_| true,
-        delegated: &|_| false,
     };
     let indexes = store.indexes(key).unwrap();
     let owner = [1; 32];
@@ -1989,14 +1975,12 @@ fn windows_and_projection_admission_are_bounded_by_the_request() {
     let (mut store, key, labels) =
         install_ordered(Store::open(data.path().join("siblings.sqlite")).unwrap());
     let indexes = store.indexes(key).unwrap();
-    let clearance = Clearance::new(&make_principal(42, &[]), &[], labels.position());
+    let clearance = Clearance::new(&make_principal(42, &[]), &[], labels.position(), None);
     let viewer = Viewer {
         store: &labels,
         clearance: &clearance,
-        has_read_grant: false,
+        has_read_grant: true,
         grant: None,
-        admits: &|label| label.confidentiality.is_empty(),
-        delegated: &|_| false,
     };
     assert!(!viewer.admits_projection_class(1));
     let mut def = fixture().relations[&REL].clone();

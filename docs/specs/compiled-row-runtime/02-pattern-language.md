@@ -408,9 +408,6 @@ states that the verb admits a principal whose role is `sender`, and
 - **LANG-23.** A policy declaration is structured. An atom is an object with
   typed parameters, and a clause is a list of alternatives. No policy is
   given as a string or a list of strings.
-- **LANG-24.** A confidentiality clause keeps its alternatives. "Either of
-  two tasters, until Friday" is written as one clause with two alternative
-  principals and a separate expiry clause.
 - **LANG-25.** Authorship, the principal a row represents, and the
   principals authorized to write a field are three separate declarations. A
   tasting note written by one taster on behalf of another declares each.
@@ -1471,7 +1468,9 @@ const add = handler<{ kind: CardKind; flavor: Flavor }, { cards: Card[] }>(
 - **LANG-151.** A pattern used as an element of another pattern's view makes
   no request. Using a pattern that calls a function of LANG-65 as an element
   is a compile error. The outer pattern makes the request and passes the
-  answer as an input.
+  answer as an input. This is a limit for now. The [feature
+  plan](../../plans/language-and-runtime-features.md#after-the-cutover) lists
+  requests in sub-patterns.
 - **LANG-136.** `once(verb, event)` in a derived position sends `event` to
   `verb` at most once. `verb` is a reference to a verb that the pattern
   returns (LANG-111), and `event` is an expression over the pattern's values.

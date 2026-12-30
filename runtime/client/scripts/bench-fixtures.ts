@@ -28,6 +28,9 @@ import {
 /** Cargo workspace for the server, compiler and workload targets. */
 export const core = resolve(import.meta.dirname!, "../../core");
 
+/** How many people `browserSample` needs on a Topics board. */
+export const topicsPeople = 3;
+
 /** Returns the latest board export and a content identity for baseline matching. */
 async function snapshot(path?: string, quick = false) {
   const dir = join(Deno.env.get("HOME") ?? ".", "cf-snapshots");
@@ -213,7 +216,7 @@ export async function prepare(
       : kind === "readScale"
       ? Math.ceil(scenario.votes / 14) + 1
       : name === "topics"
-      ? 3
+      ? topicsPeople
       : 2;
     const rows = name === "home"
       ? home

@@ -253,7 +253,7 @@ pub struct Follow {
 #[derive(Subcommand)]
 pub enum Identity {
     /// Delete each space the home lists that nobody else can read, then the
-    /// home, with consent given in advance and nobody present
+    /// home, confirming each deletion at the terminal
     Retire {
         /// The signing key's DID, to confirm which identity is retired
         #[arg(long)]

@@ -106,7 +106,9 @@ component `cf-author` draws who wrote the row, from the row's label: "Your
 agent" if the label has `AuthoredFor` with the viewer as `principal`, "Ben's
 agent" for another principal, and the person otherwise. From change 3 of plan 11
 on, the server attaches `AuthoredFor { principal, delegate }` to what an agent
-writes. No handler copies this into a field, and no text can imitate it.
+writes. Replay must preserve this label so that the byline still identifies
+the same author. No handler copies the label into a field, and no text can
+imitate it.
 `cf-author` replaces `cf-cfc-authorship`, which compares a name that the pattern
 supplies with the label and has no control in `runtime/ui`. Any pattern can use
 it, for example beside a message. Every pattern that satisfies `Asking` can take
@@ -160,7 +162,7 @@ it cannot be reached. The other questions work.
 
 | Change | Needs | Lines | Tests | A person notices |
 | --- | --- | --- | --- | --- |
-| 1. Home takes questions | plan 11, change 3 | +500, −80 | `asks.test.tsx`: the owner sees "Your agent" for a delegate, and not for a page of their own session or on a second device, also after a replay; another person's agent reads as that person's agent; another person sees no question and no count; dismissing works; `why` renders as text; a reference without `done` is refused, by the compiler and again by the server at the call | nothing yet |
+| 1. Home takes questions | plan 11, change 3 | +500, −80 | `asks.test.tsx` checks privacy, dismissal, withdrawal, and a second session where the owner sees "You" and `why` as text. `runtime/core/exec/src/client/mod.rs` checks "Your agent", "You", and "Ben's agent" on confirmed values. `runtime/core/compiler/tests/lowering.rs` rejects a card built without `done`. `runtime/core/server/tests/support/instance_bindings.rs` checks that Home keeps a question pending when a call carries a reference whose `done` is unavailable (XSPACE-37). | nothing yet |
 | 2. The harness asks | 1; plan 3, change 4 (the declared release); plan 2, change 2; plan 13, change 1 | +350, −300 | `cf-harness/tests/fabric/peer.rs` and the scenario of T-TOOL-14: approved, dismissed, withdrawn, changed before the press, recovery after a restart. A member of the target space who is not the person sees no card before the press, neither in the list nor in a count, and reads the order after it. The change of plan 6 that removes the ceiling repeats this test | The act happens when they press |
 | 3. Remove the proposals pattern | 2 | +60, −2,300 | Remove those of T-EFFECT-18 and `an_earlier_release_of_the_proposals_keeps_their_rules`. Add one with a pattern under another name that takes questions | The JSON is gone |
 | 4. Remove the rest of the recognition | 3, plan 6's change of the queue | −350 | The existing ones | nothing |

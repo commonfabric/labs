@@ -98,6 +98,21 @@ impl TemplateNode {
         while let Some(node) = pending.pop() {
             match node {
                 Self::Hole { hole } => holes.push(*hole),
+                // A byline shows only the author of the bound value.
+                Self::Component {
+                    component,
+                    properties,
+                    children,
+                    ..
+                } if component.index_key() == b"cf-author" => {
+                    holes.extend(
+                        properties
+                            .iter()
+                            .filter(|(name, _)| name.index_key() != b"value")
+                            .filter_map(|(_, attr)| attr.hole()),
+                    );
+                    pending.extend(children);
+                }
                 Self::Element {
                     attributes,
                     children,

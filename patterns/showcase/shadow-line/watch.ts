@@ -264,7 +264,7 @@ export const halt = handler<void, Clock>((_, s, { time, utcDay }) => {
   s.over = 0;
 });
 
-function within(second: number): number {
+export function within(second: number): number {
   return Math.min(LAST, Math.max(FIRST, Math.round(second)));
 }
 

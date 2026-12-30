@@ -435,6 +435,7 @@ impl Live {
         }
         let mut label = commonfabric_core_kernel::Label::default();
         if super::requests::is_verb(handler) {
+            // Every value of a request has a label of its own.
             match super::requests::observed(self, peer, &receipt.disposition)? {
                 Some(observed) => label = observed,
                 None => receipt.disposition = call::Disposition::Undisclosed,
@@ -451,16 +452,15 @@ impl Live {
                 let classes = commonfabric_core_store::labels::LabelStore::open(self.core.store())?;
                 let handle = classes.label(class).ok_or("Unknown existence class")?;
                 let shape = classes.dictionary().resolve(handle)?;
-                if !crate::describe::clearance(peer.session.principal, &classes).allows(shape)
+                let person = peer.session.principal;
+                let limit = peer.limit(self);
+                if !crate::describe::clearance(person, &classes, limit.as_ref()).allows(shape)
                     || !shape.exchange_units().is_empty()
                 {
                     receipt.disposition = call::Disposition::Undisclosed;
                 }
                 label.confidentiality = shape.confidentiality().to_vec();
                 label.integrity = shape.integrity().to_vec();
-                if !peer.verified.admits_label(&label) {
-                    receipt.disposition = call::Disposition::Undisclosed;
-                }
             }
         }
         peer.verified.bind_observation(receipt, label);
@@ -879,14 +879,6 @@ impl Live {
                     None if m.evidence.is_some() => Some(self.signed_space(peer, m, time)?),
                     None => None,
                 };
-                // A `delete` with no evidence comes only from a session of the
-                // principal's own key (SPACE-26).
-                if verb.id() == SpaceVerbId::Delete
-                    && evidence.is_none()
-                    && (m.evidence.is_some() || !peer.direct())
-                {
-                    return Err(ReasonClass::Evidence.into());
-                }
                 let writer = if verb.id() == SpaceVerbId::Leave {
                     self.application
                         .writer_turn(self.core.store(), self.engine.as_mut())?
@@ -912,9 +904,6 @@ impl Live {
                 if !peer.active() {
                     return Err(ReasonClass::ENDED.into());
                 }
-                if session.acts_for {
-                    return Err(ReasonClass::SCOPE.into());
-                }
                 if actor.0 != self.core.space_id() {
                     return Err(invalid.into());
                 }
@@ -939,7 +928,15 @@ impl Live {
                     )?)
                 } else {
                     let proof = Revocation::decode(bytes).map_err(|_| invalid)?;
-                    let chain = peer.verified.chain();
+                    // The issuer can sign a revocation for another session to
+                    // deliver. A device signature needs its representing chain.
+                    let chain = if commonfabric_core_identity::did_from_public_key(&proof.key)
+                        == proof.issuer
+                    {
+                        &[][..]
+                    } else {
+                        peer.verified.chain()
+                    };
                     if proof.issuer.digest() != actor.0
                         || proof.verify(chain, time as u64, |_| false).is_err()
                     {

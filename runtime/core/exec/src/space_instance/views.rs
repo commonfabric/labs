@@ -87,7 +87,6 @@ pub struct MembershipChange {
 
 impl SpaceInstance {
     /// Returns the caller's own effective role, including sender.
-    /// RULING-PENDING(SPACE-16).
     pub fn me(&self, actor: PrincipalId) -> Result<Me, ReasonClass> {
         let role = self.require_role(actor)?;
         let me = self

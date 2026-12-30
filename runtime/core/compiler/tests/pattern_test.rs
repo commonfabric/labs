@@ -173,12 +173,6 @@ fn rejected_before_execution() {
             17,
             "no overlap",
         ),
-        (
-            "tasting.tally, [{ name: \"plum\", votes: 1 }]",
-            "button('Add flavor').authorshipState, 'verfied'",
-            17,
-            "verified",
-        ),
         ("hours: 25", "hours: 25, hours: 1", 18, "duplicate"),
         (".vote,", ".vtoe,", 13, "vtoe"),
         ("flavor: \"fig\"", "flavor: 42", 16, "String"),

@@ -10,6 +10,13 @@ use commonfabric_core_oplib::{profile::BootstrapLibraryOp, search, vector};
 use super::{Datum, Failure, FailureKind, Frame, Machine, RunFault, Slot, Step, Value};
 use crate::runtime::{Change, CollectionEdit, Destination, Read, Reference, numeric};
 
+/// A pattern in a source, or a reference site declared by the current plan.
+#[derive(PartialEq, Eq)]
+enum PatternName {
+    Source(LineageId, PlanHash),
+    Local(SubPlanUseId),
+}
+
 /// Operations of the library that convert the text or the bytes in their first
 /// argument. An event pays for that argument if it carries it (CORE-111).
 const CONVERTS: [u32; 5] = [
@@ -531,6 +538,26 @@ impl Machine<'_, '_, '_> {
                             row: b, field: fb, ..
                         },
                     ) => a == b && fa == fb,
+                    (
+                        Reference::Pattern {
+                            use_id: a,
+                            bindings: ba,
+                        },
+                        Reference::Pattern {
+                            use_id: b,
+                            bindings: bb,
+                        },
+                    ) => {
+                        // A site number alone names a pattern only in its own plan.
+                        let (Some(a), Some(b)) = (self.pattern(*a), self.pattern(*b)) else {
+                            return Err(if self.isolated {
+                                Failure::unavailable()
+                            } else {
+                                Failure::invalid_value()
+                            });
+                        };
+                        a == b && ba == bb
+                    }
                     _ => left.value == right.value,
                 },
             ));
@@ -1666,6 +1693,9 @@ impl Machine<'_, '_, '_> {
                     if self.trace_reads {
                         self.overlay.reads.rows.insert(stored.clone());
                     }
+                    if let Some(issues) = &self.environment.world.issues {
+                        issues.responses.borrow_mut().insert(stored.id);
+                    }
                     let rows = &self.environment.world.rows;
                     let current = rows.get(&stored);
                     let answer = current.or_else(|| {
@@ -1677,6 +1707,9 @@ impl Machine<'_, '_, '_> {
                         };
                         if self.trace_reads {
                             self.overlay.reads.rows.insert(stored.clone());
+                        }
+                        if let Some(issues) = &self.environment.world.issues {
+                            issues.responses.borrow_mut().insert(stored.id);
                         }
                         rows.get(&stored)
                     });
@@ -1719,6 +1752,26 @@ impl Machine<'_, '_, '_> {
             Reply::Settled(Err("Destination".into()))
         };
         Ok(reply.record(self.plan, output, &label))
+    }
+
+    /// Names the pattern of a reference, which is part of the reference's content
+    /// (DATA-72). A browser has no name for a reference of another source.
+    fn pattern(&self, number: SubPlanUseId) -> Option<PatternName> {
+        if let Some(own) = self.plan.sub_plans.get(&number) {
+            return Some(match own.target {
+                SubPlanTarget::Plan { hash } => PatternName::Source(self.plan.header.lineage, hash),
+                SubPlanTarget::Reference { .. } => PatternName::Local(number),
+            });
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let &(lineage, hash) = self.environment.world.patterns.get(&number)?;
+            Some(PatternName::Source(lineage, hash))
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            None
+        }
     }
 
     /// The reference keeps the label of what the argument holds now, even

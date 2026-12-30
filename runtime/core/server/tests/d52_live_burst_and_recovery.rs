@@ -2944,7 +2944,15 @@ async fn a_membership_press_commits_the_shown_role_and_the_roster_together() {
         check(1, expected, true).await;
         check(4, expected, member).await;
     }
-    let mut ben = server.connect(4).await;
+    subscribe(&mut owner, (target.0, instance), view).await;
+    let (mut ben, _) = socket::subscription(
+        server.connect(4).await,
+        target.0.to_vec(),
+        instance.to_vec(),
+        true,
+        template.view.0,
+    )
+    .await;
     let leave = EventMessage {
         handler: compiled.updated_lock.exports.active[&format!("verb:{}.depart", compiled.root)],
         instance: instance.to_vec(),
@@ -2962,11 +2970,14 @@ async fn a_membership_press_commits_the_shown_role_and_the_roster_together() {
         ServerMessage::decode(&reply).unwrap(),
         ServerMessage::Refusal(_)
     ));
-    let shown = subscribe(&mut owner, (target.0, instance), view).await;
+    let (update, _) = FrameMessage::decode_batch(&receive(&mut owner).await).unwrap();
+    let change = update.deltas.iter().find(|d| d.sub_id == view).unwrap();
     let departed: Vec<_> = "departed"
         .encode_utf16()
         .flat_map(u16::to_le_bytes)
         .collect();
+    assert!(change.delta.windows(departed.len()).any(|v| v == departed));
+    let shown = subscribe(&mut server.connect(1).await, (target.0, instance), view).await;
     assert!(shown.rows.windows(departed.len()).any(|v| v == departed));
     server.stop().await;
 }
