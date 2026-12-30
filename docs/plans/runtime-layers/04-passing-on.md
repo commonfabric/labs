@@ -68,7 +68,7 @@ Where an author can still be lost or misidentified:
 
 1. `supplied_label` (`exec/src/client/mod.rs`) names the sender for every
    event argument, also for a text of Ada's.
-2. A live edit3. A live edit of a shared text. `stage_editor` leaves the whole text without an
+2. A live edit of a shared text. `stage_editor` leaves the whole text without an
    author, even if one person made every edit. A handler replaces the whole text
    (`text_write`) and its label. Neither names a false author. `attest` refuses
    a live edit if the field requires an author.
