@@ -143,8 +143,8 @@ jobs:
         timeout-minutes: 45
         run: |
           deno task bench-row-demos --suite topics --only browser \
-            --topics-sizes 4800 --rtt-ms 28 --mbps 15 --iterations 7 \
-            --shell --history "$RUNNER_TEMP/topics.jsonl"
+            --topics-sizes 4800 --generated-only --rtt-ms 28 --mbps 15 \
+            --iterations 7 --shell --history "$RUNNER_TEMP/topics.jsonl"
           deno run --allow-read --allow-write tasks/add-topics-benchmarks.ts \
             "$RUNNER_TEMP/topics.jsonl" bench-results/results.json
 
