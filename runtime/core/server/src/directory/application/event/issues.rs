@@ -1743,7 +1743,10 @@ impl Live {
                         }
                         let mut asked = self.notes.remote_dependencies.borrow().clone();
                         asked.extend(&*self.notes.busy_sources.borrow());
-                        let again = self.notes.comparable(&asked).then(|| evaluate(compare, true));
+                        let again = self
+                            .notes
+                            .comparable(&asked)
+                            .then(|| evaluate(compare, true));
                         if let Some(again) = again.filter(|_| self.notes.comparable(&asked)) {
                             let [some, all] = [&rows, &again].map(|rows| {
                                 let (projected, sent) = rows.as_ref()?;
