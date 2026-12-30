@@ -290,6 +290,8 @@ page's first view.
 `runtime/client/bench/pages.work.json` holds the accepted counts. `--check` fails
 when bytes or rows grow by more than 10%, when a page or press needs another
 transaction or sync, or when a press that did not wait for the server now does.
+The counts use the median. A press with `firstRows` also has the same 10%
+limit on the rows read the first time. Later presses can reuse rows in memory.
 After an intended change, or after a gain, write the new counts with `--accept`
 and commit the file. A page without accepted counts also fails the check, which
 prints the page's counts.

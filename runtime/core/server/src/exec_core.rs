@@ -290,6 +290,10 @@ pub struct BrowserBindings {
     principals: Vec<PrincipalId>,
     seed: Bootstrap,
     routes: dispatch::Routes,
+    /// The sole collection row reachable by the current single-event batch.
+    event_row: Option<(RelationKey, image::Row)>,
+    /// Storage reads shared by the parallel projections of one release.
+    released_page: Option<world::ReleasedPage>,
     indexes: BTreeMap<RelationKey, Vec<Index>>,
     peers: BTreeMap<SessionId, Peer>,
     refused: BTreeMap<(SessionId, u32), refused::RefusedView>,
@@ -553,6 +557,8 @@ impl BrowserBindings {
             roots: Default::default(),
             principals,
             routes: Default::default(),
+            event_row: None,
+            released_page: None,
             indexes: BTreeMap::new(),
             peers: BTreeMap::new(),
             refused: BTreeMap::new(),
@@ -1329,7 +1335,8 @@ impl BrowserBindings {
             request.admitted_at_ms(),
         )?;
         let upload = worlds.uploads.remove(&request.ingress());
-        let mut guard = worlds.project(
+        let mut scratch = self.event_row.as_ref().map(|_| Worlds::default());
+        let mut guard = scratch.as_mut().unwrap_or(worlds).project(
             &verified,
             self.viewer(actor, policy.instance, columns::Source::Overlay(overlay)),
             &policy,
@@ -1337,6 +1344,9 @@ impl BrowserBindings {
             self.root.as_ref().ok_or("Missing image")?,
             Some(overlay),
         )?;
+        if let Some((k, row)) = &self.event_row {
+            guard.event_row(&policy, labels, k.relation, row)?;
+        }
         let trail = Trail::new(policy.instance);
         let direct = self.compose_inputs(
             &mut guard,
@@ -3142,6 +3152,7 @@ impl Bindings for BrowserBindings {
     ) -> HostResult<()> {
         self.columns.clear();
         self.routes.clear();
+        self.event_row = None;
         let mut pending = Vec::new();
         let mut visited = BTreeSet::new();
         for event in events {
@@ -3234,6 +3245,33 @@ impl Bindings for BrowserBindings {
                     &mut pending,
                 )?;
             }
+            // Only a single direct event sees exactly the durable prefix.
+            // A predecessor or a send could change the row before its use.
+            if let [event] = events
+                && event.rule.is_none()
+                && event.target.instance == instance
+                && event.target.handler == handler.0
+                && let Some(directory) = &state.selection.directory
+                && directory.unbound_fields()
+                && !self.roots.has_read_grant(event.session)
+                && let Some((relation, id)) =
+                    cursor::event_row(plan, handler, &event.message, directory.lock.as_deref())
+                && !directory.borrowed.contains_key(&relation)
+                && !state.inputs.values().any(|f| f.relation == relation)
+                && image.sequenced().relation(key(plan, relation)).is_none()
+            {
+                let k = key(plan, relation);
+                if let Some(row) = store
+                    .read_accounted(|s| s.get(k, &id))?
+                    .map(image::Row::from)
+                    && self
+                        .reader(event.session.principal, instance)
+                        .visible(plan, relation, &row)
+                {
+                    self.event_row = Some((k, row));
+                    required.remove(&relation);
+                }
+            }
             world::promote(&self.publication.dependencies, image, store, plan, required)?;
         }
         Ok(())
@@ -3320,7 +3358,14 @@ impl Bindings for BrowserBindings {
             image,
             read.sequencer.store(),
             plan,
-            relations.into_iter().collect(),
+            relations
+                .into_iter()
+                .filter(|r| {
+                    self.event_row
+                        .as_ref()
+                        .is_none_or(|(k, _)| k.relation != *r)
+                })
+                .collect(),
         )?;
         let actor = request.session;
         let policy = self.policy(
@@ -3330,7 +3375,8 @@ impl Bindings for BrowserBindings {
             actor,
             request.admitted_at_ms(),
         )?;
-        let projection = &mut *read.worlds.project(
+        let mut scratch = self.event_row.as_ref().map(|_| Worlds::default());
+        let mut guard = scratch.as_mut().unwrap_or(read.worlds).project(
             &verified,
             self.viewer(
                 actor,
@@ -3342,6 +3388,10 @@ impl Bindings for BrowserBindings {
             image.sequenced(),
             None,
         )?;
+        if let Some((k, row)) = &self.event_row {
+            guard.event_row(&policy, read.labels, k.relation, row)?;
+        }
+        let projection = &mut *guard;
         let labels = &mut projection.dictionary;
         let (session, _) = checked(policy.session(&self.browser(actor), 0, labels))?;
         let bindings = BTreeMap::new();
@@ -3749,7 +3799,17 @@ impl Bindings for BrowserBindings {
         events: &[AdmittedRequest],
         report: BatchReport,
     ) -> HostResult<BatchDelivery> {
-        self.release_batch(resources, events, report, false)
+        if let Some((k, before)) = self.event_row.take()
+            && report.changed.as_slice() == [(k, before.id)]
+        {
+            self.released_page =
+                resources
+                    .worlds
+                    .refresh_pages(resources.sequencer.store(), k, before);
+        }
+        let result = self.release_batch(resources, events, report, false);
+        self.released_page = None;
+        result
     }
 }
 
