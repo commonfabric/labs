@@ -4853,7 +4853,15 @@ fn an_isolated_compile_runs_the_program_of_the_server_after_its_file_was_replace
 fn a_compile_past_its_deadline_is_logged_and_the_next_setup_completes() {
     let (dir, deployment) = unified_deployment();
     let s = serve_unified(dir, deployment, &[("CF_COMPILE_TIMEOUT_MS", "1")]);
-    let setup = ["home", "setup"];
+    // Use an owner-managed Home to isolate the save. A followed release
+    // also asks the server to compare its source in the background.
+    let mut lock = commonfabric_core_server::directory::system::HOME_ROOT
+        .compiled
+        .updated_lock
+        .clone();
+    lock.lineage = hex::encode([42; 32]);
+    fs::write(s.dir.path().join("custom.lock"), lock.to_json().unwrap()).unwrap();
+    let setup = ["home", "setup", "--lock", "custom.lock"];
     assert_eq!(s.run(1, &setup, 9)["status"], "fault");
     let Server {
         _process: process,
@@ -4881,6 +4889,22 @@ fn a_compile_past_its_deadline_is_logged_and_the_next_setup_completes() {
     assert_eq!(again["proposals"], home["proposals"]);
     drop(s._process);
     assert!(!s.log.iter().any(|l| l.contains("compile failed")));
+}
+
+#[test]
+fn bundled_home_resumes_after_the_proposals_save_times_out() {
+    let (dir, deployment) = unified_deployment();
+    let s = serve_unified(dir, deployment, &[("CF_COMPILE_TIMEOUT_MS", "1")]);
+    let setup = ["home", "setup"];
+    assert_eq!(s.run(1, &setup, 9)["status"], "fault");
+    drop(s._process);
+    let s = serve_unified(s.dir, s.deployment, &[]);
+    let home = s.ok(&setup);
+    assert_eq!(home["status"], "found");
+    assert!(home["proposals"].is_string());
+    let again = s.ok(&setup);
+    assert_eq!(again["instance"], home["instance"]);
+    assert_eq!(again["proposals"], home["proposals"]);
 }
 
 #[test]
@@ -5329,6 +5353,27 @@ fn the_signed_profile_root_uses_the_installed_release() {
         s.ok(&["read", &format!("{space}/~root/mine")])["status"],
         "first"
     );
+}
+
+#[test]
+fn bundled_home_checks_an_installed_plan_before_resuming() {
+    use commonfabric_core_server::directory::system::HOME_ROOT;
+    let s = Server::start();
+    let lock = &HOME_ROOT.compiled.updated_lock;
+    let space = s.ok(&["create", "--home", "--root", &lock.lineage]);
+    let base = space["address"].as_str().unwrap();
+    write_home_update(s.dir.path());
+    fs::write(s.dir.path().join("home.lock"), lock.to_json().unwrap()).unwrap();
+    let saved = s.ok(&["save", base, "main.tsx", "--first", "--lock", "home.lock"]);
+    assert_ne!(saved["plan_hash"], hex::encode(HOME_ROOT.hash().0));
+    let failure = s.run(1, &["home", "create"], 1);
+    assert!(
+        failure
+            .to_string()
+            .contains("Installed root differs from the advertised publication"),
+        "{failure}"
+    );
+    assert_eq!(s.ok(&["follows", base])["edits"], json!([]));
 }
 
 #[test]

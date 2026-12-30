@@ -145,6 +145,7 @@ fn release(row: &Json, options: &Publish) -> Result<Action> {
 /// Reads and verifies every statement, controls included, before choosing a
 /// release by the publisher at the head of the chain.
 async fn verify_history(
+    installed: Option<Id>,
     source: Id,
     lineage: Id,
     mut page: impl AsyncFnMut(Option<Id>) -> Result<Json>,
@@ -193,7 +194,9 @@ async fn verify_history(
             }
             verify_statement(&signed, previous.as_ref(), &p.publisher, recorded)?;
             match &p.action {
-                Action::Release { base: 0, .. } => {
+                Action::Release { base, plan, .. }
+                    if installed.map_or(*base == 0, |hash| hash == *plan) =>
+                {
                     live.insert(p.number, p.publisher.digest());
                 }
                 Action::Retract { target, .. } => {
@@ -448,10 +451,24 @@ impl Client {
     /// a new installation can use, as `number`. That release starts from no
     /// earlier plan and is not retracted. `number` is null when there is none.
     pub async fn initial_release(&mut self, base: &Address, lineage: Id) -> Result<Json> {
-        verify_history(space_id(base)?, lineage, async |after| {
+        verify_history(None, space_id(base)?, lineage, async |after| {
             self.release_page(base, lineage, after).await
         })
         .await
+    }
+
+    /// Checks an installed plan against the signed releases of the advertised
+    /// publisher. An owner can save unrelated code under the same lineage.
+    pub async fn published_plan(&mut self, source: &Source, plan: Id) -> Result<bool> {
+        let lineage = source.lineage;
+        let history = verify_history(
+            Some(plan),
+            space_id(&source.address)?,
+            lineage,
+            async |after| self.release_page(&source.address, lineage, after).await,
+        )
+        .await?;
+        Ok(history["publisher"] == source.publisher.as_str() && history["number"].is_u64())
     }
 
     /// Reads one row through a reference that this session received. The
@@ -960,7 +977,7 @@ mod tests {
     async fn history(pages: Vec<Json>) -> (Result<Json>, Vec<Option<Id>>) {
         let mut cursors = Vec::new();
         let mut pages = pages.into_iter();
-        let result = verify_history(SOURCE, LINEAGE, async |after| {
+        let result = verify_history(None, SOURCE, LINEAGE, async |after| {
             cursors.push(after);
             Ok(pages.next().ok_or("Unexpected extra read")?)
         })

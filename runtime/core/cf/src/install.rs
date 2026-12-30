@@ -399,7 +399,11 @@ async fn install_default(
 ) -> Result<Value> {
     use commonfabric_core_client::releases::{Apply, Mode, Settings};
     let lineage = source.lineage;
-    if client.installed_lineage(base, lineage).await?.is_none() {
+    if let Some((hash, _)) = client.installed_lineage(base, lineage).await? {
+        if !client.published_plan(source, hash).await? {
+            return Err("Installed root differs from the advertised publication".into());
+        }
+    } else {
         let release = client.initial_release(&source.address, lineage).await?;
         if release["publisher"] != source.publisher.as_str() {
             return Err("Unexpected root publisher".into());

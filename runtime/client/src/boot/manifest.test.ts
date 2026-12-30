@@ -302,6 +302,15 @@ describe("manifest", () => {
     expect(current.homeRoot).toBe(home);
     expect(current.profileRoot).toBe(profile);
     expect(current.defaultRoots).toEqual({ home: source, profile: source });
+    await expect(endpoint({
+      default_roots: {
+        ...declared,
+        home: {
+          ...declared.home,
+          source: { ...source, space: "invalid" },
+        },
+      },
+    })).rejects.toThrow("Invalid default root");
     const previous = await endpoint({ home_root: home, profile_root: profile });
     expect(previous.homeRoot).toBe(home);
     expect(previous.profileRoot).toBe(profile);

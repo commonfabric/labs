@@ -139,6 +139,12 @@ export const Desk=pattern((s:PatternState<{resident:Principal;title:string}>)=>(
         ]
         .into()
     );
+    let mut ambiguous = lock.clone();
+    ambiguous
+        .exports
+        .active
+        .insert("input:entry#Another.title".into(), 42);
+    assert_eq!(ambiguous.entry_input("title"), None);
     root.inputs.insert("title", Input::Creator);
     assert!(root.bind(lock, actor).is_none());
 }

@@ -622,7 +622,7 @@ export async function directoryEndpoint(
     const { source, inputs, lineage } = declaration ?? {};
     if (
       roots !== undefined && (
-        typeof source?.space !== "string" ||
+        typeof source?.space !== "string" || !parseDid(source.space) ||
         source.publisher !== description.identity ||
         !inputs || typeof inputs !== "object" || Array.isArray(inputs)
       )
