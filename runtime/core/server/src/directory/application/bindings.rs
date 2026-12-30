@@ -302,6 +302,30 @@ fn slots(
     })
 }
 
+/// The columns of the session fields that the parts of a page keep. A browser
+/// that draws the parts reads and writes the fields there.
+fn part_sessions(
+    installed: &InstancePlan,
+    assets: &crate::http::PlanAssets,
+    store: &commonfabric_core_store::binding::Store,
+) -> Option<PlanTable<PlanHash, PlanTable<InputId, FieldUse>>> {
+    let lock = std::cell::LazyCell::new(|| installed.part_lock(store));
+    let mut sessions = PlanTable::new();
+    for hash in assets.part_hashes([installed.hash]).ok()? {
+        let part = assets.entries.get(&hash)?.installed.verified();
+        let mut relations = part.relations.values();
+        if hash != installed.hash
+            && relations.any(|r| r.scope == Scope::PerSession)
+            && let Some(lock) = &*lock
+        {
+            let mut fields = PlanTable::new();
+            crate::exec_core::cursor::session_inputs(&part, lock, &mut fields).ok()?;
+            sessions.insert(hash, fields);
+        }
+    }
+    Some(sessions)
+}
+
 /// Outside links require a checked projection even on a branch. Local
 /// composition could send the source row alongside a withheld destination.
 fn draws_parts(installed: &InstancePlan, assets: Option<&crate::http::PlanAssets>) -> Option<bool> {
@@ -1603,6 +1627,12 @@ impl Subscription {
             }
         }
         let mut policy = policy.clone();
+        if browser
+            && slots != Slots::Drawn
+            && let Some(assets) = assets
+        {
+            policy.children = part_sessions(installed, assets, live.core.store())?;
+        }
         if browser
             && project
             && plan

@@ -1905,13 +1905,15 @@ rating. Use `PerSpace` for one value that everyone who can read it shares.
 `PerUser` gives each person a separate value. Declare who may read the
 value if it must stay private.
 
-A part can keep `PerSession` fields of its own where the browser draws the parts. Where the server draws them, for example because the
-page also shows the result of `generateText`, a part with such a field is
-missing. Where the browser draws them, a part can be missing if one part of the
-page has such a field and the page passes a list or a `Verb` to that part or to
-another one. To make it work everywhere, keep the field in the page, so that no
-part has a `PerSession` field of its own. Pass the part the value, and pass a
-handler of the page as a `Verb` for its control.
+A part can keep `PerSession` fields of its own, because the browser then draws
+the parts. Two kinds of page are an exception. If one part keeps such a field
+and the page passes a list to a part, the part that gets the list is missing.
+If the page also shows the result of `generateText`, the server draws the parts
+on each instance except the root of a space. The part then shows the default of
+the field, and a control that changes only this field is refused. To make it
+work everywhere, keep the field in the page, so that no part has a `PerSession`
+field of its own. Pass the part the value, and pass a handler of the page as a
+`Verb` for its control.
 
 If the page omits a required input that has no default, the place of the part
 shows "This page does not exist, or you cannot open it." The rest of the page works.

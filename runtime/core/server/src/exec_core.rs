@@ -2003,7 +2003,8 @@ impl BrowserBindings {
         let children = self
             .assets
             .delivery_hashes(demand.children.iter().chain(members.values()).copied())?;
-        let mut bundle = None;
+        let page = self.installations.get(&policy.instance);
+        let lock = std::cell::LazyCell::new(|| page.and_then(|p| p.selection.part_lock()));
         for hash in children {
             let child = self.assets.entries[&hash].installed.verified().executable();
             let mut inputs = BTreeMap::new();
@@ -2025,27 +2026,16 @@ impl BrowserBindings {
                     return Err("Ambiguous child state binding".into());
                 }
             }
-            // A directory mount can own session columns without a separate
-            // installation. Resolve them from its enclosing bundle's lock.
+            // A part can own session columns without an installation of its
+            // own. The lock of the page's bundle names them.
             if demand.children.contains(&hash)
                 && self.assets.installed_plan(hash).is_none()
                 && child
                     .relations
                     .values()
                     .any(|r| r.scope == Scope::PerSession)
-                && let Some(lock) = self
-                    .installations
-                    .get(&policy.instance)
-                    .and_then(|s| s.selection.directory.as_ref())
-                    .and_then(|d| d.lock.as_deref())
+                && let Some(lock) = &*lock
             {
-                let lock = match &bundle {
-                    Some(lock) => lock,
-                    None => bundle.insert(
-                        commonfabric_core_compiler::PlanLock::parse(std::str::from_utf8(lock)?)
-                            .map_err(|_| "Invalid session input lock")?,
-                    ),
-                };
                 cursor::session_inputs(child, lock, &mut inputs)?;
             }
             if demand.children.contains(&hash) && self.assets.installed_plan(hash).is_some() {

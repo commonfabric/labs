@@ -7,6 +7,7 @@ use commonfabric_core_abi::{
     space::projection,
 };
 use commonfabric_core_address::{Address, Entity};
+use commonfabric_core_compiler::PlanLock;
 use commonfabric_core_exec::{
     client::views::{self, Image, Output, Row},
     space_instance::{
@@ -502,6 +503,17 @@ impl InstancePlan {
             .values()
             .any(|sub| matches!(sub.target, SubPlanTarget::Plan { .. }));
         (!linked).then(|| self.plan.clone())
+    }
+
+    /// The lock that names the fields of the page and of its parts.
+    pub(super) fn part_lock(
+        &self,
+        store: &commonfabric_core_store::binding::Store,
+    ) -> Option<PlanLock> {
+        let Some(bytes) = &self.lock else {
+            return crate::exec_core::install::installed_lock(store, self.hash).ok()?;
+        };
+        PlanLock::parse(std::str::from_utf8(bytes).ok()?).ok()
     }
 
     pub fn describe(
