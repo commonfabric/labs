@@ -3883,6 +3883,34 @@ describe("host", () => {
       await f.host.close();
     });
 
+    it("does not wait for work of the core that no gesture made", async () => {
+      const f = fixture();
+      f.show();
+      const delivery = Promise.withResolvers<Bytes>();
+      f.onDeliver(() => delivery.promise);
+      f.transport.receive(frame(2n));
+      expect(f.host.gesturesEntered()).toBe(undefined);
+      expect(f.host.unentered).toEqual([]);
+      delivery.resolve(success());
+      await f.host.close();
+    });
+
+    it("names a gesture and does not wait for it while the core loads", async () => {
+      const f = fixture(undefined, { pendingDisplay: true });
+      const loaded = Promise.withResolvers<Bytes>();
+      f.onDeliver(() => loaded.promise);
+      f.open();
+      f.paint([mountScreen, setHole(1, 0, "confirmed"), setHole(1, 1, "")]);
+      f.submit({ event: event("a"), changes: [] });
+      expect(f.host.gesturesEntered()).toBe(undefined);
+      expect(f.host.unentered).toHaveLength(1);
+      expect(f.transport.events()).toEqual([]);
+      const closed = f.host.close();
+      expect(f.host.unentered).toHaveLength(1);
+      loaded.resolve(success());
+      await closed;
+    });
+
     it("waits for the gesture that the core is turning into an event", async () => {
       const f = fixture(undefined, { pendingDisplay: true });
       f.show();
@@ -3892,10 +3920,12 @@ describe("host", () => {
       // The core can take as long as it needs.
       f.scheduler.advance(60_000);
       expect(f.transport.events()).toEqual([]);
+      expect(f.host.unentered).toHaveLength(1);
       f.committedReply.resolve();
       await entered;
       expect(f.transport.events().map((e) => e.clientEventId))
         .toEqual([id("a")]);
+      expect(f.host.unentered).toEqual([]);
       await f.host.close();
     });
 
@@ -3922,6 +3952,7 @@ describe("host", () => {
       await entered;
       expect(f.errors).toEqual([failure]);
       expect(f.transport.events()).toEqual([]);
+      expect(f.host.unentered).toHaveLength(1);
       await f.host.close();
     });
 

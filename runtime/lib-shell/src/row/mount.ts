@@ -310,6 +310,9 @@ export async function mountPattern(
     const notice = new RefusalNotice(pageNotice(root));
     const names = new Map<string, string>();
     let pageName: string | undefined;
+    const label = (controlName?: string) =>
+      [pageName, controlName].flatMap((part) => part ? [excerpt(part)] : [])
+        .join(" · ") || "Pattern action";
     const refused = (reason: Reason) => {
       if (!closed && root.isConnected) notice.show(refusalMessage(reason));
     };
@@ -424,7 +427,7 @@ export async function mountPattern(
               sub.branch === undefined || message.space !== sub.space
                 ? message
                 : { ...message, branch: sub.branch },
-              names.get(message.clientEventId) ?? "Pattern action",
+              names.get(message.clientEventId) ?? label(),
               independentOf,
             );
             names.delete(message.clientEventId);
@@ -447,10 +450,7 @@ export async function mountPattern(
       hasPendingReplay: (wake) => session.hasPendingReplay(wake),
       onInvocation(id, time, controlName) {
         notice.made(id, time);
-        const name = [pageName, controlName].flatMap((part) =>
-          part ? [excerpt(part)] : []
-        ).join(" · ");
-        if (name) names.set(id, name);
+        names.set(id, label(controlName));
       },
       onOutcome(outcome) {
         if (closed) return;
@@ -521,6 +521,14 @@ export async function mountPattern(
       setTheme,
       whenSettled: () => drawing.whenSettled(),
       gesturesEntered: () => drawing.gesturesEntered(),
+      /** The actions that are lost if the view closes now. */
+      get unentered(): LostAction[] {
+        return drawing.unentered.map(({ event, view }) => ({
+          space: view.space,
+          instance: view.instance,
+          label: label(event.controlName),
+        }));
+      },
       journalUnsent: () => drawing.journalUnsent(),
       close: () => {
         closed = true;
@@ -615,13 +623,21 @@ function lostConnection(error: unknown) {
 }
 
 /**
+ * An action that may be lost with its mount. One without a `clientEventId` was
+ * still on its way through the page, so the server never got it.
+ */
+export type LostAction =
+  & Pick<UnconfirmedAction, "space" | "label">
+  & Partial<UnconfirmedAction>;
+
+/**
  * What ended a mount. `unconfirmed` lists actions that are lost unless the
  * server has run them. Actions restored from `journal` are not in it, because
  * they are still saved there, and a mount with the same `journal` sends them
  * again. After `update` it lists the actions that could not be saved.
  */
 export type MountEnd = EndCause & {
-  unconfirmed: readonly UnconfirmedAction[];
+  unconfirmed: readonly LostAction[];
 };
 
 type EndCause =
@@ -762,6 +778,7 @@ export async function mountAddress(
   let ending = false;
   let restartDelay: number | undefined;
   let unstored: UnconfirmedAction[] = [];
+  let unentered: readonly LostAction[] = [];
   let connected = true;
   const backoff = new Backoff();
 
@@ -786,7 +803,10 @@ export async function mountAddress(
     // The view holds the actions made without a connection. The session takes
     // them only until it closes.
     pattern?.journalUnsent();
-    const unconfirmed = listed ?? session.unsaved;
+    const unconfirmed = [
+      ...(listed ?? session.unsaved),
+      ...(pattern?.unentered ?? unentered),
+    ];
     session.close(pattern?.subscriptions);
     const closing = release();
     unsaved.close();
@@ -817,6 +837,7 @@ export async function mountAddress(
       await entered;
       if (done) return;
     }
+    unentered = pattern?.unentered ?? [];
     // An action made from now on could not be saved for the next build.
     release();
     let replacing: boolean;

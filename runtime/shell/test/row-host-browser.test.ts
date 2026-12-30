@@ -919,6 +919,35 @@ async function drive(page: Page) {
         await mount("first");
         await counter("first", 8).waitFor();
 
+        // It does not wait for a worker that never loads. It names a click
+        // that needs it, and also when the host closes the mount.
+        const abandon = async (clicks: boolean, end: "protocol" | "closed") => {
+          await page.evaluate(() => host.close("first"));
+          await page.evaluate("worker.held = []");
+          await mount("first");
+          await counter("first", 8).waitFor();
+          if (clicks) await counter("first", 8).click();
+          if (end === "closed") await page.evaluate(() => host.close("first"));
+          else {
+            for (const session of sessions.filter((s) => s.open)) {
+              session.page.send(Buffer.from(encodeControl({
+                kind: "closing",
+                reason: end,
+              })));
+              session.page.close();
+            }
+          }
+          await endedAs("first", end === "closed" ? end : "ended " + end);
+          expect(await page.locator("#first").innerHTML()).toBe("");
+          return await unconfirmed();
+        };
+        expect(await abandon(false, "protocol")).toBe("");
+        expect(await abandon(true, "protocol")).toBe("8");
+        expect(await abandon(true, "closed")).toBe("8");
+        await page.evaluate("worker.held = undefined");
+        await mount("first");
+        await counter("first", 8).waitFor();
+
         // After a refusal for an unknown reason the view is gone, and its
         // session stays. The next session draws the view again. It has the
         // action whose answer was lost, and the one made before the refusal.
