@@ -150,6 +150,19 @@ impl DirectoryWindows<'_> {
 }
 
 impl mounts::Source for DirectoryWindows<'_> {
+    fn part_text(
+        &mut self,
+        field: commonfabric_core_store::sequencer::text::Field,
+    ) -> Option<commonfabric_core_exec::runtime::collaborative::TextState> {
+        self.live
+            .core
+            .store()
+            .read(|s| {
+                commonfabric_core_exec::runtime::collaborative::durable::load(s, field, false)
+            })
+            .ok()
+    }
+
     fn reader(&self) -> Option<PrincipalId> {
         Some(self.peer.session.principal)
     }

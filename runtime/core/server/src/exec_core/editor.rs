@@ -217,8 +217,6 @@ impl mounts::Applied {
             value: Stored::Text(value.index_key().to_vec()),
             label: class,
         };
-        let value = overlay.part_text(field).cloned().unwrap_or(initial);
-        let label = value.label;
         let principal =
             (plan.relations[&address.0.relation].scope == Scope::PerUser).then_some(actor.0);
         let partition = if principal.is_some() {
@@ -226,31 +224,7 @@ impl mounts::Applied {
         } else {
             0
         };
-        result.upserts.push((
-            field.relation,
-            binding::Row {
-                id: field.row,
-                partition,
-                owner: *at.owner.as_bytes(),
-                issuer: None,
-                labels: binding::RowLabels {
-                    declared: label,
-                    derived: label,
-                    existence: label,
-                    link: label,
-                    integrity: label,
-                },
-                expiry: None,
-                version: 0,
-                occurrence: None,
-                fields: [(field.field, value.value.clone())].into(),
-                field_labels: [(field.field, label)].into(),
-                reference_labels: Default::default(),
-                visibility: Default::default(),
-            },
-        ));
-        result.parts.insert((at.instance, partition));
-        Ok(commonfabric_core_store::sequencer::PartEdit {
+        let mut edit = commonfabric_core_store::sequencer::PartEdit {
             field,
             instance: at.instance,
             principal,
@@ -258,9 +232,18 @@ impl mounts::Applied {
                 site: at.column(&column),
                 lineage: at.lineage,
                 owner: at.owner,
-                value,
+                value: initial,
             },
-        })
+        };
+        if let Some(value) = overlay.part_text(&edit) {
+            edit.write.value = value.clone();
+        }
+        result.upserts.push((
+            field.relation,
+            at.text_seed(field, partition, &edit.write.value),
+        ));
+        result.parts.insert((at.instance, partition));
+        Ok(edit)
     }
 }
 

@@ -36,7 +36,7 @@ pub(crate) fn imports(bytes: &[u8]) -> HostResult<Vec<Vec<u8>>> {
 #[derive(Clone, Default)]
 pub(super) struct Selection {
     pub directory: Option<DirectoryInputs>,
-    pub configured_lock: Option<Arc<PlanLock>>,
+    pub installed_part_lock: Option<Arc<PlanLock>>,
     pub excluded: BTreeSet<[u8; 32]>,
 }
 
@@ -44,7 +44,7 @@ impl Selection {
     /// A configured page and its saved parts share one lock, including
     /// when the page itself has no column bindings.
     pub fn part_lock(&self) -> Option<PlanLock> {
-        if let Some(lock) = &self.configured_lock {
+        if let Some(lock) = &self.installed_part_lock {
             return Some((**lock).clone());
         }
         let bytes = self.directory.as_ref()?.lock.as_deref()?;
@@ -934,6 +934,13 @@ impl BrowserBindings {
                     owner,
                     inputs,
                     selection: Arc::new(Selection {
+                        installed_part_lock: if directory.lock.is_none()
+                            && !plan.sub_plans.is_empty()
+                        {
+                            installed_lock(store, instance.plan)?.map(Arc::new)
+                        } else {
+                            None
+                        },
                         directory: Some(directory),
                         ..Default::default()
                     }),
@@ -1405,7 +1412,7 @@ impl BrowserBindings {
                         members: current.members.clone(),
                         selection: Arc::new(Selection {
                             directory: None,
-                            configured_lock: if plan.sub_plans.is_empty() {
+                            installed_part_lock: if plan.sub_plans.is_empty() {
                                 None
                             } else {
                                 installed_lock(store, *hash)?.map(Arc::new)

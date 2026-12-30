@@ -265,6 +265,12 @@ pub(crate) trait Source {
     ) -> Option<Option<(Stored, FactoredLabel)>> {
         None
     }
+    fn part_text(
+        &mut self,
+        _field: commonfabric_core_store::sequencer::text::Field,
+    ) -> Option<commonfabric_core_exec::runtime::collaborative::TextState> {
+        None
+    }
     fn checked_owners(&mut self) -> Option<Vec<Owner>> {
         None
     }
@@ -887,7 +893,7 @@ fn mount(
             let found = (&part.found, &*own);
             let mut world = application(eval, found, &child, row.id, captured, passed, labels)?;
             if !kept.is_empty() {
-                part_state::enter(&mut world, &child, kept, own, source.reader()?, labels)?;
+                part_state::enter(&mut world, &child, kept, own, source, labels)?;
             }
             // A lookup that fails empties only its own part (LANG-92).
             if matches!(part.found, Found::Failed) {
@@ -1472,6 +1478,14 @@ pub(super) struct EditorSource<'a, 's> {
 }
 
 impl Source for EditorSource<'_, '_> {
+    fn part_text(
+        &mut self,
+        field: commonfabric_core_store::sequencer::text::Field,
+    ) -> Option<commonfabric_core_exec::runtime::collaborative::TextState> {
+        commonfabric_core_exec::runtime::collaborative::durable::load(self.snapshot, field, false)
+            .ok()
+    }
+
     fn reader(&self) -> Option<PrincipalId> {
         Some(self.actor.principal)
     }
@@ -1558,6 +1572,18 @@ impl Source for EditorSource<'_, '_> {
 }
 
 impl Source for Windows<'_, '_, '_> {
+    fn part_text(
+        &mut self,
+        field: commonfabric_core_store::sequencer::text::Field,
+    ) -> Option<commonfabric_core_exec::runtime::collaborative::TextState> {
+        self.read
+            .store
+            .read_accounted(|s| {
+                commonfabric_core_exec::runtime::collaborative::durable::load(s, field, false)
+            })
+            .ok()
+    }
+
     fn reader(&self) -> Option<PrincipalId> {
         Some(self.read.actor.principal)
     }

@@ -3934,6 +3934,12 @@ use commonfabric_core_store::{
 
 type PersonalColumn = (LineageId, SiteId, Id, Labeled);
 
+pub(super) struct PartText {
+    pub field: commonfabric_core_store::sequencer::text::Field,
+    pub plan: Arc<crate::plans::verified::PlanAsset>,
+    pub row: binding::Row,
+}
+
 #[derive(Default)]
 pub(super) struct Effects {
     /// Who signed for the person, if no session takes part in the commit.
@@ -3953,6 +3959,7 @@ pub(super) struct Effects {
     pub session_columns: SessionColumns,
     pub child: Option<Child>,
     pub edits: Vec<commonfabric_core_exec::runtime::collaborative::durable::Write>,
+    pub part_text: Vec<PartText>,
     /// Full operation and value labels for the comparison of independent loads.
     pub edit_labels: Vec<commonfabric_core_kernel::FactoredLabel>,
     pub patterns: Vec<(LineageId, pattern::Configuration)>,
@@ -4053,6 +4060,12 @@ impl Effects {
             && self.session_columns == other.session_columns
             && self.child == other.child
             && self.edits == other.edits
+            && self.part_text.len() == other.part_text.len()
+            && self.part_text.iter().zip(&other.part_text).all(|(a, b)| {
+                a.field == b.field
+                    && a.row == b.row
+                    && a.plan.verified().hash() == b.plan.verified().hash()
+            })
             && self.edit_labels == other.edit_labels
             && self.patterns == other.patterns
             && self.flags == other.flags
@@ -4122,6 +4135,9 @@ impl Effects {
         }
         for (lineage, pattern) in &self.patterns {
             pattern.save(writer, *lineage)?;
+        }
+        for part in &self.part_text {
+            writer.own_text(Id::from_bytes(part.row.owner), part.field)?;
         }
         for &(owner, site, page, instance, child) in &self.parts {
             writer.record_part(owner, site, page, instance, child)?;

@@ -617,7 +617,7 @@ impl Writer<'_> {
     }
 
     /// The inverse index of edit histories that must leave with the owner.
-    pub(crate) fn own_text(&self, owner: Id, field: crate::sequencer::text::Field) -> Result<()> {
+    pub fn own_text(&self, owner: Id, field: crate::sequencer::text::Field) -> Result<()> {
         self.write_op(|db| {
             db.execute(
                 "INSERT OR IGNORE INTO owner_text(owner,lineage,relation,row_id) VALUES(?,?,?,?)",

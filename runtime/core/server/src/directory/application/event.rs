@@ -4452,14 +4452,33 @@ impl Execution<'_> {
                     .get(key)
                     .and_then(|r| r.fields.get(field))
                     .ok_or(ReasonClass::Invalid)?;
-                originals.insert(
-                    (key.clone(), *field),
-                    client::encode_field(
-                        plan,
-                        plan.relations[&key.relation].fields[field].ty.ty,
-                        initial,
-                    )?,
-                );
+                let value = client::encode_field(
+                    plan,
+                    plan.relations[&key.relation].fields[field].ty.ty,
+                    initial,
+                )?;
+                let address = (key.clone(), *field);
+                if let Some(at) = state.get(key) {
+                    let field = crate::exec_core::collaborative::field(plan, &address);
+                    if !effects.part_text.iter().any(|part| part.field == field) {
+                        let value = commonfabric_core_store::instances::Labeled {
+                            value,
+                            label: class(&initial.label)?,
+                        };
+                        let partition = if plan.relations[&key.relation].scope == Scope::PerUser {
+                            policy.partition
+                        } else {
+                            0
+                        };
+                        effects.part_text.push(super::compose::PartText {
+                            field,
+                            plan: plan.clone(),
+                            row: at.text_seed(field, partition, &value),
+                        });
+                    }
+                } else {
+                    originals.insert(address, value);
+                }
             }
         }
         commonfabric_core_exec::runtime::apply_rows_tracking_order(
@@ -4691,7 +4710,7 @@ impl Execution<'_> {
                     match def.scope {
                         Scope::PerSpace => {
                             space = true;
-                            overlay.parts.insert((instance, 0));
+                            overlay.parts.insert((at.instance, 0));
                             effects.shared_state.push((
                                 at.lineage,
                                 at.column(&column),
@@ -4702,10 +4721,10 @@ impl Execution<'_> {
                         Scope::PerUser => {
                             let (page, configured) =
                                 parent.as_ref().ok_or(ReasonClass::NotFound)?;
-                            personal.insert(instance, (&***page, *configured));
-                            overlay.parts.insert((instance, policy.partition));
+                            personal.insert(at.instance, (&***page, *configured));
+                            overlay.parts.insert((at.instance, policy.partition));
                             effects.personal_state(
-                                instance,
+                                at.instance,
                                 (at.lineage, at.column(&column), at.owner, value),
                             );
                         }
@@ -6559,8 +6578,31 @@ fn commit_batch(
                 ));
             }
             let (mut overlay, requests) = prepared.take().expect("single event");
+            // Handler assignments and typing advance the same history.
+            // Keep the mapper's working rows out of the page's catalog.
+            let mut parts = effects
+                .part_text
+                .iter()
+                .map(|part| (part, part.row.clone()))
+                .collect::<Vec<_>>();
             for write in &effects.edits {
-                write.stage(view, &mut overlay)?;
+                use commonfabric_core_exec::runtime::collaborative::durable::Write;
+                if let Write::Edit(field, ..) = write
+                    && let Some((part, row)) =
+                        parts.iter_mut().find(|(part, _)| part.field == *field)
+                {
+                    let start = overlay.upserts.len();
+                    overlay.upserts.push((field.relation, row.clone()));
+                    write.stage_in(view, &mut overlay, Some(&part.plan))?;
+                    *row = overlay
+                        .upserts
+                        .pop()
+                        .ok_or(binding::Error::Format("Missing part text"))?
+                        .1;
+                    overlay.upserts.truncate(start);
+                } else {
+                    write.stage(view, &mut overlay)?;
+                }
             }
             Ok((overlay, requests))
         },

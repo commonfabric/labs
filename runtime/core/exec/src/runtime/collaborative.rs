@@ -340,6 +340,17 @@ pub mod durable {
     impl Write {
         /// Stages the operation in the same transaction as its row.
         pub fn stage(&self, view: &OverlayView<'_>, overlay: &mut EventOverlay) -> Result<()> {
+            self.stage_in(view, overlay, None)
+        }
+
+        /// A part has no catalog table. Its verified plan supplies the
+        /// declaration for a handler edit just as for a direct edit.
+        pub fn stage_in(
+            &self,
+            view: &OverlayView<'_>,
+            overlay: &mut EventOverlay,
+            part: Option<&commonfabric_core_ir::plan::ExecutablePlan>,
+        ) -> Result<()> {
             match self {
                 Self::Clear(holder) => overlay.clear_anchors(*holder),
                 Self::Position(field, version, anchor) => {
@@ -347,7 +358,7 @@ pub mod durable {
                         .map_err(|_| Error::Format("Invalid selection version or offset"))?;
                 }
                 Self::Edit(target, edit, next, label) => {
-                    view.edit_text(overlay, *target, None, edit.changes().to_vec())?
+                    view.edit_text_of(overlay, *target, None, edit.changes().to_vec(), part)?
                         .map_err(|_| Error::Format("Invalid handler edit"))?;
                     let (_, updated) = overlay
                         .upserts

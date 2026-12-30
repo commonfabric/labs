@@ -55,6 +55,37 @@ pub(crate) struct Address {
 }
 
 impl Address {
+    /// The text mapper operates on ordinary rows. Only the value, label
+    /// and edit history survive this temporary row.
+    pub fn text_seed(
+        &self,
+        field: commonfabric_core_store::sequencer::text::Field,
+        partition: u32,
+        value: &Labeled,
+    ) -> binding::Row {
+        let label = value.label;
+        binding::Row {
+            id: field.row,
+            partition,
+            owner: *self.owner.as_bytes(),
+            issuer: None,
+            labels: binding::RowLabels {
+                declared: label,
+                derived: label,
+                existence: label,
+                link: label,
+                integrity: label,
+            },
+            expiry: None,
+            version: 0,
+            occurrence: None,
+            fields: [(field.field, value.value.clone())].into(),
+            field_labels: [(field.field, label)].into(),
+            reference_labels: Default::default(),
+            visibility: Default::default(),
+        }
+    }
+
     // A site may declare several fields of one scope. The storage visitor
     // keeps the value and label of each field together under its own key.
     pub fn column(&self, field: &FieldUse) -> SiteId {
@@ -120,8 +151,18 @@ pub(super) fn bind(
     let user = actor.0.map(u16::from);
     for (&id, field) in fields {
         let input = &part.inputs[&id];
-        if passed(&id) || input.wish.is_some() || input.scope.is_none() || values.contains_key(&id)
-        {
+        if input.wish.is_some() || input.scope.is_none() {
+            continue;
+        }
+        // The read input and the writable alias can be supplied separately.
+        // An explicit read stays bound to the page.
+        let aliases = || {
+            fields.iter().filter_map(|(&state, binding)| {
+                (binding == field && part.inputs[&state].scope.is_none() && !passed(&state))
+                    .then_some(state)
+            })
+        };
+        if (passed(&id) || values.contains_key(&id)) && aliases().next().is_none() {
             continue;
         }
         let relation = &part.relations[&field.relation];
@@ -133,7 +174,7 @@ pub(super) fn bind(
                 };
                 Some(value)
             }
-            None if column.ty.optional => None,
+            None if column.ty.optional || values.contains_key(&id) => None,
             None => continue,
         };
         let partition = match relation.scope {
@@ -159,6 +200,10 @@ pub(super) fn bind(
             let label = labels.intern(shape).ok()?;
             let label = labels.join_ids(&floor, &label).ok()?;
             client::decode_field(part, column.ty.ty, value, &label).ok()?
+        } else if let Some(value) = values.get(&id) {
+            let mut initial = value.clone();
+            initial.label = labels.join_ids(&floor, &initial.label).ok()?;
+            initial
         } else {
             default.map_or_else(
                 || Datum::new(Value::Undefined, floor.clone()),
@@ -175,18 +220,15 @@ pub(super) fn bind(
                 floor.clone(),
             )
         };
-        values.insert(
-            id,
+        values.entry(id).or_insert_with(|| {
             if column.storage == StorageClass::CollaborativeText {
                 reference(false)
             } else {
                 datum.clone()
-            },
-        );
-        for (&state, binding) in fields {
-            if binding == field && part.inputs[&state].scope.is_none() && !passed(&state) {
-                values.insert(state, reference(true));
             }
+        });
+        for state in aliases() {
+            values.insert(state, reference(true));
         }
         addresses.insert(row.clone(), address.clone());
         let stored = rows
@@ -205,10 +247,11 @@ pub(super) fn enter(
     part: &ExecutablePlan,
     rows: BTreeMap<RowKey, commonfabric_core_exec::Row>,
     policies: &PartPolicies,
-    actor: PrincipalId,
+    source: &mut impl mounts::Source,
     labels: &mut LabelDictionary,
 ) -> Option<()> {
     use commonfabric_core_exec::runtime::Destination;
+    let actor = source.reader()?;
     for (key, row) in rows {
         let relation = &part.relations[&key.relation];
         let declared = &relation.policies;
@@ -229,6 +272,12 @@ pub(super) fn enter(
                 .field_labels
                 .insert((key.relation, field), floor.clone());
             let def = &relation.fields[&field];
+            if def.storage == StorageClass::CollaborativeText && relation.scope != Scope::PerSession
+            {
+                let address = (key.clone(), field);
+                let stored = collaborative::field(part, &address);
+                world.text.insert(address, source.part_text(stored)?);
+            }
             let policy =
                 commonfabric_core_exec::cfc::field_destination(world, declared, def, floor).ok()?;
             world

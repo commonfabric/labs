@@ -201,11 +201,10 @@ pub(crate) fn passes_storage<'a>(
                     let bound =
                         |id: &InputId| site.bindings.contains_key(id) || bindings.contains_key(id);
                     let child = child.installed.verified();
-                    if part_state::keeps(&child, bound) {
-                        passes = true;
-                    } else if lookups::keeps_field(&child, bound) {
+                    if lookups::keeps_field(&child, bound) {
                         return false;
                     }
+                    passes |= part_state::keeps(&child, bound);
                 }
             }
         }

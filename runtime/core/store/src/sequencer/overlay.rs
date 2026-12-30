@@ -92,11 +92,18 @@ impl OverlayView<'_> {
     }
 
     /// Reads the last accepted edit of a part in this batch.
-    pub fn part_text(&self, field: super::text::Field) -> Option<&crate::instances::Labeled> {
+    pub fn part_text(&self, target: &super::PartEdit) -> Option<&crate::instances::Labeled> {
         self.part_text
             .iter()
             .rev()
-            .find(|edit| edit.field == field)
+            .find(|edit| {
+                edit.field == target.field
+                    && edit.instance == target.instance
+                    && edit.principal == target.principal
+                    && edit.write.owner == target.write.owner
+                    && edit.write.lineage == target.write.lineage
+                    && edit.write.site == target.write.site
+            })
             .map(|edit| &edit.write.value)
     }
 

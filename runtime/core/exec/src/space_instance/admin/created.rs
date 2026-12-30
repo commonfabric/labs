@@ -236,7 +236,20 @@ impl CreatedPlans<'_> {
     /// hash of their bundle. A save compares each instance under its own lock.
     pub fn created_locks(&self, lineage: LineageId) -> binding::Result<BTreeMap<Hash, Vec<u8>>> {
         let mut locks = BTreeMap::new();
-        for plan in self.store.read(|s| s.created_plans(lineage))? {
+        let mut plans = self.store.read(|s| s.created_plans(lineage))?;
+        // A part can still run a declaration from an earlier source bundle.
+        // Keep its lock even when there is no created instance of that plan.
+        let parts = self.store.read(|s| s.stored_parts(lineage))?;
+        if !parts.is_empty()
+            && let Some(root) = self.store.active_plan(lineage)?
+        {
+            for (hash, part) in self.referenced_imports(&self.plan(root)?, &[])? {
+                if parts.contains(&part.header.lineage) {
+                    plans.insert(hash);
+                }
+            }
+        }
+        for plan in plans {
             if let Some(bundle) = self.store.source_bundle_hash(plan)?
                 && !locks.contains_key(&bundle)
                 && let Some(lock) = self.store.source_lock(plan)?
