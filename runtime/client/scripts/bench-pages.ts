@@ -356,6 +356,8 @@ const acceptedSchema = z.record(
       costSchema.extend({
         /** Whether the page shows the effect before the server answers. */
         local: z.boolean(),
+        /** Rows read on the first press, before later presses can reuse them. */
+        firstRows: z.number().optional(),
       }),
     ),
   }),
@@ -377,6 +379,7 @@ export function workOf(pages: Record<string, Samples>): Accepted {
       presses: Object.fromEntries(
         Object.entries(presses).map(([key, samples]) => [key, {
           local: samples.every((s) => s.local),
+          firstRows: samples[0].work.rows,
           ...cost(samples),
         }]),
       ),
@@ -421,6 +424,15 @@ export function regressions(accepted: Accepted, measured: Accepted): string[] {
         continue;
       }
       compare(label, old, press);
+      if (old.firstRows !== undefined) {
+        if (press.firstRows === undefined) {
+          found.push(label + ": missing row count for the first press");
+        } else if (press.firstRows > old.firstRows * (1 + limitPercent / 100)) {
+          found.push(
+            `${label}: first press grew from ${old.firstRows} to ${press.firstRows} rows`,
+          );
+        }
+      }
       if (old.local && !press.local) {
         found.push(label + ": the page now waits for the server");
       }
