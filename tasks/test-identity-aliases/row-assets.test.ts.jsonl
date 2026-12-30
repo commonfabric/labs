@@ -1,0 +1,2 @@
+{"date": "2026-12-28", "from": {"k": "unit", "s": "shell", "n": "shares Home's engine with two inline counters and retires only the removed view"}, "to": {"k": "unit", "s": "shell", "n": "shares one session with two counters and retires only the removed part"}}
+{"date": "2026-12-28", "from": {"k": "unit", "s": "shell", "n": "shows a refusal in the window from the end of a long page, an embedded page and an inline view"}, "to": {"k": "unit", "s": "shell", "n": "shows a refusal in the window from the end of a long page, an embedded page and a part"}}

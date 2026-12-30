@@ -98,6 +98,10 @@ export type Change =
     readonly event: unknown;
     readonly reason: Reason;
   }
+  /** The core withheld the view until it can draw it again. */
+  | { readonly kind: "ViewRefused"; readonly subId: number }
+  /** The subscription ended. The host reports the server's reason. */
+  | { readonly kind: "Ended"; readonly subId: number }
   /** The batch paints the new baseline of a view that the page already showed. */
   | { readonly kind: "Baseline" };
 
@@ -112,6 +116,9 @@ export type EventValue =
 
 /** The declared handles and payload of one template event. */
 export interface RenderEvent {
+  /** Name of the control for the local list of unsaved actions. */
+  readonly controlName?: string;
+
   /** The subscription that drew this binding. */
   readonly subId: number;
 

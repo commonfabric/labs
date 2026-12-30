@@ -122,7 +122,8 @@ It uses the core's admission, handler, commit, and labeled read paths.
 - `fills`, `presses`, and `lacks` select controls by role and accessible name
   in the principal's rendered template. Use `field(name)`, `button(name)`, or
   `control(role, name)`. With several instances, pass the instance last, as in
-  `button("Add flavor", poll)`. The runner evaluates bindings. Filling a
+  `button("Add flavor", poll)`. `ada.presses(button("Map"), { at: [0.25, 0.8] })`
+  presses at a place in the control. The runner evaluates bindings. Filling a
   `cf-input` or `cf-textarea` sends its `oncf-input` event and then its
   `onInput` event, if it binds both. Pressing an enabled paired control signs
   the event for its template, action, row and projected disclosures. Use

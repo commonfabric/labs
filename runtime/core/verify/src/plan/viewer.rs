@@ -14,6 +14,7 @@
 #[rustfmt::skip]
 const DRAWN: &[(&str, &[&str])] = &[
     ("*", &["title"]),
+    ("cf-author", &["value"]),
     ("cf-avatar", &["alt", "name", "size"]),
     ("cf-badge", &["color", "size", "variant"]),
     ("cf-button", &["color", "disabled", "size", "variant"]),
@@ -52,6 +53,8 @@ pub fn drawn_properties() -> impl Iterator<Item = (&'static str, &'static str)> 
 /// Every other property takes public data only.
 pub fn viewer_property(tag: &str, name: &str) -> bool {
     match (tag, name) {
+        // Only accessSpace can leave the page, to look up the root's title.
+        ("cf-access", "accessAct" | "accessSubject" | "accessRole" | "accessLimit" | "accessUntil" | "accessMembers") => true,
         // CLIENT-93: the renderer retains these arguments in the shell's
         // proposal. Only confirmation sends their values. Routing fields still
         // require a public sink.
@@ -100,6 +103,7 @@ mod tests {
             ("cf-profile-badge", "variant"),
             ("cf-select", "items"),
             ("cf-select", "value"),
+            ("cf-access", "accessSpace"),
             ("cf-space-act", "space"),
             ("cf-submit-input", "value"),
             ("cf-textarea", "resize"),
@@ -109,10 +113,12 @@ mod tests {
             assert!(!viewer_property(tag, name), "{tag} {name}");
         }
         for (tag, name) in [
+            ("cf-author", "value"),
             ("cf-avatar", "name"),
             ("cf-checkbox", "title"),
             ("cf-markdown", "content"),
             ("cf-pattern-install", "patternTitle"),
+            ("cf-access", "accessSubject"),
             ("cf-space-act", "subject"),
             ("cf-url-param", "value"),
         ] {

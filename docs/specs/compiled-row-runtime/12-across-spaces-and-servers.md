@@ -56,8 +56,10 @@ a stated durable position ([Store and commit](06-store-and-commit.md)).
 - **XSPACE-5.** The grant is evaluated at each read against the granting
   space's current durable state
   ([LABEL-52](08-labels-and-policy.md#grants-and-revocation)).
-- **XSPACE-6.** Every row that leaves a space passes the grant check and the
-  delivery check for the requesting viewer. This holds on every path: the
+- **XSPACE-6.** A read depends on the role of the viewer in the space
+  ([SPACE-10](21-spaces-and-membership.md#members-and-roles)) and the
+  label of the row. The source space checks the role and the kernel checks
+  the label, even for a reference on a page elsewhere. This covers the
   first rows, the target rows of a join, and the changes sent after a
   cursor.
 - **XSPACE-7.** The part of a query that runs against another space is a
@@ -85,7 +87,7 @@ a stated durable position ([Store and commit](06-store-and-commit.md)).
   run while the target is unavailable (VIEW-84), and a handler that only
   stores, passes, or compares the reference reads nothing and runs
   (DATA-14). `principalOf` over the reference reads the label of the row
-  it names, across the boundary as XSPACE-42 carries it (LANG-123).
+  it names, even across the boundary (LABEL-7, LANG-123).
 
 ### Multi-hop derivations and parked catch-up
 
@@ -370,9 +372,9 @@ over authenticated peer connections as follows:
   reference to the instance and an interface that names the verb. The same
   event can change the person's own session state. The runtime does not
   support a write, an effect, or a second call in it yet.
-  1. The event passes the checks of the calling space. A control needs only a
-     person who can read the page if its handler can change nothing there except
-     session state and does not require the owner (SHARE-22). The event's record
+  1. The event passes the checks of the calling space. A reader can use
+     a control unless it requires the owner. Each write needs the role for
+     its scope or the role declared by its handler (SHARE-22). The event's record
      holds the call and no outcome, so the client sees the event as admitted
      (CALL-18).
   2. The called space finds the verb through the caller's interface, as a
@@ -434,7 +436,7 @@ over authenticated peer connections as follows:
      calling space.
 
   No other clause is removed because a call crosses. That takes a declared
-  release, as within one space. Integrity crosses too (XSPACE-42).
+  release, as within one space. Integrity crosses too (LABEL-7).
 - **XSPACE-69.** The called space learns who acted, with which session key,
   when, which verb, and the argument. Its retry key is a digest that includes
   a random value, so it does not name the calling space or its position. The
@@ -684,14 +686,25 @@ after the first ([VIEW-87](07-queries-views-and-rules.md)).
   the space, or that the check cannot follow for another reason, an upgrade
   is checked against what the provider declares for that input. A verb whose
   arguments fit at an upgrade by their numbers alone, and not by name
-  (XSPACE-38), does not stop the upgrade. The binding stays, and a call of
-  that verb has the outcome `plan-changed` until one of the two plans has the
-  names of the other. A call has the same outcome wherever its verb no longer
-  takes its arguments or returns what the caller expects. A caller without the
-  role for the verb gets the same refusal as before the upgrade. The save, and
-  a check of it, have a notice for each binding of an input in the same space,
+  (XSPACE-38), does not stop the upgrade. The binding stays, and a call of that
+  verb has the outcome `plan-changed` until one of the two plans has the names
+  of the other. A call has the same outcome wherever its verb no longer takes
+  its arguments or returns what the caller expects. A caller without the role
+  for the verb gets the same refusal as before the upgrade. The save, and a
+  check of it, have a notice for each binding of an input in the same space,
   which names both patterns and the verb. There is no notice for a caller in
-  another space, for a reference in a row, or for a save on a branch.
+  another space, for a reference in a row, or for a save on a branch. A
+  reference that a row or an event holds is no binding. Neither an upgrade nor
+  the event checks its interface. A field that the plan asks for and that such
+  an instance does not give is unavailable where the plan reads it (VIEW-79),
+  also if the plan calls the field optional and the instance has it with another
+  type. The type of a field that is itself a reference to an instance includes
+  that instance's interface. The other fields of the instance and its view are
+  not affected.
+  A binding stays stored after one of its two instances is removed, because a
+  branch from before the removal still shows that instance. An upgrade does
+  not check the binding of a removed consumer. If the provider is removed,
+  the consumer can drop the input. An input it keeps must keep its kind.
 - **XSPACE-38.** When a binding is made, fields are matched by exported
   name and type as [DATA-34](05-data-model.md) says, and the binding stores
   the match. After that a field is matched by its identifier. It is never
@@ -726,9 +739,6 @@ Label identifiers are local to a space
   the header's components, each field's own label, and the labels carried
   inside a reference value. A record the receiver may not learn is redacted
   as the specification's rule on label metadata requires (§4.6.4).
-- **XSPACE-42.** Each field keeps its own integrity and provenance across
-  the boundary. They are not rebuilt from the row's label, from the
-  consumer's declarations, or from who delivered the row.
 - **XSPACE-43.** Confidentiality and integrity are checked separately. No
   value of one skips the check of the other.
 - **XSPACE-44.** A cached translation between two dictionaries is keyed by
@@ -792,7 +802,7 @@ Label identifiers are local to a space
 | A missing source reads as an empty relation | XSPACE-1, XSPACE-39 | T-XSPACE-1 | B-097 |
 | A foreign row's field is taken by position when its name is missing | XSPACE-37, XSPACE-38 | T-XSPACE-2 | B-098 |
 | A join across a boundary cannot tell an absent match from a present empty one | XSPACE-37, and the left join rule of module 07 | T-XSPACE-2 | B-099 |
-| Per-field integrity and provenance are rebuilt from the row label on import | XSPACE-42 | T-XSPACE-3 | B-100, C-149 |
+| Per-field integrity and provenance are rebuilt from the row label on import | LABEL-7 | T-XSPACE-3 | B-100, C-149 |
 | A foreign query transfers and scans the whole source for two matches | XSPACE-45 to XSPACE-48 | T-XSPACE-4 | B-101 |
 | A replaced space's label translations stay cached, and a reused identifier takes the old meaning | XSPACE-44, XSPACE-19 | T-XSPACE-5 | B-102 |
 | A public result skips the integrity check at a boundary | XSPACE-43 | T-XSPACE-5 | B-103 |

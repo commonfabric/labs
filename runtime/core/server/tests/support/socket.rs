@@ -26,6 +26,17 @@ use tokio_tungstenite::{
     tungstenite::{Message, client::IntoClientRequest},
 };
 
+/// Gives a message to a browser and returns what it paints.
+#[allow(dead_code)]
+pub(super) fn paint(browser: &mut Core, message: &[u8]) -> Vec<u8> {
+    let reply = browser.deliver(message);
+    assert!(reply.starts_with(b"CRAB\x01\x00"), "{reply:?}");
+    let clock = [b"CRAB\x01".as_slice(), &0f64.to_le_bytes()].concat();
+    let render = browser.tick(&clock);
+    assert!(render.starts_with(b"CRAB\x01\x00"), "{render:?}");
+    render
+}
+
 pub(super) struct Socket {
     pub(super) inner: WebSocketStream<MaybeTlsStream<TcpStream>>,
     pub instance: [u8; 32],
@@ -201,6 +212,7 @@ pub(super) async fn open_with_reader(
     let mut understands = vec!["base".into()];
     if matches!(kind, ClientKind::Engine(_)) {
         understands.push("list-reason".into());
+        understands.push(commonfabric_core_protocol::session::TAB_LIST_CHANGES.into());
     }
     open_with_features(url, signer, kind, reads_for, understands).await
 }
@@ -393,7 +405,19 @@ pub(super) async fn connect_view(
     paint: bool,
     view: u32,
 ) -> (Socket, FirstMessage) {
-    let (socket, token) = open_engine(format!("ws://{addr}/ws"), signer).await;
+    let opened = open_engine(format!("ws://{addr}/ws"), signer).await;
+    view_in(opened, addr, n, hash, paint, view).await
+}
+
+/// Opens a view in a session that is already open.
+pub(super) async fn view_in(
+    (socket, token): (Socket, [u8; 32]),
+    addr: SocketAddr,
+    n: u8,
+    hash: PlanHash,
+    paint: bool,
+    view: u32,
+) -> (Socket, FirstMessage) {
     let instance = lookup(
         addr,
         &format!("/spaces/{}", hex(&[n; 32])),

@@ -231,7 +231,7 @@ describe("bench-pages", () => {
     const cost = { bytes: 1000, rows: 10, syncs: 1, transactions: 1 };
     const page = (
       load: Partial<typeof cost>,
-      press: Partial<typeof cost & { local: boolean }> = {},
+      press: Partial<typeof cost & { local: boolean; firstRows: number }> = {},
     ): Accepted => ({
       counter: {
         load: { ...cost, ...load },
@@ -242,6 +242,17 @@ describe("bench-pages", () => {
     it("allows a tenth more bytes and rows", () => {
       expect(regressions(page({}), page({ bytes: 1100, rows: 11 })))
         .toEqual([]);
+    });
+
+    it("reports a costly first press even when the median stays low", () => {
+      const accepted = page({}, { firstRows: 10 });
+      expect(regressions(accepted, page({}, { firstRows: 11 }))).toEqual([]);
+      expect(regressions(accepted, page({}))).toEqual([
+        'counter, "Add": missing row count for the first press',
+      ]);
+      expect(regressions(accepted, page({}, { firstRows: 2000 }))).toEqual([
+        'counter, "Add": first press grew from 10 to 2000 rows',
+      ]);
     });
 
     it("reports growth, and a press that now waits for the server", () => {

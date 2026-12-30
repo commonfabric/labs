@@ -129,7 +129,6 @@ fn a_direct_request_ends_with_the_reason_when_its_profile_may_not_see_the_space(
     let mut world = World::new(vec![says("done")], json!({}));
     world.profile.ceiling = harness_records::Label(readable(&[1]));
     world.write_profiles();
-    world.configure(&json!({"gateways":{"kit":{"service":world.profile.ceiling}}}));
     let mut worker = pattern.start(&world, 2, 30_000);
     let result = worker.event(RESULT);
     pattern.check_arguments(&worker, &result, PRIVATE_SPACE);
@@ -142,12 +141,13 @@ fn a_private_key_raises_the_conversation_of_a_request() {
     let mut world = World::with_bakery(vec![calls("list_flavors", json!({})), held(says("done"))]);
     world.profile.ceiling.0.confidentiality =
         vec![vec![commonfabric_core_kernel::Atom::User(did(1))]];
-    world.profile.providers[0].destination = Some(harness_records::Destination::ToolEndpoint {});
+    let harness_records::ProviderSource::ToolEndpoint(endpoint) =
+        &mut world.profile.providers[0].source
+    else {
+        unreachable!()
+    };
+    endpoint.recipient = harness_records::Recipient::Everyone;
     world.write_profiles();
-    world.configure(&json!({
-        "gateways":{"kit":{"service":world.profile.ceiling}},
-        "destinations":{"tool_endpoint":harness_records::Label::default()}
-    }));
     let _worker = pattern.start(&world, 2, 30_000);
     assert!(world.gateway.wait_for_step(1, LIMIT));
     world.refused(1, "this conversation may not be sent there");
@@ -179,7 +179,6 @@ fn a_text_from_a_queue_that_is_not_the_connectors_is_quoted() {
         let private = vec![vec![commonfabric_core_kernel::Atom::User(did(1))]];
         world.profile.ceiling.0.confidentiality = private.clone();
         world.write_profiles();
-        world.configure(&json!({"gateways":{"kit":{"service":world.profile.ceiling}}}));
         let _worker = pattern.start(&world, 2, 30_000);
         assert!(world.gateway.wait_for_step(0, LIMIT));
         let event = turn_started(&world);
@@ -228,7 +227,6 @@ fn a_request_in_a_private_space_carries_the_readers_of_the_space() {
     );
     world.profile.ceiling = harness_records::Label(pattern.space.clone());
     world.write_profiles();
-    world.configure(&json!({"gateways":{"kit":{"service":world.profile.ceiling}}}));
     let mut worker = pattern.start(&world, 2, 30_000);
     let result = worker.event(RESULT);
     pattern.check_arguments(&worker, &result, "\"done\"");
@@ -940,9 +938,15 @@ fn a_job_records_a_browsing_answer_only_within_its_read_bound() {
             ],
             json!({"loop_tools":["delegate"],"child_profiles":["reader"],"ceiling":pattern.response.clone().unwrap_or_default()}),
         );
-        browsing_child(&world, &host, world.profile.ceiling.clone(), page.clone());
-        world.configure(
-            &json!({"gateways":{"kit":{"service":page}},"destinations":{"sites":{(SITE):page}}}),
+        browsing_child(
+            &world,
+            &host,
+            world.profile.ceiling.clone(),
+            if allowed {
+                json!(harness_records::Label::default())
+            } else {
+                page.clone()
+            },
         );
         let mut worker = run(&mut pattern, &world);
         let result = worker.event(RESULT);
@@ -968,7 +972,7 @@ fn a_job_records_a_browsing_answer_only_within_its_read_bound() {
         let event: harness_records::Event = serde_json::from_slice(&body).unwrap();
         assert_eq!(
             event.labels.unwrap().conversation.0.confidentiality,
-            pattern.response.unwrap_or_default().confidentiality
+            harness_records::Label::default().0.confidentiality
         );
     }
 }
@@ -991,9 +995,6 @@ fn a_private_job_cannot_start_a_public_browsing_child() {
     );
     let public = harness_records::Label::default();
     browsing_child(&world, &host, public.clone(), json!(public));
-    world.configure(
-        &json!({"gateways":{"kit":{"service":ceiling}},"destinations":{"sites":{(SITE):public}}}),
-    );
     let _worker = pattern.start(&world, 2, 30_000);
     assert!(world.gateway.wait_for_step(1, LIMIT));
     let requests = world.gateway.recorded();
@@ -1003,4 +1004,70 @@ fn a_private_job_cannot_start_a_public_browsing_child() {
     assert!(host.recorded().is_empty());
     // There is only the job's session. The denied delegation never ran.
     session_id(&world);
+}
+
+/// The server list contains only locators. A refused history write must
+/// leave the list live for a later removal, even with no model configured.
+#[test]
+fn request_lists_keep_following_removals_after_home_refuses_a_write() {
+    let world = World::new(vec![], json!({}));
+    let mut pattern = Pattern::new();
+    pattern.listing = Some("settled");
+    let mut worker = pattern.start(&world, 2, 30_000);
+    let settled = pattern.announcement(&mut worker, "completed");
+    worker.reply(&settled, false);
+    pattern.listing = Some("removed");
+    worker.update(&pattern);
+    let removed = pattern.announcement(&mut worker, "removed");
+    assert_ne!(settled.client_event_id, removed.client_event_id);
+    worker.reply(&removed, true);
+    worker.stop();
+    assert!(world.gateway.recorded().is_empty());
+}
+
+/// A terminal state has no next delta to trigger another write. Only a
+/// settled failure allows the worker to try a fresh event.
+#[test]
+fn home_retries_a_refused_removal_without_another_list_update() {
+    let world = World::new(vec![], json!({}));
+    let mut pattern = Pattern::new();
+    pattern.listing = Some("settled");
+    let mut worker = pattern.start(&world, 2, 30_000);
+    let older = pattern.announcement(&mut worker, "completed");
+    // The removal supersedes the in-flight write even if Home refuses
+    // both. Retrying completion after removal would restore the run.
+    pattern.listing = Some("removed");
+    worker.update(&pattern);
+    worker.reply(&older, false);
+    let first = pattern.announcement(&mut worker, "removed");
+    worker.reply(&first, false);
+    let retry = pattern.announcement(&mut worker, "removed");
+    assert_ne!(first.client_event_id, retry.client_event_id);
+    worker.receipt(
+        &retry,
+        commonfabric_core_protocol::outcome::Disposition::PlanChanged,
+    );
+    let after_update = pattern.announcement(&mut worker, "removed");
+    assert_ne!(retry.client_event_id, after_update.client_event_id);
+    worker.reply(&after_update, true);
+    worker.stop();
+    assert!(world.gateway.recorded().is_empty());
+}
+
+/// A disconnect before the receipt leaves the event uncertain. The next
+/// subscription finds the same terminal state and recovers the same event.
+#[test]
+fn home_replays_an_unacknowledged_status_after_reconnecting() {
+    let world = World::new(vec![], json!({}));
+    let mut pattern = Pattern::new();
+    pattern.listing = Some("settled");
+    let mut worker = pattern.start(&world, 2, 30_000);
+    let first = pattern.announcement(&mut worker, "completed");
+    worker.reconnect(&pattern);
+    let retry = pattern.announcement(&mut worker, "completed");
+    assert_eq!(first.client_event_id, retry.client_event_id);
+    assert_eq!(first.created_at_ms, retry.created_at_ms);
+    worker.reply(&retry, true);
+    worker.stop();
+    assert!(world.gateway.recorded().is_empty());
 }

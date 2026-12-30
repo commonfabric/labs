@@ -36,13 +36,49 @@ impl Runs {
 pub(super) struct Place {
     lines: Vec<tokio::sync::OwnedMutexGuard<()>>,
     worker: Option<OwnedSemaphorePermit>,
+    order: Option<Order>,
+}
+
+/// A wave that arrives while a run holds its turns must see the pause the
+/// run sets before it ends, even if the wave came before the first event.
+struct Order {
+    directory: Arc<Shared>,
+    spaces: BTreeSet<SpaceId>,
+    token: Arc<CancellationToken>,
+}
+
+impl Drop for Order {
+    fn drop(&mut self) {
+        self.directory
+            .waves
+            .lock()
+            .unwrap()
+            .release(&self.spaces, &self.token);
+    }
 }
 
 impl Place {
+    pub(super) fn begin(
+        &mut self,
+        directory: &Arc<Shared>,
+        waves: &mut Waves,
+        spaces: &BTreeSet<SpaceId>,
+    ) {
+        let token = Arc::new(CancellationToken::new());
+        let prior = waves.enqueue(spaces, &token);
+        debug_assert!(prior.is_empty());
+        self.order = Some(Order {
+            directory: directory.clone(),
+            spaces: spaces.clone(),
+            token,
+        });
+    }
+
     pub(super) fn worker(permit: OwnedSemaphorePermit) -> Self {
         Self {
             lines: Vec::new(),
             worker: Some(permit),
+            order: None,
         }
     }
 }
@@ -90,6 +126,8 @@ struct Taken {
     /// If the last change still waits for a rule: that change, from which depth
     /// it counts, and when the rules run for it again.
     deferred: Option<(i64, u32, RuleRetry)>,
+    /// Time spent running rules with the turn of the space.
+    elapsed: std::time::Duration,
     settled: Option<Settled>,
 }
 
@@ -188,9 +226,16 @@ impl Attempt {
             executed: Default::default(),
         };
         debug_assert_eq!(live.core.space_id(), consumer);
+        let began = std::time::Instant::now();
         let (live, busy) = directory.fire_queued(live, turn, held)?;
         let retry = deferred.lock().unwrap().remove(&id);
-        self.taken.lock().unwrap().deferred = retry.map(|retry| (id, depth, retry));
+        let elapsed = began.elapsed();
+        if matches!(retry, Some(RuleRetry::At(_) | RuleRetry::Undecided(_))) {
+            directory.waves.lock().unwrap().pause(held, elapsed);
+        }
+        let mut taken = self.taken.lock().unwrap();
+        taken.elapsed = elapsed;
+        taken.deferred = retry.map(|retry| (id, depth, retry));
         Ok((live, busy, Refreshed::Done))
     }
 }
@@ -338,7 +383,13 @@ impl Shared {
                     #[cfg(test)]
                     self.rest(key, false);
                 }
-                Settled::Deferred(at, limits) => {
+                Settled::Deferred(at, limits, elapsed) => {
+                    // A change can already be among those this attempt ran for.
+                    // Its notification must not shorten the pause (VIEW-112).
+                    tokio::select! {
+                        _ = self.stop.cancelled() => return,
+                        _ = self.next_round(elapsed) => (),
+                    }
                     tokio::select! {
                         _ = self.stop.cancelled() => return,
                         () = self.time_or_word(at, limits.as_ref()) => (),
@@ -536,8 +587,10 @@ impl Shared {
             }
             (_, Some(error), _) => Settled::Failed(error),
             (Some(last), None, Some((id, _, retry))) if last.id == id => match retry {
-                RuleRetry::At(at) => Settled::Deferred(Some(at), None),
-                RuleRetry::Undecided(at) => Settled::Deferred(at, last.writer.limits.clone()),
+                RuleRetry::At(at) => Settled::Deferred(Some(at), None, taken.elapsed),
+                RuleRetry::Undecided(at) => {
+                    Settled::Deferred(at, last.writer.limits.clone(), taken.elapsed)
+                }
                 RuleRetry::Reopened => {
                     let error = "This server refuses the plan of an instance";
                     crate::auth::log_error(&format!("{} wait", rules_of(key)), error);
@@ -562,7 +615,7 @@ pub(super) enum Settled {
     Failed(String),
     /// The last change waits until this time for the allowance of a rule, or for
     /// word about the session with these limits.
-    Deferred(Option<u64>, Option<Arc<SessionLimits>>),
+    Deferred(Option<u64>, Option<Arc<SessionLimits>>, std::time::Duration),
 }
 
 #[cfg(test)]

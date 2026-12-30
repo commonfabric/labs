@@ -242,7 +242,7 @@ impl Inputs {
             }
             let turn = live.source(space).ok_or_else(|| {
                 // Another turn can hold the provider for a moment.
-                if live.application.busy_sources.borrow().contains(&space) {
+                if live.notes.busy_sources.borrow().contains(&space) {
                     ReasonClass::Unavailable
                 } else {
                     ReasonClass::NotFound
@@ -412,13 +412,15 @@ impl Inputs {
                         }
                         if let Some(stored) = fields.get_mut(&id.0) {
                             if let TypeDef::Reference {
-                                kind: RefKind::Instance { interface },
+                                kind: RefKind::Instance { .. },
                             } = plan.types[column.ty.ty.0 as usize]
                             {
                                 let Value::Ref(instance) = stored else {
                                     return Err(invalid());
                                 };
-                                validate_handle(live, peer, hash, plan, interface, *instance)?;
+                                // Each read of a stored reference checks the
+                                // interface (XSPACE-37).
+                                readable_target(live, peer, *instance)?;
                             } else if has_reference(stored) {
                                 return Err(invalid());
                             } else {
@@ -587,6 +589,7 @@ impl Inputs {
         let stamp = |id| raised.get(&id).copied().unwrap_or(id);
         let declared = |id: PolicyId| stamp(stored[&id]);
         let mut rows = vec![];
+        let mut seeded = vec![];
         for (&relation, seeds) in &self.collections {
             let key = RelationKey {
                 lineage: instance.lineage,
@@ -594,6 +597,16 @@ impl Inputs {
             };
             let indexes = store.indexes(key)?;
             let rel = &plan.relations[&relation];
+            // The table can have the fields and the indexes of a later version.
+            let layout = if store.read(|s| Ok(s.follows(key, rel)))? {
+                None
+            } else {
+                let plans = crate::plans::verified::SpacePlans::default();
+                let writer = (plan, instance.plan);
+                let layout =
+                    super::layout::Layout::load(&mut store.reader()?, Some(&plans), key, writer);
+                Some(layout.map_err(AdminError::Refused)?)
+            };
             let label = rel.policies.existence.map_or(stamp(0), declared);
             for (i, fields) in seeds.iter().enumerate() {
                 let mut row = initial_occurrence(
@@ -612,9 +625,16 @@ impl Inputs {
                         row.field_labels.insert(id.0, stamp(0));
                     }
                 }
+                let mut own = row.clone();
+                let mut table = rel;
+                if let Some(layout) = &layout {
+                    table = layout
+                        .fit(rel, &mut row, |_| None, &Default::default())
+                        .map_err(AdminError::Refused)?;
+                }
                 for &index in &indexes {
                     let shape = row
-                        .index_label(rel, index, |id| classes.class_shape(id))
+                        .index_label(table, index, |id| classes.class_shape(id))
                         .ok_or_else(invalid)?;
                     let id = match classes.find_class(&shape) {
                         Some(id) => id,
@@ -624,6 +644,11 @@ impl Inputs {
                     };
                     row.visibility.insert(index, id);
                 }
+                own.visibility.clone_from(&row.visibility);
+                seeded.push(ConfirmedRow {
+                    relation,
+                    row: own.into(),
+                });
                 rows.push((key, row));
             }
         }
@@ -637,11 +662,7 @@ impl Inputs {
                 .ok_or_else(invalid)?;
             map.insert(class, labels.intern(shape).map_err(|_| invalid())?);
         }
-        let seeds = rows.iter().map(|(key, r)| ConfirmedRow {
-            relation: key.relation,
-            row: r.clone().into(),
-        });
-        client::materialize(&policy, plan, seeds, &mut labels, &map).map_err(|_| invalid())?;
+        client::materialize(&policy, plan, seeded, &mut labels, &map).map_err(|_| invalid())?;
         Ok(InitialState {
             external: self.external.clone(),
             descriptor: None,
@@ -1341,7 +1362,7 @@ impl Reference {
             return false;
         };
         let nobody = make_principal(0, &[]);
-        let requirement = Clearance::new(&nobody, &floor, self.position);
+        let requirement = Clearance::new(&nobody, &floor, self.position, None);
         !floor.is_empty() && requirement.allows(&self.evidence)
     }
 
@@ -1935,8 +1956,27 @@ impl Live {
     }
 }
 
-/// Recheck every incoming handle against the active instance and the
-/// independently verified provider, including references inside event records.
+/// Finds an instance that the peer may read.
+fn readable_target(live: &Live, peer: &Peer, instance: [u8; 32]) -> Result<InstancePlan> {
+    let target = live
+        .instance_plan(peer, instance, None)
+        .ok_or(ReasonClass::NotFound)?;
+    if !peer.direct_read(live).is_some_and(|r| r.can_read()) {
+        return Err(peer.missing_role(live, Role::Reader).into());
+    }
+    if live
+        .core
+        .store()
+        .read(|s| s.instance_label(Id::from_bytes(instance)))?
+        .is_some_and(|c| c != 0)
+    {
+        return Err(ReasonClass::Policy.into());
+    }
+    Ok(target)
+}
+
+/// Checks an instance that is bound to an input against the interface of the
+/// input.
 pub(super) fn validate_handle(
     live: &Live,
     peer: &Peer,
@@ -1957,20 +1997,7 @@ fn validate_target(
     interface: InterfaceId,
     instance: [u8; 32],
 ) -> Result<PlanHash> {
-    let target = live
-        .instance_plan(peer, instance, None)
-        .ok_or(ReasonClass::NotFound)?;
-    if !peer.direct_read(live).is_some_and(|r| r.can_read()) {
-        return Err(peer.missing_role(live, Role::Reader).into());
-    }
-    if live
-        .core
-        .store()
-        .read(|s| s.instance_label(Id::from_bytes(instance)))?
-        .is_some_and(|c| c != 0)
-    {
-        return Err(ReasonClass::Policy.into());
-    }
+    let target = readable_target(live, peer, instance)?;
     let expected = plan
         .interface
         .requires
@@ -2279,7 +2306,8 @@ pub(in crate::directory) fn rebind(
             row.fields.insert(field, value.clone());
             row.field_labels.insert(field, label);
             let labels = LabelStore::open(live.core.store()).map_err(|_| invalid())?;
-            exec_core::index_classes(&mut row, table, &labels).map_err(|_| invalid())?;
+            exec_core::index_classes(&mut row, table, &labels, |shape| labels.find_class(shape))
+                .map_err(|_| invalid())?;
             result.push((key, row));
         }
     }

@@ -173,6 +173,11 @@ impl Catalog {
             .prepare("SELECT 1 FROM sqlite_schema WHERE type='index' AND name='watching_rules'")?
             .exists([])?;
         let tx = db.transaction()?;
+        tx.execute_batch(
+            "CREATE TABLE IF NOT EXISTS request_spaces(
+            space_id BLOB, person BLOB, PRIMARY KEY(space_id,person)) WITHOUT ROWID;
+            CREATE INDEX IF NOT EXISTS requests_by_person ON request_spaces(person,space_id);",
+        )?;
         for table in ["rule_intents", "rule_queue"] {
             let columns =
                 format!("SELECT count(*),sum(name='depth') FROM pragma_table_info('{table}')");
@@ -417,6 +422,7 @@ impl Catalog {
         tx.execute("DELETE FROM rule_queue WHERE consumer=?", [id])?;
         tx.execute("DELETE FROM rule_intents WHERE consumer=?", [id])?;
         tx.execute("DELETE FROM rule_cuts WHERE consumer=?", [id])?;
+        tx.execute("DELETE FROM request_spaces WHERE space_id=?", [id])?;
         tx.execute("DELETE FROM follows WHERE space_id=?", [id])?;
         tx.execute("DELETE FROM export_consumers WHERE consumer=?", [id])?;
         tx.execute("DELETE FROM view_sources WHERE consumer=?", [id])?;
@@ -445,6 +451,7 @@ impl Catalog {
             [id],
         )?;
         tx.execute("DELETE FROM rule_cuts WHERE consumer=?1 OR source=?1", [id])?;
+        tx.execute("DELETE FROM request_spaces WHERE space_id=?", [id])?;
         tx.execute("DELETE FROM follows WHERE space_id=?", [id])?;
         tx.execute(
             "DELETE FROM export_consumers WHERE consumer=?1 OR source_space=?1",
@@ -594,6 +601,39 @@ impl Catalog {
         )?;
         Ok(rows
             .query_map([nanos(now)?], |r| r.get(0))?
+            .collect::<Result<_, _>>()?)
+    }
+
+    /// This index only locates spaces. A read checks the current membership,
+    /// request, lease and labels in one snapshot of each space.
+    pub fn replace_requests(&self, space: SpaceId, people: &[PrincipalId]) -> HostResult<()> {
+        let mut db = self.db();
+        let mut indexed =
+            db.prepare("SELECT person FROM request_spaces WHERE space_id=? ORDER BY person")?;
+        let current = indexed
+            .query_map([space], |r| Ok(PrincipalId(r.get(0)?)))?
+            .collect::<Result<Vec<_>, _>>()?;
+        drop(indexed);
+        if current == people {
+            return Ok(());
+        }
+        let tx = db.transaction()?;
+        tx.execute("DELETE FROM request_spaces WHERE space_id=?", [space])?;
+        for person in people {
+            tx.execute("INSERT INTO request_spaces VALUES(?,?)", [space, person.0])?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn request_spaces(&self, person: PrincipalId) -> HostResult<Vec<SpaceId>> {
+        let db = self.db();
+        let mut rows = db.prepare(
+            "SELECT space_id FROM request_spaces LEFT JOIN active USING(space_id)
+            WHERE person=? AND (creating IS NULL OR creating=0) ORDER BY space_id",
+        )?;
+        Ok(rows
+            .query_map([person.0], |r| r.get(0))?
             .collect::<Result<_, _>>()?)
     }
 
@@ -1588,6 +1628,20 @@ impl Catalog {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn requests_stay_listed_when_the_space_parks_and_leave_on_release() {
+        let dir = tempfile::tempdir().unwrap();
+        let catalog = Catalog::open(dir.path(), false).unwrap();
+        let (person, space) = (PrincipalId([1; 32]), [2; 32]);
+        assert!(catalog.reserve(space, person.0, 1).unwrap());
+        catalog.mark_open(space, person.0).unwrap();
+        catalog.replace_requests(space, &[person]).unwrap();
+        catalog.parked(space).unwrap();
+        assert_eq!(catalog.request_spaces(person).unwrap(), [space]);
+        catalog.release(space).unwrap();
+        assert!(catalog.request_spaces(person).unwrap().is_empty());
+    }
 
     #[test]
     fn a_page_and_a_follow_leave_what_a_rule_reads_in_place() {

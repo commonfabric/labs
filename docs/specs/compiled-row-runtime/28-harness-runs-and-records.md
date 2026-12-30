@@ -232,9 +232,9 @@ and this section is built on its proposal.
 
 - **RUN-15.** With `serve --requests`, the harness holds a chain of
   delegations for each person it serves, opens an engine session for each, and
-  follows the notices in that person's home space
-  ([EFFECT-64](10-effects-and-agents.md)), which it finds from the person's
-  principal. It reaches each request through its notice's reference
+  follows that person's `requests` with `all` and `includeRemoved` on the server
+  ([EFFECT-85](10-effects-and-agents.md)). It reads the request from the
+  space that the list names
   ([READ-14](19-interface-and-reads.md)). It takes no request of a person it
   holds no chain for. The configuration lists the profiles that a person's
   requests may name. A request gets the one that it names, or the first where it
@@ -273,8 +273,7 @@ and this section is built on its proposal.
      may have acted. A part whose label names another person or an outside
      source, or holds another person's evidence, is quoted material, and every
      other part is context. The labels that a request states for its parts count
-     only in the server's own request pattern, where the connector wrote them
-     (EFFECT-62). In a queue of another pattern, every part of such a request,
+     only on the space instance, where the engine stored them (EFFECT-85). In a queue of another pattern, every part of such a request,
      its schema and the names of its inputs are quoted material with the label
      that the engine gives the field, and none is a command. The schema of the
      result is the pattern's text. It is a part of the prompt with the request's
@@ -295,8 +294,7 @@ and this section is built on its proposal.
      row names, so a harness that has lost its claim cannot write a
      result, whether or not it has learned of the loss.
 
-  The claim, the lease, and the result are rows of a pattern, and the
-  harness holds no queue of its own.
+  The outbox in the space that asked holds the claim, lease and result.
 - **RUN-27.** A harness that restarts resumes the run of a request it had
   claimed (RUN-25), after it has read that its claim still holds. Where the
   requester has canceled the request, the run and its children end `cancelled`
@@ -306,9 +304,8 @@ and this section is built on its proposal.
   another claimant has held the request since, no provider is asked, and the
   record says that each such call was sent and that its effect is unknown. A
   harness learns this from the request's row while the row is within the view
-  it follows. A harness that was stopped when the notice was removed from the
-  home (EFFECT-64) does not visit the request again, and its stored run stays
-  in flight and does nothing. Where another
+  it follows. A harness that restarts also checks a canceled request on
+  the server list if its own run is still in flight. Where another
   claimant holds the request, the run fails with the class `superseded` and
   makes no further call. A second harness that takes a request whose lease has
   ended starts a new run from the request's prompt: it does not hold the first
@@ -433,8 +430,7 @@ and this section is built on its proposal.
 
   An export also cannot show the comparison that allowed a model request:
   the request's decision is recorded only where the request was refused or
-  is a gap, and the snapshot does not hold the label of the gateway's
-  service.
+  is a gap, and the snapshot lists native tools without their recipients.
 
   _Open question._ A direct command passes the gate on its authority alone
   (AGENT-30), whatever labels the call's input has, and AUD-21 then shows

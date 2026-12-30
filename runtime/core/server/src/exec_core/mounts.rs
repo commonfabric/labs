@@ -27,6 +27,18 @@ use std::{
     rc::Rc,
 };
 
+/// The view of `part` that a page of `host` draws at `place`, if it draws one.
+pub(super) fn drawn_view(
+    host: &VerifiedPlan,
+    place: SubPlanUseId,
+    part: &VerifiedPlan,
+) -> Option<ViewId> {
+    if host.interface.ref_outputs.contains_key(&place) {
+        return Some(host.slot_output(place, part)?.0);
+    }
+    web_view(part).or(part.interface.delegate_mount)
+}
+
 /// Checked static leaves from one pass over a viewer's projection. The
 /// packed inputs carry resolved labels, including nested deadlines, across
 /// changes of the projection's label dictionary.
@@ -199,9 +211,10 @@ impl Places {
     }
 }
 
-/// The parts of one page by plan and by the wishes that the page leaves open.
-/// A lookup depends on nothing that a page binds, so all rows of a list share
-/// what their part looks up.
+/// The parts of one page by plan and by the wishes that the page leaves open. A
+/// lookup depends on nothing that a page binds, so all rows of a list share what
+/// their part looks up. An instance that only the parts read is projected once for
+/// all of them.
 #[derive(Default)]
 pub(crate) struct SharedParts {
     /// A referenced program supplies the lock for all its nested parts.
@@ -224,13 +237,17 @@ impl SharedParts {
 
 struct SharedPart {
     found: Found,
+    /// The contexts that also have instances which `found` lacks, by those
+    /// instances. Each row copies its context, so no context has the instances of
+    /// other rows.
+    with_instances: BTreeMap<Handles, Found>,
     /// The parts of this part.
     parts: SharedParts,
 }
 
 /// The result of what a part looks up.
 enum Found {
-    /// The page binds every wish of the part.
+    /// The page has every value that the part reads.
     Nothing,
     Failed,
     /// The context of the part, without the rows and values that its page binds.
@@ -265,12 +282,15 @@ pub(crate) trait Source {
     /// Finds the program of the pattern that a reference names. The world of the
     /// instance `id` knows the reference by `number`.
     fn program(&mut self, id: [u8; 32], number: SubPlanUseId) -> Option<Arc<Program>>;
-    /// Supplies the wishes `open` of a part, which its page does not bind. One
-    /// without a value does not fail the page.
+    /// Supplies the wishes `open` of a part, which its page does not bind, and
+    /// projects `instances`, which its page does not read. One without a value does
+    /// not fail the page.
+    #[allow(clippy::too_many_arguments)]
     fn look_up(
         &mut self,
         part: &VerifiedPlan,
         open: &BTreeSet<InputId>,
+        instances: &Handles,
         page: &Evaluator,
         world: &mut World,
         labels: &mut LabelDictionary,
@@ -612,7 +632,9 @@ fn mount(
             let assets = source.assets(hash)?;
             let asset = assets.entries.get(&hash)?;
             let provider = asset.installed.verified();
-            if !host.accepts_mount(*interface, &provider) || !query.parameters.is_empty() {
+            // The view of an instance reads nothing through the page's interface,
+            // which can ask for more than the instance gives.
+            if !query.parameters.is_empty() {
                 return None;
             }
             if query.name.current.index_key() != b"[UI]" {
@@ -762,7 +784,10 @@ fn mount(
                     } else {
                         let mut world = captured_world(eval.world, &Default::default());
                         own.enter(&mut world);
-                        match source.look_up(&child, open, eval, &mut world, labels, next.as_ref()?)
+                        let instances = Handles::new();
+                        let trail = next.as_ref()?;
+                        match source
+                            .look_up(&child, open, &instances, eval, &mut world, labels, trail)
                         {
                             None => Found::Failed,
                             Some(()) => {
@@ -785,6 +810,7 @@ fn mount(
                             ..Default::default()
                         },
                         found,
+                        with_instances: BTreeMap::new(),
                     };
                     let kept = contexts.get();
                     if !matches!(part.found, Found::Context(_)) {
@@ -797,26 +823,78 @@ fn mount(
                     }
                 }
             };
-            looks_up = !matches!(part.found, Found::Nothing);
+            let own_program = matches!(site.target, SubPlanTarget::Plan { .. });
+            let instances = match &part.found {
+                Found::Failed => Some(Handles::new()),
+                // A page reads all that a part of its own program can ask for.
+                Found::Nothing if own_program => Some(Handles::new()),
+                Found::Nothing => {
+                    unread_instances((eval.world, None), &child, &values, eval, labels)
+                }
+                Found::Context(context) => {
+                    let page = own_program.then_some(eval.world);
+                    unread_instances((context, page), &child, &values, eval, labels)
+                }
+            };
+            let Some(instances) = instances else {
+                return Some(());
+            };
+            let once;
+            let found = if instances.is_empty() {
+                &part.found
+            } else {
+                match part.with_instances.entry(instances) {
+                    Entry::Occupied(entry) => &*entry.into_mut(),
+                    Entry::Vacant(entry) => {
+                        let mut world = match &part.found {
+                            Found::Context(context) => World::clone(context),
+                            Found::Nothing | Found::Failed => {
+                                let mut world = captured_world(eval.world, &Default::default());
+                                own.enter(&mut world);
+                                world
+                            }
+                        };
+                        let (open, trail) = (BTreeSet::new(), next.as_ref()?);
+                        let wanted = entry.key();
+                        let read =
+                            source.look_up(&child, &open, wanted, eval, &mut world, labels, trail);
+                        if read.is_none() {
+                            return Some(());
+                        }
+                        let found = Found::Context(world.into());
+                        let contexts = &part.parts.contexts;
+                        if contexts.get() < SharedParts::MAX_CONTEXTS {
+                            contexts.set(contexts.get() + 1);
+                            &*entry.insert(found)
+                        } else {
+                            once = found;
+                            &once
+                        }
+                    }
+                }
+            };
+            looks_up = !matches!(found, Found::Nothing);
             if review.is_some() {
                 inputs = values.clone();
             }
             let captured = (values, relations);
             let passed = |id: &InputId| captures.contains_key(id);
-            let found = (&part.found, &*own);
-            let world = application(eval, found, &child, row.id, captured, passed, labels)?;
+            let world = application(eval, (found, own), &child, row.id, captured, passed, labels);
+            let Some(world) = world else {
+                if matches!(site.target, SubPlanTarget::Reference { .. }) {
+                    return Some(());
+                }
+                return None;
+            };
             // A lookup that fails empties only its own part (LANG-92).
-            if matches!(part.found, Found::Failed) {
+            if matches!(found, Found::Failed) {
                 return Some(());
             }
             nested = &mut part.parts;
-            let view = if host.interface.ref_outputs.contains_key(sub_plan) {
-                host.slot_output(*sub_plan, &child)?.0
-            } else {
-                let Some(view) = web_view(&child).or(child.interface.delegate_mount) else {
-                    return Some(());
-                };
-                view
+            let Some(view) = drawn_view(host, *sub_plan, &child) else {
+                // A place that needs an output which the part lacks has failed.
+                let output = host.interface.ref_outputs.contains_key(sub_plan);
+                return (!output).then_some(());
             };
             (
                 hash,
@@ -1122,6 +1200,42 @@ fn captured(
     Some((values, relations))
 }
 
+/// The instances that a part gets and of which `context` does not have all that the
+/// part can ask for. A page does not know the contract that a part of another
+/// program has for them. If `page` is given, only what it has is asked for: a
+/// context that rows share can be older than what the page of this row got.
+/// Nothing may tell where a reference leads that this person may not read, so such
+/// a reference is not followed.
+fn unread_instances(
+    (context, page): (&World, Option<&World>),
+    part: &VerifiedPlan,
+    values: &BTreeMap<InputId, Datum>,
+    eval: &Evaluator,
+    labels: &mut LabelDictionary,
+) -> Option<Handles> {
+    let read = |world: &World, id, interface| {
+        part.interface.requires.get(&interface).is_none_or(|asked| {
+            asked.outputs.is_empty() && !asked.has_member_queries()
+                || provider::projected(part, world, id, interface)
+        })
+    };
+    let clearance = eval.session.clearance();
+    let mut instances = Handles::new();
+    for (id, value) in values {
+        if !commonfabric_core_exec::cfc::readable(value, clearance, labels).ok()? {
+            continue;
+        }
+        let ty = part.inputs.get(id)?.ty;
+        commonfabric_core_exec::instances::visit_handles(part, ty, value, &mut |id, interface| {
+            if !read(context, id, interface) && page.is_none_or(|page| read(page, id, interface)) {
+                instances.entry(id).or_default().insert(interface);
+            }
+        })
+        .ok()?;
+    }
+    Some(instances)
+}
+
 /// Gives a part the rows and values that `row` binds. A part that looks nothing
 /// up has the context of its page.
 fn application(
@@ -1138,13 +1252,18 @@ fn application(
         eval::with_presence, runtime::ArraySource, space_instance::instance_interface,
     };
     let array_input = |id| Some(child.is_list(child.inputs.get(&id)?.ty));
+    let context = match found {
+        Found::Context(context) => &**context,
+        Found::Nothing | Found::Failed => eval.world,
+    };
     let mut arrays = BTreeMap::new();
     let mut withheld = BTreeMap::new();
     // The child reads an instance through its parent's projection. Both plans
     // have one ID for the contract, because an ID comes from the program's
-    // lineage and the contract's shape. A contract of another program matches
-    // no projection. The choice of the instance adds its confidentiality to
-    // each member, as it does for a member the child reads in a function.
+    // lineage and the contract's shape. A part of another program reads it through
+    // a projection of its own (`unread_instances`). The choice of the instance
+    // adds its confidentiality to each member, as it does for a member the child
+    // reads in a function.
     for (&id, member) in &child.interface.member_inputs {
         let Some(instance) = values.get(&member.instance) else {
             continue;
@@ -1157,11 +1276,11 @@ fn application(
         };
         let export = member.export;
         let slot = (*handle, interface, Some(export));
-        if let Some(source) = eval.world.withheld.source(&slot) {
+        if let Some(source) = context.withheld.source(&slot) {
             withheld.insert(id, source);
             continue;
         }
-        let Some(mut value) = projected_member(eval.world, *handle, interface, export) else {
+        let Some(mut value) = projected_member(context, *handle, interface, export) else {
             continue;
         };
         value.label = labels.observe(&value.label, &instance.label).ok()?;
@@ -1174,7 +1293,19 @@ fn application(
         .map(|id| (id, row))
         .collect();
     let mut parameters = BTreeMap::new();
+    // The page supplies the address. The child uses its own input number
+    // both when drawing the control and when replaying the gesture.
+    let mut inputs = Vec::new();
     for (id, value) in values {
+        if let Value::Reference(Reference::Field {
+            row,
+            field,
+            writable: true,
+        }) = &*value.value
+        {
+            inputs.push((id, (row.clone(), *field)));
+            relations.insert(row.relation);
+        }
         let mut pending = vec![&value];
         while let Some(value) = pending.pop() {
             if let Value::Reference(Reference::Row(key)) = &*value.value {
@@ -1211,6 +1342,7 @@ fn application(
         }
     };
     own.label_own_lists(child, &relations, &mut world, labels);
+    world.inputs.extend(inputs);
     world.query_parameters.extend(parameters);
     world.member_arrays.extend(arrays);
     world.left_out = left_out;
@@ -1234,6 +1366,7 @@ pub(crate) fn captured_world(
     relations: &std::collections::BTreeSet<RelationId>,
 ) -> World {
     let mut world = World {
+        prediction_lists: None,
         issue_instance: parent.issue_instance,
         issues: None,
         lent: Default::default(),
@@ -1245,6 +1378,7 @@ pub(crate) fn captured_world(
         references: parent.references.clone(),
         deferred: parent.deferred.clone(),
         configured: parent.configured.clone(),
+        patterns: parent.patterns.clone(),
         listing_omissions: parent.listing_omissions.clone(),
         scoped_fields: parent.scoped_fields.clone(),
         member_writers: parent.member_writers.clone(),
@@ -1259,6 +1393,7 @@ pub(crate) fn captured_world(
         positions: parent.positions.clone(),
         text: parent.text.clone(),
         wishes: parent.wishes.clone(),
+        services: Default::default(),
         inputs: Default::default(),
         left_out: Default::default(),
         embeddings: parent.embeddings.clone(),
@@ -1321,7 +1456,11 @@ fn capture_rows(
 
 /// Projects children at their parent's image position. Only the released
 /// mounts and their handle dependencies survive this read.
-pub(super) struct Windows<'a, 'b> {
+pub(super) struct Windows<'a, 'b, 's> {
+    /// The address bindings of all the parts in this walk.
+    pub part_targets: Option<&'a binding::Snapshot<'s>>,
+    /// Whether this snapshot has any stored references to other spaces.
+    pub has_external_instances: Option<bool>,
     pub owners: Option<Vec<Owner>>,
     pub previous: Leaves,
     pub read: &'a projection::Read<'b>,
@@ -1331,12 +1470,21 @@ pub(super) struct Windows<'a, 'b> {
     pub places: Places,
 }
 
-impl Windows<'_, '_> {
+impl Windows<'_, '_, '_> {
     /// Where the instance of a reference is stored. `None` if it cannot be read.
-    fn target(&self, id: Id) -> Option<ExternalInstance> {
+    fn target(&mut self, id: Id) -> Option<ExternalInstance> {
         let read = self.read;
-        if let Some(target) = read.store.read(|s| s.external_instance(id)).ok()? {
-            return Some(target);
+        // A space that holds only local references needs one miss on the
+        // shared snapshot, even when the page shows hundreds of cards.
+        if self.has_external_instances != Some(false) {
+            let snapshot = self.part_targets?;
+            if let Some(target) = snapshot.external_instance(id).ok()? {
+                self.has_external_instances = Some(true);
+                return Some(target);
+            }
+            if self.has_external_instances.is_none() {
+                self.has_external_instances = Some(snapshot.has_external_instances().ok()?);
+            }
         }
         let session = read.host.roots.sessions.get(&read.actor.id);
         let homes = &read.host.roots.homes;
@@ -1348,7 +1496,7 @@ impl Windows<'_, '_> {
     }
 }
 
-impl Source for Windows<'_, '_> {
+impl Source for Windows<'_, '_, '_> {
     fn checked_owners(&mut self) -> Option<Vec<Owner>> {
         self.owners.take()
     }
@@ -1445,6 +1593,7 @@ impl Source for Windows<'_, '_> {
                 read.labels,
                 read.actor,
                 read.policy.time.saturating_mul(1000).try_into().ok()?,
+                read.policy.access.limit.as_ref(),
             )
             .ok()?;
         let source = columns::Source::Store(read.store);
@@ -1469,6 +1618,7 @@ impl Source for Windows<'_, '_> {
                 source,
                 &visible,
                 Some(self.demand),
+                None,
                 &trail.restart(*id.as_bytes()),
             )
             .ok()?;
@@ -1520,6 +1670,7 @@ impl Source for Windows<'_, '_> {
         &mut self,
         part: &VerifiedPlan,
         open: &BTreeSet<InputId>,
+        instances: &Handles,
         page: &Evaluator,
         world: &mut World,
         labels: &mut LabelDictionary,
@@ -1550,9 +1701,10 @@ impl Source for Windows<'_, '_> {
             &bindings,
             &authority,
         );
-        let mut handles = Handles::new();
+        let mut handles = instances.clone();
         let selected = |id: &InputId| open.contains(id);
         wished_handles(&eval, &supplied, labels, selected, &mut handles).ok()?;
+        let neighbors = provider::Neighbors::new(read, self.worlds, self.demand, false);
         provider::project_handles(
             part,
             world,
@@ -1565,7 +1717,7 @@ impl Source for Windows<'_, '_> {
                 .get(&read.actor.id)
                 .map(Arc::as_ref),
             &|id| Ok(read.store.read(|s| s.external_instance(id))?),
-            Some((&mut self.demand.targets_read, &mut self.demand.expiry)),
+            Some(neighbors),
             trail,
         )
         .ok()?;
@@ -1689,6 +1841,7 @@ mod tests {
             &mut self,
             _: &VerifiedPlan,
             _: &BTreeSet<InputId>,
+            _: &Handles,
             _: &Evaluator,
             world: &mut World,
             _: &mut LabelDictionary,
@@ -1773,7 +1926,12 @@ export const Page = pattern((_:PatternState<{}>)=>({[UI]:<main><Form/></main>}))
         let (assets, lock) = compiled(code);
         let mut labels = LabelDictionary::new();
         let facts = [Atom::User("viewer".into())];
-        let display = Clearance::new(&make_principal(0, &facts), &[], MemoPosition::default());
+        let display = Clearance::new(
+            &make_principal(0, &facts),
+            &[],
+            MemoPosition::default(),
+            None,
+        );
         let session =
             Session::authenticated("viewer".into(), labels.public(), display, vec![], vec![], 0);
         let mut checked = false;
@@ -1829,7 +1987,12 @@ export const Offer = pattern((_s:PatternState<{}>)=>({title:"Ada"}));
             world.rows.insert(key, row);
         }
         let facts = [Atom::User("viewer".into())];
-        let display = Clearance::new(&make_principal(0, &facts), &[], MemoPosition::default());
+        let display = Clearance::new(
+            &make_principal(0, &facts),
+            &[],
+            MemoPosition::default(),
+            None,
+        );
         let session =
             Session::authenticated("viewer".into(), public, display.clone(), vec![], vec![], 0);
         let identity = SpaceIdentity::new(&[2; 32]);
@@ -1943,7 +2106,12 @@ type Named = {text:string;name?:Wish<string,"space","title">};
     fn leaf_reuse_requires_the_same_authority_and_every_input_label() {
         let fact = Atom::User("viewer".into());
         let clearance = |time, facts: &[Atom]| {
-            Clearance::new(&make_principal(time, facts), &[], MemoPosition::default())
+            Clearance::new(
+                &make_principal(time, facts),
+                &[],
+                MemoPosition::default(),
+                None,
+            )
         };
         let viewer = clearance(9, std::slice::from_ref(&fact));
         let key = (TemplateId(1), Id::from_bytes([1; 32]), 0);

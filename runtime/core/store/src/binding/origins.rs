@@ -146,17 +146,16 @@ impl Store {
     /// press no later than that of the answers which followed it.
     pub fn chain_presses(&self, batch: u64) -> Result<Vec<u64>> {
         // The first press and the first request create their tables.
-        let tables: Vec<String> = self.db.query(
-            "SELECT name FROM sqlite_schema WHERE type='table'
-             AND name IN ('reviewed_origins','outbox_responses')",
-            [],
-            |r| r.get(0),
-        )?;
-        let has = |name: &str| tables.iter().any(|table| table == name);
-        if !has("reviewed_origins") {
+        // Look up each name instead of reading the schema on every rule scan.
+        let has = |name: &str| -> Result<bool> {
+            let table = "SELECT 1 FROM temp.pragma_table_list(?1)
+                         WHERE schema='main' AND type='table' AND name=?1";
+            Ok(!self.db.query(table, [name], |_| Ok(()))?.is_empty())
+        };
+        if !has("reviewed_origins")? {
             return Ok(vec![]);
         }
-        let answered = if has("outbox_responses") {
+        let answered = if has("outbox_responses")? {
             "EXISTS(SELECT 1 FROM events e JOIN outbox_responses r USING(ingress)
                WHERE e.batch=c.batch AND e.outcome IS NOT NULL)"
         } else {
@@ -395,6 +394,25 @@ mod tests {
     }
 
     #[test]
+    fn a_scan_before_the_first_press_skips_the_schema_and_ignores_a_view() -> Result<()> {
+        let mut store = Store::open_in_memory()?;
+        store.install_origins()?;
+        store.take_work();
+        assert!(store.chain_presses(10)?.is_empty());
+        let work = store.take_work();
+        assert!(work.read_steps <= 64, "{work:?}");
+
+        store.write(|writer| {
+            writer
+                .db()
+                .batch("CREATE VIEW reviewed_origins AS SELECT 1")?;
+            Ok(())
+        })?;
+        assert!(store.chain_presses(10)?.is_empty());
+        Ok(())
+    }
+
+    #[test]
     fn a_scan_keeps_its_limits_until_its_outcome_is_recorded() {
         let root = tempfile::tempdir().unwrap();
         let file = root.path().join("space");
@@ -476,10 +494,12 @@ mod tests {
             .transact(|db, _| {
                 sent(db, 1, 10)?;
                 sent(db, 2, 10)?;
-                scan(db, 3, 10)
+                scan(db, 3, 10)?;
+                db.execute("INSERT INTO deferred_issue_scans VALUES(3,x'07')", [])
             })
             .unwrap();
         store.write(|w| w.record_reviewed_origin(1)).unwrap();
+        assert_eq!(store.deferred_scan(3).unwrap(), Some(vec![7]));
         store
             .transact(|db, _| {
                 db.execute(
@@ -493,6 +513,7 @@ mod tests {
             .unwrap();
         store.park().unwrap();
         let store = Store::open(file).unwrap();
+        assert_eq!(store.deferred_scan(3).unwrap(), None);
         let presses = [10, 11, 12].map(|batch| store.chain_presses(batch).unwrap());
         assert_eq!(presses, [vec![1], vec![1], vec![]]);
     }
@@ -616,10 +637,24 @@ mod tests {
         let mut store = Store::open(root.path().join("space")).unwrap();
         store.install_origins().unwrap();
         // The target of such an event ends with its retry key.
-        let (target, retry_key) = ([5u8; 68], [5u8; 32]);
+        let retry_key = [5u8; 32];
+        let issue = EventTarget {
+            instance: [3; 32],
+            handler: 4,
+            owning_row: Some(retry_key),
+        };
+        let target = issue.encode();
         store
-            .transact(|db, _| db.execute("INSERT INTO issue_sources VALUES(?,41)", [target]))
+            .transact(|db, _| {
+                db.execute("INSERT INTO issue_sources VALUES(?,41)", [&target])?;
+                db.execute(
+                    "INSERT INTO queued_issues VALUES(?,8,?,?,?)",
+                    params![target, issue.instance, issue.handler, retry_key],
+                )
+            })
             .unwrap();
+        assert_eq!(store.queued_issues(8).unwrap(), [issue]);
+        assert!(store.queued_issues(9).unwrap().is_empty());
         assert!(store.holds_issues(41).unwrap());
         assert!(!store.holds_issues(42).unwrap());
         store
@@ -632,5 +667,6 @@ mod tests {
             })
             .unwrap();
         assert!(!store.holds_issues(41).unwrap());
+        assert!(store.queued_issues(8).unwrap().is_empty());
     }
 }

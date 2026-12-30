@@ -168,9 +168,10 @@ with it.
   one such name is gone and one is new, the new contract takes the identifier
   of the earlier one, which stored references have. That holds also where the
   source replaced one contract by an unrelated one. What the contract declares
-  goes with it by name. Where more names are gone or new, the compiler asks
-  which contract continues which (LIFE-3). It asks about contracts and about
-  other names apart, because neither can continue the other.
+  goes with it by name. Where more names are gone or new, each new contract
+  takes a new identifier. The compiler never asks which contract continues
+  which, because a save writes these identifiers anew wherever they are
+  stored (LIFE-3).
 - **PLAN-12.** A site has a permanent identifier that the lock records
   ([LIFE-4](13-lifecycle-and-migration.md)). The compiler matches a site to
   its entry by the declaration that contains it and by what the site
@@ -535,6 +536,7 @@ an `Apply`.
   with `&&`, and filters that follow each other, give one key with up to four
   distinct fields. A condition that reads no row leaves the key unchanged.
   The core runs the whole filter on the rows of the range.
+
   Patterns of one source that share a list keep its rows in one table, so
   each plan declares the ordered indexes that any of them needs on that
   list, under the same numbers. Whoever writes a row then gives it a class
@@ -812,7 +814,7 @@ error: this write to a field anyone in the space may read reveals whether
   | --- | --- | --- |
   | Refused | Every term of the three derivations and the destination's label are declared, and the kernel refuses the flow | A diagnostic, as PLAN-80 says |
   | Allowed | The same, and the kernel allows the flow | The site compiles, and its pairs are known before the handler runs (LABEL-21) |
-  | Decided at run time | Paths disagree, the final batch can change the verdict, or a term is `Dynamic` or depends on a row's label, a grant, the acting principal, the label of an argument, a time such as an expiry, or the ceiling of a sink | The site compiles, the check runs at commit, and the site's influences are kept to explain a refusal (PLAN-82) |
+  | Decided at run time | Paths disagree, the final batch can change the verdict, or a term is `Dynamic` or depends on a row's label, a grant, the acting principal, the label of an argument, a time such as an expiry, or the recipient of a sink | The site compiles, the check runs at commit, and the site's influences are kept to explain a refusal (PLAN-82) |
 
   A write's reaching paths describe the assignment. Admission can also
   depend on subsequent observations and the prior labels of other fields
@@ -877,6 +879,9 @@ error: this write to a field anyone in the space may read reveals whether
   or a handler that read the result, or an effect request computed from it.
   The influences are the predicates, the join keys, the order keys, the
   references followed, and the bounds of a window or an aggregate.
+  An output is no write. If its type declares no readers, the compiler
+  refuses no flow into it. The output carries the label of what it shows,
+  and the kernel decides for each reader.
 - **PLAN-85.** The analysis is part of the checker (PLAN-67). It needs type
   checking, resolution, and label derivation, and it needs no lowering and
   no engine. It reports on every body the checker accepts, so a handler is
@@ -929,7 +934,7 @@ know about a plan without reading its body.
   ([CLIENT-98](09-client-and-rendering.md#guest-frames)), and each file with
   its specifier, its SHA-256 hash, its size, and its media type, which a fixed
   table gives from the specifier's extension. A plan's hash therefore covers a
-  guest's code and its grants. An endorsement of the template covers both
+  guest's code and its grants. The gesture names that plan hash
   (CLIENT-70). The verifier
   rejects a guest node whose bindings do not have the types the node states,
   whose verb binding is neither a bound handler nor a field reference, whose
@@ -971,7 +976,9 @@ know about a plan without reading its body.
   window and subscribes to it as it does to any view
   ([READ-14](19-interface-and-reads.md)). It is never exported as one
   array value, so its length is not bounded by the elements a value may
-  hold.
+  hold. A sort, a filter and a cut keep the identity of each row, so a
+  reader of the same lineage that asks for references to these rows gets
+  them (DATA-34).
 - **PLAN-52.** For each exported query and each verb, the interface states
   counts of work: whether its work grows with the rows returned, with the
   changes since the last read, or with the size of a relation; the number of
@@ -1039,7 +1046,7 @@ and allows the build to proceed.
 | Write to a copy | An assignment to a binding destructured from a row | Error |
 | Built identity | A reference would be made from data, or `issuer` or an identifier is assigned | Error |
 | Effect in a derived value | A derived value, directly or through a helper, writes, sends, or enqueues an effect that is not repeatable | Error |
-| Clock or randomness | `Date.now`, `Math.random`, or a timer anywhere; the event's time read in a derived value | Error |
+| Clock or randomness | `Date.now` outside a handler, `Math.random` or a timer anywhere; the event's time read in a derived value | Error |
 | Changing capture | A closure captures a variable assigned after the closure is created | Error |
 | Untraceable identity | A sub-pattern with state is applied to elements that cannot be traced to stored rows | Error |
 | Forbidden skip | A read asks to skip withheld rows over a relation that does not allow it | Error |
@@ -1047,7 +1054,7 @@ and allows the build to proceed.
 | Refused flow | A sink site's value, destination, or whether it runs carries a declared label that the kernel does not let flow to the site's declared destination, on every path to the site | Error |
 | Blank control | A text control's `value` is a private field that the control never shows (CLIENT-62) | Error |
 | Flow refused on a path | Some reaching paths are refused and others allowed or undecided, or a later observation causes a refusal at completion | Notice |
-| Handler of a part that cannot run | A page draws a sub-pattern with a handler that uses a field which the sub-pattern would store or which the page passes (DATA-36). A `PerSession` field that the page does not pass is excepted. | Notice, until a page can draw such a sub-pattern |
+| Handler of a part that cannot run | A page draws a sub-pattern with a handler that uses a field which the sub-pattern would store or which the page passes (DATA-36). The notice excludes a `PerSession` field that the page does not pass and a stored field passed directly from the page to a part that the server can compose. | Notice, until a page can draw such a sub-pattern |
 | Lock change | The compile would change the lock | Error, unless asked to update |
 | Recomputed over an unbounded collection | An `Apply` has an input with no bound | Notice |
 | No index | A filter or an order has no index to serve it | Notice |
@@ -1270,8 +1277,9 @@ the language and counts which ones compile to a plan that runs.
   and a site it reports as allowed is never refused. Compiling the same
   sources with the analysis off changes no outcome of any event.
 - **T-PLAN-22. What a query reveals.** A count, a filter, and an order over
-  confidential rows, each reaching an output everyone may read, produce a
-  diagnostic that names the aggregate, the predicate, or the order key.
+  confidential rows, each reaching an output whose type declares a reader who
+  may not read the rows, produce a diagnostic that names the aggregate, the
+  predicate, or the order key.
 - **T-PLAN-23. Strings in the canonical encoding.** Two plans that differ
   only in one string constant, an unpaired surrogate in one and the
   replacement character in the other, have different canonical bytes and

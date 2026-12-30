@@ -12,9 +12,9 @@ use std::{
 use std::{sync::mpsc, time::Duration};
 
 use commonfabric_core_ir::plan::{
-    Direction, ExecutablePlan, FieldDef, FieldId, FieldType, Header, IndexDef, LineageId,
-    NestedMember, NestedPath, OrderColumn, OrderKey, ProfileHash, RefKind, RelationDef, RelationId,
-    RelationSource, RowKind, Scope, SearchIndexId, StorageClass, TypeDef, TypeId,
+    Direction, ExecutablePlan, FieldDef, FieldId, FieldType, Header, IndexDef, InterfaceId,
+    LineageId, NestedMember, NestedPath, OrderColumn, OrderKey, ProfileHash, RefKind, RelationDef,
+    RelationId, RelationSource, RowKind, Scope, SearchIndexId, StorageClass, TypeDef, TypeId,
     encode_executable, executable_hash,
 };
 use commonfabric_core_oplib::text::Text;
@@ -287,6 +287,184 @@ fn window(index: Index) -> Window<'static> {
         reverse: false,
         limit: 50,
     }
+}
+
+#[test]
+fn a_loaded_collection_needs_no_sql_count_for_its_tracked_owner() -> binding::Result<()> {
+    use commonfabric_core_store::{
+        image::{FieldKind, MemoryImage, RelationColumnSpec},
+        schema::key::Kind,
+    };
+
+    let mut store = Store::open_in_memory()?;
+    store.install_plan(&plan())?;
+    store.write(|writer| {
+        for n in 1..=2000 {
+            writer.upsert(RELATION, &row(n, GRANTED))?;
+        }
+        writer.upsert(
+            RELATION,
+            &Row {
+                owner: id(98),
+                ..row(2001, WITHHELD)
+            },
+        )
+    })?;
+    let mut image = MemoryImage::new(store.read(|s| s.image_positions())?);
+    let columns = RelationColumnSpec {
+        fields: [
+            (2, FieldKind::Value(Kind::Number)),
+            (25, FieldKind::Ref(RELATION)),
+        ]
+        .into(),
+        indexes: store.image_indexes(RELATION)?,
+    };
+    let (unloaded, scan) =
+        store.read_counted(|s| s.collection_len_in(image.sequenced(), RELATION, &id(99)))?;
+    assert_eq!(unloaded, 2000);
+    store.read(|s| image.load_relation(s, RELATION, &columns))?;
+    let count = |owner| {
+        store.read_counted(|s| s.collection_len_in(image.sequenced(), RELATION, &id(owner)))
+    };
+    // Reading another owner also displaces the store's single saved count.
+    assert_eq!(count(98)?.0, 1);
+    let (_, empty) = store.read_counted(|_| Ok(()))?;
+    let (loaded, work) = count(99)?;
+    assert_eq!(loaded, unloaded);
+    assert_eq!(work.rows_read, empty.rows_read);
+    assert_eq!(work.read_steps, empty.read_steps);
+    assert!(scan.read_steps > work.read_steps + 2000);
+    Ok(())
+}
+
+#[test]
+fn repeated_collection_reads_seek_once_per_snapshot() -> binding::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let mut store = Store::open(dir.path().join("pages"))?;
+    store.install_plan(&plan())?;
+    store.write(|writer| {
+        for n in 1..=100 {
+            writer.upsert(RELATION, &row(n, GRANTED))?;
+        }
+        writer.upsert(RELATION, &row(101, WITHHELD))?;
+        writer.upsert(
+            RELATION,
+            &Row {
+                owner: id(98),
+                ..row(102, GRANTED)
+            },
+        )
+    })?;
+
+    let owner = id(99);
+    let read = |s: &binding::Snapshot<'_>| {
+        Ok((
+            s.collection_len(RELATION, &owner)?,
+            s.scoped_window_ids(RELATION, window(ORDERED), 12, Some(&owner))?,
+        ))
+    };
+    let expected = (101, (1..=50).map(|n| (id(n), 0)).collect::<Vec<_>>());
+    let mut readers = (0..10)
+        .map(|_| store.reader())
+        .collect::<binding::Result<Vec<_>>>()?;
+    for reader in &mut readers {
+        reader.read(|_| Ok(()))?;
+        reader.take_work();
+    }
+    thread::scope(|scope| {
+        for reader in &mut readers {
+            scope.spawn(|| assert_eq!(reader.read(read).unwrap(), expected));
+        }
+    });
+    let mut work = binding::Work::default();
+    for reader in &readers {
+        work += reader.take_work();
+    }
+    // Ten snapshot versions, one count and fifty IDs.
+    assert_eq!(work.rows_read, 61, "{work:?}");
+    assert!(work.read_steps < 1_300, "{work:?}");
+
+    let mut reader = readers.pop().unwrap();
+    readers[0].read(|pinned| {
+        assert_eq!(read(pinned)?, expected);
+        store.write(|writer| {
+            writer.delete(RELATION, &id(1))?;
+            writer.upsert(
+                RELATION,
+                &Row {
+                    expiry: Some(commonfabric_core_store::TimestampSecs(12)),
+                    ..row(2, GRANTED)
+                },
+            )
+        })?;
+        let (count, ids) = reader.read(read)?;
+        assert_eq!(count, 100);
+        assert_eq!(ids[0], (id(2), 0));
+        assert_eq!(read(pinned)?, expected);
+        Ok(())
+    })?;
+    let (count, ids) = reader.read(read)?;
+    assert_eq!(count, 100);
+    assert_eq!(ids[0], (id(2), 0));
+    reader.read(|s| {
+        let page =
+            |window: Window<'_>, now, who| s.scoped_window_ids(RELATION, window, now, Some(&who));
+        assert_eq!(page(window(ORDERED), 13, owner)?[0], (id(3), 0));
+        assert_eq!(page(window(ORDERED), 12, owner)?, ids);
+        let filtered = Window {
+            prefix: &[Some(Value::number(72.0))],
+            ..window(ORDERED)
+        };
+        assert_eq!(page(filtered, 12, owner)?, [(id(72), 0)]);
+        let one = Window {
+            limit: 1,
+            ..window(ORDERED)
+        };
+        assert_eq!(page(one, 12, owner)?, [(id(2), 0)]);
+        let reverse = Window {
+            limit: 1,
+            reverse: true,
+            ..window(ORDERED)
+        };
+        assert_eq!(page(reverse, 12, owner)?, [(id(100), 0)]);
+        let private = Window {
+            class: WITHHELD,
+            ..window(ORDERED)
+        };
+        assert_eq!(page(private, 12, owner)?, [(id(101), 0)]);
+        assert_eq!(page(window(ORDERED), 12, owner)?, ids);
+        assert_eq!(s.collection_len(RELATION, &id(98))?, 1);
+        assert_eq!(page(window(ORDERED), 12, id(98))?, [(id(102), 0)]);
+        Ok(())
+    })
+}
+
+#[test]
+fn a_deferred_read_cannot_reuse_the_previous_writer_collection() -> binding::Result<()> {
+    use std::cell::RefCell;
+
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("deferred");
+    let mut store = Store::open(&path)?;
+    store.install_plan(&plan())?;
+    store.write(|writer| writer.upsert(RELATION, &row(1, GRANTED)))?;
+    let reader = RefCell::new(store.reader()?);
+    let read = || {
+        reader.borrow_mut().read(|s| {
+            Ok((
+                s.collection_len(RELATION, &id(99))?,
+                s.scoped_window_ids(RELATION, window(ORDERED), 12, Some(&id(99)))?,
+            ))
+        })
+    };
+    assert_eq!(read()?, (1, vec![(id(1), 0)]));
+    Reader::with_snapshot(&reader, 12, || {
+        drop(store);
+        let mut next = Store::open(&path)?;
+        next.write(|writer| writer.delete(RELATION, &id(1)))?;
+        assert_eq!(read()?, (0, vec![]));
+        Ok(())
+    })?
 }
 
 fn measure_windows(store: &Store, indexes: &[Index], checksum: u64) {
@@ -631,6 +809,31 @@ fn an_index_keeps_absent_null_and_a_value_apart_after_a_restart() {
     check(&store);
     store.park().unwrap();
     check(&Store::open(&path).unwrap());
+}
+
+/// A decoder range holds 512 rows.
+#[test]
+fn a_collection_tells_whether_it_is_longer_than_a_number_of_rows() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = Store::open(dir.path().join("space.db")).unwrap();
+    store.install_plan(&plan()).unwrap();
+    let answers = |store: &Store| {
+        store
+            .read_accounted(|s| {
+                let longer = [0, 511, 512].map(|rows| s.longer_than(RELATION, rows).unwrap());
+                Ok((longer, s.multiple_ranges(RELATION)?))
+            })
+            .unwrap()
+    };
+    assert_eq!(answers(&store), ([false, false, false], false));
+    store
+        .write(|w| (0..512).try_for_each(|n| w.upsert(RELATION, &row(n, GRANTED))))
+        .unwrap();
+    assert_eq!(answers(&store), ([true, true, false], false));
+    store
+        .write(|w| w.upsert(RELATION, &row(512, GRANTED)))
+        .unwrap();
+    assert_eq!(answers(&store), ([true, true, true], true));
 }
 
 #[test]
@@ -1304,10 +1507,11 @@ fn t_store_23_repeated_edits_do_not_rewrite_large_payloads() {
         let inspect = Connection::open(&path).unwrap();
         assert_eq!(
             inspect
-                .query_row("SELECT refs, length(bytes) FROM blobs", [], |r| Ok((
-                    r.get::<_, u32>(0)?,
-                    r.get::<_, u32>(1)?
-                )))
+                .query_row(
+                    "SELECT refs % (1 << 60), length(bytes) FROM blobs",
+                    [],
+                    |r| Ok((r.get::<_, u32>(0)?, r.get::<_, u32>(1)?))
+                )
                 .unwrap(),
             (2, 16 * 1024)
         );
@@ -1630,9 +1834,11 @@ fn handled_row_failures_roll_back_the_batch_and_blob_references() {
     );
     let inspect = Connection::open(&path).unwrap();
     let (count, references): (u64, u64) = inspect
-        .query_row("SELECT count(*), sum(refs) FROM blobs", [], |row| {
-            Ok((row.get(0)?, row.get(1)?))
-        })
+        .query_row(
+            "SELECT count(*), sum(refs % (1 << 60)) FROM blobs",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
         .unwrap();
     assert_eq!((count, references), (2, 2));
     inspect.execute_batch("DROP TRIGGER fail_release").unwrap();
@@ -1756,6 +1962,49 @@ fn semantic_types_survive_reopen_and_reject_incompatible_changes() {
             .unwrap(),
         [original]
     );
+}
+
+#[test]
+fn a_new_plan_can_number_the_contracts_of_stored_references_differently() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = Store::open(dir.path().join("contracts")).unwrap();
+    let kinds = |pattern, instance| {
+        let mut plan = plan();
+        let fields = &mut plan.relations.get_mut(&RELATION.relation).unwrap().fields;
+        for (id, kind) in [(FieldId(61), pattern), (FieldId(62), instance)] {
+            fields.insert(id, field(plan.types.len() as u32, StorageClass::Column));
+            plan.types.push(TypeDef::Reference { kind });
+        }
+        plan
+    };
+    let pattern = |id| RefKind::PatternRef {
+        interface: InterfaceId(id),
+    };
+    let instance = |id| RefKind::Instance {
+        interface: InterfaceId(id),
+    };
+    store.install_plan(&kinds(pattern(1), instance(2))).unwrap();
+    let mut original = row(1, GRANTED);
+    for (field, target) in [(61, 5), (62, 6)] {
+        original.fields.insert(field, Value::Ref(id(target)));
+        original.visibility.insert(Index::Inverse(field), GRANTED);
+    }
+    store.write(|tx| tx.upsert(RELATION, &original)).unwrap();
+    store.install_plan(&kinds(pattern(4), instance(3))).unwrap();
+    assert_eq!(
+        store
+            .reader()
+            .unwrap()
+            .read(|r| r.window(RELATION, window(ORDERED)))
+            .unwrap(),
+        [original]
+    );
+    assert!(matches!(
+        store.install_plan(&kinds(instance(4), instance(3))),
+        Err(Error::Format(
+            "Removing fields or changing their semantic type requires a lifecycle migration"
+        ))
+    ));
 }
 
 #[test]
@@ -2138,7 +2387,7 @@ fn t_store_23_external_columns_preserve_full_order_and_release_their_blobs() {
     assert_eq!(blob_count(&inspect), 7);
     assert_eq!(
         inspect
-            .query_row("SELECT sum(refs) FROM blobs", [], |row| row
+            .query_row("SELECT sum(refs % (1 << 60)) FROM blobs", [], |row| row
                 .get::<_, u64>(0))
             .unwrap(),
         13

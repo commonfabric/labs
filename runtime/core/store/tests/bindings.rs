@@ -11,7 +11,8 @@ use commonfabric_core_ir::{
 };
 use commonfabric_core_store::{
     binding::{Error, Result, Store},
-    instances::{Binding, ExternalInstance, Instance, InstanceSource, Source, VerbSource},
+    instances::{Binding, ExternalInstance, Instance, InstanceSource, Labeled, Source, VerbSource},
+    schema::Value,
 };
 
 const INPUT: InputId = InputId(1);
@@ -71,6 +72,68 @@ fn refused<T: std::fmt::Debug>(result: Result<T>, reason: &str) {
         matches!(&result, Err(Error::Format(text)) if *text == reason),
         "{result:?}, expected {reason}"
     );
+}
+
+#[test]
+fn a_reader_reuses_inputs_only_for_the_same_instance_and_snapshot() -> Result<()> {
+    let (dir, mut store) = space();
+    let id = consumer().id;
+    let input = |n| {
+        Source::Value(Labeled {
+            value: Value::Int(n),
+            label: 0,
+        })
+    };
+    create(&mut store, consumer(), input(1))?;
+    create(&mut store, provider(), input(2))?;
+    let mut reader = store.reader()?;
+    assert_eq!(
+        reader.read(|s| s.authenticated_bindings(provider()))?,
+        binding(input(2))
+    );
+    assert_eq!(
+        reader.read(|s| s.authenticated_bindings(consumer()))?,
+        binding(input(1))
+    );
+    reader.take_work();
+    reader.read(|s| {
+        for _ in 0..5 {
+            assert_eq!(s.authenticated_bindings(consumer())?, binding(input(1)));
+        }
+        Ok(())
+    })?;
+    // Only the version check reads SQLite.
+    let work = reader.take_work();
+    assert_eq!(work.rows_read, 1);
+    assert!(work.read_steps < 30, "{work:?}");
+
+    store.write(|w| w.rebind(id, INPUT, &binding(input(3))[&INPUT]))?;
+    reader.read(|s| {
+        assert_eq!(s.authenticated_bindings(consumer())?, binding(input(3)));
+        rusqlite::Connection::open(dir.path().join("space"))?
+            .execute("DELETE FROM bindings", [])?;
+        assert_eq!(s.authenticated_bindings(consumer())?, binding(input(3)));
+        Ok(())
+    })?;
+    assert!(reader.read(|s| s.bindings(id))?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn a_large_input_is_read_without_retaining_a_second_copy() -> Result<()> {
+    let (_dir, mut store) = space();
+    let source = Source::Value(Labeled {
+        value: Value::Text(vec![b'a'; 8192]),
+        label: 0,
+    });
+    create(&mut store, consumer(), source.clone())?;
+    let read =
+        |s: &commonfabric_core_store::binding::Snapshot<'_>| s.authenticated_bindings(consumer());
+    store.read(read)?;
+    let (inputs, work) = store.read_counted(read)?;
+    assert_eq!(inputs, binding(source));
+    assert_eq!(work.rows_read, 2);
+    Ok(())
 }
 
 #[test]

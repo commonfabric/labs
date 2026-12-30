@@ -249,8 +249,7 @@ impl<'a> Lower<'a, '_> {
         // Sources precede the scalar arguments of the applied function.
         let (lists, scalars): (Vec<_>, Vec<_>) = parameters.into_iter().partition(|p| {
             matches!(p.source, ParameterSource::Input { input }
-                if self.plan.inputs[&input].wish.is_none()
-                    && self.state.values().any(|s| s.input == input && s.field.is_none()))
+                if self.state.values().any(|s| s.input == input && s.field.is_none()))
         });
         let mut args = Map::new();
         for p in lists {
@@ -454,7 +453,7 @@ impl<'a> Lower<'a, '_> {
             } else {
                 matches!(
                     k.as_str(),
-                    "prompt" | "system" | "model" | "maxTokens" | "context"
+                    "prompt" | "system" | "model" | "maxTokens" | "context" | "key"
                 )
             }) {
                 return Err(f.fail(&format!("unsupported {name} option {k}")));
@@ -501,6 +500,29 @@ impl<'a> Lower<'a, '_> {
                 let ty = self.scalar(&checked)?;
                 values.push(self.expected(f, context, ty)?);
                 values.push(self.text_value(f, &shape.to_string()));
+            }
+            // The key comes last. The runtime takes it out of what it sends.
+            if let Some(key) = opts.get("key") {
+                let value = self.expr(f, key)?;
+                if !self.plan.issue_key(value.ty) {
+                    let optional = |ty: TypeId| {
+                        matches!(self.plan.types[ty.0 as usize], TypeDef::Optional { .. })
+                    };
+                    let missing = match &self.plan.types[value.ty.0 as usize] {
+                        TypeDef::Optional { .. } => true,
+                        TypeDef::Record { fields } => {
+                            fields.values().any(|f| f.optional || optional(f.ty))
+                        }
+                        _ => false,
+                    };
+                    let message = if missing {
+                        "A part of the key can be missing. Say what to use then, as in `review.attempt ?? 0`"
+                    } else {
+                        "Use a scalar, a reference or a record of these as the key"
+                    };
+                    return Err(self.graph.error(&f.file, key.span(), "EFFECT-86", message));
+                }
+                values.push(value);
             }
             let ty = self.layout(&values.iter().map(|v| v.ty).collect::<Vec<_>>());
             self.value_record(f, ty, &values)

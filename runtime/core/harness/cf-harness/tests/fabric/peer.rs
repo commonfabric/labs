@@ -308,6 +308,7 @@ impl Peer {
                         } else {
                             let result = if case == Case::PrivateApproval {
                                 outcome::Outcome {
+                                    not_kept: vec![],
                                     observation: Some(Box::new(ObservationLabel {
                                         id: 2,
                                         label: self.private(),
@@ -472,6 +473,7 @@ impl Peer {
                             ));
                             Outcome::Receipt(Box::new(outcome::Outcome {
                                 disposition: Disposition::Refused { reason },
+                                not_kept: vec![],
                                 observation: Some(Box::new(ObservationLabel {
                                     id: 2,
                                     label: self.private(),
@@ -480,6 +482,7 @@ impl Peer {
                             }))
                         } else if case == Case::Paired {
                             Outcome::Receipt(Box::new(outcome::Outcome {
+                                not_kept: vec![],
                                 observation: Some(Box::new(ObservationLabel {
                                     id: 2,
                                     label: self.private(),
@@ -672,6 +675,7 @@ fn committed(id: Id, result: Data) -> outcome::Outcome {
             result: Shown::Value(result),
             minted: vec![],
         },
+        not_kept: vec![],
         observation: None,
     }
 }
@@ -1016,7 +1020,8 @@ fn t_tool_5_16_terminal_replies_are_never_retried() {
         "{events:#?}"
     );
     assert!(body.contains("The action was taken. Its result is unavailable."));
-    assert!(body.contains("The action was received."));
+    assert!(body.contains("The action was received. Its outcome is not shown to you,"));
+    assert!(body.contains("Do not send it again."));
     assert_eq!(dispositions[2]["class"], "evidence");
     for (d, class) in dispositions[3..].iter().zip([
         "fault",

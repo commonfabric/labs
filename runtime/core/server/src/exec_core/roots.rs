@@ -6,7 +6,7 @@ use commonfabric_core_kernel::LabelDictionary;
 use commonfabric_core_store::instances::{ExternalInstance, Instance};
 
 use super::composition::SpaceAccess;
-use crate::lifecycle::chain::Verified;
+use crate::{directory::application::Askers, lifecycle::chain::Verified};
 use std::{
     sync::{Mutex, RwLock},
     time::Instant,
@@ -61,8 +61,9 @@ pub(crate) struct Homes {
     snapshots: Arc<RwLock<BTreeMap<[u8; 32], Home>>>,
     pub(crate) heads: Arc<HeadTable>,
     pub(crate) closed: ClosedSpaces,
-    /// The wishes for another type than the one on offer. The log names each
-    /// once, because a page finds the same one at every refresh.
+    /// The wishes for another type than the one on offer, and those with a field
+    /// whose required integrity nothing checks. The log names each once, because
+    /// a page finds the same one at every refresh.
     pub(crate) misfits: Arc<Mutex<BTreeSet<wish::Misfit>>>,
 }
 
@@ -78,7 +79,7 @@ impl Homes {
                 known.clear();
             }
             if known.insert(found) {
-                diagnostics::misfit(found.plan, found.input);
+                diagnostics::misfit(found.plan, found.input, found.unchecked);
             }
         }));
     }
@@ -185,10 +186,7 @@ impl Homes {
         for principal in [Some(actor), person].into_iter().flatten() {
             if let Some(home) = self.get(principal.0) {
                 for label in home.classes.values() {
-                    if (principal == actor
-                        || auth.is_some_and(|auth| auth.admits_read_label(label)))
-                        && class(&labels, label.clone()).is_err()
-                    {
+                    if class(&labels, label.clone()).is_err() {
                         missing.push(label.clone());
                     }
                 }
@@ -232,8 +230,7 @@ impl Homes {
     ) -> Option<(PrincipalId, Arc<Snapshot>)> {
         let person = Self::person(own, auth, plan, parts)?;
         let root = self.get(person.0)?;
-        root.admits(|label| auth.admits_read_label(label))
-            .then_some((person, root))
+        Some((person, root))
     }
 
     /// Designates the home that `plan` reads. `parts` holds what its parts look
@@ -288,7 +285,15 @@ impl Homes {
             let root = found.map(|(_, root)| root);
             let waits = root.is_none() && self.waits(person.0);
             if let Some(root) = &root {
-                world.wishes.designate(address, root.clone());
+                world.wishes.designate(
+                    address,
+                    Arc::new(SessionRoot {
+                        root: root.clone(),
+                        auth: auth.clone(),
+                        direct: None,
+                        reader: Some(person),
+                    }),
+                );
             } else if waits {
                 world.wishes.close(address, person.0);
             }
@@ -302,8 +307,7 @@ impl Homes {
             }
         }
         if let Some(root) = own
-            && verified
-                .is_none_or(|v| v.owner_metadata() && root.admits(|label| v.admits_label(label)))
+            && verified.is_none_or(Verified::owner_metadata)
         {
             world.wishes.designate(address, root.clone());
             return WishInputs {
@@ -415,7 +419,7 @@ impl WishInputs {
         wish: &WishSpec,
     ) -> ([u8; 32], Option<&'a Arc<Snapshot>>) {
         match wish.source {
-            WishSource::Space => (roots.space, roots.local.get(&actor.principal.0)),
+            WishSource::Space => (roots.space, roots.local_root(actor)),
             WishSource::Home => {
                 let root = self.home(&wish.name);
                 let profile = self.profile.as_ref().map(|(_, profile)| profile);
@@ -659,6 +663,24 @@ fn class_counts(
     Ok(counts)
 }
 
+/// The relations that an export reads if its inputs have one of these columns.
+fn reads_with<'a>(
+    plan: &ExecutablePlan,
+    id: ViewId,
+    instances: impl Iterator<Item = &'a BTreeMap<InputId, FieldUse>> + Clone,
+) -> BTreeSet<RelationId> {
+    let inputs = &plan.views[&id].inputs;
+    let mut reads = demand::collections(plan, inputs.iter().cloned());
+    for dependency in demand::dependencies(plan, inputs.iter().cloned()) {
+        if let ViewInput::Binding { input } = dependency {
+            let columns = instances.clone().filter_map(|inputs| inputs.get(&input));
+            reads.extend(columns.map(|f| f.relation));
+        }
+    }
+    demand::include_targets(plan, &mut reads);
+    reads
+}
+
 fn plan_exports_instance_handles(plan: &ExecutablePlan) -> bool {
     plan.interface.outputs.values().any(|output| {
         output
@@ -801,22 +823,6 @@ pub(crate) struct Snapshot {
 }
 
 impl Snapshot {
-    fn admits(&self, allows: impl Fn(&Label) -> bool) -> bool {
-        if let SnapshotRows::Resident { reader, .. } = &self.rows
-            && let Some(directory) = &reader.selection.directory
-            && !directory
-                .reference_labels(reader.principal)
-                .iter()
-                .all(|shape| {
-                    let label = shape.as_ref().and_then(|s| portable_shape(s).ok());
-                    label.is_some_and(|l| allows(&l))
-                })
-        {
-            return false;
-        }
-        self.classes.values().all(allows)
-    }
-
     /// Binds the dynamic Home to the same sequenced image as local readers.
     pub(super) fn dynamic(
         core: &commonfabric_core_exec::space_instance::SpaceInstance,
@@ -1257,27 +1263,27 @@ impl Roots {
         })
     }
 
-    /// The labels that the session may read here: as itself, or as the person
-    /// whom it reads for, within the bound of that grant (IDENT-24).
+    /// The labels that the session's profile or the person whom it reads for may
+    /// read here (IDENT-24). A handler keeps the profile's own authority.
+    /// The other person's authority always comes with the grant's limit.
     pub(super) fn admits(
         &self,
         actor: ActingSession,
         labels: &LabelStore,
         time: u64,
-    ) -> impl Fn(&FactoredLabel) -> bool + use<'_> {
-        let clearance = |reader| crate::describe::clearance_at(reader, labels, time);
-        let own = clearance(actor.principal);
-        let person = self
-            .reader(actor)
-            .map(clearance)
-            .zip(self.sessions.get(&actor.id));
-        move |label| {
-            own.allows(label)
-                || person.as_ref().is_some_and(|(person, auth)| {
-                    person.allows(label)
-                        && portable_shape(label).is_ok_and(|l| auth.admits_read_label(&l))
-                })
-        }
+    ) -> impl Fn(&FactoredLabel) -> bool + use<> {
+        let own = crate::describe::clearance_at(actor.principal, labels, time, None);
+        let granted = self.reader(actor).map(|person| {
+            let grant = self.sessions[&actor.id].reading_as(person, self.space, &self.roles);
+            let principal = commonfabric_core_kernel::make_principal(time, &grant.facts);
+            commonfabric_core_kernel::Clearance::new(
+                &principal,
+                &[],
+                labels.position(),
+                grant.limit.as_ref(),
+            )
+        });
+        move |label| own.allows(label) || granted.as_ref().is_some_and(|c| c.allows(label))
     }
 
     /// Whether the session may know of an instance.
@@ -1329,8 +1335,21 @@ impl Roots {
             return Some(true);
         };
         let label = labels.dictionary().resolve(labels.label(class)?).ok()?;
-        let admits = self.admits(actor, labels, crate::lifecycle::now() / 1000);
-        Some(admits(label))
+        let auth = self.sessions.get(&actor.id);
+        let permits = |reader, limit: Option<ReadLimit>| {
+            crate::describe::clearance(reader, labels, limit.as_ref()).allows(label)
+        };
+        Some(
+            permits(actor.principal, self.limit(actor))
+                || self.reader(actor).is_some_and(|person| {
+                    permits(
+                        person,
+                        auth.and_then(|auth| {
+                            auth.reading_as(person, self.space, &self.roles).limit
+                        }),
+                    )
+                }),
+        )
     }
 
     /// The person whom a policy names as the current one: the actor, or the person
@@ -1343,6 +1362,18 @@ impl Roots {
             return actor.principal;
         }
         self.reader(actor).unwrap_or(actor.principal)
+    }
+
+    /// The people whose access the requests of a page can have.
+    pub(super) fn askers(&self, actor: ActingSession) -> Askers {
+        let session = self.sessions.get(&actor.id);
+        Askers::of(
+            actor.principal,
+            session,
+            self.space,
+            self.roles.clone(),
+            None,
+        )
     }
 
     pub(super) fn can_read(&self, actor: ActingSession) -> bool {
@@ -1384,10 +1415,13 @@ impl Roots {
                 )
                 .map(|(p, _)| p)
         }) {
-            let fact = Atom::User(subject(person));
-            policy.access.facts.push(fact.clone());
-            policy.access.display.push(fact);
+            policy.access.granted = Some(auth.reading_as(person, self.space, &self.roles));
         }
+    }
+
+    /// The limit that the session states for what it reads here.
+    pub(super) fn limit(&self, actor: ActingSession) -> Option<ReadLimit> {
+        self.sessions.get(&actor.id)?.limit(self.space, &self.roles)
     }
 
     // A grant for the home must never enlarge access to the consumer's
@@ -1469,6 +1503,17 @@ impl Roots {
         self.designate(actor, plan, world)
     }
 
+    /// The main page of this space as the session reads it: with its own role, or
+    /// for the person who lets it read as that person (IDENT-24). A limit that the
+    /// readers of the space exceed leaves none (IDENT-17), as it does for a page.
+    pub(super) fn local_root(&self, actor: ActingSession) -> Option<&Arc<Snapshot>> {
+        let auth = self.sessions.get(&actor.id);
+        self.local
+            .get(&actor.principal.0)
+            .filter(|_| auth.is_none_or(|auth| auth.admits_space(&self.roles)))
+            .or_else(|| self.local.get(&self.reader(actor)?.0))
+    }
+
     /// What the Homes that a page of this session can read offer now.
     pub(super) fn home_offers(&self, actor: ActingSession) -> [Option<Arc<Snapshot>>; 2] {
         let person = self.sessions.get(&actor.id).and_then(Verified::read_home);
@@ -1496,7 +1541,8 @@ impl Roots {
         world: &mut World,
     ) -> WishInputs {
         world.wishes.reset(self.space);
-        if let Some(root) = self.local.get(&actor.principal.0) {
+        let local = self.local_root(actor).cloned();
+        if let Some(root) = &local {
             let source: Arc<dyn wish::Root> = match self.sessions.get(&actor.id) {
                 Some(auth) if auth.has_read_grant() || auth.bounded() => Arc::new(SessionRoot {
                     root: root.clone(),
@@ -1517,7 +1563,7 @@ impl Roots {
             &[],
             world,
         );
-        inputs.local = self.local.get(&actor.principal.0).cloned();
+        inputs.local = local;
         inputs
     }
 
@@ -1637,21 +1683,11 @@ impl BrowserBindings {
                 .any(|(_, asset)| asset.wishes().any(|wish| wish.source == WishSource::Space))
     }
 
-    fn export_reads(&self, plan: &ExecutablePlan, id: ViewId) -> BTreeSet<RelationId> {
-        let inputs = &plan.views[&id].inputs;
-        let mut reads = demand::collections(plan, inputs.iter().cloned());
-        for dependency in demand::dependencies(plan, inputs.iter().cloned()) {
-            if let ViewInput::Binding { input } = dependency {
-                reads.extend(
-                    self.installations
-                        .values()
-                        .filter(|s| s.lineage == plan.header.lineage)
-                        .filter_map(|s| s.inputs.get(&input).map(|f| f.relation)),
-                );
-            }
-        }
-        demand::include_targets(plan, &mut reads);
-        reads
+    /// The relations that an export reads for any instance of its pattern.
+    pub(super) fn export_reads(&self, plan: &ExecutablePlan, id: ViewId) -> BTreeSet<RelationId> {
+        let instances = self.installations.values();
+        let same = instances.filter(|s| s.lineage == plan.header.lineage);
+        reads_with(plan, id, same.map(|s| &s.inputs))
     }
 
     fn latest_write(&self, plan: &ExecutablePlan, reads: &BTreeSet<RelationId>) -> u64 {
@@ -1677,20 +1713,7 @@ impl BrowserBindings {
         plan: &ExecutablePlan,
         instance: [u8; 32],
     ) -> HostResult<()> {
-        let mut relations = plan
-            .interface
-            .outputs
-            .keys()
-            .flat_map(|&id| self.export_reads(plan, id))
-            .collect::<BTreeSet<_>>();
-        relations.extend(
-            self.installations
-                .get(&instance)
-                .ok_or("Missing export provider")?
-                .inputs
-                .values()
-                .map(|f| f.relation),
-        );
+        let relations = self.export_relations(plan, instance, plan.interface.outputs.keys())?;
         world::promote(
             &self.publication.dependencies,
             image,
@@ -1698,6 +1721,25 @@ impl BrowserBindings {
             plan,
             relations,
         )
+    }
+
+    /// The relations that some exports of an instance read, and those of its inputs.
+    pub(super) fn export_relations<'a>(
+        &self,
+        plan: &ExecutablePlan,
+        instance: [u8; 32],
+        exports: impl IntoIterator<Item = &'a ViewId>,
+    ) -> HostResult<BTreeSet<RelationId>> {
+        let state = self.installations.get(&instance);
+        let inputs = &state.ok_or("Missing export provider")?.inputs;
+        // A page asks this for each instance that it shows, so the other
+        // instances of the space are not searched.
+        let mut relations = exports
+            .into_iter()
+            .flat_map(|&id| reads_with(plan, id, std::iter::once(inputs)))
+            .collect::<BTreeSet<_>>();
+        relations.extend(inputs.values().map(|f| f.relation));
+        Ok(relations)
     }
 
     /// Offers what the root of the space exports at this commit. The rows that
@@ -1795,18 +1837,12 @@ impl BrowserBindings {
             if !role(principal, &self.roots.roles).is_some_and(Role::can_read) {
                 continue;
             }
-            let Some(policy) = self.input_policy(
-                *instance.id.as_bytes(),
-                plan,
-                labels,
-                ActingSession {
-                    id: SessionId(0),
-                    principal,
-                },
-                0,
-                true,
-            )?
-            else {
+            let actor = ActingSession {
+                id: SessionId(0),
+                principal,
+            };
+            let policy = self.base_policy(*instance.id.as_bytes(), labels, actor, 0, None);
+            let Some(policy) = self.input_policy(policy, plan, labels, actor, true)? else {
                 continue;
             };
             let prior = previous
@@ -1949,15 +1985,15 @@ fn local_admission(
             &make_principal(time, &[Atom::User(subject(p))]),
             &[],
             position,
+            auth.limit_as(p).as_ref(),
         )
     };
     let direct = direct.map(clearance);
     let delegated = reader.map(clearance);
     move |shape| {
-        let label = portable_shape(shape)?;
-        let own = direct.as_ref().is_some_and(|c| c.allows(shape)) && auth.admits_label(&label);
-        let via_person =
-            delegated.as_ref().is_some_and(|c| c.allows(shape)) && auth.admits_read_label(&label);
+        portable_shape(shape)?;
+        let own = direct.as_ref().is_some_and(|c| c.allows(shape));
+        let via_person = delegated.as_ref().is_some_and(|c| c.allows(shape));
         Ok(own || via_person)
     }
 }

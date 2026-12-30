@@ -174,6 +174,48 @@ fn a_freshness_interval_has_at_least_one_minute() {
 }
 
 #[test]
+fn only_a_model_call_takes_a_key_and_not_a_list() {
+    let call = |call: &str, name: &str| {
+        SOURCE
+            .replace("<string> }", "<string>; again?: PerSpace<number> }")
+            .replace("embed({ sink: \"encoder\", text: s.query })", call)
+            .replace("embed", name)
+    };
+    for key in ["s.query", "3", "{ of: s.query, more: true }"] {
+        accepted(&call(
+            &format!("generateText({{ prompt: \"a\", key: {key} }})"),
+            "generateText",
+        ));
+    }
+    for (source, message) in [
+        (
+            call(
+                "generateText({ prompt: \"a\", key: [s.query] })",
+                "generateText",
+            ),
+            "Use a scalar",
+        ),
+        (
+            call(
+                "generateText({ prompt: \"a\", key: s.again })",
+                "generateText",
+            ),
+            "?? 0",
+        ),
+        (
+            call("fetchText({ url: \"/a\", key: s.query })", "fetchText"),
+            "key",
+        ),
+    ] {
+        let CompileResponse::Rejected(errors) = compile(&source) else {
+            panic!("admitted {source}")
+        };
+        assert!(errors[0].message.contains(message), "{errors:?}");
+        assert_eq!(errors[0].line, 4, "{errors:?}");
+    }
+}
+
+#[test]
 fn a_verb_that_mutates_the_world_belongs_in_a_handler() {
     let source = r#"import {pattern, type Verb, type InstanceRef} from "@commonfabric/pattern-language";
 interface Service { send: Verb<void> }

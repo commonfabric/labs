@@ -55,6 +55,7 @@ import {
   setTown,
   stand,
   type State,
+  within,
 } from "./watch.ts";
 
 export default pattern((s: PatternState<State>, { viewer, utcDay }) => {
@@ -424,6 +425,10 @@ export default pattern((s: PatternState<State>, { viewer, utcDay }) => {
                   <div style={ROW}>
                     <button
                       type="button"
+                      data-pending-group="passage"
+                      data-pending-text={`Target ${
+                        clockWords(within(LAST))
+                      } UTC`}
                       onClick={() => move(s)({ to: LAST, over: 90 })}
                       style={BUTTON}
                     >
@@ -431,6 +436,10 @@ export default pattern((s: PatternState<State>, { viewer, utcDay }) => {
                     </button>
                     <button
                       type="button"
+                      data-pending-group="passage"
+                      data-pending-text={`Target ${
+                        clockWords(within(now + 240))
+                      } UTC`}
                       onClick={() => move(s)({ to: now + 240, over: 240 })}
                       style={BUTTON}
                     >
@@ -445,6 +454,10 @@ export default pattern((s: PatternState<State>, { viewer, utcDay }) => {
                   <div style={ROW}>
                     <button
                       type="button"
+                      data-pending-group="passage"
+                      data-pending-text={`Target ${
+                        clockWords(within(FIRST))
+                      } UTC`}
                       onClick={() => move(s)({ to: FIRST, over: 0 })}
                       style={BUTTON}
                     >
@@ -453,6 +466,10 @@ export default pattern((s: PatternState<State>, { viewer, utcDay }) => {
                     {mine !== undefined && (
                       <button
                         type="button"
+                        data-pending-group="passage"
+                        data-pending-text={`Target ${
+                          clockWords(within(mine.due - 30))
+                        } UTC`}
                         onClick={() => move(s)({ to: mine.due - 30, over: 0 })}
                         style={BUTTON}
                       >
@@ -461,6 +478,10 @@ export default pattern((s: PatternState<State>, { viewer, utcDay }) => {
                     )}
                     <button
                       type="button"
+                      data-pending-group="passage"
+                      data-pending-text={`Target ${
+                        clockWords(within(now - 300))
+                      } UTC`}
                       onClick={() => move(s)({ to: now - 300, over: 0 })}
                       style={LINK_BUTTON}
                     >
@@ -468,13 +489,20 @@ export default pattern((s: PatternState<State>, { viewer, utcDay }) => {
                     </button>
                     <button
                       type="button"
+                      data-pending-group="passage"
+                      data-pending-text={`Target ${
+                        clockWords(within(now + 300))
+                      } UTC`}
                       onClick={() => move(s)({ to: now + 300, over: 2 })}
                       style={LINK_BUTTON}
                     >
                       5 minutes on
                     </button>
                   </div>
-                  <p style={QUIET}>The passage moves for everybody.</p>
+                  <p style={QUIET}>
+                    The passage moves for everybody.{" "}
+                    <span data-pending-output="passage" />
+                  </p>
                 </div>
               )}
               {west > 0 && (

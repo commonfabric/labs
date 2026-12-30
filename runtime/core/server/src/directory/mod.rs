@@ -318,10 +318,11 @@ fn compact(schedule: &mut ParkSchedule) {
 }
 
 pub(crate) mod application;
+pub use crate::exec_core::columns::{fits_personal, flag_key, flags};
 #[doc(hidden)]
 #[cfg(feature = "measure")]
 pub use application::COMPOSITIONS;
-pub use application::{Child, attach};
+pub use application::{Child, attach, label_absent, wish_columns};
 mod calls;
 pub mod catalog;
 pub mod catchup;
@@ -360,6 +361,10 @@ mod work;
 pub mod measurement {
     pub enum Observation {
         Rows(usize),
+        /// The rows that one evaluation of a rule took from its list.
+        RuleRows(usize),
+        /// A publication of one or several commits to the pages of an instance.
+        Published,
         DisclosureChanged,
         PlanVerification,
         Message(u8),
@@ -392,7 +397,7 @@ pub(crate) mod restore;
 pub use create::{CompositionPolicy, CreationPolicy, Directory};
 pub(crate) use create::{Shared, Turn, retry_ms, rewind_files};
 pub(crate) use left::Left;
-pub(crate) use routing::{DeliveryQueue, Peer, SessionEnded};
+pub(crate) use routing::{DeliveryQueue, Peer, SessionEnded, next_place, retryable_wake};
 mod admin;
 mod branch;
 mod source;

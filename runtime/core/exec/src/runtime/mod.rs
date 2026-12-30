@@ -10,7 +10,7 @@ pub use lent::{Lent, Requirement, Unmet};
 mod lent;
 mod machine;
 mod membership;
-pub use membership::{MemberSnapshot, SpaceMember};
+pub use membership::{MemberSnapshot, MemberSubject, SpaceMember};
 mod observe;
 pub use observe::{Projected, Visible, VisibleRun};
 pub(crate) mod numeric;
@@ -87,6 +87,10 @@ pub struct Observations {
     pub instances: PlanTable<(RowKey, FieldId), Id>,
     /// Whether the run read who belongs to its own space.
     pub people: bool,
+    /// Whether the handler read the event clock on the path it took.
+    pub time: bool,
+    /// A prediction reached a scan or seek without its complete input.
+    pub missing_list: bool,
     /// Whether the run read anything else that its own space stores. Every
     /// read counts, except those that the machine knows to be something else.
     pub stored: bool,
@@ -131,6 +135,8 @@ impl Observations {
         }
         self.instances.extend(other.instances);
         self.people |= other.people;
+        self.time |= other.time;
+        self.missing_list |= other.missing_list;
         self.stored |= other.stored;
         other.allocations
     }

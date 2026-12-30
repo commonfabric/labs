@@ -31,16 +31,16 @@ use ref_writes::Writer;
 pub mod text;
 pub mod trusted;
 
-pub use clearance::Clearance;
+pub use clearance::{Clearance, ReadLimit};
 pub use command::CommandCapture;
 pub use decisions::{
     atom_le, can_access, can_write, is_more_restrictive_cnf, join_confidentiality, join_integrity,
     join_labels, make_principal,
 };
-pub use denied::{Access, Check, Checked, Denied};
+pub use denied::{Access, Check, Checked, Denied, Recipient};
 pub use dictionary::{
-    KernelFault, LabelClass, LabelDictionary, LabelId, MemoPosition, PrincipalClaim, TimedLabel,
-    Trace,
+    KernelFault, LabelClass, LabelDictionary, LabelId, LedBy, MemoPosition, Observed,
+    PrincipalClaim, TimedLabel, Trace,
 };
 pub use factored::{ExchangeUnit, FactoredLabel};
 pub use flows::{DeclaredPolicy, FlowVerdict, LabelExpr, UnknownPolicy, check_flows};
@@ -210,6 +210,12 @@ impl IntegrityAtom {
     /// belongs to one value: a computed or replaced value does not inherit it.
     pub fn is_authorship(&self) -> bool {
         matches!(self, Self::AuthoredBy { .. } | Self::AuthoredFor { .. })
+    }
+
+    /// Whether the claim says who wrote or entered a text. An operation that
+    /// leaves the text as its writer wrote it keeps such a claim (§8.7.2).
+    pub fn names_writer(&self) -> bool {
+        self.is_authorship() || links::is_direct_event(self)
     }
 
     /// Whether the claim is about exactly this value, so that an unchanged copy

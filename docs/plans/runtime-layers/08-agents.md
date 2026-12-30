@@ -47,12 +47,11 @@ Paths are in `runtime/core/` unless they start with `patterns/` or `runtime/`.
 A delegation (`identity/src/delegation.rs`) states spaces, a highest role, verbs
 and a read limit. `Peer::access` in `server/src/directory/routing.rs` applies
 spaces and role on each use, so a revoked delegation ends at the next use. The
-read limit is applied by about 30 calls of `admits_label` and
-`admits_read_label` (`server/src/session/chain.rs`) beside `Clearance::allows`,
-in `resolve/mod.rs`, `exec_core.rs`, `exec_core/`,
-`directory/{views,receipts}.rs` and `directory/application/`. Data without a
-label passes every limit, which labs#11075 repairs. The other tests ask for the
-kind of session:
+read limit is part of the `Clearance`, so the kernel applies it wherever it
+decides about a value. `admits_space` (`server/src/session/chain.rs`) applies it
+to data without a label. At admission, `Verified::read` also checks the scope of
+the profile or of the grant with `admits_label` or `admits_read_label`.
+The other tests ask for the kind of session:
 
 | Where | What an agent, or any narrowed session, is refused | Target |
 | --- | --- | --- |
@@ -83,15 +82,10 @@ states. It refuses each call that is not `Read` if the turn has no command. This
 includes "Archive" and `browser_navigate`. A web fetch is `Read`. The labels are
 tested elsewhere, only if the provider's entry names a `destination`.
 
-**A tool's result.** `ToolOutcome` (`harness/records/src/tool.rs`) has one label
-(TOOL-6). `mediate` in `loop/src/calls.rs` shows the model all of a result or
-nothing, and adds the whole label to the conversation. `projection` in
-`harness/fabric/src/views.rs` knows the label of every row and every field that
-it reads, and joins them into one. The server already leaves out what the
-session may not read. But one row above the limit of the harness itself hides
-the list. The join keeps only the evidence that all rows share, so a list of
-messages does not say who wrote which. A tool that answers several requests at
-once has the same two problems.
+**A tool's result.** `ToolOutcome` states the label of the whole view and can
+state a label and origin for each part (TOOL-6). The Fabric provider labels rows
+and fields. The loop checks them before shortening the view, so a private note
+can be held by handle while the rest of the list enters the conversation.
 
 ## Target
 
@@ -261,18 +255,16 @@ result, for example: "Invited Ben to Family. You wrote: 'Invite Ben to Family'."
 
 ## Changes
 
-1. **The limit moves into the clearance.** First labs#11075, all of it: the
-   server closes a leak, and the harness keeps working in private spaces. Then
-   `limit`, a parameter without a default of `Clearance::new` and `clearance_at`
-   (`server/src/describe/space.rs`), so the compiler lists every place that
-   builds one. Remove the calls listed above and `bounded`. After change 4 of
-   plan 2, `Space(S)` replaces `admits_space`. _Tests,_
-   `server/tests/delegations.rs`: an agent limited to public data learns nothing
-   of a private space by rows, the length of a list, a count, search, page,
-   file, receipt, reason text, the exports of another instance, a call from
-   another space, another server (the limit is in the `chain` of plan 9), `cf`
-   export, backup, or the description of the space. One limited to its person
-   sees all that the person sees. +400 −500.
+1. **The limit moves into the clearance.** Built (IDENT-17). `Clearance::new`
+   and `clearance_at` (`server/src/describe/space.rs`) take the limit as a
+   parameter without a default, so whoever builds one has to say it. A page
+   keeps its place for a value above the limit, and shows the rest. Not built:
+   `bounded` still refuses to save a pattern and to read its source, which goes
+   with row 1 of the table in change 2. Another instance that a handler reads is
+   under the limit of its session, although the handler acts with the person's
+   access. After change 4 of plan 2, `Space(S)` replaces `admits_space`. Tests
+   that are missing: search, a count, `cf` export, a backup, and another server
+   (the limit is in the `chain` of plan 9).
 2. **Pages for every session.** _First, on its own:_ `Authority::Export` marks
    an event that calls a verb. `protocol/src/interaction.rs` allows it with an
    owning row, and `client/src/journal.rs`, which signs `Ordinary` today, sets
@@ -323,7 +315,13 @@ result, for example: "Invited Ben to Family. You wrote: 'Invite Ben to Family'."
    `write_label` and `write_reason`, with their replay in
    `audit/src/{replay,outcomes}.rs`. A child (`loop/src/child.rs`) needs its
    parent's grant only for a call that leaves and changes. The classes of tools
-   stay only to say whether a lost call may be repeated. The description of a
+   stay only to say whether a lost call may be repeated. Three tools test labels
+   or evidence once more, and would still refuse what `may_leave` admits, also
+   in `observe`: the browser (`browsing/src/lib.rs`), the sandbox
+   (`sandbox/src/driver.rs`) and the tool that acquires a skill
+   (`skills/src/acquire.rs`). Those tests go, and so does the rule that the
+   browser does not open in `observe`. What a tool needs for another reason,
+   such as a path inside the sandbox, stays. The description of a
    verb says whether it, or a verb that it sends to, has an effect outside. The
    mode `observe` stays: a missing command or a label that does not fit is
    recorded as a gap, and the call goes on. The harness states the labels to the
@@ -406,27 +404,26 @@ result, for example: "Invited Ben to Family. You wrote: 'Invite Ben to Family'."
     with 50 recorded runs. _A person notices:_ nothing, unless a text tries to
     misuse their agent. +350. Depends on 6, 7, 9 and change 2 of plan 7.
 
-11. **Each part of a result has its own label.** `ToolOutcome` gets `labels` and
-    `parts`, and `label` is the outer one. `assign` gives every part the label
-    that the trust kind of its provider allows, from the origin of the part if
-    it states one, and `mediate` decides for each part, before `cut` shortens
-    the view. A decision names the part, and `audit/src/{replay,outcomes}.rs`
-    replay it. `projection` states the parts instead of joining them. A result
-    without `parts` works as today, so other tools and endpoints follow one by
-    one, first those that answer several requests at once. _Tests,_
-    `loop/tests/turn.rs` and `fabric/tests/`: of three rows the agent may not
-    read one, so the model sees two and "withheld" with a handle, and the
-    conversation has no limit of the third; the same for one field of a row; the
-    handle passes the row to a verb with that row's label; a row that may not be
-    known about does not appear, nor in a count; the list of a recipe with
-    public and private notes, read in full, has the limits of both; an endpoint
-    without parts gives the same decision as before; a result that is cut in the
-    middle of a part shows nothing of a withheld one; a command and a quote in
-    one result keep their roles. _A person notices:_ Ana's agent may read what
-    the family reads. It plans the week from the family's list, although one
-    entry has a private note of Ana's. In a chat that it reads, it knows who
-    wrote which message. +500 −100. Depends on labs#11075. Change 7 edits
-    `loop/src/calls.rs` after it.
+12. **An agent finds what its person has.** `fabric_instances` lists only what
+    this agent made, and does not say that there is more
+    (`harness/fabric/src/views.rs`). It lists what the person sees in the spaces
+    of the delegation, and marks what the agent made. Naming, binding and
+    removing an instance of another space is refused as a wrong argument
+    (`events.rs`). The call goes to the space of the instance, and the
+    delegation and the role decide there. Today, only the conversation that
+    acquired a skill can read it, and one store holds content of one label
+    (`harness/skills/src/`). With this change the skill belongs to the person.
+    Every session that acts for the person reads it, and the text has the label
+    of its origin. Its digest is compared as today. The reasons of the tools say
+    what happened: the sandbox has one text about a path for a label, a terminal
+    and a limit, and `perform` in `harness/skills/src/lib.rs` answers
+    `authority` to a missing argument and to a canceled call. They become
+    `invalid` and `interrupted`, which `acquire_skill` already uses for a
+    canceled call. _Tests,_ `fabric/tests/` and `skills/tests/`: an agent finds
+    a list that Ana made and renames it; one in a space outside the delegation
+    is not listed; a second conversation reads the skill; a skill from a private
+    address keeps that limit. _A person notices:_ "Add it to my shopping list"
+    works, although the agent did not make the list. +350 −200. Depends on 2.
 
 **Later.**
 
@@ -448,8 +445,7 @@ result, for example: "Invited Ben to Family. You wrote: 'Invite Ben to Family'."
 
 ## Cost
 
-One clearance test replaces two. Change 11 tests each different label of a
-result once, and not each part. A statement adds its text to the event. Change
+One clearance test replaces two. A statement adds its text to the event. Change
 10 adds one small model call, about a second, to each act that needs evidence.
 An agent with a page costs what a browser tab costs: measure server memory with
 100 agents on one board.
@@ -467,16 +463,18 @@ An agent with a page costs what a browser tab costs: measure server memory with
 
 ## Specification
 
-- TOOL-6, TOOL-8 and AGENT-27: an outcome states a label for each part of its
-  view, and an origin where it differs, and the harness decides for each part.
-  CFC §18.3 already joins the label of every value that the model observes, so
-  this needs no ruling.
 - §18.3.1.1 (specs#169) lets a stored text keep the claim. State that a
   declaration in the pattern's own plan suffices. §13.13.19.7 has standing
   instructions for browsing: extend them to every act outside.
-- AGENT-30 and 49, T-AGENT-19: only for a call that leaves and changes
-  something. AGENT-56: for every call that leaves. AGENT-50, RUN-26, HTEST-10
-  and their row in module 26: remove the list of surfaces.
+- AGENT-30, 49 and 55, AH-TOOL-4, T-AGENT-4, 7 and 19: only for a call that
+  leaves and changes something. AGENT-29: an event states the label of each
+  argument (plan 3, change 1), so the Fabric provider attaches one. AGENT-39:
+  the network of a child follows from `may_leave`. TOOL-20 and TOOL-48 to 50: change 12. Three
+  rows under "Rulings needed" in module 26 are answered: the limits of an
+  event's arguments (plan 3), the surfaces that give a command (6), and commands
+  in a request of a pattern (LABEL-129, RUN-15). `harness/cf-harness/README.md` follows.
+  AGENT-56: for every call that leaves. AGENT-50, RUN-26, HTEST-10 and their row
+  in module 26: remove the list of surfaces.
 - CFC, pull request F of plan 15: "An agent's statement is evidence that its
   principal asked for an act. It is of its own kind, weaker than a press and
   than a bound command. It names the act, the released arguments and the reason.

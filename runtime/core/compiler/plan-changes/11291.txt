@@ -1,0 +1,1 @@
+A press sends its place in the element, and a pointer no longer its place in the window. [refused]

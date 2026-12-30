@@ -80,7 +80,10 @@ pub(super) fn start(dir: &Arc<Shared>, live: &mut Live) {
     let space = live.core.space_id();
     let releases = live.core.running_with_source().collect::<Vec<_>>();
     for release in releases {
-        let seen = live.compared.insert(release.lineage, release.revision);
+        let seen = live
+            .application
+            .compared
+            .insert(release.lineage, release.revision);
         if seen == Some(release.revision) {
             continue;
         }
@@ -176,6 +179,8 @@ async fn compare(dir: &Arc<Shared>, space: SpaceId, release: Saved) -> Result<()
         let record =
             move |live: &mut Live| Ok(live.core.record_compiler(plan, bundle, &version)?);
         with_space(dir, space, record).await?;
+        #[cfg(test)]
+        dir.following.compiler_changed.notify_waiters();
     }
     Ok(())
 }

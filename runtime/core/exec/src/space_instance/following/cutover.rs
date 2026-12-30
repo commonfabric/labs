@@ -14,7 +14,7 @@ use commonfabric_core_store::{
     space::follow::Refusal as ReleaseRefusal,
 };
 use commonfabric_core_verify::VerifiedPlan;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 const GENERATIONS: u32 = 7;
 const MAPS: u32 = 9;
@@ -255,7 +255,8 @@ impl SpaceInstance {
         &mut self,
         input: &'a commonfabric_core_verify::upgrade::UpgradeCheckInput<'a>,
     ) -> crate::upgrade::Result<Option<crate::upgrade::follow::Migration<'a>>> {
-        crate::upgrade::follow::Migration::begin(&mut self.store, input)
+        let removed = |id| self.admin.removed_instance(id);
+        crate::upgrade::follow::Migration::begin(&mut self.store, &removed, input)
     }
 
     pub fn migrate_release(
@@ -501,10 +502,12 @@ impl SpaceInstance {
     /// Returns an instance that a release of its lineage moves to the new plan.
     /// An instance that a handler created keeps the plan it has.
     fn anchor(&self, lineage: LineageId) -> binding::Result<Option<Id>> {
-        let moving = self.store.read(|s| s.moving_instances(lineage))?;
+        let moving = self
+            .store
+            .read(|s| s.moving_instances(lineage, &BTreeSet::new()))?;
         let mut views = self.admin.instances.values();
         let anchor = views.find(|i| {
-            i.lineage == lineage && i.owning_row.is_none() && moving.contains(&i.instance_id)
+            i.lineage == lineage && i.owning_row.is_none() && moving.contains_key(&i.instance_id)
         });
         Ok(anchor.map(|view| view.instance_id))
     }
@@ -583,13 +586,18 @@ impl SpaceInstance {
             None
         };
         let mut links = projection::load(&self.store, RELEASE_LINKS)?;
+        let removed = |id| self.removed_instance(id);
         // The final directory turn holds the writer through settlement.
         let prior = match (self.running(lineage), offer.previous) {
             (None, None) => [0; 32],
             (Some(saved), Some(previous))
                 if saved.plan_hash == previous.hash()
-                    && crate::upgrade::broken_binding(&self.store, previous, offer.plan)?
-                        .is_none() =>
+                    && crate::upgrade::broken_binding(
+                        &self.store,
+                        &removed,
+                        &crate::upgrade::Moves::installed(previous, offer.plan),
+                    )?
+                    .is_none() =>
             {
                 saved.plan_hash.0
             }
