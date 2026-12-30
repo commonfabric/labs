@@ -96,6 +96,7 @@ export {
   decodeControl,
   encodeControl,
   type EndSession,
+  invitesBack,
   type Open,
   openKeys,
   type Welcome,

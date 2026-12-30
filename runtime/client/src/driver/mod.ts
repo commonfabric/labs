@@ -131,7 +131,12 @@ export class RowUnavailable extends Error {
    */
   constructor(
     message: string,
-    readonly code?: "unavailable" | "budget" | "no-view" | "not-supported",
+    readonly code?:
+      | "unavailable"
+      | "budget"
+      | "no-view"
+      | "not-supported"
+      | "unknown",
   ) {
     super(message);
   }
@@ -1038,6 +1043,7 @@ export class RowDriver {
               reason: { class: "not-found" },
             } as const;
           }
+          if (message.code === "unknown") return { kind: "unknown" } as const;
         }
         if (message.kind !== "settled" || message.requestId !== requestId) {
           return;

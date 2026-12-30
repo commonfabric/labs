@@ -43,6 +43,7 @@ import {
   type Bytes,
   decodeClientMessage,
   type EndSession,
+  invitesBack,
   type ResultValue,
   spaceArguments,
   spaceVerbs,
@@ -386,6 +387,9 @@ async function browserRuntime(
     globalThis;
   let session: RowSession;
   let primary: DeviceConnection;
+  // The connection on which the server refused the page's view for a reason
+  // that the page does not know.
+  let refusedOn: DeviceConnection | undefined;
   let title: string | undefined;
   let pattern: Awaited<ReturnType<typeof mountPattern>>;
   const patternAssets = async (): Promise<PatternAssets> => ({
@@ -545,7 +549,8 @@ async function browserRuntime(
     if (ending || stopped) return;
     if (
       route && message.kind === "closing" &&
-      (message.reason === "restart" || message.reason === "expired")
+      (message.reason === "restart" || message.reason === "expired" ||
+        invitesBack(message))
     ) {
       // A directory rebind retires the server's engine. Recover as after a
       // lost connection. The session can end before `primary` is set.
@@ -947,7 +952,13 @@ async function browserRuntime(
                 ),
                 onSubmit: history.preserve,
                 onCommit: history.changed,
-                onWithdrawn() {
+                onWithdrawn(code) {
+                  if (code === "unknown") {
+                    // The next session opens the address again.
+                    refusedOn = primary;
+                    closePattern()?.catch(report);
+                    return;
+                  }
                   // Open the address again, which says why it is refused.
                   release();
                   primary.socket.close();
@@ -1090,6 +1101,9 @@ async function browserRuntime(
       },
       report,
       send(bytes) {
+        // The driver can send only calls of exported functions. An action of
+        // the refused view waits for the next view.
+        if (!pattern && refusedOn === primary) return false;
         return sendRowAction(bytes, pattern, primary, ending);
       },
       discard() {

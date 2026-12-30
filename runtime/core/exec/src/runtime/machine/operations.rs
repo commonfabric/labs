@@ -202,7 +202,7 @@ impl Machine<'_, '_, '_> {
             return Ok(value);
         };
         let mut content = content.clone();
-        content.label = self.labels.observe(&content.label, &value.label)?;
+        content.label = self.passed_through(&content.label, &value.label)?;
         Ok(content)
     }
 
@@ -1619,9 +1619,11 @@ impl Machine<'_, '_, '_> {
         let mut label = self.operation_label()?;
         let reply = if Request::idle(payload) {
             Reply::Idle
-        } else if let Some(mut request) = Request::encode(payload, self.labels) {
+        } else if let Some(mut request) =
+            Request::encode(payload, self.labels, Some((self.plan, rule)))
+        {
             request.label = label.clone();
-            self.charge(request.bytes.len() as u64)?;
+            self.charge((request.bytes.len() + request.key.len()) as u64)?;
             match host.key(rule, &request, self.labels) {
                 Err(error) => Reply::Settled(Err(error.into())),
                 Ok(key) => {
@@ -1645,7 +1647,7 @@ impl Machine<'_, '_, '_> {
                     let current = rows.get(&stored);
                     let answer = current.or_else(|| {
                         let sink = host.previous_sink(rule)?;
-                        let previous = key.with_sink(sink, &request.bytes);
+                        let previous = key.with_sink(sink, &request.key, &request.bytes);
                         let stored = crate::RowKey {
                             relation: RelationId(rule.0),
                             id: Id::from_bytes(previous.row_id(self.environment.identity)),

@@ -200,10 +200,9 @@ one before you start.
    when each part has its own label (change 8.11, in
    [labs#11159](https://github.com/commonfabric/labs/pull/11159)). The first
    runs do not need that.
-2. [ ] **`agent()` on every server.** Today only tests connect the harness to a
-   server, so `agent()` returns an error on a server that `cf serve` or `cf dev`
-   started. Change 6.7 does this. It replaces the part of CFS that starts the
-   runs. The harness that claims them is still Ana's.
+2. [x] **`agent()` on every server.** A server that `cf serve` or `cf dev`
+   starts includes the harness service. Each space keeps its own requests in
+   its outbox. Ana's harness claims hers there.
    _Done when_ a rule in Ana's Home starts a run in her own harness, on a server
    with nothing but its usual setup.
 3. [x] **Several profiles for one person.** A harness follows the requests of a
@@ -216,9 +215,9 @@ one before you start.
    harness names the profile, and the pattern gets the reason with item 4.
    _Done when_ one harness serves two requests of one person with two profiles,
    and a wrong name reaches the pattern as an error.
-4. [ ] **The reason of a failure.** The worker records a failed run as an empty
-   text, so a pattern cannot tell "too many model requests" from "the model
-   service was down". Record the class of the failure. The engine tries again
+4. [ ] **The class of a failure.** The worker records the reason as text.
+   Give the pattern a class as well, so it can distinguish a model request
+   limit from a service outage. The engine tries again
    after an outage, and asks Ana after a limit.
    _Done when_ a pattern shows the class for a run that reached a limit, a run
    whose model service failed, and a canceled one.

@@ -161,15 +161,15 @@ A configuration:
 
 `cf-harness serve --requests` runs the worker alongside the control protocol on
 the socket or with `--stdio`. Give `configuration.json` a `requests` array with
-one entry for each person and request pattern the worker serves. Each entry has
-these fields.
+one entry for each person and server the worker serves. Each entry has these
+fields.
 
 | Field         | Meaning                                                                                                                                                                                                                                                                                                                |
 | ------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `fabric`      | The Fabric provider settings. Set `target` to the instance address of `HarnessRequests`, `deployment` to the deployment DID, `identity` to the worker's seed file, `delegation` to the ordered link files and `journal` to a private directory.                                                                        |
-| `home`        | Set to `true` to follow the issuer's private Home notices. The worker resolves each request against the signed stock queue plan at the same deployment. Defaults to `false` for a direct queue.                                                                                                                        |
+| `fabric`      | The Fabric provider settings. Set `target` to the root of the person's home with `home: true`, or to the queue instance with `home: false`. Set `deployment` to the deployment DID, `identity` to the worker's seed file, `delegation` to the ordered link files and `journal` to a private directory.                 |
+| `home`        | Set to `true` to follow the person's requests on this server. The worker reads each prompt in the space that asked. The default is `false` for a direct queue.                                                                                                                                                         |
 | `profiles`    | The named profiles that a request may ask for, at least one. A request that names none gets the first. The ceiling of each declares the read bound of its runs. Any Fabric provider in a profile or its children uses the same deployment, key and delegation. `profile` with one name does the same as a list of one. |
-| `lease_ms`    | The lease to claim and renew, in milliseconds. The default is 30000. The engine clock advances in whole seconds. Choose a duration longer than one second and within the connector's cap.                                                                                                                              |
+| `lease_ms`    | The lease to claim and renew, in milliseconds. The default is 30000. The engine clock advances in whole seconds. Choose a duration longer than one second and within the limit of 300000 milliseconds.                                                                                                                 |
 | `progress_ms` | The minimum interval between progress writes in milliseconds. The default is 1000.                                                                                                                                                                                                                                     |
 | `unlisted_ms` | How long a request that names a profile outside the list waits before the worker ends it with an error, in milliseconds. The default is 60000. Another harness of the same person can claim it in that time.                                                                                                           |
 
@@ -187,24 +187,35 @@ one ends. So where two harnesses of one person list different profiles, set
 A request gives no direct command, whoever wrote its text. A prompt part whose
 label names another person or an outside source is quoted material, and every
 other part is context. A structured request states who wrote each part. The
-worker believes that only if the queue runs the request pattern that the server
-signs as its own, where the server's connector stores the requests. In any other
-queue, each part of a structured request, its schema and the names of its inputs
-are quoted material with the label that the server gives the field. If that
-label exceeds the ceiling of the profile, no model reads the request. It ends
-with an error that names `promptParts` and the profile's `ceiling`. Under an
-enforcing mode, the run can make a changing call only to a tool whose provider
-declares a write sink. The mode must be `enforce-explicit`, the profile must
-state `prompt_confidentiality`, and the sink must admit what the call carries.
-Without `prompt_confidentiality` the confidentiality of the write is unknown and
-the call is refused. The built-in providers declare no sink.
+worker takes authorship from the space instance. In an application queue, each
+part of a structured request, its schema and the names of its inputs are quoted
+material with the label that the server gives the field. If that label exceeds
+the ceiling of the profile, no model reads the request. It ends with an error
+that names `promptParts` and the profile's `ceiling`. Under an enforcing mode,
+the run can make a changing call only to a tool whose provider declares a write
+sink. The mode must be `enforce-explicit`, the profile must state
+`prompt_confidentiality`, and the sink must admit what the call carries. Without
+`prompt_confidentiality` the confidentiality of the write is unknown and the
+call is refused. The built-in providers declare no sink.
 
-The worker follows the instance's `requests` view using the chain's issuer as
-the requester. The engine checks the read bound against the response label on
-each write. The worker reserves session keys starting with `cf-request:`. On
-restart it reads the row before resuming an interrupted turn or replaying a
-result. A lost claim ends the run as `superseded`. A new claimant sees a warning
-about earlier effects and starts from the prompt.
+With `home: false` the worker connects to the configured pattern instance. It
+follows its `requests` and calls its `claim`, `renew`, `reportProgress`
+(`recordProgress` for a structured task) and `recordResult` verbs. The
+deployment can sign a queue's plan as `harness_requests_plan`. Before switching
+to the server list, finish or cancel outstanding requests in that queue. The
+outbox does not import them.
+
+With `home: true`, the worker follows the space instance's `requests` view with
+`all` and `includeRemoved` set for the chain's issuer. It sends `claim-request`,
+`renew-request`, `report-request` and `settle-request` in the space that asked.
+A failed or canceled run records the reason under the same label as its answer.
+The worker records the identifier, space and state in Home through its
+`announceAgent` verb when available. It clears a run there only on an explicit
+removal. The engine checks the read bound against the response label on each
+write. The worker reserves session keys starting with `cf-request:`. On restart
+it reads the row before resuming an interrupted turn or replaying a result. A
+lost claim ends the run as `superseded`. A new claimant sees a warning about
+earlier effects and starts from the prompt.
 
 Each queue admits up to eight requests at a time. The worker checks local
 settings and paths before starting any queue. If a delegation expires or a
@@ -214,25 +225,25 @@ stay available. A disconnect leaves a live lease in force until its committed
 deadline. The worker keeps a separate journal for each target and issuer, so
 renaming a profile preserves pending writes.
 
-The worker sends the value of `submit_result` to `recordResult`, or the final
-message for a completed turn without a submitted value. The stock pattern
-exposes `claim`, `renew`, `reportProgress` and `recordResult` to workers. For a
-request with progress enabled, the worker sends the latest `report_progress`
-message in each interval. A refused progress write leaves the run in flight. The
-worker intersects the profile's read bound with the request's `readCeiling`
-before opening the run and writing to the queue. In a space that not everyone
-can read, the worker reads the queue as the requester, and every part of the
-prompt and the inputs carry the space's readers. A profile with a public ceiling
-then ends each request before the first model request. A request that the
-harness ends for such a reason has that reason as its result. It is plain text
-and no JSON, so the page of a structured request reads it as the `error`, and a
-request of the direct protocol gets it as its answer. A structured request
-supplies the schema that `submit_result` must satisfy. The schema is the
-pattern's text, so the model reads it in a part of the prompt. That part has the
+In server mode the worker calls `claim-request`, renews with `renew-request`,
+and sends the value of `submit_result` to `settle-request`, or the final message
+for a completed turn without a submitted value. It sends progress through
+`report-request`. For a request with progress enabled, the worker sends the
+latest `report_progress` message in each interval. A refused progress write
+leaves the run in flight. The worker intersects the profile's read bound with
+the request's `readCeiling` before opening the run and writing to the queue. In
+a space that not everyone can read, the worker reads the queue as the requester,
+and every part of the prompt and the inputs carry the space's readers. A profile
+with a public ceiling then ends each request before the first model request. A
+request that the harness ends for such a reason has that reason as its result.
+It is plain text and no JSON, so the page of a structured request reads it as
+the `error`, and a request of the direct protocol gets it as its answer. A
+structured request carries the schema that `submit_result` must satisfy in
+`resultSchema`. The model reads it in a part of the prompt. That part has the
 response label of the request, or none where the response label is public and
 everyone can read the space.
 
-The requester can stop a request with the pattern's `cancel` verb or
+The requester can stop a request with the space's `cancel-request` verb or
 [`cf agent cancel`](../../../../docs/development/cf.md#agent-requests). The
 worker reads the canceled row, stops the model request, tool calls and child
 runs, and ends the run as `cancelled`. It never claims a canceled request. A
@@ -240,10 +251,7 @@ worker that was stopped with the run in flight and reads the canceled row after
 it restarts sends no model request. It asks each provider to cancel the calls
 that were sent and for their outcomes. If the session cannot be restored, or
 another worker claimed the request since, it asks no provider and the record
-says that the effect of each such call is unknown. A worker that follows Home
-and is stopped at that moment does not see the row again after it restarts,
-because it follows Home's `agentNotices` view, which lists only active requests.
-The stored run then stays in flight and does nothing.
+says that the effect of each such call is unknown.
 
 ## A Fabric provider
 

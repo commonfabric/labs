@@ -1,7 +1,7 @@
 /** Selects the signed row transport and binds reconnects to one principal. */
 
 import { parseAddressLenient } from "@commonfabric/client/address";
-import type { EndSession } from "@commonfabric/client/protocol";
+import { type EndSession, invitesBack } from "@commonfabric/client/protocol";
 import {
   authenticateSocket,
   bindBootstrapKey,
@@ -71,13 +71,18 @@ export interface MountDelegation {
 /**
  * Returns the failure of operations after the server ended or refused the
  * session. Only `EAGAIN` lets the mount connect again by itself, so a reason
- * that is not listed here stops it (CONN-27).
+ * that is not listed here stops it, unless the server states a time with a
+ * reason that this client does not know (CONN-27).
  */
 function endError(end: EndSession) {
   const reason = [
     end.reason,
     ...(end.kind === "refused" ? end.features : []),
   ].join(" ");
+  if (invitesBack(end)) {
+    const retryAt = Date.now() + end.retryAfterMs;
+    return new MountError("EAGAIN", undefined, reason, retryAt);
+  }
   switch (end.reason) {
     case "restart":
     case "expired":

@@ -414,31 +414,26 @@ setting only when every machine in that tailnet may host pages.
 
 ## Local harness requests
 
-Install `directory::system::REQUESTS_SOURCE` with the lock from
-`REQUESTS.compiled.updated_lock` and instantiate it in the requesting space.
-Register that instance and the workers' signing keys with
-`Registry::register_harness` under the name that the effect states, before
-opening `Directory::with_effects`. Use a non-repeatable, idempotent sink with a
-sink integrity stamp. Workers also need write access to the instance.
+The service `harness` takes agent requests in every space. Every person who can
+read the space can follow their own `requests` on its space instance. The option
+`all` lists the space, request ID and visible state in every space on this
+server that the session covers. A session that acts for the person can use the
+verbs its delegation names.
 
-A handler enqueues text. A direct read of a text field of the person's event
-preserves authorship. The server writes the request locally and releases the
-writer. Workers sign with their configured keys in sessions for the row's
-`requester` and follow `requests`. Each claim appends the signing key and
-timestamp to `claimants`. Both `claim` and `renew` take `requestId` and a
-positive `leaseMs` (default 30,000). The connector refuses durations above
-`max_lease_ms`, which `Harness::new` sets to 300,000. Supply an explicit
-duration if the configured maximum is below 30,000. Only the current signing key
-can renew a live lease. Once it expires, another worker can claim the row. A
-session's write floor must fit the request's response label. Only the current
-claimant can call `recordResult` with `requestId` and the text `result`.
+A worker takes a waiting request with `claim-request`. The lease lasts 30
+seconds by default and at most five minutes. Only its signing key can call
+`renew-request`, `report-request` or `settle-request` until it expires. Another
+worker may then claim the request if the one-day deadline for the answer has not
+passed. The answer and progress carry the limits of the run.
 
-The requester can call `cancel` on a pending or claimed row and `remove` on a
-completed or canceled one, both with `requestId`. The server admits them only in
-the requester's own session and refuses one that acts for them. Cancellation
-settles the original effect with a `canceled` error. `remove` returns busy until
-the effect has its response. See `tests/support/harness_delivery.rs` for the
-complete server and worker setup.
+The first of `cancel-request` and `settle-request` to commit stands. After the
+pattern has received the outcome, `remove-request` clears the prompt, progress
+and answer but keeps the request key. See `tests/support/harness_delivery.rs`
+for the server and worker setup.
+
+Before changing a deployment that uses a separate pattern queue, check that
+queue for outstanding requests. Finish or cancel them there. The service does
+not import pattern rows into the outbox.
 
 ## Standalone delivery
 

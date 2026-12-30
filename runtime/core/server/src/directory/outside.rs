@@ -341,7 +341,7 @@ impl Outside {
                     return Step::Answer(Box::new(found));
                 }
                 // The evaluation ended somewhere in the middle.
-                live.application.forget_reads();
+                live.notes.forget_reads();
             }
             Stage::Place(taken) => place = Some(taken),
             Stage::Evaluated(mut evaluated) => {

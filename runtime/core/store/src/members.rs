@@ -92,6 +92,52 @@ struct Relation {
     fenced: bool,
 }
 
+impl crate::binding::Snapshot<'_> {
+    /// The roles at the same cut as a parked space's requests.
+    pub fn request_members(&self) -> Result<Members> {
+        let members = Members::default();
+        load_members(&self.db().read_only(), &members)?;
+        Ok(members)
+    }
+}
+
+fn load_members(db: &crate::binding::ReadOnlyDb<'_>, members: &Members) -> Result<()> {
+    let mut state = members.0.write().expect("member relation");
+    db.scan(
+        "SELECT subject,role,changed_at,entry_id FROM members
+             LEFT JOIN authority_log ON changed_at=position",
+        [],
+        |r| {
+            let subject = Subject::decode(&r.get::<_, Vec<u8>>(0)?)?;
+            let member = Member {
+                subject,
+                role: Role::decode(r.get(1)?)?,
+                changed_at: r.get(2)?,
+            };
+            state.entries.insert(
+                subject,
+                MemberEntry {
+                    id: r.get(3)?,
+                    member,
+                },
+            );
+            Ok(true)
+        },
+    )?;
+    if !state
+        .entries
+        .values()
+        .any(|e| matches!(e.member.subject, Subject::Principal(_)) && e.member.role.is_owner())
+        && (!state.entries.is_empty()
+            || !db
+                .query("SELECT 1 FROM member_changes LIMIT 1", [], |_| Ok(()))?
+                .is_empty())
+    {
+        return Err(Error::Format("Missing space owner"));
+    }
+    Ok(())
+}
+
 impl Members {
     /// Reads one entry without applying any authorization policy.
     pub fn get(&self, subject: Subject) -> Option<Member> {
@@ -627,41 +673,7 @@ impl Store {
     }
 
     pub(crate) fn open_members(&mut self) -> Result<()> {
-        let mut state = self.members.0.write().expect("member relation");
-        self.db().scan(
-            "SELECT subject,role,changed_at,entry_id FROM members
-             LEFT JOIN authority_log ON changed_at=position",
-            [],
-            |r| {
-                let subject = Subject::decode(&r.get::<_, Vec<u8>>(0)?)?;
-                let member = Member {
-                    subject,
-                    role: Role::decode(r.get(1)?)?,
-                    changed_at: r.get(2)?,
-                };
-                state.entries.insert(
-                    subject,
-                    MemberEntry {
-                        id: r.get(3)?,
-                        member,
-                    },
-                );
-                Ok(true)
-            },
-        )?;
-        if !state
-            .entries
-            .values()
-            .any(|e| matches!(e.member.subject, Subject::Principal(_)) && e.member.role.is_owner())
-            && (!state.entries.is_empty()
-                || !self
-                    .db()
-                    .query("SELECT 1 FROM member_changes LIMIT 1", [], |_| Ok(()))?
-                    .is_empty())
-        {
-            return Err(Error::Format("Missing space owner"));
-        }
-        Ok(())
+        load_members(&self.db(), &self.members)
     }
 }
 

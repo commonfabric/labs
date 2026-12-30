@@ -55,7 +55,9 @@ pub(crate) fn count(events: &[Event], gaps: &mut Vec<Gaps>) {
             continue;
         }
         let (subject, tool) = match &decision.subject {
-            Subject::Call(call) => (GapSubject::Call, tools.get(call).copied()),
+            Subject::Call(call) | Subject::OutcomePart { call, .. } => {
+                (GapSubject::Call, tools.get(call).copied())
+            }
             Subject::Prompt | Subject::PromptPart(_) => (GapSubject::Prompt, None),
             Subject::Handle(_) => (GapSubject::Handle, None),
             Subject::Child(_) => (GapSubject::Child, None),

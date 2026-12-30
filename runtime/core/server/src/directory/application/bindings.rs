@@ -6,7 +6,7 @@ use super::*;
 pub(super) use crate::exec_core::window::{ReadFailure, view_image};
 use crate::{
     exec_core::{
-        demand::{passes_collection, shows_members},
+        demand::{passes_storage, shows_members},
         embedded, install,
     },
     protocol::{Dictionaries, ServerMessage, SubscribeMessage},
@@ -333,7 +333,7 @@ fn draws_parts(installed: &InstancePlan, assets: Option<&crate::http::PlanAssets
     // The browser does not get an instance that a row names. Only it has the
     // fields that a part keeps.
     let shows = !parts.keep_field && plans.iter().any(|plan| shows_members(plan));
-    Some(shows || passes_collection(assets, plans))
+    Some(shows || passes_storage(assets, plans))
 }
 
 /// Validates a CLIENT-110 destination without contacting it.
@@ -390,11 +390,11 @@ impl Live {
             if directory.elsewhere(target.space) {
                 // The address cache keeps the cut that showed the target.
                 return self
-                    .application
+                    .notes
                     .observed
                     .borrow()
                     .contains_key(&target.space)
-                    .then(|| self.application.remote.borrow().address(peer, &target))
+                    .then(|| self.notes.remote.borrow().address(peer, &target))
                     .flatten();
             }
             remote = self.source(target.space)?;
@@ -1136,10 +1136,7 @@ impl Destinations {
                         && old.is_head(&head)
                     {
                         dependencies.insert(*space);
-                        live.application
-                            .remote_dependencies
-                            .borrow_mut()
-                            .insert(*space);
+                        live.notes.remote_dependencies.borrow_mut().insert(*space);
                         foreign.insert(*id, (*space, old.clone()));
                         next.0.insert(*id, self.addresses.0[id].clone());
                         continue;
@@ -1166,7 +1163,7 @@ impl Destinations {
                     let mut targets = BTreeSet::new();
                     if let Some(address) = live.link_address(peer, *id, &mut targets) {
                         if let Some(&space) = targets.iter().find(|&t| t != id) {
-                            let observed = live.application.observed.borrow();
+                            let observed = live.notes.observed.borrow();
                             foreign.insert(*id, (space, observed.get(&space)?.cut.clone()));
                         }
                         next.0.insert(*id, address);
@@ -1478,7 +1475,7 @@ impl Subscription {
                     &crate::exec_core::mounts::Roster::new(&with_members),
                 );
                 dependencies.append(&mut windows.dependencies);
-                if delta && !dependencies.is_disjoint(&live.application.busy_sources.borrow()) {
+                if delta && !dependencies.is_disjoint(&live.notes.busy_sources.borrow()) {
                     return None;
                 }
                 parts = collected?;

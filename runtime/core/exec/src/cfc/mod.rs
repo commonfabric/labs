@@ -29,7 +29,7 @@ impl Access {
 
 use crate::runtime::{Run, RunFault};
 use commonfabric_core_ir::plan::{ContextValue, ParameterSource, Text};
-use commonfabric_core_kernel::{Clearance, KernelFault, LabelDictionary, TimedLabel};
+use commonfabric_core_kernel::{Clearance, KernelFault, LabelDictionary, Observed, TimedLabel};
 
 use crate::{Datum, Refusal, RowKey, Value, World};
 
@@ -130,6 +130,15 @@ impl Session {
 
     pub(crate) fn is_reader(&self, reader: &Text) -> bool {
         matches!(&*self.principal.value, Value::Principal(actor) if actor == reader)
+    }
+
+    /// The principal that a read by this session is for.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn reader(&self) -> Option<Text> {
+        match &*self.principal.value {
+            Value::Principal(actor) => Some(actor.clone()),
+            _ => None,
+        }
     }
 
     pub(crate) fn owns(&self, required: &Text) -> bool {
@@ -323,6 +332,27 @@ pub(crate) fn join(
     right: &TimedLabel,
 ) -> Result<TimedLabel, Refusal> {
     labels.join_ids(left, right).map_err(|_| Refusal::Refused)
+}
+
+/// Adds an input to what a result depends on.
+pub(crate) fn depend(
+    labels: &mut LabelDictionary,
+    on: &mut Observed,
+    input: &TimedLabel,
+) -> Result<(), Refusal> {
+    labels.depend(on, input).map_err(|_| Refusal::Refused)
+}
+
+/// Gives a value computed from `label` and from what `on` observed its label.
+pub(crate) fn include(
+    labels: &mut LabelDictionary,
+    on: &Observed,
+    label: &mut TimedLabel,
+) -> Result<(), Refusal> {
+    let mut all = on.clone();
+    depend(labels, &mut all, label)?;
+    *label = labels.computed(&all);
+    Ok(())
 }
 
 /// Whether no label within a value restricts a reader. Integrity does not matter.

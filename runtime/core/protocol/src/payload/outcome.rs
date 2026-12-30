@@ -68,9 +68,18 @@ fn read_not_kept(data: &[u8]) -> Option<Vec<NotKept>> {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Response {
     Settled(Outcome),
-    Busy { retry_after_ms: u32 },
-    Rejected { reason: Reason },
+    Busy {
+        retry_after_ms: u32,
+    },
+    Rejected {
+        reason: Reason,
+    },
+    /// A kind that this build does not know. It is only read.
+    Unknown,
 }
+
+/// The highest number of a kind that [`Response`] has.
+const LAST_KIND: u8 = 6;
 
 impl Response {
     /// Encodes one bounded reply. The enclosing frame carries the retry key.
@@ -86,16 +95,25 @@ impl Response {
 
     /// Decodes a frame reply with its retry key or an installation without one.
     pub fn decode(event: Option<Vec<u8>>, bytes: &[u8]) -> Option<Self> {
+        // Only the build that defines a kind can tell what follows it.
+        if *bytes.first()? > LAST_KIND {
+            return Some(Self::Unknown);
+        }
         let mut r = Reader::payload(bytes);
         let mut skipped_detail = false;
         let mut response = Self::read(event, &mut r, &mut skipped_detail).ok()?;
+        let had_unknown_detail = skipped_detail;
         for _ in 0..r.count(65536, 5).ok()? {
             let tag = r.byte().ok()?;
             let data = blob(&mut r).ok()?;
-            if matches!(tag, 1 | 2) {
+            if matches!(tag, 1 | 2 | 5) {
                 let Self::Settled(receipt) = &mut response else {
                     return None;
                 };
+                // A skipped detail still owns the observation slot.
+                if tag == 5 && had_unknown_detail {
+                    return None;
+                }
                 if tag == 2 && std::mem::take(&mut skipped_detail) {
                     decode_label(data)?;
                     continue;
@@ -164,8 +182,9 @@ impl Response {
                 w.byte(3)?;
                 w.u32(*retry_after_ms)?;
             }
+            Self::Unknown => return Err(Error::Encoding),
             Self::Rejected { reason } => {
-                w.byte(6)?;
+                w.byte(LAST_KIND)?;
                 write_reason(w, reason)?;
             }
         }
@@ -208,7 +227,7 @@ impl Response {
                     retry_after_ms: r.u32()?,
                 });
             }
-            6 => {
+            LAST_KIND => {
                 return Ok(Self::Rejected {
                     reason: read_reason(r)?.0,
                 });
@@ -383,7 +402,10 @@ fn observation_tag(receipt: &Outcome) -> Option<u8> {
             ..
         } => Some(1),
         Disposition::Refused { reason } if reason.detail().is_some() => Some(2),
-        _ => None,
+        Disposition::Undisclosed => None,
+        // A reader that only understands result and detail labels skips
+        // this extension and applies its fallback to the class.
+        _ => Some(5),
     }
 }
 

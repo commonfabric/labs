@@ -14,7 +14,7 @@ use commonfabric_core_store::{
     space::follow::Refusal as ReleaseRefusal,
 };
 use commonfabric_core_verify::VerifiedPlan;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 const GENERATIONS: u32 = 7;
 const MAPS: u32 = 9;
@@ -502,10 +502,12 @@ impl SpaceInstance {
     /// Returns an instance that a release of its lineage moves to the new plan.
     /// An instance that a handler created keeps the plan it has.
     fn anchor(&self, lineage: LineageId) -> binding::Result<Option<Id>> {
-        let moving = self.store.read(|s| s.moving_instances(lineage))?;
+        let moving = self
+            .store
+            .read(|s| s.moving_instances(lineage, &BTreeSet::new()))?;
         let mut views = self.admin.instances.values();
         let anchor = views.find(|i| {
-            i.lineage == lineage && i.owning_row.is_none() && moving.contains(&i.instance_id)
+            i.lineage == lineage && i.owning_row.is_none() && moving.contains_key(&i.instance_id)
         });
         Ok(anchor.map(|view| view.instance_id))
     }
@@ -593,8 +595,7 @@ impl SpaceInstance {
                     && crate::upgrade::broken_binding(
                         &self.store,
                         &removed,
-                        previous,
-                        offer.plan,
+                        &crate::upgrade::Moves::installed(previous, offer.plan),
                     )?
                     .is_none() =>
             {

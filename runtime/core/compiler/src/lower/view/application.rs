@@ -610,11 +610,17 @@ impl<'a> Lower<'a, '_> {
                     .get_mut(&handler)
                     .ok_or_else(|| f.fail("missing child handler"))?;
                 h.bound = true;
+                let (parameters, result) = (vec![h.argument_row_type], h.result);
                 let state = h
                     .state
                     .iter()
                     .map(|(&id, &input)| (id, Capture::Input { input }))
                     .collect();
+                // The verb can ask for less than the child gives it.
+                let signature = self.ty(TypeDef::Signature { parameters, result });
+                self.ty(TypeDef::Reference {
+                    kind: RefKind::Verb { signature },
+                });
                 bindings.insert(input, Capture::Verb { handler, state });
                 let local = self.entry
                     && commonfabric_core_verify::predictable(&self.plan, handler, |_| true);
@@ -817,9 +823,9 @@ impl<'a> Lower<'a, '_> {
         Ok(TemplateNode::Application { sub_plan, bindings })
     }
 
-    /// The fields of a drawn pattern that its handlers cannot use yet (DATA-36):
-    /// all but a `PerSession` field that the page does not pass. An instance
-    /// stores its own fields.
+    /// The fields of a drawn pattern that its handlers cannot use yet (DATA-36).
+    /// A part with session state needs the browser. The server can bind a
+    /// stored field passed by the page when it composes the part.
     fn stored_fields(
         &self,
         f: &Frame,
@@ -828,6 +834,10 @@ impl<'a> Lower<'a, '_> {
     ) -> Vec<StoredField> {
         let exports = &self.lock.exports.active;
         let mut found = vec![];
+        let keeps_session = app.inputs.iter().any(|(name, field)| {
+            schema::scope(field) == Ok(Scope::PerSession)
+                && !args.iter().any(|(arg, _)| arg == name)
+        });
         for name in &app.handler_fields {
             let Some(field) = app.inputs.get(name) else {
                 continue;
@@ -844,6 +854,14 @@ impl<'a> Lower<'a, '_> {
                 Some((_, ArgumentValue::Expression(e))) => match self.binding(f, e) {
                     Some(Binding::Field(source)) if self.state[&source].field.is_none() => {
                         Some(self.state[&source].relation)
+                    }
+                    Some(Binding::Field(_))
+                        if self.entry
+                            && !keeps_session
+                            && schema::scope(field) != Ok(Scope::PerSession)
+                            && !matches!(field.ty.present(), Ty::Verb(_)) =>
+                    {
+                        continue;
                     }
                     _ => None,
                 },

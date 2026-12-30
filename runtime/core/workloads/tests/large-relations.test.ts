@@ -88,7 +88,8 @@ describe("large-relations", () => {
       build,
       app,
       name === "chat" ? conversation() : [],
-      2,
+      // Three people open the same topic in the browser sample.
+      name === "topics" ? 3 : 2,
       name === "chat"
         ? await compile(
           join(temp, "home-plan-" + size),

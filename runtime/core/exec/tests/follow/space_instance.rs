@@ -97,6 +97,7 @@ fn save(
                 lock: &lock,
                 previous_lock,
                 recompiled: None,
+                created: Default::default(),
                 consumers: &[],
                 diagnostics: vec![],
             })

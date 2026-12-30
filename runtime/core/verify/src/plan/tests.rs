@@ -909,7 +909,8 @@ fn bound_mark_must_match_direct_and_reference_bindings() {
 }
 
 fn event_mut(plan: &mut ExecutablePlan) -> &mut EventBinding {
-    let TemplateNode::Element { events, .. } = &mut plan.templates.get_mut(&TEMPLATE).unwrap().root
+    let (TemplateNode::Element { events, .. } | TemplateNode::Component { events, .. }) =
+        &mut plan.templates.get_mut(&TEMPLATE).unwrap().root
     else {
         unreachable!()
     };
@@ -941,6 +942,148 @@ fn verifies_scalar_payloads_and_reserves_handles_for_references() {
             },
         );
     });
+}
+
+fn drop_plan() -> (ExecutablePlan, TypeId, TypeId) {
+    let mut plan = query_fixture();
+    plan.effects.clear();
+    let detail = TypeId(plan.types.len() as u32);
+    plan.types.push(TypeDef::Record {
+        fields: [(0, field(ROW_REF))].into(),
+    });
+    let argument = TypeId(plan.types.len() as u32);
+    plan.types.push(TypeDef::Row {
+        fields: [(FIELD, field(detail))].into(),
+    });
+    plan.types[EVENT_SIG.0 as usize] = TypeDef::Signature {
+        parameters: vec![argument],
+        result: UNIT,
+    };
+    plan.functions[1].body.parameters[0] = argument;
+    plan.handlers.get_mut(&RECEIVE).unwrap().argument_row_type = argument;
+    let mut event = event_mut(&mut plan).clone();
+    event.argument_row_type = argument;
+    event.arguments.insert(
+        FIELD,
+        EventArgument::Handle {
+            name: "sourceCell".into(),
+        },
+    );
+    plan.templates.get_mut(&TEMPLATE).unwrap().root = TemplateNode::Component {
+        component: "cf-drop-zone".into(),
+        properties: Default::default(),
+        children: vec![],
+        events: [("cf-drop".into(), event)].into(),
+    };
+    (plan, argument, detail)
+}
+
+#[test]
+fn a_drop_handle_supplies_a_row_directly_or_alone_in_detail() {
+    let (mut plan, argument, detail) = drop_plan();
+    verify_plan(&plan).unwrap();
+
+    mutation(&plan, InvalidEventBinding, |changed| {
+        event_mut(changed).arguments.insert(
+            FIELD,
+            EventArgument::Payload {
+                name: "detail".into(),
+            },
+        );
+    });
+    mutation(&plan, InvalidReferenceOrigin, |changed| {
+        event_mut(changed)
+            .arguments
+            .insert(FIELD, EventArgument::Handle { name: "".into() });
+    });
+    // A wrapper cannot turn a handle into a scalar, grant a writable
+    // reference, or supply another field beside the dropped row.
+    for fields in [
+        [(0, field(STRING))].into(),
+        [(0, field(WRITABLE))].into(),
+        [(0, field(ROW_REF)), (1, field(INT))].into(),
+    ] {
+        mutation(&plan, InvalidReferenceOrigin, |changed| {
+            changed.types[detail.0 as usize] = TypeDef::Record { fields };
+        });
+    }
+    plan.types[argument.0 as usize] = TypeDef::Row {
+        fields: [(FIELD, field(ROW_REF))].into(),
+    };
+    verify_plan(&plan).unwrap();
+}
+
+/// A drop zone takes a row shown on the page. A guest can name a row
+/// only through a collection the page gave it.
+#[test]
+fn a_guest_verb_cannot_take_the_handle_of_a_drop_zone() {
+    let mut plan = query_fixture();
+    plan.effects.clear();
+    let mut event = event_mut(&mut plan).clone();
+    let name = "sourceCell";
+    event
+        .arguments
+        .insert(FIELD, EventArgument::Payload { name: name.into() });
+    let file = |path: &str| GuestFile {
+        specifier: path.into(),
+        path: "".into(),
+        hash: [1; 32],
+        size: 1,
+        media_type: guest_media_type(path.as_bytes()).into(),
+    };
+    let guest = |event: EventBinding, kind: &str| {
+        let binding = GuestBinding {
+            name: "move".into(),
+            kind: "verb".into(),
+            hole: None,
+            ty: event.argument_row_type,
+            shape: ValueShape {
+                name: "move".into(),
+                kind: "record".into(),
+                fields: vec![ValueShape {
+                    name: name.into(),
+                    kind: kind.into(),
+                    fields: vec![],
+                }],
+            },
+        };
+        TemplateNode::Guest {
+            frame: Box::new(GuestFrame {
+                version: 1,
+                document: file("index.html"),
+                script: file("guest.js"),
+                assets: vec![],
+                grants: vec![],
+                bindings: vec![binding],
+            }),
+            events: [("move".into(), event)].into(),
+        }
+    };
+    // The guest can send an ordinary value under this name.
+    plan.templates.get_mut(&TEMPLATE).unwrap().root = guest(event, "bigint");
+    verify_plan(&plan).unwrap();
+
+    let (mut plan, argument, _) = drop_plan();
+    plan.types[argument.0 as usize] = TypeDef::Row {
+        fields: [(FIELD, field(ROW_REF))].into(),
+    };
+    let row = EventArgument::GuestRow {
+        name: name.into(),
+        collection: FIELD,
+    };
+    mutation(&plan, InvalidEventBinding, |changed| {
+        event_mut(changed).arguments.insert(FIELD, row.clone());
+    });
+    // Neither the drop handle nor a guest row without a collection works.
+    for guest_row in [false, true] {
+        mutation(&plan, InvalidEventBinding, |changed| {
+            let mut event = event_mut(changed).clone();
+            if guest_row {
+                event.arguments.insert(FIELD, row.clone());
+            }
+            changed.templates.get_mut(&TEMPLATE).unwrap().root = guest(event, "ref");
+        });
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -8316,6 +8459,122 @@ fn instance_ref_exports_match_structurally_across_interface_ids() {
         &certified_provider_verified,
         certified_remote
     ));
+}
+
+/// Whoever has a reference to a pattern supplies its inputs, and whoever calls a
+/// verb supplies its event.
+#[test]
+fn what_a_reader_supplies_is_compared_the_other_way_round() {
+    let name = |name: &str| ExportName {
+        current: name.into(),
+        former: BTreeSet::new(),
+    };
+    let contract = || MinimumInterface {
+        inputs: PlanTable::new(),
+        outputs: PlanTable::new(),
+        queries: PlanTable::new(),
+        verbs: PlanTable::new(),
+        allow_skip: false,
+    };
+    // A pattern that takes a card with these fields, and perhaps a note. Another
+    // instance has a verb with such a card in its event.
+    let plan = |fields: &[&str], note: Option<bool>| {
+        let mut plan = fixture();
+        let member = |field: &str, ty, optional| ContractField {
+            name: name(field),
+            ty: FieldType {
+                ty,
+                optional,
+                requires_integrity: None,
+            },
+        };
+        let mut add = |def| {
+            plan.types.push(def);
+            TypeId(plan.types.len() as u32 - 1)
+        };
+        let card = add(TypeDef::Reference {
+            kind: RefKind::Instance {
+                interface: InterfaceId(1),
+            },
+        });
+        let kind = add(TypeDef::Reference {
+            kind: RefKind::PatternRef {
+                interface: InterfaceId(2),
+            },
+        });
+        let peer = add(TypeDef::Reference {
+            kind: RefKind::Instance {
+                interface: InterfaceId(3),
+            },
+        });
+        let event = add(TypeDef::Row {
+            fields: [(FieldId(1), field(card))].into(),
+        });
+        let signature = add(TypeDef::Signature {
+            parameters: vec![card],
+            result: STRING,
+        });
+        let text = add(TypeDef::Optional { value: STRING });
+        let mut shown = contract();
+        for (id, field) in (1..).zip(fields) {
+            let id = ExportFieldId(id);
+            shown.outputs.insert(id, member(field, STRING, false));
+        }
+        let mut pattern = contract();
+        pattern
+            .inputs
+            .insert(ExportFieldId(11), member("card", card, false));
+        if let Some(optional) = note {
+            // The compiler states an optional input in the type.
+            let note = member("note", if optional { text } else { STRING }, false);
+            pattern.inputs.insert(ExportFieldId(12), note);
+        }
+        let mut called = contract();
+        called.verbs.insert(
+            VerbId(21),
+            ContractVerb {
+                name: name("keep"),
+                argument_row_type: event,
+                result: STRING,
+                caller_requirements: None,
+            },
+        );
+        for (id, contract) in (1..).zip([shown, pattern, called]) {
+            plan.interface.requires.insert(InterfaceId(id), contract);
+        }
+        (plan, card, kind, peer, event, signature)
+    };
+    let (reader, card, kind, peer, event, signature) = plan(&["title", "more"], None);
+    let reader = verify_plan(&reader).unwrap();
+    for (fields, note, gives, takes_card) in [
+        (&["title", "more"][..], None, true, true),
+        (&["title"], None, false, true),
+        (&["title", "more", "date"], None, true, false),
+        (&["title"], Some(true), false, true),
+        (&["title"], Some(false), false, true),
+        (&["title", "more", "date"], Some(true), true, false),
+    ] {
+        let (other, ..) = plan(fields, note);
+        let other = verify_plan(&other).unwrap();
+        let accepts = |ty| reader.accepts_export(ty, &other, ty);
+        assert_eq!(accepts(card), gives, "{fields:?}");
+        // Only the pattern asks for a note. The reader can omit an optional one.
+        let takes_pattern = takes_card && note != Some(false);
+        assert_eq!(accepts(kind), takes_pattern, "{fields:?} {note:?}");
+        assert_eq!(accepts(peer), takes_card, "{fields:?}");
+        assert_eq!(accepts(signature), takes_card, "{fields:?}");
+
+        // A captured event keeps its card when the contract changes. A pattern
+        // cannot replace the card, and the event still needs the same fields.
+        assert!(reader.keeps_stored(event, &other, event));
+        assert!(reader.keeps_stored(kind, &other, kind));
+        assert!(!reader.keeps_stored(card, &other, kind));
+        assert!(!reader.keeps_stored(event, &other, ROW));
+        // A verb can be sent any instance, and a pattern whose inputs it can name.
+        let takes = |ty| reader.accepts_argument(ty, &other, ty);
+        assert!(takes(card) && takes(peer), "{fields:?}");
+        assert_eq!(takes(kind), note != Some(false), "{fields:?} {note:?}");
+    }
 }
 
 #[test]

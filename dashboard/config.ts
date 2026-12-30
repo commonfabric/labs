@@ -140,6 +140,41 @@ export const ROUTER_USAGE_HOURS = 72;
 export const USAGE_HISTORY_DAYS = 90;
 export const USAGE_NEAR = 0.8;
 
+// When the usage page calls trouble of clients bad: from this many clients, and
+// from this part of one router's. Below that it is only a warning.
+export const USAGE_MANY_CLIENTS = 3;
+export const USAGE_MANY_PART = 0.1;
+
+// A refusal of unknown cause is bad from this part of one router's clients.
+export const USAGE_UNKNOWN_PART = 0.5;
+
+// From how many addresses failing sign-ins need attention. Anybody on the
+// internet can cause a few.
+export const USAGE_MANY_ADDRESSES = 5;
+
+// While there are few users, every kind of refusal that occurs needs a look in the
+// history, to see that nobody is refused by mistake. Without this, only a fault
+// of ours that reaches many clients does.
+export const USAGE_EARLY_USERS = true;
+
+// How many hours of refusals are compared with the same number before them.
+export const USAGE_TREND_HOURS = 6;
+
+// The part of one router's clients whose streams break in one hour before the page has a
+// card for it. A client that leaves without closing counts among them.
+export const USAGE_BROKEN_PART = 0.25;
+
+// The page gives a part of the clients in percent from this many of them on.
+export const USAGE_PERCENT_CLIENTS = 20;
+
+// The part of all data from which one client is said to load the system, and how
+// many hours with refusals, and how many without, it takes to compare the two.
+export const USAGE_HEAVY_PART = 0.5;
+export const USAGE_COMPARE_HOURS = 5;
+
+// How many hours of a day's AI use it takes to say where the use is going.
+export const USAGE_PROJECT_HOURS = 2;
+
 // Tile display windows and status thresholds (tune here).
 export const TRUST_GOOD = 90, TRUST_WARN = 75; // first-try-green %
 export const DUR_GOOD = 12, DUR_WARN = 20; // median CI minutes

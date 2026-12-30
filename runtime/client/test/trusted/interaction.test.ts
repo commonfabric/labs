@@ -9,6 +9,7 @@ import vectors from "../../../core/abi/vectors/interactions.json" with {
   type: "json",
 };
 import { RowDriver } from "../../src/driver/mod.ts";
+import { decodeRowDelivery } from "../../src/host/transport.ts";
 import { SigningKey } from "../../src/identity/mod.ts";
 import type { Bytes } from "../../src/protocol/binary.ts";
 import {
@@ -69,6 +70,24 @@ describe("Session interactions", () => {
       [3, 2n, "stale-render"],
       [3, 3n, "budget"],
     ]);
+  });
+  it("refuses an action whose failure has an unknown reason (CONN-28)", () => {
+    const failure = {
+      session: 3,
+      seq: 1n,
+      requestId: 2,
+      clientEventId: new Uint8Array(16).fill(4),
+      reason: "unknown",
+    } as const;
+    const bytes = codec.encodeFailure(failure);
+    expect(codec.decodeFailure(bytes)).toEqual(failure);
+    const delivery = decodeRowDelivery(bytes);
+    if (delivery.kind !== "frame") throw new Error("Expected a frame");
+    expect(delivery.outcomes).toEqual([{
+      clientEventId: failure.clientEventId.toHex(),
+      kind: "rejected",
+      reason: { class: "unknown" },
+    }]);
   });
   it("counts a failure before the next frame in the session transcript", async () => {
     const socket = { close() {} } as WebSocket;

@@ -517,6 +517,9 @@ export function connectorTypes(active: boolean) {
   const prompt = active ? "rate" : undefined;
   const request = { prompt, context: { items: [1, 2] }, model: "small" };
   generateText(request);
+  generateText({ ...request, key: { of: "rating", attempt: 2 } });
+  // @ts-expect-error A fetch has no key.
+  fetchText({ url: "/ratings", key: 2 });
   generateObject<ConnectorRating>(request);
   fetchJson<ConnectorRating[]>({ url: active ? "/ratings" : undefined });
   // @ts-expect-error A decoded reply cannot construct an instance reference.
