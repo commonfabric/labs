@@ -55,6 +55,8 @@ import { refusingCore } from "../../client/test/refusing-core.fixture.ts";
 import { rowLocation } from "../src/row/location.ts";
 import {
   installBuild,
+  installWorkerHold,
+  releaseWorker,
   seedCounter,
   withDirectory,
 } from "./row-shell-directory.ts";
@@ -897,6 +899,23 @@ async function drive(page: Page) {
         expect(await page.locator("#first").innerHTML()).toBe("");
         expect(sessions).toHaveLength(opened);
         network.silent = network.onAction = undefined;
+        await mount("first");
+        await counter("first", 8).waitFor();
+
+        // It also names the action that the worker had not yet handed back.
+        await page.evaluate(installWorkerHold);
+        await page.evaluate("worker.held = []");
+        await counter("first", 8).click();
+        for (const session of sessions.filter((s) => s.open)) {
+          session.page.send(Buffer.from(encodeControl({
+            kind: "closing",
+            reason: "protocol",
+          })));
+          session.page.close();
+        }
+        await page.evaluate(releaseWorker);
+        await endedAs("first", "ended protocol");
+        expect(await unconfirmed()).toBe("8");
         await mount("first");
         await counter("first", 8).waitFor();
 

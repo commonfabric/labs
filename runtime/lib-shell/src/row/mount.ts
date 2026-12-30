@@ -520,6 +520,7 @@ export async function mountPattern(
       branch: sub.branch,
       setTheme,
       whenSettled: () => drawing.whenSettled(),
+      gesturesEntered: () => drawing.gesturesEntered(),
       close: () => {
         closed = true;
         // The host gives its waiting events to the journal first.
@@ -789,8 +790,8 @@ export async function mountAddress(
     return closing;
   }
 
-  function end(message: EndSession) {
-    if (done || ending) return Promise.resolve();
+  async function end(message: EndSession) {
+    if (done || ending) return;
     // The engine closes its socket after each of these, and the view moves to
     // a new session: after the interval that the server asks for, if any, and
     // otherwise after the client's own wait, for a lease that the server did
@@ -798,23 +799,30 @@ export async function mountAddress(
     if (message.kind === "closing") {
       if (message.reason === "restart" || invitesBack(message)) {
         restartDelay = message.retryAfterMs ?? 0;
-        return Promise.resolve();
+        return;
       }
       if (
         message.reason === "expired" ||
         message.reason === "authority" && chain !== renewals
-      ) return Promise.resolve();
+      ) return;
     }
     ending = true;
+    const entered = pattern?.gesturesEntered();
+    if (entered) {
+      await entered;
+      if (done) return;
+    }
     // An action made from now on could not be saved for the next build.
     release();
-    return session.end(message).then(
-      (replacing) => {
-        if (replacing) return;
-        finish({ kind: "ended", message });
-      },
-      (error) => finish({ kind: "failed", error }),
-    );
+    let replacing: boolean;
+    try {
+      replacing = await session.end(message);
+    } catch (error) {
+      finish({ kind: "failed", error });
+      return;
+    }
+    if (replacing) return;
+    finish({ kind: "ended", message });
   }
 
   /**

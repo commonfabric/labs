@@ -494,6 +494,9 @@ export class RowClientHost {
 
   /** How many gestures the person made. */
   #gestures = 0;
+
+  /** Ends the wait of `gesturesEntered()`. */
+  #entered?: PromiseWithResolvers<void>;
   #recoveryEpoch = 0;
   #awaitingRecoveryAnchor = false;
   readonly #reviews = new Map<
@@ -1491,9 +1494,38 @@ export class RowClientHost {
     });
   }
 
+  /**
+   * Waits until the core has turned the gestures of the person into events, so
+   * that `close()` can give them to a journal. A gesture that waits for the
+   * answer to an earlier one is left out. Returns nothing if the core has no
+   * work. The wait ends without the events if the host closes, or if the core
+   * takes longer than `close()` allows it.
+   */
+  gesturesEntered(): Promise<void> | undefined {
+    if (this.#closing || !this.#running && !this.#queue.length) return;
+    if (this.#entered) return this.#entered.promise;
+    const entered = this.#entered = Promise.withResolvers<void>();
+    const cancel = this.#scheduler.delay(
+      () => entered.resolve(),
+      this.#shutdownTimeoutMs,
+    );
+    // A gesture that the person makes during the wait enters as well.
+    const check = () => {
+      if (this.#entered !== entered) return;
+      if (this.#queue.length) this.#enqueue(check);
+      else entered.resolve();
+    };
+    this.#enqueue(check);
+    return entered.promise.then(() => {
+      cancel();
+      this.#entered = undefined;
+    });
+  }
+
   /** Releases the session, rendered DOM, listeners, and scheduled work. */
   close(): Promise<void> {
     if (this.#closing) return this.#closing;
+    this.#entered?.resolve();
     this.#journalUnsent();
     // Cleanup can dispose the renderer once a synchronous callback returns.
     this.#closing = Promise.resolve().then(() => this.#releaseSession());

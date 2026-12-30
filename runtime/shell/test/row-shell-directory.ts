@@ -316,3 +316,27 @@ export async function seedCounter(
   committed(event, (await receipt(socket)).outcomes[0]);
   return root;
 }
+
+/**
+ * Runs in the page. While the page's global `worker.held` is a list, each call
+ * to a worker waits in it.
+ */
+export function installWorkerHold() {
+  const post = Worker.prototype.postMessage;
+  const worker: { held?: (() => void)[] } = {};
+  Object.assign(globalThis, { worker });
+  Worker.prototype.postMessage = function (
+    this: Worker,
+    message: unknown,
+    transfer?: Transferable[] | StructuredSerializeOptions,
+  ) {
+    const options = Array.isArray(transfer) ? { transfer } : transfer;
+    const send = () => post.call(this, message, options);
+    if (worker.held) worker.held.push(send);
+    else send();
+  };
+}
+
+/** Runs in the page. Passes on each call that waits, and holds no other. */
+export const releaseWorker =
+  "{ const { held } = worker; worker.held = undefined; held.forEach((send) => send()); }";

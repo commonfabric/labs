@@ -3864,6 +3864,55 @@ describe("host", () => {
       }
     });
 
+    it("waits until the gestures made behind a busy core are events", async () => {
+      const f = fixture();
+      f.show();
+      expect(f.host.gesturesEntered()).toBe(undefined);
+      const delivery = Promise.withResolvers<Bytes>();
+      f.onDeliver(() => delivery.promise);
+      f.transport.receive(frame(2n));
+      f.submit({ event: event("a"), changes: [] });
+      const entered = f.host.gesturesEntered();
+      f.submit({ event: event("b"), changes: [] });
+      expect(f.transport.events()).toEqual([]);
+      delivery.resolve(success());
+      await entered;
+      expect(f.transport.events().map((e) => e.clientEventId))
+        .toEqual([id("a"), id("b")]);
+      expect(f.host.gesturesEntered()).toBe(undefined);
+      await f.host.close();
+    });
+
+    it("waits for the gesture that the core is turning into an event", async () => {
+      const f = fixture(undefined, { pendingDisplay: true });
+      f.show();
+      f.submit({ event: event("a"), changes: [] });
+      expect(f.submissions).toHaveLength(1);
+      const entered = f.host.gesturesEntered();
+      expect(f.transport.events()).toEqual([]);
+      f.committedReply.resolve();
+      await entered;
+      expect(f.transport.events().map((e) => e.clientEventId))
+        .toEqual([id("a")]);
+      await f.host.close();
+    });
+
+    for (const closes of [false, true]) {
+      const reason = closes ? "it closes" : "the core takes too long";
+      it("stops waiting for a gesture when " + reason, async () => {
+        const f = fixture(undefined, { pendingDisplay: true });
+        f.show();
+        f.submit({ event: event("a"), changes: [] });
+        const entered = f.host.gesturesEntered();
+        expect(entered).toBeInstanceOf(Promise);
+        const closed = closes ? f.host.close() : undefined;
+        if (!closes) f.scheduler.advance(5000);
+        await entered;
+        expect(f.transport.events()).toEqual([]);
+        await (closed ?? f.host.close());
+      });
+    }
+
     it("unsubscribes a caller-owned core after its in-flight delivery settles", async () => {
       const f = fixture(undefined, { callerOwnedCore: true });
       f.show();
