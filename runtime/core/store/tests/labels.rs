@@ -606,6 +606,7 @@ fn t_store_11_replays_flow_release_and_endorsement_inputs() {
         class: classes[2],
         id: claims_id,
     };
+    assert_eq!(labels.grant_revision(), (4, 0));
     let before_revocation = decision_matrix(&labels, classes, &claim);
     labels
         .write(&mut store, |tx| {
@@ -616,6 +617,7 @@ fn t_store_11_replays_flow_release_and_endorsement_inputs() {
         .unwrap();
     let before = decision_matrix(&labels, classes, &claim);
     assert_ne!(before, before_revocation);
+    assert_eq!(labels.grant_revision(), (3, 1));
     assert_eq!(
         before.flows,
         [
@@ -648,6 +650,7 @@ fn t_store_11_replays_flow_release_and_endorsement_inputs() {
     let labels = LabelStore::open(&store).unwrap();
     assert_eq!(labels.position(), position);
     assert_eq!(labels.policies(), &declarations);
+    assert_eq!(labels.grant_revision(), (3, 1));
     assert_eq!(labels.grant(&active.id), Some(&active));
     assert!(labels.grant(&[2; 32]).is_none());
     assert!(labels.is_consumed(&claim));
@@ -656,6 +659,51 @@ fn t_store_11_replays_flow_release_and_endorsement_inputs() {
         ..claim
     }));
     assert_eq!(decision_matrix(&labels, classes, &claim), before);
+}
+
+#[test]
+fn a_value_read_through_a_link_keeps_its_author_and_both_limits_on_readers() {
+    use commonfabric_core_kernel::{Access, Check, Recipient};
+
+    let directory = tempfile::tempdir().unwrap();
+    let mut store = Store::open(directory.path().join("linked")).unwrap();
+    let mut labels = LabelStore::open(&store).unwrap();
+    let written = |writer: &str| Label {
+        confidentiality: vec![vec![user("alice"), user(writer)]],
+        integrity: vec![authored(writer)],
+    };
+    let (value, link) = labels
+        .write(&mut store, |tx| {
+            Ok((
+                tx.intern_class(written("ben"))?,
+                tx.intern_class(written("cara"))?,
+            ))
+        })
+        .unwrap();
+    let value = labels.label(value).unwrap().clone();
+    let link = labels.label(link).unwrap().clone();
+    let read = labels.passed_on(&value, &link).unwrap();
+    let label = labels.dictionary().resolve(&read).unwrap();
+    assert_eq!(label.integrity(), &[authored("ben")]);
+
+    let position = labels.position();
+    let person =
+        |name: &str, limit| Clearance::new(&make_principal(0, &[user(name)]), &[], position, limit);
+    assert_eq!(
+        labels.may_send(&person("alice", None), &read, Recipient::Service),
+        Ok(Access::Allowed)
+    );
+    let limit = vec![vec![user("ben")]];
+    for asking in [
+        person("ben", None),
+        person("cara", None),
+        person("alice", Some(&limit)),
+    ] {
+        assert!(matches!(
+            labels.may_send(&asking, &read, Recipient::Service),
+            Ok(Access::Refused(denied)) if denied.check() == Check::Readers
+        ));
+    }
 }
 
 /// The author of a value does not matter. A class that the table does not have
@@ -1725,6 +1773,17 @@ fn equal_classes_keep_independent_deadlines_at_each_row_position() {
     let mut labels = LabelStore::open(&store).unwrap();
     let existence = expiry_label(10);
     let field = expiry_label(20);
+    let bindings = [
+        (LabelPosition::RowExistence, existence.clone()),
+        (LabelPosition::Field(10), field.clone()),
+        (LabelPosition::RowDeclared, expiry_label(11)),
+        (LabelPosition::RowDerived, expiry_label(12)),
+        (LabelPosition::RowIntegrity, expiry_label(13)),
+        (LabelPosition::RowLink, expiry_label(14)),
+        (LabelPosition::RefLink(10), expiry_label(15)),
+        (LabelPosition::RefSupplier(10), expiry_label(16)),
+        (LabelPosition::RefRequirement(10), expiry_label(17)),
+    ];
     let class = labels
         .write(&mut store, |tx| {
             let class = tx.intern_class_shape(&existence)?;
@@ -1733,19 +1792,23 @@ fn equal_classes_keep_independent_deadlines_at_each_row_position() {
                 1,
                 RowLabels {
                     existence: class,
-                    ..Default::default()
+                    declared: class,
+                    derived: class,
+                    integrity: class,
+                    link: class,
                 },
             );
             row.field_labels.insert(10, class);
+            row.reference_labels.insert(
+                10,
+                ReferenceLabels {
+                    link: class,
+                    supplier: class,
+                    requirement: class,
+                },
+            );
             row.expiry = Some(commonfabric_core_store::TimestampSecs(30));
-            tx.upsert_row_with_deadlines(
-                RELATION,
-                &row,
-                &[
-                    (LabelPosition::RowExistence, existence.clone()),
-                    (LabelPosition::Field(10), field.clone()),
-                ],
-            )?;
+            tx.upsert_row_with_deadlines(RELATION, &row, &bindings)?;
             Ok(class)
         })
         .unwrap();
@@ -1760,11 +1823,13 @@ fn equal_classes_keep_independent_deadlines_at_each_row_position() {
             let row = snapshot.get(RELATION, &[1; 32])?.unwrap();
             assert_eq!(row.labels.existence, class);
             assert_eq!(row.field_labels[&10], class);
-            for (slot, expected) in [
-                (LabelPosition::RowExistence, existence),
-                (LabelPosition::Field(10), field),
+            for (slot, expected) in bindings.into_iter().chain([
                 (LabelPosition::Visibility(Index::Owner), expiry_label(30)),
-            ] {
+                (
+                    LabelPosition::Visibility(Index::Inverse(10)),
+                    expiry_label(30),
+                ),
+            ]) {
                 let handle = labels.row_label(snapshot, RELATION, &row, slot).unwrap();
                 assert_eq!(labels.dictionary().resolve(&handle).unwrap(), &expected);
             }

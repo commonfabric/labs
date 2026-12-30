@@ -581,6 +581,43 @@ mod tests {
     }
 
     #[test]
+    fn a_stored_label_can_drop_authorship_but_cannot_change_the_writer() {
+        let direct = IntegrityAtom::AuthoredBy {
+            sender: "alice".into(),
+            message_id: None,
+        };
+        let delegated = IntegrityAtom::AuthoredFor {
+            principal: "alice".into(),
+            delegate: "agent".into(),
+        };
+        let policy = IntegrityAtom::PolicyCertified {
+            policy_id: "approved".into(),
+            enforcer: None,
+        };
+        assert_eq!(policy.author(), None);
+        assert!(!policy.is_of_one_value());
+        for claim in [&direct, &delegated] {
+            assert_eq!(claim.author(), Some("alice"));
+            assert!(claim.is_of_one_value());
+        }
+        let original = Label {
+            integrity: vec![delegated, policy.clone()],
+            ..Default::default()
+        };
+        let remaining = Label {
+            integrity: vec![policy],
+            ..Default::default()
+        };
+        let changed = Label {
+            integrity: vec![direct],
+            ..Default::default()
+        };
+        assert!(decisions::can_update_store_label(&original, &remaining));
+        assert!(!decisions::can_update_store_label(&original, &changed));
+        assert!(!decisions::can_update_store_label(&remaining, &original));
+    }
+
+    #[test]
     fn requires_a_shared_carried_witness_for_each_pattern() {
         let alice = [IntegrityAtom::AuthoredBy {
             sender: "alice".into(),
