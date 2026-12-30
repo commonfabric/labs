@@ -341,7 +341,7 @@ impl Review {
     }
 
     pub fn encode(&self) -> Option<Vec<u8>> {
-        if self.request_id == 0 || !matches!(self.verb_id, 1 | 2 | 4..=6) {
+        if self.request_id == 0 || !matches!(self.verb_id, 1 | 2 | 4 | 5) {
             return None;
         }
         Writer::message(REVIEW).tagged(&[
@@ -359,7 +359,7 @@ impl Review {
             return None;
         };
         let verb_id = u32::from_le_bytes(verb.try_into().ok()?);
-        matches!(verb_id, 1 | 2 | 4..=6).then_some(Self {
+        matches!(verb_id, 1 | 2 | 4 | 5).then_some(Self {
             request_id: request(id)?,
             space_id: space.try_into().ok()?,
             verb_id,
@@ -395,8 +395,8 @@ impl Nonce {
 mod event {
     use super::*;
     use commonfabric_core_store::schema::admin::{
-        PrincipalId, Review as Gesture, ReviewEvidence, ReviewSurface, Role, SpaceVerb,
-        SpaceVerbId, Subject, space_review_signing_bytes,
+        PrincipalId, Review as Gesture, ReviewSurface, Role, SignedReview, SpaceVerb, SpaceVerbId,
+        Subject, space_review_signing_bytes,
     };
 
     pub fn reviewed_verb(id: u32) -> Option<SpaceVerbId> {
@@ -405,14 +405,13 @@ mod event {
             2 => SpaceVerbId::Revoke,
             4 => SpaceVerbId::Delete,
             5 => SpaceVerbId::Invite,
-            6 => SpaceVerbId::Recover,
             _ => return None,
         })
     }
 
     /// Evidence is a `COSE_Sign1` that carries the exact signed domain and
     /// all six fields, and then the signer's key.
-    pub fn decode_evidence(bytes: &[u8]) -> Option<ReviewEvidence> {
+    pub fn decode_evidence(bytes: &[u8]) -> Option<SignedReview> {
         let crate::cose::SignedRecord {
             statement: signed,
             signature,
@@ -433,7 +432,7 @@ mod event {
                 _ => return None,
             },
         };
-        (space_review_signing_bytes(&review) == signed).then(|| ReviewEvidence {
+        (space_review_signing_bytes(&review) == signed).then(|| SignedReview {
             review,
             key: key.to_vec(),
             signature: signature.to_vec(),
@@ -613,7 +612,11 @@ mod event {
         let verb = if handler == SpaceVerbId::Leave as u32 {
             SpaceVerb::Leave
         } else {
-            if count != 1 + u32::from(handler == 1) || r.u32().ok()? != 1 || r.byte().ok()? != 5 {
+            let conditional = handler == SpaceVerbId::Delete as u32 && count == 2;
+            if count != 1 + u32::from(handler == 1 || conditional)
+                || r.u32().ok()? != 1
+                || r.byte().ok()? != 5
+            {
                 return None;
             }
             let len = r.u32().ok()? as usize;
@@ -640,6 +643,15 @@ mod event {
                     )
                 }
                 SpaceVerbId::Revoke => SpaceVerb::Revoke(subject),
+                SpaceVerbId::Delete if conditional => {
+                    if r.u32().ok()? != 2 || r.byte().ok()? != 1 {
+                        return None;
+                    }
+                    SpaceVerb::DeleteWithGuard {
+                        space: key.try_into().ok()?,
+                        only_if_unshared: crate::payload::boolean(&mut r).ok()?,
+                    }
+                }
                 SpaceVerbId::Delete => SpaceVerb::Delete(key.try_into().ok()?),
                 _ => return None,
             }

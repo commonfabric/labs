@@ -41,7 +41,7 @@ needed for safety, with two exceptions.
 | A private value in a component that "takes public data only"; "`cf-input` would stay blank, because …" | `flow.rs:357`; `lower/view.rs:1514`, `lower/mod.rs:160` | no | Goes with plan 3 |
 | `listWithSkip` on a collection without permission | `lower/view/list.rs:1874` | no, `scan` checks it | Goes (3) |
 | A listing whose rows a function could count | `verify/src/plan/sections.rs:714` | **yes**: at run time nothing knows that a count is partial | Stays |
-| "handle refusal before reading a wished collection" | `lower/function.rs:1076`, `query.rs:180`, `iteration.rs`, `view.rs`, `view/list.rs:1937` | no | Goes (2) |
+| "handle refusal before reading a wished collection" | `lower/function.rs`, `arrays.rs`, `view.rs`, `view/list.rs` | no | Goes (2) |
 | Two calls of `fetch` that the lock cannot tell apart; an address that follows too many constants | `lower/sites.rs` | no, but the lock needs a name for each call | Stays: the text says how to name them |
 | "incompatible collection policy or shape", "unsupported event policy" and about 15 more | `lower/schema.rs:372`, `lower/function.rs:759` | no, but a plan cannot express them | New text (2) |
 | A static flow or derived label that does not fit | `verify/src/plan/flows.rs:29`, `derivations.rs:148` | a claim of integrity: **yes**; the rest: no | Stays for plans from elsewhere; for a compiled pattern it is a fault of the compiler and says so (2) |
@@ -56,8 +56,7 @@ the space: Home, with 13 lists in `patterns/system/home/model.ts:112-152` and 2
 in `home/inbox.ts:57-58`; `memberships` in
 `patterns/system/fabrichat/directory.tsx:36`; and `reviews` in
 `patterns/examples/bakery-reviews/main.tsx:45`, safe because its event has the
-labels too. `home/main.tsx:139-155` gives out two of Home's lists, as
-`agentNotices` and `agentRuns`, without asking who reads.
+labels too. `home/main.tsx` gives out `agentRuns` without asking who reads.
 
 Only the owner can read a Home today, also through their devices and agents.
 `SpaceInstance::check` (`exec/src/space_instance/verbs.rs:269`) lets nobody else
@@ -305,6 +304,24 @@ An ordinary pattern needs only these declarations:
       what decided the write, and could not become the first note. The notice
       waits for 2. Fields stored before with their default keep it, and others
       see "Not shown to you" there.
+
+11. **A handler goes through a list row by row, without the rows that its
+    person may not read.** Today a handler that goes through a collection with
+    `AllowListingSkip` is refused if one row is private to somebody else
+    (`relation_existence` in `exec/src/runtime/machine/state.rs`), and says "not
+    found". So "Mark all as read" works until another member adds a private row.
+    Only two forms leave rows out: `for (const row of list)` and `filter` before
+    it, where the loop writes or removes the row that it is at. Everything that
+    needs the whole list stays strict and is refused with `label`: `length`,
+    `reduce`, `find`, an index, a sorted order, and a loop that writes anything
+    else than its own row. So no partial total is stored, and no write elsewhere
+    depends on a row that was left out. Without `AllowListingSkip`, LABEL-85
+    keeps the refusal. Decide in the specification first whether CFC §8.17.2
+    covers a handler. _Tests:_ `exec/tests/execution/row_labels.rs` and the four
+    places: Ana marks all rows, and Ben's private row stays as it is; a count of
+    the rows in a handler is refused; two worlds that differ in Ben's row give
+    Ana equal bytes. _Person:_ a button for the whole list works. +250 −30.
+    After change 3.
 
 ## Stored data and running clients
 

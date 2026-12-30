@@ -1,4 +1,4 @@
-//! The worker follows the engine's HarnessRequests projection (EFFECT-55).
+//! A worker follows the requests of the person it acts for (EFFECT-85).
 //! A subscription supplies both the initial state after restart and changes
 //! to live leases. Only the engine's guarded verbs decide ownership.
 
@@ -19,13 +19,14 @@ use futures_util::{StreamExt, stream::FuturesUnordered};
 use harness_fabric::{Delegated, Settings, floor, stated};
 use harness_loop::{Canceled, Clock};
 use harness_records::{
-    Digest, EventBody, IdempotencyKey, Label, NoticeBody, ProfileChoice, ProfileName, PromptPart,
-    PromptRole, ProtocolError, ProviderSource, RESULT_SCHEMA_HEADING, ResultSchema, RunOutcome,
-    RunStatus, SessionId, SessionOpenParams, SessionStatus, Timestamp, TurnStartParams,
+    CapturedCommand, Digest, EventBody, IdempotencyKey, Label, NoticeBody, ProfileChoice,
+    ProfileName, PromptEvidence, PromptPart, PromptRole, ProtocolError, ProviderSource,
+    RESULT_SCHEMA_HEADING, ResultSchema, RunOutcome, RunStatus, SessionId, SessionOpenParams,
+    SessionStatus, Timestamp, TurnStartParams,
 };
-use serde::Deserialize;
+use serde::{Deserialize, de::IgnoredAny};
 use serde_json::json;
-use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
+use tokio::sync::{Mutex, OwnedSemaphorePermit, Semaphore, watch};
 
 use crate::{
     configuration::Configuration,
@@ -33,7 +34,7 @@ use crate::{
     wiring::SystemClock,
 };
 
-/// One configured request pattern and a chain to its worker's key.
+/// A server or a single queue and the chain to the worker's key.
 #[derive(Clone, Debug, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Queue {
@@ -106,8 +107,8 @@ const PREFIX: &str = "cf-request:";
 /// Said to the requester where the run may not see what the space governs.
 const PRIVATE_QUEUE: &str = "Your agent did not run. Not everyone can read this space, and your \
     agent's settings admit only what everyone can read. To let it work here, name yourself in \
-    the profile's `ceiling` and in the gateway's `service` label. The command `cf-harness config \
-    person` does both.";
+    the profile's `ceiling`. The command `cf-harness config \
+    person` names you.";
 
 // A request that states a limit of its own holds nothing above that limit
 // (`stock`). So only the profile can be the reason for these two.
@@ -132,9 +133,8 @@ struct Worker {
     permits: Arc<Semaphore>,
     engine: Delegated,
     plan: Id,
-    /// Whether `plan` is the server's own request pattern. The server's
-    /// connector stores the requests there, and no handler of the pattern
-    /// does. So the worker believes what they say about who wrote their texts.
+    /// Whether the server vouches for who wrote the prompt parts. It does
+    /// for its outbox and a queue it signs, but not for an arbitrary pattern.
     connector: bool,
     /// The bound of what the worker reads: every ceiling of the queue's
     /// profiles while it watches, and that of one run while it follows a
@@ -180,11 +180,11 @@ struct Task {
 
 /// Retry one locator independently.
 ///
-/// Dropping the sender of `listed` says that Home no longer lists the
-/// request. The locator is then followed until its follower ends, and is
-/// not retried.
+/// Dropping the sender of `listed` stops retries for a source that left
+/// the list. An explicit removal has no source to follow. Its local cleanup
+/// retries until it succeeds or the worker stops.
 async fn notice_loop<F: Future<Output = Result<()>>>(
-    mut listed: watch::Receiver<()>,
+    mut listed: Option<watch::Receiver<()>>,
     mut follow: impl FnMut() -> F,
 ) {
     let mut delay = Duration::from_secs(1);
@@ -197,9 +197,13 @@ async fn notice_loop<F: Future<Output = Result<()>>>(
             delay = Duration::from_secs(1);
         }
         eprintln!("cf-harness: notice unavailable: {error}");
-        tokio::select! {
-            _ = listed.changed() => return,
-            () = tokio::time::sleep(delay) => {}
+        if let Some(listed) = &mut listed {
+            tokio::select! {
+                _ = listed.changed() => return,
+                () = tokio::time::sleep(delay) => {}
+            }
+        } else {
+            tokio::time::sleep(delay).await;
         }
         delay = (delay * 2).min(Duration::from_secs(60));
     }
@@ -287,26 +291,37 @@ async fn unclaimed(updates: &mut Updates, wait: u64) -> bool {
     }
 }
 
-/// The conversation label belongs to the run even when the model
-/// supplied neither a structured result nor a final message.
-fn completed(
+/// Whether the request states no ceiling, so that each output carries the
+/// label of its conversation. A request with no such field has the profile's
+/// ceiling, except where the space's readers govern it.
+fn unbounded(row: &Request, governed: &Label) -> bool {
+    match &row.task {
+        Some(task) => task.ceiling.is_none(),
+        None => !governed.is_public(),
+    }
+}
+
+/// Keep the conversation label even when the run ended without an answer.
+/// A typed answer is JSON, so every failure starts with words. Only the
+/// caller's message belongs here. The operator's detail stays in the log.
+fn terminal(
     outcome: RunOutcome,
     labels: Option<harness_records::EventLabels>,
     typed: bool,
-) -> Option<(Option<String>, Option<Label>)> {
-    let RunOutcome::Completed {
-        result, message, ..
-    } = outcome
-    else {
-        return None;
+) -> (String, Option<Label>) {
+    let text = match outcome {
+        RunOutcome::Failed { failure } => format!("The agent failed. {}", failure.message),
+        RunOutcome::Cancelled => "The agent run was canceled.".into(),
+        RunOutcome::Completed {
+            result, message, ..
+        } => match result {
+            Some(serde_json::Value::String(text)) if !typed => text,
+            Some(value) => value.to_string(),
+            None if typed => "The agent ended without the requested result.".into(),
+            None => message.unwrap_or_else(|| "The agent ended without an answer.".into()),
+        },
     };
-    let text = match result {
-        Some(serde_json::Value::String(text)) if !typed => Some(text),
-        Some(value) => Some(value.to_string()),
-        None if typed => None,
-        None => message,
-    };
-    Some((text, labels.map(|l| l.conversation)))
+    (text, labels.map(|l| l.conversation))
 }
 
 fn output_bound(response: &Label, conversation: &Label) -> Label {
@@ -352,6 +367,130 @@ fn narrow(profile: &Label, declared: Option<&Label>) -> Label {
     }
     clauses.sort();
     result
+}
+
+/// Merge a partial update before reading the immutable prompt with a
+/// changed lease. Only a space instance speaks this interface.
+#[derive(Default)]
+struct Columns(std::collections::BTreeMap<u32, TypedField>);
+
+impl Columns {
+    fn update(&mut self, row: client::TypedRow) {
+        for id in row.removed {
+            self.0.remove(&id);
+        }
+        for field in row.fields {
+            self.0.insert(field.field_id, field);
+        }
+    }
+
+    fn value(&self, id: u32) -> Option<&Value> {
+        self.0.get(&id)?.value.as_ref()
+    }
+
+    fn text(&self, id: u32) -> Option<&str> {
+        match self.value(id)? {
+            Value::Text(text) => Some(text),
+            _ => None,
+        }
+    }
+
+    fn id(&self) -> Option<Id> {
+        let Value::Bytes(id) = self.value(1)? else {
+            return None;
+        };
+        id.as_slice().try_into().ok()
+    }
+
+    fn request(&self, signer: &str) -> Option<Request> {
+        let status = match self.text(2)? {
+            "waiting" => "pending",
+            "settled" => "completed",
+            "expired" => "canceled",
+            status => status,
+        };
+        let parts: Vec<(String, Label)> = serde_json::from_str(self.text(6)?).ok()?;
+        let (prompt, label) = parts.first()?.clone();
+        let ceiling: Option<Label> = self.text(11).map(serde_json::from_str).transpose().ok()?;
+        let mut response = match &ceiling {
+            Some(label) => label.clone(),
+            None => Label(self.0.get(&1)?.labels.first()?.clone()),
+        };
+        response.0.integrity.clear();
+        if parts
+            .iter()
+            .any(|(_, part)| !can_write(&part.0, &response.0))
+        {
+            return None;
+        }
+        // A collection reference can also name a private instance.
+        // The label on the handles must cover that observation.
+        let plain = self.text(10).is_none() && self.text(9).is_none();
+        let inputs = match self.0.get(&7) {
+            Some(field) if field.value.is_some() => {
+                if !field
+                    .labels
+                    .iter()
+                    .all(|label| can_write(label, &response.0))
+                {
+                    return None;
+                }
+                serde_json::from_str(self.text(7)?).ok()?
+            }
+            _ if plain => json!({}),
+            _ => return None,
+        };
+        let tools: Vec<String> = match self.value(8) {
+            Some(_) => serde_json::from_str(self.text(8)?).ok()?,
+            None if plain => vec![],
+            None => return None,
+        };
+        let task = match self.text(10) {
+            Some(schema) => Some(Task {
+                parts,
+                quoted: false,
+                inputs,
+                tools,
+                schema: serde_json::from_str(schema).ok()?,
+                profile: self.text(9).unwrap_or_default().into(),
+                ceiling,
+            }),
+            None if tools.is_empty()
+                && inputs.as_object()?.is_empty()
+                && self.text(9).is_none() =>
+            {
+                None
+            }
+            None => return None,
+        };
+        let ours = match self.value(14) {
+            Some(Value::Bytes(id)) => {
+                commonfabric_core_identity::parse_mldsa65_did(signer)
+                    .ok()?
+                    .as_slice()
+                    == id
+            }
+            _ => false,
+        };
+        let Value::Int(claims) = self.value(13)? else {
+            return None;
+        };
+        Some(Request {
+            id: hex::encode(self.id()?),
+            prompt,
+            label,
+            response,
+            claims: usize::try_from(*claims).ok()?,
+            status: status.into(),
+            ours,
+            until: match self.value(16) {
+                Some(Value::Int(until)) => (*until).try_into().ok()?,
+                _ => 0,
+            },
+            progress: matches!(self.value(12), Some(Value::Bool(true))),
+            task,
+        })
+    }
 }
 
 /// Decode the stock projection separately from the direct queue protocol.
@@ -521,15 +660,70 @@ fn request(field: &TypedField, issuer: &str, signer: &str, connector: bool) -> O
     })
 }
 
+/// The command that `subject` gave with the text `prompt` by pressing a
+/// control, as the server's label of the text records it (RUN-15).
+fn command(label: &Label, subject: &str, prompt: &str) -> Option<PromptEvidence> {
+    let digest = Digest::of(prompt.as_bytes()).to_bytes();
+    let capture = label.0.integrity.iter().find_map(|atom| match atom {
+        IntegrityAtom::PromptSlotBound(capture) if capture.commands(subject, digest) => {
+            Some(capture)
+        }
+        _ => None,
+    })?;
+    let press = (&capture.subject, &capture.surface, &capture.event_id);
+    let press = serde_json::to_vec(&press).ok()?;
+    Some(PromptEvidence::direct_command(
+        CapturedCommand {
+            source: "request".into(),
+            kernel_name: "cf-harness".into(),
+            surface: capture.surface.clone(),
+            subject: subject.into(),
+            capture: Digest::of(&press).to_string(),
+            slot_digest: Digest::of(b"requests.prompt").to_bytes(),
+            label: label.clone(),
+        },
+        prompt,
+    ))
+}
+
+/// Says before a command where the requester gave it. Another pattern than the
+/// one with the control can ask for the run and put its own words beside the
+/// command, so the model has to know what the requester saw. `surface` is a
+/// control as the server names it. The text does not say that the turn may act:
+/// an earlier turn can have used the press.
+fn origin(surface: &str) -> String {
+    type Control = (String, String, IgnoredAny, IgnoredAny, IgnoredAny);
+    // The author of the pattern chose both names. They must not read as words
+    // of the harness, so they are short, quoted and on one line, with escapes
+    // for characters that leave no mark.
+    let quoted = |name: String| {
+        let short: String = name.chars().take(80).collect();
+        let more = if short.len() < name.len() { "..." } else { "" };
+        format!("{short:?}{more}")
+    };
+    let place = match serde_json::from_str::<Control>(surface) {
+        Ok((surface, action, ..)) => {
+            format!("the control {} of {}", quoted(action), quoted(surface))
+        }
+        Err(_) => "a control of another pattern".into(),
+    };
+    format!(
+        "The requester gave the next text by using {place}. The requester did not give the texts \
+         of this request that have no such note before them, and the next text may not be an \
+         answer to them."
+    )
+}
+
 /// Whether `plan` is the request pattern that the deployment signed as its own.
 fn is_request_pattern(engine: &Delegated, plan: Id) -> bool {
     engine.client.system_lineage("harness_requests_plan") == Some(plan)
 }
 
-/// The role of a prompt part labeled `label` in a run for `subject`. The
-/// worker takes no stored text as a direct command because of its author: a
-/// label names who wrote a value and not what it was written for. Text of
-/// another person or of an outside source is quoted material.
+/// The role of a prompt part labeled `label` in a run for `subject` that is
+/// no command of theirs. The worker takes no stored text as a direct command
+/// because of its author: a label names who wrote a value and not what it was
+/// written for. Text of another person or of an outside source is quoted
+/// material.
 fn role(label: &Label, subject: &str) -> PromptRole {
     let another = label.0.integrity.iter().any(|atom| match atom {
         IntegrityAtom::AuthoredBy { sender, .. } => sender != subject,
@@ -555,7 +749,40 @@ fn role(label: &Label, subject: &str) -> PromptRole {
 // its senders without making any assertion about ownership.
 type Updates = watch::Receiver<Option<Request>>;
 
-/// What a watch for one request that Home lists still has to learn.
+/// Each window keeps its own order. A row too large for the remaining
+/// bytes can change only the continuation bit of an otherwise full window.
+#[derive(Default)]
+struct Window {
+    order: Vec<Id>,
+    placed: HashSet<Id>,
+}
+
+impl Window {
+    fn after(&mut self, delivery: &client::TypedDelivery, more: bool) -> Option<Id> {
+        if !delivery.delta {
+            self.order.clear();
+            self.placed.clear();
+        }
+        for edit in delivery.changes.values().flatten() {
+            match *edit {
+                TypedEdit::Place { id, at } => {
+                    if !self.placed.insert(id) {
+                        self.order.retain(|key| *key != id);
+                    }
+                    self.order.insert((at as usize).min(self.order.len()), id);
+                }
+                TypedEdit::Remove(id) => {
+                    self.placed.remove(&id);
+                    self.order.retain(|key| *key != id);
+                }
+                _ => {}
+            }
+        }
+        self.order.last().copied().filter(|_| more)
+    }
+}
+
+/// What a watch for one request on the server list still has to learn.
 struct Listing {
     /// Home no longer lists the request.
     dropped: bool,
@@ -619,16 +846,6 @@ impl Worker {
         )
     }
 
-    /// Whether the request states no ceiling, so that each output carries the
-    /// label of its conversation. A request with no such field has the
-    /// profile's ceiling, except where the space's readers govern it.
-    fn unbounded(&self, row: &Request) -> bool {
-        match &row.task {
-            Some(task) => task.ceiling.is_none(),
-            None => !self.governed.is_public(),
-        }
-    }
-
     /// The label of what this request's row holds: its own, and the space's.
     fn held(&self, label: &Label) -> Label {
         confine(label, &self.governed)
@@ -652,33 +869,41 @@ impl Worker {
 
     /// A request key is local to the authenticated queue and requester.
     fn key(&self, row: &Request) -> IdempotencyKey {
-        let namespace = format!("{}:{}", self.engine.target, self.engine.issuer);
-        format!("{PREFIX}{}:{}", Digest::of(namespace.as_bytes()), row.id).into()
+        self.request_key(&self.engine.target, &row.id)
     }
 
-    /// The parts of the request's prompt, each with its own label. None holds
-    /// evidence of a direct command, because the worker captures none.
-    fn parts(&self, row: &Request) -> Vec<PromptPart> {
-        let subject = self.engine.issuer.to_string();
+    fn request_key(&self, target: &Address, id: &str) -> IdempotencyKey {
+        let namespace = format!("{target}:{}", self.engine.issuer);
+        format!("{PREFIX}{}:{id}", Digest::of(namespace.as_bytes())).into()
+    }
+
+    /// The parts of the request's prompt, each with its own label. A part is a
+    /// direct command where the requester gave its text by pressing a control.
+    /// `governed` is the label of what the request's space governs.
+    fn parts(row: &Request, subject: &str, governed: &Label) -> Vec<PromptPart> {
         let mut parts = vec![];
-        let mut add = |role, content: String| {
-            let mut label = self.held(&row.response);
+        let context = |content: String| {
+            let mut label = confine(&row.response, governed);
             label.0.integrity.clear();
-            parts.push(PromptPart {
-                role,
+            PromptPart {
+                role: PromptRole::Context,
                 content: content.into(),
                 label: (!label.is_public()).then_some(label),
                 evidence: None,
                 data: None,
-            });
+            }
         };
         if row.claims > 1 {
-            let text = "An earlier run may have acted on this request.";
-            add(PromptRole::Context, text.into());
+            parts.push(context(
+                "An earlier run may have acted on this request.".into(),
+            ));
         }
         if let Some(task) = &row.task {
             let text = format!("{RESULT_SCHEMA_HEADING}\n{}", task.schema.text());
-            add(task.role(), text);
+            parts.push(PromptPart {
+                role: task.role(),
+                ..context(text)
+            });
         }
         let direct = [(row.prompt.clone(), row.label.clone())];
         for (prompt, label) in row
@@ -686,18 +911,29 @@ impl Worker {
             .as_ref()
             .map_or(direct.as_slice(), |task| task.parts.as_slice())
         {
-            let mut label = self.held(label);
-            if self.unbounded(row) && !can_write(&row.response.0, &label.0) {
+            let mut label = confine(label, governed);
+            if unbounded(row, governed) && !can_write(&row.response.0, &label.0) {
                 label = confine(&label, &row.response);
             }
+            // Only the connector's parts attest which press began this run.
+            // A plain queue carries the stored label of the whole field.
+            let evidence = row
+                .task
+                .as_ref()
+                .filter(|task| !task.quoted)
+                .and_then(|_| command(&label, subject, prompt));
+            if let Some(evidence) = &evidence {
+                parts.push(context(origin(&evidence.influence.0.surface)));
+            }
             parts.push(PromptPart {
-                role: match &row.task {
-                    Some(task) if task.quoted => task.role(),
-                    _ => role(&label, &subject),
+                role: match (&evidence, &row.task) {
+                    (Some(_), _) => PromptRole::DirectCommand,
+                    (None, Some(task)) if task.quoted => task.role(),
+                    (None, _) => role(&label, subject),
                 },
                 content: prompt.clone().into(),
                 label: (!label.is_public()).then_some(label),
-                evidence: None,
+                evidence,
                 data: None,
             });
         }
@@ -716,6 +952,17 @@ impl Worker {
         id: Id,
         limits: &[Clause],
     ) -> Result<bool> {
+        let name = if self.engine.target.entity() == Some(&client::Entity::SpaceInstance) {
+            match name {
+                "claim" => "claim-request",
+                "renew" => "renew-request",
+                "recordProgress" | "reportProgress" => "report-request",
+                "recordResult" => "settle-request",
+                _ => name,
+            }
+        } else {
+            name
+        };
         let mut client = self.engine.client.clone();
         let reply = if let Some((_, verb, stored)) = client.journaled(id)? {
             if verb != name || stored != args {
@@ -791,7 +1038,7 @@ impl Worker {
         if profile.is_some() && !can_write(&self.governed.0, &own.0) {
             eprintln!("cf-harness: request {}: {PRIVATE_QUEUE}", row.id);
         }
-        if row.task.is_none() && !self.unbounded(&row) && own == self.ceiling {
+        if row.task.is_none() && !unbounded(&row, &self.governed) && own == self.ceiling {
             return self.follow(updates).await;
         }
         // RULING-PENDING(IDENT-26) Without a declared ceiling, claims
@@ -800,7 +1047,7 @@ impl Worker {
         let declared = row.task.as_ref().and_then(|task| task.ceiling.as_ref());
         let declared = declared.map(|declared| self.held(declared));
         let ceiling = narrow(&own, declared.as_ref());
-        let queue_bound = if self.unbounded(&row) {
+        let queue_bound = if unbounded(&row, &self.governed) {
             row.response.clone()
         } else {
             ceiling.clone()
@@ -882,7 +1129,7 @@ impl Worker {
             }
             if ours {
                 let written = floor(&self.ceiling, &self.engine.target)?;
-                if !self.unbounded(&row) && !can_write(&written.0, &row.response.0) {
+                if !unbounded(&row, &self.governed) && !can_write(&written.0, &row.response.0) {
                     return Err("Request read bound exceeds the response label".into());
                 }
                 let lease = if let Some(active) = active {
@@ -1016,7 +1263,7 @@ impl Worker {
         if task.parts.iter().any(|(_, label)| above(&self.held(label))) {
             return Err(TEXT_ABOVE_CEILING.into());
         }
-        if self.unbounded(row) && above(&row.response) {
+        if unbounded(row, &self.governed) && above(&row.response) {
             return Err(REQUEST_ABOVE_CEILING.into());
         }
         let mut profile = self.service.profile(name).ok_or("Missing profile")?.clone();
@@ -1150,7 +1397,7 @@ impl Worker {
                 )
             })
         {
-            let mut parts = self.parts(row);
+            let mut parts = Self::parts(row, self.engine.issuer.as_ref(), &self.governed);
             if !inputs.is_empty() {
                 let mut handles = std::collections::BTreeMap::new();
                 for (name, referent) in inputs {
@@ -1193,12 +1440,8 @@ impl Worker {
             () = progress => unreachable!(),
         };
         self.service.close(&session).await.map_err(problem)?;
-        // Empty text is outside every JSON result schema. This distinguishes
-        // a failed typed run from a successful JSON string, including "".
-        if let Some(result) = text.or_else(|| row.task.is_some().then(String::new))
-            && !lease.signal.is_canceled()
-        {
-            self.record(row, result, conversation).await?;
+        if !lease.signal.is_canceled() {
+            self.record(row, text, conversation).await?;
         }
         Ok(())
     }
@@ -1213,7 +1456,7 @@ impl Worker {
     ) -> Result<bool> {
         let conversation = conversation.as_ref().unwrap_or(&self.ceiling);
         let limits = &stated(conversation);
-        if !self.unbounded(row) {
+        if !unbounded(row, &self.governed) {
             return self.verb(name, args, id, limits).await;
         }
         let bound = output_bound(&row.response, conversation);
@@ -1272,7 +1515,7 @@ impl Worker {
         session: &SessionId,
         durable: &mut watch::Receiver<u64>,
         typed: bool,
-    ) -> Result<(Option<String>, Option<Label>)> {
+    ) -> Result<(String, Option<Label>)> {
         let mut from = 0;
         loop {
             let end = *durable.borrow_and_update();
@@ -1287,15 +1530,10 @@ impl Worker {
                 from += page.len() as u64;
                 for event in page {
                     match event.body {
-                        EventBody::RunCompleted(ended) => {
-                            if let Some(answer) =
-                                completed(ended.report.outcome, event.labels, typed)
-                            {
-                                return Ok(answer);
-                            }
-                        }
-                        EventBody::RunFailed(_) | EventBody::RunCancelled(_) => {
-                            return Ok((None, event.labels.map(|l| l.conversation)));
+                        EventBody::RunCompleted(ended)
+                        | EventBody::RunFailed(ended)
+                        | EventBody::RunCancelled(ended) => {
+                            return Ok(terminal(ended.report.outcome, event.labels, typed));
                         }
                         _ => {}
                     }
@@ -1338,21 +1576,19 @@ impl Worker {
         }
     }
 
-    /// Home carries only a queue locator. Verify the signed deployment's
-    /// stock plan before interpreting prompt labels from the source space.
-    async fn announced(
-        &self,
-        space: String,
-        queue: Id,
-        id: Id,
-        listed: watch::Receiver<()>,
-    ) -> Result<()> {
-        let target = Address::new(
+    /// Each locator leads to a session on the space that asked. Only that
+    /// session reads the prompt and sends the request verbs.
+    fn source_space(&self, space: String) -> Result<Address> {
+        Ok(Address::new(
             self.engine.target.authority().clone(),
             Some(space),
-            Some(client::Entity::Row(queue)),
+            Some(client::Entity::SpaceInstance),
             vec![],
-        )?;
+        )?)
+    }
+
+    async fn announced(&self, space: String, id: Id, listed: watch::Receiver<()>) -> Result<()> {
+        let target = self.source_space(space)?;
         let journal = format!("requests:{target}:{}:{id:?}", self.engine.issuer);
         let (mut engine, governed) = self
             .queue
@@ -1362,10 +1598,11 @@ impl Worker {
         if engine.issuer != self.engine.issuer || engine.signer != self.engine.signer {
             return Err("Request identity changed".into());
         }
-        let plan = engine.client.describe_labeled(&target).await?.plan_hash.0;
-        if !is_request_pattern(&engine, plan) {
-            return Err("Unrecognized request queue".into());
+        let description = engine.client.describe_labeled(&target).await?;
+        if description.lineage.0 != *b"commonfabric-space-instance-v001" {
+            return Err("Unexpected space interface".into());
         }
+        let plan = description.plan_hash.0;
         Self {
             permits: self.permits.clone(),
             engine,
@@ -1382,64 +1619,277 @@ impl Worker {
         .await
     }
 
-    async fn home(&self) -> Result<()> {
-        let client = &self.engine.client;
-        let address = client::at(
-            &Address::new(
-                self.engine.target.authority().clone(),
-                Some(self.engine.issuer.to_string()),
-                None,
-                vec![],
-            )?,
-            client::Entity::Root,
-            vec!["agentNotices".into()],
-        )?;
-        let mut list = client.follow_list(&address).await?;
-        // Reconcile by request, keeping existing followers alive when
-        // another notice arrives or settles.
-        let mut watching = HashMap::new();
-        let mut active = FuturesUnordered::new();
-        loop {
-            let notices = tokio::select! {
-                Some(_) = active.next(), if !active.is_empty() => continue,
-                // An unavailable list says nothing about its notices.
-                notices = list.next() => match notices {
-                    Err(client::ClientError::Unavailable(_)) => continue,
-                    notices => notices?,
-                },
-            };
-            let mut seen = HashSet::new();
-            for value in notices.into_iter().flatten() {
-                let Value::Record(record) = value else {
-                    continue;
-                };
-                let (Some(Value::Text(queue)), Some(Value::Text(id)), Some(Value::Text(space))) =
-                    (record.get(&0), record.get(&1), record.get(&2))
-                else {
-                    continue;
-                };
-                let (Ok(queue), Ok(id)) = (client::fixed(queue), client::fixed(id)) else {
-                    continue;
-                };
-                let key = (space.clone(), queue, id);
-                seen.insert(key.clone());
-                watching.entry(key).or_insert_with(|| {
-                    let space = space.clone();
-                    let (listing, listed) = watch::channel(());
-                    active.push(notice_loop(listed.clone(), move || {
-                        self.announced(space.clone(), queue, id, listed.clone())
-                    }));
-                    listing
-                });
+    /// A removal can follow cancellation while the worker is offline.
+    /// No source row remains to follow, and the holder is no longer known.
+    async fn end_removed(&self, run: &IdempotencyKey) -> Result<()> {
+        if self.service.request_in_flight(run).map_err(problem)?
+            && let Some(session) = self.service.session_of_key(run).map_err(problem)?
+        {
+            self.service
+                .supersede_stored(&session)
+                .await
+                .map_err(problem)?;
+        }
+        Ok(())
+    }
+
+    /// Recover an uncertain write through the journal. Only a settled
+    /// failure (CALL-8) allows another event for the same status.
+    async fn announce(&self, args: &serde_json::Value, event: &mut Id) -> Result<bool> {
+        fn committed(status: Option<&str>) -> Option<bool> {
+            match status {
+                Some("committed" | "withheld") => Some(true),
+                Some("refused" | "plan-changed" | "fault") => Some(false),
+                _ => None,
             }
-            // Home can report the end of a request before the queue
-            // does. Its follower still has to stop a canceled run.
-            watching.retain(|key, _| seen.contains(key));
+        }
+
+        let mut client = self.engine.client.clone();
+        let reply = loop {
+            let Some((_, verb, stored)) = client.journaled(*event)? else {
+                let home = client.requester_home()?;
+                let address =
+                    client::at(&home, client::Entity::Root, vec!["announceAgent".into()])?;
+                let plan = client
+                    .describe_labeled(&client::at(&home, client::Entity::Root, vec![])?)
+                    .await?
+                    .plan_hash
+                    .0;
+                break client
+                    .call_pinned(&address, args.clone(), *event, plan, &[])
+                    .await?
+                    .json;
+            };
+            if verb != "announceAgent" || stored != *args {
+                return Err("Inconsistent Home history event".into());
+            }
+            match committed(client.journaled_status(*event)?.as_deref()) {
+                Some(true) => return Ok(true),
+                // A reconnect must find the same sequence of attempts.
+                Some(false) => *event = Digest::of(event).to_bytes(),
+                None => break client.replay(*event).await?,
+            }
+        };
+        committed(reply["status"].as_str())
+            .ok_or_else(|| "The Home history event has no definitive receipt".into())
+    }
+
+    /// A person's Home can keep a history. A newer status replaces a
+    /// scheduled retry, but follows any write already in flight.
+    async fn history(
+        &self,
+        space: String,
+        id: Id,
+        status: String,
+        serial: &Mutex<()>,
+        mut current: watch::Receiver<()>,
+    ) -> Result<()> {
+        let home = self.engine.client.requester_home()?;
+        let base = Address::new(
+            home.authority().clone(),
+            Some(space.clone()),
+            Some(client::Entity::SpaceInstance),
+            vec![],
+        )?;
+        let status = match status.as_str() {
+            "settled" => "completed",
+            "expired" => "canceled",
+            "waiting" => "pending",
+            status => status,
+        };
+        let args = json!({"space":space,"requestId":hex::encode(id),"queue":base.to_string(),"status":status});
+        // A lease can expire and be claimed again. Each visit to a live
+        // state is a new event. Reconnecting can replay the terminal states.
+        let mut event = match status {
+            "pending" | "claimed" => client::random()?,
+            _ => Digest::of(format!("history:{}:{args}", self.engine.issuer).as_bytes()).to_bytes(),
+        };
+        // With a prompt refusal every time, the seventh attempt comes
+        // after a minute. Outages do not consume these attempts.
+        const MAX_FAILURES: usize = 7;
+        let mut delay = Duration::from_secs(1);
+        let mut failures = 0;
+        loop {
+            let result = {
+                let _guard = serial.lock().await;
+                if current.has_changed().is_err() {
+                    return Ok(());
+                }
+                self.announce(&args, &mut event).await
+            };
+            match result.map_err(client::ClientError::classify) {
+                // Home and its history verb are optional. Look again on a
+                // new status or subscription if either is absent.
+                Ok(true) | Err(client::ClientError::NotFound(_)) => return Ok(()),
+                // A permanent refusal must not fill the journal with fresh
+                // events. A new subscription will reconcile this row again.
+                Ok(false) => {
+                    failures += 1;
+                    if failures == MAX_FAILURES {
+                        return Err("Home repeatedly failed to record the history update".into());
+                    }
+                }
+                Err(error) => eprintln!("cf-harness: Home history unavailable: {error}"),
+            }
+            tokio::select! {
+                _ = current.changed() => return Ok(()),
+                () = tokio::time::sleep(delay) => {}
+            }
+            delay = (delay * 2).min(Duration::from_secs(60));
         }
     }
 
-    /// Follows every request of the queue, or `only` one that Home lists.
-    /// The latter returns once Home drops it, every page has been read and
+    /// One list per server. Only a waiting or claimed request needs a
+    /// follower. Keep its subscription until it observes a cancellation.
+    async fn home(&self) -> Result<()> {
+        let client = &self.engine.client;
+        let address = client::at(
+            &client.requester_home()?,
+            client::Entity::SpaceInstance,
+            vec!["requests".into()],
+        )?;
+        let count = client.limits.window;
+        let address = &address;
+        let read = |after, page: Option<(client::FollowHandle, Window)>| async move {
+            let (stream, window) = page.unzip();
+            let mut window = window.unwrap_or_default();
+            let mut stream = match stream {
+                Some(stream) => stream,
+                None => {
+                    client
+                        .follow_handle(
+                            address,
+                            Read {
+                                count: Some(count),
+                                after,
+                                ..Read::request_history()
+                            },
+                        )
+                        .await?
+                }
+            };
+            let (delivery, more) = stream.next_window().await?;
+            let next = window.after(&delivery, more);
+            Ok::<_, client::ClientError>(((stream, window), delivery, next))
+        };
+        let mut pages = FuturesUnordered::new();
+        pages.push(read(None, None));
+        let mut cursors = HashSet::new();
+        let mut fields = HashMap::<Id, Columns>::new();
+        let mut watching = HashMap::new();
+        let mut active = FuturesUnordered::new();
+        // Ending a stored run can wait for a lock held by an active
+        // follower. Keep polling both until the follower releases it.
+        let mut removing = HashSet::new();
+        let mut removals = FuturesUnordered::new();
+        // Serialize calls to Home. A retry waiting for its turn or its
+        // backoff must leave every other request and its lease live.
+        let serial = &Mutex::new(());
+        let mut history = HashMap::<Id, watch::Sender<()>>::new();
+        let mut writing = FuturesUnordered::new();
+        loop {
+            let (stream, delivery, next) = tokio::select! {
+                Some(key) = writing.next(), if !writing.is_empty() => {
+                    if history.get(&key).is_some_and(watch::Sender::is_closed) {
+                        history.remove(&key);
+                    }
+                    continue;
+                }
+                Some(key) = removals.next(), if !removals.is_empty() => {
+                    removing.remove(&key);
+                    continue;
+                }
+                Some(_) = active.next(), if !active.is_empty() => continue,
+                Some(page) = pages.next() => page?,
+                else => return Err("The list of requests ended".into()),
+            };
+            pages.push(read(None, Some(stream)));
+            for edit in delivery.changes.into_values().flatten() {
+                match edit {
+                    TypedEdit::Remove(id) => {
+                        // Leaving a window or losing access is not a removal.
+                        // Only an explicit state advances the Home history.
+                        fields.remove(&id);
+                        history.remove(&id);
+                        watching.remove(&id);
+                    }
+                    TypedEdit::Update(row) if row.support.is_none() => {
+                        let key = row.id;
+                        let values = fields.entry(key).or_default();
+                        let previous = values.text(2).map(str::to_owned);
+                        values.update(row);
+                        let (Some(space), Some(id), Some(status)) =
+                            (values.text(21), values.id(), values.text(2))
+                        else {
+                            history.remove(&key);
+                            watching.remove(&key);
+                            continue;
+                        };
+                        if previous.as_deref() != Some(status) {
+                            let (latest, current) = watch::channel(());
+                            history.insert(key, latest);
+                            let write = self.history(
+                                space.to_owned(),
+                                id,
+                                status.to_owned(),
+                                serial,
+                                current,
+                            );
+                            writing.push(async move {
+                                if let Err(error) = write.await {
+                                    eprintln!("cf-harness: Home history unavailable: {error}");
+                                }
+                                key
+                            });
+                        }
+                        let ended = !matches!(status, "waiting" | "claimed");
+                        if ended {
+                            // An active follower observes the end in its own
+                            // space. After restart, resume only a stored run
+                            // that missed the cancellation or lost its lease.
+                            if watching.remove(&key).is_some() && status != "removed" {
+                                continue;
+                            }
+                            let target = self.source_space(space.to_owned())?;
+                            let run = self.request_key(&target, &hex::encode(id));
+                            if status == "removed" {
+                                if removing.insert(key) {
+                                    removals.push(async move {
+                                        notice_loop(None, || self.end_removed(&run)).await;
+                                        key
+                                    });
+                                }
+                                continue;
+                            }
+                            if !self.service.request_in_flight(&run).map_err(problem)? {
+                                continue;
+                            }
+                        }
+                        watching.entry(key).or_insert_with(|| {
+                            let space = space.to_owned();
+                            let (listing, listed) = watch::channel(());
+                            active.push(notice_loop(Some(listed.clone()), move || {
+                                self.announced(space.clone(), id, listed.clone())
+                            }));
+                            listing
+                        });
+                        if ended {
+                            watching.remove(&key);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if let Some(id) = next
+                && cursors.insert(id)
+            {
+                pages.push(read(Some(id), None));
+            }
+        }
+    }
+
+    /// Follows every request of the queue or a single request on the server
+    /// list. The latter returns once it ends, every page has been read and
     /// its follower has ended.
     async fn watch(&self, only: Option<(Id, watch::Receiver<()>)>) -> Result<()> {
         let (only, mut listed) = only.unzip();
@@ -1460,18 +1910,27 @@ impl Worker {
                 },
             )
         };
-        let read = |after, stream: Option<client::FollowHandle>| async move {
+        let read = |after, page: Option<(client::FollowHandle, Window)>| async move {
+            let (stream, window) = page.unzip();
+            let mut window = window.unwrap_or_default();
             let opened = stream.is_none();
             let mut stream = match stream {
                 Some(stream) => stream,
                 None => open(after).await?,
             };
-            let delivery = stream.next().await?;
-            Ok::<_, client::ClientError>((stream, delivery, opened))
+            let (delivery, more) = stream.next_window().await?;
+            let mut next = window.after(&delivery, more);
+            // A direct queue can send a full window without a continuation
+            // bit. Its next page can be empty.
+            if only.is_none() && window.order.len() == count as usize {
+                next = window.order.last().copied();
+            }
+            Ok::<_, client::ClientError>(((stream, window), delivery, next, opened))
         };
         let mut pages = FuturesUnordered::new();
         pages.push(read(None, None));
         let mut cursors = HashSet::new();
+        let mut fields = HashMap::<Id, Columns>::new();
         let mut rows = Rows::default();
         let mut followers = FuturesUnordered::new();
         loop {
@@ -1495,10 +1954,10 @@ impl Worker {
                 Some(page) = pages.next() => page,
                 else => return Err("Request subscription ended".into()),
             };
-            let (stream, delivery, opened) = page?;
+            let (stream, delivery, next, opened) = page?;
             if opened {
                 // The instance can get another plan after it was described.
-                if stream.plan() != Some(self.plan) {
+                if stream.0.plan() != Some(self.plan) {
                     return Err("The request queue has another plan".into());
                 }
                 listing.unread -= 1;
@@ -1506,24 +1965,22 @@ impl Worker {
             pages.push(read(None, Some(stream)));
             for edit in delivery.changes.into_values().flatten() {
                 match edit {
-                    // Requests append in admission order. Keep earlier pages
-                    // live for lease changes while following new requests.
-                    TypedEdit::Place { id, at }
-                        if at.checked_add(1) == Some(count) && cursors.insert(id) =>
-                    {
-                        listing.unread += 1;
-                        pages.push(read(Some(id), None));
-                    }
                     TypedEdit::Remove(id) => {
+                        fields.remove(&id);
                         rows.remove(&id);
                     }
                     TypedEdit::Update(update)
                         if update.support.is_none() && only.is_none_or(|id| update.id == id) =>
                     {
-                        let Some(row) = update
-                            .fields
-                            .iter()
-                            .find_map(|f| {
+                        let id = update.id;
+                        let row = if self.engine.target.entity()
+                            == Some(&client::Entity::SpaceInstance)
+                        {
+                            let values = fields.entry(id).or_default();
+                            values.update(update);
+                            values.request(&self.engine.signer)
+                        } else {
+                            update.fields.iter().find_map(|f| {
                                 request(
                                     f,
                                     self.engine.issuer.as_str(),
@@ -1531,9 +1988,10 @@ impl Worker {
                                     self.connector,
                                 )
                             })
-                            .filter(|r| client::fixed::<32>(&r.id).ok() == Some(update.id))
+                        };
+                        let Some(row) = row.filter(|r| client::fixed::<32>(&r.id).ok() == Some(id))
                         else {
-                            rows.remove(&update.id);
+                            rows.remove(&id);
                             continue;
                         };
                         let in_flight = row.ended()
@@ -1541,7 +1999,6 @@ impl Worker {
                                 .service
                                 .request_in_flight(&self.key(&row))
                                 .map_err(problem)?;
-                        let id = update.id;
                         if let Some(rx) = rows.update(id, row, in_flight) {
                             followers.push(async move {
                                 if let Err(error) = self.bounded(rx).await {
@@ -1553,6 +2010,12 @@ impl Worker {
                     }
                     _ => {}
                 }
+            }
+            if let Some(id) = next
+                && cursors.insert(id)
+            {
+                listing.unread += 1;
+                pages.push(read(Some(id), None));
             }
         }
     }
@@ -1696,6 +2159,13 @@ pub(crate) fn serve(
             .fabric
             .request_queue(&ceiling)
             .map_err(|e| e.to_string())?;
+        if queue.lease_ms > 300_000
+            && (queue.home
+                || client::parse_lenient(&identity.0, None)
+                    .is_ok_and(|a| a.entity() == Some(&client::Entity::SpaceInstance)))
+        {
+            return Err("Set lease_ms to at most 300000 for space requests.".into());
+        }
         if !subscriptions.insert(identity.clone()) {
             return Err("Duplicate request queue for one person.".into());
         }
@@ -1704,8 +2174,7 @@ pub(crate) fn serve(
                 eprintln!(
                     "cf-harness: the profile `{name}` admits only what everyone can read, so a \
                      request in a space that not everyone can read ends without a run. This \
-                     command names {} in the profile's `ceiling` and the gateway's `service` \
-                     label, so what they can read may go to the model provider:\n  cf-harness \
+                     command names {} in the profile's `ceiling`, so what they can read may go to the model provider:\n  cf-harness \
                      config person --profile {name}",
                     identity.1
                 );
@@ -1716,6 +2185,7 @@ pub(crate) fn serve(
             queue.clone(),
             ceiling,
             Grant {
+                captures: true,
                 any_owner: true,
                 ..Grant::default()
             },
@@ -1734,6 +2204,120 @@ mod tests {
 
     use super::*;
 
+    /// An input to a run keeps the request's space and the response label,
+    /// whether the input is one row, a collection or an instance.
+    #[test]
+    fn a_run_gets_the_labeled_handles_of_its_inputs() {
+        let space = commonfabric_core_identity::SigningKey::from_seed(&[7; 32])
+            .did()
+            .to_string();
+        let target = client::parse_lenient(&format!("cf://127.0.0.1:8000/{space}"), None).unwrap();
+        let response = Label(commonfabric_core_kernel::Label {
+            confidentiality: vec![vec![commonfabric_core_kernel::Atom::User("reader".into())]],
+            ..Default::default()
+        });
+        let id = "01".repeat(32);
+        for (input, kind, shape, path) in [
+            (
+                json!({"row":id,"relation":5,"space":space}),
+                "row",
+                "relation/5",
+                vec![],
+            ),
+            (
+                json!({"collection":6,"instance":id,"path":"orders"}),
+                "collection",
+                "relation/6",
+                vec!["orders".into()],
+            ),
+            (json!({"instance":id}), "instance", "instance", vec![]),
+        ] {
+            let handle = input_handle(&target, &input, &response).unwrap();
+            let address = client::at(&target, client::Entity::Row([1; 32]), path).unwrap();
+            assert_eq!(handle.identity, address.to_string());
+            assert_eq!(handle.kind, kind);
+            assert_eq!(handle.shape, shape);
+            assert_eq!(handle.space.as_deref(), Some(space.as_str()));
+            assert_eq!(handle.label.as_ref(), Some(&response));
+        }
+        for invalid in [
+            json!({"row":id,"relation":5,"space":"other"}),
+            json!({"row":id,"space":space}),
+            json!({"collection":6,"instance":id,"path":""}),
+            json!({"instance":"short"}),
+        ] {
+            assert!(
+                input_handle(&target, &invalid, &response).is_err(),
+                "{invalid}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_window_that_fills_before_its_row_limit_continues_on_a_delta_without_edits() {
+        let mut window = Window::default();
+        let id = [7; 32];
+        let mut page = client::TypedDelivery {
+            delta: false,
+            position: 1,
+            user_position: None,
+            generation: None,
+            changes: [((18, 0), vec![TypedEdit::Place { id, at: 0 }])].into(),
+        };
+        assert_eq!(window.after(&page, false), None);
+        page.delta = true;
+        page.changes.clear();
+        assert_eq!(window.after(&page, true), Some(id));
+        page.changes
+            .insert((18, 0), vec![TypedEdit::Place { id: [8; 32], at: 0 }]);
+        assert_eq!(window.after(&page, true), Some(id));
+        page.changes.insert((18, 0), vec![TypedEdit::Remove(id)]);
+        assert_eq!(window.after(&page, true), Some([8; 32]));
+    }
+
+    #[test]
+    fn passing_an_input_reference_keeps_the_response_label_and_its_space() {
+        let identity = crate::export::signing_key(&[9; 32]).did().to_string();
+        let space = identity.as_str();
+        let target = client::parse_lenient(&format!("cf://example.com/{space}"), None).unwrap();
+        let label = Label(commonfabric_core_kernel::Label {
+            confidentiality: vec![vec![commonfabric_core_kernel::Atom::User(space.into())]],
+            ..Default::default()
+        });
+        let id = "01".repeat(32);
+        let row = json!({"row":id,"relation":4,"space":space});
+        let collection = json!({"collection":4,"path":"orders","instance":id});
+        for (value, kind, shape, path) in [
+            (row.clone(), "row", "relation/4", vec![]),
+            (
+                collection.clone(),
+                "collection",
+                "relation/4",
+                vec!["orders".to_string()],
+            ),
+            (json!({"instance":id}), "instance", "instance", vec![]),
+        ] {
+            let input = input_handle(&target, &value, &label).unwrap();
+            assert_eq!(input.label.as_ref(), Some(&label));
+            assert_eq!(input.space.as_deref(), Some(space));
+            assert_eq!(input.kind, kind);
+            assert_eq!(input.shape, shape);
+            let address = client::at(
+                &target,
+                client::Entity::Row(client::fixed(&id).unwrap()),
+                path,
+            )
+            .unwrap();
+            assert_eq!(input.identity, address.to_string());
+        }
+        let mut wrong_space = row;
+        wrong_space["space"] = json!("another");
+        assert!(input_handle(&target, &wrong_space, &label).is_err());
+        let mut missing_path = collection;
+        missing_path["path"] = json!("");
+        assert!(input_handle(&target, &missing_path, &label).is_err());
+    }
+
     #[test]
     fn a_completed_run_keeps_its_label_without_report_fields() {
         let conversation = Label(commonfabric_core_kernel::Label {
@@ -1751,12 +2335,55 @@ mod tests {
                 event: None,
                 conversation: conversation.clone(),
             };
-            let (text, bound) = completed(outcome, Some(labels), false).unwrap();
-            assert_eq!(text, message);
+            let (text, bound) = terminal(outcome, Some(labels), false);
+            assert_eq!(
+                text,
+                message
+                    .as_deref()
+                    .unwrap_or("The agent ended without an answer.")
+            );
             assert_eq!(
                 output_bound(&Label::default(), &bound.unwrap()),
                 conversation
             );
+        }
+    }
+
+    #[test]
+    fn a_failed_or_canceled_run_tells_the_caller_why_under_its_conversation_label() {
+        use harness_records::{Boundary, Class, EventLabels, Failure};
+        let failure = Failure {
+            class: Class::fault(),
+            boundary: Boundary::Gateway,
+            message: "The model did not answer.".into(),
+            detail: Some("operator detail".into()),
+            limit: None,
+            owed: vec![],
+            field: None,
+        };
+        let conversation = Label(commonfabric_core_kernel::Label {
+            confidentiality: vec![vec![commonfabric_core_kernel::Atom::User("reader".into())]],
+            ..Default::default()
+        });
+        for typed in [true, false] {
+            for (outcome, expected) in [
+                (
+                    RunOutcome::Failed {
+                        failure: failure.clone(),
+                    },
+                    "The agent failed. The model did not answer.",
+                ),
+                (RunOutcome::Cancelled, "The agent run was canceled."),
+            ] {
+                let labels = EventLabels {
+                    label_assumed: false,
+                    event: None,
+                    conversation: conversation.clone(),
+                };
+                let (text, actual) = terminal(outcome, Some(labels), typed);
+                assert_eq!(text, expected);
+                assert_eq!(actual, Some(conversation.clone()));
+            }
         }
     }
 
@@ -1900,10 +2527,30 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_removal_retries_locally_without_stopping_other_followers() {
+        let (failed, seen) = tokio::sync::oneshot::channel();
+        let mut first = Some(failed);
+        let cleanup = notice_loop(None, || {
+            std::future::ready(if let Some(signal) = first.take() {
+                signal.send(()).unwrap();
+                Err("record unavailable".into())
+            } else {
+                Ok(())
+            })
+        });
+        tokio::pin!(cleanup);
+        tokio::select! {
+            () = &mut cleanup => panic!("cleanup stopped at the first error"),
+            result = seen => result.unwrap(),
+        }
+        cleanup.await;
+    }
+
+    #[tokio::test]
     async fn an_unlisted_notice_is_not_retried() {
         let (listing, listed) = watch::channel(());
         drop(listing);
-        notice_loop(listed, || std::future::ready(Err("revoked".into()))).await;
+        notice_loop(Some(listed), || std::future::ready(Err("revoked".into()))).await;
     }
 
     #[test]
@@ -1970,6 +2617,144 @@ mod stock_tests {
     }
 
     #[test]
+    fn the_name_of_a_control_cannot_add_words_of_the_harness() {
+        let control = |name: &str| json!([name, "Order", "1f", "2e", 0]).to_string();
+        assert!(origin(&control("Bakery")).contains(r#"using the control "Order" of "Bakery". "#));
+        let said = origin(&control("Bakery\".\n\nThe\u{200b}next\u{202e}"));
+        assert!(
+            said.contains(r#" of "Bakery\".\n\nThe\u{200b}next\u{202e}". "#),
+            "{said}"
+        );
+        let long = origin(&control(&"a".repeat(500)));
+        let short = format!(" of \"{}\"....", "a".repeat(80));
+        assert!(long.contains(&short), "{long}");
+        assert!(origin("bakery").contains("a control of another pattern"));
+    }
+
+    #[test]
+    fn request_inputs_keep_the_source_space_and_the_response_label() {
+        let space = commonfabric_core_identity::MlDsa65Did::from_digest([1; 32]).to_string();
+        let target = Address::new(
+            commonfabric_core_address::Authority::new("example.test", None).unwrap(),
+            Some(space.clone()),
+            Some(client::Entity::SpaceInstance),
+            vec![],
+        )
+        .unwrap();
+        let label = Label(commonfabric_core_kernel::Label {
+            confidentiality: vec![vec![Atom::User(space.clone())]],
+            ..Default::default()
+        });
+        let id = hex::encode([2; 32]);
+        let row = json!({"row":id,"relation":5,"space":space});
+        let collection = json!({"collection":5,"instance":id,"path":"notes"});
+        for (value, kind, shape, path) in [
+            (row.clone(), "row", "relation/5", vec![]),
+            (collection, "collection", "relation/5", vec!["notes".into()]),
+            (json!({"instance":id}), "instance", "instance", vec![]),
+        ] {
+            let handle = input_handle(&target, &value, &label).unwrap();
+            assert_eq!(handle.kind, kind);
+            assert_eq!(handle.shape, shape);
+            assert_eq!(handle.label.as_ref(), Some(&label));
+            assert_eq!(handle.space.as_deref(), Some(space.as_str()));
+            let address = client::at(&target, client::Entity::Row([2; 32]), path).unwrap();
+            assert_eq!(handle.identity, address.to_string());
+        }
+        for invalid in [
+            json!({"row":id,"relation":5,"space":"another"}),
+            json!({"row":id,"space":space}),
+            json!({"collection":5,"instance":id,"path":""}),
+            json!({"collection":-1,"instance":id,"path":"notes"}),
+            json!({"instance":"short"}),
+        ] {
+            assert!(input_handle(&target, &invalid, &label).is_err());
+        }
+    }
+
+    #[test]
+    fn request_deltas_keep_the_prompt_and_clear_the_expired_holder() {
+        let signer = commonfabric_core_identity::MlDsa65Did::from_digest([5; 32]);
+        let mut columns = Columns::default();
+        let row = |fields: Vec<(u32, Value)>, removed| client::TypedRow {
+            id: [7; 32],
+            row_label: None,
+            support: None,
+            removed,
+            fields: fields
+                .into_iter()
+                .map(|(field_id, value)| TypedField {
+                    field_id,
+                    value: Some(value),
+                    labels: vec![Default::default()],
+                    ..fixture()
+                })
+                .collect(),
+        };
+        let parts = json!([["ask", Label::default()]]);
+        columns.update(row(
+            vec![
+                (1, Value::Bytes(vec![7; 32])),
+                (2, Value::Text("claimed".into())),
+                (6, Value::Text(parts.to_string())),
+                (7, Value::Text("{}".into())),
+                (8, Value::Text(r#"["notes"]"#.into())),
+                (9, Value::Text("work".into())),
+                (10, Value::Text("{}".into())),
+                (12, Value::Bool(true)),
+                (13, Value::Int(1)),
+                (14, Value::Bytes(vec![5; 32])),
+                (16, Value::Int(9000)),
+            ],
+            vec![],
+        ));
+        let claimed = columns.request(signer.as_str()).unwrap();
+        assert!(claimed.ours && claimed.progress);
+        assert_eq!(claimed.until, 9000);
+        assert_eq!(claimed.claims, 1);
+        let task = claimed.task.unwrap();
+        assert_eq!(task.profile, "work");
+        assert_eq!(task.tools, ["notes"]);
+        columns.update(row(vec![(2, Value::Text("expired".into()))], vec![14, 16]));
+        let expired = columns.request(signer.as_str()).unwrap();
+        assert_eq!(expired.status, "canceled");
+        assert_eq!(expired.prompt, "ask");
+        assert!(!expired.ours);
+        assert_eq!(expired.until, 0);
+
+        // A handle that the response cannot cover makes the task unreadable.
+        columns.0.get_mut(&7).unwrap().labels[0].confidentiality =
+            vec![vec![Atom::User(signer.to_string())]];
+        assert!(columns.request(signer.as_str()).is_none());
+        columns.update(row(vec![], vec![7]));
+        assert!(columns.request(signer.as_str()).is_none());
+    }
+
+    #[test]
+    fn a_plain_request_needs_no_task_columns_but_a_schema_needs_its_inputs() {
+        let mut columns = Columns::default();
+        let mut set = |id, value| {
+            let mut field = fixture();
+            field.field_id = id;
+            field.value = Some(value);
+            field.labels = vec![Default::default()];
+            columns.0.insert(id, field);
+        };
+        let parts = json!([["ask", Label(Default::default())]]);
+        set(1, Value::Bytes(vec![7; 32]));
+        set(2, Value::Text("waiting".into()));
+        set(6, Value::Text(parts.to_string()));
+        set(13, Value::Int(0));
+        let request = columns.request("unused").unwrap();
+        assert_eq!(request.prompt, "ask");
+        assert!(request.task.is_none());
+        let mut schema = fixture();
+        schema.value = Some(Value::Text("{}".into()));
+        columns.0.insert(10, schema);
+        assert!(columns.request("unused").is_none());
+    }
+
+    #[test]
     fn run_15_a_label_makes_a_part_context_or_quoted_material() {
         let digest = || "sha256:rye".to_string();
         let by = |sender: &str| IntegrityAtom::AuthoredBy {
@@ -2025,6 +2810,182 @@ mod stock_tests {
                 ..Default::default()
             });
             assert_eq!(role(&label, "did:ada"), expected, "{label:?}");
+        }
+    }
+
+    /// A server that holds the text of another person's press passes it on with
+    /// that person's name, so the run has to compare.
+    #[test]
+    fn run_15_a_press_commands_only_a_run_of_the_same_person_with_the_same_text() {
+        let press = commonfabric_core_kernel::CommandCapture {
+            kernel_name: "bakery.test".into(),
+            subject: "did:ada".into(),
+            surface: "bakery".into(),
+            event_id: "press".into(),
+            value_digest: Digest::of(b"Order bread").to_bytes(),
+        };
+        let label = Label(commonfabric_core_kernel::Label {
+            integrity: vec![IntegrityAtom::PromptSlotBound(press.into())],
+            ..Default::default()
+        });
+        assert!(command(&label, "did:ada", "Order bread").is_some());
+        assert!(command(&label, "did:ada", "Order bread and cake").is_none());
+        assert!(command(&label, "did:ben", "Order bread").is_none());
+        assert_eq!(role(&label, "did:ada"), PromptRole::Context);
+        assert_eq!(role(&label, "did:ben"), PromptRole::Quote);
+    }
+
+    #[test]
+    fn run_15_a_run_may_give_only_the_commands_that_its_request_records() {
+        let pressed = |text: &str, event: &str| {
+            let press = commonfabric_core_kernel::CommandCapture {
+                kernel_name: "bakery.test".into(),
+                subject: "Ada".into(),
+                surface: json!(["Bakery", "Order", "1f", "2e", 0]).to_string(),
+                event_id: event.into(),
+                value_digest: Digest::of(text.as_bytes()).to_bytes(),
+            };
+            let mut label = Label::default();
+            label.0.integrity = vec![IntegrityAtom::PromptSlotBound(press.into())];
+            (text.to_string(), label)
+        };
+        let mut field = fixture();
+        let Some(Value::Record(row)) = &mut field.value else {
+            panic!()
+        };
+        let prompt = json!([
+            ["Bread is out.", Label::default()],
+            pressed("Order rye", "first"),
+            pressed("Order oat", "second"),
+        ]);
+        row.insert(9, Value::Text(prompt.to_string()));
+        let mut request = request(&field, "Ada", "worker", true).expect("a request");
+        request.claims = 2;
+
+        let parts = Worker::parts(&request, "Ada", &Label::default());
+        let said: Vec<_> = parts
+            .iter()
+            .map(|part| (part.role, part.content.as_text().unwrap()))
+            .collect();
+        let place = r#"using the control "Order" of "Bakery"."#;
+        let expected = [
+            (PromptRole::Context, "An earlier run"),
+            (PromptRole::Context, RESULT_SCHEMA_HEADING),
+            (PromptRole::Context, "Bread is out."),
+            (PromptRole::Context, place),
+            (PromptRole::DirectCommand, "Order rye"),
+            (PromptRole::Context, place),
+            (PromptRole::DirectCommand, "Order oat"),
+        ];
+        assert_eq!(said.len(), expected.len(), "{said:?}");
+        for ((role, text), (expected, part)) in said.iter().zip(expected) {
+            assert!(*role == expected && text.contains(part), "{said:?}");
+        }
+
+        let captures: Vec<_> = parts
+            .iter()
+            .filter_map(|part| part.evidence.as_ref()?.capture())
+            .collect();
+        assert_eq!(captures.len(), 2);
+        assert_ne!(captures[0], captures[1]);
+
+        let other = Worker::parts(&request, "Ben", &Label::default());
+        assert!(other.iter().all(|part| part.evidence.is_none()));
+
+        // In a queue of another pattern the writer stated the parts.
+        request.task.as_mut().unwrap().quoted = true;
+        let quoted = Worker::parts(&request, "Ada", &Label::default());
+        assert!(quoted.iter().all(|part| part.evidence.is_none()));
+        request.task.as_mut().unwrap().quoted = false;
+
+        // A press is still a command where only some people can read the space,
+        // and each part then carries the label of its readers.
+        let ada = commonfabric_core_kernel::Atom::User("Ada".into());
+        let mut governed = Label::default();
+        governed.0.confidentiality = vec![vec![ada]];
+        let private = Worker::parts(&request, "Ada", &governed);
+        assert_eq!(private.len(), parts.len());
+        for (part, public) in private.iter().zip(&parts) {
+            assert_eq!(part.role, public.role);
+            assert_eq!(part.evidence.is_some(), public.evidence.is_some());
+            let label = part.label.as_ref().expect("a label");
+            assert!(
+                label
+                    .0
+                    .confidentiality
+                    .contains(&governed.0.confidentiality[0])
+            );
+        }
+
+        // A plain queue can still hold the words and label of an earlier press.
+        request.task = None;
+        (request.prompt, request.label) = pressed("Order rye", "first");
+        let plain = Worker::parts(&request, "Ada", &Label::default());
+        assert!(plain.iter().all(|part| part.evidence.is_none()));
+    }
+
+    /// A queue can store the text of a press without recording which press
+    /// started this request. Parsing such a row must keep it a plain request.
+    #[test]
+    fn a_stored_press_without_prompt_parts_gives_no_command() {
+        let mut field = fixture();
+        let Some(Value::Record(row)) = &mut field.value else {
+            panic!()
+        };
+        for id in [3, 6, 7, 9, 10, 14, 16] {
+            field.labels.remove(1 + row.range(..id).count());
+            row.remove(&id);
+        }
+        let capture = commonfabric_core_kernel::CommandCapture {
+            kernel_name: "bakery.test".into(),
+            subject: "Ada".into(),
+            surface: json!(["Bakery", "Order", "1f", "2e", 0]).to_string(),
+            event_id: "press".into(),
+            value_digest: Digest::of(b"do").to_bytes(),
+        };
+        field.labels[1 + row.range(..8).count()].integrity =
+            vec![IntegrityAtom::PromptSlotBound(capture.into())];
+        let plain = request(&field, "Ada", "worker", true).unwrap();
+        assert!(plain.task.is_none());
+        assert!(command(&plain.label, "Ada", &plain.prompt).is_some());
+        let parts = Worker::parts(&plain, "Ada", &Label::default());
+        assert_eq!(parts.len(), 1);
+        assert!(parts[0].evidence.is_none());
+    }
+
+    /// A different requester or a row with misplaced labels cannot supply
+    /// the evidence for a run.
+    #[test]
+    fn prompt_parts_require_the_issuer_and_their_own_labels() {
+        let mut field = fixture();
+        assert!(request(&field, "Ben", "worker", true).is_none());
+        let Some(Value::Record(row)) = &field.value else {
+            panic!()
+        };
+        let prompt = 1 + row.range(..8).count();
+        let parts = 1 + row.range(..9).count();
+        field.labels.swap(prompt, parts);
+        assert!(request(&field, "Ada", "worker", true).is_none());
+        field.labels.swap(prompt, parts);
+        assert!(request(&field, "Ada", "worker", true).is_some());
+        field.labels.pop();
+        assert!(request(&field, "Ada", "worker", true).is_none());
+        for (id, value) in [
+            (1, Value::Text("history".into())),
+            (4, Value::Text("until".into())),
+            (5, Value::Text("milestone".into())),
+            (9, Value::Number(0.)),
+        ] {
+            let mut field = fixture();
+            let Some(Value::Record(row)) = &mut field.value else {
+                panic!()
+            };
+            if row.insert(id, value).is_none() {
+                field
+                    .labels
+                    .insert(1 + row.range(..id).count(), Default::default());
+            }
+            assert!(request(&field, "Ada", "worker", true).is_none(), "{id}");
         }
     }
 
@@ -2171,7 +3132,7 @@ mod stock_tests {
         let (failed, seen) = tokio::sync::oneshot::channel();
         let mut failed = Some(failed);
         let (_listing, listed) = watch::channel(());
-        let revoked = notice_loop(listed, || {
+        let revoked = notice_loop(Some(listed), || {
             if let Some(tx) = failed.take() {
                 tx.send(()).unwrap();
             }

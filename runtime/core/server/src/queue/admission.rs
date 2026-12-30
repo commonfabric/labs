@@ -153,7 +153,7 @@ impl AdmissionState {
 }
 
 /// Resolves the wire invocation site to its canonical retry scope.
-pub(super) fn event_target(event: &EventMessage) -> Option<EventTarget> {
+pub(crate) fn event_target(event: &EventMessage) -> Option<EventTarget> {
     let owning_row = match &event.owning_row {
         Some(bytes) if bytes.len() == 32 => Some(bytes.as_slice().try_into().ok()?),
         Some(bytes) => {

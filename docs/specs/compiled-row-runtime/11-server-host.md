@@ -160,11 +160,11 @@ no second way to write.
   An event whose turn comes while another space that it reads is in use,
   changes during the read, or cannot be read at the moment, is answered
   `busy`. So is an event that finds the queue full (SERVER-23) or too many
-  waiting outside their turn (XSPACE-66). The session's later events in the
-  event's own space are then answered `busy` too, until the session sends the
-  event again, and for at most five seconds after its latest `busy`. Those that
-  it sent before the event keep their place. Merges and events on a branch do
-  not take turns in this order.
+  waiting outside their turn (XSPACE-66), or is over the bound of SERVER-24.
+  The session's later events in the event's own space are then answered `busy`
+  too, until the session sends the event again, and for at most five seconds
+  after its latest `busy`. Those that it sent before the event keep their
+  place. Merges and events on a branch do not take turns in this order.
 - **SERVER-22.** A turn takes every queued event up to the batch caps of
   SERVER-2 or the first large event behind small ones (STORE-94), admitting or
   deferring an `event` that carries a `sealed_burst` as an atomic two-event pair
@@ -354,10 +354,8 @@ CREATE INDEX dep_by_source ON dep_edges (source_space, edge_kind, consumer_space
   recently used spaces that have no subscription.
 - **SERVER-31.** Parking writes the space's `next_due`: the earliest of its
   due rules, its expiries that fire rules, and its space-owned lease
-  renewals (peer `RuleWatch` registrations for parked cross-space rules are
-  renewed by the host's peer directory timer without waking the space,
-  [XSPACE-64](12-across-spaces-and-servers.md)). The timer loads the due
-  times at start and wakes a space when its time comes. Parking
+  renewals. The timer loads the due times at start and wakes a space when
+  its time comes. Parking
   also writes the source and the lineage of each follow of the space, which
   an operator's command reads to wake the spaces that follow a publication
   ([FOLLOW-54](25-releases-and-following.md#learning-of-a-release)).
@@ -449,10 +447,8 @@ CREATE INDEX dep_by_source ON dep_edges (source_space, edge_kind, consumer_space
   starts no `agent` call. An edge to the Home that a wish reads is not
   recorded yet. A space that returns from another server has no edges for its
   rules until something in it changes.
-  When `source_space` is on another server, the directory maintains a
-  server-level `RuleWatch` registration without keeping the parked consumer
-  space open in memory
-  ([XSPACE-64](12-across-spaces-and-servers.md#chains-diamonds-parked-rules-and-membership-across-servers)).
+  The directory tracks rule dependencies on this server. It does not
+  register a rule or renew a watch on another server.
 - **SERVER-63.** Operator observability (SERVER-40, SERVER-41) records
   cross-space graph and cold-chain metrics with no row field values:
   per-export hot and parked consumer counts, `export_rev` change rate,

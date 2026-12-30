@@ -30,9 +30,12 @@ use crate::{
     source::{PatternCommand, SaveError},
 };
 
-use admission::{AdmissionState, event_target, send_outcome};
+pub(crate) use admission::event_target;
+use admission::{AdmissionState, send_outcome};
 pub use admission::{AdmittedRequest, BatchEnd, EventInput, EventPreparer};
-pub use worker::{BatchDelivery, CoreRead, FrameDelivery, SpaceCore, SpaceResources, ViewReply};
+pub use worker::{
+    BatchDelivery, CoreRead, FrameDelivery, Reopen, SpaceCore, SpaceResources, ViewReply,
+};
 
 /// Limits for the queue, network sessions, and each sequencing turn.
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -60,6 +63,13 @@ pub struct Limits {
     pub retry_after_ms: u32,
 }
 
+#[test]
+fn a_session_has_room_for_256_subscriptions() {
+    let limits = Limits::default();
+    limits.validate().unwrap();
+    assert_eq!(limits.max_subscriptions_per_session, 256);
+}
+
 impl Limits {
     pub(crate) fn batch_bytes(&self) -> usize {
         self.max_batch_bytes.min(self.max_sequencer_bytes)
@@ -76,7 +86,7 @@ impl Default for Limits {
             max_queued_requests: 1_024,
             max_queue_bytes: 4 * MAX_FRAME_BYTES,
             max_sessions: 64,
-            max_subscriptions_per_session: 64,
+            max_subscriptions_per_session: 256,
             max_outbound_messages: 256,
             max_outbound_bytes: 2 * MAX_FRAME_BYTES,
             events_per_principal_instance_per_second: 100,

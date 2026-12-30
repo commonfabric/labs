@@ -7,6 +7,8 @@ mod agent;
 #[cfg(not(target_arch = "wasm32"))]
 mod bundle;
 #[cfg(not(target_arch = "wasm32"))]
+mod completion;
+#[cfg(not(target_arch = "wasm32"))]
 #[allow(unsafe_code)]
 #[path = "../../compiler/src/confinement.rs"]
 mod confinement;
@@ -193,6 +195,10 @@ async fn run(cli: Cli) -> Result<Value> {
             }
             return Ok(json!({"status":"identity","did":keys::restore(path, io::stdin())?}));
         }
+        Completion { shell } => {
+            io::stdout().write_all(&completion::script(*shell))?;
+            return Ok(Value::Null);
+        }
         RecoveryPhrase => return keys::recovery_phrase(cli.key.as_deref()),
         Verify(command) => return verify::run(command, io::stdin().lock()),
         Index(args) => return index::run(&cli, args).await,
@@ -273,6 +279,7 @@ async fn run(cli: Cli) -> Result<Value> {
         Test { .. }
         | Keygen { .. }
         | Identity { action: None }
+        | Completion { .. }
         | RecoveryPhrase
         | Journal { .. }
         | Index(_)
@@ -292,7 +299,7 @@ async fn run(cli: Cli) -> Result<Value> {
         }
         Identity {
             action: Some(args::Identity::Retire { confirm }),
-        } => retire::run(&mut client, confirm).await,
+        } => retire::run(&mut client, confirm, &mut review).await,
         Agent(action) => agent::run(&mut client, &cli, action, &mut review).await,
         Home(args::Home::Setup { entry, lock }) => {
             install::home(&mut client, entry.as_deref(), lock.as_deref(), true).await

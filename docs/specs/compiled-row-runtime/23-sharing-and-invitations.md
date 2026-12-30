@@ -70,10 +70,8 @@ do it either, because no stored plan writes the member relation
 
 - **SHARE-4.** An _addressed_ invitation names its addressee and is
   redeemed by that principal only. An _open_ invitation names none and is
-  redeemed by any authenticated principal that presents its secret. The
-  open form is proposed, behind the setting `invitation_by_secret`, and is
-  a row of [Rulings needed](#rulings-needed). With the setting off, an
-  `invite` with no addressee is refused.
+  redeemed by any authenticated principal that presents its secret while
+  the invitation is valid and has a use left.
 - **SHARE-5.** The verb `invite` of the space instance issues an
   invitation. It is admitted from an owner, as a reviewed action
   ([SPACE-18](21-spaces-and-membership.md#the-space-instance)): its
@@ -252,8 +250,8 @@ once, and every page that reads it reads it the same way.
 - **SHARE-9.** `redeem` takes an invitation's identifier and, for an open
   invitation, its secret. In one transaction it checks that the
   invitation holds at the event's time, that the acting principal is the
-  addressee or that the digest matches, and that the session has no
-  `acts-for` link. It then sets the acting principal's member entry to the
+  addressee or that the digest matches, and that the session admits
+  the verb. It then sets the acting principal's member entry to the
   greater of its present role and the invitation's role, records the
   _redemption_ (the invitation, the principal, and the position), counts
   one use, and records the membership change
@@ -318,7 +316,7 @@ mail.
   ([SPACE-10](21-spaces-and-membership.md#members-and-roles)). An event from
   a principal whose role is `sender` is admitted only to a verb whose
   declared requirements ([PLAN-51](03-compiler-and-plan.md)) name the
-  `sender` role. A verb that declares no role requires `writer`, and
+  `sender` role. A verb that declares no role admits a `reader`, and
   SHARE-22 is how a pattern declares one.
 - **SHARE-15.** A principal whose role is `sender` is sent its own
   outcomes ([CALL-15](20-invocation-and-outcomes.md#what-the-sender-is-shown)),
@@ -326,10 +324,6 @@ mail.
   verbs it may call ([READ-6](19-interface-and-reads.md#describing)), and
   rows whose label names it. A subscription or a read of anything else
   gets the refusal of a row it may not read.
-- **SHARE-16.** A write by a principal whose role is `sender` is refused
-  at commit when its label is one that no owner of the space may read. A
-  sender cannot leave in a space a row that its owners cannot see or
-  remove.
 - **SHARE-17.** Events from principals whose role is `sender` have a
   share of a space's queue and a rate per principal that the deployment's
   configuration sets apart from the members' ([SERVER-24](11-server-host.md)).
@@ -361,14 +355,14 @@ mail.
   ([LANG-30](02-pattern-language.md)). The server
   reads a handler's requirement from the interface and evaluates nothing of
   the pattern to decide admission, and no name among a pattern's exports
-  changes who may call a verb. A person who can read a page can send the verb
-  from the page if the page binds the handler application that the pattern
-  exports. That person can also press a control whose handler can only call
-  verbs of other instances and change session state, unless the handler requires
-  the owner. Each called instance checks the role of the person in its own space
-  (XSPACE-67). Any other handler that is bound in a page and not exported needs
-  a `writer` when its event reaches the server, whatever its event type
-  declares. A `sender` still sees no page.
+  changes who may call a verb. A page admits a reader to a bound
+  handler unless it requires the owner. A branch requires the owner.
+  Without a declaration, each shared write and instance creation requires
+  a writer. A personal write requires a reader and the person's own row.
+  Tab state needs no write role. An assignment counts even if the value
+  stays the same. Each called instance checks its own writes (XSPACE-67).
+  A person below writer may store up to 1 MiB of personal rows per instance.
+  A `sender` still sees no page.
 
   ```text
   const leaveNote = handler<
@@ -403,7 +397,7 @@ from, and what the engine does not hold for it.
 | --- | --- | --- |
 | Invite a person by a link | An open invitation (SHARE-4) and its join link (SHARE-26) | The link, and the page that previews and asks to join |
 | Add a person whose principal is known | `grant`, or an addressed invitation the person accepts | The picker that finds the principal |
-| Offer a person something in a space of mine | An addressed invitation or a grant, and an event to an `offer` verb of the person's home pattern, which admits senders. With `sender_role` off, an offer reaches only a person who shares a space with the offerer, and otherwise the product gives the offerer a link | The offer's rows, and the rule in the home pattern that lists them |
+| Offer a person something in a space of mine | An addressed invitation or a grant, and an event to an `offer` verb of the person's home pattern, which admits senders | The offer's rows, and the rule in the home pattern that lists them |
 | A person's list of spaces | Rows in the home space, written after `create` and after `redeem` | The rows and their view |
 | A roster shown in a room | `members()` for who has a role ([LANG-129](02-pattern-language.md)), joined with rows of the room's pattern for what the room keeps about each member | Those rows |
 | A room in a space of its own, made from a pattern's view | The space control and the run of SHARE-24 | The row that holds the reference to the room's root, and the room's roster |
@@ -515,9 +509,9 @@ from, and what the engine does not hold for it.
 | A preview or a failed redemption tells a stranger that a space exists, or why an invitation does not hold | SHARE-8, SHARE-11 | T-SHARE-4 | E-072 |
 | A secret appears in a route, a log, or an address | SHARE-6 | T-SHARE-5 | E-072, E-023 |
 | An invitation outlives its issuer's ownership | SHARE-7 | T-SHARE-6 | E-073 |
-| An agent issues an invitation, or redeems one for the person it acts for | SHARE-5, SHARE-9 | T-SHARE-7 | E-064 |
+| An agent issues an invitation or redeems one outside its scope | SHARE-5, SHARE-9 | T-SHARE-7 | E-064 |
 | A space that accepts messages from strangers lets every stranger read and change the others' messages | SHARE-14, SHARE-15 | T-SHARE-9 | E-075 |
-| A stranger writes a row the space's owner cannot read or remove, or fills the queue or storage | SHARE-16, SHARE-17, SHARE-25 | T-SHARE-10 | E-075 |
+| A stranger fills the queue or storage | SHARE-17, SHARE-25 | T-SHARE-10 | E-075 |
 | The steps after a redemption run in one client, and a second device or a restart leaves a member with no entry in their list of spaces | SHARE-18, SHARE-19 | T-SHARE-11 | E-074, E-076 |
 | The server holds a product's state outside any space, with no owner and no label | SHARE-2 | T-SHARE-12 | E-078 |
 
@@ -527,8 +521,7 @@ from, and what the engine does not hold for it.
   invitation, and the `invitations` view lists both without a digest. An
   `invite` with the `owner` role, with a lifetime over the configured
   bound, without evidence, with evidence that showed another role, and
-  from a writer is each refused. With `invitation_by_secret` off, an open
-  `invite` is refused and an addressed one commits.
+  from a writer is each refused.
 - **T-SHARE-2. Redemption is one transaction.** A principal with no role
   redeems: the member entry, the redemption, the use, and the membership
   change are at one position. The server is stopped at each durable step
@@ -567,8 +560,9 @@ from, and what the engine does not hold for it.
   does not hold at any later time, and a second owner's invitation is not
   affected.
 - **T-SHARE-7. A session that acts for another.** A session with an
-  `acts-for` link is refused `invite`, and its `redeem` of an invitation
-  addressed to its issuer gets the uniform refusal.
+  `acts-for` link is refused `invite`. It can redeem an invitation addressed
+  to its issuer, leave and withdraw within scope. Outside the scope of
+  the delegation it gets the uniform refusal.
 - **T-SHARE-8. Recovery and restore.** After a redemption, a recovery to
   an earlier position and a restore of an earlier backup each leave the
   redemption, the use count, and the member entry as they were, and the
@@ -579,15 +573,14 @@ from, and what the engine does not hold for it.
   the refusal of an unreadable row. In two worlds that differ only in the
   other stranger's offer, each stranger receives equal bytes for every
   message kind. An event from a sender to a verb that declares no role is
-  refused. With `sender_role` off, a `grant` of `sender` is refused. A verb
+  refused. A verb
   whose handler's event type is wrapped in `AdmitsSender` admits a sender,
   under a local alias of the type as well, and `describe` states the
   requirement. A pattern-local type with the same spelling admits no sender.
   The wrapper on a field of the event type does not compile. An exported
   constant that maps the names of verbs to roles changes nothing about who
   is admitted.
-- **T-SHARE-10. What a sender cannot do.** A sender's write with a label
-  that no owner may read is refused at commit. Senders fill their share
+- **T-SHARE-10. What a sender cannot do.** Senders fill their share
   of the queue: the next sender's event gets `busy`, and a member's event
   sent at that moment commits within the member's ordinary bound.
   For rows and bytes separately, one sender reaches its own limit and
@@ -672,11 +665,8 @@ no invitation and no capability that admits a write without a read.
 | Item | Proposed here | Alternatives |
 | --- | --- | --- |
 | An addressed invitation | SHARE-3, SHARE-9: a grant of membership to a named principal, used once, consumed in the redeeming transaction | The owner's `grant` plus the invitee's acceptance as two consents |
-| An open invitation | SHARE-4: a secret binds the first principals that present it. Off unless `invitation_by_secret` is set | None: every invitation names a principal |
 | What a preview shows | SHARE-11: the issuer's note and optional name claims, the role, the expiry, the issuer, and the root lineage | The note only |
 | Redemption as the invitee's consent | SHARE-9 takes the event as the invitee's act and needs no gesture | A reviewed action |
-| Sending without reading | SHARE-14 to SHARE-16: the `sender` role. Off unless `sender_role` is set | The sender writes to its own space and a trusted service stages a reference in the receiver's |
-| The label a sender's row may carry | SHARE-16: one an owner may read | A maximum label declared by the receiving relation |
 | A grant to `everyone` | SPACE-18 makes it a reviewed action that showed that every principal will read the space | Not allowed |
 
 ## Open questions

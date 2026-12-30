@@ -2,7 +2,7 @@
  * ML-DSA-65 principals: the keys a seed derives, the identifier that names a
  * key, and the signatures made and checked with that key.
  * `docs/specs/hybrid-identity.md` specifies all three.
- * RULING-PENDING(IDENT-1) RULING-PENDING(IDENT-2) RULING-PENDING(IDENT-23)
+ * RULING-PENDING(IDENT-2)
  */
 
 import { hkdf } from "@noble/hashes/hkdf.js";
@@ -104,6 +104,18 @@ export function didFromPublicKey(publicKey: Uint8Array): DIDPeer {
   return didFromDigest(
     sha256(utf8.encode(didPeer2(publicKey).slice(peer2.length))),
   );
+}
+
+/**
+ * Computes the identifier of the signing key that `seed` expands to. The
+ * signing key is overwritten before this returns, and `seed` is unchanged.
+ */
+export function didFromSeed(seed: Uint8Array): DIDPeer {
+  const xi = deriveXi(seed);
+  const { secretKey, publicKey } = ml_dsa65.keygen(xi);
+  xi.fill(0);
+  secretKey.fill(0);
+  return didFromPublicKey(publicKey);
 }
 
 /**

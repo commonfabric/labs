@@ -107,6 +107,7 @@ fn fits_field(text: &TimedLabel, declared: &TimedLabel, labels: &mut LabelDictio
 #[derive(Default, Clone, Copy)]
 pub(crate) struct Target {
     text_value: bool,
+    author: bool,
     pub native: bool,
     pub local: bool,
     pub style: bool,
@@ -204,6 +205,11 @@ impl Target {
             }
             .refused();
         }
+        if allowed && self.author {
+            let evidence = labels.resolve(&value.label).map_err(|_| Refusal::Refused)?;
+            let name = author(evidence.integrity(), evaluator.session.principal_key());
+            value = Datum::new(Value::Text(name.as_str().into()), value.label);
+        }
         Ok(allowed.then_some(value))
     }
 }
@@ -223,7 +229,7 @@ pub(crate) fn text_payloads(tag: &Text) -> Option<&'static [&'static [u8]]> {
 
 /// Whether a hole only names an instance to show. The value of a hole that is
 /// also written to the document has to pass the check of that place.
-fn names_instance(def: &TemplateDef, id: HoleId) -> bool {
+pub(super) fn names_instance(def: &TemplateDef, id: HoleId) -> bool {
     matches!(&def.holes[&id].sink, SinkClass::ComponentProperty { property } if property.index_key() == b"member")
         && crate::client::projected::member_holes(def).any(|hole| hole == id)
         && !hole_targets(&def.root).contains_key(&id)
@@ -270,6 +276,7 @@ fn target_holes(node: &TemplateNode, targets: &mut PlanTable<HoleId, Target>) {
                 let tag = tag.index_key();
                 let ordinary = commonfabric_core_verify::safe_property(name);
                 let name = name.index_key();
+                let author = tag == b"cf-author" && name == b"value";
                 let style = name.eq_ignore_ascii_case(b"style");
                 let text_value = matches!(node, TemplateNode::Component { .. })
                     && matches!(tag, b"cf-input" | b"cf-textarea" | b"cf-code-editor")
@@ -284,6 +291,7 @@ fn target_holes(node: &TemplateNode, targets: &mut PlanTable<HoleId, Target>) {
                     commonfabric_core_verify::viewer_property(text(tag), text(name))
                 };
                 if let Some(target) = targets.get_mut(&hole) {
+                    debug_assert_eq!(target.author, author);
                     target.text_value &= text_value;
                     target.native |= native;
                     target.local &= local;
@@ -292,6 +300,7 @@ fn target_holes(node: &TemplateNode, targets: &mut PlanTable<HoleId, Target>) {
                     targets.insert(
                         hole,
                         Target {
+                            author,
                             text_value,
                             native,
                             local,
@@ -312,6 +321,24 @@ fn target_holes(node: &TemplateNode, targets: &mut PlanTable<HoleId, Target>) {
 mod tests {
     use super::*;
     use commonfabric_core_kernel::{Atom, IntegrityAtom, Label};
+
+    #[test]
+    fn authorship_distinguishes_a_person_and_their_agent() {
+        let direct = IntegrityAtom::AuthoredBy {
+            sender: "Ada".into(),
+            message_id: None,
+        };
+        let agent = IntegrityAtom::AuthoredFor {
+            principal: "Ada".into(),
+            delegate: "Ben".into(),
+        };
+        assert_eq!(author(&[], b"Ada"), "Unknown author");
+        assert_eq!(author(std::slice::from_ref(&direct), b"Ada"), "You");
+        assert_eq!(author(std::slice::from_ref(&direct), b"Ben"), "Ada");
+        assert_eq!(author(std::slice::from_ref(&agent), b"Ada"), "Your agent");
+        assert_eq!(author(std::slice::from_ref(&agent), b"Ben"), "Ada's agent");
+        assert_eq!(author(&[direct, agent], b"Ada"), "Multiple authors");
+    }
 
     #[test]
     fn a_text_fits_its_field_with_an_author_but_not_with_another_reader() {

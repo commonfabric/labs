@@ -21,6 +21,7 @@ import {
   FrameWriter,
   readEnvelope,
 } from "../protocol/binary.ts";
+import { inviteReview, spaceVerbs } from "../protocol/space.ts";
 import { statementTag } from "../protocol/codec.ts";
 import {
   editorOccurrence,
@@ -123,6 +124,9 @@ export function sessionAnchor(
 }
 
 export interface Session {
+  /** Whether the welcome offers explicit membership acts. */
+  signedActs?: boolean;
+
   sessionSlot: number;
   sessionAnchor: Bytes;
   welcome?: {
@@ -251,8 +255,8 @@ function target(t: Target, exported = false) {
     w.bytes(fixed(t.instance));
     w.u32(t.handler);
     if (exported) {
-      check(!t.owningRow);
-      w.u8(2);
+      w.u8(t.owningRow ? 3 : 2);
+      if (t.owningRow) w.bytes(fixed(t.owningRow));
     } else option(w, t.owningRow, 32);
   });
 }
@@ -384,6 +388,30 @@ export interface ReplayBurst extends Burst {
   target: Target;
   coalescedArgument: Bytes;
 }
+
+/** Canonical terms drawn by a trusted control, including the destination. */
+export interface Act {
+  space: Bytes;
+  verb: number;
+  terms: Bytes;
+}
+
+function writeAct(w: FrameWriter, act: Act) {
+  w.bytes(fixed(act.space));
+  w.u32(act.verb);
+  w.blob(act.terms);
+}
+
+function readAct(r: FrameReader): Act {
+  return { space: r.bytes(32), verb: r.u32(), terms: r.blob() };
+}
+
+function readActs(r: FrameReader): Act[] {
+  const count = r.u32();
+  check(count > 0 && count <= 65536);
+  return Array.from({ length: count }, () => readAct(r));
+}
+
 export interface Review {
   kind: "review";
   templateHash: Bytes;
@@ -396,6 +424,7 @@ export interface Review {
   snapshotDigest: Bytes;
   disclosesDigest: Bytes;
   inputsDigest: Bytes;
+  acts: Act[];
 }
 interface Common {
   requestId: number;
@@ -421,7 +450,8 @@ export interface Event extends Stamp {
     | Review
     | { kind: "ordinary" }
     | { kind: "export" }
-    | { kind: "space"; surface: number }
+    | { kind: "spaceConfirmation"; surface: number }
+    | { kind: "space"; surface: number; untilMs: bigint; act: Act }
     | { kind: "guest"; taint: Bytes };
   /** What the core states with the event. The signature covers it. */
   statement?: Bytes;
@@ -537,6 +567,11 @@ function review(a: Review, signing: boolean) {
     w.bytes(fixed(a.snapshotDigest));
     w.bytes(fixed(a.disclosesDigest));
     w.bytes(fixed(a.inputsDigest));
+    if (a.acts.length) {
+      check(a.acts.length <= 65536);
+      w.u32(a.acts.length);
+      for (const act of a.acts) writeAct(w, act);
+    }
   });
 }
 function bundle(s: Save) {
@@ -590,16 +625,17 @@ function unsigned(i: Interaction) {
   const a = i.authority;
   switch (a.kind) {
     case "export":
-      check(!i.target.owningRow && !i.afterBurstId && !i.sealedBurst);
+      check(!i.afterBurstId && !i.sealedBurst);
       w.u8(4);
       break;
     case "ordinary":
       w.u8(0);
       break;
     case "review":
-      w.u8(1);
+      w.u8(a.acts.length ? 5 : 1);
       w.bytes(review(a, false));
       break;
+    case "spaceConfirmation":
     case "space":
       check(
         [1, 2, 3].includes(a.surface) && i.branch === undefined &&
@@ -607,8 +643,12 @@ function unsigned(i: Interaction) {
           !i.dependencies.length && !i.sessionScopeValues.length &&
           !i.statement,
       );
-      w.u8(2);
+      w.u8(a.kind === "space" ? 6 : 2);
       w.u8(a.surface);
+      if (a.kind === "space") {
+        w.u64(a.untilMs);
+        writeAct(w, a.act);
+      }
       break;
     case "guest":
       w.u8(3);
@@ -639,10 +679,12 @@ function withSignature(
 }
 
 function readAuthority(r: FrameReader): Event["authority"] {
-  switch (r.u8()) {
+  const tag = r.u8();
+  switch (tag) {
     case 0:
       return { kind: "ordinary" };
     case 1:
+    case 5:
       return {
         kind: "review",
         templateHash: r.bytes(32),
@@ -655,9 +697,17 @@ function readAuthority(r: FrameReader): Event["authority"] {
         snapshotDigest: r.bytes(32),
         disclosesDigest: r.bytes(32),
         inputsDigest: r.bytes(32),
+        acts: tag === 5 ? readActs(r) : [],
       };
     case 2:
-      return { kind: "space", surface: r.u8() };
+      return { kind: "spaceConfirmation", surface: r.u8() };
+    case 6:
+      return {
+        kind: "space",
+        surface: r.u8(),
+        untilMs: r.u64(),
+        act: readAct(r),
+      };
     case 3:
       return { kind: "guest", taint: r.blob() };
     case 4:
@@ -789,13 +839,23 @@ export function signingPayload(
     );
   }
   const a = i.authority;
-  if (a.kind === "space") {
+  if (a.kind === "spaceConfirmation") {
     return cat(
       start("cf-space-gesture-v2"),
       payload((w) => w.u32(i.target.handler)),
       hash(i.arguments),
       stamp,
       Uint8Array.of(a.surface),
+    );
+  }
+  if (a.kind === "space") {
+    return cat(
+      start("cf-space-gesture-v3"),
+      payload((w) => writeAct(w, a.act)),
+      hash(i.arguments),
+      stamp,
+      Uint8Array.of(a.surface),
+      payload((w) => w.u64(a.untilMs)),
     );
   }
   const body = cat(
@@ -866,8 +926,18 @@ export function verify(
   if (i.kind === "event") {
     const reserved = same(space.instance, i.target.instance);
     if (
+      i.authority.kind === "spaceConfirmation" &&
+      (!reserved || !same(space.planHash, i.planHash) ||
+        i.target.handler !== spaceVerbs.recover)
+    ) return false;
+    if (
       i.authority.kind === "space" &&
-      (!reserved || !same(space.planHash, i.planHash))
+      (!reserved || !same(space.planHash, i.planHash) ||
+        i.spaceId.length !== PUBLIC_KEY_LENGTH ||
+        i.authority.act.space.length !== 32 ||
+        didFromPublicKey(i.spaceId) !== didFromDigest(i.authority.act.space) ||
+        i.authority.act.verb !== i.target.handler ||
+        i.authority.untilMs !== i.createdAtMs + 86_400_000n)
     ) return false;
     if (reserved && i.sealedBurst) return false;
   }
@@ -884,6 +954,8 @@ export type Failure =
   & (
     | { reason: "expired-burst"; burstId: Bytes }
     | { reason: "stale-render" }
+    /** A reason that this client does not know, without data of its own. */
+    | { reason: "unknown" }
     | {
       reason: "budget";
       bound: "batch-pair";
@@ -904,7 +976,7 @@ export function encodeFailure(f: Failure) {
   } else if (f.reason === "expired-burst") {
     w.u8(1);
     w.bytes(fixed(f.burstId, 16));
-  } else w.u8(2);
+  } else w.u8(f.reason === "unknown" ? 255 : 2);
   return w.finishMessage([], f.session);
 }
 export function decodeFailure(bytes: Bytes): Failure {
@@ -914,12 +986,12 @@ export function decodeFailure(bytes: Bytes): Failure {
   const f = { seq: r.u64(), requestId: r.u32(), clientEventId: r.blob() };
   check(f.seq > 0n);
   const tag = r.u8();
-  check(tag >= 1 && tag <= 3 && f.clientEventId.length >= 16);
+  check(tag >= 1 && f.clientEventId.length >= 16);
   const result: Failure = tag === 3
     ? { ...f, reason: "budget", bound: "batch-pair", value: r.u64() }
     : tag === 1
     ? { ...f, reason: "expired-burst", burstId: r.bytes(16) }
-    : { ...f, reason: "stale-render" };
+    : { ...f, reason: tag === 2 ? "stale-render" : "unknown" };
   return { ...result, ...r.endMessage((tag) => check(tag !== 6)) };
 }
 
@@ -950,6 +1022,7 @@ export function checkDelivery(
 }
 
 const compactEvidence = "d52-compact";
+const signedActs = "signed-acts";
 
 /** Every feature a session of this client can list as understood (CONN-7). */
 export const understoodFeatures = [
@@ -957,23 +1030,34 @@ export const understoodFeatures = [
   "presence",
   "release-session",
   "mount-reuse",
+  "parts",
   "failed-parts",
   "list-reason",
+  "tab-list-changes",
   "first-view",
   editorOccurrence,
   "first-drawing",
+  "held-plans",
   "d52",
   compactEvidence,
+  signedActs,
 ] as const;
 
 /** A feature a session of this client can list as understood. */
 export type Feature = typeof understoodFeatures[number];
+
+/**
+ * A live page can subscribe to the instances it shows. A renderer of a
+ * single delivery needs their drawings in that delivery, even with a core.
+ */
+export const pageFeatures = ["base", "presence", "parts"] as const;
 
 /** Features that change what the server sends and that a browser core reads. */
 const coreFeatures: readonly Feature[] = [
   "mount-reuse",
   "failed-parts",
   "list-reason",
+  "tab-list-changes",
 ];
 
 /**
@@ -989,7 +1073,13 @@ export function interactionFeatures(
   const features = core ? [...understands, ...coreFeatures] : understands;
   return {
     understands: [
-      ...new Set([...features, editorOccurrence, "d52", compactEvidence]),
+      ...new Set([
+        ...features,
+        editorOccurrence,
+        "d52",
+        compactEvidence,
+        signedActs,
+      ]),
     ],
     requires: [...new Set([...requires, compactEvidence])],
   };
@@ -1010,6 +1100,7 @@ export function checkedWelcome(
     binding.welcome !== undefined && binding.sessionSlot === slot &&
       same(anchor, binding.sessionAnchor),
   );
+  binding.signedActs = offers.includes(signedActs);
   return binding;
 }
 
@@ -1230,11 +1321,12 @@ export function templateEvidence(
     snapshotDigest: snapshotDigest(render.bindings),
     disclosesDigest: disclosesDigest(render.bindings),
     inputsDigest: disclosesDigest(inputs),
+    acts: [],
   };
   return payload((w) => {
     w.u8(2);
     w.u64(BigInt(e.gesture_time));
-    w.u8(1);
+    w.u8(evidence.acts.length ? 5 : 1);
     w.bytes(review(evidence, false));
   });
 }
@@ -1255,8 +1347,20 @@ export function signInvocation<K extends SessionKey>(
     didFromPublicKey(spaceId) !==
       didFromDigest(Uint8Array.fromHex(request.space))
   ) throw new Error("Invalid signed event target");
+  const surface = reviewedSpace === "terminal" ? 2 : 1;
   let authority: Event["authority"] = reviewedSpace
-    ? { kind: "space", surface: reviewedSpace === "terminal" ? 2 : 1 }
+    ? binding.signedActs === false ? { kind: "spaceConfirmation", surface } : {
+      kind: "space",
+      surface,
+      untilMs: BigInt(request.createdAtMs) + 86_400_000n,
+      act: {
+        space: Uint8Array.fromHex(request.space),
+        verb: request.handler,
+        terms: request.handler === spaceVerbs.invite
+          ? inviteReview(request.arguments)
+          : request.arguments.slice(),
+      },
+    }
     : exported
     ? { kind: "export" }
     : { kind: "ordinary" };
@@ -1266,7 +1370,10 @@ export function signInvocation<K extends SessionKey>(
     check(r.u8() === 2);
     createdAtMs = r.u64();
     authority = readAuthority(r);
-    check(authority.kind === "review");
+    check(
+      authority.kind === "review" &&
+        (!authority.acts.length || binding.signedActs !== false),
+    );
     r.end();
   }
   return signMessage(

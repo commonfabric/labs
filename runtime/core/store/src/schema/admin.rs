@@ -211,7 +211,7 @@ pub fn space_review_signing_bytes(review: &Review) -> Vec<u8> {
 
 /// Evidence supplied by the client, including the exact signed fields.
 #[derive(Clone, Debug)]
-pub struct ReviewEvidence {
+pub struct SignedReview {
     pub review: Review,
     /// The session key's public key. A verifier checks it against the
     /// session's signing key before it verifies the signature with it. The
@@ -284,6 +284,13 @@ pub enum SpaceVerb<'a> {
     Revoke(Subject),
     Leave,
     Delete([u8; 32]),
+
+    /// Keeps an explicit condition in the signed arguments, even when false.
+    DeleteWithGuard {
+        space: [u8; 32],
+        only_if_unshared: bool,
+    },
+
     Invite(Invite<'a>),
     Withdraw(InvitationId),
     Redeem(InvitationId, Option<&'a [u8]>),
@@ -302,7 +309,7 @@ impl SpaceVerb<'_> {
             Self::Grant(..) => SpaceVerbId::Grant,
             Self::Revoke(_) => SpaceVerbId::Revoke,
             Self::Leave => SpaceVerbId::Leave,
-            Self::Delete(_) => SpaceVerbId::Delete,
+            Self::Delete(_) | Self::DeleteWithGuard { .. } => SpaceVerbId::Delete,
             Self::Invite(_) => SpaceVerbId::Invite,
             Self::Withdraw(_) => SpaceVerbId::Withdraw,
             Self::Redeem(..) => SpaceVerbId::Redeem,
@@ -324,10 +331,10 @@ impl SpaceVerb<'_> {
                 return bytes;
             }
             Self::Leave => return 0u32.to_le_bytes().to_vec(),
-            Self::Delete(id) => id.as_slice().into(),
+            Self::Delete(id) | Self::DeleteWithGuard { space: id, .. } => id.as_slice().into(),
             Self::Grant(subject, _) | Self::Revoke(subject) => subject.key(),
         };
-        let fields = if matches!(self, Self::Grant(..)) {
+        let fields = if matches!(self, Self::Grant(..) | Self::DeleteWithGuard { .. }) {
             2u32
         } else {
             1
@@ -341,6 +348,12 @@ impl SpaceVerb<'_> {
             bytes.extend(2u32.to_le_bytes());
             bytes.push(7); // ABI enum.
             bytes.extend((role as u32).to_le_bytes());
+        } else if let Self::DeleteWithGuard {
+            only_if_unshared, ..
+        } = self
+        {
+            bytes.extend(2u32.to_le_bytes());
+            bytes.extend([1, u8::from(only_if_unshared)]); // ABI boolean.
         }
         bytes
     }
@@ -416,7 +429,7 @@ impl SpaceVerbId {
     pub fn reviewed(self) -> bool {
         matches!(
             self,
-            Self::Grant | Self::Revoke | Self::Delete | Self::Invite | Self::Recover
+            Self::Grant | Self::Revoke | Self::Delete | Self::Invite
         )
     }
 }

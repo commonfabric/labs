@@ -16,9 +16,7 @@ use commonfabric_core_ir::{
         QueryArgument, QueryId, RelationId, RelationSource, RuleBudget, RuleId, RuleTrigger,
     },
 };
-use commonfabric_core_kernel::{
-    Atom, IntegrityAtom, Label, LabelDictionary, Principal, can_access,
-};
+use commonfabric_core_kernel::{Atom, Clearance, FactoredLabel, IntegrityAtom, LabelDictionary};
 use commonfabric_core_store::{
     LabelClassId,
     binding::{Error, Result, Row, RowLabels},
@@ -33,9 +31,10 @@ use commonfabric_core_store::{
 };
 
 use super::{
-    Failure, OutboxCheck, OutboxRequest, OutboxResponse, RequestId, SinkId, State, current_labels,
-    idempotency_key, source_label,
+    Failure, OutboxCheck, OutboxRequest, OutboxResponse, RequestId, Senders, SinkId, State,
+    current_labels, idempotency_key,
 };
+use crate::roles::Payer;
 use crate::{
     Datum, VerifiedPlan,
     demand::Consumer,
@@ -78,9 +77,9 @@ pub struct DerivedRequestKey {
 
 impl DerivedRequestKey {
     /// Names the response that the same request stored under another sink.
-    pub fn with_sink(self, sink: SinkId, payload: &[u8]) -> Self {
+    pub fn with_sink(self, sink: SinkId, key: &[u8], payload: &[u8]) -> Self {
         Self {
-            digest: request_digest(sink, &[], payload),
+            digest: request_digest(sink, key, payload),
             ..self
         }
     }
@@ -117,7 +116,7 @@ pub enum DerivedState {
     },
     Ready {
         payload_bytes: Vec<u8>,
-        response_label: Label,
+        response_label: FactoredLabel,
         received_at_ms: i64,
     },
     Failed {
@@ -126,13 +125,15 @@ pub enum DerivedState {
     },
 }
 
-/// Whom the host charges for a request. The role that a request needs is the one
-/// of the rule's principal, independently of the payer.
-#[derive(Clone, Copy, Debug)]
-pub enum PayerConfig {
-    Installer(PrincipalId),
-    Viewer,
-    SpaceBudget([u8; 32]),
+/// Who asks for a request.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Asking {
+    /// The person whose access decides what the request can carry.
+    pub person: PrincipalId,
+
+    /// For whom the request counts. This is another person if an event of theirs
+    /// started the rule that asks.
+    pub payer: Payer,
 }
 
 #[derive(Clone, Debug)]
@@ -140,7 +141,6 @@ pub struct Binding {
     pub sink_id: SinkId,
     pub parameters: Vec<u8>,
     pub allow_demand: bool,
-    pub payer: PayerConfig,
     pub expires_at_ms: i64,
     pub debounce_ms: u64,
     pub max_requests: u32,
@@ -266,7 +266,7 @@ impl Site {
 }
 
 struct Input {
-    viewer: PrincipalId,
+    asking: Asking,
     class: LabelClassId,
     payload: Vec<u8>,
     digest: [u8; 32],
@@ -294,14 +294,18 @@ pub struct DerivedRequests {
     binding: Binding,
     inputs: BTreeMap<Demand, Input>,
     previous: BTreeSet<DerivedRequestKey>,
-    usage: BTreeMap<LabelClassId, Usage>,
+    usage: BTreeMap<Payer, Usage>,
     errors: BTreeMap<DerivedRequestKey, (DerivedFailure, i64)>,
 }
 
 // A browser presents both user facts for its subject. Other conditions,
 // such as expiry, can restrict access without naming another reader.
-fn sole_reader(label: &Label) -> Option<&str> {
-    let mut audiences = label.confidentiality.iter().filter_map(|clause| {
+// A release rule can let others in, whoever the clauses name.
+fn sole_reader(label: &FactoredLabel) -> Option<&str> {
+    if !label.exchange_units().is_empty() {
+        return None;
+    }
+    let mut audiences = label.confidentiality().iter().filter_map(|clause| {
         let users: BTreeSet<_> = clause
             .iter()
             .filter_map(|atom| match atom {
@@ -326,20 +330,24 @@ fn sole_reader(label: &Label) -> Option<&str> {
 fn private_audience_counts_only_users_common_to_every_roster() {
     let alice = Atom::User("Alice".into());
     let bob = Atom::User("Bob".into());
-    let mut label = Label::default();
-    assert_eq!(sole_reader(&label), None);
+    let mut label = commonfabric_core_kernel::Label::default();
+    let sole = |label: &commonfabric_core_kernel::Label| {
+        let label = FactoredLabel::try_from(label.clone()).unwrap();
+        sole_reader(&label).map(str::to_owned)
+    };
+    assert_eq!(sole(&label), None);
     label.confidentiality.push(vec![alice.clone(), bob.clone()]);
-    assert_eq!(sole_reader(&label), None);
+    assert_eq!(sole(&label), None);
     label
         .confidentiality
         .push(vec![alice.clone(), Atom::DisplayableToUser("Bob".into())]);
-    assert_eq!(sole_reader(&label), None);
+    assert_eq!(sole(&label), None);
     label
         .confidentiality
         .push(vec![alice.clone(), Atom::Service("model".into())]);
-    assert_eq!(sole_reader(&label), Some("Alice"));
+    assert_eq!(sole(&label).as_deref(), Some("Alice"));
     label.confidentiality.push(vec![bob]);
-    assert_eq!(sole_reader(&label), None);
+    assert_eq!(sole(&label), None);
 }
 
 fn labels(class: LabelClassId) -> RowLabels {
@@ -353,6 +361,14 @@ fn labels(class: LabelClassId) -> RowLabels {
 
 fn invalid_row() -> Error {
     Error::Format("Invalid derived response row")
+}
+
+fn resolve(labels: &LabelStore, class: LabelClassId) -> Result<&FactoredLabel> {
+    let label = labels.label(class).ok_or_else(invalid_row)?;
+    labels
+        .dictionary()
+        .resolve(label)
+        .map_err(|_| invalid_row())
 }
 
 fn number(row: &Row, field: u32) -> Result<i64> {
@@ -387,7 +403,7 @@ impl DerivedRequests {
     pub fn demand_from_read(
         &mut self,
         demand: Demand,
-        viewer: PrincipalId,
+        asking: Asking,
         read: Read,
         evaluator: &Evaluator<'_>,
         labels: &mut LabelDictionary,
@@ -452,7 +468,7 @@ impl DerivedRequests {
         self.track(
             demand,
             Input {
-                viewer,
+                asking,
                 class,
                 payload: bytes,
                 digest,
@@ -468,17 +484,30 @@ impl DerivedRequests {
     pub fn demand(
         &mut self,
         demand: Demand,
-        viewer: PrincipalId,
+        asking: Asking,
         class: LabelClassId,
         payload: Vec<u8>,
         now_ms: u64,
     ) {
         let digest = request_digest(self.binding.sink_id, &self.binding.parameters, &payload);
+        self.demand_answer(demand, asking, (class, digest), payload, now_ms);
+    }
+
+    /// As [`Self::demand`], with a digest that can also cover a key that the
+    /// destination does not get.
+    pub fn demand_answer(
+        &mut self,
+        demand: Demand,
+        asking: Asking,
+        (class, digest): (LabelClassId, [u8; 32]),
+        payload: Vec<u8>,
+        now_ms: u64,
+    ) {
         let fuel = request_fuel(&payload);
         self.track(
             demand,
             Input {
-                viewer,
+                asking,
                 class,
                 payload,
                 digest,
@@ -490,7 +519,7 @@ impl DerivedRequests {
 
     fn track(&mut self, demand: Demand, input: Input) {
         if self.inputs.get(&demand).is_some_and(|v| {
-            v.class == input.class && v.digest == input.digest && v.viewer == input.viewer
+            v.class == input.class && v.digest == input.digest && v.asking == input.asking
         }) {
             return;
         }
@@ -528,7 +557,7 @@ impl DerivedRequests {
         outbox: &Outbox,
         demand: Demand,
         class: LabelClassId,
-        principal: &Principal<'_>,
+        clearance: &Clearance,
         now_ms: u64,
     ) -> Result<Option<DerivedState>> {
         let Some(input) = self.inputs.get(&demand).filter(|v| v.class == class) else {
@@ -536,9 +565,8 @@ impl DerivedRequests {
         };
         let key = self.key(input, now_ms);
         let store = outbox.store();
-        let dictionary = current_labels(store)?;
-        let label = source_label(&dictionary, class).ok_or_else(invalid_row)?;
-        if !can_access(principal, &label) {
+        let labels = current_labels(store)?;
+        if !clearance.allows(resolve(&labels, class)?) {
             return Ok(None);
         }
         let id = key.row_id(&store.space_identity()?);
@@ -551,9 +579,8 @@ impl DerivedRequests {
                     received_at_ms: *time,
                 }));
         };
-        let response_label =
-            source_label(&dictionary, row.labels.derived).ok_or_else(invalid_row)?;
-        if !can_access(principal, &response_label) {
+        let response_label = resolve(&labels, row.labels.derived)?.clone();
+        if !clearance.allows(&response_label) {
             return Ok(None);
         }
         let state = match number(&row, 8)? {
@@ -606,13 +633,12 @@ impl DerivedRequests {
         let time = event.admitted_at_ms;
         let now = u64::try_from(time).map_err(|_| Error::Format("Negative request time"))?;
         let space = outbox.store().space_identity()?;
-        let mut current = BTreeMap::new();
+        let mut current = BTreeMap::<_, Vec<_>>::new();
         for input in self.inputs.values() {
-            let key = self.key(input, now);
-            let first = current.entry(key).or_insert(input);
-            if input.changed < first.changed {
-                *first = input;
-            }
+            current.entry(self.key(input, now)).or_default().push(input);
+        }
+        for asked in current.values_mut() {
+            asked.sort_by_key(|input| input.changed);
         }
         let keys = current.keys().copied().collect();
         let relation = self.site.relation;
@@ -631,12 +657,12 @@ impl DerivedRequests {
             }
         }
         let binding = &self.binding;
-        let sink = check.sinks.get(&binding.sink_id).filter(|s| {
+        let mut senders = Senders::new(check.sinks, outbox.store())?;
+        let sink = senders.sink(&binding.sink_id).filter(|s| {
             s.repeatable
                 && binding.allow_demand
                 && !s.integrity.iter().any(IntegrityAtom::is_of_one_value)
         });
-        let dictionary = current_labels(outbox.store())?;
         let mut errors = BTreeMap::new();
         let budget = &self.site.budget;
         let interval = now
@@ -644,7 +670,7 @@ impl DerivedRequests {
                 .interval_ms
                 .get()
                 .max(budget.interval_seconds.saturating_mul(1000));
-        let mut charges = BTreeMap::<LabelClassId, Usage>::new();
+        let mut charges = BTreeMap::<Payer, Usage>::new();
         // A standing rule can create several readers' partitions in one batch.
         // Resolve each class once so the row issuer and durable owner agree.
         let mut partitions = BTreeMap::new();
@@ -654,12 +680,10 @@ impl DerivedRequests {
             .map(|key| key.label_class)
             .collect::<BTreeSet<_>>()
         {
-            let Some(source) = source_label(&dictionary, class)
-                .filter(|label| sink.is_some_and(|s| s.fits(label)))
-            else {
+            let Ok(source) = resolve(&senders.labels, class) else {
                 continue;
             };
-            let Some(reader) = sole_reader(&source) else {
+            let Some(reader) = sole_reader(source) else {
                 partitions.insert(class, (0, None));
                 continue;
             };
@@ -676,6 +700,18 @@ impl DerivedRequests {
             }
             partitions.insert(class, (partition, Some(issuer)));
         }
+        // Several people can ask for the same request. Each of them may send it or not.
+        for (key, asked) in &mut current {
+            let label = senders.labels.label(key.label_class).cloned();
+            asked.retain(|input| {
+                let allowed = sink.zip(label.as_ref());
+                allowed.is_some_and(|(sink, label)| {
+                    let person = input.asking.person;
+                    senders.admits(person, super::Role::Reader)
+                        && senders.may_send(sink, person, label, time)
+                })
+            });
+        }
         let mut seq = Sequencer::open(outbox.store_mut(), BatchLimits::default())?;
         let coarse_time_ms = time.max(seq.coarse_time_ms());
         event.admitted_at_ms = coarse_time_ms;
@@ -691,47 +727,49 @@ impl DerivedRequests {
                 let mut overlay = EventOverlay::new(EventOutcome::Accepted(vec![]));
                 overlay.deletes = std::mem::take(&mut deletes);
                 let mut requests = vec![];
-                for (&key, &input) in &current {
+                for (&key, asked) in &current {
                     let id = key.row_id(&space);
                     if view.get(relation, &id)?.is_some() {
                         continue;
                     }
-                    let Some(&(partition, issuer)) = partitions.get(&input.class) else {
+                    let (Some(first), Some(&(partition, issuer))) =
+                        (asked.first(), partitions.get(&key.label_class))
+                    else {
                         errors.insert(key, DerivedFailure::Sink(Failure::Denied));
                         continue;
                     };
-                    if now.saturating_sub(input.changed) < binding.debounce_ms {
+                    if now.saturating_sub(first.changed) < binding.debounce_ms {
                         continue;
                     }
-                    let used = charges.entry(input.class).or_insert_with(|| {
-                        self.usage
-                            .get(&input.class)
-                            .filter(|v| v.interval == interval)
-                            .copied()
-                            .unwrap_or(Usage {
-                                interval,
-                                ..Default::default()
-                            })
-                    });
-                    if used.requests >= binding.max_requests.min(budget.effects)
-                        || input.fuel > budget.fuel - used.fuel
-                        || binding
+                    let within = |input: &&&Input| {
+                        let used = charges.entry(input.asking.payer).or_insert_with(|| {
+                            self.usage
+                                .get(&input.asking.payer)
+                                .filter(|v| v.interval == interval)
+                                .copied()
+                                .unwrap_or(Usage {
+                                    interval,
+                                    ..Default::default()
+                                })
+                        });
+                        let cost = binding
                             .charge_per_request
-                            .checked_mul(u64::from(used.requests) + 1)
-                            .is_none_or(|cost| cost > binding.charge_limit)
-                    {
+                            .checked_mul(u64::from(used.requests) + 1);
+                        let fits = used.requests < binding.max_requests.min(budget.effects)
+                            && input.fuel <= budget.fuel - used.fuel
+                            && cost.is_some_and(|cost| cost <= binding.charge_limit);
+                        if fits {
+                            used.requests += 1;
+                            used.fuel += input.fuel;
+                        }
+                        fits
+                    };
+                    let Some(input) = asked.iter().find(within) else {
                         errors.insert(key, DerivedFailure::Budget);
                         continue;
-                    }
-                    used.requests += 1;
-                    used.fuel += input.fuel;
+                    };
                     let ordinal = requests.len() as u64;
                     let request = idempotency_key(&space, event.ingress, key.call_site, ordinal);
-                    let payer = match binding.payer {
-                        PayerConfig::Installer(p) => p.0,
-                        PayerConfig::Viewer => input.viewer.0,
-                        PayerConfig::SpaceBudget(account) => account,
-                    };
                     overlay.upserts.push((
                         relation,
                         Row {
@@ -751,7 +789,8 @@ impl DerivedRequests {
                                 (4, Value::Int(key.freshness_bucket as i64)),
                                 (5, Value::Bytes(request.to_vec())),
                                 (6, Value::Int(time)),
-                                (7, Value::Bytes(payer.to_vec())),
+                                // For whom the request counts. No view shows it.
+                                (7, Value::Bytes(input.asking.payer.id().to_vec())),
                                 (8, Value::Int(0)),
                             ]),
                             field_labels: Default::default(),
@@ -761,12 +800,15 @@ impl DerivedRequests {
                     ));
                     requests.push(OutboxRequest {
                         sink_id: binding.sink_id,
+                        person: input.asking.person,
                         site: key.call_site,
                         ordinal,
                         payload_bytes: input.payload.clone(),
+                        // The row's key has the digest, which covers it.
+                        replay_key: Vec::new(),
                         request_label: input.class,
-                        branch_label: input.class,
                         expires_at_ms: binding.expires_at_ms,
+                        response_role: None,
                         response_target: EventTarget {
                             instance: key.instance,
                             handler: self.site.receiver,
@@ -871,7 +913,7 @@ impl Site {
                     // Cancellation is logged before the demand turn deletes
                     // the pending row. Finish the deletion after a restart
                     // or a refusal of the replacement request.
-                    if request.attempt == 0 && *answer == OutboxResponse::Error(Failure::Canceled) {
+                    if *answer == OutboxResponse::Error(Failure::Canceled) {
                         overlay.deletes.push((relation, id));
                         return Ok(overlay);
                     }

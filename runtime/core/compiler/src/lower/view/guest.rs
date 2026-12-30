@@ -20,6 +20,10 @@ impl<'a> Lower<'a, '_> {
             matches!(shape.kind.index_key(), b"record" | b"literal" | b"union")
                 || shape.fields.iter().any(named)
         }
+        // This property receives the author's name, even for a record binding.
+        if (component, property) == ("cf-author", "value") {
+            return Ok(None);
+        }
         let shape = self.value_shape(f, ty, "".into(), false)?;
         // The engine's release check reads the text of Markdown, so the engine
         // itself delivers an enum there as the name of its case.
@@ -88,9 +92,11 @@ impl<'a> Lower<'a, '_> {
             // needs the tag to tell them apart.
             TypeDef::Union { cases }
                 if !guest
-                    && !cases
+                    && (!cases
                         .values()
-                        .any(|ty| self.plan.types[ty.0 as usize] == TypeDef::Principal) =>
+                        .any(|ty| self.plan.types[ty.0 as usize] == TypeDef::Principal)
+                        // The absence of a subject is a boolean, never a name.
+                        || (cases.len() == 2 && cases.values().any(|ty| self.plan.types[ty.0 as usize] == TypeDef::Bool))) =>
             {
                 for ty in cases.values() {
                     children.push(self.value_shape(f, *ty, "".into(), guest)?);

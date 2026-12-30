@@ -17,10 +17,9 @@ principal as given (LABEL-24). Nothing says what a delegation contains,
 whether a delegated session acts as the principal that issued it, or how a
 lost device stops working. This module says those things.
 
-It names no key type and no signature algorithm. Those are the identity
-library's, and the Contextual Flow Control specification states no model
-of identity or delegation. Every rule here about which principal acts is
-therefore proposed, and each is a row of [Rulings needed](#rulings-needed).
+The [owner’s rulings](08-labels-and-policy.md#ruled-by-the-owner) cover
+the acting principal of a device, a profile and an agent. The remaining
+questions are in [Rulings needed](#rulings-needed).
 
 ## Design
 
@@ -448,14 +447,15 @@ to enter on a device, and IDENT-10 alone would let them link none.
 - **IDENT-15.** A session with an `acts-for` link carries no evidence of a
   person's gesture. The server refuses an event from it that carries
   evidence, with class `evidence`. It therefore takes no reviewed action:
-  it changes no membership
+  it can neither grant nor revoke a role
   ([SPACE-18](21-spaces-and-membership.md#the-space-instance)), issues no
   invitation that a gesture must review
   ([SHARE-5](23-sharing-and-invitations.md#an-invitation)), deletes no
-  space, and publishes no release
-  ([FOLLOW-4](25-releases-and-following.md#publishing)). It issues no
-  delegation for its issuer and records no revocation for it. Within its
-  scope it may do everything else, which with the `owner` role includes a
+  space. It may deliver a delegation or revocation that the issuer signed,
+  or a release that the publisher signed
+  ([FOLLOW-4](25-releases-and-following.md#publishing)). It cannot sign
+  those statements on their behalf. Within its scope it may take other
+  actions, which with the `owner` role includes a
   save ([LIFE-59](13-lifecycle-and-migration.md)) and a follow
   ([FOLLOW-10](25-releases-and-following.md#following)).
 - **IDENT-16.** Every event of a session with an `acts-for` link records,
@@ -474,13 +474,20 @@ to enter on a device, and IDENT-10 alone would let them link none.
   space governs because it has no label (D38) is within the bound only
   where the space's readers are: where everyone may read the space, or
   the bound names one of its readers or the session's own principal.
-  This covers rows, interfaces, the space's own views and outcomes. An
+  This covers rows, interfaces, the space's own views and outcomes, and
+  on a page also each instance and each space that the page shows or
+  reads. A value above the bound is treated as one that the viewer may
+  not read: it withholds only itself, and a row whose existence is above
+  the bound is left out. What the session reads through a `reads-for`
+  delegation has the bound of that delegation instead (IDENT-24). An
   event is accepted below that, and its outcome is then `Undisclosed`
-  (CALL-16). Such an event names its target instance although the session
-  was not sent it, provided the instance's existence label is within the
-  bound. An instance above the bound gets the answer a missing one gets.
-  The verbs of the space instance need a bound that names the session's
-  own principal, except those for requests
+  (CALL-16). Such an event names its target instance although the
+  session was not sent it, provided the instance's existence label is
+  within the bound. An instance above the bound gets the answer a
+  missing one gets. The event reads its own instance and what the
+  space's main page offers with the access of its person, and any other
+  instance only within the bound. The verbs of the space instance need a
+  bound that names the session's own principal, except those for requests
   ([EFFECT-85](10-effects-and-agents.md)).
   Every row or instance the event passes still has to have been sent to
   the session (CLIENT-18).
@@ -569,8 +576,8 @@ to enter on a device, and IDENT-10 alone would let them link none.
   it. A release statement is signed as a session's key signs evidence
   (IDENT-9): by the signing key, with a chain of `represents` links whose
   first issuer is the publisher. A session with an `acts-for` link
-  publishes no release (IDENT-15), and records a follow where its scope
-  holds the verb (FOLLOW-10).
+  may deliver that statement and record a follow where its scope holds
+  the corresponding verb and role (FOLLOW-4, FOLLOW-10).
 
 ### Which principal acts
 
@@ -663,7 +670,7 @@ social space, and a profile exists so that it does not.
   principal changes none of these results.
 - **T-IDENT-5. No reviewed action.** A session with an `acts-for` link and
   the widest scope sends an event with evidence copied from the person's
-  session, a `grant`, a `delete`, a `revoke-delegation`, and an invitation
+  session, a `grant`, a `delete`, and an invitation
   that needs review: each is refused. The same session saves a pattern in
   a space where its issuer is an owner, and the save commits.
 - **T-IDENT-6. Ending.** A device session holds a subscription and has an
@@ -734,8 +741,8 @@ social space, and a profile exists so that it does not.
   `open` as a link of a chain, and as a `reads-for` delegation: each is
   refused. The publisher's own key opens a session and names the
   following space: it has no role there. A session with an `acts-for`
-  link and the `owner` role in scope sends `publish`, which is refused,
-  while its `follow` and its `save` commit.
+  link and the `owner` role in scope publishes a statement signed by
+  the publisher. Its own signature fails. Its `follow` and `save` commit.
 - **T-IDENT-12. Races.** A revocation and an event from the revoked
   session are admitted to one batch in each order: the event commits only
   when it precedes the revocation in the batch, and the outcome is the
@@ -806,24 +813,15 @@ social space, and a profile exists so that it does not.
 
 The Contextual Flow Control specification requires one authenticated
 acting principal per operation and defines no delegation between
-principals. Each item is a row of
-[Rulings needed](08-labels-and-policy.md#rulings-needed), built as
-proposed behind a marker that names the requirement. IDENT-24 is not among
-them: the owner has ruled on it (D37), and it is a row of
-[Ruled by the owner](08-labels-and-policy.md#ruled-by-the-owner).
+principals. [Module 08](08-labels-and-policy.md#rulings-needed) records
+the rulings and the remaining questions.
 
 | Item | Proposed here | Alternatives |
 | --- | --- | --- |
-| The acting principal of a device's session | IDENT-9: the person | The device, linked to the person by a statement |
-| The acting principal of an agent's session | IDENT-13: the issuer, with the agent in the event's record | The agent. Both, with reads where both may read |
-| Whose integrity an agent's write carries | LABEL-112: it can represent the issuer and never carries the issuer's authorship. `AuthoredFor` names both | The agent's, with a record of the issuer. The issuer's, bounded by the scope |
 | The access of an agent's session | IDENT-14: the issuer's, narrowed | The agent's own entries only. A grant per job and no standing access |
-| A profile acts as itself | IDENT-11, IDENT-12 | The person acts, and the profile is a space the person owns |
-| Evidence of a gesture signed by a device's key | IDENT-9 counts it as the person's | Only a root key's signature counts |
 | When a revocation takes effect | IDENT-20: at the next use. IDENT-21: within the lease on another server | At acknowledgment by every server |
 | A session's stated bound on reads | IDENT-17: enforced by the server | A client-side filter |
 | A service that holds a person's root key signs as the person | IDENT-27 to IDENT-29: a one-time code, the expected principal checked before the code is spent, a request signed by the key that receives the delegation, renewal on that key's signed request with nobody present, a link that lapses within a configured bound when the device is not used, and removal by revoking the key (pending Q28) | Only the person's own client issues a device's delegation, with the root key entered at that moment (IDENT-10), so a person whose host keeps the root key links no device. The service renews only with the person's gesture. The service renews only before the delegation expires, so a device not used within the deployment's bound is linked again by a new code |
-| The acting principal of an upgrade under a follow | IDENT-25, FOLLOW-27: the follow's issuer, with the publisher in the event's record. The owner ruled this, and it holds after the issuer leaves the space (FOLLOW-12) | The principal whose session was the occasion. A principal that stands for the space. The publisher |
 
 ## Open questions
 

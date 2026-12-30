@@ -535,7 +535,7 @@ export class CollaborativeEditor {
     return true;
   }
 
-  /** Requests an authoritative replacement on a terminal refusal. */
+  /** Requests an authoritative replacement on a refusal or an unknown answer. */
   settle(outcome: EventOutcome) {
     if (outcome.clientEventId !== this.#sent?.id || outcome.kind === "busy") {
       return;
@@ -552,7 +552,7 @@ export class CollaborativeEditor {
 
   #refuse(outcome: EventOutcome) {
     if (outcome.clientEventId !== this.#sent?.id) return;
-    this.#report("refused");
+    this.#report(outcome.kind === "unknown" ? undefined : "refused");
     if (this.#released) this.#leave();
     else this.#request();
   }
@@ -565,7 +565,7 @@ export class CollaborativeEditor {
 
   /**
    * Retains a visible copy of changes that cannot be recovered. The server may
-   * have stored an edit whose answer has not arrived.
+   * have stored an edit whose answer has not arrived or is unknown.
    */
   #report(answer?: "refused") {
     const current = this.#confirmed;

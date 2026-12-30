@@ -87,7 +87,6 @@ pub struct SpaceInstance {
     metadata: Space,
     founder: PrincipalId,
     journal: Option<transaction::IngressJournal>,
-    sender_role_enabled: bool,
     position: u64,
     admin: admin::Administration,
     settings: InvitationSettings,
@@ -117,7 +116,7 @@ impl SpaceInstance {
     }
 
     /// Rebuilds only derived indexes on wake. SQLite owns all retry decisions.
-    pub fn open(store: Store, sender_role_enabled: bool) -> Result<Self> {
+    pub fn open(store: Store, _sender_role_enabled: bool) -> Result<Self> {
         let genesis = store
             .space_genesis()?
             .ok_or(Error::Format("Missing space genesis"))?;
@@ -134,7 +133,6 @@ impl SpaceInstance {
                 deleted: false,
             },
             store,
-            sender_role_enabled,
             position: 0,
             admin: Default::default(),
             settings: Default::default(),
@@ -148,6 +146,32 @@ impl SpaceInstance {
         space.refresh_members()?;
         space.open_admin()?;
         Ok(space)
+    }
+
+    /// The space as it is now, for a read on `store`, which is a copy of this
+    /// space's store. What the space computes on demand is empty in it, because
+    /// a value from an earlier position must not reach the space.
+    pub fn reading_copy(&self, store: Store) -> Self {
+        Self {
+            store,
+            metadata: self.metadata,
+            founder: self.founder,
+            journal: None,
+            position: self.position,
+            admin: self.admin.reading_copy(),
+            settings: self.settings,
+            changes: OnceLock::new(),
+            releases: OnceLock::new(),
+            last_change: self.last_change,
+            call: None,
+            signer: None,
+            fenced: self.fenced,
+        }
+    }
+
+    /// The saved plans of the space, to compare with those of a later moment.
+    pub fn code(&self) -> Code {
+        Code(self.admin.versions.clone())
     }
 
     /// Returns the store for reads made under the directory's writer turn.
@@ -231,11 +255,11 @@ impl SpaceInstance {
 
     /// Resolves each use, including commit, against the current relation.
     pub fn role(&self, principal: PrincipalId) -> Option<Role> {
-        // RULING-PENDING(SPACE-23). A tombstone hides even the former owner.
+        // A tombstone hides even the former owner.
         if self.metadata.deleted || self.fenced {
             return None;
         }
-        role(self.store.members(), principal, self.sender_role_enabled)
+        role(self.store.members(), principal)
     }
 
     fn require_role(&self, principal: PrincipalId) -> std::result::Result<Role, ReasonClass> {

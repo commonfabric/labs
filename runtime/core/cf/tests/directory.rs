@@ -42,6 +42,9 @@ fn binary() -> &'static Path {
 }
 
 fn build_server() -> PathBuf {
+    if let Some(bin) = std::env::var_os("CF_TEST_BIN_DIR") {
+        return PathBuf::from(bin).join("commonfabric-row-server");
+    }
     let dir = Path::new(env!("CARGO_BIN_EXE_cf")).parent().unwrap();
     let mut build = Command::new(env!("CARGO"));
     build.args([
@@ -118,7 +121,7 @@ impl Server {
         fs::write(root.join("spaces/follow.json"), policy.to_string()).unwrap();
         let creation = json!({
             "creators": { did(1): 5 },
-            "sender_role": true, "invitation_lifetime_ms": 120000, "invitation_by_secret": true
+            "invitation_lifetime_ms": 120000
         });
         fs::write(root.join("creation.json"), creation.to_string()).unwrap();
         let config = json!({
@@ -275,6 +278,16 @@ impl Server {
     }
 
     fn run_with_stderr(&self, n: u8, args: &[&str], code: i32) -> (Value, String) {
+        self.run_with_confirmations(n, args, code, 1)
+    }
+
+    fn run_with_confirmations(
+        &self,
+        n: u8,
+        args: &[&str],
+        code: i32,
+        confirmations: usize,
+    ) -> (Value, String) {
         let mut child = self
             .command(n, args)
             .stdin(Stdio::piped())
@@ -283,7 +296,12 @@ impl Server {
             .spawn()
             .unwrap();
         if args.contains(&"--confirm-stdin") {
-            child.stdin.take().unwrap().write_all(b"yes\n").unwrap();
+            child
+                .stdin
+                .take()
+                .unwrap()
+                .write_all(&b"yes\n".repeat(confirmations))
+                .unwrap();
         }
         let result = child.wait_with_output().unwrap();
         let stdout = String::from_utf8(result.stdout).unwrap();
@@ -539,7 +557,7 @@ fn a_button_that_waits_for_the_server_is_a_notice_on_check_and_save() {
     let space = created["address"].as_str().unwrap();
     let source = r#"import {handler,pattern,UI,type PatternState,type Default} from '@commonfabric/pattern-language';
 type State={items:Default<{name:string}[],[]>};
-const add=handler<void,State>((_,s)=>{s.items.push({name:"Ada"});});
+const add=handler<void,State>((_,s,ctx)=>{if(ctx.random()<0.5)s.items.push({name:"Ada"});});
 export const App=pattern((s:PatternState<State>)=>({[UI]:<button onClick={add(s)}>Add</button>}));"#;
     fs::write(s.dir.path().join("names.tsx"), source).unwrap();
     for command in ["check", "save"] {
@@ -1200,6 +1218,16 @@ fn signed_directory_lifecycle() {
     let hash = saved["plan_hash"].as_str().unwrap();
     let lineage = saved["lineage"].as_str().unwrap();
     let source = s.ok(&["source", space, hash]);
+    s.ok(&["grant", space, &did(2), "reader", "--confirm-stdin"]);
+    let refused = |plan: &str| {
+        let mut reply = s.run(2, &["source", space, plan], 3);
+        assert_eq!(reply["status"], "refused");
+        assert_eq!(reply["plan_hash"].take(), plan);
+        reply
+    };
+    let unused = refused(hash);
+    assert_eq!(unused, refused(&"00".repeat(32)));
+    s.ok(&["revoke", space, &did(2), "--confirm-stdin"]);
     assert_eq!(source["lock"], saved["lock"]);
     assert_eq!(source["modules"].as_object().unwrap().len(), 3);
     for file in ["main.tsx", "api.ts", "language.ts"] {
@@ -1345,10 +1373,22 @@ fn signed_directory_lifecycle() {
     s.run(2, &["resolve", space], 11);
     s.ok(&["grant", space, &did(2), "reader", "--confirm-stdin"]);
     s.run(2, &["read", &view], 0);
-    s.run(2, &["source", space, hash], 3);
-    s.run(2, &["call", &verb, &args], 4);
+    let read = s.run(2, &["source", space, hash], 0);
+    assert_eq!(read["modules"], source["modules"]);
+    assert_eq!(read["lock"], saved["lock"]);
+    assert_eq!(read["revision"], 1);
+    assert_eq!(read["debug"], source["debug"]);
+    assert!(
+        !hex::decode(read["debug"].as_str().unwrap())
+            .unwrap()
+            .is_empty()
+    );
+    let call = s.run(2, &["call", &verb, &args], 30);
+    assert_eq!(call["class"], "role");
+    assert_eq!(scalar(&s.run(2, &["read", &view], 0)), &json!(0.0));
     s.ok(&["revoke", space, &did(2), "--confirm-stdin"]);
     s.run(2, &["resolve", space], 11);
+    assert_eq!(refused(hash), unused);
     let invite = s.ok(&[
         "invite",
         space,
@@ -1463,12 +1503,7 @@ fn signed_directory_lifecycle() {
     s.ok(&["discard", space, &number]);
     let second = s.ok(&["branch", space, &instance["position"].to_string()]);
     s.ok(&["merge", space, &second["branch"].to_string()]);
-    s.ok(&[
-        "recover",
-        space,
-        &instance["position"].to_string(),
-        "--confirm-stdin",
-    ]);
+    s.ok(&["recover", space, &instance["position"].to_string()]);
     fs::write(
         dir.join("main.tsx"),
         format!("{MAIN}\n// Additional documentation.\n"),
@@ -1527,6 +1562,17 @@ export const Bound = pattern((s:PatternState<{title:string}>)=>({heading:s.title
     assert_eq!(scalar(&after), "after");
     assert_ne!(before["projection"], after["projection"]);
     s.ok(&["delete", space, "--confirm-stdin"]);
+}
+
+#[test]
+fn deleting_an_empty_space_needs_confirmation() {
+    let s = Server::start();
+    let created = s.ok(&["create"]);
+    let space = created["address"].as_str().unwrap();
+    s.run(1, &["delete", space], 27);
+    s.ok(&["members", space]);
+    let (_, prompt) = s.run_with_stderr(1, &["delete", space, "--confirm-stdin"], 0);
+    assert!(prompt.contains("Type yes"));
 }
 
 #[test]
@@ -2336,8 +2382,8 @@ fn t_ident_15_delegated_owner_may_follow_apply_and_unfollow() {
         "--out",
         "link",
     ]);
-    // Send the raw calls so the client-side prohibition on signing as
-    // an agent cannot stand in for the server's decision.
+    // The agent can deliver the publisher's statement. It cannot repeat
+    // a release or use that statement for a different verb.
     let statement = field(&s.ok(&["releases", &source, lineage]), "1");
     for verb in ["publish", "retract", "deprecate", "hand-over"] {
         let refusal = s.run(
@@ -2349,9 +2395,9 @@ fn t_ident_15_delegated_owner_may_follow_apply_and_unfollow() {
                 "--delegation",
                 "link",
             ],
-            4,
+            26,
         );
-        assert_eq!(refusal["class"], "session");
+        assert_eq!(refusal["class"], "guard");
     }
     s.run(
         2,
@@ -3698,10 +3744,10 @@ fn a_follow_goes_on_through_a_pattern_update_and_ends_with_its_instance() {
     session.close();
 }
 
-/// A server allows one session 64 subscriptions by default.
+/// A server allows one session 256 subscriptions by default.
 #[test]
 fn a_session_follows_more_views_than_one_server_session_allows() {
-    const FOLLOWS: u64 = 100;
+    const FOLLOWS: u64 = 257;
     let s = Server::start();
     let (space, saved) = release_fixture(&s);
     let app = s.ok(&["instantiate", &space, saved["lineage"].as_str().unwrap()])["instance"]
@@ -3832,7 +3878,15 @@ fn a_reviewed_call_needs_the_flag_and_the_answer_to_its_own_question() {
         let asked = session.receive();
         assert_eq!(asked["id"], id, "{asked}");
         assert_eq!(asked["question"]["kind"], "review", "{asked}");
-        assert!(asked["question"]["terms"].is_object(), "{asked}");
+        let terms = &asked["question"]["terms"];
+        let created = terms["created_at_ms"].as_u64().unwrap();
+        let confirm = terms["confirm_by_ms"].as_u64().unwrap();
+        let expires = terms["expires_at_ms"].as_u64().unwrap();
+        assert!(created < confirm && confirm < expires, "{terms}");
+        assert_eq!(
+            expires - created,
+            commonfabric_core_protocol::interaction::ACT_LIFETIME_MS
+        );
         session.send(answer(&asked["question"]["challenge"]));
         session.receive()["reply"]["status"].clone()
     };
@@ -6238,8 +6292,21 @@ fn t_space_9_retirement_deletes_only_what_nobody_else_reads() {
     s.ok(&["members", &private]);
     s.ok(&["members", &home]);
 
-    // Standard input is a pipe, so no person confirms anything.
-    let retired = s.ok(&["identity", "retire", "--confirm", &did(1)]);
+    s.run(1, &["identity", "retire", "--confirm", &did(1)], 27);
+    s.ok(&["members", &private]);
+    let (retired, stderr) = s.run_with_confirmations(
+        1,
+        &[
+            "identity",
+            "retire",
+            "--confirm",
+            &did(1),
+            "--confirm-stdin",
+        ],
+        0,
+        3,
+    );
+    assert_eq!(stderr.matches("Type yes").count(), 3);
     assert_eq!(
         retired,
         json!({

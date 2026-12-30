@@ -192,7 +192,7 @@ with k1 = 1.2 and b = 0.75
   from a class the viewer may not read enters a score.
 - **SEARCH-13.** Every row that the statistics count decides the score of
   every result, so the order and each score carry the join of the
-  contribution classes of the counted rows, as an aggregate does (VIEW-28,
+  contribution classes of the counted rows, as an aggregate does (LABEL-41,
   LABEL-42), and each result row's existence label carries it (VIEW-4). A
   search is a row-set read: strict or `skip` as LABEL-39 to LABEL-43 say. A
   strict search over a collection in which a searched field of a row whose
@@ -251,7 +251,12 @@ CREATE TABLE search_stats (
   of any other (STORE-6).
 - **SEARCH-16.** The text index, `search_rows`, and `search_stats` are
   written in the batch's transaction (STORE-26), from the rows the batch
-  changed. The work is proportional to the tokens of the changed fields,
+  changed. When the old and new values of the changed rows total at least
+  16 MiB, or when the projected text across search sites reaches 4 MiB,
+  the sequencer writes the entry numbers in the same order and
+  unpublishes the affected text indexes (SEARCH-17). The postings are built
+  in bounded transactions, leaving room in the commit for the log and the
+  other records of the batch. The work is proportional to the tokens of the changed fields,
   and not to the size of the index. The entries of a changed or removed
   row are removed with FTS5's `delete` command, which takes the row's
   number and each field's text as it was. The store reads that text, and
@@ -407,10 +412,10 @@ CREATE VIRTUAL TABLE vectors_2b81 USING vec0(
   (EFFECT-26), are within the call site's budget (EFFECT-29), and are
   charged to the payer of EFFECT-53. Until a row's response is `ok`, the
   row is left out of the search (SEARCH-2).
-- **SEARCH-32.** The label of the text has to flow to the sink's ceiling
-  (EFFECT-23). A row whose text does not is never sent, its embedding reads
-  as an error that says so, and the row is left out. A vector carries the
-  label of its request and the sink's response label
+- **SEARCH-32.** Whoever reads the embedding of a text has to be allowed to
+  send the text to the sink (EFFECT-23). Otherwise the text is not sent, its
+  embedding reads as an error that says so, and the row is left out. A vector
+  carries the label of its request and the sink's evidence
   ([sinks](10-effects-and-agents.md#sinks)). The query's embedding is a
   request in the viewer's label class, and a query typed in a
   `PerSession` field is kept in that person's partition (EFFECT-22).
@@ -678,8 +683,8 @@ design is known to risk, and the evidence column is empty.
 - **T-SEARCH-9. Embeddings when rows are written.** Writing a batch of rows
   enqueues their requests in one firing and within the budget, with no
   viewer present. Changing a row's text requests again, and opening a view
-  requests nothing. A row whose text is above the sink's ceiling reads as
-  an error, is left out, and the connector records nothing for it.
+  requests nothing. A row whose text the reader may not send to the sink reads
+  as an error, is left out, and the connector records nothing for it.
 - **T-SEARCH-10. Counts of work.** The entries read by a text search are
   the same when the withheld classes hold no rows and when they hold
   100,000. The vectors read by a nearest search are those of the readable

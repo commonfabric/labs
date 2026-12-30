@@ -2,6 +2,7 @@
 
 #[cfg(all(target_arch = "wasm32", not(feature = "serde")))]
 use crate::index::Index as DictionaryMap;
+use std::borrow::Cow;
 #[cfg(not(all(target_arch = "wasm32", not(feature = "serde"))))]
 use std::collections::HashMap as DictionaryMap;
 use std::convert::Infallible;
@@ -52,6 +53,29 @@ impl TimedLabel {
     pub fn class_id(&self) -> LabelId {
         self.class_id
     }
+}
+
+/// What led to a result: the limits of all inputs, and the certificates that
+/// every one of them has. It is not the label of a value. `computed` and
+/// `passed_on` in the dictionary give a value its label.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct Observed(Option<TimedLabel>);
+
+impl Observed {
+    /// Whether nothing has been observed yet, not even something public.
+    #[cfg_attr(not(target_arch = "wasm32"), inline)]
+    pub fn is_empty(&self) -> bool {
+        self.0.is_none()
+    }
+}
+
+/// What put an unchanged value in its place.
+#[derive(Clone, Copy, Debug)]
+pub enum LedBy<'a> {
+    /// Data that chose the value.
+    Data(&'a Observed),
+    /// The label that a plan declares for the place. It depends on no data.
+    Declared(&'a TimedLabel),
 }
 
 /// Policy and grant revisions at which the current memo entries were computed.
@@ -142,6 +166,7 @@ impl PairTable {
         })
     }
 
+    #[cfg_attr(not(target_arch = "wasm32"), inline)]
     fn get(&self, place: usize) -> Option<u32> {
         self.0
             .get(place)
@@ -292,6 +317,7 @@ impl LabelDictionary {
     }
 
     /// Records a label that a computation uses without joining it to another one.
+    #[cfg_attr(not(target_arch = "wasm32"), inline)]
     pub fn note(&mut self, _label: &TimedLabel) {
         #[cfg(not(target_arch = "wasm32"))]
         if let Some(trace) = &mut self.trace {
@@ -300,6 +326,7 @@ impl LabelDictionary {
     }
 
     /// Returns the empty confidentiality and integrity label for this dictionary.
+    #[cfg_attr(not(target_arch = "wasm32"), inline)]
     pub fn public(&self) -> TimedLabel {
         TimedLabel {
             class_id: LabelId {
@@ -365,6 +392,7 @@ impl LabelDictionary {
     }
 
     /// Looks up a local class or faults on an unknown or foreign identifier.
+    #[cfg_attr(not(target_arch = "wasm32"), inline)]
     pub fn get(&self, id: LabelId) -> Result<&LabelClass, KernelFault> {
         if id.dictionary_id != self.dictionary_id {
             return Err(KernelFault::UnknownLabel(id));
@@ -376,6 +404,7 @@ impl LabelDictionary {
     }
 
     /// Resolves the immutable label, including any deadlines bound to this handle.
+    #[cfg_attr(not(target_arch = "wasm32"), inline)]
     pub fn resolve<'a>(&'a self, label: &'a TimedLabel) -> Result<&'a FactoredLabel, KernelFault> {
         let class = self.get(label.class_id)?;
         Ok(label.resolved.as_deref().unwrap_or(&class.0))
@@ -453,6 +482,168 @@ impl LabelDictionary {
                     .collect(),
             },
             original.exchange_units().to_vec(),
+        )?)
+    }
+
+    /// Adds an input to what a result depends on.
+    #[cfg_attr(not(target_arch = "wasm32"), inline)]
+    pub fn depend(&mut self, on: &mut Observed, input: &TimedLabel) -> Result<(), KernelFault> {
+        let Some(before) = &mut on.0 else {
+            *on = self.observed(input)?;
+            return Ok(());
+        };
+        let (place, cached) = self.lookup_join(before, input);
+        if let Some(index) = cached {
+            // Both handles are local and have no deadlines. Only the class changes.
+            before.class_id.index = index;
+        } else {
+            *before = self.join_other(before, input, place)?;
+        }
+        Ok(())
+    }
+
+    /// What a result depends on that has this one input.
+    #[cfg_attr(not(target_arch = "wasm32"), inline)]
+    pub fn observed(&mut self, input: &TimedLabel) -> Result<Observed, KernelFault> {
+        // A self-join removes the claims about this value alone, such as its
+        // author. An input without evidence already has that form.
+        let label = if self.resolve(input)?.integrity().is_empty() {
+            self.note(input);
+            input.clone()
+        } else {
+            self.join_ids(input, input)?
+        };
+        Ok(Observed(Some(label)))
+    }
+
+    /// Adds the dependencies of the operands to those of the branch. Each
+    /// side already excludes claims about a single value.
+    #[cfg_attr(not(target_arch = "wasm32"), inline)]
+    pub fn combined(
+        &mut self,
+        branch: &Observed,
+        operands: &Observed,
+    ) -> Result<Observed, KernelFault> {
+        let Some(added) = &operands.0 else {
+            if let Some(before) = &branch.0 {
+                self.resolve(before)?;
+                self.note(before);
+            }
+            return Ok(branch.clone());
+        };
+        if let Some(before) = &branch.0 {
+            return Ok(Observed(Some(self.join_ids(before, added)?)));
+        }
+        self.resolve(added)?;
+        self.note(added);
+        Ok(operands.clone())
+    }
+
+    /// What a result depends on that has one public input without a certificate.
+    pub fn observed_public(&self) -> Observed {
+        Observed(Some(self.public()))
+    }
+
+    /// Takes away the certificates that `other` lacks. It adds no limits.
+    pub fn certify_together(
+        &mut self,
+        on: &mut Observed,
+        other: &Observed,
+    ) -> Result<(), KernelFault> {
+        if let (Some(label), Some(other)) = (&mut on.0, &other.0) {
+            *label = self.shared_integrity(label, other)?;
+        }
+        Ok(())
+    }
+
+    /// The label of a new value.
+    #[cfg_attr(not(target_arch = "wasm32"), inline)]
+    pub fn computed(&self, from: &Observed) -> TimedLabel {
+        from.0.clone().unwrap_or_else(|| self.public())
+    }
+
+    /// The label of an unchanged value. It keeps the evidence about the value,
+    /// and what led to it adds only limits (§8.9.2). With several sources of one
+    /// equal value, it keeps the evidence that all of them have.
+    #[cfg_attr(not(target_arch = "wasm32"), inline)]
+    pub fn passed_on(
+        &mut self,
+        sources: &[&TimedLabel],
+        by: LedBy<'_>,
+    ) -> Result<TimedLabel, KernelFault> {
+        let Some((&first, others)) = sources.split_first() else {
+            return Ok(match by {
+                LedBy::Data(observed) => self.computed(observed),
+                LedBy::Declared(declared) => {
+                    self.untraced(|labels| labels.join_ids(declared, declared))?
+                }
+            });
+        };
+        self.resolve(first)?;
+        let label = if others.is_empty() {
+            Cow::Borrowed(first)
+        } else {
+            Cow::Owned(self.common_source(first, others)?)
+        };
+        match by {
+            LedBy::Data(Observed(None)) => Ok(label.into_owned()),
+            LedBy::Data(Observed(Some(observed))) => self.observe(&label, observed),
+            LedBy::Declared(declared) => self.declare(&label, declared),
+        }
+    }
+
+    /// Keeps only the evidence shared by all sources of the same value.
+    #[inline(never)]
+    fn common_source(
+        &mut self,
+        first: &TimedLabel,
+        others: &[&TimedLabel],
+    ) -> Result<TimedLabel, KernelFault> {
+        let mut label = first.clone();
+        for source in others {
+            self.note(&label);
+            self.note(source);
+            let theirs = self.resolve(source)?;
+            let ours = self.resolve(&label)?;
+            let mut integrity = ours.integrity().to_vec();
+            integrity.retain(|atom| theirs.integrity().contains(atom));
+            let joined = ours.join(theirs);
+            label = self.intern(FactoredLabel::new(
+                crate::Label {
+                    confidentiality: joined.confidentiality().to_vec(),
+                    integrity,
+                },
+                joined.exchange_units().to_vec(),
+            )?)?;
+        }
+        Ok(label)
+    }
+
+    /// Gives a computed text the claims about who wrote and entered `source`. The
+    /// operation must be one that leaves the text as its writer wrote it (§8.7.2).
+    pub fn with_writer(
+        &mut self,
+        computed: &TimedLabel,
+        source: &TimedLabel,
+    ) -> Result<TimedLabel, KernelFault> {
+        let mut integrity: Vec<_> = self
+            .resolve(source)?
+            .integrity()
+            .iter()
+            .filter(|atom| atom.names_writer())
+            .cloned()
+            .collect();
+        let result = self.resolve(computed)?;
+        if integrity.is_empty() {
+            return Ok(computed.clone());
+        }
+        integrity.extend_from_slice(result.integrity());
+        self.intern(FactoredLabel::new(
+            crate::Label {
+                confidentiality: result.confidentiality().to_vec(),
+                integrity,
+            },
+            result.exchange_units().to_vec(),
         )?)
     }
 
@@ -604,15 +795,26 @@ impl LabelDictionary {
         left: &TimedLabel,
         right: &TimedLabel,
     ) -> Result<TimedLabel, KernelFault> {
+        let (place, cached) = self.lookup_join(left, right);
+        if let Some(index) = cached {
+            return Ok(self.first_class(index));
+        }
+        self.join_other(left, right, place)
+    }
+
+    /// Records both inputs and returns the table position and any known result.
+    #[cfg_attr(not(target_arch = "wasm32"), inline)]
+    fn lookup_join(
+        &mut self,
+        left: &TimedLabel,
+        right: &TimedLabel,
+    ) -> (Option<usize>, Option<u32>) {
         self.note(left);
         self.note(right);
         let place = self
             .first_pair(left, right)
             .and_then(|(a, b)| PairTable::place(a, b));
-        if let Some(index) = place.and_then(|place| self.first_joins.get(place)) {
-            return Ok(self.first_class(index));
-        }
-        self.join_other(left, right, place)
+        (place, place.and_then(|place| self.first_joins.get(place)))
     }
 
     /// Joins two labels whose result has no place, or none yet.
@@ -774,9 +976,7 @@ impl LabelDictionary {
             return Ok(clearance.satisfies_integrity(resolved, value_digest));
         }
         if resolved.has_module_policy() {
-            return Ok(resolved
-                .exchange(&self.policies, &clearance.requirements.facts)
-                .is_ok_and(|v| clearance.allows_with_value_digest(&v, value_digest)));
+            return Ok(clearance.allows_with_policies(resolved, &self.policies, value_digest));
         }
         // The same label ID can describe values with different digests.
         if label.resolved.is_some() || clearance.uses_trust_closure() || value_digest.is_some() {
@@ -829,7 +1029,7 @@ mod tests {
     fn t_label_39_hidden_missing_and_ambiguous_subjects_and_link_labels() {
         use crate::IntegrityAtom::RepresentsPrincipal;
         let mut labels = LabelDictionary::new();
-        let clearance = Clearance::new(&make_principal(0, &[]), &[], MemoPosition::default());
+        let clearance = Clearance::new(&make_principal(0, &[]), &[], MemoPosition::default(), None);
         let mut field = |name: &str, private| {
             labels
                 .intern(Label {
@@ -871,6 +1071,43 @@ mod tests {
         assert_eq!(labels.can_access_id(&clearance, &label), Ok(false));
     }
 
+    /// LABEL-120. The readers come from the computed label alone.
+    #[test]
+    fn a_text_that_stays_as_written_keeps_who_wrote_and_entered_it() {
+        use crate::{IntegrityAtom, links::direct_event};
+        let mut labels = LabelDictionary::new();
+        let writers = [
+            IntegrityAtom::AuthoredBy {
+                sender: "did:alice".into(),
+                message_id: None,
+            },
+            IntegrityAtom::AuthoredFor {
+                principal: "did:alice".into(),
+                delegate: "did:agent".into(),
+            },
+            direct_event("did:alice".into()),
+        ];
+        let certified = |name: &str| IntegrityAtom::PolicyCertified {
+            policy_id: name.into(),
+            enforcer: None,
+        };
+        let mut text = Label::default();
+        text.integrity.extend(writers.clone());
+        text.integrity.push(certified("text"));
+        let text = labels.intern(text).unwrap();
+        let computed = Label {
+            integrity: vec![certified("operation")],
+            ..readers(&[Atom::User("did:alice".into())])
+        };
+        let mut expected = computed.clone();
+        expected.integrity.extend(writers);
+        let computed = labels.intern(computed).unwrap();
+        let result = labels.with_writer(&computed, &text).unwrap();
+        assert_eq!(result, labels.intern(expected).unwrap());
+        // A text without a writer gives the computed label itself.
+        assert_eq!(labels.with_writer(&text, &computed).unwrap(), text);
+    }
+
     #[test]
     fn evidence_of_a_transformation_does_not_cover_what_led_to_the_value() {
         use crate::{IntegrityAtom, Operation, PolicyRef, TransformedBy};
@@ -909,6 +1146,341 @@ mod tests {
             assert!(declared.integrity().contains(&evidence));
         }
         assert!(labels.is_public(&value));
+    }
+
+    /// A certificate of each kind. The match has no case for the rest, so a new
+    /// kind of certificate does not compile without an example here.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn every_certificate() -> Vec<crate::IntegrityAtom> {
+        use crate::{ExternalIngest, IntegrityAtom, Operation, TransformedBy};
+        fn next(after: Option<&IntegrityAtom>) -> Option<IntegrityAtom> {
+            let name = || "did:alice".to_owned();
+            Some(match after {
+                None => IntegrityAtom::TransformedBy(TransformedBy {
+                    chain: vec![Operation::CustodySeal],
+                }),
+                Some(IntegrityAtom::TransformedBy(_)) => IntegrityAtom::PolicyCertified {
+                    policy_id: "checked".into(),
+                    enforcer: None,
+                },
+                Some(IntegrityAtom::PolicyCertified { .. }) => IntegrityAtom::AuthoredBy {
+                    sender: name(),
+                    message_id: None,
+                },
+                Some(IntegrityAtom::AuthoredBy { .. }) => {
+                    IntegrityAtom::ExternalIngest(ExternalIngest::UrlFetch {
+                        url: "https://example.com/".into(),
+                        final_url: "https://example.com/".into(),
+                        received_at: "2026-01-01T00:00:00Z".into(),
+                        value_digest: "sha256:00".into(),
+                    })
+                }
+                Some(IntegrityAtom::ExternalIngest(_)) => IntegrityAtom::RuntimeImage {
+                    image_hash: "image".into(),
+                },
+                Some(IntegrityAtom::RuntimeImage { .. }) => {
+                    IntegrityAtom::RepresentsPrincipal { subject: name() }
+                }
+                Some(IntegrityAtom::RepresentsPrincipal { .. }) => IntegrityAtom::AuthoredFor {
+                    principal: name(),
+                    delegate: "did:agent".into(),
+                },
+                Some(IntegrityAtom::AuthoredFor { .. }) => {
+                    IntegrityAtom::PromptSlotInfluence(Box::new(crate::PromptSlotInfluence {
+                        role: crate::PromptSlotRole::Quote,
+                        kernel_name: "kernel".into(),
+                        surface: "surface".into(),
+                        subject: name(),
+                        event_id: None,
+                        slot_digest: [1; 32],
+                        value_digest: [2; 32],
+                        snapshot_digest: None,
+                        target_path: None,
+                    }))
+                }
+                Some(IntegrityAtom::PromptSlotInfluence(_)) => {
+                    IntegrityAtom::PromptSlotBound(Box::new(crate::CommandCapture {
+                        kernel_name: "kernel".into(),
+                        subject: name(),
+                        surface: "surface".into(),
+                        event_id: "event".into(),
+                        value_digest: [3; 32],
+                    }))
+                }
+                Some(IntegrityAtom::PromptSlotBound(_)) => return None,
+            })
+        }
+        std::iter::successors(next(None), |atom| next(Some(atom))).collect()
+    }
+
+    /// Labels with each certificate alone, with each pair and with none, for
+    /// everybody, for one person, under a module's policy and with a deadline.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn every_label(labels: &mut LabelDictionary) -> Vec<TimedLabel> {
+        let certificates = every_certificate();
+        let mut integrity = vec![vec![]];
+        for (index, first) in certificates.iter().enumerate() {
+            integrity.push(vec![first.clone()]);
+            for second in &certificates[index + 1..] {
+                integrity.push(vec![first.clone(), second.clone()]);
+            }
+        }
+        let policy = Atom::ModulePolicy(Box::new(crate::PolicyRef {
+            module: [1; 32],
+            symbol: "rules".into(),
+            digest: [2; 32],
+            space: [3; 32],
+        }));
+        let limits = [
+            Label::default(),
+            readers(&[Atom::User("did:alice".into())]),
+            readers(&[policy]),
+            expires_at(30),
+        ];
+        let mut all = vec![];
+        for limit in limits {
+            for integrity in &integrity {
+                let label = Label {
+                    integrity: integrity.clone(),
+                    ..limit.clone()
+                };
+                all.push(labels.intern(label).unwrap());
+            }
+        }
+        all
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn passing_on_and_computing_give_the_labels_of_the_joins_that_they_replace() {
+        let mut labels = LabelDictionary::new();
+        let all = every_label(&mut labels);
+        let nothing = Observed::default();
+        // The second round takes the results that the first one kept.
+        for _ in 0..2 {
+            for value in &all {
+                for other in &all {
+                    let observed = labels.observed(other).unwrap();
+                    let normal = labels.join_ids(other, other).unwrap();
+                    assert_eq!(labels.computed(&observed), normal);
+
+                    let passed = labels.passed_on(&[value], LedBy::Data(&observed));
+                    assert_eq!(passed, labels.observe(value, other));
+                    let passed = labels.passed_on(&[value], LedBy::Declared(other));
+                    assert_eq!(passed, labels.declare(value, other));
+
+                    let mut both = labels.observed(value).unwrap();
+                    let combined = labels.combined(&both, &observed).unwrap();
+                    labels.depend(&mut both, other).unwrap();
+                    assert_eq!(combined, both);
+                    let joined = labels.join_ids(value, other).unwrap();
+                    assert_eq!(labels.computed(&both), joined);
+
+                    let mut container = labels.observed(value).unwrap();
+                    labels.certify_together(&mut container, &observed).unwrap();
+                    let normal = labels.join_ids(value, value).unwrap();
+                    let kept = labels.shared_integrity(&normal, other);
+                    assert_eq!(Ok(labels.computed(&container)), kept);
+
+                    let together = labels.passed_on(&[value, other], LedBy::Data(&nothing));
+                    let reversed = labels.passed_on(&[other, value], LedBy::Data(&nothing));
+                    assert_eq!(together, reversed);
+                }
+            }
+        }
+        assert!(labels.observed.len() > 0);
+        let memo = MemoPosition {
+            policy: 1,
+            grants: 0,
+        };
+        labels.advance_positions(memo).unwrap();
+        assert_eq!(labels.observed.len(), 0);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn nothing_observed_leaves_a_value_as_it_is() {
+        let mut labels = LabelDictionary::new();
+        let nothing = Observed::default();
+        assert!(nothing.is_empty());
+        assert_eq!(labels.computed(&nothing), labels.public());
+        for value in every_label(&mut labels) {
+            let input = labels.observed(&value).unwrap();
+            assert_eq!(labels.combined(&input, &nothing).unwrap(), input);
+            assert_eq!(labels.combined(&nothing, &input).unwrap(), input);
+            let passed = labels.passed_on(&[&value], LedBy::Data(&nothing));
+            assert_eq!(passed, Ok(value));
+        }
+        // Something public is an input too. It has no certificate.
+        let public = labels.public();
+        assert!(!labels.observed(&public).unwrap().is_empty());
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn one_value_from_several_sources_keeps_the_evidence_that_all_have() {
+        let mut labels = LabelDictionary::new();
+        let certificates = every_certificate();
+        let alice = Atom::User("did:alice".into());
+        let bob = Atom::User("did:bob".into());
+        let label = |labels: &mut LabelDictionary, reader: &Atom, integrity: &[_]| {
+            let label = Label {
+                integrity: integrity.to_vec(),
+                ..readers(std::slice::from_ref(reader))
+            };
+            labels.intern(label).unwrap()
+        };
+        let everything = label(&mut labels, &alice, &certificates);
+        let nothing = Observed::default();
+        for certificate in &certificates {
+            let shared = std::slice::from_ref(certificate);
+            let other = label(&mut labels, &bob, shared);
+            for sources in [[&everything, &other], [&other, &everything]] {
+                let passed = labels.passed_on(&sources, LedBy::Data(&nothing)).unwrap();
+                let passed = labels.resolve(&passed).unwrap();
+                assert_eq!(passed.integrity(), shared);
+                assert_eq!(passed.confidentiality().len(), 2);
+            }
+        }
+        // A new value has no source. Only what led to it counts.
+        let observed = labels.observed(&everything).unwrap();
+        let computed = labels.computed(&observed);
+        assert_eq!(
+            labels.passed_on(&[], LedBy::Data(&observed)),
+            Ok(computed.clone())
+        );
+        assert_eq!(
+            labels.passed_on(&[], LedBy::Declared(&everything)),
+            Ok(computed)
+        );
+    }
+
+    #[test]
+    fn only_the_unchanged_value_answers_who_wrote_it() {
+        use crate::IntegrityAtom::{AuthoredBy, AuthoredFor, PolicyCertified};
+        let mut labels = LabelDictionary::new();
+        let alice = Atom::User("did:alice".into());
+        let clearance = Clearance::new(
+            &make_principal(0, std::slice::from_ref(&alice)),
+            &[],
+            MemoPosition::default(),
+            None,
+        );
+        let public = labels.public();
+        let shape = Label {
+            integrity: vec![PolicyCertified {
+                policy_id: "checked".into(),
+                enforcer: None,
+            }],
+            ..readers(&[alice])
+        };
+        let expected = labels.intern(shape.clone()).unwrap();
+        for (writer, direct) in [
+            (
+                AuthoredBy {
+                    sender: "did:alice".into(),
+                    message_id: None,
+                },
+                true,
+            ),
+            (
+                AuthoredFor {
+                    principal: "did:alice".into(),
+                    delegate: "did:agent".into(),
+                },
+                false,
+            ),
+        ] {
+            let mut value = shape.clone();
+            value.integrity.push(writer);
+            let value = labels.intern(value).unwrap();
+            let mut inputs = Observed::default();
+            labels.depend(&mut inputs, &value).unwrap();
+            let passed = labels.passed_on(&[&value], LedBy::Data(&inputs)).unwrap();
+            let computed = labels.computed(&inputs);
+            assert_eq!(computed, expected);
+            assert_eq!(labels.without_authorship(&passed), Ok(expected.clone()));
+            assert_eq!(labels.without_authorship(&computed), Ok(expected.clone()));
+
+            let mut subject = |value: &TimedLabel, claim| {
+                labels
+                    .principal_of(&clearance, [value], &public, claim)
+                    .unwrap()
+                    .0
+            };
+            assert_eq!(
+                subject(&passed, PrincipalClaim::AuthoredFor).as_deref(),
+                Some("did:alice")
+            );
+            assert_eq!(
+                subject(&passed, PrincipalClaim::AuthoredBy).as_deref(),
+                direct.then_some("did:alice")
+            );
+            assert_eq!(subject(&computed, PrincipalClaim::AuthoredFor), None);
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn both_a_copy_and_a_new_value_require_the_reader_and_the_live_deadline() {
+        let mut labels = LabelDictionary::new();
+        let alice = Atom::User("did:alice".into());
+        let restricted = labels
+            .intern(readers(std::slice::from_ref(&alice)))
+            .unwrap();
+        let deadline = labels.intern(expires_at(20)).unwrap();
+        let mut inputs = Observed::default();
+        labels.depend(&mut inputs, &restricted).unwrap();
+        labels.depend(&mut inputs, &deadline).unwrap();
+        let public = labels.public();
+        let passed = labels.passed_on(&[&public], LedBy::Data(&inputs)).unwrap();
+        let computed = labels.computed(&inputs);
+        let reader = |now| {
+            Clearance::new(
+                &make_principal(now, std::slice::from_ref(&alice)),
+                &[],
+                MemoPosition::default(),
+                None,
+            )
+        };
+        let live = reader(20);
+        let later = reader(21);
+        let unknown = live.knowing(vec![]);
+        assert!(live.same_except_time(&later));
+        assert!(!live.same_requirements(&unknown));
+        for label in [passed, computed] {
+            assert_eq!(labels.can_access_id(&live, &label), Ok(true));
+            assert_eq!(labels.can_access_id(&unknown, &label), Ok(false));
+            assert_eq!(labels.can_access_id(&later, &label), Ok(false));
+        }
+    }
+
+    #[test]
+    fn a_public_input_drops_a_certificate_only_when_computing_a_new_value() {
+        let mut labels = LabelDictionary::new();
+        let certified = labels
+            .intern(Label {
+                integrity: vec![crate::IntegrityAtom::PolicyCertified {
+                    policy_id: "checked".into(),
+                    enforcer: None,
+                }],
+                ..Default::default()
+            })
+            .unwrap();
+        let public = labels.observed_public();
+        assert!(!public.is_empty());
+        assert_eq!(labels.computed(&public), labels.public());
+        let mut observed = labels.observed(&certified).unwrap();
+        labels
+            .certify_together(&mut observed, &Observed::default())
+            .unwrap();
+        assert_eq!(labels.computed(&observed), certified);
+        labels.certify_together(&mut observed, &public).unwrap();
+        assert_eq!(labels.computed(&observed), labels.public());
+        assert_eq!(
+            labels.passed_on(&[&certified], LedBy::Data(&public)),
+            Ok(certified)
+        );
     }
 
     #[test]
@@ -986,7 +1558,12 @@ mod tests {
         assert_eq!(local.class_id.index, foreign.class_id.index);
         assert_ne!(dictionary.resolve(&local), other.resolve(&foreign));
         let public = dictionary.public();
-        let clearance = Clearance::new(&make_principal(0, &[alice]), &[], MemoPosition::default());
+        let clearance = Clearance::new(
+            &make_principal(0, &[alice]),
+            &[],
+            MemoPosition::default(),
+            None,
+        );
 
         // Populate memos for the local handle that shares the foreign index.
         assert_eq!(dictionary.join_ids(&local, &public), Ok(local.clone()));
@@ -1005,9 +1582,29 @@ mod tests {
             let id = unknown.class_id();
             let fault = KernelFault::UnknownLabel(id);
             assert_eq!(dictionary.get(id), Err(fault));
+            let mut observed = dictionary.observed_public();
+            let before = observed.clone();
+            let invalid = Observed(Some(unknown.clone()));
+            for inputs in [Observed::default(), before.clone()] {
+                assert_eq!(dictionary.combined(&invalid, &inputs), Err(fault));
+                assert_eq!(dictionary.combined(&inputs, &invalid), Err(fault));
+            }
+            assert_eq!(dictionary.observed(&unknown), Err(fault));
+            assert_eq!(dictionary.depend(&mut observed, &unknown), Err(fault));
+            assert_eq!(observed, before);
+            assert_eq!(
+                dictionary.passed_on(&[&unknown], LedBy::Data(&observed)),
+                Err(fault)
+            );
+            assert_eq!(
+                dictionary.passed_on(&[&local, &unknown], LedBy::Data(&observed)),
+                Err(fault)
+            );
             assert_eq!(dictionary.resolve(&unknown), Err(fault));
             assert_eq!(dictionary.join_ids(&unknown, &public), Err(fault));
             assert_eq!(dictionary.join_ids(&public, &unknown), Err(fault));
+            assert_eq!(dictionary.with_writer(&unknown, &public), Err(fault));
+            assert_eq!(dictionary.with_writer(&public, &unknown), Err(fault));
             assert_eq!(dictionary.shared_integrity(&unknown, &public), Err(fault));
             assert_eq!(dictionary.shared_integrity(&public, &unknown), Err(fault));
             assert_eq!(dictionary.can_write_ids(&unknown, &public), Err(fault));
@@ -1027,7 +1624,12 @@ mod tests {
         for (now, early_allowed, late_allowed) in
             [(20, true, true), (30, false, true), (31, false, false)]
         {
-            let clearance = Clearance::new(&make_principal(now, &[]), &[], MemoPosition::default());
+            let clearance = Clearance::new(
+                &make_principal(now, &[]),
+                &[],
+                MemoPosition::default(),
+                None,
+            );
             assert_eq!(
                 dictionary.can_access_id(&clearance, &early),
                 Ok(early_allowed)
@@ -1044,7 +1646,8 @@ mod tests {
         let joined = dictionary.join_ids(&late, &early).unwrap();
         assert_eq!(joined.class_id(), early.class_id());
         assert_eq!(dictionary.equivalent_ids(&joined, &early), Ok(true));
-        let after_early = Clearance::new(&make_principal(21, &[]), &[], MemoPosition::default());
+        let after_early =
+            Clearance::new(&make_principal(21, &[]), &[], MemoPosition::default(), None);
         assert_eq!(dictionary.can_access_id(&after_early, &joined), Ok(false));
         assert_eq!(dictionary.join_ids(&early, &late), Ok(joined));
 
@@ -1058,6 +1661,25 @@ mod tests {
 
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
+    fn a_trace_keeps_the_branch_when_an_operation_has_no_operands() {
+        let mut labels = LabelDictionary::new();
+        let facts = [Atom::User("did:alice".into())];
+        let reader = Clearance::new(
+            &make_principal(0, &facts),
+            &[],
+            MemoPosition::default(),
+            None,
+        );
+        let private = labels.intern(readers(&facts)).unwrap();
+        let branch = labels.observed(&private).unwrap();
+        let (result, trace) =
+            labels.traced(|labels| labels.combined(&branch, &Observed::default()).unwrap());
+        assert_eq!(result, branch);
+        assert_eq!(labels.met(&trace, &reader).unwrap(), private);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
     fn a_trace_keeps_a_clause_that_a_stricter_one_absorbs() {
         let person = |name: &str| Atom::User(name.into());
         let mut labels = LabelDictionary::default();
@@ -1065,7 +1687,12 @@ mod tests {
         let first = labels.intern(readers(&[person("a")])).unwrap();
         let own = labels.intern(readers(&[person("b")])).unwrap();
         let facts = [person("b")];
-        let second = Clearance::new(&make_principal(0, &facts), &[], MemoPosition::default());
+        let second = Clearance::new(
+            &make_principal(0, &facts),
+            &[],
+            MemoPosition::default(),
+            None,
+        );
 
         // The second time, the join comes from the memo.
         for _ in 0..2 {
@@ -1077,6 +1704,20 @@ mod tests {
         for _ in 0..2 {
             let (_, trace) = labels.traced(|labels| labels.observe(&first, &both).unwrap());
             assert_eq!(labels.met(&trace, &second).unwrap(), both);
+            let observed = labels.observed(&both).unwrap();
+            let (_, trace) = labels
+                .traced(|labels| labels.passed_on(&[&first], LedBy::Data(&observed)).unwrap());
+            assert_eq!(labels.met(&trace, &second).unwrap(), both);
+            let branch = labels.observed(&first).unwrap();
+            let mut accumulated = branch.clone();
+            let (_, trace) =
+                labels.traced(|labels| labels.depend(&mut accumulated, &both).unwrap());
+            assert_eq!(accumulated, branch);
+            assert_eq!(labels.met(&trace, &second).unwrap(), both);
+            for base in [Observed::default(), branch] {
+                let (_, trace) = labels.traced(|labels| labels.combined(&base, &observed).unwrap());
+                assert_eq!(labels.met(&trace, &second).unwrap(), both);
+            }
             assert!(labels.absorbs(&first, &both));
             let (_, trace) = labels.traced(|labels| {
                 assert!(!labels.absorbs(&first, &both));
@@ -1092,6 +1733,7 @@ mod tests {
         let (_, trace) = labels.traced(|labels| {
             labels.untraced(|labels| labels.join_ids(&own, &both).unwrap());
             labels.declare(&both, &own).unwrap();
+            labels.passed_on(&[], LedBy::Declared(&both)).unwrap();
             labels.can_access_id(&second, &first).unwrap()
         });
         assert_eq!(labels.met(&trace, &second).unwrap(), labels.public());
@@ -1111,7 +1753,12 @@ mod tests {
         };
         let mut labels = LabelDictionary::new();
         let facts = [person("b")];
-        let second = Clearance::new(&make_principal(0, &facts), &[], MemoPosition::default());
+        let second = Clearance::new(
+            &make_principal(0, &facts),
+            &[],
+            MemoPosition::default(),
+            None,
+        );
         let mut met = |clauses: &[&str], units: &[&str]| {
             let plain = Label {
                 confidentiality: clauses.iter().map(|name| vec![person(name)]).collect(),
@@ -1159,7 +1806,12 @@ mod tests {
             principal: "ada".into(),
         };
         let clearance = |facts: &[Atom]| {
-            Clearance::new(&make_principal(0, facts), &[], MemoPosition::default())
+            Clearance::new(
+                &make_principal(0, facts),
+                &[],
+                MemoPosition::default(),
+                None,
+            )
         };
         let before = clearance(&[person.clone(), member]);
         let after = clearance(&[person]);
@@ -1186,7 +1838,12 @@ mod tests {
         let both = labels.join_ids(&early, &late).unwrap();
         let public = labels.public();
         for (now, expected) in [(20, both), (21, late), (31, public)] {
-            let reader = Clearance::new(&make_principal(now, &[]), &[], MemoPosition::default());
+            let reader = Clearance::new(
+                &make_principal(now, &[]),
+                &[],
+                MemoPosition::default(),
+                None,
+            );
             assert_eq!(labels.met(&trace, &reader).unwrap(), expected, "at {now}");
         }
     }
@@ -1373,7 +2030,12 @@ mod tests {
         let second_id = second.intern(label).unwrap();
         assert_ne!(first_id.class_id.index, second_id.class_id.index);
 
-        let clearance = Clearance::new(&make_principal(0, &[reader]), &[], MemoPosition::default());
+        let clearance = Clearance::new(
+            &make_principal(0, &[reader]),
+            &[],
+            MemoPosition::default(),
+            None,
+        );
         for (dictionary, id) in [(&mut first, first_id), (&mut second, second_id)] {
             let public = dictionary.public();
             assert_eq!(dictionary.join_ids(&public, &id), Ok(id.clone()));
@@ -1401,9 +2063,9 @@ mod tests {
                 grants: 1,
             },
         ] {
-            let live = Clearance::new(&make_principal(30, &facts), &[], previous);
-            let revoked = Clearance::new(&make_principal(30, &[]), &[], previous);
-            let later = Clearance::new(&make_principal(31, &facts), &[], previous);
+            let live = Clearance::new(&make_principal(30, &facts), &[], previous, None);
+            let revoked = Clearance::new(&make_principal(30, &[]), &[], previous, None);
+            let later = Clearance::new(&make_principal(31, &facts), &[], previous, None);
             let before = dictionary.access.len();
             assert_eq!(dictionary.can_access_id(&live, &label), Ok(true));
             assert_eq!(dictionary.can_access_id(&live, &label), Ok(true));
@@ -1439,7 +2101,7 @@ mod tests {
                     proposed: previous
                 })
             );
-            let after_revocation = Clearance::new(&make_principal(30, &[]), &[], position);
+            let after_revocation = Clearance::new(&make_principal(30, &[]), &[], position, None);
             assert_eq!(
                 dictionary.can_access_id(&after_revocation, &label),
                 Ok(false)

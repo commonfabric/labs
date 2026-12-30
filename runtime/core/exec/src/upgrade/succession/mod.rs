@@ -24,7 +24,7 @@ pub fn can_upgrade_plan(
 }
 
 fn owner_can_upgrade(members: &Members, actor: PrincipalId) -> bool {
-    role(members, actor, false) == Some(Role::Owner)
+    role(members, actor) == Some(Role::Owner)
 }
 
 /// The declaration and complete compile inputs of a manifest-backed save.
