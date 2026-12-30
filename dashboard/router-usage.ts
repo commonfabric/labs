@@ -484,6 +484,9 @@ export interface Totals {
    */
   clients: number;
 
+  /** The most clients of one router: at least so many are different ones. */
+  clientsLeast: number;
+
   /** What one client received: the highest of the routers' numbers. */
   clientMedian: number;
   clientP99: number;
@@ -496,7 +499,42 @@ export interface Totals {
   /** Addresses with a failed sign-in, and the most from one of them. */
   addressesFailing: number;
   signInsFailed: number;
+
+  /** How many clients met each of `TROUBLES`. */
+  troubled: Record<Trouble, Count>;
+
+  /**
+   * How many clients were refused something. The reports count the clients of
+   * each kind of refusal alone, so this is the number of the highest kind.
+   */
+  refused: Count;
+
+  /**
+   * The least part of what all clients received that went to one of them, or
+   * undefined when nothing was sent.
+   */
+  busiestShare?: number;
 }
+
+/** A number of clients in the reports of several routers. */
+export interface Count {
+  /** The highest of the routers' numbers: at least so many clients. */
+  least: number;
+
+  /** The routers' numbers added up. A client of two routers counts at each. */
+  added: number;
+}
+
+/** What the router refuses a client, and the resource that counts it. */
+export const REFUSALS = [
+  "refusals",
+  "route-limit-refusals",
+  "streams-refused-by-host",
+] as const;
+
+/** What can go wrong for a client. */
+export const TROUBLES = [...REFUSALS, "broken-streams"] as const;
+export type Trouble = typeof TROUBLES[number];
 
 /** Several routers' reports taken together, as one on `hour`. */
 function together(hour: number, reports: readonly RouterHour[]): Totals {
@@ -509,28 +547,52 @@ function together(hour: number, reports: readonly RouterHour[]): Totals {
     usage.get(usageKey("principal", "bytes-to-client")) ?? []
   );
   const highest = (numbers: number[]) => maxOf([0, ...numbers]);
+  const counted = (numbers: number[]): Count => ({
+    least: highest(numbers),
+    added: sum(numbers),
+  });
+  const clientsWith = (trouble: Trouble) =>
+    counted(all("principal", trouble, "scopes"));
+  const clients = counted(reports.map(({ usage }) =>
+    highest(
+      [...usage].map(([key, { scopes }]) =>
+        key.startsWith(usageKey("principal", "")) ? scopes : 0
+      ),
+    )
+  ));
+  const bytesToClients = sum(all("everything", "bytes-to-client", "max"));
+  const clientMax = highest(received.map((usage) => usage.max));
   return {
     hour,
     covered: minOf(reports.map(({ covered }) => covered)),
-    bytesToClients: sum(all("everything", "bytes-to-client", "max")),
+    bytesToClients,
     bytesFromClients: sum(all("everything", "bytes-from-client", "max")),
     requests: sum(all("everything", "requests", "max")),
-    clients: sum(reports.map(({ usage }) =>
-      highest(
-        [...usage].map(([key, { scopes }]) =>
-          key.startsWith(usageKey("principal", "")) ? scopes : 0
-        ),
-      )
-    )),
+    clients: clients.added,
+    clientsLeast: clients.least,
     clientMedian: highest(received.map((usage) => usage.median)),
     clientP99: highest(received.map((usage) => usage.p99)),
-    clientMax: highest(received.map((usage) => usage.max)),
+    clientMax,
     keysPastLimit: sum(all("principal", "connections-past-limit", "scopes")),
     connectionsPastLimit: highest(
       all("principal", "connections-past-limit", "max"),
     ),
     addressesFailing: sum(all("address", "sign-ins-failed", "scopes")),
     signInsFailed: highest(all("address", "sign-ins-failed", "max")),
+    troubled: {
+      "refusals": clientsWith("refusals"),
+      "route-limit-refusals": clientsWith("route-limit-refusals"),
+      "streams-refused-by-host": clientsWith("streams-refused-by-host"),
+      "broken-streams": clientsWith("broken-streams"),
+    },
+    refused: counted(reports.map(({ usage }) =>
+      highest(REFUSALS.map((resource) =>
+        usage.get(usageKey("principal", resource))?.scopes ?? 0
+      ))
+    )),
+    busiestShare: bytesToClients > 0
+      ? Math.min(1, clientMax / bytesToClients)
+      : undefined,
   };
 }
 

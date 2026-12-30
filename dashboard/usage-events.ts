@@ -47,7 +47,7 @@ export interface UsageEvent {
   link?: string;
 }
 
-const WHICH_SERVICE =
+export const WHICH_SERVICE =
   "https://github.com/commonfabric/infra/blob/main/tofu/core-budget/README.md#which-service-used-the-tokens";
 
 export const utc = (time: number): string =>

@@ -38,9 +38,10 @@ import {
 } from "../router-usage-page.ts";
 import { themedChartSeries } from "../theme.ts";
 import type { Tile, TileView } from "../types.ts";
+import { USAGE_PATH, usagePage } from "../usage-overview.ts";
 import {
-  USAGE_PATH,
-  usagePage,
+  USAGE_DETAILS_PATH,
+  usageDetailsPage,
   type UsageRead,
   usageStatus,
 } from "../usage-page.ts";
@@ -156,8 +157,12 @@ export function createUsage(clock: () => number = Date.now): Tile {
     routes: [{
       path: USAGE_PATH,
       live: true,
+      handler: () => livePageResponse(usagePage(read, clock())),
+    }, {
+      path: USAGE_DETAILS_PATH,
+      live: true,
       handler: (_request, url) =>
-        livePageResponse(usagePage(read, clock(), url.searchParams)),
+        livePageResponse(usageDetailsPage(read, clock(), url.searchParams)),
     }, {
       path: ROUTER_USAGE_PATH,
       live: true,

@@ -1,0 +1,404 @@
+/**
+ * The page behind the usage tile, the most important first: whether clients are
+ * served, what needs somebody, how trouble and one client's load went together
+ * in each hour, how each part of the system stands, and the last events. The
+ * details are on pages of their own (`usage-page.ts`, `router-usage-page.ts`).
+ *
+ * Everybody on the tailnet can open it, so it shows only what names nobody.
+ */
+
+import { maxOf } from "@commonfabric/collections/math";
+
+import { aiToday } from "./ai-usage.ts";
+import { ROUTER_USAGE_HOURS } from "./config.ts";
+import type { LivePageContent } from "./live-page.ts";
+import {
+  HOUR_MS,
+  lastWritten,
+  settingsHeld,
+  type Totals,
+} from "./router-usage.ts";
+import { ROUTER_USAGE_PATH } from "./router-usage-page.ts";
+import { statusDotRules } from "./status-dot.ts";
+import {
+  compactSpan,
+  escapeHtml,
+  groupDigits,
+  STATUS_DOT,
+} from "./tile-render-values.ts";
+import { themedChartSeries } from "./theme.ts";
+import type { Status } from "./types.ts";
+import { usageEvents, utc } from "./usage-events.ts";
+import {
+  LEVELS,
+  USAGE_DETAILS_PATH,
+  type UsageRead,
+} from "./usage-page.ts";
+import {
+  clientsText,
+  HEAVY_PART,
+  hourText,
+  lastReported,
+  nearestLimit,
+  outOf,
+  plural,
+  type Problem,
+  problems,
+  reportedHours,
+  verdict,
+} from "./usage-problems.ts";
+
+/** Where the page lives, and what the tile links to. */
+export const USAGE_PATH = "/usage";
+
+/** How many events the page shows of the history. */
+const LATELY = 5;
+
+const dot = (status: Status) =>
+  `<span class="dot ${STATUS_DOT[status]}"></span>`;
+
+const percent = (share: number) =>
+  share > 0 && share < 0.01 ? "under 1%" : `${Math.floor(100 * share)}%`;
+
+function figure(name: string, value: string, about: string): string {
+  return `<div class="figure"><small>${escapeHtml(name)}</small><b>${
+    escapeHtml(value)
+  }</b><span>${escapeHtml(about)}</span></div>`;
+}
+
+function top(read: UsageRead, found: readonly Problem[], now: number): string {
+  const { status, text, about } = verdict(read, found, now);
+  const last = lastReported(read, now);
+  const nearest = nearestLimit(read, now);
+  const broken = last?.troubled["broken-streams"].least ?? 0;
+  const age = last ? now - last.hour - HOUR_MS : 0;
+  const refused = last?.refused.least ?? 0;
+  return `<section class="verdict ${STATUS_DOT[status]}"><h1>${dot(status)}${
+    escapeHtml(text)
+  }</h1><p>${escapeHtml(about)}</p></section>
+  <div class="figures">${
+    figure(
+      "clients served",
+      last ? clientsText(last) : "—",
+      last
+        ? age > HOUR_MS
+          ? `in an hour that ended ${compactSpan(age)} ago`
+          : "in the last hour reported"
+        : "no hour reported",
+    )
+  }${
+    figure(
+      "refused something",
+      !last ? "—" : refused === 0 ? "0" : `${groupDigits(refused)} or more`,
+      last
+        ? `${outOf(last, last.refused)}; ${
+          broken === 0
+            ? "no stream broke"
+            : `a stream broke for ${groupDigits(broken)} or more`
+        }`
+        : "",
+    )
+  }${figure("response time", "—", "not measured yet")}${
+    figure(
+      "nearest limit",
+      nearest ? percent(nearest.share) : "—",
+      nearest ? `${nearest.what}: ${nearest.when}` : "no limit was reported in the last two hours",
+    )
+  }</div>`;
+}
+
+function card(one: Problem): string {
+  const command = one.command
+    ? `<code>${escapeHtml(one.command)}</code>`
+    : "";
+  const row = (name: string, text: string) =>
+    `<dt>${name}</dt><dd>${text}</dd>`;
+  return `<article class="${STATUS_DOT[one.status]}"><h3>${dot(one.status)}${
+    escapeHtml(one.title)
+  }</h3><dl>${row("Who and when", escapeHtml(one.who))}${
+    row("Probable cause", escapeHtml(one.cause))
+  }${
+    row(
+      "What to do",
+      `${escapeHtml(one.todo)} <a href="${escapeHtml(one.link.href)}">${
+        escapeHtml(one.link.text)
+      }</a>${command}`,
+    )
+  }</dl></article>`;
+}
+
+const attention = (found: readonly Problem[]) =>
+  found.length === 0
+    ? ""
+    : `<section><h2>needs attention</h2>${found.map(card).join("")}</section>`;
+
+const SHARE_COLOR = themedChartSeries("#6ea8fe").color;
+const WIDTH = 720;
+const HIGH = 96;
+const LOW = 64;
+const GAP = 30;
+
+/** What the hours together show of one client's load and others' trouble. */
+function together(hours: readonly Totals[]): string {
+  const trouble = hours.filter(({ refused }) => refused.least > 0);
+  if (trouble.length === 0) {
+    return `No client was refused anything in the ${
+      plural(hours.length, "hour")
+    } that the routers reported.`;
+  }
+  const heavy = (hour: Totals) =>
+    hour.clients > 1 && (hour.busiestShare ?? 0) >= HEAVY_PART;
+  const both = trouble.filter(heavy).length;
+  const without = hours.filter((hour) => heavy(hour) && hour.refused.least === 0);
+  const half = `${Math.round(100 * HEAVY_PART)}%`;
+  const said = `Clients were refused something in ${
+    plural(trouble.length, "hour")
+  } of ${groupDigits(hours.length)}.`;
+  if (both === 0) {
+    return `${said} In none of these did one client receive ${half} of all data.`;
+  }
+  return `${said} In ${
+    trouble.length === 1 ? "that hour" : `${groupDigits(both)} of these`
+  }, one client received at least ${half} of all data. ` +
+    (without.length === 0
+      ? "That never happened in an hour without a refusal."
+      : `That also happened in ${
+        plural(without.length, "hour")
+      } without a refusal.`) +
+    " Hours that agree do not show that one is the cause of the other.";
+}
+
+/** Clients in trouble, and the busiest client's part, hour by hour. */
+function effect(read: UsageRead, now: number): string {
+  const end = Math.ceil(now / HOUR_MS) * HOUR_MS;
+  const start = end - ROUTER_USAGE_HOURS * HOUR_MS;
+  const hours = reportedHours(read).filter(({ hour }) => hour >= start);
+  if (hours.length === 0) return "";
+  const most = maxOf([1, ...hours.map(({ clientsLeast }) => clientsLeast)]);
+  const step = WIDTH / ROUTER_USAGE_HOURS;
+  const rect = (
+    kind: string,
+    x: number,
+    width: number,
+    base: number,
+    height: number,
+  ) =>
+    height <= 0
+      ? ""
+      : `<rect class="${kind}" x="${x.toFixed(1)}" y="${
+        (base - Math.max(height, 1.5)).toFixed(1)
+      }" width="${width.toFixed(1)}" height="${
+        Math.max(height, 1.5).toFixed(1)
+      }"/>`;
+  const columns = hours.map((one) => {
+    const x = (one.hour - start) / HOUR_MS * step;
+    const tall = (count: number) => (HIGH - 6) * count / most;
+    const broken = one.troubled["broken-streams"].least;
+    const share = one.busiestShare;
+    const text = [
+      `${utc(one.hour)} UTC`,
+      `clients: ${clientsText(one)}`,
+      `refused something: at least ${groupDigits(one.refused.least)}`,
+      `with a stream that broke: at least ${groupDigits(broken)}`,
+      share === undefined
+        ? "nothing was sent"
+        : `the busiest client received ${percent(share)} of all data`,
+    ].join("\n");
+    return rect("all", x + 1, step - 2, HIGH, tall(one.clientsLeast)) +
+      rect("refused", x + 1, (step - 2) / 2, HIGH, tall(one.refused.least)) +
+      rect("broken", x + step / 2, (step - 2) / 2, HIGH, tall(broken)) +
+      rect(
+        one.refused.least > 0 ? "share also" : "share",
+        x + 1,
+        step - 2,
+        HIGH + GAP + LOW,
+        LOW * (share ?? 0),
+      ) +
+      `<rect class="over" x="${x.toFixed(1)}" y="0" width="${
+        step.toFixed(1)
+      }" height="${HIGH + GAP + LOW}"><title>${text}</title></rect>`;
+  });
+  const half = HIGH + GAP + LOW * (1 - HEAVY_PART);
+  const legend = [
+    ["all", "clients"],
+    ["refused", "refused something"],
+    ["broken", "had a stream that broke, or left without closing"],
+    ["share", "the busiest client's part of all data sent"],
+  ].map(([kind, text]) => `<span><i class="${kind}"></i>${text}</span>`);
+  return `<section><h2>effect on clients, hour by hour</h2>
+    <p class="said">${together(hours)}</p>
+    <figure><div class="scale"><span>clients in each hour, at least · highest ${
+    groupDigits(most)
+  }</span></div><div class="plot"><span>the busiest client's part of all data sent, at least</span><svg viewBox="0 0 ${WIDTH} ${
+    HIGH + GAP + LOW
+  }" preserveAspectRatio="none" role="img" aria-label="clients, those in trouble, and the busiest client's part of all data, in each hour"><line x1="0" x2="${WIDTH}" y1="${HIGH}" y2="${HIGH}"/><line class="half" x1="0" x2="${WIDTH}" y1="${half}" y2="${half}"/>${
+    columns.join("")
+  }</svg></div><div class="axis"><span>${utc(start)}</span><span>dashed line: one client receives ${
+    Math.round(100 * HEAVY_PART)
+  }% of all data</span><span>${utc(end)} UTC</span></div><div class="legend">${
+    legend.join("")
+  }</div></figure>
+    <p class="note">A client is a key. A person can have several, and a client of two routers counts at each, so the numbers are given as the least and the most. A gap is an hour that no router reported, as when nobody used it. The reports do not say whether the busiest client is among those in trouble.</p></section>`;
+}
+
+/** How each part of the system stands, and what the page cannot see. */
+function parts(read: UsageRead, now: number): string {
+  const { routers, routersFailure, ai, aiFailure } = read;
+  const last = lastReported(read, now);
+  const written = routers && lastWritten(routers);
+  const rows: [string, Status, string][] = [];
+  for (const { deployment, held } of routers
+    ? settingsHeld(routers.history, now)
+    : []) {
+    rows.push([
+      `Routers: ${deployment}`,
+      held.length > 0 ? "good" : "unknown",
+      held.length > 0
+        ? `${plural(held.length, "router")} known to run`
+        : "no router is known to run",
+    ]);
+  }
+  const hosts = last?.troubled["streams-refused-by-host"].least ?? 0;
+  const broken = last?.troubled["broken-streams"].least ?? 0;
+  rows.push([
+    "Space hosts",
+    "unknown",
+    `Not seen from here, only what clients met. In the last hour reported, ${
+      hosts + broken === 0
+        ? "no host refused a stream and none broke."
+        : [
+          ...hosts > 0 ? [`a host refused a stream of at least ${plural(hosts, "client")}`] : [],
+          ...broken > 0 ? [`a stream broke for at least ${plural(broken, "client")}`] : [],
+        ].join(", and ") + "."
+    }`,
+  ]);
+  rows.push([
+    "AI gateway",
+    "unknown",
+    "Not seen from here. Only its token counter reports.",
+  ]);
+  const today = ai && aiToday(ai, now);
+  const lost = ai?.days.at(-1)?.lostLines ?? 0;
+  rows.push([
+    "AI token counter",
+    !ai || aiFailure || !today?.written ? "unknown" : lost > 0 ? "warn" : "good",
+    aiFailure
+      ? `Cannot be read: ${aiFailure.reason}.`
+      : !ai
+      ? "Its lines do not reach this dashboard yet."
+      : !today?.written
+      ? "It has not reported today. It reports with the first call."
+      : `Last line ${compactSpan(now - today.written)} ago${
+        today.restarted
+          ? `. It started again at ${utc(today.restarted)} UTC`
+          : ""
+      }${lost > 0 ? `. It lost ${plural(lost, "line")}` : ""}.`,
+  ]);
+  const damaged = routers?.damaged.length ?? 0;
+  const silent = routers?.silent.length ?? 0;
+  rows.push([
+    "Router reports",
+    routersFailure || written === undefined
+      ? "unknown"
+      : damaged + silent > 0
+      ? "warn"
+      : "good",
+    routersFailure
+      ? `Cannot be read since ${utc(routersFailure.since)} UTC: ${routersFailure.reason}.`
+      : written === undefined
+      ? `None in ${ROUTER_USAGE_HOURS} hours.`
+      : `Last one ${compactSpan(now - written)} ago. ${
+        damaged === 0
+          ? "None arrived damaged"
+          : `${plural(damaged, "line")} arrived damaged`
+      } in ${ROUTER_USAGE_HOURS} hours.`,
+  ]);
+  return `<section><h2>state of the system</h2><table>${
+    rows.map(([name, status, text]) =>
+      `<tr><td class="part">${dot(status)}${escapeHtml(name)}</td><td>${
+        escapeHtml(text)
+      }</td></tr>`
+    ).join("")
+  }</table></section>`;
+}
+
+function lately({ routers, ai }: UsageRead): string {
+  const events = usageEvents(routers?.history, ai)
+    .filter(({ level }) => level !== "routine").slice(0, LATELY);
+  const rows = events.map(({ at, level, text, where }) =>
+    `<tr><td class="when">${utc(at)}</td><td class="part">${
+      dot(LEVELS[level].status)
+    }${LEVELS[level].name}</td><td>${escapeHtml(text)}</td><td>${
+      escapeHtml(where ?? "")
+    }</td></tr>`
+  );
+  const table = rows.length === 0
+    ? `<p class="empty">Nothing important happened.</p>`
+    : `<table>${rows.join("")}</table>`;
+  return `<section><h2>lately</h2>${table}<p class="more"><a href="${USAGE_DETAILS_PATH}#history">the whole history</a></p></section>`;
+}
+
+const DETAILS = `<section><h2>details</h2><nav>${
+  [
+    [`${USAGE_DETAILS_PATH}#limits`, "All limits and blocks in force"],
+    [`${USAGE_DETAILS_PATH}#ai`, "AI use by service and day"],
+    [`${USAGE_DETAILS_PATH}#history`, "History, with filters"],
+    [ROUTER_USAGE_PATH, "Hourly charts of each router"],
+  ].map(([href, text]) => `<a href="${href}">${text}</a>`).join("")
+}</nav></section>`;
+
+const STYLES = `
+  ${statusDotRules(11)}
+  section+section,.figures+section{margin-top:30px}
+  .verdict{border-left:5px solid var(--status-unknown);background:var(--surface);border-radius:8px;padding:16px 20px}
+  .verdict.green{border-color:var(--status-good)}.verdict.amber{border-color:var(--status-warn)}.verdict.red{border-color:var(--status-bad)}
+  h1{font-size:26px;line-height:1.25;font-weight:650;margin:0;display:flex;align-items:baseline;gap:12px}
+  .verdict p{margin:6px 0 0 23px;font-size:13px;color:var(--text-muted)}
+  .figures{display:grid;grid-template-columns:repeat(auto-fit,minmax(200px,1fr));gap:12px;margin-top:12px}
+  .figure{background:var(--surface);border:1px solid var(--border);border-radius:8px;padding:12px 16px}
+  .figure small,.figure span{display:block;font-size:12px;color:var(--text-muted)}
+  .figure b{display:block;font-size:30px;font-weight:600;margin:2px 0;font-variant-numeric:tabular-nums}
+  article{background:var(--surface);border:1px solid var(--border);border-left:4px solid var(--status-warn);border-radius:8px;padding:14px 18px}
+  article.red{border-left-color:var(--status-bad)}article.gray{border-left-color:var(--status-unknown)}
+  article+article{margin-top:10px}
+  h3{font-size:16px;font-weight:600;margin:0 0 8px;display:flex;align-items:baseline;gap:9px}
+  dl{display:grid;grid-template-columns:112px 1fr;gap:5px 14px;margin:0;font-size:13px;line-height:1.45}
+  dt{color:var(--text-muted)}dd{margin:0;min-width:0}
+  code{display:block;margin-top:7px;padding:7px 10px;background:var(--page);border:1px solid var(--border);border-radius:6px;font-size:12px;overflow-x:auto;white-space:nowrap}
+  dd a,nav a,.more a{color:var(--accent);text-decoration:none}
+  .said{font-size:14px;margin:0 0 10px;line-height:1.45}
+  figure{margin:0;background:var(--surface);border:1px solid var(--border);border-radius:8px;padding:12px 14px}
+  .plot{position:relative}.plot span{position:absolute;top:102px;font-size:11px;color:var(--text-faint)}
+  figure svg{display:block;width:100%;height:190px;border-bottom:1px solid var(--border-strong)}
+  line{stroke:var(--border-strong);vector-effect:non-scaling-stroke}line.half{stroke-dasharray:4 4}
+  .scale,.axis{display:flex;justify-content:space-between;font-size:11px;color:var(--text-faint);margin:4px 0}
+  .all{fill:var(--border-strong);background:var(--border-strong)}
+  .refused{fill:var(--status-bad);background:var(--status-bad)}
+  .broken{fill:var(--status-warn);background:var(--status-warn)}
+  .share{fill:${SHARE_COLOR};background:${SHARE_COLOR};opacity:.55}.also{opacity:1}
+  .over{fill:transparent}.over:hover{fill:var(--divider);fill-opacity:.5}
+  .legend{display:flex;gap:16px;flex-wrap:wrap;font-size:12px;color:var(--text-muted);margin-top:8px}
+  .legend i{display:inline-block;width:9px;height:9px;border-radius:2px;margin-right:6px}
+  p.note{margin:8px 0 0}
+  table{border-collapse:collapse;width:100%;font-size:13px}
+  td{padding:7px 16px 7px 0;border-bottom:1px solid var(--divider);vertical-align:baseline}
+  .part,.when{white-space:nowrap}.part .dot{margin-right:8px}
+  .when{color:var(--text-muted);font-variant-numeric:tabular-nums}
+  .more{font-size:13px;margin:8px 0 0}
+  nav{display:flex;flex-wrap:wrap;gap:10px}
+  nav a{font-size:13px;border:1px solid var(--border);border-radius:8px;padding:8px 14px;background:var(--surface)}
+  @media(max-width:600px){dl{grid-template-columns:1fr}dd{margin-bottom:6px}h1{font-size:21px}}`;
+
+/** The page for what was `read`, as it stands at `now`. */
+export function usagePage(read: UsageRead, now: number): LivePageContent {
+  const found = problems(read, now);
+  const last = lastReported(read, now);
+  return {
+    title: "Usage and limits",
+    styles: STYLES,
+    head: last ? `last hour reported: ${hourText(last.hour)}` : "",
+    status: verdict(read, found, now).status,
+    body: top(read, found, now) + attention(found) + effect(read, now) +
+      parts(read, now) + lately(read) + DETAILS,
+  };
+}

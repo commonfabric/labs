@@ -1,7 +1,7 @@
 /**
- * The page behind the usage tile. It shows what is near a limit or past one
- * now, the AI use of each service against its daily ceiling, and a history of
- * usage events, which links in the page filter by level and by kind.
+ * The details behind the usage page (`usage-overview.ts`): what is near a limit
+ * or past one now, the AI use of each service against its daily ceiling, and a
+ * history of usage events, which links in the page filter by level and by kind.
  *
  * Everybody on the tailnet can open it, so it shows only what names nobody.
  */
@@ -56,13 +56,13 @@ import {
   utc,
 } from "./usage-events.ts";
 
-/** Where the page lives, and what the tile links to. */
-export const USAGE_PATH = "/usage";
+/** Where the page lives. */
+export const USAGE_DETAILS_PATH = "/usage-details";
 
 /** How many events one page of the history holds. */
 const EVENTS_SHOWN = 100;
 
-const LEVELS: Record<EventLevel, { name: string; status: Status }> = {
+export const LEVELS: Record<EventLevel, { name: string; status: Status }> = {
   look: { name: "needs a look", status: "bad" },
   notable: { name: "notable", status: "warn" },
   routine: { name: "routine", status: "unknown" },
@@ -244,7 +244,7 @@ function nowSection(read: UsageRead, now: number): string {
   const unread = !routers && !problems
     ? item("unknown", "The dashboard has not read the routers' reports.")
     : "";
-  return `<section><h2>now</h2><ul class="found">${problems}${found}${nothing}${unread}</ul>${
+  return `<section id="limits"><h2>limits and blocks</h2><ul class="found">${problems}${found}${nothing}${unread}</ul>${
     routers ? routerLimits(routers, now) : ""
   }${routers ? blocks(routers, now) : ""}
   <p class="note"><a href="${ROUTER_USAGE_PATH}">Hourly charts of each router</a></p></section>`;
@@ -385,7 +385,7 @@ function aiSection({ ai, aiFailure }: UsageRead, now: number): string {
     const why = aiFailure
       ? "The AI counter's lines cannot be read."
       : "The AI counter's lines are not set up for this dashboard. It needs AI_USAGE_TABLE.";
-    return `<section><h2>AI use</h2><p class="empty">${why}</p></section>`;
+    return `<section id="ai"><h2>AI use</h2><p class="empty">${why}</p></section>`;
   }
   const today = aiToday(ai, now);
   const age = today.written === undefined
@@ -402,7 +402,7 @@ function aiSection({ ai, aiFailure }: UsageRead, now: number): string {
         ? ` Before that, ${groupDigits(today.before)} tokens were used today.`
         : ""
     }</p>`;
-  return `<section><h2>AI use</h2>${age}${again}${dayHistory(ai, now)}</section>`;
+  return `<section id="ai"><h2>AI use</h2>${age}${again}${dayHistory(ai, now)}</section>`;
 }
 
 /** Which events the history shows, as the page's address says. */
@@ -435,7 +435,7 @@ function hrefOf({ levels, kinds, before }: Filter): string {
     kind: [...kinds].join(","),
   });
   if (before !== undefined) params.set("before", String(before));
-  return escapeHtml(`${USAGE_PATH}?${params}#history`);
+  return escapeHtml(`${USAGE_DETAILS_PATH}?${params}#history`);
 }
 
 /** `set` with `one` added, or without it. */
@@ -573,13 +573,13 @@ const STYLES = `
   .events tr.routine td{color:var(--text-muted)}`;
 
 /** The page for what was `read`, as it stands at `now`. */
-export function usagePage(
+export function usageDetailsPage(
   read: UsageRead,
   now: number,
   params: URLSearchParams = new URLSearchParams(),
 ): LivePageContent {
   return {
-    title: "Usage and limits",
+    title: "Usage details",
     styles: STYLES,
     head: `routers and AI · times are in UTC`,
     status: usageStatus(read, now).status,
