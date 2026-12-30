@@ -521,13 +521,13 @@ export interface Totals {
   busiestShare?: number;
 }
 
-/** A number of clients in the reports of several routers. */
+/** The clients of the router where the most of them met something. */
 export interface Count {
-  /** The highest of the routers' numbers: at least so many clients. */
+  /** How many met it. Of all routers' clients, it is at least so many. */
   least: number;
 
-  /** The routers' numbers added up. A client of two routers counts at each. */
-  added: number;
+  /** How many clients that router had. */
+  of: number;
 }
 
 /** What the router refuses a client, and the resource that counts it. */
@@ -552,19 +552,21 @@ function together(hour: number, reports: readonly RouterHour[]): Totals {
     usage.get(usageKey("principal", "bytes-to-client")) ?? []
   );
   const highest = (numbers: number[]) => maxOf([0, ...numbers]);
-  const counted = (numbers: number[]): Count => ({
-    least: highest(numbers),
-    added: sum(numbers),
-  });
-  const clientsWith = (trouble: Trouble) =>
-    counted(all("principal", trouble, "scopes"));
-  const clients = counted(reports.map(({ usage }) =>
+  const clients = reports.map(({ usage }) =>
     highest(
       [...usage].map(([key, { scopes }]) =>
         key.startsWith(usageKey("principal", "")) ? scopes : 0
       ),
     )
-  ));
+  );
+  // Of two routers with the same number, the one with fewer clients counts.
+  const counted = (numbers: number[]): Count => {
+    const least = highest(numbers);
+    const of = clients.filter((_, index) => numbers[index] === least);
+    return { least, of: minOf(of) };
+  };
+  const clientsWith = (trouble: Trouble) =>
+    counted(all("principal", trouble, "scopes"));
   const bytesToClients = sum(all("everything", "bytes-to-client", "max"));
   const clientMax = highest(received.map((usage) => usage.max));
   return {
@@ -573,8 +575,8 @@ function together(hour: number, reports: readonly RouterHour[]): Totals {
     bytesToClients,
     bytesFromClients: sum(all("everything", "bytes-from-client", "max")),
     requests: sum(all("everything", "requests", "max")),
-    clients: clients.added,
-    clientsLeast: clients.least,
+    clients: sum(clients),
+    clientsLeast: highest(clients),
     clientMedian: highest(received.map((usage) => usage.median)),
     clientP99: highest(received.map((usage) => usage.p99)),
     clientMax,

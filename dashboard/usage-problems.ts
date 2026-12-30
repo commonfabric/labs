@@ -77,14 +77,16 @@ export const plural = (count: number, one: string, several = `${one}s`) =>
   `${groupDigits(count)} ${count === 1 ? one : several}`;
 
 /**
- * `count` clients of the hour `of`, as "at least 7 clients (about 15%)". The
- * part is left out when there are too few clients for one.
+ * `count` clients of `hour`, as "at least 7 clients (29% of one router's)". The
+ * part is left out when the router has too few clients for one.
  */
-export const atLeast = (count: Count, of: Totals): string =>
-  `at least ${plural(count.least, "client")}${
-    of.clientsLeast < USAGE_PERCENT_CLIENTS
+export const atLeast = ({ least, of }: Count, hour: Totals): string =>
+  `at least ${plural(least, "client")}${
+    of < USAGE_PERCENT_CLIENTS
       ? ""
-      : ` (about ${Math.round(100 * count.added / of.clients)}%)`
+      : ` (${Math.round(100 * least / of)}%${
+        hour.clients > hour.clientsLeast ? " of one router's" : ""
+      })`
   }`;
 
 const capital = (text: string) => text[0].toUpperCase() + text.slice(1);
@@ -224,12 +226,12 @@ function clientProblems(read: UsageRead, now: number): Problem[] {
   if (!last || isOld(read, now)) return [];
   const hours = reportedHours(read);
   const reports = lastReports(routersOf(read), now);
-  const { hour, clients, troubled } = last;
+  const { hour, troubled } = last;
   const broken = troubled["broken-streams"];
   const kinds: Trouble[] = [
     ...REFUSALS,
     ...broken.least >= USAGE_MANY_CLIENTS &&
-        broken.added >= USAGE_BROKEN_PART * clients
+        broken.least >= USAGE_BROKEN_PART * broken.of
       ? ["broken-streams" as const]
       : [],
   ];
@@ -238,7 +240,7 @@ function clientProblems(read: UsageRead, now: number): Problem[] {
     const card = TROUBLE_CARDS[kind];
     const first = sinceHour(hours, hour, (one) => one.troubled[kind].least > 0);
     const many = count.least >= USAGE_MANY_CLIENTS &&
-      count.added >= USAGE_MANY_PART * clients;
+      count.least >= USAGE_MANY_PART * count.of;
     const of = ({ report }: typeof reports[number]) =>
       report.usage.get(usageKey("principal", kind))?.scopes ?? 0;
     const [most] = reports.toSorted((a, b) => of(b) - of(a));

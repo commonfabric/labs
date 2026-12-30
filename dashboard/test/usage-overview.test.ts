@@ -58,16 +58,29 @@ describe("usagePage()", () => {
     expect(body).not.toContain("at least 30");
   });
 
-  it("counts a client of two routers once at least", () => {
+  it("takes the number and the part from the router with the most", () => {
     const { body, status } = pageOf(readOf([
       ...hourOf(A, HOUR, 20, { refusals: 4, "route-limit-refusals": 2 }),
       ...hourOf(B, HOUR, 30, { refusals: 6 }),
     ]));
     expect(headline(body)).toBe(
-      "At least 6 clients (about 20%) had requests refused",
+      "At least 6 clients (20% of one router's) had requests refused",
     );
     expect(body).toContain("at least 30");
     expect(status).toBe("bad");
+  });
+
+  it("calls trouble bad by the part of the clients of that router", () => {
+    const of = (clients: number) =>
+      pageOf(readOf([
+        ...hourOf(A, HOUR, clients, { refusals: 3 }),
+        ...hourOf(B, HOUR, 60),
+      ]));
+    expect(headline(of(30).body)).toContain("(10% of one router's)");
+    expect(of(30).status).toBe("bad");
+    expect(of(31).status).toBe("warn");
+    const alone = pageOf(readOf(hourOf(A, HOUR, 30, { refusals: 3 })));
+    expect(headline(alone.body)).toContain("At least 3 clients (10%) had");
   });
 
   it("only warns of few clients, and gives no part of them", () => {

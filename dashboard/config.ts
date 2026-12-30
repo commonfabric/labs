@@ -141,11 +141,11 @@ export const USAGE_HISTORY_DAYS = 90;
 export const USAGE_NEAR = 0.8;
 
 // When the usage page calls trouble of clients bad: from this many clients, and
-// from this part of them. Below that it is only a warning.
+// from this part of one router's. Below that it is only a warning.
 export const USAGE_MANY_CLIENTS = 3;
 export const USAGE_MANY_PART = 0.1;
 
-// The part of the clients whose streams break in one hour before the page has a
+// The part of one router's clients whose streams break in one hour before the page has a
 // card for it. A client that leaves without closing counts among them.
 export const USAGE_BROKEN_PART = 0.25;
 
