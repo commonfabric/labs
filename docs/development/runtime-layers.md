@@ -488,9 +488,11 @@ choice between mechanisms.
 10. **Run the same test in five places**: within one instance, between two
     instances in one space, between two spaces on one node, between two nodes
     of one deployment, and between two servers. Write it once, with `places` in
-    `runtime/core/server/tests/support/places.rs`. The result is the same,
-    except that a part that cannot be reached reads
-    "unavailable". Add a run in which an agent acts for the person.
+    `runtime/core/server/tests/support/places.rs`. Expect the same result
+    everywhere, except that a part that cannot be reached reads "unavailable".
+    Record each temporary difference with the change that will remove it,
+    as in [the list of failures](../plans/runtime-layers/09-other-spaces.md#today).
+    Add a run in which an agent acts for the person.
 11. **Say in the description** which layer owns the question, which refusals the
     change adds and removes, and what a person notices.
 
