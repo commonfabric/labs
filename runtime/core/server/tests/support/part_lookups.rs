@@ -476,7 +476,7 @@ impl Tab {
         app: Space,
         lock: &PlanLock,
     ) -> (Self, Vec<u8>) {
-        let features = &["base", "failed-parts"];
+        let features = &["base", "failed-parts", "drawn-parts"];
         Self::open_as(server, features, page, app, lock).await
     }
 

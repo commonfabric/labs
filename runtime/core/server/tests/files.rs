@@ -1660,11 +1660,29 @@ export const Files = pattern((s: PatternState<State>) => ({
             Some((template.view.0, hole.field.0))
         })
         .unwrap();
+    // Only the parts read the file, so the row of the list has no copy of it.
+    assert!(site.locations(&rows).is_empty());
     // The list supplies the occurrence key. The region supplies the
     // child's view and column, even through the intermediate panel.
-    let [mut at] = site.locations(&rows).try_into().unwrap();
-    at["view"] = json!(view);
-    at["column"] = json!(column);
+    let listed: Vec<_> = commonfabric_core_abi::decode_projection(&rows, false)
+        .unwrap()
+        .into_iter()
+        .filter(|((id, _), _)| id.0 != site.view)
+        .flat_map(|(_, edits)| edits)
+        .filter_map(|edit| match edit {
+            Edit::Update { id, .. } => Some(id),
+            _ => None,
+        })
+        .collect();
+    let [row] = listed.try_into().unwrap();
+    let at = json!({
+        "space": hex(&installed::id(site.space)),
+        "instance": hex(&site.instance),
+        "view": view,
+        "row": hex(row.as_bytes()),
+        "column": column,
+        "path": [],
+    });
     let (status, _, bytes) = site
         .post(token, "fetch", at.to_string().as_bytes(), "")
         .await;

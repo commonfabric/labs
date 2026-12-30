@@ -213,6 +213,7 @@ pub(super) async fn open_with_reader(
     if matches!(kind, ClientKind::Engine(_)) {
         understands.push("list-reason".into());
         understands.push(commonfabric_core_protocol::session::TAB_LIST_CHANGES.into());
+        understands.push(commonfabric_core_protocol::session::DRAWN_PARTS.into());
     }
     open_with_features(url, signer, kind, reads_for, understands).await
 }
