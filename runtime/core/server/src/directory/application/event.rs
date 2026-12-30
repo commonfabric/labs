@@ -216,6 +216,7 @@ impl super::Worker {
 fn changes_one_person(report: &BatchReport, plan: &ExecutablePlan) -> bool {
     !report.wal_retried
         && report.removed.is_empty()
+        && report.parts.iter().all(|(_, partition)| *partition != 0)
         && report.outbox.is_empty()
         && report.rule_firings.is_empty()
         && report.changed.iter().all(|(key, _)| {
@@ -520,6 +521,7 @@ impl Live {
         let delta = BatchReport {
             durable: report.durable.clone(),
             changed: report.changed.clone(),
+            parts: report.parts.clone(),
             ..Default::default()
         };
         let (queue, store, state, frame) = queue.committed(
@@ -1663,7 +1665,7 @@ impl Live {
                             return Err("Missing application receipt".into());
                         };
                         self.application.pending |= !report.outbox.is_empty();
-                        changed = !report.changed.is_empty();
+                        changed = !report.changed.is_empty() || !report.parts.is_empty();
                         personal = resume_rows.is_some()
                             && others.iter().all(|&id| id == instance)
                             && !consumes_claim
@@ -2518,6 +2520,7 @@ fn causes_rules(overlay: &EventOverlay, requests: &[OutboxRequest], effects: &Ef
     !overlay.upserts.is_empty()
         || !overlay.deletes.is_empty()
         || !overlay.personal_columns.is_empty()
+        || !overlay.parts.is_empty()
         || !requests.is_empty()
         || effects.call.is_some()
         || effects.child.is_some()
@@ -2814,6 +2817,8 @@ impl Execution<'_> {
             true
         });
         let mut applied_action = None;
+        let mut parent = None;
+        let mut state = crate::exec_core::part_state::Rows::new();
         let mut projection = if let Some(applied) = applied {
             let Input::Verb(peer, message, ..) = input else {
                 return Err(ReasonClass::Evidence);
@@ -2822,6 +2827,8 @@ impl Execution<'_> {
                 .take()
                 .or_else(|| self.live?.applied_action(peer, message, None))
                 .ok_or(ReasonClass::Evidence)?;
+            parent = Some(part.parent);
+            state = part.state;
             applied_action = part.action;
             part.projection
         } else {
@@ -3847,7 +3854,9 @@ impl Execution<'_> {
                 Change::Set(k, ..)
                 | Change::Remove(k)
                 | Change::Create(k, _)
-                | Change::MoveAfter(k, _) => plan.relations[&k.relation].scope != Scope::PerSession,
+                | Change::MoveAfter(k, _) => {
+                    state.contains_key(k) || plan.relations[&k.relation].scope != Scope::PerSession
+                }
                 _ => true,
             });
         }
@@ -4480,6 +4489,35 @@ impl Execution<'_> {
             }
         }
         let mut originals = BTreeMap::new();
+        let mut remember = |address: &commonfabric_core_exec::runtime::collaborative::Address,
+                            value: &commonfabric_core_exec::Datum|
+         -> Result<(), ReasonClass> {
+            let (key, column) = address;
+            let relation = &plan.relations[&key.relation];
+            let encoded = client::encode_field(plan, relation.fields[column].ty.ty, value)?;
+            if let Some(at) = state.get(key) {
+                let field = crate::exec_core::collaborative::field(plan, address);
+                if !effects.part_text.iter().any(|part| part.field == field) {
+                    let value = commonfabric_core_store::instances::Labeled {
+                        value: encoded,
+                        label: class_in(&labels, &value.label)?,
+                    };
+                    let partition = if relation.scope == Scope::PerUser {
+                        policy.partition
+                    } else {
+                        0
+                    };
+                    effects.part_text.push(super::compose::PartText {
+                        field,
+                        plan: plan.clone(),
+                        row: at.text_seed(field, partition, &value),
+                    });
+                }
+            } else {
+                originals.insert(address.clone(), encoded);
+            }
+            Ok(())
+        };
         for entry in &run.changes {
             use commonfabric_core_exec::runtime::collaborative::TextWrite;
             let Some(write) = &entry.text else { continue };
@@ -4489,23 +4527,34 @@ impl Execution<'_> {
             if plan.relations[&key.relation].scope == Scope::PerSession {
                 continue;
             }
-            if let (Change::Set(key, field, _), TextWrite::Edit(_)) = (&entry.change, write) {
-                if installed.branch.is_some() {
-                    return Err(ReasonClass::Unsupported(Unsupported::Branch));
+            match (&entry.change, write) {
+                (Change::Set(key, field, _), TextWrite::Edit(_)) => {
+                    if installed.branch.is_some() {
+                        return Err(ReasonClass::Unsupported(Unsupported::Branch));
+                    }
+                    let initial = world
+                        .rows
+                        .get(key)
+                        .and_then(|r| r.fields.get(field))
+                        .ok_or(ReasonClass::Invalid)?;
+                    remember(&(key.clone(), *field), initial)?;
                 }
-                let initial = world
-                    .rows
-                    .get(key)
-                    .and_then(|r| r.fields.get(field))
-                    .ok_or(ReasonClass::Invalid)?;
-                originals.insert(
-                    (key.clone(), *field),
-                    client::encode_field(
-                        plan,
-                        plan.relations[&key.relation].fields[field].ty.ty,
-                        initial,
-                    )?,
-                );
+                (Change::Set(key, field, value), TextWrite::Position { source, .. }) => {
+                    // A range can be the first write of a part. The mapper
+                    // needs its default text and the row holding its offsets.
+                    if state.contains_key(&source.0) {
+                        let initial = world
+                            .rows
+                            .get(&source.0)
+                            .and_then(|r| r.fields.get(&source.1))
+                            .ok_or(ReasonClass::Invalid)?;
+                        remember(source, initial)?;
+                    }
+                    if *key != source.0 && state.contains_key(key) {
+                        remember(&(key.clone(), *field), value)?;
+                    }
+                }
+                _ => {}
             }
         }
         let class = |label: &_| class_in(&labels, label);
@@ -4705,6 +4754,67 @@ impl Execution<'_> {
             };
             let relation = relation_key(k.relation);
             let def = &holder.relations[&k.relation];
+            if let Some(at) = state.get(&k) {
+                if let Some(minimum) = needed_role(def.scope, declared)
+                    && access.is_none_or(|role| role < minimum)
+                {
+                    return refuse(call::Reason::new(ReasonClass::missing_role(
+                        access, minimum,
+                    )));
+                }
+                let row = world.rows.get(&k).ok_or(ReasonClass::NotFound)?;
+                for (&field, datum) in &row.fields {
+                    if !set(field) {
+                        continue;
+                    }
+                    let column = FieldUse {
+                        relation: k.relation,
+                        field,
+                    };
+                    let value = commonfabric_core_store::instances::Labeled {
+                        label: class(&datum.label)?,
+                        value: client::encode_field(plan, known.fields[&field].ty.ty, datum)?,
+                    };
+                    if def.scope != Scope::PerSession {
+                        effects.parts.push((
+                            at.owner,
+                            at.column(&column),
+                            at.lineage,
+                            at.instance,
+                            plan.header.lineage,
+                        ));
+                    }
+                    match def.scope {
+                        Scope::PerSpace => {
+                            space = true;
+                            overlay.parts.insert((at.instance, 0));
+                            effects.shared_state.push((
+                                at.lineage,
+                                at.column(&column),
+                                at.owner,
+                                value,
+                            ));
+                        }
+                        Scope::PerUser => {
+                            let (page, configured) =
+                                parent.as_ref().ok_or(ReasonClass::NotFound)?;
+                            personal.insert(at.instance, (&***page, *configured));
+                            overlay.parts.insert((at.instance, policy.partition));
+                            effects.personal_state(
+                                at.instance,
+                                (at.lineage, at.column(&column), at.owner, value),
+                            );
+                        }
+                        Scope::PerSession => {
+                            let space = self.core.ok_or(ReasonClass::Policy)?.space_id();
+                            effects
+                                .session_columns
+                                .insert(at.tab(space, &column), value);
+                        }
+                    }
+                }
+                continue;
+            }
             // A personal or tab column has a separate destination. Leave the
             // shared occurrence untouched unless this event also writes it.
             let columns_only = overrides
@@ -4781,10 +4891,11 @@ impl Execution<'_> {
             let Some(row) = world.rows.get(&k) else {
                 if let Some(former) = former {
                     effects.left.insert((relation, id), former);
-                    if def.scope == Scope::PerSpace
-                        && holder.interface.field_scopes.iter().any(|(column, scope)| {
-                            column.relation == k.relation && *scope == Scope::PerUser
-                        })
+                    if !holder.sub_plans.is_empty()
+                        || (def.scope == Scope::PerSpace
+                            && holder.interface.field_scopes.iter().any(|(column, scope)| {
+                                column.relation == k.relation && *scope == Scope::PerUser
+                            }))
                     {
                         effects.removed_owners.push(k.id);
                     }
@@ -6554,8 +6665,46 @@ fn commit_batch(
                 ));
             }
             let (mut overlay, requests) = prepared.take().expect("single event");
+            // Handler assignments and typing advance the same history.
+            // Keep the mapper's working rows out of the page's catalog.
+            let mut parts = effects
+                .part_text
+                .iter()
+                .map(|part| (part, part.row.clone()))
+                .collect::<Vec<_>>();
             for write in &effects.edits {
-                write.stage(view, &mut overlay)?;
+                use commonfabric_core_exec::runtime::collaborative::durable::Write;
+                let start = overlay.upserts.len();
+                let target = match write {
+                    Write::Position(field, _, anchor) => {
+                        if let Some((_, row)) = parts.iter().find(|(p, _)| p.field == anchor.holder)
+                        {
+                            overlay.upserts.push((anchor.holder.relation, row.clone()));
+                        }
+                        Some(field)
+                    }
+                    Write::Edit(field, ..) => Some(field),
+                    Write::Clear(_) => None,
+                };
+                let target = target
+                    .and_then(|field| parts.iter_mut().find(|(part, _)| part.field == *field));
+                if let Some((part, row)) = target {
+                    overlay.upserts.push((part.field.relation, row.clone()));
+                    write.stage_in(view, &mut overlay, Some(&part.plan))?;
+                    if matches!(write, Write::Edit(..)) {
+                        *row = overlay
+                            .upserts
+                            .pop()
+                            .ok_or(binding::Error::Format("Missing part text"))?
+                            .1;
+                    }
+                    overlay.upserts.truncate(start);
+                } else {
+                    write.stage(view, &mut overlay)?;
+                    if matches!(write, Write::Position(..)) {
+                        overlay.upserts.truncate(start);
+                    }
+                }
             }
             Ok((overlay, requests))
         },
