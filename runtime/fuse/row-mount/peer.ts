@@ -46,11 +46,19 @@ type Code =
 export class MountError extends Error {
   readonly #code: Code;
   readonly #outcome?: EventOutcome;
+  readonly #retryAt: number;
 
-  constructor(code: Code, outcome?: EventOutcome, reason: string = code) {
+  /** `retryAt` is the time before which no new session may be opened. */
+  constructor(
+    code: Code,
+    outcome?: EventOutcome,
+    reason: string = code,
+    retryAt = 0,
+  ) {
     super(reason);
     this.#code = code;
     this.#outcome = outcome;
+    this.#retryAt = retryAt;
   }
   /** Symbolic errno, independent of the host's numbering. */
   get code() {
@@ -59,6 +67,10 @@ export class MountError extends Error {
   /** The server's disposition or admission response. */
   get outcome() {
     return this.#outcome;
+  }
+  /** When a new session may be opened, in milliseconds since the epoch. */
+  get retryAt() {
+    return this.#retryAt;
   }
 }
 
@@ -150,6 +162,11 @@ export class MountSession {
    */
   get disconnected() {
     return this.#error?.code === "EAGAIN";
+  }
+
+  /** Whether the server stated a time to wait that has not passed yet. */
+  get early() {
+    return this.#error !== undefined && Date.now() < this.#error.retryAt;
   }
 
   /** Fences all cached views as soon as the session ends. */

@@ -11,6 +11,7 @@ import {
   type EndSession,
   fileSession,
   FrameReader,
+  invitesBack,
   isUnseenReview,
   openWorkerCore,
   type Reason,
@@ -28,6 +29,7 @@ import {
   type Described,
   type EventOutcome,
   interfaceExport,
+  type RefusalMessage,
   type ResolvedMessage,
   viewRefusalMessage,
   withheldViewMessage,
@@ -92,6 +94,9 @@ const sessions = {
   scope: "The access that this session was given does not cover this action.",
 };
 
+/** Why the server refused a view, where it says so. */
+type RefusalCode = Extract<RefusalMessage, { reason: "refused" }>["code"];
+
 /**
  * Says why an action was refused. From the server, only the public text of a
  * handler and the name of a limit are shown. The message is drawn outside the
@@ -151,6 +156,9 @@ export function refusalMessage(reason: Reason): string {
         ? `This action reached the limit “${reason.detail.limit}” ` +
           `(${reason.detail.value}).`
         : "This action reached a limit of the server.";
+    case "unknown":
+      return "The server refused this action for a reason that this version " +
+        "of the page does not know.";
     case "unavailable":
       return "Something that this action needs cannot be reached now. Try it " +
         "again later.";
@@ -231,7 +239,8 @@ export function filesForView(
  * renewal or a lost connection. The view subscribes from the positions it
  * holds, and keeps its drawing and the values that belong to this tab. Where
  * the server refuses that subscription, the view removes what it has drawn and
- * calls `onWithdrawn`.
+ * calls `onWithdrawn` with the reason. After `unknown` the address is not
+ * opened again in the same session (CONN-28).
  */
 export async function mountPattern(
   root: HTMLElement,
@@ -249,7 +258,7 @@ export async function mountPattern(
     pageSubId: number,
   ) => Promise<void>,
   callbacks: MountCallbacks & {
-    onWithdrawn?: () => void;
+    onWithdrawn?: (code: RefusalCode) => void;
     unsaved?: ReturnType<typeof unsavedNotices>;
   } = {},
 ) {
@@ -423,10 +432,13 @@ export async function mountPattern(
           return true;
         },
       },
-      recoverEvents(recovered) {
+      recoverEvents(recovered, newSession) {
         settleRecovered = recovered;
-        recovery = session.reconnected(forwardRecovered);
         const { socket } = current;
+        recovery = session.reconnected(
+          forwardRecovered,
+          newSession ? socket : undefined,
+        );
         return recovery.catch((error) => {
           // The next connection checks the actions again.
           if (socket.readyState === WebSocket.OPEN) throw error;
@@ -479,17 +491,17 @@ export async function mountPattern(
           return;
         }
         report(new Error(viewRefusalMessage(bound, code)));
-        if (ended) withdraw();
+        if (ended) withdraw(code);
       },
       onLoadingChange(id, loading) {
         if (id === sub.subId) limit.update(loading);
       },
     });
     // The person may no longer read what the view shows.
-    const withdraw = () => {
+    const withdraw = (code: RefusalCode) => {
       limit.remove();
       drawing.unmount(sub.subId);
-      callbacks.onWithdrawn?.();
+      callbacks.onWithdrawn?.(code);
     };
     const detach = session.attach((outcome) => drawing.settle(outcome));
     drawing.subscribe(sub);
@@ -682,7 +694,7 @@ export interface Mount {
 
   /**
    * Resolves once the view has applied what the server has sent. It rejects
-   * while the mount is opening its view again, until the new view is drawn.
+   * while the mount has no view, until the next one is drawn.
    */
   whenSettled(): Promise<void>;
 
@@ -786,7 +798,7 @@ export async function mountAddress(
     // lease the server did not renew, and at once for a chain a renewal
     // already replaced.
     if (message.kind === "closing") {
-      if (message.reason === "restart") {
+      if (message.reason === "restart" || invitesBack(message)) {
         restartDelay = message.retryAfterMs ?? 0;
         return Promise.resolve();
       }
@@ -864,6 +876,29 @@ export async function mountAddress(
         if (again && !done && !ending) sayConnected(false);
       }
     }
+  }
+
+  /**
+   * Opens the address again after the server refused the view. After `unknown`
+   * the session stays, so that sent actions get their answers, and the address
+   * opens again when it ends.
+   */
+  function onWithdrawn(code: RefusalCode) {
+    const kept = current;
+    if (code !== "unknown" || !kept) return reopen();
+    const active = pattern;
+    pattern = undefined;
+    active?.close().catch(report);
+    const { socket } = kept.connection;
+    const closed = () => {
+      if (current !== kept || done || ending) return;
+      sayConnected(false);
+      reopen();
+    };
+    if (socket.readyState === WebSocket.CLOSED) return closed();
+    socket.addEventListener("close", closed, { once: true });
+    // The new session of a view that moved can be the one that refuses it.
+    sayConnected(true);
   }
 
   function reopen() {
@@ -1002,7 +1037,7 @@ export async function mountAddress(
             connection,
             report,
             undefined,
-            { ...options, theme, onWithdrawn: reopen, unsaved },
+            { ...options, theme, onWithdrawn, unsaved },
           );
           if (!active) {
             // A fresh subscription the session asked for mounted instead,

@@ -653,15 +653,25 @@ pattern connects again by itself after a lost connection, `restart` and
 `unavailable`. Its own wait has the bounds above, but after a lost connection
 it makes the first attempt at once. Its random time is at most half of the
 wait, and is not held to a minute. Before it loads a newer build, it writes its
-events to storage, or tells the person which were not confirmed. The FUSE row
-mount connects again without a wait, when an operation needs the server, after a
-lost connection, `restart`, `expired` and `unavailable`. After any other reason
-it stops, and a person mounts it again. The native client connects again by
-itself for a write that it sent, unless its program turns that off. It makes one
-attempt at once after a lost connection. After `restart`, `expired` and
+events to storage, or tells the person which were not confirmed. After an end
+with a reason that it does not know, it connects by itself only if the server
+stated a time. The FUSE row mount connects again without a wait, when an
+operation needs the server, after a lost connection, `restart`, `expired` and
+`unavailable`. After a reason that it does not know with a stated time, it does
+so once that time has passed, and earlier operations fail. After any other
+reason it stops, and a person mounts it again. The native client connects again
+by itself for a write that it sent, unless its program turns that off. It makes
+one attempt at once after a lost connection. After `restart`, `expired` and
 `unavailable` it waits as above, within the limit that its program sets for the
-write. Its own wait starts again with each write. The rest of CONN-27, and
-CONN-28, are not built.
+write. Its own wait starts again with each write. The rest of CONN-27 is not
+built.
+
+CONN-28 is built in the browser client and the FUSE mount, for the end of a
+request and for an event. Three parts are not built. An event that stays
+uncertain is not reported as `Unknowable` after the retry window. An unknown
+result of a save, a `create` or an installation ends more than its own request.
+Guest code in an embedded view gets a fault for an uncertain event. The native
+client does not follow CONN-28.
 
 ### Builds and assets
 
