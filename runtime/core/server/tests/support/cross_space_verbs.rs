@@ -3144,3 +3144,65 @@ async fn a_delegation_limited_to_sender_calls_only_verbs_that_admit_senders() {
     spaces.count(1.0).await;
     spaces.stop().await;
 }
+
+/// An agent calls the view. Its verb calls a board in another space and
+/// the board calls the counter it created there. All three verbs need to
+/// be in the delegation, whichever writer the test server uses.
+#[tokio::test]
+async fn event_paths_preserve_the_scope_of_a_nested_call_to_another_space() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let mut spaces = with_counter().await;
+    let mut verbs = vec![
+        (spaces.view_shape.lineage.0, "addOne".into()),
+        (spaces.board_shape.lineage.0, "add".into()),
+    ];
+    verbs.sort();
+    let denied = scope(&[10, 11], Covered::Only(verbs.clone()), Ceiling::Writer);
+    let counter = spaces
+        .database(spaces.board)
+        .query_row(
+            "SELECT id FROM instances WHERE id<>?",
+            [spaces.board.1],
+            |row| row.get(0),
+        )
+        .unwrap();
+    let shape = described(&mut spaces.tab, (spaces.board.0, counter)).await;
+    verbs.push((shape.lineage.0, "put".into()));
+    verbs.sort();
+    let permitted = scope(&[10, 11], Covered::Only(verbs), Ceiling::Writer);
+    let calls = [
+        (
+            denied,
+            spaces.exported("addOne", []),
+            Some(ReasonClass::SCOPE),
+        ),
+        (permitted, spaces.exported("addOne", []), None),
+    ];
+    spaces.stop().await;
+    let mut other = tempfile::tempdir().unwrap();
+    stopped::copy_world(spaces.dir.path(), other.path());
+    let count = Arc::new(AtomicUsize::new(0));
+    let mut results = vec![];
+    for writer in [None, Some(count.clone())] {
+        let config = Server::delegations(SessionConfig::default());
+        let server = Server::with_writer(spaces.dir.path(), 99, config, writer).await;
+        spaces.owner = server.connect(1).await;
+        spaces.server = Some(server);
+        let mut frames = vec![];
+        for (grant, event, expected) in &calls {
+            let mut client = agent(&spaces, grant.clone()).await;
+            let (frame, outcome) = answer(&mut client, event.clone()).await;
+            assert_eq!(refused(&outcome), *expected, "{outcome:?}");
+            spaces
+                .count(if expected.is_some() { 0.0 } else { 1.0 })
+                .await;
+            frames.push(frame);
+        }
+        spaces.stop().await;
+        let rows = [spaces.board, spaces.view].map(|space| stopped::rows(&spaces.file(space)));
+        results.push((frames, rows));
+        std::mem::swap(&mut spaces.dir, &mut other);
+    }
+    assert_eq!(count.load(Ordering::Relaxed), 0);
+    assert_eq!(results[0], results[1]);
+}

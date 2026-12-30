@@ -75,6 +75,8 @@ struct Projection {
     holes: Map<HoleId, Hole>,
     nodes: u32,
     disclosures: Vec<Vec<ValueId>>,
+    /// The file and the place of each control in `disclosures`.
+    controls: Vec<(String, Span)>,
     /// Each act travels as the scalar holes signed by the existing review.
     access: Vec<(ValueId, Vec<HoleId>)>,
     /// For each entry of `disclosures`, the error for a control that sends more.
@@ -112,6 +114,7 @@ impl Projection {
             holes: Map::new(),
             nodes: 0,
             disclosures: vec![],
+            controls: vec![],
             access: vec![],
             undisclosed: vec![],
             forwarded_columns: Map::new(),
@@ -143,6 +146,36 @@ impl Projection {
         self.holes.insert(id, Hole { field, ty, sink });
         id
     }
+}
+
+/// Explains why the verifier refuses a control whose press no field declares.
+pub(super) fn undeclared_control(plan: &ExecutablePlan) -> Option<((TemplateId, u32), String)> {
+    let name = |c: &UiContract| format!("`{}` on `{}`", c.action, c.trusted_pattern);
+    for (&id, template) in &plan.templates {
+        for (node, site) in template.reviewed_sites() {
+            let EventBindingTarget::Reviewed { handler, .. } = site.event.target else {
+                continue;
+            };
+            let Some(control) = site.contract(&plan.constants) else {
+                continue;
+            };
+            let fields = plan.field_actions(handler);
+            let fields = fields.filter_map(|atom| atom.ui_contract());
+            let declared: Vec<_> = plan.template_actions(handler).chain(fields).collect();
+            if !declared.is_empty() && !declared.contains(&control) {
+                let declared: Set<_> = declared.iter().map(name).collect();
+                let declared: Vec<_> = declared.into_iter().collect();
+                let message = format!(
+                    "no field that this handler writes declares the control {}. The declared \
+                     control is {}. Its name, its surface and the evidence have to be the same",
+                    name(&control),
+                    declared.join(" or ")
+                );
+                return Some(((id, node), message));
+            }
+        }
+    }
+    None
 }
 
 impl<'a> Lower<'a, '_> {
@@ -904,14 +937,13 @@ impl<'a> Lower<'a, '_> {
                 .region_editors
                 .insert(id, std::mem::take(&mut p.editors));
         }
-        self.plan.templates.insert(
-            id,
-            TemplateDef {
-                view: p.view,
-                root,
-                holes: std::mem::take(&mut p.holes),
-            },
-        );
+        let template = TemplateDef {
+            view: p.view,
+            root,
+            holes: std::mem::take(&mut p.holes),
+        };
+        self.explain_words(&template, &p.controls);
+        self.plan.templates.insert(id, template);
         for node in 0..p.nodes {
             self.plan.labels.insert(
                 LabelTarget::TemplateExistence { template: id, node },
@@ -919,6 +951,48 @@ impl<'a> Lower<'a, '_> {
             );
         }
         Ok(())
+    }
+
+    /// Explains when a control's full text cannot be a command (LABEL-129).
+    /// A value that the control discloses can still be one on its own.
+    fn explain_words(&mut self, template: &TemplateDef, controls: &[(String, Span)]) {
+        let mut silent = vec![];
+        for (node, site) in &template.reviewed_sites() {
+            let EventBindingTarget::Reviewed {
+                handler, discloses, ..
+            } = &site.event.target
+            else {
+                continue;
+            };
+            let Some(contract) = site.contract(&self.plan.constants) else {
+                continue;
+            };
+            let control = CommandControl::new(*handler, &contract);
+            let mut arguments = site.event.arguments.values();
+            let typed = arguments.any(|a| matches!(a, EventArgument::Payload { .. }));
+            if typed || !self.plan.interface.commands.contains_key(&control) {
+                continue;
+            }
+            let shown = |hole| discloses.contains(&hole).then(String::new);
+            if site.words(&self.plan.constants, &shown).is_some() {
+                continue;
+            }
+            let values = site.words(&self.plan.constants, &|_| Some(String::new()));
+            let other = if values.is_some() {
+                "a value that `discloses` does not list. List it, and the whole text counts"
+            } else {
+                "something with words of its own. Show that beside the control"
+            };
+            let (action, name) = (contract.action, "data-ui-action");
+            let message = format!(
+                "a press on the control with `{name}=\"{action}\"` does not give its whole text as a command, because \
+                 beside its words it shows {other}"
+            );
+            silent.push((controls[*node as usize].clone(), message));
+        }
+        for ((file, span), message) in silent {
+            self.notice(&file, span, "LABEL-129", &message);
+        }
     }
 
     // A closed application has no source arrays or parameters. Its
@@ -1872,6 +1946,7 @@ impl<'a> Lower<'a, '_> {
         p.editors.clone_from(&shared.editors);
         p.private_texts.clone_from(&shared.private_texts);
         p.disclosures.clone_from(&shared.disclosures);
+        p.controls.clone_from(&shared.controls);
         p.access.clone_from(&shared.access);
         p.undisclosed.clone_from(&shared.undisclosed);
         p.forwarded_columns.clone_from(&shared.forwarded_columns);
@@ -1921,6 +1996,7 @@ impl<'a> Lower<'a, '_> {
                 }
                 binding.prediction = Prediction::ConfirmedOnly;
                 let node = p.disclosures.len() as u32;
+                p.controls.push((f.file.clone(), choices.tag));
                 p.disclosures
                     .push(choices.disclosed.clone().unwrap_or_default());
                 p.undisclosed.push(self.graph.error(
