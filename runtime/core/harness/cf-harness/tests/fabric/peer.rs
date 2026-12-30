@@ -395,7 +395,7 @@ impl Peer {
                         .unwrap()
                     }
                     Action::Event(e) => {
-                        assert_eq!(e.authority, EventAuthority::Ordinary);
+                        assert_eq!(e.authority, EventAuthority::Export);
                         if case == Case::Paired {
                             use commonfabric_core_protocol::argument::{
                                 Argument, encode_arguments,
