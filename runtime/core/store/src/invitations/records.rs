@@ -72,8 +72,9 @@ pub(crate) fn prepare(db: &Database) -> Result<()> {
 /// Keeps the old table live until the complete replacement is durable.
 /// Another writer could have spent or withdrawn a link since a crash, so
 /// rebuild the copy from the live table on each attempt.
-pub(crate) fn widen_roles(db: &Database, mut batch: impl FnMut(&str) -> Result<u64>) -> Result<()> {
-    if !db
+pub(crate) fn widen_roles(store: &mut Store) -> Result<()> {
+    if !store
+        .db()
         .query(
             "SELECT 1 FROM sqlite_schema WHERE name='invitations' AND sql LIKE '%role IN (1,2)%'",
             [],
@@ -81,20 +82,20 @@ pub(crate) fn widen_roles(db: &Database, mut batch: impl FnMut(&str) -> Result<u
         )?
         .is_empty()
     {
-        if exists(&db.read_only(), "wide_invitations")? {
-            while batch(
+        if exists(&store.db(), "wide_invitations")? {
+            while store.migration_batch(
                 "DELETE FROM wide_invitations WHERE id IN
                       (SELECT id FROM wide_invitations LIMIT 512)",
             )? != 0
             {}
         }
-        batch(&INVITATIONS.replace("invitations", "wide_invitations"))?;
-        batch(
+        store.migration_batch(&INVITATIONS.replace("invitations", "wide_invitations"))?;
+        store.migration_batch(
             "CREATE INDEX IF NOT EXISTS wide_invitations_by_issuer
                ON wide_invitations(issuer) WHERE withdrawn_at_position IS NULL",
         )?;
         // Older spaces added the names after the position columns.
-        while batch(
+        while store.migration_batch(
             "INSERT INTO wide_invitations
              SELECT id,space,role,addressee,secret_digest,max_uses,uses_spent,
                     expires_at_ms,note,space_name,inviter_name,issuer,
@@ -103,19 +104,19 @@ pub(crate) fn widen_roles(db: &Database, mut batch: impl FnMut(&str) -> Result<u
              ORDER BY id LIMIT 512",
         )? != 0
         {}
-        batch(
+        store.migration_batch(
             "ALTER TABLE invitations RENAME TO narrow_invitations;
                ALTER TABLE wide_invitations RENAME TO invitations;",
         )?;
     }
     // Secure deletion writes every old page, too.
-    if exists(&db.read_only(), "narrow_invitations")? {
-        while batch(
+    if exists(&store.db(), "narrow_invitations")? {
+        while store.migration_batch(
             "DELETE FROM narrow_invitations WHERE id IN
                    (SELECT id FROM narrow_invitations LIMIT 512)",
         )? != 0
         {}
-        batch("DROP TABLE narrow_invitations")?;
+        store.migration_batch("DROP TABLE narrow_invitations")?;
     }
     Ok(())
 }

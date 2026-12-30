@@ -887,6 +887,7 @@ impl Store {
             copied: None,
         };
         if store.checkpointer.is_some() {
+            crate::invitations::records::widen_roles(&mut store)?;
             store.ensure_projection_indexes()?;
         }
         store.open_members()?;
@@ -896,6 +897,16 @@ impl Store {
             .unwrap()
             .insert(store.path.clone(), Arc::downgrade(&store.readers));
         Ok((store, head))
+    }
+
+    /// Runs one schema migration step with the same WAL headroom and
+    /// passive checkpoints as other bulk writes. A reader can keep its
+    /// snapshot while the log has room for the next step.
+    pub(crate) fn migration_batch(&mut self, sql: &str) -> Result<u64> {
+        self.transact_bounded(COMMIT_PAGES, |db, _| {
+            db.batch(sql)?;
+            db.run(|conn| Ok(conn.changes()))
+        })
     }
 
     // Only mark the catalog ready once every index is durable. A restart
@@ -947,13 +958,6 @@ impl Store {
             checkpointer.truncate()?;
         }
         let head = Self::initialize(db, page_size, validate)?;
-        crate::invitations::records::widen_roles(db, |sql| {
-            checkpointer.truncate()?;
-            bounded_transaction(db, page_size, COMMIT_PAGES, |db| {
-                db.batch(sql)?;
-                db.run(|conn| Ok(conn.changes()))
-            })
-        })?;
         // An existing catalog can need more frames than a metadata batch.
         // Keep parked readers on their snapshots while SQLite builds the index.
         if !plan_headers_ready(db)? {

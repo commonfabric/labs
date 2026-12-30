@@ -179,11 +179,9 @@ fn preview_names_survive_reopen_and_authority_replay_with_unnamed_invitations() 
     }
 }
 
-#[test]
-fn only_reviewed_owners_can_issue_owner_links_in_an_upgraded_space() {
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("space");
-    let mut store = setup(dir.path());
+fn legacy_invitations(dir: &Path, extra: u32) {
+    let path = dir.join("space");
+    let mut store = setup(dir);
     issue(
         &mut store,
         reviewed(Issue {
@@ -212,7 +210,7 @@ fn only_reviewed_owners_can_issue_owner_links_in_an_upgraded_space() {
          INSERT INTO invitations SELECT * FROM original;
          DROP TABLE original;
          CREATE INDEX invitations_by_issuer ON invitations(issuer) WHERE withdrawn_at_position IS NULL;
-         WITH RECURSIVE seq(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM seq WHERE n<13000)
+         WITH RECURSIVE seq(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM seq WHERE n<{extra})
          INSERT INTO invitations
          SELECT cast(printf('%016x', n) AS BLOB),space,role,addressee,secret_digest,max_uses,uses_spent,
                 expires_at_ms,replace(hex(zeroblob(250)), '0', 'é'),space_name,inviter_name,issuer,
@@ -222,6 +220,44 @@ fn only_reviewed_owners_can_issue_owner_links_in_an_upgraded_space() {
         schema.replace("(1,2,3)", "(1,2)")
     )).unwrap();
     drop(db);
+}
+
+#[test]
+fn a_reader_keeps_its_snapshot_during_the_role_upgrade() {
+    let dir = tempfile::tempdir().unwrap();
+    legacy_invitations(dir.path(), 512);
+    let path = dir.path().join("space");
+    let reader = Connection::open(&path).unwrap();
+    reader.execute_batch("BEGIN").unwrap();
+    let schema = || {
+        reader
+            .query_row(
+                "SELECT sql FROM sqlite_schema WHERE name='invitations'",
+                [],
+                |row| row.get::<_, String>(0),
+            )
+            .unwrap()
+    };
+    let before = schema();
+    assert!(before.contains("(1,2)"));
+    let mut store = Store::open(&path).unwrap();
+    issue(
+        &mut store,
+        reviewed(Issue {
+            role: Role::Owner,
+            ..open(1)
+        }),
+    );
+    assert_eq!(schema(), before);
+    reader.execute_batch("COMMIT").unwrap();
+    assert!(schema().contains("(1,2,3)"));
+}
+
+#[test]
+fn only_reviewed_owners_can_issue_owner_links_in_an_upgraded_space() {
+    let dir = tempfile::tempdir().unwrap();
+    legacy_invitations(dir.path(), 13_000);
+    let path = dir.path().join("space");
     let mut lifecycle = SpaceLifecycle::new(ParkedSpace::new(&path));
     lifecycle.open_space(0, |_| Ok(())).unwrap();
     drop(lifecycle);
