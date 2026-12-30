@@ -44,15 +44,19 @@ it is embedded. Plan 12, change 1 repairs this.
 | --- | --- | --- | --- |
 | `runtime/shell/src/row/proposals.ts` | proposals | lineage, `system` mark, field and verb names | delete (3) |
 | `server/src/directory/system.rs`: `Proposals`, `CURRENT`, `decides`, `Supplied`; its uses in `gesture.rs` (`surface`, `confirmation`), `create.rs` (`open_with`) and `system/publication.rs` | proposals, all releases | hash, verb, argument and view names | delete (3) |
-| `server/src/directory/application/event.rs`: `system_admits`, `proposes`; `event/calls.rs`: `receive_call` | proposals, agent queue | hash, the `delegate` argument | the label names the agent (1); delete (3, 4) |
-| `event.rs` (three places), `directory/engine.rs`: `supplied.contains`, `harness_target` | both | hash | delete (4). They also choose between the two ways to run an event (plan 5) |
-| `Described::system`, tag 9 (`protocol/src/describe.rs`, `runtime/client/src/protocol/describe.ts`, `routing.rs`); `supplied_instance` (`client/src/releases.rs`) | both | hash | delete (4) |
-| `server/src/connectors/harness.rs`; `stage_notice`, `progress_marker`, `finish_agent` in `event/issues.rs` | agent queue | hash, field and verb names of `HarnessRequests` | plan 6, the change of the queue |
-| `announce` in `event/issues.rs`; `announced`, `home` and `is_request_pattern` in `harness/cf-harness/src/worker.rs` | Home, agent queue | the root of a requester's home, `announceAgent`, `agentNotices`; the plan that the server signs as its request pattern | plan 6, the change of the queue |
+| `server/src/directory/application/event.rs`: `system_admits`, `proposes`; `event/calls.rs`: `receive_call` | proposals | hash, the `delegate` argument | the label names the agent (1); delete (3, 4) |
+| `event.rs` (three places), `directory/engine.rs`: `supplied.contains` | proposals | hash | delete (4). They also choose between the two ways to run an event (plan 5) |
+| `Described::system`, tag 9 (`protocol/src/describe.rs`, `runtime/client/src/protocol/describe.ts`, `routing.rs`); `supplied_instance` (`client/src/releases.rs`) | proposals | hash | delete (4) |
 | `installHome`, `ensurePersonalRoot` (`runtime/lib-shell/src/row/connection.ts`); `cf/src/install.rs` | Home, profile, proposals | lineage, `Home.owner`, `Home.profileRoot` | default roots as data (6) |
 | `roomProposal` in `runtime/shell/src/row/space-act.ts`; `rootTitle` in `membership.ts` | a system root | 64 hexadecimal digits; an output called `name` | the same; only `[TITLE]` (6) |
 | `runtime/shell/src/row/directory.ts`, `entry.ts`; `addProfile` in `connection.ts`; `cf/src/retire.rs` | Home | about 15 names of verbs and outputs | plan 10, change 4 |
 | The space instance; the root of a new space | a reserved lineage; a lineage that somebody chose | lineage | nothing: the first is infrastructure without an author, the second is data |
+
+The harness can also recognize a signed direct queue for compatibility
+(`is_request_pattern` in `harness/cf-harness/src/worker.rs`). In server mode
+it follows the space instance's requests and writes history with Home's
+ordinary `announceAgent` verb. Before switching modes, check for outstanding
+pattern requests. No transfer to the outbox takes place.
 
 ## Target
 
@@ -102,7 +106,9 @@ component `cf-author` draws who wrote the row, from the row's label: "Your
 agent" if the label has `AuthoredFor` with the viewer as `principal`, "Ben's
 agent" for another principal, and the person otherwise. From change 3 of plan 11
 on, the server attaches `AuthoredFor { principal, delegate }` to what an agent
-writes. No handler copies this into a field, and no text can imitate it.
+writes. Replay must preserve this label so that the byline still identifies
+the same author. No handler copies the label into a field, and no text can
+imitate it.
 `cf-author` replaces `cf-cfc-authorship`, which compares a name that the pattern
 supplies with the label and has no control in `runtime/ui`. Any pattern can use
 it, for example beside a message. Every pattern that satisfies `Asking` can take
@@ -156,7 +162,7 @@ it cannot be reached. The other questions work.
 
 | Change | Needs | Lines | Tests | A person notices |
 | --- | --- | --- | --- | --- |
-| 1. Home takes questions | plan 11, change 3 | +500, −80 | `asks.test.tsx`: the owner sees "Your agent" for a delegate, and not for a page of their own session or on a second device, also after a replay; another person's agent reads as that person's agent; another person sees no question and no count; dismissing works; `why` renders as text; a reference without `done` is refused, by the compiler and again by the server at the call | nothing yet |
+| 1. Home takes questions | plan 11, change 3 | +500, −80 | `asks.test.tsx` checks privacy, dismissal, withdrawal, and a second session where the owner sees "You" and `why` as text. `runtime/core/exec/src/client/mod.rs` checks "Your agent", "You", and "Ben's agent" on confirmed values. `runtime/core/compiler/tests/lowering.rs` rejects a card built without `done`. `runtime/core/server/tests/support/instance_bindings.rs` checks that Home keeps a question pending when a call carries a reference whose `done` is unavailable (XSPACE-37). | nothing yet |
 | 2. The harness asks | 1; plan 3, change 4 (the declared release); plan 2, change 2; plan 13, change 1 | +350, −300 | `cf-harness/tests/fabric/peer.rs` and the scenario of T-TOOL-14: approved, dismissed, withdrawn, changed before the press, recovery after a restart. A member of the target space who is not the person sees no card before the press, neither in the list nor in a count, and reads the order after it. The change of plan 6 that removes the ceiling repeats this test | The act happens when they press |
 | 3. Remove the proposals pattern | 2 | +60, −2,300 | Remove those of T-EFFECT-18 and `an_earlier_release_of_the_proposals_keeps_their_rules`. Add one with a pattern under another name that takes questions | The JSON is gone |
 | 4. Remove the rest of the recognition | 3, plan 6's change of the queue | −350 | The existing ones | nothing |

@@ -214,6 +214,10 @@ export const Topics = pattern((state: PatternState<Board>) => {
             aria-pressed={!(query === listQuery
               ? list === "words"
               : query.trim() !== "")}
+            data-pending-group="mode"
+            data-pending-pressed="true"
+            data-pending-rest="false"
+            data-pending-text="Activity"
             onClick={() => switchMode({ list: "activity", query })}
           >
             Activity
@@ -223,6 +227,10 @@ export const Topics = pattern((state: PatternState<Board>) => {
             aria-pressed={query === listQuery
               ? list === "words"
               : query.trim() !== ""}
+            data-pending-group="mode"
+            data-pending-pressed="true"
+            data-pending-rest="false"
+            data-pending-text="Words"
             onClick={() => switchMode({ list: "words", query })}
           >
             Words
@@ -287,6 +295,7 @@ export const Topics = pattern((state: PatternState<Board>) => {
                 Show Fewer (-50)
               </button>
             )}
+            <span data-pending-output="mode" />
             <ul style="padding:0">
               {(query.trim() === "" ||
                 (query === listQuery && list === "activity")) && (
@@ -298,11 +307,12 @@ export const Topics = pattern((state: PatternState<Board>) => {
                       <button
                         type="button"
                         style="width:100%;text-align:left;padding:10px;background-color:#f1f5fa;border-width:0;margin-bottom:4px"
+                        data-pending-group="topic"
+                        data-pending-text={`#${topic.number}`}
                         onClick={() => choose({ number: topic.number })}
                       >
-                        #{topic.number} {topic.title} · {topic.commentCount}
-                        {" "}
-                        comments
+                        {`#${topic.number} ${topic.title}`} ·{" "}
+                        {topic.commentCount} comments
                       </button>
                     </li>
                   ))}
@@ -320,10 +330,11 @@ export const Topics = pattern((state: PatternState<Board>) => {
                       <button
                         type="button"
                         style="width:100%;text-align:left;padding:10px;background-color:#f1f5fa;border-width:0;margin-bottom:4px"
+                        data-pending-group="topic"
+                        data-pending-text={`#${hit.row.number}`}
                         onClick={() => choose({ number: hit.row.number })}
                       >
-                        #{hit.row.number} {hit.row.title} ·{" "}
-                        {hit.row.commentCount} comments
+                        {`#${hit.row.number} ${hit.row.title} · ${hit.row.commentCount} comments`}
                       </button>
                     </li>
                   ))}
@@ -332,6 +343,7 @@ export const Topics = pattern((state: PatternState<Board>) => {
             </ul>
           </aside>
           <article style="width:60%;max-height:75vh;overflow:auto">
+            <span data-pending-output="topic" />
             {selectedNumber === 0 && (
               <p>Select a topic to read the discussion.</p>
             )}

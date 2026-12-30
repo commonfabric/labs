@@ -69,9 +69,8 @@ else.
   is told a clause of the viewer alone.
   Tagged field 9, which has no content, is present where the server
   supplies the instance's plan itself and enforces rules of its own for its
-  verbs. Two patterns have it: `Proposals` (EFFECT-54), in each release
-  that the deployment had published when the server started, and
-  `HarnessRequests`, the queue of agent requests. The server also supplies
+  verbs. It identifies `Proposals` (EFFECT-54), in each release
+  that the deployment had published when the server started. The server also supplies
   the space instance, whose description has no such field. A lineage says
   which pattern an instance runs, not who supplies its plan. With the field,
   a client needs no list of plan hashes. A release can number its exports,

@@ -4,7 +4,13 @@ import { describe, it } from "@commonfabric/test-support/test";
 
 import { aiSql } from "../ai-usage.ts";
 import { routerSql } from "../router-usage.ts";
-import { HOUR_MS, line, report, settingsLine } from "./router-usage-reports.ts";
+import {
+  ceilingLine,
+  HOUR_MS,
+  line,
+  report,
+  settingsLine,
+} from "./router-usage-reports.ts";
 
 const HOUR = Date.parse("2026-12-22T05:00:00Z");
 const HOST = "memory-router-x-aaaa";
@@ -85,6 +91,20 @@ describe("routerSql()", () => {
       "OR ROW_NUMBER() OVER (PARTITION BY TO_JSON_STRING(labels) " +
         "ORDER BY timestamp) = 1 ORDER BY timestamp",
     );
+  });
+
+  it("asks for the events that the reader knows, and for no other", () => {
+    const [, pattern] = routerSql("p.d.t").match(
+      /AND REGEXP_CONTAINS\(textPayload, '(memory-router-[^']*)'\) QUALIFY/,
+    )!;
+    const asked = (text: string) => new RegExp(pattern).test(text);
+    expect(asked(hourly({}))).toBe(true);
+    expect(asked(ceilingLine(HOST, HOUR, HOUR)[2])).toBe(true);
+    expect(asked(settingsLine(HOST, "applied", HOUR)[2])).toBe(true);
+    for (const kind of ["times", "refusals"]) {
+      const other = { event: `memory-router-usage-${kind}`, from: 1 };
+      expect(asked(line(HOST, HOUR, other)[2])).toBe(false);
+    }
   });
 });
 

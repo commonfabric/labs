@@ -242,7 +242,7 @@ impl Inputs {
             }
             let turn = live.source(space).ok_or_else(|| {
                 // Another turn can hold the provider for a moment.
-                if live.application.busy_sources.borrow().contains(&space) {
+                if live.notes.busy_sources.borrow().contains(&space) {
                     ReasonClass::Unavailable
                 } else {
                     ReasonClass::NotFound
@@ -589,6 +589,7 @@ impl Inputs {
         let stamp = |id| raised.get(&id).copied().unwrap_or(id);
         let declared = |id: PolicyId| stamp(stored[&id]);
         let mut rows = vec![];
+        let mut seeded = vec![];
         for (&relation, seeds) in &self.collections {
             let key = RelationKey {
                 lineage: instance.lineage,
@@ -596,6 +597,16 @@ impl Inputs {
             };
             let indexes = store.indexes(key)?;
             let rel = &plan.relations[&relation];
+            // The table can have the fields and the indexes of a later version.
+            let layout = if store.read(|s| Ok(s.follows(key, rel)))? {
+                None
+            } else {
+                let plans = crate::plans::verified::SpacePlans::default();
+                let writer = (plan, instance.plan);
+                let layout =
+                    super::layout::Layout::load(&mut store.reader()?, Some(&plans), key, writer);
+                Some(layout.map_err(AdminError::Refused)?)
+            };
             let label = rel.policies.existence.map_or(stamp(0), declared);
             for (i, fields) in seeds.iter().enumerate() {
                 let mut row = initial_occurrence(
@@ -614,9 +625,16 @@ impl Inputs {
                         row.field_labels.insert(id.0, stamp(0));
                     }
                 }
+                let mut own = row.clone();
+                let mut table = rel;
+                if let Some(layout) = &layout {
+                    table = layout
+                        .fit(rel, &mut row, |_| None, &Default::default())
+                        .map_err(AdminError::Refused)?;
+                }
                 for &index in &indexes {
                     let shape = row
-                        .index_label(rel, index, |id| classes.class_shape(id))
+                        .index_label(table, index, |id| classes.class_shape(id))
                         .ok_or_else(invalid)?;
                     let id = match classes.find_class(&shape) {
                         Some(id) => id,
@@ -626,6 +644,11 @@ impl Inputs {
                     };
                     row.visibility.insert(index, id);
                 }
+                own.visibility.clone_from(&row.visibility);
+                seeded.push(ConfirmedRow {
+                    relation,
+                    row: own.into(),
+                });
                 rows.push((key, row));
             }
         }
@@ -639,11 +662,7 @@ impl Inputs {
                 .ok_or_else(invalid)?;
             map.insert(class, labels.intern(shape).map_err(|_| invalid())?);
         }
-        let seeds = rows.iter().map(|(key, r)| ConfirmedRow {
-            relation: key.relation,
-            row: r.clone().into(),
-        });
-        client::materialize(&policy, plan, seeds, &mut labels, &map).map_err(|_| invalid())?;
+        client::materialize(&policy, plan, seeded, &mut labels, &map).map_err(|_| invalid())?;
         Ok(InitialState {
             external: self.external.clone(),
             descriptor: None,
@@ -1343,7 +1362,7 @@ impl Reference {
             return false;
         };
         let nobody = make_principal(0, &[]);
-        let requirement = Clearance::new(&nobody, &floor, self.position);
+        let requirement = Clearance::new(&nobody, &floor, self.position, None);
         !floor.is_empty() && requirement.allows(&self.evidence)
     }
 

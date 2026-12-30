@@ -39,6 +39,18 @@ pub(crate) fn field(plan: &ExecutablePlan, address: &Address) -> Field {
 pub(super) struct History(Rc<RefCell<Vec<(LineageId, Staged)>>>);
 
 impl History {
+    pub(super) fn restore_part(
+        &self,
+        plan: &ExecutablePlan,
+        world: &mut commonfabric_core_exec::World,
+    ) {
+        for (lineage, entry) in self.0.borrow().iter() {
+            if *lineage == plan.header.lineage {
+                durable::replay(world, entry);
+            }
+        }
+    }
+
     pub(super) fn stage(&self, plan: &ExecutablePlan, entry: Staged) {
         self.0.borrow_mut().push((plan.header.lineage, entry));
     }

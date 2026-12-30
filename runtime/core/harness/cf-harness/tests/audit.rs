@@ -26,7 +26,6 @@ fn recorded() -> (World, String) {
         calls("place_order", json!({"loaves":2})),
         says("Ordered."),
     ]);
-    world.configure(&json!({"command_line":{"surface":SURFACE,"subject":SUBJECT}}));
     let ran = world.output("run", &["--profile", "main", "Order two loaves."]);
     assert!(
         ran.status.success(),
@@ -261,6 +260,30 @@ fn audit_checks_loop_notes_for_authority_and_missing_images() {
         let why = harness_audit::audit(&path, None).unwrap_err();
         assert!(why.starts_with(clause), "{why}");
     }
+}
+
+#[test]
+fn a_failed_export_leaves_the_previous_audit_intact() {
+    let (world, id) = recorded();
+    let path = world.export_directory("original");
+    export(&world, &id, &path);
+    let events = fs::read(path.join("events.jsonl")).unwrap();
+    let missing = world.export_directory("missing");
+    for (session, destination, reason) in [
+        (id.as_str(), &path, "is not empty"),
+        ("unknown", &missing, "the store holds no session unknown"),
+    ] {
+        let result = world.output(
+            "export",
+            &["--session", session, "--to", destination.to_str().unwrap()],
+        );
+        assert!(!result.status.success());
+        let message = String::from_utf8_lossy(&result.stderr);
+        assert!(message.contains(reason), "{message}");
+    }
+    assert_eq!(fs::read(path.join("events.jsonl")).unwrap(), events);
+    harness_audit::audit(&path, None).unwrap();
+    assert_eq!(fs::read_dir(missing).unwrap().count(), 0);
 }
 
 #[test]
@@ -508,7 +531,6 @@ fn t_run_9_a_closed_session_and_its_files_stay_until_its_required_export_succeed
 #[test]
 fn a_session_without_a_valid_archive_stays_and_the_others_are_removed() {
     let world = World::with_bakery(vec![says("Rye."), says("Wheat.")]);
-    world.configure(&json!({"command_line":{"surface":SURFACE,"subject":SUBJECT}}));
     for _ in 0..2 {
         let ran = world.output("run", &["--profile", "main", "Name a bread."]);
         assert!(ran.status.success());
@@ -551,7 +573,6 @@ fn zero_age_removal_finishes_before_the_local_run_returns() {
     let root = world.export_directory("archive");
     fs::create_dir(&root).unwrap();
     world.configure(&json!({
-        "command_line":{"surface":"kit","subject":harness_kit::binary::SUBJECT},
         "retention":{"age_ms":0,"export_root":root}
     }));
     let result = world.output("run", &["--profile", "main", "Check the bakery."]);
@@ -1669,4 +1690,61 @@ fn audit_accepts_a_replaced_description_only_in_a_run_that_did_not_complete() {
             refusal,
         );
     }
+}
+
+#[test]
+fn audit_replays_withholding_one_field_before_cutting_the_view() {
+    let mut script = bakery();
+    let out = &mut script.calls[0].outcome;
+    out.view =
+        serde_json::from_value(json!({"fields":{"bread":"rye","note":"private".repeat(12000)}}))
+            .unwrap();
+    out.labels =
+        serde_json::from_value(json!([{"confidentiality":[[{"user":"ada"}]],"integrity":[]}]))
+            .unwrap();
+    out.parts = serde_json::from_value(json!([{"at":{"field":"/note"},"label":0}])).unwrap();
+    let world = World::with_endpoint(
+        vec![calls("list_flavors", json!({})), says("Rye.")],
+        script,
+        0,
+    );
+    let mut serving = world.serve();
+    let client = &mut serving.client;
+    let session = client.open(None).unwrap().session;
+    client.say(&session, "List the flavors.").unwrap();
+    client.after_runs(&session, 1);
+    let path = world.export_directory("parts");
+    let files = client.export(&session, &path);
+    let events = event_lines(&files["events.jsonl"]);
+    let call = events
+        .iter()
+        .find(|e| e["kind"] == "tool-call-outcome")
+        .unwrap();
+    let fields = &call["body"]["record"]["outcome"]["view"]["fields"];
+    assert_eq!(fields["bread"], "rye");
+    assert!(fields["note"]["withheld"].is_string());
+    assert!(call["body"]["raw"]["part_view"]["file"].is_object());
+    harness_audit::audit(&path, None).unwrap();
+    assert!(serving.end().success());
+
+    // Change the provider's declaration before the second export. The
+    // signature covers it, but replay must still catch the changed part.
+    let db = Connection::open(world.store()).unwrap();
+    let mut changed = call.clone();
+    changed["body"]["raw"]["outcome"]["labels"][0]["confidentiality"] = json!([]);
+    assert_eq!(
+        db.execute(
+            "UPDATE event SET body = ?1 WHERE kind = 'tool-call-outcome'",
+            [serde_json::to_vec(&changed).unwrap()],
+        )
+        .unwrap(),
+        1
+    );
+    drop(db);
+    let altered = world.export_directory("altered-parts");
+    export(&world, session.as_str(), &altered);
+    assert_eq!(
+        harness_audit::audit(&altered, None).unwrap_err(),
+        "AGENT-27: substituted part"
+    );
 }

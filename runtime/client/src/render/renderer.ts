@@ -213,7 +213,7 @@ interface Mounted {
   owner?: Mounted;
   slot?: Slot | Region;
   list?: List;
-  item?: { key: ListKey };
+  item?: { key: ListKey; readonly inserted: number };
 }
 
 interface HoleWriter {
@@ -517,6 +517,7 @@ export class Renderer {
   readonly #endComposition: EventListener;
   readonly #afterComposition: EventListener;
   #composing: DomNode | null = null;
+  #insertions = 0;
   #applying = false;
   #disposed = false;
 
@@ -706,6 +707,7 @@ export class Renderer {
         this.#options.onRefused?.(change);
         return;
       case "Baseline":
+      case "Unreturned":
         return;
       case "Unmount":
       case "SetHole":
@@ -745,6 +747,18 @@ export class Renderer {
       case "Rekey":
         return this.#changeList(change, report);
     }
+  }
+
+  /** The number of list items inserted so far, including those since removed. */
+  get insertions(): number {
+    return this.#insertions;
+  }
+
+  /** When the enclosing list item appeared, also for a control inside a part. */
+  insertedAt(ref: InstanceRef): number | undefined {
+    let at = this.#instance(ref);
+    while (at && !at.item) at = at.owner;
+    return at?.item?.inserted;
   }
 
   #instance(ref: InstanceRef): Mounted | undefined {
@@ -1668,7 +1682,7 @@ export class Renderer {
         return;
       }
       list.items.set(change.key, item);
-      item.item = { key: change.key };
+      item.item = { key: change.key, inserted: ++this.#insertions };
       return;
     }
     const item = list.items.get(change.key);
@@ -1777,7 +1791,10 @@ export class Renderer {
     const names = event.type === "cf-selection-change"
       ? payloadNames.flatMap((name) => name === "detail" ? SELECTION : name)
       : payloadNames;
-    const place = !element.localName.includes("-") &&
+    const drop = event.type === "cf-drop" &&
+      element.localName === "cf-drop-zone" &&
+      Object.is(event.target, element) && event instanceof CustomEvent;
+    const place = (drop || !element.localName.includes("-")) &&
         names.some((name) => name === "fractionX" || name === "fractionY")
       ? eventPlace(element, event)
       : undefined;

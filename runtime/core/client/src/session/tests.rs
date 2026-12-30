@@ -437,6 +437,9 @@ async fn further_sessions_route_overlapping_subscriptions_and_survive_refusal_an
             .await?;
         assert_eq!((a.session(), b.session()), (0, 7));
         assert_eq!(b.principal(), profile.signer.did());
+        assert_eq!(a.requester_home()?, a.home_address()?);
+        assert_eq!(b.requester_home()?, a.home_address()?);
+        assert_ne!(b.requester_home()?, b.home_address()?);
         assert_ne!(a.token(), b.token());
         assert_ne!(a.journal.0, b.journal.0);
         let Err(error) = a.open_further_session(person.clone()).await else {
@@ -1518,10 +1521,19 @@ async fn call_through_an_ended_session(
         let mut peer = accept_session(&listener, &server, &person, writer).await?;
         describe_target(&mut peer, person.signer.did().digest()).await?;
         let sent = binary(&mut peer).await?;
-        assert_eq!(
-            interaction::Signed::decode(&sent).unwrap().session_slot,
-            slot as u16
-        );
+        let check_call = |bytes: &[u8]| {
+            let signed = interaction::Signed::decode(bytes).unwrap();
+            assert_eq!(signed.session_slot, slot as u16);
+            let interaction::Body::Invoke(interaction::Invocation {
+                action: interaction::Action::Event(event),
+                ..
+            }) = signed.body
+            else {
+                panic!("Expected a signed verb call")
+            };
+            assert_eq!(event.authority, interaction::Authority::Export);
+        };
+        check_call(&sent);
         let ended = Instant::now();
         if let Some(end) = end {
             send(&mut peer, slot, end.encode().unwrap()).await?;
@@ -1562,10 +1574,7 @@ async fn call_through_an_ended_session(
         send(&mut peer, 0, settled.encode().unwrap()).await?;
         if !recorded {
             let resent = binary(&mut peer).await?;
-            assert_eq!(
-                interaction::Signed::decode(&resent).unwrap().session_slot,
-                slot as u16
-            );
+            check_call(&resent);
             let seq = if writer { 1 } else { 2 };
             let frame = FrameMessage {
                 seq,
@@ -2788,5 +2797,37 @@ async fn a_session_leaves_room_in_the_mailbox_of_its_server() -> Result<()> {
     assert!(futures_util::poll!(&mut next).is_pending());
     drop(waiting.pop());
     next.await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn request_lists_stay_on_the_authenticated_deployment() -> Result<()> {
+    use crate::{Address, Entity, Read};
+    use commonfabric_core_protocol::argument::{Argument, encode_parameters};
+
+    let (mut client, _peer) = journal_session(Journal(Default::default())).await?;
+    let elsewhere = Address::new(
+        Authority::new("other.test", None)?,
+        client.requester_home()?.space().map(str::to_owned),
+        Some(Entity::SpaceInstance),
+        vec!["requests".into()],
+    )?;
+    let list = Read::all_requests();
+    let history = Read::request_history();
+    assert_eq!(
+        list.parameters,
+        encode_parameters(&[Argument::Bool(true)]).unwrap()
+    );
+    assert_eq!(
+        history.parameters,
+        encode_parameters(&[Argument::Bool(true), Argument::Bool(true)]).unwrap()
+    );
+    let err = client.read(&elsewhere, list).await.unwrap_err();
+    assert!(err.to_string().contains("another deployment"), "{err}");
+    let err = client
+        .follow(&elsewhere, history, |_| panic!("unexpected row"))
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("another deployment"), "{err}");
     Ok(())
 }

@@ -353,6 +353,42 @@ fn open_queue_writer(
     Ok((sequencing, ingress, admission))
 }
 
+/// A scan to record with a browser write. Reserve its ingress only for a
+/// newly admitted event. Redelivery must not run the rules again.
+pub(crate) struct RuleScan<'a> {
+    pub handler: u32,
+    pub paused: &'a mut Paused,
+    pub store: &'a mut Store,
+}
+
+impl RuleScan<'_> {
+    pub(super) fn reserve(
+        self,
+        events: &mut ReadAdmission,
+        request: &mut AdmittedRequest,
+    ) -> HostResult<()> {
+        if events.needs_ingress() {
+            events.supply_ingress(self.paused.ingress.take_block(self.store)?);
+        }
+        let target = commonfabric_core_store::events::EventTarget {
+            instance: request.target.instance,
+            handler: self.handler,
+            owning_row: Some(request.queued.plan_hash),
+        };
+        let next = events
+            .reserve_internal(request.session.principal, target)
+            .ok_or("Missing ingress for a rule scan")?;
+        request.scan = Some(Box::new(commonfabric_core_store::sequencer::RuleFiring {
+            source_ingress: request.ingress(),
+            rule: self.handler,
+            ingress: next.ingress(),
+            principal: next.principal().0,
+            target: target.encode(),
+        }));
+        Ok(())
+    }
+}
+
 impl Paused {
     pub(crate) fn is_subscribed(&self, session: SessionId, sub: u32) -> bool {
         self.subscribed.is_subscribed(session, sub)
@@ -362,6 +398,11 @@ impl Paused {
     /// before encoding the frame, including any browser-only instructions.
     pub(crate) fn directory_frames(&mut self) -> &mut BTreeMap<SessionId, Option<FrameMessage>> {
         &mut self.subscribed.directory_frames
+    }
+
+    /// Sends `outcome` to a session with its next frame, or nothing for `None`.
+    pub(crate) fn repeat(&mut self, outcome: Option<(SessionId, EventOutcome)>) {
+        self.subscribed.again = outcome.into_iter().collect();
     }
 
     pub(crate) fn begin_directory_event(&mut self) {
@@ -1182,6 +1223,9 @@ impl<C: SpaceCore + 'static> Worker<'_, '_, C> {
 struct Subscriptions {
     directory_frames: BTreeMap<SessionId, Option<FrameMessage>>,
     directory_origin: Option<DeliveryOrigin>,
+    /// Outcomes that sessions asked for again. Each goes with the frame that
+    /// returns what its event left in the tab.
+    again: Vec<(SessionId, EventOutcome)>,
     editors: editors::Relay,
     sessions: HashMap<SessionId, (ActingSession, HashSet<u32>)>,
 }
@@ -1288,6 +1332,16 @@ impl Subscriptions {
         if !events.is_empty() {
             self.note_directory_batch(origin);
         }
+        // The directory has already checked this receipt for this peer in
+        // lookup. It repeats that same answer in the same writer turn.
+        self.again.retain(|(id, outcome)| {
+            let frame = frames.get_mut(id);
+            let waits = frame.is_none();
+            if let Some(frame) = frame {
+                frame.outcomes.push(outcome.clone());
+            }
+            waits
+        });
         let active = queue.state.lock().expect("queue lock").sessions.clone();
         for id in disconnect {
             if let Some(session) = active.get(&id) {

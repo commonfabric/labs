@@ -413,7 +413,12 @@ async fn a_save_can_drop_what_only_a_removed_instance_used() {
             (" ${s.card.title} ${s.card.note}", ""),
         ],
     );
-    for (remove_frame, restart) in [(false, true), (true, false), (true, true)] {
+    for (remove_frame, restart, drop_input) in [
+        (false, true, false),
+        (false, true, true),
+        (true, false, true),
+        (true, true, true),
+    ] {
         let mut desk = Desk::open().await;
         let (owner, space) = (&mut desk.owner, desk.space);
         let card_lock = pattern(owner, space, CARD, 21).await;
@@ -441,9 +446,9 @@ async fn a_save_can_drop_what_only_a_removed_instance_used() {
             desk = desk.restart().await;
         }
         assert!(desk.accepts(&bare_card, &card_lock).await);
-        // A frame that is left still has the input.
-        assert_eq!(desk.accepts(&bare_frame, &frame_lock).await, remove_frame);
-        if !remove_frame {
+        if drop_input {
+            assert!(desk.accepts(&bare_frame, &frame_lock).await);
+        } else {
             // The slot still declares the note, which the provider no
             // longer exports. The removed provider supplies no value.
             assert!(desk.accepts(&title_only, &frame_lock).await);
@@ -469,6 +474,8 @@ async fn a_save_can_delete_a_field_that_only_a_removed_instance_was_given() {
     let shorter = next(
         LENDER,
         &[
+            ("export const Lent =", "export const NextLent ="),
+            ("= Lent({", "= NextLent({"),
             ("rank:number;text:string", "rank:number"),
             ("${line.rank} ${line.text}", "rank ${line.rank}"),
             (",text:`line ${s.lines.length}`", ""),
@@ -485,15 +492,20 @@ async fn a_save_can_delete_a_field_that_only_a_removed_instance_was_given() {
         let piece = after.into_iter().find(|id| !before.contains(id)).unwrap();
         let piece = (space.0, piece);
         let branch = Some(fork_now(&mut desk.server.connect(1).await, space, 24).await);
-        assert!(!desk.accepts(&shorter, &lock).await);
+        // Keep the lent piece on its earlier version so it still needs the field.
+        let saved =
+            super::instance_bindings::retiring(&mut desk.owner, space, &shorter, &lock, 25).await;
+        assert!(matches!(saved, SaveResult::Rejected { .. }), "{saved:?}");
 
         desk.drop_instance(if remove_piece { piece } else { lender })
             .await;
         if restart {
             desk = desk.restart().await;
         }
+        let saved =
+            super::instance_bindings::retiring(&mut desk.owner, space, &shorter, &lock, 26).await;
         assert!(
-            desk.accepts(&shorter, &lock).await,
+            matches!(saved, SaveResult::Accepted { .. }),
             "{remove_piece} {restart}"
         );
         desk = desk.restart().await;

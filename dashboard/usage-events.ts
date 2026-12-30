@@ -25,6 +25,7 @@ import {
 } from "./router-usage.ts";
 import { ROUTER_USAGE_PATH } from "./router-usage-page.ts";
 import { groupDigits } from "./tile-render-values.ts";
+import { refusalFindings } from "./usage-refusals.ts";
 
 /** How much an event matters, the most first. */
 export const EVENT_LEVELS = ["look", "notable", "routine"] as const;
@@ -47,7 +48,7 @@ export interface UsageEvent {
   link?: string;
 }
 
-const WHICH_SERVICE =
+export const WHICH_SERVICE =
   "https://github.com/commonfabric/infra/blob/main/tofu/core-budget/README.md#which-service-used-the-tokens";
 
 export const utc = (time: number): string =>
@@ -75,11 +76,11 @@ interface Stretch {
   last: HourFinding;
 }
 
-/** The findings of `router`, with those of consecutive hours taken together. */
-function stretches(router: Router): Stretch[] {
+/** `findings` of one router, with those of consecutive hours taken together. */
+function stretches(findings: readonly HourFinding[]): Stretch[] {
   const found: Stretch[] = [];
   const open = new Map<string, Stretch>();
-  for (const finding of hourFindings(router)) {
+  for (const finding of findings) {
     const key = `${finding.kind} ${finding.about}`;
     const before = open.get(key);
     if (before && before.last.hour + HOUR_MS === finding.hour) {
@@ -226,7 +227,8 @@ function settingsEvents(router: Router): UsageEvent[] {
 }
 
 const routerEvents = (router: Router): UsageEvent[] => [
-  ...stretches(router).map((stretch) => stretchEvent(stretch, router.name)),
+  ...stretches([...hourFindings(router), ...refusalFindings(router)])
+    .map((stretch) => stretchEvent(stretch, router.name)),
   ...settingsEvents(router),
 ];
 

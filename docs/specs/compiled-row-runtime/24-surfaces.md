@@ -66,7 +66,7 @@ source commands and `init`, `serve`, `dev` and `home setup`.
 | List members, leave, and redeem an invitation | SPACE-16, SPACE-19, SHARE-9 | Each is a read or a verb of the space instance that needs no evidence of a gesture. |
 | Issue, list, and revoke a delegation | IDENT-5, IDENT-10, IDENT-18, IDENT-19 | The command signs a delegation with a root key it asks for at that moment, records it in the home space, and revokes it by a verb there. |
 | Change members, issue an invitation, or delete a space from a terminal | SPACE-18, SPACE-25, SHARE-5, LIFE-69, LIFE-75 | The command shows the verb's arguments at a prompt, signs zero-round-trip evidence of the kind `terminal` over them and the session anchor, and sends nothing when its input is not a terminal. |
-| Retire an identity with nobody present | SPACE-24, SPACE-26 | On a session of the principal's own key, the command reads the spaces the home space lists and its role in each, deletes with no evidence each one it owns that the server admits, keeps and names every other one, and deletes the home space last. A run that stops part-way leaves the home space, and a second run carries on. |
+| Retire an identity | SPACE-24, SPACE-18 | On a session of the principal's own key, the command reads the spaces the home space lists and its role in each, asks for confirmation for each space it owns, deletes it only if the server finds it unshared, keeps and names every other one, and deletes the home space last. A run that stops part-way leaves the home space, and a second run carries on. |
 | Write a field or a label by its address | Not served | LIFE-73 lets a tool change a row only through an exported verb, and a label follows from the pattern's declarations. |
 | Name a space by a word that derives a key | Not served | ADDR-20 refuses a space written as a name, and a person's label for a space is a row in the home space (SPACE-24). |
 | List the spaces of a server or of a principal | Not served | SPACE-24 defines no message that lists them. |
@@ -238,7 +238,7 @@ The profile's `ceiling` is the read ceiling stated at session open (IDENT-17).
 | Learn of new requests without polling | READ-14 | A worker subscribes to the view that lists requests and is told when the subscription is lost. |
 | Claim a request, renew a lease, and report progress | STORE-22, SHARE-2 | Claims, leases, and progress are rows of a pattern, and a verb with a guard on the row version admits one claimant. |
 | List a person's requests across spaces | XSPACE-9, XSPACE-10 | The commit that records a request causes an event in the person's home space, delivered with a retry key. |
-| Stop a run | EFFECT-39, EFFECT-55, CALL-26 | The agent's pattern exports `stop`, and the queue of harness requests exports `cancel`. Each is called like any verb. |
+| Stop a run | EFFECT-39, EFFECT-55, EFFECT-84, CALL-26 | The agent's pattern exports `stop`. For a request in the harness service outbox, the requester calls `cancel-request` on the space instance. |
 | Cancel an event that was sent | Not served | CALL-26 defines no message that cancels an event, and an admitted event settles. |
 
 ## CFS and Loom

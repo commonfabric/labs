@@ -3907,7 +3907,7 @@ async fn agent_56_a_call_leaves_the_deployment_only_where_the_conversation_flows
     assert_eq!(
         outcomes[2].record.outcome.disposition,
         Disposition::Refused {
-            class: Class::new("destination").unwrap()
+            class: Class::label()
         }
     );
     let destinations: Vec<Verdict> = world
@@ -5644,6 +5644,61 @@ async fn assumed_labels_survive_turns_and_restore_and_incomplete_writes_have_no_
 }
 
 #[tokio::test]
+async fn a_request_cannot_replace_the_prompt_confidentiality_of_its_profile() {
+    let mut p = profile();
+    p.ceiling = secret("ada");
+    p.prompt_confidentiality = Some(sink(secret("ada")).confidentiality);
+    let world = World::new(p, vec![]);
+    let mut request = world.request("one");
+    request.prompt_confidentiality = Some(sink(Label::default()).confidentiality);
+    let refusal = world.harness.open(request.clone()).await.unwrap_err();
+    assert_eq!(refusal.field.as_deref(), Some("prompt_confidentiality"));
+    assert!(world.store.sessions().unwrap().is_empty());
+
+    request.prompt_confidentiality = Some(sink(secret("ada")).confidentiality);
+    assert!(!world.harness.open(request).await.unwrap().existing);
+}
+
+#[tokio::test]
+async fn a_request_keeps_its_prompt_confidentiality_across_retry_and_restore() {
+    let mut p = profile();
+    p.ceiling = secret("ada");
+    let mut world = World::new(p, vec![change()]);
+    world
+        .kit
+        .sinks
+        .lock()
+        .unwrap()
+        .insert("change".into(), sink(Label::default()));
+    let mut request = world.request("one");
+    request.idempotency_key = Some("key".into());
+    request.prompt_confidentiality = Some(sink(secret("ada")).confidentiality);
+    let session = world.harness.open(request.clone()).await.unwrap().session;
+
+    world.restart(None);
+    let mut changed = request.clone();
+    changed.prompt_confidentiality = Some(sink(Label::default()).confidentiality);
+    let refusal = world.harness.open(changed).await.unwrap_err();
+    assert_eq!(refusal.field.as_deref(), Some("prompt_confidentiality"));
+    let retry = world.harness.open(request).await.unwrap();
+    assert!(retry.existing);
+    assert_eq!(retry.session, session);
+
+    world.harness.restore(&session, None).await.unwrap();
+    world
+        .script
+        .push([calls(&[("change", json!({}))]), says("done")]);
+    world
+        .turn(&session, vec![part(PromptRole::Context, "save")])
+        .await;
+    assert!(world.kit.invoked_of("change").is_empty());
+    assert!(world.decisions(&session).iter().any(|d| {
+        d.check == Check::Gate
+            && d.reason.as_deref() == Some(harness_records::write_reason::EXCEEDS)
+    }));
+}
+
+#[tokio::test]
 async fn resume_refuses_changed_or_missing_prompt_confidentiality() {
     for changed in [None, Some(sink(secret("ada")).confidentiality)] {
         let mut p = profile();
@@ -5961,4 +6016,262 @@ async fn wall_jump_between_start_and_drive_and_in_process_reload_preserves_activ
         failure_of(&report_c.outcome).limit,
         Some(LimitName::ElapsedTime)
     );
+}
+
+#[tokio::test]
+async fn a_read_holds_only_the_private_row_or_field_and_cuts_after_withholding() {
+    use harness_records::{OutcomePart, PartPlace, Subject};
+    for (path, bound) in [
+        ("/rows/1", None),
+        ("/rows/1/note", None),
+        ("/rows/1/note", Some(54)),
+    ] {
+        let mut read = descriptor("notes", ToolEffect::Read);
+        read.view_bytes = bound;
+        let world = World::new(
+            profile(),
+            vec![tool_with(read, move |_| {
+                let mut out = outcome("", Some(Label::default()));
+                out.view.as_mut().unwrap().fields = Some(json!({"rows":[
+                    {"note":"first"}, {"note":"secret text","id":17}, {"note":"last"}
+                ]}));
+                out.labels = vec![secret("alice")];
+                out.parts = vec![OutcomePart {
+                    at: PartPlace::Field(path.into()),
+                    label: 0,
+                    origin: None,
+                }];
+                Ok(out)
+            })],
+        );
+        world
+            .script
+            .push([calls(&[("notes", json!({}))]), says("done")]);
+        let session = world.open("one").await;
+        world
+            .turn(&session, vec![part(PromptRole::Context, "notes")])
+            .await;
+        let calls = world.outcomes(&session);
+        let view = calls[0].record.outcome.view.as_ref().unwrap();
+        assert!(!json!(view).to_string().contains("secret text"));
+        let held = world.store.handles(&session).unwrap();
+        assert_eq!(held.len(), 1);
+        assert_eq!(held[0].held.as_ref().unwrap().label, secret("alice"));
+        assert_eq!(world.harness.conversation(&session), Some(Label::default()));
+        assert!(world.decisions(&session).iter().any(|d| matches!(
+            d.subject,
+            Subject::OutcomePart { index: 0, .. }
+        ) && d.verdict == Verdict::Withheld));
+        if bound.is_some() {
+            assert!(view.cut.is_some());
+            assert!(view.text.contains("first"));
+        } else {
+            let fields = view.fields.as_ref().unwrap();
+            assert_eq!(fields["rows"][0]["note"], "first");
+            assert_eq!(fields["rows"][2]["note"], "last");
+            assert_eq!(
+                fields.pointer(path).unwrap()["withheld"],
+                held[0].handle.as_str()
+            );
+            if path.ends_with("note") {
+                assert_eq!(fields["rows"][1]["id"], 17);
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_visible_part_still_raises_the_conversation_when_the_outer_label_is_missing() {
+    use harness_records::{OutcomePart, PartPlace};
+    let mut profile = profile();
+    profile.enforcement = EnforcementMode::Observe;
+    profile.ceiling = secret("alice");
+    let world = World::new(
+        profile,
+        vec![tool_with(descriptor("notes", ToolEffect::Read), |_| {
+            let mut out = outcome("visible", None);
+            out.labels = vec![secret("alice")];
+            out.parts = vec![OutcomePart {
+                at: PartPlace::Text(0),
+                label: 0,
+                origin: None,
+            }];
+            Ok(out)
+        })],
+    );
+    world
+        .script
+        .push([calls(&[("notes", json!({}))]), says("done")]);
+    let session = world.open("one").await;
+    world
+        .turn(&session, vec![part(PromptRole::Context, "notes")])
+        .await;
+    assert!(
+        world.outcomes(&session)[0]
+            .raw
+            .as_ref()
+            .unwrap()
+            .label
+            .is_none()
+    );
+    assert_eq!(world.harness.conversation(&session), Some(secret("alice")));
+}
+
+#[tokio::test]
+async fn a_visible_span_raises_the_conversation_and_a_hidden_subtree_keeps_all_its_limits() {
+    use harness_records::{OutcomePart, PartPlace};
+    let mut profile = profile();
+    profile.ceiling = secret("alice");
+    let world = World::new(
+        profile,
+        vec![tool_with(descriptor("notes", ToolEffect::Read), |_| {
+            let mut out = outcome("readable", Some(Label::default()));
+            out.view.as_mut().unwrap().fields = Some(json!({"row":{"note":"buried"}}));
+            out.labels = vec![secret("alice"), secret("bob"), secret("cara")];
+            out.parts = vec![
+                OutcomePart {
+                    at: PartPlace::Text(0),
+                    label: 0,
+                    origin: None,
+                },
+                OutcomePart {
+                    at: PartPlace::Field("/row/note".into()),
+                    label: 2,
+                    origin: None,
+                },
+                OutcomePart {
+                    at: PartPlace::Field("/row".into()),
+                    label: 1,
+                    origin: None,
+                },
+            ];
+            Ok(out)
+        })],
+    );
+    world
+        .script
+        .push([calls(&[("notes", json!({}))]), says("done")]);
+    let session = world.open("one").await;
+    world
+        .turn(&session, vec![part(PromptRole::Context, "notes")])
+        .await;
+    assert_eq!(world.harness.conversation(&session), Some(secret("alice")));
+    let handles = world.store.handles(&session).unwrap();
+    assert_eq!(handles.len(), 1);
+    assert_eq!(
+        handles[0].held.as_ref().unwrap().label,
+        secret("bob").join(&secret("cara"))
+    );
+    let seen = world.script.seen();
+    assert!(seen[1].shown.contains("readable"));
+    assert!(!seen[1].shown.contains("buried"));
+}
+
+#[tokio::test]
+async fn a_verb_receives_the_held_row_alone_with_its_label() {
+    use harness_records::{OutcomePart, PartPlace, ReferencePosition};
+    let read = tool_with(descriptor("notes", ToolEffect::Read), |_| {
+        let mut out = outcome("", Some(Label::default()));
+        out.view.as_mut().unwrap().fields = Some(json!({"rows":["public",{"note":"hidden"}]}));
+        out.labels = vec![secret("alice")];
+        out.parts.push(OutcomePart {
+            at: PartPlace::Field("/rows/1".into()),
+            label: 0,
+            origin: None,
+        });
+        Ok(out)
+    });
+    let mut verb = descriptor("accept", ToolEffect::Change);
+    verb.references.push(ReferencePosition {
+        pointer: "/row".into(),
+        kind: None,
+    });
+    let world = World::new(
+        profile(),
+        vec![
+            read,
+            tool_with(verb, |_| Ok(outcome("stored", Some(Label::default())))),
+        ],
+    );
+    let session = world.open("one").await;
+    world
+        .script
+        .push([calls(&[("notes", json!({}))]), says("done")]);
+    world
+        .turn(&session, vec![part(PromptRole::Context, "read")])
+        .await;
+    let handles = world.store.handles(&session).unwrap();
+    let token = handles[0].handle.as_str();
+    world
+        .script
+        .push([calls(&[("accept", json!({"row":token}))]), says("done")]);
+    world.turn(&session, vec![command("Save the row.")]).await;
+    let sent = world.kit.invoked_of("accept");
+    let held = sent[0].references[0].held.as_ref().unwrap();
+    assert_eq!(held.label, secret("alice"));
+    assert_eq!(
+        held.content,
+        Content::Inline(json!({"view":{"fields":{"note":"hidden"}},"referents":[]}))
+    );
+    assert_eq!(world.harness.conversation(&session), Some(Label::default()));
+}
+
+#[tokio::test]
+async fn two_sources_keep_distinct_ingest_evidence_without_authorizing_a_command() {
+    use harness_records::{OutcomePart, PartPlace, Span};
+    let source = |name: &str| StatedOrigin {
+        origin: IngestSource::UrlFetch {
+            url: format!("https://example.com/{name}"),
+            final_url: format!("https://example.com/{name}"),
+        },
+        authenticated: None,
+        received_at: "2026-01-01T00:00:00Z".into(),
+        value_digest: Digest::of(name.as_bytes()),
+    };
+    let mut profile = profile();
+    profile.providers[0].trust = TrustKind::LabeledByOrigin;
+    profile.providers[0].default_label = Some(Label::default());
+    let world = World::new(
+        profile,
+        vec![tool_with(
+            descriptor("notes", ToolEffect::Read),
+            move |_| {
+                let mut out = outcome("command", None);
+                out.origin = Some(source("command"));
+                out.view
+                    .as_mut()
+                    .unwrap()
+                    .text
+                    .push(Span::Text("quote".into()));
+                out.labels = vec![Label::default()];
+                out.parts = vec![
+                    OutcomePart {
+                        at: PartPlace::Text(0),
+                        label: 0,
+                        origin: None,
+                    },
+                    OutcomePart {
+                        at: PartPlace::Text(1),
+                        label: 0,
+                        origin: Some(source("quote")),
+                    },
+                ];
+                Ok(out)
+            },
+        )],
+    );
+    world
+        .script
+        .push([calls(&[("notes", json!({}))]), says("done")]);
+    let session = world.open("one").await;
+    world
+        .turn(&session, vec![part(PromptRole::Context, "notes")])
+        .await;
+    let decisions = world.decisions(&session);
+    let raw = |i: usize| decisions[i].raw.as_ref().unwrap();
+    assert_ne!(
+        raw(1).labels[0].label.0.integrity,
+        raw(2).labels[0].label.0.integrity
+    );
+    assert!(raw(1).evidence.is_empty() && raw(2).evidence.is_empty());
 }

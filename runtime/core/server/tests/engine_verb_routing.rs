@@ -5,15 +5,22 @@
 
 #[path = "support/bundle.rs"]
 mod bundle;
+#[path = "support/event_paths.rs"]
+mod event_paths;
 #[allow(dead_code)]
 #[path = "../../tests/browser/fixture.rs"]
 mod fixture;
+#[allow(dead_code)]
+#[path = "support/gesture.rs"]
+mod gesture;
 #[allow(dead_code)]
 #[path = "support/installed.rs"]
 mod installed;
 #[allow(dead_code)]
 #[path = "support/socket.rs"]
 mod socket;
+#[path = "support/stopped.rs"]
+mod stopped;
 
 use std::fs;
 
@@ -38,8 +45,8 @@ use commonfabric_core_server::{
     exec_core::Bootstrap,
     http::PlanAssets,
     protocol::{
-        ClientMessage, FirstMessage, FrameMessage, Outcome, Reason, ReasonClass, Refusal,
-        ServerMessage, SubscribeMessage, Unsupported, ViewWindow,
+        ClientMessage, FirstMessage, FrameMessage, Outcome, ReasonClass, Refusal, ServerMessage,
+        SubscribeMessage, Unsupported, ViewWindow,
     },
 };
 use commonfabric_core_store::{
@@ -433,17 +440,36 @@ async fn a_history_fork_after_the_last_unsubscribe_keeps_the_directory_session()
 
 #[tokio::test]
 async fn signed_export_and_handler_with_the_same_number_on_one_mount() {
+    signed_calls(true).await;
+}
+
+#[tokio::test]
+async fn both_ordinary_and_explicit_calls_reach_an_unambiguous_verb() {
+    signed_calls(false).await;
+}
+
+async fn signed_calls(collide: bool) {
     use commonfabric_core_identity::sha256;
     use commonfabric_core_protocol::interaction as wire;
 
-    let (dir, hash, lock, _) = seed_export(true);
+    let (dir, hash, lock, _) = seed_export(collide);
     let (addr, stop, task) = installed::serve(dir.path()).await;
     let (mut browser, session) =
         socket::signed_view(addr, 7, hash, 1, lock.views.active["entry#Topics.[UI]"]).await;
-    for (id, authority, title) in [
-        (1, wire::Authority::Export, "Filed"),
-        (2, wire::Authority::Ordinary, "Closed"),
-    ] {
+    let close = lock.handlers.active["entry#close"];
+    let file = if collide {
+        close
+    } else {
+        lock.exports.active["verb:entry#Topics.file"]
+    };
+    let mut actions = vec![
+        (1, wire::Authority::Export, file, "Filed"),
+        (2, wire::Authority::Ordinary, close, "Closed"),
+    ];
+    if !collide {
+        actions.push((3, wire::Authority::Ordinary, file, "Filed"));
+    }
+    for (id, authority, handler, title) in actions {
         let mut signed = wire::Signed {
             request_id: id.into(),
             session_slot: session.session_slot,
@@ -459,7 +485,7 @@ async fn signed_export_and_handler_with_the_same_number_on_one_mount() {
                 action: wire::Action::Event(Box::new(wire::Event {
                     target: wire::Target {
                         instance: browser.instance,
-                        handler: lock.handlers.active["entry#close"],
+                        handler,
                         owning_row: None,
                     },
                     plan_hash: hash.0,
@@ -1718,10 +1744,8 @@ async fn a_click_that_creates_an_instance_runs_once_across_an_upgrade() {
     );
 }
 
-/// Creates an instance, saves the edited source, and creates another one. If
-/// that is refused, it saves the first source again and creates the instance.
-/// Returns the outcome of the creation after the edit.
-async fn create_after_an_edit(source: &str, edited: &str) -> Outcome {
+/// Creates an instance, saves the edited source, and creates another one.
+async fn create_after_an_edit(source: &str, edited: &str) {
     assert_ne!(edited, source);
     let (dir, hash, lock) = seed_pattern(source);
     let (addr, stop, task) = installed::serve(dir.path()).await;
@@ -1733,20 +1757,14 @@ async fn create_after_an_edit(source: &str, edited: &str) -> Outcome {
     assert!(matches!(made, Outcome::Committed { .. }), "{made:?}");
     drop(page);
     let saved = socket::save_pattern(addr, installed::id(7), &lock, revision, edited);
-    let (revision, edited_lock) = saved.await;
+    saved.await;
     let hash = current_plan(addr).await;
     let (mut page, _) = socket::connect_view(addr, 7, hash, 1, false, view).await;
     let (mut other, _) = socket::connect_view(addr, 7, hash, 2, false, view).await;
     let make = click(&page, hash, &lock, "make", 2);
     let second = settle(&mut page, &make).await;
-    let repeated = settle(&mut page, &make).await;
-    if let Outcome::Refused { reason } = &second {
-        // The stored refusal has a class that earlier releases read.
-        let recorded = Reason::new(reason.class().recorded());
-        assert_eq!(repeated, Outcome::Refused { reason: recorded });
-    } else {
-        assert_eq!(repeated, second);
-    }
+    assert!(matches!(second, Outcome::Committed { .. }), "{second:?}");
+    assert_eq!(settle(&mut page, &make).await, second);
     // Neither page loses its connection, and other buttons work.
     for (tab, id) in [(&mut other, 3), (&mut page, 4)] {
         let add = click(tab, hash, &lock, "add", id);
@@ -1754,21 +1772,10 @@ async fn create_after_an_edit(source: &str, edited: &str) -> Outcome {
         assert!(matches!(added, Outcome::Committed { .. }), "{added:?}");
     }
     drop((page, other));
-    if !matches!(second, Outcome::Committed { .. }) {
-        let restored = socket::save_pattern(addr, installed::id(7), &edited_lock, revision, source);
-        restored.await;
-        let hash = current_plan(addr).await;
-        let (mut page, _) = socket::connect_view(addr, 7, hash, 1, false, view).await;
-        let make = click(&page, hash, &lock, "make", 5);
-        let made = settle(&mut page, &make).await;
-        assert!(matches!(made, Outcome::Committed { .. }), "{made:?}");
-        drop(page);
-    }
     stop.send(()).unwrap();
     task.await.unwrap().unwrap();
     assert_eq!(stored(dir.path(), &lock, "count"), [number(2)]);
     assert_eq!(stored(dir.path(), &lock, "piece").len(), 2);
-    second
 }
 
 /// `Note` with a list, and a button that gives the list its first row.
@@ -1780,39 +1787,30 @@ fn noted_line() -> String {
     )
 }
 
-#[track_caller]
-fn expect_other_tables(outcome: &Outcome) {
-    assert!(
-        matches!(outcome, Outcome::Refused { reason, .. } if reason.class() == ReasonClass::Unsupported(Unsupported::Tables)),
-        "{outcome:?}"
-    );
-}
-
-/// The space keeps the tables that the first instance brought.
 #[tokio::test]
-async fn an_instance_whose_pattern_got_a_field_is_refused() {
+async fn an_instance_is_created_after_its_pattern_got_a_field() {
     let field = NOTES.replace(
         r#"type NoteInput = { title: Default<string, "Note"> };"#,
         r#"type NoteInput = { title: Default<string, "Note">; color: Default<string, "red"> };"#,
     );
-    expect_other_tables(&create_after_an_edit(NOTES, &field).await);
+    create_after_an_edit(NOTES, &field).await;
 }
 
 #[tokio::test]
-async fn an_instance_with_rows_whose_list_got_a_field_is_refused() {
+async fn an_instance_is_created_after_its_list_got_a_field() {
     let lines = noted_line();
     let column = lines.replace("by?: string };", "by?: string; tone?: string };");
-    expect_other_tables(&create_after_an_edit(&lines, &column).await);
+    create_after_an_edit(&lines, &column).await;
 }
 
 #[tokio::test]
-async fn an_instance_whose_list_got_another_index_is_refused() {
+async fn an_instance_is_created_after_its_list_got_another_index() {
     let ranked = noted_line().replace("text: string;", "text: string; rank: Default<number, 0>;");
     let sorted = ranked.replace(
         "s.lines.map(",
         "s.lines.toSorted((a, b) => b.rank - a.rank).slice(0, 5).map(",
     );
-    expect_other_tables(&create_after_an_edit(&ranked, &sorted).await);
+    create_after_an_edit(&ranked, &sorted).await;
 }
 
 /// The creator's plan declares the index too, so the save builds it.
@@ -1841,8 +1839,7 @@ type NoteInput = { title: Default<string, "Note">; marks: Mark[] };"#,
         "{s.title}{s.marks.map(",
         "{s.title}{s.marks.toSorted((a, b) => b.rank - a.rank).slice(0, 5).map(",
     );
-    let second = create_after_an_edit(&shares, &sorted).await;
-    assert!(matches!(second, Outcome::Committed { .. }), "{second:?}");
+    create_after_an_edit(&shares, &sorted).await;
 }
 
 #[tokio::test]
@@ -1856,8 +1853,7 @@ async fn an_instance_can_bring_another_table() {
             "<p>{s.title}</p>\n",
             "<p>{s.title}{s.tags.map(tag => <i>{tag.tag}</i>)}</p>\n",
         );
-    let second = create_after_an_edit(NOTES, &edited).await;
-    assert!(matches!(second, Outcome::Committed { .. }), "{second:?}");
+    create_after_an_edit(NOTES, &edited).await;
 }
 
 /// One member's button creates an instance, and both members keep working.
@@ -2594,9 +2590,8 @@ export const Note = pattern((s: PatternState<Shared>) => ({
     assert_eq!(stored(dir.path(), &lock, "rank").len(), 2002);
 }
 
-#[tokio::test]
-async fn a_button_starts_an_event_that_a_pattern_sends_once() {
-    let source = NOTES
+fn once_source() -> String {
+    NOTES
         .replace(
             "export const Topics = pattern((s: PatternState<Board>) => ({",
             r#"const note = handler<{ by: number }, Pick<Board, "count">>(({ by }, s) => {
@@ -2609,7 +2604,12 @@ export const Topics = pattern((s: PatternState<Board>) => {
   send,
   pending: sent.pending,"#,
         )
-        .replace("  </div>\n}));", "  </div>\n};});");
+        .replace("  </div>\n}));", "  </div>\n};});")
+}
+
+#[tokio::test]
+async fn a_button_starts_an_event_that_a_pattern_sends_once() {
+    let source = once_source();
     let (dir, hash, lock) = seed_pattern(&source);
     let (addr, stop, task) = installed::serve(dir.path()).await;
     save(addr, &lock, 1, &source).await;
@@ -2625,29 +2625,20 @@ export const Topics = pattern((s: PatternState<Board>) => {
     assert_eq!(stored(dir.path(), &lock, "count"), [number(100)]);
 }
 
-// T-SERVER-9. The last commit is an hour ahead, as if the clock had since been
-// set back.
-#[tokio::test]
-async fn an_event_is_never_earlier_than_the_last_commit() {
+/// A committed batch puts a lower bound on the event time of the next
+/// batch. This also fixes the time that DATA-17 puts in each new identifier.
+fn advance_clock(root: &std::path::Path, hash: PlanHash) -> i64 {
     use commonfabric_core_store::{
         log::EventOutcome,
         sequencer::{BatchLimits, BatchOptions, EventOverlay, OverlayView, QueuedEvent, Sequencer},
     };
 
-    // An event that creates an instance runs in the directory.
-    let source = NOTES.replace(
-        r#"make = handler<void, Pick<Board, "topics">>((_, s) => {"#,
-        r#"make = handler<void, Pick<Board, "count" | "topics">>((_, s, { time }) => {
-  s.count = time;"#,
-    );
-    assert_ne!(source, NOTES);
-    let (dir, hash, lock) = seed_pattern(&source);
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
         .as_secs();
     let ahead = now as i64 + 3600;
-    let mut store = Store::open(installed::path(dir.path(), 7)).unwrap();
+    let mut store = Store::open(installed::path(root, 7)).unwrap();
     let event = QueuedEvent {
         ingress: 1 << 40,
         principal: [1; 32],
@@ -2674,6 +2665,22 @@ async fn an_event_is_never_earlier_than_the_last_commit() {
         )
         .unwrap();
     drop(store);
+    ahead
+}
+
+// T-SERVER-9. The last commit is an hour ahead, as if the clock had since been
+// set back.
+#[tokio::test]
+async fn an_event_is_never_earlier_than_the_last_commit() {
+    // An event that creates an instance runs in the directory.
+    let source = NOTES.replace(
+        r#"make = handler<void, Pick<Board, "topics">>((_, s) => {"#,
+        r#"make = handler<void, Pick<Board, "count" | "topics">>((_, s, { time }) => {
+  s.count = time;"#,
+    );
+    assert_ne!(source, NOTES);
+    let (dir, hash, lock) = seed_pattern(&source);
+    let ahead = advance_clock(dir.path(), hash);
 
     let (addr, stop, task) = installed::serve(dir.path()).await;
     save(addr, &lock, 1, &source).await;

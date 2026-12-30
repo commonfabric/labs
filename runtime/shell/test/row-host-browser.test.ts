@@ -1270,12 +1270,12 @@ async function exerciseShell(
 }
 
 /** Where the installed pattern is drawn, and which pattern it is. */
-type Surface = "host" | "shell" | "links" | "refusal";
+type Surface = "host" | "shell" | "links" | "refusal" | "rows";
 
 /** Installs the pattern and the exact script that speaks the v1 port protocol. */
 async function compiledGuest(page: Page, surface: Surface = "host") {
   const links = surface === "links";
-  const plain = links || surface === "refusal";
+  const plain = links || surface === "refusal" || surface === "rows";
   const seed = crypto.getRandomValues(new Uint8Array(32));
   const owner = new SigningKey(seed);
   const listed = hostServer();
@@ -1299,7 +1299,13 @@ async function compiledGuest(page: Page, surface: Surface = "host") {
           [
             "main.tsx",
             encode(
-              links ? linkPattern : surface === "refusal" ? refusalPattern : `
+              links
+                ? linkPattern
+                : surface === "refusal"
+                ? refusalPattern
+                : surface === "rows"
+                ? rowsPattern
+                : `
 import { guest, handler, pattern, UI, type Default, type Presence } from "@commonfabric/pattern-language";
 interface State { count: Default<number,0>; cursor:Presence<number> }
 interface Contract { inputs: {count:number}; verbs:{increment:{by:number}}; presence:{cursor:number}; self:{}; participants:{} }
@@ -1414,6 +1420,10 @@ addEventListener("message",function listen(event) {
         }
         if (surface === "refusal") {
           await exerciseRefusal(page, address);
+          return;
+        }
+        if (surface === "rows") {
+          await exerciseNewRow(page, address, url);
           return;
         }
         if (links) {
@@ -1886,4 +1896,53 @@ describe("refused action", () => {
     },
     () => chrome((page) => compiledGuest(page, "refusal")),
   );
+});
+
+const rowsPattern = await Deno.readTextFile(
+  new URL("./chosen-row.fixture.tsx", import.meta.url),
+);
+
+/** Closes a mount while a press in a new row waits for the row's identifier. */
+async function exerciseNewRow(page: Page, address: string, server: string) {
+  let silent = false;
+  const socket = new URL("/ws", server);
+  socket.protocol = "ws:";
+  await page.routeWebSocket(socket.href, (route) => {
+    const upstream = route.connectToServer();
+    upstream.onMessage((message) => {
+      if (!silent) route.send(message);
+    });
+  });
+  const first = page.locator("#first");
+  const press = (name: string) =>
+    first.getByRole("button", { name, exact: true }).click();
+  const mount = () => page.evaluate((a) => host.mount("first", a), address);
+  const close = async () => {
+    await page.evaluate(() => host.close("first"));
+    await page.locator("#first[data-ended=closed]").waitFor({
+      state: "attached",
+    });
+    return await first.getAttribute("data-lost");
+  };
+
+  await mount();
+  await press("Plant");
+  await press("Choose");
+  await first.getByRole("button", { name: "Choose", pressed: true }).waitFor();
+  expect(await close()).toBe("");
+
+  await mount();
+  await first.getByRole("button", { name: "Choose" }).waitFor();
+  silent = true;
+  await press("Plant");
+  await first.getByRole("button", { name: "Choose" }).nth(1).click();
+  await press("Water");
+  expect(await close()).toBe("Plant,Choose,Water");
+  expect(await page.evaluate(() => host.errors)).toEqual([]);
+}
+
+describe("press in a new row", () => {
+  it("is named when the host closes the mount before the server answers", {
+    ignore: noChrome,
+  }, () => chrome((page) => compiledGuest(page, "rows")));
 });

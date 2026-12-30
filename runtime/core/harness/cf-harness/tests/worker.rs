@@ -240,7 +240,7 @@ fn a_request_in_a_private_space_carries_the_readers_of_the_space() {
 }
 
 #[test]
-fn t_run_1_a_pattern_job_and_run_have_the_same_events_and_export() {
+fn t_run_1_pattern_and_protocol_context_have_the_same_events_and_export() {
     let mut pattern = Pattern::new();
     pattern.author = None;
     let job = World::new(vec![says("done")], json!({}));
@@ -250,12 +250,15 @@ fn t_run_1_a_pattern_job_and_run_have_the_same_events_and_export() {
     drop(worker);
 
     let batch = World::new(vec![says("done")], json!({}));
-    assert!(
-        batch
-            .output("run", &["--profile", "main", PROMPT])
-            .status
-            .success()
-    );
+    let mut serving = batch.serve();
+    let client = &mut serving.client;
+    let session = client.open(None).unwrap().session;
+    client
+        .start(&session, json!({"role":"context","text": PROMPT}), None)
+        .unwrap();
+    client.after_runs(&session, 1);
+    client.raw("close", "session.close", json!({"session":session}));
+    drop(serving);
     let records = |world: &World| {
         let (session, mut files) = export(world);
         for bytes in files.values_mut() {
@@ -1004,4 +1007,70 @@ fn a_private_job_cannot_start_a_public_browsing_child() {
     assert!(host.recorded().is_empty());
     // There is only the job's session. The denied delegation never ran.
     session_id(&world);
+}
+
+/// The server list contains only locators. A refused history write must
+/// leave the list live for a later removal, even with no model configured.
+#[test]
+fn request_lists_keep_following_removals_after_home_refuses_a_write() {
+    let world = World::new(vec![], json!({}));
+    let mut pattern = Pattern::new();
+    pattern.listing = Some("settled");
+    let mut worker = pattern.start(&world, 2, 30_000);
+    let settled = pattern.announcement(&mut worker, "completed");
+    worker.reply(&settled, false);
+    pattern.listing = Some("removed");
+    worker.update(&pattern);
+    let removed = pattern.announcement(&mut worker, "removed");
+    assert_ne!(settled.client_event_id, removed.client_event_id);
+    worker.reply(&removed, true);
+    worker.stop();
+    assert!(world.gateway.recorded().is_empty());
+}
+
+/// A terminal state has no next delta to trigger another write. Only a
+/// settled failure allows the worker to try a fresh event.
+#[test]
+fn home_retries_a_refused_removal_without_another_list_update() {
+    let world = World::new(vec![], json!({}));
+    let mut pattern = Pattern::new();
+    pattern.listing = Some("settled");
+    let mut worker = pattern.start(&world, 2, 30_000);
+    let older = pattern.announcement(&mut worker, "completed");
+    // The removal supersedes the in-flight write even if Home refuses
+    // both. Retrying completion after removal would restore the run.
+    pattern.listing = Some("removed");
+    worker.update(&pattern);
+    worker.reply(&older, false);
+    let first = pattern.announcement(&mut worker, "removed");
+    worker.reply(&first, false);
+    let retry = pattern.announcement(&mut worker, "removed");
+    assert_ne!(first.client_event_id, retry.client_event_id);
+    worker.receipt(
+        &retry,
+        commonfabric_core_protocol::outcome::Disposition::PlanChanged,
+    );
+    let after_update = pattern.announcement(&mut worker, "removed");
+    assert_ne!(retry.client_event_id, after_update.client_event_id);
+    worker.reply(&after_update, true);
+    worker.stop();
+    assert!(world.gateway.recorded().is_empty());
+}
+
+/// A disconnect before the receipt leaves the event uncertain. The next
+/// subscription finds the same terminal state and recovers the same event.
+#[test]
+fn home_replays_an_unacknowledged_status_after_reconnecting() {
+    let world = World::new(vec![], json!({}));
+    let mut pattern = Pattern::new();
+    pattern.listing = Some("settled");
+    let mut worker = pattern.start(&world, 2, 30_000);
+    let first = pattern.announcement(&mut worker, "completed");
+    worker.reconnect(&pattern);
+    let retry = pattern.announcement(&mut worker, "completed");
+    assert_eq!(first.client_event_id, retry.client_event_id);
+    assert_eq!(first.created_at_ms, retry.created_at_ms);
+    worker.reply(&retry, true);
+    worker.stop();
+    assert!(world.gateway.recorded().is_empty());
 }

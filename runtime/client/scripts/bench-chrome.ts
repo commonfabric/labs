@@ -88,11 +88,27 @@ export function transport({ rtt, mbps }: { rtt: number; mbps: number }) {
   };
 }
 
-/** Sets HTTP latency on the actual Chrome target. */
-export async function network(page: Page, rtt: number) {
-  if (!rtt) return;
+/**
+ * Sets HTTP latency on the actual Chrome target. With `mbps`, Chrome also limits
+ * the download rate of files, which share one link. It does not limit sockets,
+ * which `transport()` does.
+ */
+export async function network(page: Page, rtt: number, mbps = 0) {
+  if (!rtt && !mbps) return;
   const session = await page.context().newCDPSession(page);
   await session.send("Network.enable");
+  if (mbps) {
+    await session.send("Network.emulateNetworkConditionsByRule", {
+      offline: false,
+      matchedNetworkConditions: [{
+        urlPattern: "http://*:*/*",
+        latency: rtt,
+        downloadThroughput: mbps * 1e6 / 8,
+        uploadThroughput: -1,
+      }],
+    });
+    return;
+  }
   await session.send("Network.emulateNetworkConditions", {
     offline: false,
     latency: rtt,
@@ -104,21 +120,33 @@ export async function network(page: Page, rtt: number) {
 /**
  * Checks unmodified and shaped WebSocket exchanges before recording a run. An
  * empty message measures latency and a large one the download rate.
- * Port 0 takes any free port.
+ * Port 0 takes any free port. With `files`, the download rate of a file is
+ * checked too.
  */
 export async function calibrate(
   browser: Browser,
   port: number,
   rtt: number,
   mbps = 0,
+  files = false,
 ) {
+  const size = 1_000_000, expectedMs = mbps && size * 8 / (mbps * 1000);
+  const checkRate = (what: string, ms: number) => {
+    if (ms < expectedMs * 0.95 || ms > expectedMs * 1.25) {
+      throw new Error(
+        `${what} took ${ms} ms for a transfer of ${expectedMs} ms`,
+      );
+    }
+  };
   const server = Deno.serve(
     { hostname: "127.0.0.1", port, onListen() {} },
     (request) => {
       if (request.headers.get("upgrade") !== "websocket") {
-        return new Response(
-          "ready",
-        );
+        return new URL(request.url).pathname === "/file"
+          ? new Response(new Uint8Array(size), {
+            headers: { "cache-control": "no-store" },
+          })
+          : new Response("ready");
       }
       const { socket, response } = Deno.upgradeWebSocket(request);
       socket.onmessage = (e) => socket.send(e.data);
@@ -128,7 +156,7 @@ export async function calibrate(
   try {
     const page = await browser.newPage();
     try {
-      await network(page, rtt);
+      await network(page, rtt, files ? mbps : 0);
       await page.goto("http://127.0.0.1:" + server.addr.port);
       const echo = (bytes = 0) =>
         page.evaluate((bytes) =>
@@ -158,12 +186,15 @@ export async function calibrate(
       if (measuredMs < rtt * 0.95) {
         throw new Error("WebSocket RTT below configured latency");
       }
-      const size = 1_000_000, expectedMs = mbps && size * 8 / (mbps * 1000);
       const transferMs = mbps && await fastest(size) - measuredMs;
-      if (transferMs < expectedMs * 0.95 || transferMs > expectedMs * 1.25) {
-        throw new Error(
-          `WebSocket took ${transferMs} ms for a transfer of ${expectedMs} ms`,
-        );
+      checkRate("WebSocket", transferMs);
+      if (files) {
+        const fileMs = await page.evaluate(async () => {
+          const start = performance.now();
+          await (await fetch("/file")).arrayBuffer();
+          return performance.now() - start;
+        });
+        checkRate("File", fileMs - rtt);
       }
       return { rtt, mbps, delay, nativeMs, measuredMs, transferMs };
     } finally {
@@ -495,6 +526,7 @@ async function viewer(
         react: demo.handlers["fabrichat/rows.tsx#react"],
       };
       expected.commentNext = expected.comment;
+      expected.commentThird = expected.comment;
       handler = expected[key];
       if (!Number.isInteger(handler)) {
         throw new Error("Missing handler for " + key);
@@ -559,11 +591,15 @@ export async function browserSample(
       event = "click",
     ) => {
       stage = key;
-      const peerTab = key === "thread" ||
-          (demo.name === "topics" &&
-            !["comment", "commentNext", "add", "reference"].includes(key))
-        ? undefined
-        : bob;
+      const peerTab = key !== "thread" && (demo.name !== "topics" || [
+          "comment",
+          "commentNext",
+          "commentThird",
+          "add",
+          "reference",
+        ].includes(key))
+        ? bob
+        : undefined;
       await page.evaluate(arm, { ...target, event });
       if (peerTab) await peerTab.page.evaluate(arm, target);
       const before = alice.bytes();
@@ -819,6 +855,28 @@ export async function browserSample(
           }, () => button("Post Comment").click());
         }
 
+        // Each person's page has its own copy of the board on the server. The
+        // first save after the third person arrives is left out, too.
+        stage = "third viewer navigation";
+        const third = await open(2);
+        await third.open();
+        await go(
+          third.page,
+          { selector: "article ol li:last-child p", expected: comment },
+          () => link(third.page, sidebar, from).click(),
+        );
+        const last = "Last comment " + token;
+        for (const text of ["Third comment " + token, last]) {
+          stage = "commentThird setup";
+          await input(page, "Comment").fill(text);
+          await measure("commentThird", {
+            selector: "article ol li:last-child p",
+            expected: text,
+          }, () => button("Post Comment").click());
+        }
+        await third.page.close();
+        pages.splice(pages.indexOf(third.page), 1);
+
         stage = "mention setup";
         const { target, term, matches } = mentionTarget(demo.topics, first);
         const to = target.numericId;
@@ -852,7 +910,7 @@ export async function browserSample(
         }));
         await measure(
           "backlink",
-          { selector: "article ol li:last-child p", expected: comment },
+          { selector: "article ol li:last-child p", expected: last },
           () => link(page, incoming, from).click(),
         );
         await Promise.all([page, peer].map((tab) => mode(tab, "Activity")));
