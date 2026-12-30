@@ -319,8 +319,7 @@ result, for example: "Invited Ben to Family. You wrote: 'Invite Ben to Family'."
 5. **A press gives a command.** labs#11150 does it: the claim, the harness that
    accepts it once, and the pattern documentation. It is built, and its form
    changes to `CommandByAction`. The rule is that of specs#169. Every pattern
-   may declare such a control, so the part that asks a deployment for endorsed
-   plans goes with change 6 of plan 11.
+   may declare such a control in its verified template (plan 11, change 6).
 6. **No setting names who may give a command.** Remove `surfaces`,
    `command_line` and the lists `commands` in `configuration.rs`, and the match
    in `surfaces.rs`. The subject of typed text is the issuer of the delegation.

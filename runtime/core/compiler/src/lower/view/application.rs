@@ -716,6 +716,21 @@ impl<'a> Lower<'a, '_> {
                         && self.provider_call(f, e).is_some() =>
                 {
                     let call = self.provider_call(f, e).unwrap();
+                    if let Expression::Identifier(child) = e.get_inner_expression() {
+                        let made = match call.callee.get_inner_expression() {
+                            Expression::Identifier(id) => Some(id.name.as_str()),
+                            other => other
+                                .as_member_expression()
+                                .and_then(|m| m.static_property_name()),
+                        };
+                        let pattern = made
+                            .map_or_else(|| "the pattern".to_owned(), |name| format!("`{name}`"));
+                        let message = format!(
+                            "A server cannot open a page that passes on `{}` yet, because nothing stores that instance. Make it in a handler and store it, or render {pattern} directly on the page with its required inputs.",
+                            child.name
+                        );
+                        self.notice(&f.file, child.span, "LANG-59", &message);
+                    }
                     let (v, outputs) = self.provider(f, call, ty)?;
                     for (label, value) in outputs {
                         let id = InputId(
@@ -802,9 +817,9 @@ impl<'a> Lower<'a, '_> {
         Ok(TemplateNode::Application { sub_plan, bindings })
     }
 
-    /// The fields of a drawn pattern that its handlers cannot use yet (DATA-36):
-    /// all but a `PerSession` field that the page does not pass. An instance
-    /// stores its own fields.
+    /// The fields of a drawn pattern that its handlers cannot use yet (DATA-36).
+    /// A part with session state needs the browser. The server can bind a
+    /// stored field passed by the page when it composes the part.
     fn stored_fields(
         &self,
         f: &Frame,
@@ -813,6 +828,10 @@ impl<'a> Lower<'a, '_> {
     ) -> Vec<StoredField> {
         let exports = &self.lock.exports.active;
         let mut found = vec![];
+        let keeps_session = app.inputs.iter().any(|(name, field)| {
+            schema::scope(field) == Ok(Scope::PerSession)
+                && !args.iter().any(|(arg, _)| arg == name)
+        });
         for name in &app.handler_fields {
             let Some(field) = app.inputs.get(name) else {
                 continue;
@@ -829,6 +848,14 @@ impl<'a> Lower<'a, '_> {
                 Some((_, ArgumentValue::Expression(e))) => match self.binding(f, e) {
                     Some(Binding::Field(source)) if self.state[&source].field.is_none() => {
                         Some(self.state[&source].relation)
+                    }
+                    Some(Binding::Field(_))
+                        if self.entry
+                            && !keeps_session
+                            && schema::scope(field) != Ok(Scope::PerSession)
+                            && !matches!(field.ty.present(), Ty::Verb(_)) =>
+                    {
+                        continue;
                     }
                     _ => None,
                 },

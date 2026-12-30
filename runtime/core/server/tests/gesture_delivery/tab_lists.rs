@@ -197,9 +197,141 @@ async fn a_handler_that_stores_a_value_adds_a_line() {
     }
 }
 
-/// A page that the directory serves lacks the stored fields and the members, so
-/// its own run could make another line than the server's run made. It then makes
-/// none. The engine sends both.
+/// A page that the directory serves lacks the stored fields and the members. It
+/// takes the line from the answer.
+#[tokio::test]
+async fn a_page_gets_a_line_that_depends_on_the_space() {
+    let act = "s.saved = s.lines.at(-1)?.text ?? \"no line\";";
+    for (line, made) in [
+        ("`${s.saved}!`", "!"),
+        ("`${members().length} people`", "1 people"),
+    ] {
+        for page in pages(LIST, act) {
+            let page = page.replace("\"both\"", line);
+            let app = press(&page, &["Both", "Act"]).await;
+            assert_eq!(texts(app.view(0), "p"), ["1", made], "{line}");
+            app.shutdown().await;
+        }
+    }
+}
+
+/// The page does not hold the stored fields that decide what happens to its
+/// lines. It does the same as the server, and a later press can name each line.
+#[tokio::test]
+async fn a_page_follows_what_the_server_did_to_its_lines() {
+    let edit = "if (s.count === 1) { \
+                  const [x, y, z] = [s.lines.at(0), s.lines.at(1), s.lines.at(2)]; \
+                  if (x !== undefined && y !== undefined && z !== undefined) { \
+                    x.text = `${s.count}`; s.lines.moveAfter(x, z); s.lines.remove(y); } \
+                } \
+                if (s.count > 1) { \
+                  const last = s.chosen; if (last !== undefined) s.lines.remove(last); \
+                  s.chosen = undefined; \
+                } else { \
+                  const more = s.count === 0 ? [\"x\", \"y\", \"z\"] : [\"new\"]; \
+                  for (const text of more) s.lines.push({ text }); \
+                  s.chosen = s.lines.at(-1); s.count = s.count + 1; }";
+    let act = "let all = \"\"; for (const line of s.lines) all = `${all}/${line.text}`; \
+               s.saved = `${all} ${s.chosen?.text ?? \"none\"}`;";
+    for page in pages(LIST, act) {
+        let page = page.replace("s.count = 1;\n  s.lines.push({ text: \"both\" });", edit);
+        assert!(page.contains("moveAfter(x, z)"));
+        let mut app = press(&page, &["Both", "Act"]).await;
+        assert_eq!(texts(app.view(0), "p"), ["1", "/x/y/z z"]);
+        committed(&app.fire(0, click("Both")).await);
+        committed(&app.fire(0, click("Act")).await);
+        assert_eq!(texts(app.view(0), "p"), ["2", "/z/1/new new"]);
+        app.fire(0, click("Both")).await;
+        committed(&app.fire(0, click("Act")).await);
+        assert_eq!(texts(app.view(0), "p"), ["2", "/z/1 none"]);
+        app.shutdown().await;
+    }
+}
+
+/// The page stores the count. Its child shows the mode beside the list. The
+/// second press needs the reference to the line the first press added.
+#[tokio::test]
+async fn an_embedded_pattern_shows_the_mode_beside_a_new_line() {
+    let source = r#"
+import { type Default, generateText, handler, pattern, type PatternState, type PerSession, UI } from "@commonfabric/pattern-language";
+interface Line { text: string; number: number }
+interface Card {
+  count: Default<number, 0>;
+  lines: PerSession<Default<Line[], []>>;
+  chosen?: PerSession<Line>;
+  mode: PerSession<Default<string, "read">>;
+}
+const edit = handler<void, Card>((_, s) => {
+  const count = s.count + 1;
+  s.count = count;
+  const next = (s.chosen?.number ?? 0) + 1;
+  for (const line of s.lines) s.lines.remove(line);
+  s.lines.push({ text: `line ${next}`, number: count });
+  s.chosen = s.lines.at(-1);
+  s.mode = `edit ${count}`;
+});
+const CardView = pattern((s: PatternState<{mode: string}>) => ({
+  [UI]: <section><p>{s.mode}</p></section>
+}));
+export default pattern((s: PatternState<Card>) => ({ [UI]: <main>
+  <button onClick={edit(s)}>Edit</button>
+  <CardView mode={s.mode} />{s.lines.map(line => <i>{line.text}</i>)}ANSWER
+</main> }));"#;
+    for answer in ["", r#"{generateText({ prompt: "" }).result ?? "idle"}"#] {
+        let source = source.replace("ANSWER", answer);
+        let plan = compile(&source);
+        let dir = tempfile::tempdir().unwrap();
+        install_source(dir.path(), &source, &plan);
+        let mut app = Harness::start(dir, plan, &[1, 1]).await;
+        for count in [1, 2] {
+            committed(&app.fire(0, click("Edit")).await);
+            assert_eq!(texts(app.view(0), "p"), [format!("edit {count}")]);
+            assert_eq!(texts(app.view(0), "i"), [format!("line {count}")]);
+        }
+        assert_eq!(texts(app.view(1), "p"), ["read"]);
+        assert!(texts(app.view(1), "i").is_empty());
+        app.shutdown().await;
+    }
+}
+
+/// The new lines are too large for an answer. The field that names one of them
+/// stays out with them, and the plain value beside it does not.
+#[tokio::test]
+async fn an_answer_without_the_lists_still_has_the_plain_values() {
+    let act = "for (const text of [\"1\", \"2\", \"3\", \"4\", \"5\", \"6\", \"7\", \"8\"]) \
+                 s.lines.push({ text: text.repeat(40000) }); \
+               s.chosen = s.lines.at(-1); s.count = s.count + 1; s.note = `${s.count} filled`;";
+    for page in pages(LIST, act) {
+        let app = press(&page, &["Act"]).await;
+        assert_eq!(app.view(0).one("i").text, "1 filled");
+        assert_eq!(app.view(1).one("i").text, "none");
+        app.shutdown().await;
+    }
+}
+
+/// The server has only the outcome of a press whose answer was lost,
+/// and not the values that its run left in the tab. The page cannot run this
+/// handler, so it keeps what it had until the next press.
+#[tokio::test]
+async fn a_tab_misses_the_values_of_a_lost_answer() {
+    for line in ["", "s.lines.push({ text: `${s.count}` });"] {
+        let act = format!("{line} s.count = s.count + 1; s.note = `${{s.count}} saved`;");
+        let [_, page] = pages(LIST, &act);
+        let mut app = Harness::install(compile(&page), &[1, 1]).await;
+        let press = app.submit(0, click("Act"));
+        app.lose_reply(&press).await;
+        committed(&app.settle(press).await);
+        assert_eq!(texts(app.view(0), "p"), ["1", ""], "{line}");
+        assert_eq!(app.view(0).one("i").text, "none", "{line}");
+        committed(&app.fire(0, click("Act")).await);
+        assert_eq!(app.view(0).one("i").text, "2 saved", "{line}");
+        app.shutdown().await;
+    }
+}
+
+/// An older page does not understand changes of its lists. Its own run could
+/// make another line than the server's run made if it lacks the stored fields or
+/// the members. It then makes none. The engine sends both.
 #[tokio::test]
 async fn a_page_keeps_no_line_that_depends_on_the_space() {
     let act = "s.saved = s.lines.at(-1)?.text ?? \"no line\";";
@@ -209,10 +341,55 @@ async fn a_page_keeps_no_line_that_depends_on_the_space() {
     ] {
         for (page, kept) in pages(LIST, act).iter().zip([engine, "no line"]) {
             let page = page.replace("\"both\"", line);
-            let app = press(&page, &["Both", "Act"]).await;
+            let mut app = press(&page, &[]).await;
+            app.reopen_older().await;
+            app.fire(0, click("Both")).await;
+            committed(&app.fire(0, click("Act")).await);
             assert_eq!(texts(app.view(0), "p"), ["1", kept], "{line}");
             app.shutdown().await;
         }
+    }
+}
+
+/// The list accepts a private text, and its declaration does not say who may
+/// read it. `ADD` is what the press does with it.
+const PRIVATE: &str = r#"
+import { type Confidential, type CurrentPrincipal, type Default, handler, type MaxConfidentiality, pattern, type PatternState, type PerSession, type PerUser, UI } from "@commonfabric/pattern-language";
+type Me = { type: "https://commonfabric.org/cfc/atom/User"; subject: CurrentPrincipal };
+interface Line { text: string }
+interface State {
+  secret: PerUser<Confidential<Default<string, "">, readonly [Me]>>;
+  lines: PerSession<MaxConfidentiality<Default<Line[], []>, readonly [Me]>>;
+  log: PerUser<Confidential<Default<Line[], []>, readonly [Me]>>;
+}
+const type = handler<{ detail: { value: string } }, State>(({ detail }, s) => { s.secret = detail.value; });
+const add = handler<void, State>((_, s) => { s.log.push({ text: "x" }); ADD });
+export default pattern((s: PatternState<State>) => ({ [UI]: <main>
+  <cf-input value={s.secret} oncf-input={type(s)} /><button onClick={add(s)}>Add</button>
+  {s.lines.map((line) => <b>{line.text}</b>)}
+</main> }));"#;
+
+/// The answer to a press does not repeat a text whose readers the list does not
+/// declare. The page keeps the one that its own run put there.
+#[tokio::test]
+async fn a_private_text_stays_on_the_page_after_the_answer() {
+    for (add, shown) in [
+        ("s.lines.push({ text: s.secret });", "secret"),
+        (
+            "if (s.secret !== \"\") s.lines.push({ text: \"found\" });",
+            "found",
+        ),
+    ] {
+        let mut app = Harness::install(compile(&PRIVATE.replace("ADD", add)), &[2, 3]).await;
+        let secret = on("cf-input", "cf-input", json!({ "value": "secret" }));
+        committed(&app.fire(0, secret).await);
+        for person in [0, 1] {
+            committed(&app.fire(person, click("Add")).await);
+            // The second press brings a new state of the page.
+            assert_eq!(texts(app.view(0), "b"), [shown], "{person}");
+            assert!(texts(app.view(1), "b").iter().all(String::is_empty));
+        }
+        app.shutdown().await;
     }
 }
 

@@ -157,8 +157,13 @@ export type RefusalMessage =
   & (
     | {
       readonly reason: "refused";
-      /** Distinguishes a missing instance, a plan that cannot run, an unsupported request and a page without a view. */
-      readonly code?: "not-found" | "unavailable" | "not-supported" | "no-view";
+      /** Distinguishes a missing instance, a plan that cannot run, an unsupported request, a page without a view and a reason that this client does not know. */
+      readonly code?:
+        | "not-found"
+        | "unavailable"
+        | "not-supported"
+        | "no-view"
+        | "unknown";
     }
     | {
       readonly reason: "refused";
@@ -395,6 +400,8 @@ export type SettledState =
     readonly outcome: Outcome & { readonly clientEventId: string };
   }
   | { readonly kind: "admitted" }
+  /** An answer that this client does not know (CONN-28). */
+  | { readonly kind: "unknown" }
   | {
     readonly kind: "not-recorded";
     readonly trimmedBeforeMs: bigint;

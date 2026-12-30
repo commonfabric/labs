@@ -16,7 +16,7 @@ use commonfabric_core_protocol::session::{
     self, ClientKind, Control, Further, Limits, Open, Refused, Routing,
 };
 use commonfabric_core_protocol::{
-    lifecycle::{D52_COMPACT, LOCK_EDITS, PROTOCOL, WRITE_BOUND, missing},
+    lifecycle::{D52_COMPACT, LOCK_EDITS, PROTOCOL, SIGNED_ACTS, WRITE_BOUND, missing},
     lifecycle::{open_proof, renew_bytes, verify_description, welcome_bytes},
     protocol::{Refusal, ServerMessage},
 };
@@ -131,6 +131,7 @@ pub struct Client {
     pub(crate) writer: Option<Box<Client>>,
     pub(crate) auto_reconnect: bool,
     pub(crate) lock_edits: bool,
+    pub(crate) signed_acts: bool,
     /// Whether the server reads what this client states with an event.
     pub(crate) statements: bool,
     pub(crate) system_patterns: Option<Arc<Json>>,
@@ -280,7 +281,14 @@ async fn discover(authority: &str, tls: bool, config: &ClientConfig) -> Result<J
 }
 
 /// The features this client lists as understood in every `open`.
-const UNDERSTANDS: [&str; 5] = ["base", "d52", D52_COMPACT, WRITE_BOUND, LOCK_EDITS];
+const UNDERSTANDS: [&str; 6] = [
+    "base",
+    "d52",
+    D52_COMPACT,
+    WRITE_BOUND,
+    LOCK_EDITS,
+    SIGNED_ACTS,
+];
 
 fn refusal(reason: Refused, features: Vec<String>, retry_after_ms: Option<u32>) -> Failure {
     Failure(json!({
@@ -723,6 +731,7 @@ impl Client {
             writer: None,
             auto_reconnect: true,
             lock_edits: ready.lock_edits,
+            signed_acts: ready.signed_acts,
             statements: ready.statements,
             system_patterns: None,
         }
@@ -847,6 +856,7 @@ mod tests;
 struct Ready {
     interaction: commonfabric_core_protocol::interaction::Session,
     lock_edits: bool,
+    signed_acts: bool,
     statements: bool,
     session: u32,
     principal: MlDsa65Did,
@@ -1282,6 +1292,7 @@ impl Connection {
                 let ready = Ready {
                     interaction,
                     lock_edits: offers.iter().any(|name| name == LOCK_EDITS),
+                    signed_acts: offers.iter().any(|name| name == SIGNED_ACTS),
                     statements: (offers.iter())
                         .any(|name| name == commonfabric_core_protocol::statement::FEATURE),
                     session: id,

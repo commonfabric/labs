@@ -12,14 +12,74 @@ use crate::{
     wire::{self, Reader, Writer},
 };
 
+/// Writes each name once. Without a name there is no content. Otherwise the
+/// names follow a flag that says whether the event lost a value of another
+/// field too, which has no name here or one past the limits.
+fn write_not_kept(lost: &[NotKept]) -> Result<Vec<u8>> {
+    let mut names = Vec::<&str>::new();
+    let mut others = false;
+    for value in lost {
+        match value {
+            NotKept::Named(name) if names.contains(&name.as_str()) => {}
+            NotKept::Named(name)
+                if (1..=MAX_LOST_NAME_BYTES).contains(&name.len())
+                    && names.len() < MAX_LOST_NAMES =>
+            {
+                names.push(name)
+            }
+            _ => others = true,
+        }
+    }
+    let mut w = Writer::payload();
+    if !names.is_empty() {
+        w.byte(u8::from(others))?;
+        count(&mut w, names.len())?;
+        for name in names {
+            blob_out(&mut w, name.as_bytes())?;
+        }
+    }
+    Ok(w.finish())
+}
+
+fn read_not_kept(data: &[u8]) -> Option<Vec<NotKept>> {
+    if data.is_empty() {
+        return Some(vec![NotKept::Unnamed]);
+    }
+    let mut r = Reader::payload(data);
+    let others = boolean(&mut r).ok()?;
+    let mut lost = vec![];
+    for _ in 0..r.count(MAX_LOST_NAMES, 5).ok()? {
+        let name = std::str::from_utf8(blob(&mut r).ok()?).ok()?;
+        if !(1..=MAX_LOST_NAME_BYTES).contains(&name.len()) {
+            return None;
+        }
+        lost.push(NotKept::Named(name.into()));
+    }
+    r.finish().ok()?;
+    if lost.is_empty() {
+        return None;
+    }
+    lost.extend(others.then_some(NotKept::Unnamed));
+    Some(lost)
+}
+
 /// Only a settled event owns a durable receipt. Busy and rejected responses
 /// leave the retry key available.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Response {
     Settled(Outcome),
-    Busy { retry_after_ms: u32 },
-    Rejected { reason: Reason },
+    Busy {
+        retry_after_ms: u32,
+    },
+    Rejected {
+        reason: Reason,
+    },
+    /// A kind that this build does not know. It is only read.
+    Unknown,
 }
+
+/// The highest number of a kind that [`Response`] has.
+const LAST_KIND: u8 = 6;
 
 impl Response {
     /// Encodes one bounded reply. The enclosing frame carries the retry key.
@@ -35,6 +95,10 @@ impl Response {
 
     /// Decodes a frame reply with its retry key or an installation without one.
     pub fn decode(event: Option<Vec<u8>>, bytes: &[u8]) -> Option<Self> {
+        // Only the build that defines a kind can tell what follows it.
+        if *bytes.first()? > LAST_KIND {
+            return Some(Self::Unknown);
+        }
         let mut r = Reader::payload(bytes);
         let mut skipped_detail = false;
         let mut response = Self::read(event, &mut r, &mut skipped_detail).ok()?;
@@ -53,6 +117,19 @@ impl Response {
                     return None;
                 }
                 receipt.observation = Some(Box::new(decode_label(data)?));
+            } else if tag == 4 {
+                let Self::Settled(Outcome {
+                    disposition: Disposition::Committed { .. },
+                    not_kept,
+                    ..
+                }) = &mut response
+                else {
+                    return None;
+                };
+                if !not_kept.is_empty() {
+                    return None;
+                }
+                *not_kept = read_not_kept(data)?;
             }
         }
         r.finish().ok()?;
@@ -100,13 +177,29 @@ impl Response {
                 w.byte(3)?;
                 w.u32(*retry_after_ms)?;
             }
+            Self::Unknown => return Err(Error::Encoding),
             Self::Rejected { reason } => {
-                w.byte(6)?;
+                w.byte(LAST_KIND)?;
                 write_reason(w, reason)?;
             }
         }
         let observed = matches!(self,Self::Settled(receipt) if receipt.observation.is_some());
-        w.u32(u32::from(observed) + u32::from(opened.is_some()))?;
+        // A receipt can lose its result to the delivery check, and the notice
+        // belongs to a commit that the caller sees.
+        let not_kept: &[_] = match self {
+            Self::Settled(Outcome {
+                disposition: Disposition::Committed { .. },
+                not_kept,
+                ..
+            }) => not_kept,
+            _ => &[],
+        };
+        let lost = !not_kept.is_empty();
+        w.u32(u32::from(observed) + u32::from(opened.is_some()) + u32::from(lost))?;
+        if lost {
+            w.byte(4)?;
+            blob_out(w, &write_not_kept(not_kept)?)?;
+        }
         if let Some(address) = opened {
             w.byte(3)?;
             blob_out(w, address.as_bytes())?;
@@ -129,7 +222,7 @@ impl Response {
                     retry_after_ms: r.u32()?,
                 });
             }
-            6 => {
+            LAST_KIND => {
                 return Ok(Self::Rejected {
                     reason: read_reason(r)?.0,
                 });
@@ -171,6 +264,7 @@ impl Response {
             _ => return Err(Error::Encoding),
         };
         Ok(Self::Settled(Outcome {
+            not_kept: vec![],
             observation: None,
             event,
             request,
@@ -180,7 +274,8 @@ impl Response {
     }
 }
 
-fn write_reason(w: &mut Writer, reason: &Reason) -> Result<()> {
+/// Writes the reason carried by a reply or a browser render command.
+pub fn write_reason(w: &mut Writer, reason: &Reason) -> Result<()> {
     w.byte(reason.class().code())?;
     let mut d = Writer::payload();
     match reason.class() {

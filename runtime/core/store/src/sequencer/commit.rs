@@ -147,9 +147,21 @@ impl PreparedBatch {
         self.write_partitions(writer)?;
         let mut partition_positions = self.positions.partition_positions.clone();
         partition_positions.insert(0, self.positions.space_position);
+        // Only row writes change search postings. Personal columns follow
+        // them in the publication list.
+        let row_count = self.rows.changes.len();
         let mut report = BatchReport {
             events_processed: self.events.len(),
-            changed: self.rows.changes.keys().copied().collect(),
+            changed: self
+                .rows
+                .changes
+                .keys()
+                .chain(self.rows.personal_columns.iter().filter(|key| {
+                    !self.rows.changes.contains_key(*key)
+                        && !self.rows.transient_deletes.contains(*key)
+                }))
+                .copied()
+                .collect(),
             reshaped: self
                 .rows
                 .changes
@@ -188,9 +200,10 @@ impl PreparedBatch {
         let mut prior_rows = Vec::with_capacity(self.rows.changes.len());
         for ((relation, id), RowChange { before, after }) in std::mem::take(&mut self.rows.changes)
         {
-            if before.is_some() && writer.get(relation, &id)? != before {
-                return Err(Error::Format("Durable row changed outside the sequencer"));
-            }
+            let checked = before
+                .as_ref()
+                .map(|row| writer.check_row(relation, &id, row))
+                .transpose()?;
             let schema = match self.rows.schemas.entry(relation) {
                 Entry::Occupied(entry) => entry.into_mut(),
                 Entry::Vacant(entry) => entry.insert(load_schema(writer.db(), relation)?),
@@ -208,14 +221,12 @@ impl PreparedBatch {
                 &self.rows.sender_origins,
             )?;
             prior_rows.push(prior);
-            match after {
-                Some(row) if new => {
-                    writer.insert_new(relation, &row, inserts.entry(relation).or_default())?
-                }
-                Some(row) => writer.upsert(relation, &row)?,
-                None => {
-                    writer.delete(relation, &id)?;
-                }
+            if let Some(checked) = checked {
+                checked.apply(after.as_ref())?;
+            } else if let Some(row) = after {
+                writer.insert_new(relation, &row, inserts.entry(relation).or_default())?;
+            } else {
+                writer.delete(relation, &id)?;
             }
             report.change_index_writes +=
                 change_index::write(writer, relation, &id, &old_keys, &new_keys, &self.positions)?;
@@ -263,7 +274,10 @@ impl PreparedBatch {
             writer.posting_budget.set(None);
         } else {
             // No hook wrote the postings of the changed rows.
-            unpublish_searches(writer, report.changed.iter().map(|&(key, _)| key))?;
+            unpublish_searches(
+                writer,
+                report.changed[..row_count].iter().map(|&(key, _)| key),
+            )?;
         }
         writer.space_changes.replace(settlement);
         write_without_postings(writer, || match plane {

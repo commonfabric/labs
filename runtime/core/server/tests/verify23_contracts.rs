@@ -220,7 +220,8 @@ fn signed_open(addr: SocketAddr, challenge: &[u8], chain: Vec<Vec<u8>>) -> Open 
             "first-view",
             "held-plans",
             "editor-occurrence",
-            "event-provenance"
+            "event-provenance",
+            "signed-acts"
         ]
     );
     assert_eq!(requires, ["base"]);
@@ -273,7 +274,8 @@ async fn t_conn_1_13_signed_description_extensions_and_feature_negotiation() {
             "first-view",
             "held-plans",
             "editor-occurrence",
-            "event-provenance"
+            "event-provenance",
+            "signed-acts"
         ])
     );
     assert_eq!(body["requires"], json!(["base"]));
@@ -1188,9 +1190,7 @@ async fn t_search_5_searches_match_the_rows_after_a_recovery() {
     check_hits(&server, &mut owner, app, &desc, 2).await;
 
     let args = one(&position);
-    let challenge = nonce(&mut owner, space.0, SpaceVerbId::Recover).await;
-    let proof = evidence(1, space.0, SpaceVerbId::Recover, &args, challenge);
-    let recover = event(space, 24, SpaceVerbId::Recover, args, Some(proof));
+    let recover = event(space, 24, SpaceVerbId::Recover, args, None);
     receipt(&invoke(&mut owner, recover).await);
     check_hits(&server, &mut owner, app, &desc, 1).await;
 

@@ -155,8 +155,6 @@ pub(super) struct Worker {
     pub(super) response_writer: Option<super::routing::RuleWriter>,
     response_turns: crate::connectors::Turns,
     pub(super) supplied: Arc<super::system::Supplied>,
-    /// The exported verbs that need a reviewed press in this deployment.
-    pub(super) reviewed: std::collections::BTreeSet<(PlanHash, VerbId)>,
     // Only a contiguous row batch can carry a destination check forward.
     pub(super) changed: Option<(u64, std::collections::BTreeSet<[u8; 32]>)>,
     pub(super) plans: SpacePlans,
@@ -203,7 +201,6 @@ pub(super) struct Worker {
     pub(super) refresh_demand: std::collections::BTreeSet<(super::SpaceId, u32)>,
     /// Subscriptions with a request over the rate, and when it can be sent.
     held_demand: BTreeMap<(super::SpaceId, u32), u64>,
-    composition: super::CompositionPolicy,
 }
 
 /// What one application commit leaves for the next while no other writer
@@ -685,14 +682,12 @@ impl Worker {
         Ok(None)
     }
 
-    pub(super) fn engine(policy: &CreationPolicy) -> ExecSpaceCore {
-        let mut core = ExecSpaceCore::new(Default::default(), vec![], Default::default());
-        core.require_reviews(policy.reviewed_verbs());
-        core
+    pub(super) fn engine() -> ExecSpaceCore {
+        ExecSpaceCore::new(Default::default(), vec![], Default::default())
     }
 
     pub fn new(store: &mut Store, policy: &CreationPolicy) -> HostResult<Self> {
-        let core = Self::engine(policy);
+        let core = Self::engine();
         store.schedule_text_maintenance();
         let mut receipts = Receipts::detached(store, &core)?;
         receipts.clock_lead_ms = policy.clock_lead_ms.unwrap_or(60_000);
@@ -714,7 +709,6 @@ impl Worker {
             response_writer: None,
             response_turns: Default::default(),
             supplied: policy.supplied.clone(),
-            reviewed: policy.reviewed_verbs(),
             writer: Default::default(),
             issue_deadlines: Default::default(),
             creators: Default::default(),
@@ -767,7 +761,6 @@ impl Worker {
             calls: Default::default(),
             refresh_demand: Default::default(),
             held_demand: Default::default(),
-            composition: policy.composition,
             effects: Default::default(),
             // Do not hold a retry reader for an empty ingress block.
             admission: None,
@@ -875,6 +868,7 @@ struct HistoricalRender {
 }
 
 struct Projection {
+    head: commonfabric_core_store::image::Positions,
     /// Collects the requests that views of this projection compute.
     requests: Option<std::rc::Rc<Requests>>,
     page: Option<crate::exec_core::window::Inputs>,
@@ -962,7 +956,6 @@ struct Execution<'a> {
     member_asset: Option<&'a Arc<PlanAsset>>,
     windows: Option<&'a std::collections::BTreeSet<RelationId>>,
     capture: Option<Capture>,
-    request: Option<crate::connectors::RequestWrite>,
     live: Option<&'a Live>,
     core: Option<&'a commonfabric_core_exec::space_instance::SpaceInstance>,
     store: &'a Store,
@@ -1216,7 +1209,6 @@ impl Live {
             member_asset: None,
             windows: None,
             capture: None,
-            request: None,
             live: Some(self),
             core: Some(&self.core),
             store: self.core.store(),
@@ -1255,6 +1247,16 @@ impl Live {
             &mut LabelDictionary::new(),
             named,
         )?;
+        // The checked template walk resolves each address that reaches the
+        // page. It records a dependency when the choice of opening needs
+        // the target's audience. Reading every provider here would also
+        // subscribe this page to every change of every card.
+        if matches!(execution.capture, Some(Capture::Window(_)))
+            && peer.verified.parts
+            && installed.plan.addresses_only()
+        {
+            current.handles.clear();
+        }
         let trail = Trail::new(instance);
         if wishes {
             return self.compose_projection(peer, installed, skip, current, &trail);
@@ -1881,16 +1883,6 @@ impl Execution<'_> {
                             )?
                         {
                             restricted.insert(relation, readers);
-                        }
-                        // The bundled queue verbs select exactly one request by ID.
-                        if let Some(request) = &self.request {
-                            if request.row.relation == relation
-                                && collection.is_none()
-                                && let Some(row) = snapshot.get(key, request.row.id.as_bytes())?
-                            {
-                                collect(key, row.into());
-                            }
-                            continue;
                         }
                         // A collection bound from another instance is
                         // loaded for every request.
@@ -2958,6 +2950,7 @@ impl Execution<'_> {
             mounted.classes = classes;
         }
         Some(Projection {
+            head,
             requests,
             page,
             mount_members,

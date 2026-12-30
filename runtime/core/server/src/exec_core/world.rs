@@ -47,6 +47,8 @@ pub struct Worlds {
     pub(super) windows: std::collections::VecDeque<super::window::Page>,
     pub(super) uploads: BTreeMap<u64, (commonfabric_core_exec::Datum, LabelDictionary)>,
     pub(super) batch: collaborative::Batch,
+    /// The labels that the last event of the writer needs and the space lacks.
+    pub(super) new_classes: Vec<commonfabric_core_kernel::FactoredLabel>,
     pub(super) active: BTreeMap<(SessionId, u32), Viewer>,
     entries: BTreeMap<(Viewer, Option<SessionId>), Box<Projection>>,
     clock: u64,
@@ -755,7 +757,7 @@ impl Projected<'_> {
                     classes.borrow_mut().insert(id);
                     true
                 })?;
-                counts.insert(r, s.collection_len(k, &owner)?);
+                counts.insert(r, s.collection_len_in(query.root, k, &owner)?);
                 // A page of candidates cannot tell a row that is gone from one
                 // that the page left out. A link without a target needs both
                 // lists.
@@ -831,19 +833,28 @@ impl Projected<'_> {
             .as_ref()
             .ok_or("Missing directory")?;
         let plan = self.plan;
-        // All headers must be registered before any references are decoded.
         // On failure the guard must discard even the successful updates.
         let mut projection = self.projection.take().expect("live projection");
         let (shared, relations): (BTreeSet<_>, BTreeSet<_>) = relations
             .into_iter()
             .partition(|&r| query.root.relation(key(plan, r)).is_some());
         let ranges = projection.share(plan, &reader, query.root, &shared)?;
+        // A field can point into a later batch or another collection.
+        // Register those targets before decoding any values. Other rows
+        // supply their own IDs during the value scan.
+        let fields = relations
+            .iter()
+            .flat_map(|r| plan.relations[r].fields.values().map(|f| f.ty.ty))
+            .collect();
+        let mut targets = BTreeSet::new();
+        if demand::include_type_targets(plan, fields, &mut targets).is_none() {
+            targets.clone_from(&relations);
+        }
         let mut failure = None;
         let result = query.store.read_accounted(|s| {
-            for &r in &relations {
+            for &r in relations.intersection(&targets) {
                 let owner = directory.collection_instance(r);
                 let ids = s.collection_ids(key(plan, r), &owner)?;
-                projection.inspected.insert(r, ids.len());
                 for id in ids {
                     if projection.references.insert(id, r).is_some() {
                         return Err(binding::Error::Format("Duplicate row identity"));
@@ -852,7 +863,9 @@ impl Projected<'_> {
             }
             for &r in &relations {
                 let owner = directory.collection_instance(r);
+                let mut count = 0;
                 s.scan_selected(key(plan, r), Some(&owner), |batch| {
+                    count += batch.len();
                     let mut rows = Vec::with_capacity(batch.len());
                     for row in batch {
                         let row = image::Row::from(row);
@@ -862,10 +875,16 @@ impl Projected<'_> {
                         // Keep the stored form of a short collection in
                         // the same bounded cache as an indexed page. The
                         // browser's admission check needs every field label.
-                        if projection.inspected[&r] <= holds::MAX_ROWS {
+                        if count <= holds::MAX_ROWS {
                             projection.pages.remember((key(plan, r), row.id), &row);
                         }
                         rows.push(confirmed_row(r, row));
+                    }
+                    if !targets.contains(&r) {
+                        projection.register(&rows).map_err(|error| {
+                            failure = Some(error);
+                            binding::Error::Format("Duplicate row identity")
+                        })?;
                     }
                     projection
                         .update(plan, policy, query.labels, rows, true)
@@ -874,6 +893,7 @@ impl Projected<'_> {
                             binding::Error::Format("Invalid collection")
                         })
                 })?;
+                projection.inspected.insert(r, count);
             }
             Ok(())
         });

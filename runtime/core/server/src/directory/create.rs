@@ -32,7 +32,7 @@ use super::{
 };
 use crate::{
     HostResult,
-    auth::{decode_hex, did, hex},
+    auth::{did, hex},
     connectors::{OutboxDispatcher, Registry as Effects},
     interconnect::{GateRefusal, InterconnectGate, SpaceLocation, WritePermit},
     plans::verified::{SpacePlans, VerifiedPlans},
@@ -41,11 +41,24 @@ use crate::{
 use commonfabric_core_ir::plan::LineageId;
 use std::time::SystemTime;
 
-/// Deployment choices for reviewed transfers and integrity-sensitive listings.
+/// Deployment setting for reviewed transfers.
 #[derive(Clone, Copy, Default, Serialize)]
 pub struct CompositionPolicy {
     pub release_by_gesture: bool,
-    pub skip_for_integrity: bool,
+}
+
+fn ignore_sender_role<'de, D: serde::Deserializer<'de>>(input: D) -> Result<bool, D::Error> {
+    bool::deserialize(input)?;
+    eprintln!("The server ignores sender_role. Space owners can grant the sender role.");
+    Ok(true)
+}
+
+fn ignore_invitation_by_secret<'de, D: serde::Deserializer<'de>>(
+    input: D,
+) -> Result<bool, D::Error> {
+    bool::deserialize(input)?;
+    eprintln!("The server ignores invitation_by_secret. Space owners can issue invitation links.");
+    Ok(true)
 }
 
 /// Per-creator limits keyed by canonical principal DID. A named limit takes precedence over the default.
@@ -84,9 +97,9 @@ pub struct CreationPolicy {
     pub default: Option<usize>,
     #[serde(default)]
     pub creators: BTreeMap<String, usize>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "ignore_sender_role")]
     pub sender_role: bool,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "ignore_invitation_by_secret")]
     pub invitation_by_secret: bool,
     #[serde(default)]
     pub invitation_lifetime_ms: i64,
@@ -105,16 +118,6 @@ pub struct CreationPolicy {
     #[serde(default)]
     pub preview_rate: Option<u32>,
 
-    /// Require deployment approval for verified template bindings (CLIENT-70).
-    #[serde(default)]
-    pub require_plan_endorsement: bool,
-
-    /// Plan hashes whose verified template bindings the deployment endorses.
-    #[serde(default)]
-    pub endorsed_plans: BTreeSet<String>,
-
-    #[serde(default)]
-    pub reviewed_actions: Vec<super::Surface>,
     #[serde(default)]
     pub max_unspent_reviews: Option<usize>,
 }
@@ -515,6 +518,7 @@ struct Resident {
     callers: usize,
     open: bool,
     subscribed: bool,
+    watches_requests: bool,
     activity: Instant,
     fenced: bool,
     /// When to try reopening the space, if it is fenced and can be reopened.
@@ -642,6 +646,7 @@ impl Drop for Turn {
             || resident.activity != self.slot.last_activity
             || resident.subscribed != subscribed;
         resident.subscribed = subscribed;
+        resident.watches_requests &= subscribed;
         resident.activity = self.slot.last_activity;
         resident.open = self.slot.live.is_some();
         let fenced = self.slot.fenced();
@@ -1147,63 +1152,6 @@ fn directory_lock_ends_with_the_last_writer_despite_a_duplicate_descriptor() -> 
     Ok(())
 }
 
-#[test]
-fn reviewed_actions_are_unique_by_export_or_complete_template_binding() -> HostResult<()> {
-    use super::SurfaceKind::{Template, Verb};
-
-    let surface = |kind, template, action: &str| super::Surface {
-        plan: hex(&[1; 32]),
-        kind,
-        verb: 7,
-        template: hex(&[template; 32]),
-        action: action.into(),
-        purpose: "save".into(),
-        inputs: Default::default(),
-    };
-    let dir = tempfile::tempdir()?;
-    let open = |reviewed_actions| {
-        Directory::open(
-            dir.path(),
-            CreationPolicy {
-                reviewed_actions,
-                ..Default::default()
-            },
-        )
-    };
-    for entries in [
-        vec![surface(Verb, 2, "0"), surface(Verb, 3, "0")],
-        vec![surface(Verb, 2, "0"), surface(Verb, 2, "1")],
-        vec![surface(Template, 2, "0"), surface(Template, 2, "0")],
-    ] {
-        assert_eq!(
-            open(entries).err().unwrap().to_string(),
-            "Invalid reviewed action"
-        );
-    }
-    // The server has a rule of its own for a decision on a Home proposal.
-    let proposals = &super::system::PROPOSALS;
-    let supplied = |kind, verb| super::Surface {
-        plan: hex(&proposals.hash().0),
-        verb: proposals.verb(verb),
-        ..surface(kind, 2, "0")
-    };
-    for verb in ["approve", "reject", "expire"] {
-        let refused = open(vec![supplied(Verb, verb)]).err().unwrap();
-        assert_eq!(refused.to_string(), "Invalid reviewed action");
-    }
-    open(vec![
-        supplied(Verb, "propose"),
-        supplied(Template, "approve"),
-    ])?;
-    open(vec![
-        surface(Verb, 2, "0"),
-        surface(Template, 2, "0"),
-        surface(Template, 2, "1"),
-        surface(Template, 3, "0"),
-    ])?;
-    Ok(())
-}
-
 impl Directory {
     /// Finishes interrupted deletions before admitting any session. A missing
     /// published database is a storage error and must never be initialized.
@@ -1261,37 +1209,6 @@ impl Directory {
         remote: Arc<dyn RemoteView>,
     ) -> HostResult<Self> {
         let workers = crate::launch::directory_workers()?;
-        let canonical_hash = |s: &str| decode_hex::<32>(s).is_some_and(|hash| hex(&hash) == s);
-        if !policy
-            .endorsed_plans
-            .iter()
-            .all(|hash| canonical_hash(hash))
-        {
-            return Err("Invalid endorsed plan hash".into());
-        }
-        let mut actions = BTreeSet::new();
-        for surface in &policy.reviewed_actions {
-            let binding = match surface.kind {
-                super::SurfaceKind::Verb => None,
-                super::SurfaceKind::Template => Some((&surface.template, &surface.action)),
-            };
-            if !canonical_hash(&surface.plan)
-                || !canonical_hash(&surface.template)
-                || surface.action.is_empty()
-                || surface.purpose.is_empty()
-                || !actions.insert((&surface.plan, surface.verb, binding))
-                || super::system::decides(surface)
-                || surface.inputs.values().any(String::is_empty)
-                || surface
-                    .inputs
-                    .values()
-                    .collect::<std::collections::BTreeSet<_>>()
-                    .len()
-                    != surface.inputs.len()
-            {
-                return Err("Invalid reviewed action".into());
-            }
-        }
         if policy
             .creators
             .keys()
@@ -1552,6 +1469,10 @@ fn reconcile(
         Registration::Active { owner, .. } if owner == active.owner => {
             if let Some(mut live) = recovered.open(root, policy, id, effects)? {
                 super::restore::transfer_engine_intent(live.core.store(), id, catalog)?;
+                // A lease can commit just before a crash leaves its space
+                // missing from the person's list, or still there after removal.
+                let people = live.core.store().read(|s| s.requesters())?;
+                catalog.replace_requests(id, &people)?;
                 // The server can have stopped after the last commit and before
                 // the catalog had the rules in other spaces that it evaluates.
                 // Who made the commit is not known any more.
@@ -2161,6 +2082,38 @@ impl Shared {
         self.registry.lock().unwrap().signal.clone()
     }
 
+    /// Register before reading the catalog so a concurrent insertion cannot
+    /// fall between the baseline and the first change.
+    pub(super) fn watch_requests(&self, id: SpaceId) {
+        if let Some(slot) = self.registry.lock().unwrap().slots.get_mut(&id) {
+            slot.watches_requests = true;
+        }
+    }
+
+    pub(super) fn refresh_requests(&self, source: SpaceId) {
+        let watching: Vec<_> = self
+            .registry
+            .lock()
+            .unwrap()
+            .slots
+            .iter()
+            .filter_map(|(&id, slot)| (id != source && slot.watches_requests).then_some(id))
+            .collect();
+        for id in watching {
+            let Some(shared) = self.weak.upgrade() else {
+                return;
+            };
+            self.tasks.spawn(async move {
+                if let Some(mut turn) = shared.turn_once_admitted(id).await
+                    && let Some(live) = turn.slot.live.as_mut()
+                    && let Err(error) = live.publish_requests()
+                {
+                    turn.slot.fence(&*error);
+                }
+            });
+        }
+    }
+
     pub(super) fn readers(&self, id: SpaceId) -> Option<Readers> {
         let registry = self.registry.lock().unwrap();
         let slot = registry.slots.get(&id)?;
@@ -2177,6 +2130,7 @@ impl Shared {
                 callers: 0,
                 open: false,
                 subscribed: false,
+                watches_requests: false,
                 activity: Instant::now(),
                 fenced: false,
                 reopen_at: None,
@@ -2766,6 +2720,8 @@ impl Shared {
         live.application.space_id = id;
         live.application.homes = self.homes.clone();
         live.application.home = home;
+        let people = live.core.store().read(|s| s.requesters())?;
+        self.catalog.replace_requests(id, &people)?;
         live.attach_head(self)?;
         if let Some(head) = self.heads.get(id) {
             let p = head.root.positions();

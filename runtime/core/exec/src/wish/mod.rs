@@ -477,6 +477,7 @@ impl Evaluator<'_> {
         #[cfg(not(target_arch = "wasm32"))]
         let listed = shape.list.as_deref().map(|list| {
             crate::eval::member::result(list, &output, None, labels, &mut { WORK })
+                .map(|(value, _)| value)
                 .map_err(|_| Unavailable::Refused)
         });
         // Only a host resolves a wish.

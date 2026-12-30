@@ -2564,8 +2564,17 @@ impl Read<'_, '_> {
             self.observe(tombstone)?;
             return Ok(None);
         }
-        let Some(row) = world.rows.get(key) else {
-            return Ok(None);
+        let row = match world.lookup_reference(self.evaluator.session, key) {
+            Ok(Some(row)) => row,
+            Ok(None) => return Ok(None),
+            Err(label) => {
+                self.observe(label)?;
+                let reason = Value::Reason(UnavailableReason::Syncing);
+                return Ok(Some(OutputRow {
+                    record: Datum::new(reason, self.shared.clone()),
+                    ..self.no_match(key.id)
+                }));
+            }
         };
         let reader = self.evaluator.session.clearance();
         if !self

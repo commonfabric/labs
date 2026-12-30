@@ -213,6 +213,7 @@ pub(super) async fn open_with_reader(
     if matches!(kind, ClientKind::Engine(_)) {
         understands.push("removed-rows".into());
         understands.push("list-reason".into());
+        understands.push(commonfabric_core_protocol::session::TAB_LIST_CHANGES.into());
     }
     open_with_features(url, signer, kind, reads_for, understands).await
 }
@@ -405,12 +406,12 @@ pub(super) async fn connect_view(
     paint: bool,
     view: u32,
 ) -> (Socket, FirstMessage) {
-    let session = open_engine(format!("ws://{addr}/ws"), signer).await;
-    view_of(session, addr, n, hash, paint, view).await
+    let opened = open_engine(format!("ws://{addr}/ws"), signer).await;
+    view_in(opened, addr, n, hash, paint, view).await
 }
 
-/// Subscribes an open session to a view of the space that `n` names.
-pub(super) async fn view_of(
+/// Opens a view in a session that is already open.
+pub(super) async fn view_in(
     (socket, token): (Socket, [u8; 32]),
     addr: SocketAddr,
     n: u8,

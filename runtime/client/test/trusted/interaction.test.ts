@@ -9,6 +9,7 @@ import vectors from "../../../core/abi/vectors/interactions.json" with {
   type: "json",
 };
 import { RowDriver } from "../../src/driver/mod.ts";
+import { decodeRowDelivery } from "../../src/host/transport.ts";
 import { SigningKey } from "../../src/identity/mod.ts";
 import type { Bytes } from "../../src/protocol/binary.ts";
 import {
@@ -69,6 +70,24 @@ describe("Session interactions", () => {
       [3, 2n, "stale-render"],
       [3, 3n, "budget"],
     ]);
+  });
+  it("refuses an action whose failure has an unknown reason (CONN-28)", () => {
+    const failure = {
+      session: 3,
+      seq: 1n,
+      requestId: 2,
+      clientEventId: new Uint8Array(16).fill(4),
+      reason: "unknown",
+    } as const;
+    const bytes = codec.encodeFailure(failure);
+    expect(codec.decodeFailure(bytes)).toEqual(failure);
+    const delivery = decodeRowDelivery(bytes);
+    if (delivery.kind !== "frame") throw new Error("Expected a frame");
+    expect(delivery.outcomes).toEqual([{
+      clientEventId: failure.clientEventId.toHex(),
+      kind: "rejected",
+      reason: { class: "unknown" },
+    }]);
   });
   it("counts a failure before the next frame in the session transcript", async () => {
     const socket = { close() {} } as WebSocket;
@@ -230,7 +249,30 @@ describe("Session interactions", () => {
           target,
         ),
       ).toBe(false);
+      if (msg.kind === "event" && msg.authority.kind === "spaceConfirmation") {
+        expect(msg.target.handler).toBe(6);
+        const grant = codec.sign(
+          { ...msg, target: { ...msg.target, handler: 1 } },
+          anchor,
+          new SigningKey(hex(vectors.seed)),
+        );
+        expect(codec.verify(grant, session, key, space)).toBe(false);
+      }
       if (msg.kind === "event" && msg.authority.kind === "space") {
+        const destination = msg.authority.act.space.slice();
+        destination[0] ^= 1;
+        const other = codec.sign(
+          {
+            ...msg,
+            authority: {
+              ...msg.authority,
+              act: { ...msg.authority.act, space: destination },
+            },
+          },
+          anchor,
+          new SigningKey(hex(vectors.seed)),
+        );
+        expect(codec.verify(other, session, key, space)).toBe(false);
         expect(
           codec.verify(msg, session, key, {
             ...space,
@@ -269,6 +311,14 @@ describe("Session interactions", () => {
             threshold: enc("changed"),
           }]),
         ).toEqual("invalid");
+        if (v.name === "review-without-acts") {
+          expect(msg.authority.acts).toEqual([]);
+        } else {
+          const shown = msg.authority.acts[0];
+          shown.terms[0] ^= 1;
+          expect(codec.verify(msg, session, key, space)).toBe(false);
+          shown.terms[0] ^= 1;
+        }
         msg.authority.renderSeq++;
         expect(codec.verify(msg, session, key, space)).toBe(false);
       }

@@ -497,6 +497,14 @@ impl Engine {
         }
     }
 
+    /// Gives a refused page's place to another subscription of the session.
+    pub(super) fn forget_refused_page(&mut self, peer: &Peer, sub: u32) {
+        if let Some(client) = self.clients.get(&peer.id) {
+            let session = client.session.acting.id;
+            crate::queue::SpaceCore::forget_refused(self.core.get_mut(), session, sub);
+        }
+    }
+
     pub(super) fn has_client(&self, peer: &Peer) -> bool {
         self.clients.contains_key(&peer.id)
     }
@@ -521,15 +529,6 @@ impl Engine {
         })
     }
 
-    pub(super) fn delivered(&self, peer: &Peer, hash: [u8; 32]) -> bool {
-        use crate::queue::SpaceCore;
-        self.clients.get(&peer.id).is_some_and(|client| {
-            self.core.borrow().may_receive_plan(
-                client.session.acting,
-                commonfabric_core_ir::plan::PlanHash(hash),
-            )
-        })
-    }
     pub(super) fn watches(
         &self,
         leases: &BTreeMap<crate::exec_core::Target, SpaceId>,
@@ -834,6 +833,15 @@ impl Destinations {
 }
 
 impl crate::exec_core::DirectoryLinks for Destinations {
+    fn make_room_elsewhere(&self, sub: u32) -> bool {
+        let Some(directory) = self.directory.upgrade() else {
+            return false;
+        };
+        self.peer
+            .upgrade()
+            .is_some_and(|peer| directory.make_room_elsewhere(&peer, self.space, sub))
+    }
+
     fn session_id(&self) -> SpaceId {
         self.session
     }
@@ -1054,8 +1062,7 @@ impl crate::exec_core::DirectoryLinks for Destinations {
             let edge = (target.space, handle, interface, audience);
             return Ok(
                 match image.project(&peer, reader, world, session, edge, labels) {
-                    Some(Ok(())) => Ok((target, current)),
-                    Some(Err(error)) => Err(failure(&*error)),
+                    Some(()) => Ok((target, current)),
                     None => {
                         self.record_departure(&peer);
                         Err(UnavailableReason::Refused)
@@ -1162,10 +1169,6 @@ fn failure(error: &(dyn std::error::Error + Send + Sync + 'static)) -> Unavailab
     if error.is::<super::application::Ended>() {
         return UnavailableReason::Error;
     }
-    if let Some(unfit) = error.downcast_ref() {
-        crate::exec_core::diagnostics::unfit(unfit);
-        return UnavailableReason::Error;
-    }
     crate::exec_core::diagnostics::provider(error);
     UnavailableReason::Refused
 }
@@ -1218,9 +1221,7 @@ pub(super) fn invocation(
     };
     // Only system verbs bind the worker or delegate to its signing key.
     // A browser must pass the same checks as a directory client.
-    if live.application.effects.harness_target(instance).is_some()
-        || live.application.supplied.contains(installed.hash)
-    {
+    if live.application.supplied.contains(installed.hash) {
         return Some(export);
     }
     // Directory subscriptions retain their checked controls for both
@@ -1302,8 +1303,7 @@ pub(super) fn invocation(
             .is_some_and(|directory| directory.remote.connected())
         && live.has_presentation(peer, 0, instance, &installed);
     // The queue commits only the events of writers.
-    let admits_reader = peer.access(live).is_some_and(|role| role < Role::Writer)
-        && live.page_role(peer, event, &installed.plan) < Role::Writer;
+    let admits_reader = peer.access(live).is_some_and(|role| role < Role::Writer);
     (directory_only
         || admits_reader
         || directory_mounted
@@ -1558,7 +1558,7 @@ impl Live {
             Some(engine) if engine.head_reader().load().is_none() => engine,
             previous => {
                 self.application.space.replace(previous);
-                super::application::Worker::engine(&directory.policy)
+                super::application::Worker::engine()
             }
         };
         engine.open_directory(self.core.store(), id)?;
@@ -1664,7 +1664,10 @@ impl Live {
                 let available = {
                     let subs = peer.subs.lock().unwrap();
                     match subs.get(&m.sub_id) {
-                        None => subs.len() < peer.limits.max_subscriptions_per_session,
+                        None => {
+                            subs.len() < peer.limits.max_subscriptions_per_session
+                                && !peer.reserved_for_retry(id, m.sub_id, once)
+                        }
                         // Only the owning queue may replace a resumed baseline.
                         Some(space) => {
                             !once
@@ -1733,6 +1736,7 @@ impl Live {
             ClientMessage::Subscribe(m) if !once => Some(m.sub_id),
             ClientMessage::Unsubscribe(m) => {
                 peer.subs.lock().unwrap().remove(&m.sub_id);
+                peer.forget_refused(id, m.sub_id);
                 peer.rooms.lock().unwrap().retain(|e| e.sub_id != m.sub_id);
                 None
             }
@@ -1780,8 +1784,27 @@ impl Live {
         let engine = self.engine.as_mut().expect("active engine");
         if let Some(sub) = subscription {
             let session = engine.clients[&peer.id].session.acting.id;
-            if engine.paused().is_subscribed(session, sub) {
-                peer.subs.lock().unwrap().insert(sub, id.to_vec());
+            let opened = engine.paused().is_subscribed(session, sub);
+            let core = engine.core.get_mut();
+            let refused = crate::queue::SpaceCore::refused_views(core, session);
+            if (opened || refused.contains(&sub))
+                && let Some((old, space)) = peer.gives_way(sub)
+                && space == id
+            {
+                crate::queue::SpaceCore::forget_refused(core, session, old);
+                peer.forget_refused(id, old);
+            }
+            let mut subs = peer.subs.lock().unwrap();
+            if !refused.contains(&sub) {
+                peer.forget_refused(id, sub);
+                if opened {
+                    subs.insert(sub, id.to_vec());
+                }
+            } else {
+                subs.remove(&sub);
+                if let Some(extra) = peer.refused_at(id, sub, &refused, subs.len()) {
+                    crate::queue::SpaceCore::forget_refused(core, session, extra);
+                }
             }
         }
         if let Some(sub) = one_shot {
@@ -1986,6 +2009,9 @@ impl Live {
             )
         })?;
         self = self.sync_external(policy)?;
+        if change.after > change.before {
+            self = self.creators_promoted(&change, policy)?;
+        }
         if let Some(engine) = &mut self.engine {
             for client in engine.clients.values() {
                 if let Some(peer) = client.peer.upgrade() {
@@ -2241,7 +2267,6 @@ impl Engine {
         {
             core.before_invoke = policy.before_invoke.clone();
         }
-        core.require_reviews(policy.reviewed_verbs());
         // Recovery also opens a new engine to replay admitted events.
         core.bind_effects(directory.effects.clone());
         core.bind_columns(directory.columns.clone());
@@ -2387,13 +2412,17 @@ impl Engine {
                 }
                 for first in ended {
                     client.session.unsubscribed(first.sub_id);
-                    self.queue.request(
-                        client.session.clone(),
-                        ClientMessage::Unsubscribe(crate::protocol::UnsubscribeMessage {
-                            sub_id: first.sub_id,
-                        }),
-                        0,
-                    )?;
+                    self.end(client, first.sub_id)?;
+                }
+                for reopen in &delivery.reopens {
+                    if reopen.session == id {
+                        let sub_id = reopen.sub_id;
+                        client.session.expect_reply();
+                        client
+                            .session
+                            .reopen(sub_id, reopen.request_id, reopen.wait);
+                        self.end(client, sub_id)?;
+                    }
                 }
             }
             self.editors_behind = true;
@@ -2407,6 +2436,13 @@ impl Engine {
             )?;
             Ok((self, store, state, frames))
         })
+    }
+
+    /// Removes a view from the queue after the core has ended it.
+    fn end(&self, client: &Client, sub_id: u32) -> HostResult<()> {
+        let message = crate::protocol::UnsubscribeMessage { sub_id };
+        let message = ClientMessage::Unsubscribe(message);
+        self.queue.request(client.session.clone(), message, 0)
     }
 
     fn pump(
@@ -2929,6 +2965,7 @@ impl Peer {
             .unwrap()
             .values()
             .filter_map(|space| SpaceId::try_from(space.as_slice()).ok())
+            .chain(self.refused.lock().unwrap().values().copied())
             .collect::<std::collections::BTreeSet<_>>();
         for space in spaces {
             let directory = shared.clone();
