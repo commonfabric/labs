@@ -8352,6 +8352,10 @@ fn what_a_reader_supplies_is_compared_the_other_way_round() {
         let event = add(TypeDef::Row {
             fields: [(FieldId(1), field(card))].into(),
         });
+        let signature = add(TypeDef::Signature {
+            parameters: vec![card],
+            result: STRING,
+        });
         let text = add(TypeDef::Optional { value: STRING });
         let mut shown = contract();
         for (id, field) in (1..).zip(fields) {
@@ -8380,9 +8384,9 @@ fn what_a_reader_supplies_is_compared_the_other_way_round() {
         for (id, contract) in (1..).zip([shown, pattern, called]) {
             plan.interface.requires.insert(InterfaceId(id), contract);
         }
-        (plan, card, kind, peer)
+        (plan, card, kind, peer, event, signature)
     };
-    let (reader, card, kind, peer) = plan(&["title", "more"], None);
+    let (reader, card, kind, peer, event, signature) = plan(&["title", "more"], None);
     let reader = verify_plan(&reader).unwrap();
     for (fields, note, gives, takes) in [
         (&["title", "more"][..], None, true, true),
@@ -8397,7 +8401,16 @@ fn what_a_reader_supplies_is_compared_the_other_way_round() {
         let accepts = |ty| reader.accepts_export(ty, &other, ty);
         assert_eq!(accepts(card), gives, "{fields:?}");
         assert_eq!(accepts(kind), takes, "{fields:?} {note:?}");
-        assert_eq!(accepts(peer), takes || note.is_some(), "{fields:?}");
+        let takes_card = takes || note.is_some();
+        assert_eq!(accepts(peer), takes_card, "{fields:?}");
+        assert_eq!(accepts(signature), takes_card, "{fields:?}");
+
+        // A captured event keeps its card when the contract changes. A pattern
+        // cannot replace the card, and the event still needs the same fields.
+        assert!(reader.keeps_stored(event, &other, event));
+        assert!(reader.keeps_stored(kind, &other, kind));
+        assert!(!reader.keeps_stored(card, &other, kind));
+        assert!(!reader.keeps_stored(event, &other, ROW));
         // A verb can be sent any instance, and a pattern whose inputs it can name.
         let takes = |ty| reader.accepts_argument(ty, &other, ty);
         assert!(takes(card) && takes(peer), "{fields:?}");
