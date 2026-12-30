@@ -11587,8 +11587,8 @@ export const Page = pattern((s:PatternState<State>)=>({
     .await;
 }
 
-// The server evaluates a page only if the page shows a value of another
-// instance. A pattern that a handler makes is no part of the page.
+// Making a note in a handler does not make the note part of the page.
+// Reading its title or giving a part a field to write needs the server.
 #[tokio::test]
 async fn a_root_keeps_its_rows_unless_it_shows_a_value_of_another_instance() {
     let reads = FRONT
@@ -11611,8 +11611,14 @@ const make = handler<{title:string},{made?:InstanceRef<Titled>}>(({title},s)=>{
 const NewNote = pattern((s:PatternState<{made?:InstanceRef<Titled>}>)=>({make:make(s),[UI]:<b>new</b>}));
 export const Page"#,
         )
-        .replace("<p>Hello you</p>", "<NewNote made={s.shown}/>");
-    for (source, evaluated) in [(plain, false), (makes, false), (reads, true)] {
+        .replace("<p>Hello you</p>", "<NewNote/>");
+    let writes = makes.replace("<NewNote/>", "<NewNote made={s.shown}/>");
+    for (source, evaluated) in [
+        (plain, false),
+        (makes, false),
+        (writes, true),
+        (reads, true),
+    ] {
         let local = tokio::task::LocalSet::new();
         let read = async {
             let dir = tempfile::tempdir().unwrap();

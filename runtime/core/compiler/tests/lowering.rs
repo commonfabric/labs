@@ -1712,7 +1712,11 @@ export const Panel=pattern((s:PatternState<State>)=>({[UI]:<Button next={next(s)
     let nested = format!(
         "{direct}\nexport const App=pattern((s:PatternState<State>)=>({{[UI]:<Panel n={{s.n}}/>}}));"
     );
-    assert_eq!(notices(&nested), [at(4), ("DATA-36".to_string(), 6)]);
+    // The page can supply the field that Panel writes. Only the nested
+    // verb lacks a prediction. Without that binding Panel needs storage.
+    assert_eq!(notices(&nested), [at(4)]);
+    let own = nested.replace("<Panel n={s.n}/>", "<Panel/>");
+    assert_eq!(notices(&own), [at(4), ("DATA-36".to_string(), 6)]);
 }
 
 #[test]

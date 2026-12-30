@@ -273,6 +273,13 @@ declares one.
   access that sending needs. The request is then canceled before its next
   attempt, also if an earlier attempt failed, and another reader of the row
   asks for themselves.
+- **EFFECT-86.** A model request can declare a key, `key` in `generateText` and
+  `generateObject`, of the types that the key of `once` has
+  ([LANG-136](02-pattern-language.md)). The digest covers the key as well as the
+  payload, so a new key asks again with an unchanged prompt, and an earlier key
+  reads the answer that was stored for it. This differs from `once` and `agent`,
+  where a change under the same key sends nothing. The key's label joins the
+  label of the request. The destination does not get the key.
 - **EFFECT-26.** The rule coalesces: within one interval per call site it
   fires once, for the digest that is current at the end of the interval. A
   request that changes with every keystroke is issued once the person
@@ -1049,6 +1056,9 @@ what they receive. The harness connector runs inside the server (EFFECT-55).
   request is stored as its error and holds back no other row. A row edited
   while its request is in flight issues a second request, and only the second
   answer is stored. A row by another author issues only its own request.
+  Where all rows ask with the same prompt and the text as the key, rows with
+  equal texts share one request. An edited text asks once more, and the model
+  service gets no key.
 - **T-EFFECT-24. Events between responses.** Three responses have arrived, and a
   turn has time for one. An event that waits for the space runs after the first
   and after the second. A delivery of 17 responses, more than one turn reads,
