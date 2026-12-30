@@ -366,21 +366,57 @@ Checks run in four places:
   asymmetric signature verified through `@commonfabric/identity`. A keyed
   hash is called a keyed hash, and the holders of its key are named as
   trusted.
-- **LABEL-129.** `PromptSlotBound` in the integrity of a text is the evidence
-  that a person gave this text by a press. It names the person, the control, the
-  event of the press and the digest of the text. The interface section of a plan
-  can list the text fields in which the press of a control leaves this evidence
-  (`commands`). A server opens a space that has such a text, and runs a plan
-  that has such a list. Neither is made yet: the compiler writes no list, and no
-  press leaves the evidence.
-  The evidence is a claim about one value, as authorship is. An unchanged copy
-  that a firing writes keeps it (LABEL-108), and any other value and a join do
-  not. It adds no reader of the text. It goes to another space or server with
-  the rest of the label. It does not go to a harness: a press counts only for
-  the run that it started, and the request of a run does not say which press
-  that is. A harness that gets it takes no text as a command because of it.
-  [specs#169](https://github.com/commonfabric/specs/pull/169) proposes when the
-  text of a press is a command.
+- **LABEL-129.** A text that a person gave by a press can keep the evidence of
+  it, in a field that declares this with `CommandByAction` (LANG-121). When the
+  server has verified the gesture, it binds the texts of the press: the texts
+  that the person entered, those that the control disclosed, and the whole text
+  of the control, which has each disclosed value in its place. A control that
+  shows words beside a value that it does not disclose, or beside a component
+  with words of its own, has no such text, because its words alone are not what
+  the person saw. A control without words has the name of its action instead,
+  also if it shows only a computed label. The control's name,
+  its surface and the evidence that it requires are literals of the pattern
+  (LANG-122), so no value can take the name of a declared control. A nonempty
+  text that the handler of this event writes into a field that declares this
+  handler, action, surface and evidence, and that equals one of the bound texts
+  or one of these after `trim()`, carries `PromptSlotBound` in its integrity,
+  with the role `direct-command`. The plan lists these fields for each control
+  (`commands` in its interface section). The verifier requires that each is a
+  text and that a reviewed press calls the handler, and the engine checks at
+  each write who may write the field. When the event runs, the server evaluates
+  the page of this person again, and accepts only a control that its templates
+  then show. The browser checks visibility and occlusion at the press
+  (CLIENT-65). The server can verify only what the template shows. The evidence has the kind of
+  the program that checked the press as the kernel, the person as the subject,
+  the control as the surface, the event of the press as its space and its event
+  number, and the digest of the text.
+  The surface names the control by the names of its surface and its action, and
+  by its plan, its template and its node. The evidence has no digest of what the
+  control disclosed, because a reader of the text need not be a reader of every
+  value there. A pattern cannot write or declare it, and a delegate's session
+  and a review that the server's challenge starts give none. It is a claim about
+  one value, as authorship is: an unchanged copy that a firing writes keeps it
+  (LABEL-108), and any other value, a join, and a copy that a person's own later
+  event writes do not. It adds no reader of the text. Who reads the text can
+  also read who pressed which control. The evidence goes where the text goes,
+  also to another space or server, as the rest of its label does. Each press
+  makes a label of its own.
+  A command holds only for the chain of events that the press began. Where the
+  server builds the request of an `agent` call, it leaves out the evidence of
+  every press that did not begin the chain of this request. The run then has the
+  text as background. The store names the events that began a chain in the space
+  (VIEW-90), also after a restart. The answer to a request begins a chain of its
+  own. An event that the pressed handler sends to another instance does not
+  carry the texts of the press, so what its handler stores has no such evidence.
+  The search for a press ends after 1,000 commits of a chain. A rule that a
+  change of another space starts gets the presses with the queued change.
+  When the rule handles several queued changes together, it gets their
+  combined presses. If the server stops before it has queued the change, or
+  a pattern was installed or changed in the same commit, the rule gets none. A run that a read of a page starts has
+  no press.
+  A harness decides what it accepts, and tells the model which control gave the
+  command (RUN-15). The rule is proposed in
+  [specs#169](https://github.com/commonfabric/specs/pull/169).
 - **LABEL-110.** When evaluating exchange rules and policy clauses that
   name a space, the kernel generates the `HasRole` point fact (`reader` or
   higher under
@@ -1503,6 +1539,7 @@ proposed.
 | A device linked by the holder of a root key | [IDENT-27 to IDENT-29](22-identity-and-delegation.md#linking-a-device-through-the-root-keys-holder) let a service that holds a person's root key sign a device's `represents` delegation as the person, on a one-time code, and renew it on the device key's signed request with nobody present, bounded only by a link that lapses when the device is not used, until the person removes the device. §4.9.5 attributes a delegation to the principal whose signature establishes it and does not consider a key that another party holds. §8.12.7 (route 2c) and §8.12.10 accept, for an owner release or a restore, a command a trusted host runs as the principal on the principal's own instruction; a renewal that nobody asked for is not such an instruction. |
 | When a revoked delegation stops | IDENT-20 and IDENT-21 stop it at the next use on the server that holds the revocation and within the lease on another. This joins the parked row on a mirror held under a lease. |
 | An invitation addressed to a principal | [SHARE-3](23-sharing-and-invitations.md#an-invitation) and [SHARE-9](23-sharing-and-invitations.md#redemption) make it a grant of membership to a named principal, consumed once in the redeeming transaction, with the redemption taken as the invitee's consent. §4.3.5 defines single-use grants and no grant of membership. |
+| A direct command that is stored before a run takes it | LABEL-129 keeps `PromptSlotBound` with a text that a person gave by a press, in a field that declares it, also where another person wrote the text that the control disclosed. §18.3.1 does not say whether stored text may keep this evidence. [specs#169](https://github.com/commonfabric/specs/pull/169) proposes it. |
 | What a preview of an invitation shows | SHARE-11 shows the issuer's note and optional name claims, the role, the expiry, the issuer, and the root lineage to a principal with no role. Not stated. |
 | An owner reads the times of a space's positions | The `history` view of LIFE-68 shows when a space changed, which says when others acted. §14.3.7 leaves counters and cursors open. |
 | What a follow conveys | FOLLOW-28 has it convey the admission of one upgrade event and no integrity: the event writes only through migration functions and defaults (LIFE-6, LIFE-7). §8.15.4 gives initialization a narrow authority of the runtime's own record, and says nothing of a standing permission to install code. |
