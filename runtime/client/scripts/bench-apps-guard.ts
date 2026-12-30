@@ -1,8 +1,7 @@
 /**
- * Times FabriChat, Lunch Poll and Home in the web page of this checkout, and
- * writes by several people at once, against those of an accepted version on
- * the same machine. Fails when one takes longer, or moves more bytes over the
- * socket, than the limits allow.
+ * Times FabriChat, Lunch Poll and Home, a new person's first visit, and writes by
+ * several people at once, against those of an accepted version on the same machine.
+ * Fails when a step takes longer, or moves more bytes, than the limits allow.
  */
 
 import { parseArgs } from "@std/cli/parse-args";
@@ -17,6 +16,7 @@ import {
   type Prepared,
   steps,
   timeApps,
+  type Timed,
 } from "./bench-apps.ts";
 import {
   type Benchmark,
@@ -26,6 +26,13 @@ import {
   type Run,
   run,
 } from "./bench-guard.ts";
+import {
+  type PreparedVisit,
+  prepareVisit,
+  timeVisits,
+  visitSteps,
+  type VisitTimes,
+} from "./bench-first-visit.ts";
 import { summarize } from "./bench-stats.ts";
 import {
   dataName as writersData,
@@ -43,7 +50,7 @@ Compares this checkout with the commit in apps-timing-baseline.json. Each versio
 is built and its apps are installed and filled once. Both versions then run at
 the same moment, four times, and the middle of the four ratios is compared.
 --limit is the slowdown, in percent, that fails the run. --bytes-limit is the
-growth in socket bytes that does. With --report-only either one is printed and
+growth in bytes that does. With --report-only either one is printed and
 the run passes.
 Otherwise a failed comparison is repeated once. With --finding, the steps that
 fail again are written to FILE, with the commits that can hold the cause. The
@@ -53,26 +60,38 @@ the one that --passed names, and starts none that would exceed --search-minutes.
 /** Names the generated data of all programs. */
 const data = `${dataName}, ${writersData}`;
 
-/** What a report calls each step. The names identify the actions, so keep them. */
-const actions = {
-  ...Object.fromEntries(
-    Object.entries(apps).flatMap(([name, { title, write }]) => [
-      [
-        `${name}.open`,
-        // Signing in opens Home, so no later visit to it is the first one.
-        `Open ${title}` +
-        (name === "home" ? "" : " for the first time on a device"),
-      ],
-      [`${name}.reload`, `Reload ${title}`],
-      [`${name}.author`, `See your own ${write} in ${title}`],
-      [
-        `${name}.other`,
-        name === "home"
-          ? `See your ${write} in ${title} on another device`
-          : `See another person's ${write} in ${title}`,
-      ],
-    ]),
-  ),
+/** What a report calls each step of the apps. */
+const appActions = Object.fromEntries(
+  Object.entries(apps).flatMap(([name, { title, write }]) => [
+    [
+      `${name}.open`,
+      // Signing in opens Home, so no later visit to it is the first one.
+      `Open ${title}` +
+      (name === "home" ? "" : " for the first time on a device"),
+    ],
+    [`${name}.reload`, `Reload ${title}`],
+    [`${name}.author`, `See your own ${write} in ${title}`],
+    [
+      `${name}.other`,
+      name === "home"
+        ? `See your ${write} in ${title} on another device`
+        : `See another person's ${write} in ${title}`,
+    ],
+  ]),
+);
+
+/** What a report calls each step of a first visit. */
+const visitActions: Record<typeof visitSteps[number], string> = {
+  open: "Open the site in an empty browser",
+  home: "Create an identity and its Home",
+  profile: "Create a profile",
+  name: "Save the name of a profile",
+  room: "Create a first FabriChat room",
+  enter: "Open a first FabriChat room",
+};
+
+/** What a report calls each end of the writes by several people. */
+const writeActions = {
   "votes.saved": "Save 100 votes that ten people cast at once in Lunch Poll",
   "votes.seen": "See 100 votes that ten people cast at once in Lunch Poll",
   "messages.sent":
@@ -84,20 +103,20 @@ const actions = {
     "See another person's edit while people steadily edit 20 shared notes",
 };
 
-/** The middle time and byte count of each end of the writes. */
-export function writersRun(times: WriterTimes): Run {
-  return {
-    data,
-    values: Object.fromEntries(
-      Object.entries(times).flatMap(([load, ends]) =>
-        Object.entries(ends).map(([end, samples]) => [`${load}.${end}`, {
-          ms: summarize(samples.map((s) => s.ms)).medianMs,
-          bytes: summarize(samples.map((s) => s.bytes)).medianMs,
-        }])
-      ),
-    ),
-  };
-}
+/** What a report calls each step. The names identify the actions, so keep them. */
+const actions = {
+  ...appActions,
+  ...Object.fromEntries(
+    visitSteps.map((step) => ["visit." + step, visitActions[step]]),
+  ),
+  ...writeActions,
+};
+
+/** The middle time and byte count of some samples. */
+const middle = (samples: Timed[]) => ({
+  ms: summarize(samples.map((s) => s.ms)).medianMs,
+  bytes: summarize(samples.map((s) => s.bytes)).medianMs,
+});
 
 /** The middle time and byte count of each step of each app. */
 export function appsRun(times: AppTimes): Run {
@@ -105,10 +124,31 @@ export function appsRun(times: AppTimes): Run {
     data,
     values: Object.fromEntries(
       Object.entries(times).flatMap(([name, samples]) =>
-        steps.map((step) => [`${name}.${step}`, {
-          ms: summarize(samples[step].map((s) => s.ms)).medianMs,
-          bytes: summarize(samples[step].map((s) => s.bytes)).medianMs,
-        }])
+        steps.map((step) => [`${name}.${step}`, middle(samples[step])])
+      ),
+    ),
+  };
+}
+
+/** The middle time and byte count of each step of a first visit. */
+export function visitRun(times: VisitTimes): Run {
+  return {
+    data,
+    values: Object.fromEntries(
+      visitSteps.map((step) => ["visit." + step, middle(times[step])]),
+    ),
+  };
+}
+
+/** The middle time and byte count of each end of the writes. */
+export function writersRun(times: WriterTimes): Run {
+  return {
+    data,
+    values: Object.fromEntries(
+      Object.entries(times).flatMap(([load, ends]) =>
+        Object.entries(ends).map((
+          [end, samples],
+        ) => [`${load}.${end}`, middle(samples)])
       ),
     ),
   };
@@ -144,17 +184,16 @@ export function appsBenchmark(
   iterations: number,
   temp: string,
 ): Benchmark {
-  const prepared = new Map<
-    string,
-    { apps: Prepared; writers: PreparedWriters }
-  >();
+  const prepared = new Map<string, Prepared>();
+  const visited = new Map<string, PreparedVisit>();
+  const writers = new Map<string, PreparedWriters>();
   return {
     name: "Apps",
     actions,
     measures: {
       ms: { name: "time", unit: "ms", limitPercent: limits.ms },
       bytes: {
-        name: "socket bytes",
+        name: "bytes",
         unit: "B",
         limitPercent: limits.bytes,
       },
@@ -165,22 +204,24 @@ export function appsBenchmark(
       ...["docs", "dashboard", "skills", ".github", "*.md"]
         .map((path) => ":!" + path),
     ],
-    versionMinutes: 40,
+    versionMinutes: 45,
     async prepare(root) {
       const version = {
         assets: await build(root, temp),
         binary: join(target(root), "release/cf"),
         patterns: join(root, "patterns"),
       };
-      const apps = await prepareApps(version, temp);
-      const writers = await prepareWriters(apps, temp);
-      prepared.set(root, { apps, writers });
+      const filled = await prepareApps(version, temp);
+      prepared.set(root, filled);
+      visited.set(root, await prepareVisit(version, temp));
+      writers.set(root, await prepareWriters(filled, temp));
     },
     programs: [
+      async (root) => appsRun(await timeApps(prepared.get(root)!, iterations)),
       async (root) =>
-        appsRun(await timeApps(prepared.get(root)!.apps, iterations)),
+        visitRun(await timeVisits(visited.get(root)!, iterations)),
       async (root) =>
-        writersRun(await timeWriters(prepared.get(root)!.writers, iterations)),
+        writersRun(await timeWriters(writers.get(root)!, iterations)),
     ],
   };
 }

@@ -55,7 +55,8 @@ export const steps = ["open", "reload", "author", "other"] as const;
 
 type Step = typeof steps[number];
 
-type Target = Parameters<typeof arm>[0];
+/** What a page draws when a step is complete. */
+export type Target = Parameters<typeof arm>[0];
 
 /** What one step took, and the bytes that it moved over the page's socket. */
 export interface Timed {
@@ -169,6 +170,20 @@ export class Tab {
         await document.rowBench.paint - performance.timeOrigin
       ),
     );
+    return { ms, bytes: this.#bytes - before };
+  }
+
+  /**
+   * Clicks a control, and times the page until it draws `target`. The bytes are
+   * those of all messages until the page has shown everything that it received.
+   */
+  async press(act: () => Promise<unknown>, target: Target): Promise<Timed> {
+    await this.#page.evaluate(arm, { ...target, event: "click" });
+    const before = this.#bytes;
+    await act();
+    const ms = await this.painted() -
+      await this.#page.evaluate(() => document.rowBench.start);
+    await this.settled();
     return { ms, bytes: this.#bytes - before };
   }
 }
@@ -429,7 +444,7 @@ export interface Prepared {
   messages: number;
 }
 
-/** The address in the web page of the instance at `path`. */
+/** Returns the URL of an address, given its path, on the server at `local`. */
 export const urlOf = (local: string, path: string) =>
   `http://${local}` + rowPath("cf://" + local + path, false, local);
 

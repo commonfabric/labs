@@ -3,7 +3,13 @@ import { expect } from "@std/expect";
 import { describe, it } from "@commonfabric/test-support/test";
 
 import { type AppName, apps, type AppTimes, steps } from "./bench-apps.ts";
-import { appsBenchmark, appsRun, writersRun } from "./bench-apps-guard.ts";
+import {
+  appsBenchmark,
+  appsRun,
+  visitRun,
+  writersRun,
+} from "./bench-apps-guard.ts";
+import { visitSteps, type VisitTimes } from "./bench-first-visit.ts";
 
 describe("bench-apps-guard", () => {
   const benchmark = appsBenchmark({ ms: 10, bytes: 5 }, 3, "unused");
@@ -15,25 +21,42 @@ describe("bench-apps-guard", () => {
     ]),
   ) as AppTimes;
 
-  describe("appsRun() and writersRun()", () => {
-    it("return the middle time and byte count of every compared action", () => {
-      const steps = appsRun(times);
-      const writes = writersRun({
-        votes: { saved: samples, seen: samples },
-        messages: { sent: samples, seen: samples },
-        edits: { saved: samples, seen: samples },
-      });
-      // The guard compares only runs of the same data.
-      expect(writes.data).toBe(steps.data);
-      const values = { ...steps.values, ...writes.values };
-      expect(Object.keys(values)).toEqual(Object.keys(benchmark.actions));
-      for (const value of Object.values(values)) {
+  const visits = Object.fromEntries(
+    visitSteps.map((step) => [step, samples]),
+  ) as VisitTimes;
+
+  const runs = [
+    appsRun(times),
+    visitRun(visits),
+    writersRun({
+      votes: { saved: samples, seen: samples },
+      messages: { sent: samples, seen: samples },
+      edits: { saved: samples, seen: samples },
+    }),
+  ];
+
+  describe("appsRun(), visitRun() and writersRun()", () => {
+    it("name the same data, since the guard compares only such runs", () => {
+      expect(new Set(runs.map(({ data }) => data)).size).toBe(1);
+    });
+
+    it("return the middle time and byte count of every step", () => {
+      const values = runs.flatMap((run) => Object.values(run.values));
+      expect(values).toHaveLength(
+        Object.keys(apps).length * steps.length + visitSteps.length + 6,
+      );
+      for (const value of values) {
         expect(value).toEqual({ ms: 3, bytes: 300 });
       }
     });
   });
 
   describe("appsBenchmark()", () => {
+    it("compares every step of the apps, a first visit and the writes", () => {
+      expect(Object.keys(benchmark.actions))
+        .toEqual(runs.flatMap(({ values }) => Object.keys(values)));
+    });
+
     it("describes each action in words of its own", () => {
       const names = Object.values(benchmark.actions);
       expect(new Set(names).size).toBe(names.length);

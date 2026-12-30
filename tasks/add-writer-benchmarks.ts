@@ -12,6 +12,7 @@
 import { z } from "zod";
 
 import type { Bench } from "../dashboard/bench-report.ts";
+import { samplesSchema } from "./add-app-benchmarks.ts";
 import { addBenches } from "./add-topics-benchmarks.ts";
 import { figureBench } from "./add-topics-engine-benchmarks.ts";
 
@@ -39,8 +40,6 @@ const names = {
     seen: "see another person's edit while people steadily edit shared notes",
   },
 };
-
-const samplesSchema = z.array(z.object({ ms: z.number().positive() })).min(1);
 
 const recordSchema = z.object({
   data: z.string(),
