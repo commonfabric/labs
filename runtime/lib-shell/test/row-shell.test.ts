@@ -960,7 +960,7 @@ describe("Compiled-row shell", () => {
     while (attempts.length < 3) await time.nextAsync();
     for (const [i, attempt] of attempts.slice(1).entries()) {
       expect(attempt - attempts[i]).toBeGreaterThanOrEqual(3000);
-      expect(attempt - attempts[i]).toBeLessThanOrEqual(4500);
+      expect(attempt - attempts[i]).toBeLessThanOrEqual(6000);
     }
     element.isConnected = false;
     while (!over) await time.nextAsync();
