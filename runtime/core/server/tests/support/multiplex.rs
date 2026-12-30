@@ -603,7 +603,17 @@ async fn t_ident_14() {
     .unwrap();
     let (mut agent, reply) = open_at(server.1, 5, vec![agent.encode().unwrap()], None).await;
     assert!(matches!(reply, Control::Welcome { .. }));
-    let denied = invoke(&mut agent, revoke.clone()).await;
+    // The agent can deliver the issuer's signature but its own cannot
+    // revoke the person's delegation.
+    let own = Revocation::sign(&key(5), key(5).did().clone(), Target::Id(grant.id)).unwrap();
+    let invalid = event(
+        home,
+        7,
+        SpaceVerbId::RevokeDelegation,
+        one(own.encode().unwrap()),
+        None,
+    );
+    let denied = invoke(&mut agent, invalid).await;
     assert!(
         matches!(
             denied.replies[0].kind,

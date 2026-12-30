@@ -612,7 +612,11 @@ mod event {
         let verb = if handler == SpaceVerbId::Leave as u32 {
             SpaceVerb::Leave
         } else {
-            if count != 1 + u32::from(handler == 1) || r.u32().ok()? != 1 || r.byte().ok()? != 5 {
+            let conditional = handler == SpaceVerbId::Delete as u32 && count == 2;
+            if count != 1 + u32::from(handler == 1 || conditional)
+                || r.u32().ok()? != 1
+                || r.byte().ok()? != 5
+            {
                 return None;
             }
             let len = r.u32().ok()? as usize;
@@ -639,6 +643,9 @@ mod event {
                     )
                 }
                 SpaceVerbId::Revoke => SpaceVerb::Revoke(subject),
+                SpaceVerbId::Delete if conditional => {
+                    SpaceVerb::DeleteIfUnshared(key.try_into().ok()?)
+                }
                 SpaceVerbId::Delete => SpaceVerb::Delete(key.try_into().ok()?),
                 _ => return None,
             }

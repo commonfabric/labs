@@ -1171,23 +1171,22 @@ treat it as an active delegation.
 
 `identity retire --confirm DID`, also written `id retire`, deletes the
 spaces the home space lists that the principal owns and nobody else can
-read, then the home space, with nobody present. `DID` must be the
+read, then the home space. `DID` must be the
 principal's DID, which guards against retiring the wrong identity by
 mistake. The command refuses `--scope` and `--delegation`: it runs only on
-a session of the principal's own key. Use it only where the person agreed
-to this deletion in advance, such as on a host made for them that is being
-removed.
+a session of the principal's own key. The terminal asks you to type `yes` for
+each deletion, including that of the home space. Without a terminal the
+command cannot confirm a deletion.
 
 The command reads the home space's `spaces` and `profiles` lists, and the
-principal's role in each space they name. It sends `delete` with no
-evidence of a gesture for each space the principal owns. The server
-admits that only for a space in which no other subject has an entry of
-any role, which has no publication, and to which no invitation is active
-(SPACE-26). In the home space a `sender` entry does not count, since a
+principal's role in each space they name. For each space the principal
+owns, the signed `delete` includes `onlyIfUnshared`. At commit the server
+checks that no other subject has an entry of any role, that the space has
+no publication, and that no invitation is active (SPACE-18). In the home space a `sender` entry does not count, since a
 sender there only delivers to the person. The command keeps every other listed space: one shared with
 another person, a public profile, a space with a publication, one the
 principal does not own, and one on another server. It does not touch a
-space the home space does not list. It needs no terminal.
+space the home space does not list.
 
 The reply lists the deleted addresses, the home space last, names each
 kept space with its reason, `read-by-others`, `not-owner` or `elsewhere`,

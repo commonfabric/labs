@@ -29,7 +29,6 @@ pub struct ReplacementPlan<'a> {
 #[doc(hidden)]
 pub struct StatementFacts {
     pub verb: Verb,
-    pub signer: Hash,
     pub lineage: Hash,
     pub revision: Option<u64>,
     pub replacement: Option<(Target, u64)>,
@@ -90,9 +89,7 @@ impl SpaceInstance {
             Start::Settled(out) => return Ok(out),
             Start::Fresh(call) => *call,
         };
-        let Some(facts) =
-            facts.filter(|f| f.verb == verb && f.signer == event.session.session_signing_key)
-        else {
+        let Some(facts) = facts.filter(|f| f.verb == verb) else {
             return self.refuse_follow(&call, ReasonClass::Guard);
         };
         let prior = if verb == Verb::Retract {
@@ -143,8 +140,8 @@ impl SpaceInstance {
     }
 }
 
-/// Decodes the exact client envelope with the identity library. A statement
-/// sent to a different handler or signed by another device fails the guard.
+/// Decodes the release for its verb. The store verifies the signature and
+/// publisher against the owner who submitted it.
 #[macro_export]
 macro_rules! submit_publication {
     ($space:expr, $event:expr, $verb:expr, $bytes:expr, $audience:expr, $replacement:expr $(,)?) => {{
@@ -177,7 +174,6 @@ macro_rules! submit_publication {
             };
             Some(StatementFacts {
                 verb,
-                signer: p.chain.last().map_or(&p.publisher, |l| &l.delegate).digest(),
                 lineage: p.lineage,
                 revision,
                 replacement,

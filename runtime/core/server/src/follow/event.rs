@@ -145,7 +145,7 @@ impl Shared {
         if !peer.active() || peer.verified.live(now()).is_err() {
             return Err(ReasonClass::ENDED.into());
         }
-        if !peer.permits_follow("apply", Verb::Apply) {
+        if !peer.permits_follow("apply") {
             return Err(ReasonClass::SCOPE.into());
         }
         let key = crate::directory::branch::merge_key(branch, input);
@@ -209,7 +209,7 @@ impl Shared {
         if peer.access(live) != Some(Role::Owner) {
             return Ok(rejected(peer.missing_role(live, Role::Owner)));
         }
-        if !peer.permits_follow(name, verb) {
+        if !peer.permits_follow(name) {
             return Ok(rejected(ReasonClass::SCOPE));
         }
         let Some(args) = commonfabric_core_abi::space::read_arguments(&m.arguments) else {

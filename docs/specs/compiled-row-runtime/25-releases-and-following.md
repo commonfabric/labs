@@ -94,8 +94,9 @@ following space has none in the publisher's.
   installed, if a release cannot be published, or if the storage fails.
 - **FOLLOW-4.** The verb `publish` of the source's space instance takes a
   release statement and, the first time, the audience. It is admitted from
-  an owner of the source whose session's principal is the publisher and
-  whose chain has no `acts-for` link. It commits only where the statement
+  an owner of the source whose session's principal is the publisher.
+  Any session with that authority may deliver the publisher's signed
+  statement. It commits only where the statement
   verifies (FOLLOW-8), its number and its previous digest continue the
   publication, and its plans are the plans the source runs for the lineage
   at that commit. Otherwise it is refused with class `guard` and records
@@ -643,7 +644,7 @@ pattern to the other.
 
   | Verb | Arguments | Admitted from | Effect |
   | --- | --- | --- | --- |
-  | `publish` | A release statement, and the audience the first time | An owner who is the publisher, with no `acts-for` link | FOLLOW-4 |
+  | `publish` | A release statement, and the audience the first time | An owner with the publisher’s signed statement, acting for that publisher | FOLLOW-4 |
   | `retract`, `deprecate`, `hand-over` | The statement | As `publish` | FOLLOW-6 |
   | `follow` | The source, the lineage, the publisher, the mode, the hold, and whether source is kept. With no lineage: the mode, the hold, and whether source is kept | An owner | FOLLOW-10, FOLLOW-55 |
   | `unfollow` | A lineage, or the standing follow | An owner | FOLLOW-11 |
@@ -712,10 +713,11 @@ claim that a follower is safe from a publisher it chose to follow.
   previous digest, and the lineage (FOLLOW-3, FOLLOW-6, FOLLOW-8).
 - **T-FOLLOW-2. Publishing.** An owner publishes a lineage. A `save` alone
   publishes nothing. A `publish` is refused from an owner who is not the
-  publisher, from a session with an `acts-for` link, with a statement the
+  publisher, with a statement signed only by an agent, with one the
   server would have had to sign, with plans other than those the source
   runs, and with a number or a previous digest that does not continue.
-  Two `publish` events in one batch commit one. After an upgrade of the
+  An agent with the verb and owner role in scope delivers a valid
+  statement from the publisher. Two `publish` events in one batch commit one. After an upgrade of the
   source, the material of each earlier release is still read, and `forget`
   is refused. After a hand-over, a statement signed for the first
   publisher is refused (FOLLOW-1, FOLLOW-2, FOLLOW-4, FOLLOW-5, FOLLOW-6).
