@@ -241,7 +241,7 @@ impl Live {
             || !overlay.rule_firings.is_empty()
             || effects.issue_failure.is_some()
             || effects.issue_result.is_some()
-            || !self.application.busy_sources.borrow().is_empty()
+            || !self.notes.busy_sources.borrow().is_empty()
             || overlay.upserts.iter().any(|(key, row)| {
                 row.occurrence.is_some()
                     || row.partition != 0
@@ -430,7 +430,7 @@ impl Live {
         })
         .map_err(|_| ReasonClass::Unavailable)?;
         // A source in use can withhold a value, or make the handler fail.
-        if !self.application.busy_sources.borrow().is_empty() {
+        if !self.notes.busy_sources.borrow().is_empty() {
             return Err(ReasonClass::Unavailable);
         }
         let (overlay, requests, effects) = prepared?;
@@ -1341,8 +1341,8 @@ impl Live {
                 // A busy source or conflicting source cuts require a fresh
                 // evaluation. Leave the event ID available for retry.
                 let mut prepared = match prepared {
-                    _ if !self.application.busy_sources.borrow().is_empty()
-                        || self.application.awaits_image() =>
+                    _ if !self.notes.busy_sources.borrow().is_empty()
+                        || self.notes.awaits_image() =>
                     {
                         Err(ReasonClass::Unavailable)
                     }
@@ -2029,15 +2029,14 @@ impl Live {
         peer: &Peer,
         class: ReasonClass,
     ) -> Outcome {
-        let worker = &self.application;
-        let directory = worker.directory.upgrade();
-        let sources = worker.busy_sources.borrow();
+        let directory = self.application.directory.upgrade();
+        let sources = self.notes.busy_sources.borrow();
         let return_soon = || {
             directory.as_ref().is_none_or(|directory| {
                 !sources.is_empty() && sources.iter().all(|&space| directory.returns(space))
             })
         };
-        if class == ReasonClass::Unavailable && !worker.awaits_image() && return_soon() {
+        if class == ReasonClass::Unavailable && !self.notes.awaits_image() && return_soon() {
             // The event needs all of its sources, so the longest delay counts.
             let soon = peer.limits.retry_after_ms;
             let closed = |&space| directory.as_ref()?.fenced_for_ms(space);
@@ -2060,8 +2059,7 @@ impl Live {
         p: &InstancePlan,
         handler: HandlerId,
     ) -> Result<(), ReasonClass> {
-        let worker = &self.application;
-        let directory = worker.directory.upgrade();
+        let directory = self.application.directory.upgrade();
         let Some(directory) = directory.filter(|d| d.remote.connected()) else {
             return Ok(());
         };
@@ -2098,7 +2096,7 @@ impl Live {
                 peer.ids.lock().unwrap().sent(target.space, instance);
             }
         }
-        if worker.awaits_image() {
+        if self.notes.awaits_image() {
             return Err(ReasonClass::Unavailable);
         }
         Ok(())
@@ -2607,17 +2605,16 @@ impl Execution<'_> {
             if !super::cursor::check_loads() {
                 return prepare(self, false);
             }
-            let _sources = super::compose::CheckedSources::new(self.application);
+            let _sources = super::compose::CheckedSources::new(self.notes);
             let edits = installed.ui.as_ref().map(|ui| &ui.edits);
             let initial = edits.map(|e| e.borrow().clone());
-            let worker = self.application;
             // Earlier rules in the turn can have asked for other spaces.
-            let earlier = worker.remote_dependencies.take();
+            let earlier = self.notes.remote_dependencies.take();
             let selected = prepare(self, false);
-            let mut asked = worker.remote_dependencies.borrow().clone();
-            worker.remote_dependencies.borrow_mut().extend(earlier);
-            asked.extend(&*worker.busy_sources.borrow());
-            if !worker.comparable(&asked) {
+            let mut asked = self.notes.remote_dependencies.borrow().clone();
+            self.notes.remote_dependencies.borrow_mut().extend(earlier);
+            asked.extend(&*self.notes.busy_sources.borrow());
+            if !self.notes.comparable(&asked) {
                 return selected;
             }
             let proposed = edits.zip(initial).map(|(e, start)| e.replace(start));
@@ -2634,7 +2631,7 @@ impl Execution<'_> {
                 ..*self
             };
             let whole = prepare(&reference, true);
-            let comparable = worker.comparable(&asked);
+            let comparable = self.notes.comparable(&asked);
             if let Some((edits, proposed)) = edits.zip(proposed) {
                 let complete = edits.replace(proposed);
                 if comparable {
@@ -2919,7 +2916,7 @@ impl Execution<'_> {
                 } else {
                     live.review_action(peer, instance, handler, &action, view, source)
                 })
-                .ok_or_else(|| self.application.unshown(ReasonClass::Evidence))?,
+                .ok_or_else(|| self.notes.unshown(ReasonClass::Evidence))?,
             ));
         }
         let Projection {
@@ -2985,7 +2982,7 @@ impl Execution<'_> {
                 || plan.field_actions(handler).next().is_some()
             {
                 ReviewTarget::resolve_row(plan, handler, &world)
-                    .map_err(|_| self.application.unread(&world, ReasonClass::Evidence))?
+                    .map_err(|_| self.notes.unread(&world, ReasonClass::Evidence))?
                     .map(|(row, contract)| ReviewTarget {
                         plan: installed.hash,
                         handler,
@@ -3203,13 +3200,12 @@ impl Execution<'_> {
                     // cannot read, or call it. Only a read of its fields is
                     // refused then, and the receipt names no position of it.
                     let before = kept.contains(&(id, interface)).then(|| {
-                        let worker = &self.application;
                         (
                             host.world.clone(),
-                            worker.observed.borrow().clone(),
-                            worker.remote.borrow().missing.clone(),
-                            worker.busy_sources.borrow().clone(),
-                            worker.blocked.borrow().clone(),
+                            self.notes.observed.borrow().clone(),
+                            self.notes.remote.borrow().missing.clone(),
+                            self.notes.busy_sources.borrow().clone(),
+                            self.notes.blocked.borrow().clone(),
                         )
                     });
                     // A page names an instance of another space by the handle
@@ -3251,8 +3247,7 @@ impl Execution<'_> {
                     if let Some((world, observed, missing, busy, blocked)) = before {
                         // A space that could not be read keeps only a handler
                         // waiting that reads the instance.
-                        let worker = &self.application;
-                        let closed = (worker.busy_sources.borrow())
+                        let closed = (self.notes.busy_sources.borrow())
                             .difference(&busy)
                             .next()
                             .copied();
@@ -3263,10 +3258,10 @@ impl Execution<'_> {
                         };
                         if !matches!(projected, Some(Ok(_))) || closed.is_some() {
                             host.world = world;
-                            worker.observed.replace(observed);
-                            worker.remote.borrow_mut().missing = missing;
-                            worker.busy_sources.replace(busy);
-                            worker.blocked.replace(blocked);
+                            self.notes.observed.replace(observed);
+                            self.notes.remote.borrow_mut().missing = missing;
+                            self.notes.busy_sources.replace(busy);
+                            self.notes.blocked.replace(blocked);
                             if let Some(space) = source {
                                 host.world.withheld.instance(id, space);
                             }
@@ -3301,14 +3296,14 @@ impl Execution<'_> {
                         live.without_projection(&mut host.world, plan, edge, target, reason);
                         continue;
                     }
-                    self.application.remote.borrow_mut().missing.clear();
+                    self.notes.remote.borrow_mut().missing.clear();
                     // The whole event waits for a closed space from here on.
                     return Err(match projected {
                         Some(_) => ReasonClass::Invalid,
                         None => live.unprojected(target),
                     });
                 }
-                if self.application.awaits_image() {
+                if self.notes.awaits_image() {
                     return Err(ReasonClass::Unavailable);
                 }
                 world = host.world;
@@ -3583,7 +3578,7 @@ impl Execution<'_> {
                 let mut counters = Default::default();
                 let output = evaluator
                     .query(rule.query, &[], &mut labels, fuel, &mut counters)
-                    .map_err(|error| self.application.unread(&world, error.into()))?;
+                    .map_err(|error| self.notes.unread(&world, error.into()))?;
                 fuel = fuel.saturating_sub(counters.fuel_used);
                 output
                     .rows
@@ -3701,7 +3696,7 @@ impl Execution<'_> {
             {
                 return declined(refusal);
             }
-            let value = value.map_err(|error| self.application.unread(&world, error.into()))?;
+            let value = value.map_err(|error| self.notes.unread(&world, error.into()))?;
             let place = world.inputs.get(&input);
             let supplied = place.is_some_and(|place| values.fields.contains_key(place));
             given.add(plan, input, &value, place, supplied);
@@ -3711,7 +3706,7 @@ impl Execution<'_> {
             let invoked =
                 evaluator.invoke_labeled(handler, args, event.ingress, labels, fuel, &display);
             if world.withheld.read().is_some() {
-                return Err(self.application.unread(&world, ReasonClass::Unavailable));
+                return Err(self.notes.unread(&world, ReasonClass::Unavailable));
             }
             Ok(invoked)
         };
@@ -3732,7 +3727,7 @@ impl Execution<'_> {
                 };
                 let mut prepared = declined(d)?;
                 prepared.2.issue_failure = failure;
-                prepared.0.commit_decision.record_observation(observation);
+                prepared.0.commit_decision.record_invocation(observation);
                 return Ok(prepared);
             }
         };
@@ -3870,7 +3865,7 @@ impl Execution<'_> {
                 let mut refused = declined(Disposition::Refused {
                     reason: call::Reason::new(ReasonClass::Policy),
                 })?;
-                refused.0.commit_decision.record_observation(observation);
+                refused.0.commit_decision.record_invocation(observation);
                 return Ok(refused);
             }
             let (Some(live), Some(peer)) = (self.live, peer) else {
@@ -3884,7 +3879,7 @@ impl Execution<'_> {
                 return Err(ReasonClass::Invalid);
             };
             if let Some(space) = world.withheld.withheld_by(&id) {
-                self.application.busy_sources.borrow_mut().insert(space);
+                self.notes.busy_sources.borrow_mut().insert(space);
                 return Err(ReasonClass::Unavailable);
             }
             let contract_verb = installed
@@ -3909,7 +3904,7 @@ impl Execution<'_> {
                 let mut refused = declined(Disposition::Refused {
                     reason: call::Reason::new(ReasonClass::Policy),
                 })?;
-                refused.0.commit_decision.record_observation(observation);
+                refused.0.commit_decision.record_invocation(observation);
                 return Ok(refused);
             }
             let (id, owner) = passed.owner.ok_or(ReasonClass::NotFound)?;
@@ -4063,13 +4058,13 @@ impl Execution<'_> {
         // A forwarded handler can read additional sources. Record each cut
         // once, in log order, before the directory releases its reservations.
         let mut basis = self
-            .application
+            .notes
             .observed
             .borrow()
             .iter()
             .map(|(&space, observed)| (space, observed.basis.clone()))
             .collect::<BTreeMap<_, _>>();
-        for (&space_id, turn) in self.application.sources.borrow().iter() {
+        for (&space_id, turn) in self.notes.sources.borrow().iter() {
             if let Some(live) = turn.slot.live.as_ref()
                 && let std::collections::btree_map::Entry::Vacant(slot) = basis.entry(space_id)
             {
@@ -4120,7 +4115,7 @@ impl Execution<'_> {
             prepared
                 .0
                 .commit_decision
-                .record_observation(observation.clone());
+                .record_invocation(observation.clone());
             Ok(prepared)
         };
         let required = run
@@ -5112,13 +5107,13 @@ impl Execution<'_> {
                     .push(PlaneRecord::ConsumedClaim { claim });
             }
             overlay.commit_decision = invocation(self.generation, m, disposition, true);
-            overlay.commit_decision.record_observation(observation);
+            overlay.commit_decision.record_invocation(observation);
             if let EventOutcome::Invocation { receipt, .. } = &mut overlay.commit_decision {
                 receipt.not_kept = not_kept;
             }
         } else if let Input::Call(call) = input {
             overlay.commit_decision = calls::receipt(self.generation, call.key, disposition, true);
-            overlay.commit_decision.record_observation(observation);
+            overlay.commit_decision.record_invocation(observation);
         }
         if installed.branch.is_some() {
             for request in requests.drain(..) {
@@ -6613,11 +6608,11 @@ impl super::Worker {
     /// interrupted merge can resume without repeating a committed prefix.
     pub(in crate::directory) fn replay(
         &mut self,
+        notes: &super::ReadNotes,
         store: &mut Store,
         peer: &Peer,
         event: &BranchEvent,
-        branch: u64,
-        generation: u64,
+        (branch, generation): (u64, u64),
         settings: &CreationPolicy,
     ) -> Result<EventOutcome, AdminError> {
         use commonfabric_core_exec::space_instance::role;
@@ -6784,6 +6779,7 @@ impl super::Worker {
             store,
             reader: &reader,
             application: self,
+            notes,
             generation,
         };
         // A branch accepts no evidence of a review, so a merge has none either.

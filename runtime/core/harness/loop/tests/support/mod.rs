@@ -294,6 +294,8 @@ pub fn descriptor(name: &str, effect: ToolEffect) -> ToolDescriptor {
 pub fn outcome(text: &str, label: Option<Label>) -> ToolOutcome {
     ToolOutcome {
         label_assumed: false,
+        labels: Vec::new(),
+        parts: Vec::new(),
         disposition: Disposition::Ok,
         view: Some(ModelView {
             text: vec![Span::Text(text.into())],

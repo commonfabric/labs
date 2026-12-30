@@ -7448,10 +7448,25 @@ fn t_call_17_hides_only_the_confidential_return_and_classifies_exhaustion() {
         };
         assert_eq!(result, shown);
     }
-    let exhausted = evaluator
-        .invoke(HANDLER, vec![event], 1, &mut labels, 0, author.clearance())
-        .err()
-        .unwrap();
+    // The event itself carries the private value. A viewer who cannot
+    // read it must not learn even the class of a refusal.
+    let (hidden, observation) = evaluator.invoke_labeled(
+        HANDLER,
+        vec![event.clone()],
+        1,
+        &mut labels,
+        0,
+        viewer.clearance(),
+    );
+    assert!(matches!(hidden, Err(Disposition::Undisclosed)));
+    assert!(observation.is_none());
+    let (exhausted, observation) =
+        evaluator.invoke_labeled(HANDLER, vec![event], 1, &mut labels, 0, author.clearance());
+    assert_eq!(
+        observation.unwrap().label.confidentiality,
+        vec![vec![Atom::User("author".into())]]
+    );
+    let exhausted = exhausted.err().unwrap();
     assert_eq!(
         exhausted,
         Disposition::Refused {

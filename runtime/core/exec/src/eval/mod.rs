@@ -9,7 +9,7 @@ use crate::{
 };
 use commonfabric_core_ir::{identity::SpaceIdentity, plan::*};
 use commonfabric_core_kernel::{
-    Clearance, FactoredLabel, IntegrityAtom, Label, LabelDictionary, TimedLabel,
+    Clearance, FactoredLabel, IntegrityAtom, Label, LabelDictionary, Observed, TimedLabel,
 };
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -428,7 +428,14 @@ impl<'a> Evaluator<'a> {
         if let Some(output) = self.delivered_slot(query, 0, arguments)? {
             return counters.delivered(output).cloned();
         }
-        self.query_with_branch(query, arguments, labels.public(), labels, budget, counters)
+        self.query_with_branch(
+            query,
+            arguments,
+            labels.observed_public(),
+            labels,
+            budget,
+            counters,
+        )
     }
 
     /// Reads the query of a view, where each expression fails by itself.
@@ -478,7 +485,7 @@ impl<'a> Evaluator<'a> {
         &self,
         query: QueryId,
         arguments: &[Datum],
-        branch: TimedLabel,
+        branch: Observed,
         labels: &mut LabelDictionary,
         budget: u64,
         counters: &mut EvalCounters,
