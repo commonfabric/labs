@@ -1777,7 +1777,10 @@ export class Renderer {
     const names = event.type === "cf-selection-change"
       ? payloadNames.flatMap((name) => name === "detail" ? SELECTION : name)
       : payloadNames;
-    const place = !element.localName.includes("-") &&
+    const drop = event.type === "cf-drop" &&
+      element.localName === "cf-drop-zone" &&
+      Object.is(event.target, element) && event instanceof CustomEvent;
+    const place = (drop || !element.localName.includes("-")) &&
         names.some((name) => name === "fractionX" || name === "fractionY")
       ? eventPlace(element, event)
       : undefined;

@@ -147,7 +147,8 @@ source with the plan.
   bound `commit-pages`, and the space keeps running the plan it had.
   Where the compile gives the plan the space already runs, as it does
   when only a comment changed (PLAN-57), the event replaces the bundle and
-  the source record and changes no plan, no instance, and no row.
+  the source record. Created instances that missed a version can still
+  move, and their tables can change (LIFE-15).
   A new source can lack a pattern of which handlers created instances, for
   example because an author removed it. No version can replace theirs, so these
   instances keep their plan and their rows and go on running. The names of a
@@ -586,29 +587,73 @@ that space's queue.
   ([CALL-8](20-invocation-and-outcomes.md)). It runs under the new plan if the
   handler is still exported or bound and its argument contract still accepts
   the event. Otherwise the refusal tells the client to load the new plan.
-- **LIFE-15.** All instances of a pattern in a space run one version of its
-  plan. An upgrade is one event and moves them together. No instance names
-  a plan of its own, and none is upgraded or held back alone, so a space
-  holds one layout of the pattern's relations and one set of its handlers.
-  This is not built for an instance that another instance creates. It keeps
-  the plan that it was created with when its lineage is saved.
-  Where such an instance runs an earlier plan, the tables of the lists that
-  both plans declare have the fields and the indexes of the installed one. The
-  instance does not see a field that only the installed plan has. A row that
+- **LIFE-15.** All instances of the installed pattern in a space run one
+  version of its plan. An upgrade is one event and moves them together. The
+  space holds one layout of the installed pattern's relations and one set
+  of its handlers.
+  A bundle also holds the plan of each pattern whose instances the installed
+  one creates (LIFE-54). A save moves those instances in the same event,
+  each to the new plan of its own pattern, and changes the tables they use.
+  LIFE-12 judges each of these patterns against the plan its instances run,
+  and LIFE-96 applies to its labels. Where LIFE-12 refuses one, the whole save
+  is refused. The diagnostic names the pattern and the change, and says what
+  the author can do instead. A migration (LIFE-8) covers the installed pattern
+  only. None is built that reaches a created pattern, so a save that needs one
+  there is refused too. A pattern without an instance is not judged. An
+  index is never a reason to refuse a save.
+  An exception applies to an instance whose pattern the running plan no
+  longer names. The lock says which pattern continues which: one that still
+  has an identifier of the other's inputs, views, verbs or tables, and among
+  several the one with the same name. An instance of a pattern that nothing
+  continues keeps the last plan that named it, with its rows and its own
+  page, and the pages that refer to it show it (LIFE-56). The lock retires the
+  identifiers of that pattern, and a pattern that later takes its name is
+  another pattern with its own tables (LIFE-2). The lists of several patterns
+  can be one table, which has the name of a list in one of them. If the lock
+  retires that name, the instances of the others keep their plan too, because
+  their rows are in the retired table.
+  A space can hold instances that an earlier version of the server or a
+  followed release left on an older plan. A save moves them where LIFE-12
+  allows it. Where it does not, the save leaves them on their plan and tells
+  the author why. The notice says that these instances keep the label rules of
+  that plan even if the save sets stricter ones. It also leaves other instances
+  bound to them on an older plan.
+  Where an instance runs an earlier plan, for either reason, the tables of the
+  lists that both plans declare have the fields and the indexes of the
+  installed version. The
+  instance does not see a field that only the installed version has. A row that
   it changes keeps the value and the label of such a field. A row that it adds
   has the default without a label, as a row that the save converted (LIFE-6),
   and each read adds the readers that the plan declares for the field. An event
   that would add a row without a value for a required field is refused with
   `unsupported`. A field that the save removed has the default of the earlier
-  plan in every row. What the instance writes there is dropped. The reply
-  to the event says that a value is not kept (CALL-31), and the server's log
-  names the field. A removed field without such a default is
+  plan in every row, unless its label depends on the reader. What the
+  instance writes there is dropped. The reply to the event says that a value
+  is not kept (CALL-31), and the server's log names the field. A removed
+  field without such a default is
   unavailable. A view then shows the rest of the row (VIEW-79), and an event
   whose handler takes the row whole is refused. Where a table lacks an index
   that the earlier plan declares, the instance reads the rows without it. The
   result, its order and its label are the ones that the index would give. It
   never reads an index with another key. A row that the instance writes gets an
-  entry in each index of the installed plan.
+  entry in each index of the installed version.
+  A save does not change the type of a field while rows need a migration for
+  it. If such rows belong only to instances that stay behind, the table stays as
+  it is. An event that creates an instance whose plan has a field that the table
+  lacks or stores with another type is refused with `unsupported`, because the
+  space could not keep the value.
+  If an instance that stays behind uses a list that another pattern passed to
+  it, a save that takes away or changes a field which its plan needs there is
+  refused (LIFE-12).
+  The answer to a save that goes through tells the author of each created
+  pattern whose instances stay behind, and of the reason. If the save is sent
+  again and answered from its receipt, the answer does not repeat this.
+  A save on a branch judges and moves only the installed pattern. The merge
+  judges and moves the created ones. Its answer has no diagnostics: it does
+  not say what stayed behind, and a refusal does not name the pattern that
+  was the reason. A followed release moves only the installed pattern. It
+  leaves the created instances on their plan and their tables as they are. The
+  next save moves them.
 - **LIFE-16.** An upgrade of a space that holds real data is first run on a
   branch or on a writable copy, following
   [the rehearsal procedure](../../development/space-clone-rehearsal.md).
@@ -651,8 +696,9 @@ anything in this section.
   declarations of the plan that its instance runs, and those of a removed
   instance's last plan. A row without an instance has those of the lineage's
   installed plan. So the versions of one pattern that a space keeps for
-  different instances do not affect each other or another pattern. An instance
-  that keeps its plan when its lineage is saved runs that plan on a branch too.
+  different instances do not affect each other or another pattern. On a
+  branch, an instance that another one created runs the plan that it had at the
+  branch's base, also after a save on the main line has moved it.
   Where the instance's own plan does not decode, the installed plan's
   declarations apply. A column that only another version has keeps the
   declarations of that version. An undo or a recovery that would write a value
@@ -697,6 +743,8 @@ anything in this section.
   requesting principal and the requested position. The original transaction
   established the writer and evidence (CFC §8.12.10). The current policy
   still applies when the data is read.
+  Recovery, undo and rewind (LIFE-87) are refused if a row no longer
+  fits the fields that a later version gave its table.
 - **LIFE-25.** Undo and recovery reach as far back as the batch log is
   retained.
 - **LIFE-87.** A _rewind_ is a host operation on a space's files that no
@@ -708,6 +756,7 @@ anything in this section.
   a principal no key's digest is. Each row returns exactly as recorded,
   with no tightening of its declared label, because the purpose of the
   rewind is the earlier state itself.
+  Each row must still fit its table (LIFE-24).
   Like a recovery it leaves the planes of grants, revocations, policies,
   plans and pending effects as they are at the head. A host serving a
   rewound copy configures no effect sinks, so no pending effect leaves.

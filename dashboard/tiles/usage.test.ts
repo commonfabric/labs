@@ -14,6 +14,7 @@ import {
   report,
 } from "../test/router-usage-reports.ts";
 import { finalLines, reachedLine, soFarLine } from "../test/ai-usage-lines.ts";
+import { faviconHref } from "../favicon.ts";
 import type { Ctx, Tile } from "../types.ts";
 import { createUsage } from "./usage.ts";
 
@@ -40,6 +41,11 @@ const pageOf = async (tile: Tile, address = "/router-usage") => {
   const response = await route.handler(new Request(url), url);
   return { status: response.status, html: await response.text() };
 };
+
+/** The status that a page shows as its icon. A gray page has an empty one. */
+const shown = (html: string) =>
+  (["bad", "warn", "good"] as const)
+    .find((status) => html.includes(faviconHref(status))) ?? "unknown";
 
 describe("usage tile", () => {
   const realFetch = globalThis.fetch;
@@ -78,7 +84,11 @@ describe("usage tile", () => {
 
   it("is gray while no report has come", async () => {
     const tile = createUsage(() => NOW);
-    expect(tile.routes!.map(({ live }) => live)).toEqual([true, true]);
+    expect(tile.routes!.map(({ live }) => live)).toEqual([
+      true,
+      true,
+      true,
+    ]);
     expect((await pageOf(tile)).html).toContain("has not read any usage");
     expect(await tile.collect(context(TABLES))).toMatchObject({
       status: "unknown",
@@ -152,12 +162,12 @@ describe("usage tile", () => {
       .toMatchObject({ sub: "2 without one in 72 hours" });
   });
 
-  it("is red for a passed ceiling before the first report", async () => {
+  it("is orange for a passed ceiling before the first report", async () => {
     answers.x_usage = () =>
       queryResult([ceilingLine(HOST, HOUR + HOUR_MS, NOW)]);
     expect(await createUsage(() => NOW).collect(context(TABLES)))
       .toMatchObject({
-        status: "bad",
+        status: "warn",
         value: "past a limit",
         sub: "no report in 72 hours",
       });
@@ -194,7 +204,7 @@ describe("usage tile", () => {
     expect(queries[0].query).toContain("INTERVAL 72 HOUR");
     expect(queries[0].query).toContain("TO_JSON_STRING(labels)");
     expect(queries[0].query).toContain(
-      "'memory-router-(usage|client-settings)'",
+      "'memory-router-(usage-hour|usage-ceiling|client-settings)'",
     );
     expect(queries[0].query).toMatch(/ORDER BY timestamp$/);
 
@@ -234,7 +244,73 @@ describe("usage tile", () => {
       .toMatchObject({ value: "10 clients" });
   });
 
-  it("is orange near a limit or with faulty reports, and red past one", async () => {
+  it("is red when a fault of ours turned many clients away", async () => {
+    answers.y_usage = () =>
+      queryResult([report("memory-router-y-bbbb", HOUR, "space", "requests")]);
+    const view = (resource: string, scopes: number) => {
+      answers.x_usage = () =>
+        queryResult([
+          report(HOST, HOUR - HOUR_MS, "principal", resource, { scopes }),
+          report(HOST, HOUR, "principal", resource, { scopes }),
+        ]);
+      return createUsage(() => NOW).collect(context(TABLES));
+    };
+    expect(await view("streams-refused-by-host", 3)).toMatchObject({
+      status: "bad",
+      value: "requests refused",
+      sub: "report 25m ago",
+    });
+    expect(await view("streams-refused-by-host", 2))
+      .toMatchObject({ status: "warn", value: "requests refused" });
+  });
+
+  it("says that an old report can mean that nobody used the routers", async () => {
+    answers.x_usage = answers.y_usage = () =>
+      queryResult([report(HOST, HOUR, "principal", "requests")]);
+    const at = (now: number) => createUsage(() => now).collect(context(TABLES));
+    expect(await at(NOW + 3 * HOUR_MS)).toMatchObject({
+      status: "unknown",
+      value: "no report",
+      sub: "since 06:01 UTC: no use, or no reporting",
+    });
+    expect(await at(NOW)).toMatchObject({ status: "good" });
+  });
+
+  it("has the same status as both its pages", async () => {
+    answers.y_usage = () =>
+      queryResult([report("memory-router-y-bbbb", HOUR, "space", "requests")]);
+    const seen = new Set<string>();
+    for (
+      const [scope, resource, scopes, others] of [
+        ["principal", "refusals", 30, 30],
+        ["principal", "refusals", 2, 30],
+        ["principal", "streams-refused-by-host", 9, 30],
+        ["principal", "connections-past-limit", 1, 30],
+        ["address", "sign-ins-failed", 40, 0],
+        ["address", "sign-ins-failed", 40, 30],
+        ["address", "sign-ins-failed", 1, 30],
+      ] as const
+    ) {
+      for (const now of [NOW, NOW + 3 * HOUR_MS]) {
+        answers.x_usage = () =>
+          queryResult([
+            report(HOST, HOUR, scope, resource, { scopes }),
+            ...(others > 0
+              ? [report(HOST, HOUR, "principal", "requests", { scopes: others })]
+              : []),
+          ]);
+        const tile = createUsage(() => now);
+        const { status } = await tile.collect(context(TABLES));
+        for (const path of ["/usage", "/usage-details"]) {
+          expect(shown((await pageOf(tile, path)).html)).toBe(status);
+        }
+        seen.add(status);
+      }
+    }
+    expect([...seen].sort()).toEqual(["bad", "good", "unknown", "warn"]);
+  });
+
+  it("is orange near a limit, past one, and with faulty reports", async () => {
     answers.y_usage = () =>
       queryResult([report("memory-router-y-bbbb", HOUR, "space", "requests")]);
     const view = (numbers: Record<string, unknown>) => {
@@ -248,7 +324,7 @@ describe("usage tile", () => {
       sub: "report 25m ago",
     });
     expect(await view({ max: 101, ceiling: 100, past_ceiling: 1 }))
-      .toMatchObject({ status: "bad", value: "past a limit" });
+      .toMatchObject({ status: "warn", value: "past a limit" });
     expect(await view({ max: null })).toMatchObject({
       status: "warn",
       value: "needs a look",
@@ -280,10 +356,13 @@ describe("usage tile", () => {
         status: "good",
         sub: "0 B an hour · report 25m ago · AI 12%",
       });
-      expect((await pageOf(tile, "/usage")).html).toContain("120 of 1,000");
+      expect((await pageOf(tile, "/usage-details")).html).toContain("120 of 1,000");
+      const { html } = await pageOf(tile, "/usage");
+      expect(html).toContain("No client had requests refused");
+      expect(html).toContain('href="/usage-details#ai"');
     });
 
-    it("is orange near an AI ceiling and red past one", async () => {
+    it("is red past an AI ceiling only when that refuses calls", async () => {
       answers.ai_usage = () => queryResult([soFar(800)]);
       const view = () => createUsage(() => NOW).collect(context(TABLES, AI));
       expect(await view()).toMatchObject({
@@ -292,6 +371,12 @@ describe("usage tile", () => {
       });
       answers.ai_usage = () =>
         queryResult([reachedLine(NOW - 60_000, 0, "loom", 7, 5)]);
+      expect(await view()).toMatchObject({
+        status: "warn",
+        value: "past a limit",
+      });
+      answers.ai_usage = () =>
+        queryResult([reachedLine(NOW - 60_000, 0, "loom", 7, 5, true)]);
       expect(await view()).toMatchObject({
         status: "bad",
         value: "past a limit",
@@ -303,7 +388,7 @@ describe("usage tile", () => {
       expect(await tile.collect(context(TABLES, AI))).toMatchObject({
         status: "good",
       });
-      expect((await pageOf(tile, "/usage")).html).toContain(
+      expect((await pageOf(tile, "/usage-details")).html).toContain(
         "Today's number is not reported yet.",
       );
     });
@@ -314,7 +399,7 @@ describe("usage tile", () => {
       await tile.collect(context(TABLES, AI));
       answers.ai_usage = () => new Response("", { status: 403 });
       await expect(tile.collect(context(TABLES, AI))).rejects.toThrow("403");
-      const first = await pageOf(tile, "/usage");
+      const first = await pageOf(tile, "/usage-details");
       expect(first.html).toContain("The AI counter's lines cannot be read since");
       expect(first.html).toContain("120 of 1,000");
       expect((await pageOf(tile)).html).not.toContain("cannot be read");
@@ -322,7 +407,7 @@ describe("usage tile", () => {
       answers.ai_usage = () => queryResult([soFar(130)]);
       answers.x_usage = () => new Response("", { status: 403 });
       await expect(tile.collect(context(TABLES, AI))).rejects.toThrow("403");
-      const { html } = await pageOf(tile, "/usage");
+      const { html } = await pageOf(tile, "/usage-details");
       expect(html).toContain("The routers' reports cannot be read since");
       expect(html).toContain("130 of 1,000");
     });
@@ -332,7 +417,7 @@ describe("usage tile", () => {
       await expect(tile.collect(context(TABLES, "x; DROP")))
         .rejects.toThrow("AI_USAGE_TABLE");
       expect(queries.map(({ query }) => query).join()).not.toContain("DROP");
-      const { html } = await pageOf(tile, "/usage");
+      const { html } = await pageOf(tile, "/usage-details");
       expect(html).toContain("The AI counter's lines cannot be read");
       expect(html).toContain("have no hourly limit");
 
@@ -340,10 +425,10 @@ describe("usage tile", () => {
       const other = createUsage(() => NOW);
       await expect(other.collect(context("x; DROP", AI)))
         .rejects.toThrow("ROUTER_USAGE_TABLES");
-      expect((await pageOf(other, "/usage")).html).toContain("120 of 1,000");
+      expect((await pageOf(other, "/usage-details")).html).toContain("120 of 1,000");
     });
 
-    it("is red for a passed limit also while the other source fails", async () => {
+    it("tells of a passed limit also while the other source fails", async () => {
       const fail = () => new Response("", { status: 403 });
       const view = () => createUsage(() => NOW).collect(context(TABLES, AI));
       answers.ai_usage = () =>
@@ -351,7 +436,7 @@ describe("usage tile", () => {
       const reports = answers.x_usage;
       answers.x_usage = fail;
       expect(await view()).toMatchObject({
-        status: "bad",
+        status: "warn",
         value: "past a limit",
         sub: "routers cannot be read",
       });
@@ -362,7 +447,7 @@ describe("usage tile", () => {
         ]);
       answers.ai_usage = fail;
       expect(await view()).toMatchObject({
-        status: "bad",
+        status: "warn",
         sub: "AI counter cannot be read",
       });
     });
@@ -379,7 +464,7 @@ describe("usage tile", () => {
         }));
       const tile = createUsage(() => NOW);
       await tile.collect(context(TABLES, AI));
-      expect((await pageOf(tile, "/usage")).html).toContain("4 clients passed");
+      expect((await pageOf(tile, "/usage-details")).html).toContain("4 clients passed");
       expect((await pageOf(tile)).html).not.toContain("4 clients passed");
     });
   });

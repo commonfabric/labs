@@ -16,7 +16,7 @@ use crate::{
 };
 
 mod upgrade;
-pub use upgrade::RetainedBinding;
+pub use upgrade::{Leaves, Moving, RetainedBinding, Successor};
 mod handles;
 pub use handles::*;
 mod interface;
@@ -56,7 +56,7 @@ CREATE TABLE IF NOT EXISTS instances(
 ) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS instances_lineage ON instances(lineage);
 CREATE TABLE IF NOT EXISTS linked_instances(
-    id BLOB PRIMARY KEY REFERENCES instances(id) ON DELETE CASCADE
+    id BLOB PRIMARY KEY REFERENCES instances(id) ON DELETE CASCADE, moved_batch INTEGER
 ) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS instances_owner ON instances(owner) WHERE owner IS NOT NULL;
 CREATE TABLE IF NOT EXISTS bindings(
@@ -69,6 +69,10 @@ CREATE TABLE IF NOT EXISTS retired_instances(
     PRIMARY KEY(removed_batch,id)
 ) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS retired_by_id ON retired_instances(id,removed_batch);
+CREATE TABLE IF NOT EXISTS moved_instances(
+    moved_batch INTEGER, id BLOB, plan BLOB NOT NULL, PRIMARY KEY(moved_batch,id)
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS moved_by_id ON moved_instances(id,moved_batch);
 CREATE TABLE IF NOT EXISTS captured_verbs(
     handle BLOB PRIMARY KEY, child BLOB NOT NULL, payload BLOB NOT NULL, published INTEGER NOT NULL
 ) WITHOUT ROWID;
@@ -293,16 +297,18 @@ impl Store {
                 'root_events','space_root','instances',
                 'instances_lineage','linked_instances',
                 'instances_owner','bindings','captured_verbs','retired_instances','retired_by_id',
+                'moved_instances','moved_by_id',
                 'captured_children','owner_state','overrides',
                 'override_marks','interface_rows','interface_versions','interface_inputs',
                 'interface_keys','interface_asc','interface_desc',
                 'interface_classes','interface_add','interface_remove')
              AND (name!='instances' OR instr(lower(sql),'created_batch')>0)
+             AND (name!='linked_instances' OR instr(lower(sql),'moved_batch')>0)
              AND (name!='root_events' OR instr(lower(sql),'actor blob')>0)
              AND NOT EXISTS(SELECT 1 FROM sqlite_schema WHERE name IN ('pattern_references','upgrade_instances'))",
             [],
             |r| r.get::<_, usize>(0),
-        )? == [29]
+        )? == [31]
         {
             return Ok(());
         }
@@ -320,6 +326,9 @@ impl Store {
             // A missing creation batch leaves fork membership unknown.
             if db.query("SELECT 1 FROM pragma_table_info('instances') WHERE name='created_batch'", [], |_| Ok(()))?.is_empty() {
                 db.batch("ALTER TABLE instances ADD COLUMN created_batch INTEGER")?;
+            }
+            if db.query("SELECT 1 FROM pragma_table_info('linked_instances') WHERE name='moved_batch'", [], |_| Ok(()))?.is_empty() {
+                db.batch("ALTER TABLE linked_instances ADD COLUMN moved_batch INTEGER")?;
             }
             // Unscoped retries belong to the founding principal.
             if db.query("SELECT 1 FROM pragma_table_info('root_events') WHERE name='actor'", [], |_| Ok(()))?.is_empty() {
@@ -482,8 +491,8 @@ impl Writer<'_> {
         })
     }
 
-    /// Linked declarations share their origin lineage but keep their exact
-    /// verified executable when the lineage root is saved again.
+    /// Records that another pattern of the lineage created the instance. It runs
+    /// its own plan, and a save moves it to that plan's successor (LIFE-15).
     pub fn create_linked(
         &self,
         instance: Instance,
@@ -492,7 +501,7 @@ impl Writer<'_> {
         self.create_instance(instance, bindings)?;
         self.write_op(|db| {
             db.execute(
-                "INSERT INTO linked_instances VALUES(?)",
+                "INSERT INTO linked_instances(id) VALUES(?)",
                 params![instance.id.as_bytes()],
             )?;
             Ok(())
@@ -1153,7 +1162,8 @@ mod tests {
         store.prepare_instances()?;
         let db = rusqlite::Connection::open(&path)?;
         db.execute_batch(
-            "ALTER TABLE instances DROP COLUMN created_batch;
+            "ALTER TABLE linked_instances DROP COLUMN moved_batch;
+             ALTER TABLE instances DROP COLUMN created_batch;
              INSERT INTO instances(id,plan,owner,lineage)
              VALUES(zeroblob(32),zeroblob(32),zeroblob(32),zeroblob(32))",
         )?;
@@ -1242,7 +1252,8 @@ mod tests {
         .unwrap();
         db.execute("INSERT INTO bindings VALUES(zeroblob(32),1,?)", [bytes])
             .unwrap();
-        let fits = || store.read(|s| s.retained_bindings_fit(lineage, |_| Ok(true)));
+        let fits =
+            || store.read(|s| s.retained_bindings_fit(lineage, &Default::default(), |_| Ok(true)));
         assert!(!fits().unwrap());
         db.execute("DROP TABLE bindings", []).unwrap();
         assert!(matches!(fits(), Err(Error::Sqlite(_))));

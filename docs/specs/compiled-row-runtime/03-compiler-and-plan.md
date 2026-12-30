@@ -536,6 +536,7 @@ an `Apply`.
   with `&&`, and filters that follow each other, give one key with up to four
   distinct fields. A condition that reads no row leaves the key unchanged.
   The core runs the whole filter on the rows of the range.
+
   Patterns of one source that share a list keep its rows in one table, so
   each plan declares the ordered indexes that any of them needs on that
   list, under the same numbers. Whoever writes a row then gives it a class

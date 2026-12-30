@@ -10,9 +10,11 @@ use crate::{
     protocol::{Disposition, ReasonClass, Shown, call},
     source::{
         NativeEmitter, PlanEmitter,
+        created::{created_rule, held_message, lock_snapshots, parse_locks, refusal_message},
         wire::{Fetched, fetched},
     },
 };
+
 use commonfabric_core_abi::{
     administration::{Condition, Options, Report},
     source::{self as wire, SaveResult, SourceMessage},
@@ -22,8 +24,8 @@ use commonfabric_core_compiler::{
     is_older,
 };
 use commonfabric_core_exec::space_instance::{
-    self as core, AdminError, CompiledSave, Declined, Recompiled, SaveCondition, SaveRefusal,
-    SaveRequest, Saved,
+    self as core, AdminError, CompiledSave, CreatedRefusal, CreatedSources, Declined, HeldBack,
+    Recompiled, SaveCondition, SaveRefusal, SaveRequest, Saved,
 };
 use commonfabric_core_ir::{
     bundle::content_hash,
@@ -38,7 +40,7 @@ use commonfabric_core_store::{
 use commonfabric_core_verify::{
     InstalledPlan, VerifiedPlan,
     upgrade::{
-        LabelDifference, Target, UpgradePlan, UpgradeRejection, compare::Difference,
+        LabelDifference, LockSnapshot, Target, UpgradePlan, UpgradeRejection, compare::Difference,
         label_difference,
     },
     verify_plan, with_plan_imports,
@@ -269,6 +271,64 @@ impl Reply<'_> {
         )
     }
 
+    /// Reports a refusal. When a pattern that the entry creates is the cause,
+    /// the message names that pattern, because the save was for the entry. For a
+    /// loosened label, `unjudged` says why no plan but the installed one judged
+    /// it.
+    fn save_refusal(
+        &mut self,
+        store: &binding::Store,
+        reason: SaveRefusal,
+        lock: &PlanLock,
+        unjudged: Option<&'static str>,
+    ) -> HostResult<Option<Vec<u8>>> {
+        let loosened = matches!(
+            reason,
+            SaveRefusal::Upgrade(error)
+                | SaveRefusal::Created { reason: CreatedRefusal::Upgrade(error), .. }
+            if matches!(
+                error,
+                UpgradeRejection::LoosenedConfidentiality(_) | UpgradeRejection::LoosenedIntegrity(_)
+            )
+        );
+        let basis = unjudged.filter(|_| loosened).map(|why| {
+            format!(
+                " The label was compared with the installed plan, because {why}. The compiler \
+                 and not the source may have loosened it."
+            )
+        });
+        let SaveRefusal::Created { plan, reason } = reason else {
+            return Ok(match (reason, basis) {
+                (SaveRefusal::Upgrade(error), Some(basis)) => {
+                    self.diagnostic("upgrade", format!("{error:?}.{basis}"))
+                }
+                _ => self.refusal(reason),
+            });
+        };
+        let mut message = refusal_message(store, plan, reason, lock)?;
+        if let Some(basis) = basis {
+            message.push_str(&basis);
+        }
+        Ok(self.diagnostic(created_rule(reason), message))
+    }
+
+    /// Tells the author what a save could not do for a created pattern.
+    fn held_back(
+        &self,
+        store: &binding::Store,
+        held: HeldBack,
+        lock: &PlanLock,
+    ) -> HostResult<wire::Diagnostic> {
+        Ok(wire::Diagnostic {
+            file: self.entry.into(),
+            line: 1,
+            column: 1,
+            rule: created_rule(held.reason).into(),
+            severity: wire::Severity::Notice,
+            message: held_message(store, held, lock)?,
+        })
+    }
+
     fn refusal(&mut self, reason: SaveRefusal) -> Option<Vec<u8>> {
         if let SaveRefusal::Condition { present_revision } = reason {
             self.options.revision = present_revision;
@@ -277,29 +337,6 @@ impl Reply<'_> {
             Some((rule, message)) => self.classified(reason.class(), rule, message),
             None => self.failure(reason.class(), SaveResult::Refused),
         }
-    }
-
-    /// Adds to a loosened label why no plan but the installed one judged it.
-    fn save_refusal(
-        &mut self,
-        reason: SaveRefusal,
-        unjudged: Option<&'static str>,
-    ) -> Option<Vec<u8>> {
-        if let SaveRefusal::Upgrade(
-            error @ (UpgradeRejection::LoosenedConfidentiality(_)
-            | UpgradeRejection::LoosenedIntegrity(_)),
-        ) = reason
-            && let Some(why) = unjudged
-        {
-            return self.diagnostic(
-                "upgrade",
-                format!(
-                    "{error:?}. The label was compared with the installed plan, because {why}. \
-                     The compiler and not the source may have loosened it."
-                ),
-            );
-        }
-        self.refusal(reason)
     }
 
     fn accepted(
@@ -514,9 +551,9 @@ pub(crate) enum Work {
 pub(crate) struct Installed {
     pub lineage: LineageId,
 
-    /// Absent if this compiler made the plan, because its source then gives the
-    /// same plan again.
-    pub plan: Option<commonfabric_core_ir::plan::ExecutablePlan>,
+    /// The plan and those of the patterns that it creates. Empty if this
+    /// compiler made them, because their source then gives the same plans again.
+    pub plans: Vec<ExecutablePlan>,
 
     pub source: commonfabric_core_store::binding::StoredSourceBundle,
 
@@ -541,7 +578,6 @@ impl Installed {
     /// is newer than the one that is known to have made the installed plan from
     /// this source. An older one would undo what the newer one tightened.
     fn needs_basis(&self, candidate: &CompileResponse) -> Result<Needed, Unjudged> {
-        let plan = self.plan.as_ref().ok_or(None)?;
         let CompileResponse::Analyzed {
             executable: Some(compiled),
             ..
@@ -549,11 +585,26 @@ impl Installed {
         else {
             return Err(None);
         };
-        let bytes = [compiled.plan_bytes.as_slice(), &compiled.debug_frame].concat();
-        let candidate = decode_plan(&bytes).map_err(|_| None)?;
+        if self.plans.is_empty() {
+            return Err(None);
+        }
+        let decode = |bytes: &[u8], debug: &[u8]| decode_plan(&[bytes, debug].concat());
+        let candidate = decode(&compiled.plan_bytes, &compiled.debug_frame).map_err(|_| None)?;
         let version = candidate.debug.ok_or(None)?.compiler_version;
         let installed = &self.source.compiler_version;
-        let needed = match label_difference(plan, &candidate.executable) {
+        let mut candidates = vec![candidate.executable];
+        for link in &compiled.links {
+            let link = decode(&link.plan_bytes, &link.debug_frame).map_err(|_| None)?;
+            candidates.push(link.executable);
+        }
+        // Two patterns compare as different where their labels for a shared list
+        // differ. The source then compiles once more than it has to.
+        let difference = self.plans.iter().flat_map(|old| {
+            let new = candidates.iter();
+            new.map(move |new| label_difference(old, new))
+        });
+        let difference = difference.max().unwrap_or(LabelDifference::None);
+        let needed = match difference {
             LabelDifference::Looser => Some(Needed::Verdict),
             _ if self.never_relax => Some(Needed::Verdict),
             LabelDifference::Stricter => Some(Needed::Report),
@@ -848,7 +899,7 @@ impl Compilations {
         };
         let never_relax = installed.never_relax;
         let lineage = installed.lineage;
-        let other_compiler = installed.plan.is_some();
+        let other_compiler = !installed.plans.is_empty();
         // This decodes a whole plan.
         let compare = move || (installed.needs_basis(&response), response, installed.source);
         let (needed, response, source) = tokio::task::spawn_blocking(compare)
@@ -1332,6 +1383,8 @@ impl Live {
             .map(PlanLock::upgrade_snapshot)
             .transpose()
             .map_err(|_| "Invalid previous lock")?;
+        let created = parse_locks(self.core.created_locks(lineage)?);
+        let created_locks = lock_snapshots(&created);
         let files = SourceFiles {
             entry: request.entry,
             modules: request
@@ -1369,6 +1422,7 @@ impl Live {
         } else {
             compilations.basis(bundle)
         };
+        let recompiled_created = basis.as_ref().map_or_else(|_| vec![], Prepared::created);
         let again = basis.as_ref().ok().map(Prepared::basis).transpose()?;
         let unjudged = basis.as_ref().err().copied().flatten();
         if let Some((why, version)) = unjudged.zip(current)
@@ -1403,6 +1457,20 @@ impl Live {
             });
             notices.extend(found?);
         }
+        let source = || CompiledSave {
+            plans: &plans,
+            files: &files,
+            compiler_version: &version,
+            lock: &lock,
+            previous_lock: previous.as_ref().map(|p| (bundle, p)),
+            recompiled: bundle.zip(again.as_ref()).map(Basis::of),
+            created: CreatedSources {
+                locks: &created_locks,
+                recompiled: &recompiled_created,
+            },
+            consumers: &[],
+            diagnostics: vec![],
+        };
         let result = with_plan_imports(&mut installed, || {
             self.core.save_authenticated(
                 peer.session,
@@ -1417,18 +1485,7 @@ impl Live {
                 peer.verified.save_signer(event),
                 peer.provenance(),
                 || peer.active(),
-                || {
-                    Ok(CompiledSave {
-                        plans: &plans,
-                        files: &files,
-                        compiler_version: &version,
-                        lock: &lock,
-                        previous_lock: previous.as_ref().map(|p| (bundle, p)),
-                        recompiled: bundle.zip(again.as_ref()).map(Basis::of),
-                        consumers: &[],
-                        diagnostics: vec![],
-                    })
-                },
+                || Ok(source()),
             )
         });
         let report = |comparison: &UpgradePlan| Report {
@@ -1447,12 +1504,13 @@ impl Live {
                 .collect(),
             refusal: None,
         };
+        let mut moved = false;
         let saved = match result {
             Ok(core::SaveResult::Checked(check)) => {
                 reply.options.report = Some(report(&check.comparison));
                 notices.extend(open_rows(&files, &check.comparison));
                 let bytes = if let Some(r) = check.refusal {
-                    reply.save_refusal(r, unjudged)
+                    reply.save_refusal(self.core.store(), r, &prepared.lock, unjudged)?
                 } else {
                     reply.options.guests = guest_inventory(&plans);
                     reply.options.check_notices = notices;
@@ -1468,7 +1526,12 @@ impl Live {
                 notices.extend(open_rows(&files, &comparison));
                 saved
             }
-            Ok(core::SaveResult::Saved(saved, comparison)) => {
+            Ok(core::SaveResult::Saved {
+                saved,
+                moved: created,
+                comparison,
+            }) => {
+                moved = created;
                 notices.extend(open_rows(&files, &comparison));
                 saved
             }
@@ -1485,7 +1548,11 @@ impl Live {
                     false,
                 ));
             }
-            Err(AdminError::Save(r)) => return Ok((reply.save_refusal(r, unjudged), false)),
+            Err(AdminError::Save(r)) => {
+                let store = self.core.store();
+                let bytes = reply.save_refusal(store, r, &prepared.lock, unjudged)?;
+                return Ok((bytes, false));
+            }
             Err(AdminError::Refused(ReasonClass::Invalid)) => {
                 return Ok((
                     reply.diagnostic("PLAN-7", "The writer rejected the compiled declarations"),
@@ -1502,6 +1569,21 @@ impl Live {
             ) => return Ok((reply.refusal(SaveRefusal::TooLarge), false)),
             Err(e) => return Err(format!("Save failed: {e:?}").into()),
         };
+        let running = self.core.running(lineage).map(|v| v.plan_hash);
+        if o.branch.is_none() && running == Some(saved.plan_hash) {
+            // The save is committed, so a failure here must not hide it.
+            let told = with_plan_imports(&mut installed, || self.core.created_held_back(&source()))
+                .map_err(Into::into)
+                .and_then(|held| {
+                    held.into_iter()
+                        .map(|held| reply.held_back(self.core.store(), held, &prepared.lock))
+                        .collect::<HostResult<Vec<_>>>()
+                });
+            match told {
+                Ok(told) => notices.extend(told),
+                Err(error) => eprintln!("Created instances of a save were not compared: {error}"),
+            }
+        }
         let links = prepared.declarations[..prepared.declarations.len() - 1]
             .iter()
             .map(|d| d.3)
@@ -1512,10 +1594,11 @@ impl Live {
         if o.branch.is_none() {
             // A changed plan can read the stored rows differently, so the
             // image reloads. Retiring an engine also closes the sockets
-            // awaiting this receipt. A new lineage has no mounts, and a
-            // source-only save keeps the same executable and instances under
-            // LIFE-56. The caller advances the image past those saves.
-            if current.is_some_and(|(_, hash, _)| hash != prepared.hash) {
+            // awaiting this receipt. A new lineage has no mounts. A
+            // source-only save keeps the same executable under LIFE-56, and it
+            // moves only instances that missed a version. The caller advances
+            // the image past a save that changes neither.
+            if moved || current.is_some_and(|(_, hash, _)| hash != prepared.hash) {
                 self.retire_engine()?;
             }
             self.position = self
@@ -1673,6 +1756,17 @@ impl Prepared {
         })
     }
 
+    /// The plans of the other patterns, by the path of their declaration.
+    fn created(&self) -> Vec<(String, VerifiedPlan<'_>)> {
+        let imports = self.declarations.iter();
+        imports
+            .filter_map(|(name, _, _, hash)| {
+                let plan = self.installed.get(&PlanHash(*hash))?;
+                Some((name.clone(), plan.verified()))
+            })
+            .collect()
+    }
+
     /// Hands the declarations to `install` for a version that follows `current`
     /// and extends the lock of `request`. `stored` holds the files of a bundle
     /// that the space already has. Fails where the lock, the files or the
@@ -1682,6 +1776,7 @@ impl Prepared {
         request: CompileRequest,
         stored: Option<SourceFiles>,
         current: Option<Saved>,
+        locks: &[([u8; 32], LockSnapshot<'_>)],
         install: impl FnOnce(CompiledSave<'_>) -> T,
     ) -> Result<T, &'static str> {
         let previous = request
@@ -1722,6 +1817,10 @@ impl Prepared {
                 .as_ref()
                 .map(|p| (current.and_then(|s| s.bundle_id), p)),
             recompiled: None,
+            created: CreatedSources {
+                locks,
+                recompiled: &[],
+            },
             consumers: &[],
             diagnostics: vec![],
         };
@@ -1913,6 +2012,7 @@ pub(super) fn replay(
         .map_err(|_| call::ReasonClass::Invalid)?;
     let bundle_before = previous.get(&lineage).map(|p| p.hash);
     let basis = compilations.basis(bundle_before).ok();
+    let recompiled_created = basis.as_ref().map_or_else(Vec::new, Prepared::created);
     let again = basis.as_ref().map(Prepared::basis).transpose();
     let again = again.map_err(invalid)?;
     let previous_lock = previous
@@ -1920,6 +2020,8 @@ pub(super) fn replay(
         .map(|p| p.lock.upgrade_snapshot().map(|v| (p.hash, v)))
         .transpose()
         .map_err(|_| call::ReasonClass::Invalid)?;
+    let created = parse_locks(save.created_locks(lineage)?);
+    let created_locks = lock_snapshots(&created);
     let result = with_plan_imports(&mut installed, || {
         save.install(
             || peer.active(),
@@ -1931,6 +2033,10 @@ pub(super) fn replay(
                     lock: &lock,
                     previous_lock: previous_lock.as_ref().map(|(h, v)| (Some(*h), v)),
                     recompiled: bundle_before.zip(again.as_ref()).map(Basis::of),
+                    created: CreatedSources {
+                        locks: &created_locks,
+                        recompiled: &recompiled_created,
+                    },
                     consumers: &[],
                     diagnostics: vec![],
                 })
@@ -2009,8 +2115,10 @@ impl Live {
         let prepared = Prepared::new(&request, compiled).map_err(SystemRefusal::compile)?;
         let hash = PlanHash(prepared.hash);
         let event = host_event()?;
+        let created = parse_locks(self.core.created_locks(lineage)?);
+        let created_locks = lock_snapshots(&created);
         let result = prepared
-            .save(request, None, current, |compiled| {
+            .save(request, None, current, &created_locks, |compiled| {
                 let request = SaveRequest {
                     client_event_id: &event,
                     condition: current.map_or(SaveCondition::Absent, |v| {
@@ -2025,7 +2133,7 @@ impl Live {
             })
             .map_err(SystemRefusal::compile)?;
         match result {
-            Ok(core::SaveResult::Saved(..)) => Ok(()),
+            Ok(core::SaveResult::Saved { .. }) => Ok(()),
             Err(AdminError::Save(reason)) => Err(SystemRefusal::save(reason).into()),
             Err(AdminError::Refused(class)) => Err(SystemRefusal::class(class).into()),
             Err(AdminError::Store(binding::Error::WalBudgetExceeded)) => {
@@ -2070,7 +2178,9 @@ impl Live {
         // The lock can be formatted otherwise than this server writes it.
         let files = installed.files;
         let event = host_event()?;
-        let result = prepared.save(request, files, Some(running), |compiled| {
+        let created = parse_locks(self.core.created_locks(running.lineage)?);
+        let created_locks = lock_snapshots(&created);
+        let result = prepared.save(request, files, Some(running), &created_locks, |compiled| {
             self.core
                 .install_recompiled(running, &event, now() as i64, compiled)
         });
@@ -2129,6 +2239,10 @@ fn report(errors: &[Diagnostic]) -> String {
 /// the revision has neither.
 fn diagnosis(reason: SaveRefusal) -> Option<(&'static str, String)> {
     let (rule, message) = match reason {
+        SaveRefusal::Created { reason, .. } => (
+            created_rule(reason),
+            "A pattern that the source creates has instances that cannot take this version",
+        ),
         SaveRefusal::Condition { .. } => return None,
         SaveRefusal::Upgrade(error) => return Some(("upgrade", format!("{error:?}"))),
         SaveRefusal::MigrationRequired => (

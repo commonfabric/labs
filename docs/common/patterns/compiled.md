@@ -389,29 +389,54 @@ as the two branches of an `if`. If it creates them through a `PatternRef`, give
 the constant in each place its own name. An event that reaches more than one of
 these places is refused with `unsupported`, and none of its changes are saved.
 
-The first instance of a pattern gives the space the tables for all its later
-instances. If you then add, change or remove a field in the created pattern, an
-event that creates an instance is refused with `unsupported`. The instances that
-exist keep their version of the pattern and go on working. A row that one of
-them adds has the default of each field that its version lacks. What a person
-enters there for a field that you removed is not kept. The page says so to that
-person above the instance's view, if they may read the value and its row. It
-names the field if they may also fetch the pattern's source. Two things can
-fail in them. They cannot add a row if a field that their version lacks has no default.
-A value that they show from a field that you removed is not available if that
-field had no default. Creation is also refused when its view starts to need
-another index, for example for the first five rows of a list in another order.
-The server's log names the pattern or the list whose fields or indexes changed.
-Creation works again when you save the earlier version. A new list is no
-problem, because it gets a table of its own. When several patterns in the source
-share a list, saving the installed pattern adds every ordered index that
-any of those patterns needs on the list.
+When you save a new version of a pattern, the instances that it has created take
+the new version of their own pattern in the same step. A new field gets its
+default in all of them. The save is refused when existing instances cannot take
+the new version, for example because a field has another type, because a new field
+has no default, or because a policy admits more readers. The message names the
+created pattern, what is wrong and what you can do. No migration reaches a
+created pattern. You have these ways:
 
-If you remove the created pattern from the source, its instances stay too. The
-pages that refer to them still show them. If the server cannot load the version
-of an instance that a page draws, only the place of that instance is unavailable,
-and the rest of the page stays. If the page reads an exported value of such an
-instance, ask `isUnavailable` first.
+- To store a field with another type, keep the old field and add one with
+  another name.
+- Give a new field or a new input a default.
+- Undo the change.
+- Give the pattern another name. When the compiler then asks whether the new
+  pattern continues the old one, retire the old names. The existing instances
+  keep their last version and their data, and the new pattern begins without
+  instances. The same happens to the instances of a pattern that you remove from
+  the source.
+
+When several patterns in the source share a list, saving the installed pattern
+adds every ordered index that any of those patterns needs on the list.
+
+Several patterns can have lists whose rows are of one `interface`. If you retire
+the names of one of these patterns, existing instances of the others can keep
+their last version too, with their rows. The answer to the save then says so.
+
+An instance that keeps an earlier version goes on working, and the pages that
+refer to it still show it. If the server cannot load that version, only the place
+of the instance is unavailable, and the rest of the page stays. If the page reads
+an exported value of such an instance, ask `isUnavailable` first.
+
+If you passed such an instance a list and later add a field there, a row that
+the instance adds has the default of that field. It cannot add a row if the
+field has no default, or one whose readers depend on the person. A save that
+takes away or changes a field which the instance needs in that list is refused.
+
+If an earlier version writes to a field that the table no longer has, the
+page tells the person that the value was not kept, if they may read the value
+and its row. It names the field if they may also fetch the pattern's source.
+
+A created pattern without instances can change in any way.
+
+A space that follows the releases of a pattern does not yet move created
+instances when it installs a release. They keep their version until someone saves
+the pattern in that space. If a release added a field to the created pattern or
+changed the type of one, an event that creates an instance is refused there with
+`unsupported`.
+[What the owner can do](../../development/cf.md#when-a-release-changes-a-created-pattern)
+depends on the change.
 
 ```tsx
 // Shown as a compiled pattern.
@@ -504,11 +529,11 @@ some of them. If it names anybody else, it does not open, and the log of the
 server says so.
 
 You can add a field to that `interface` later if the field is optional or has a
-default, unless the `interface` refers to itself. An instance that exists does
-not see the new field. For each other field, the version of the pattern that the
-instance runs decides. While the instance shares the list, a save is refused if
-it removes a field that this version has or changes the field's type or scope,
-and also if the scope of the list changes.
+default, unless the `interface` refers to itself. An instance that the save moves
+to the new version sees the field. An instance that stays on an earlier version
+does not. While such an instance shares the list, a save is refused if it removes
+a field that the earlier version has or changes the field's type or scope, and
+also if the scope of the list changes.
 
 A view can also pass a collection to a child, as in
 `<Reviews reviews={s.reviews} />`. Both then declare a list of the same
@@ -2860,10 +2885,73 @@ confirmed result separate.
 ## Move a row by dragging it
 
 A `cf-drag-source` identifies the row with `$cell` and names the kind of drag
-with `type`. A `cf-drop-zone` accepts that kind with `accept` and calls its
-`oncf-drop` handler. The event does not say which row was dropped, so the
-compiler refuses a handler that asks for it. Until it does, move a row with a
-button in that row, which passes the row to its handler.
+with `type`. A `cf-drop-zone` accepts that kind with `accept`. Its `oncf-drop`
+sends the row that the person dropped as `e.sourceCell`, and the place inside
+the zone as `e.fractionX` and `e.fractionY`, as a press does:
+
+```tsx
+// Shown as a compiled pattern.
+import {
+  type Default,
+  handler,
+  pattern,
+  type PatternState,
+  UI,
+} from "@commonfabric/pattern-language";
+
+interface Card {
+  title: string;
+  x: Default<number, 0>;
+}
+
+interface State {
+  cards: Default<Card[], []>;
+}
+
+const place = handler<{ card: Card; x?: number }, State>(({ card, x }) => {
+  card.x = x ?? 0.5;
+});
+
+export default pattern((s: PatternState<State>) => {
+  const put = place(s);
+  return {
+    [UI]: (
+      <main>
+        {s.cards.map((card) => (
+          <section>
+            <cf-drag-source $cell={card} type="card">{card.title}</cf-drag-source>
+            <button type="button" onClick={() => put({ card, x: 0 })}>
+              Move {card.title} to the start
+            </button>
+          </section>
+        ))}
+        <cf-drop-zone
+          accept="card"
+          oncf-drop={(e) => put({ card: e.sourceCell, x: e.fractionX })}
+        >
+          <p>Drop a card here</p>
+        </cf-drop-zone>
+      </main>
+    ),
+  };
+});
+```
+
+- The handler's field says which rows it takes. A handler that is bound without
+  an arrow takes the row in a field named `sourceCell`, or in
+  `detail.sourceCell`.
+- The person can drop a row that this page shows, in any part of it. A drop of
+  any other row, or of a row of another type, is refused.
+- The row keeps its label. A drop of a private row does not release it.
+- Check permission to move that row to the destination inside the handler, even
+  when the source is disabled in the view.
+- On a touch screen the person holds the row for a moment and then drags it. A
+  finger that moves at once scrolls the page.
+- Offer a second way, such as the button above, to people who do not use a
+  pointer.
+
+The [board example](../../../base/pattern-language/survey/mixed-board/main.tsx)
+uses `board-card` for both `type` and `accept`.
 
 ## Describe a view to a screen reader
 
@@ -3086,8 +3174,9 @@ cf read "$app/count"
 
 Keep `root.lock` with the entry. The save also writes `root.lock.revisions`,
 which lets the next save from this directory refuse to overwrite someone
-else's. Leave that file out of version control. An upgrade changes every instance of that
-lineage in the space, except the instances that a handler created. Preview it with `cf check "$space" main.tsx --lock root.lock --update-lock`.
+else's. Leave that file out of version control. An upgrade moves the installed
+instances together. The save names any created patterns whose instances keep
+an earlier version. Preview it with `cf check "$space" main.tsx --lock root.lock --update-lock`.
 Use the sections and names in the diagnostic. Pass `--rename SECTION:OLD=NEW`
 to preserve an ID or `--retire SECTION:NAME` to reserve it permanently.
 Repeat the same flags with `cf save` after reviewing the changes. Only a

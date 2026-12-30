@@ -38,8 +38,8 @@ use commonfabric_core_server::{
     exec_core::Bootstrap,
     http::PlanAssets,
     protocol::{
-        ClientMessage, FirstMessage, FrameMessage, Outcome, ReasonClass, ReceivedReason, Refusal,
-        ServerMessage, SubscribeMessage, Unsupported, ViewWindow,
+        ClientMessage, FirstMessage, FrameMessage, Outcome, ReasonClass, Refusal, ServerMessage,
+        SubscribeMessage, Unsupported, ViewWindow,
     },
 };
 use commonfabric_core_store::{
@@ -1718,10 +1718,8 @@ async fn a_click_that_creates_an_instance_runs_once_across_an_upgrade() {
     );
 }
 
-/// Creates an instance, saves the edited source, and creates another one. If
-/// that is refused, it saves the first source again and creates the instance.
-/// Returns the outcome of the creation after the edit.
-async fn create_after_an_edit(source: &str, edited: &str) -> Outcome {
+/// Creates an instance, saves the edited source, and creates another one.
+async fn create_after_an_edit(source: &str, edited: &str) {
     assert_ne!(edited, source);
     let (dir, hash, lock) = seed_pattern(source);
     let (addr, stop, task) = installed::serve(dir.path()).await;
@@ -1733,20 +1731,14 @@ async fn create_after_an_edit(source: &str, edited: &str) -> Outcome {
     assert!(matches!(made, Outcome::Committed { .. }), "{made:?}");
     drop(page);
     let saved = socket::save_pattern(addr, installed::id(7), &lock, revision, edited);
-    let (revision, edited_lock) = saved.await;
+    saved.await;
     let hash = current_plan(addr).await;
     let (mut page, _) = socket::connect_view(addr, 7, hash, 1, false, view).await;
     let (mut other, _) = socket::connect_view(addr, 7, hash, 2, false, view).await;
     let make = click(&page, hash, &lock, "make", 2);
     let second = settle(&mut page, &make).await;
-    let repeated = settle(&mut page, &make).await;
-    if let Outcome::Refused { reason } = &second {
-        // The stored refusal has a class that earlier releases read.
-        let recorded = ReceivedReason::plain(reason.class().recorded());
-        assert_eq!(repeated, Outcome::Refused { reason: recorded });
-    } else {
-        assert_eq!(repeated, second);
-    }
+    assert!(matches!(second, Outcome::Committed { .. }), "{second:?}");
+    assert_eq!(settle(&mut page, &make).await, second);
     // Neither page loses its connection, and other buttons work.
     for (tab, id) in [(&mut other, 3), (&mut page, 4)] {
         let add = click(tab, hash, &lock, "add", id);
@@ -1754,21 +1746,10 @@ async fn create_after_an_edit(source: &str, edited: &str) -> Outcome {
         assert!(matches!(added, Outcome::Committed { .. }), "{added:?}");
     }
     drop((page, other));
-    if !matches!(second, Outcome::Committed { .. }) {
-        let restored = socket::save_pattern(addr, installed::id(7), &edited_lock, revision, source);
-        restored.await;
-        let hash = current_plan(addr).await;
-        let (mut page, _) = socket::connect_view(addr, 7, hash, 1, false, view).await;
-        let make = click(&page, hash, &lock, "make", 5);
-        let made = settle(&mut page, &make).await;
-        assert!(matches!(made, Outcome::Committed { .. }), "{made:?}");
-        drop(page);
-    }
     stop.send(()).unwrap();
     task.await.unwrap().unwrap();
     assert_eq!(stored(dir.path(), &lock, "count"), [number(2)]);
     assert_eq!(stored(dir.path(), &lock, "piece").len(), 2);
-    second
 }
 
 /// `Note` with a list, and a button that gives the list its first row.
@@ -1780,39 +1761,30 @@ fn noted_line() -> String {
     )
 }
 
-#[track_caller]
-fn expect_other_tables(outcome: &Outcome) {
-    assert!(
-        matches!(outcome, Outcome::Refused { reason, .. } if reason.class() == ReasonClass::Unsupported(Unsupported::Tables)),
-        "{outcome:?}"
-    );
-}
-
-/// The space keeps the tables that the first instance brought.
 #[tokio::test]
-async fn an_instance_whose_pattern_got_a_field_is_refused() {
+async fn an_instance_is_created_after_its_pattern_got_a_field() {
     let field = NOTES.replace(
         r#"type NoteInput = { title: Default<string, "Note"> };"#,
         r#"type NoteInput = { title: Default<string, "Note">; color: Default<string, "red"> };"#,
     );
-    expect_other_tables(&create_after_an_edit(NOTES, &field).await);
+    create_after_an_edit(NOTES, &field).await;
 }
 
 #[tokio::test]
-async fn an_instance_with_rows_whose_list_got_a_field_is_refused() {
+async fn an_instance_is_created_after_its_list_got_a_field() {
     let lines = noted_line();
     let column = lines.replace("by?: string };", "by?: string; tone?: string };");
-    expect_other_tables(&create_after_an_edit(&lines, &column).await);
+    create_after_an_edit(&lines, &column).await;
 }
 
 #[tokio::test]
-async fn an_instance_whose_list_got_another_index_is_refused() {
+async fn an_instance_is_created_after_its_list_got_another_index() {
     let ranked = noted_line().replace("text: string;", "text: string; rank: Default<number, 0>;");
     let sorted = ranked.replace(
         "s.lines.map(",
         "s.lines.toSorted((a, b) => b.rank - a.rank).slice(0, 5).map(",
     );
-    expect_other_tables(&create_after_an_edit(&ranked, &sorted).await);
+    create_after_an_edit(&ranked, &sorted).await;
 }
 
 /// The creator's plan declares the index too, so the save builds it.
@@ -1841,8 +1813,7 @@ type NoteInput = { title: Default<string, "Note">; marks: Mark[] };"#,
         "{s.title}{s.marks.map(",
         "{s.title}{s.marks.toSorted((a, b) => b.rank - a.rank).slice(0, 5).map(",
     );
-    let second = create_after_an_edit(&shares, &sorted).await;
-    assert!(matches!(second, Outcome::Committed { .. }), "{second:?}");
+    create_after_an_edit(&shares, &sorted).await;
 }
 
 #[tokio::test]
@@ -1856,8 +1827,7 @@ async fn an_instance_can_bring_another_table() {
             "<p>{s.title}</p>\n",
             "<p>{s.title}{s.tags.map(tag => <i>{tag.tag}</i>)}</p>\n",
         );
-    let second = create_after_an_edit(NOTES, &edited).await;
-    assert!(matches!(second, Outcome::Committed { .. }), "{second:?}");
+    create_after_an_edit(NOTES, &edited).await;
 }
 
 /// One member's button creates an instance, and both members keep working.
