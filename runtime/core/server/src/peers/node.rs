@@ -222,6 +222,7 @@ pub struct Access<'a> {
     pub policy: &'a LeasePolicy,
     pub required: &'a BTreeMap<FieldId, Vec<IntegrityPattern>>,
     pub facts: &'a [Atom],
+    pub limit: Option<&'a commonfabric_core_kernel::ReadLimit>,
     pub now_ms: u64,
 }
 
@@ -275,6 +276,7 @@ impl Publication<'_> {
             grant: self.q.stage.viewer_clearance,
             now: self.access.now_ms / 1000,
             facts: self.access.facts,
+            limit: self.access.limit,
             required: self.access.required,
         }
     }

@@ -666,6 +666,7 @@ impl Transaction<'_, '_> {
                 self.labels,
                 actor,
                 self.request.admitted_at_ms(),
+                None,
             )?;
             if let std::collections::btree_map::Entry::Vacant(slot) =
                 participants.entry(destination)
@@ -926,6 +927,7 @@ export default pattern((s:PatternState<Note>)=>({body:s.body,[UI]:<cf-code-edito
                             &labels,
                             actor,
                             0,
+                            None,
                         )
                         .unwrap();
                     let before = commonfabric_core_store::binding::thread_io();
@@ -1047,6 +1049,7 @@ export default pattern((s:PatternState<Note>)=>({body:s.body,[UI]:<cf-code-edito
                 &labels,
                 actor,
                 0,
+                None,
             )
             .unwrap();
         let mut reopened = world::load(&store).unwrap();

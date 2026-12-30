@@ -2891,8 +2891,8 @@ async fn a_page_shows_the_texts_of_the_main_page_only_to_their_readers() {
             "2 None: shared withheld withheld withheld",
             "2 Some(true): shared withheld withheld withheld",
             "2 Some(false): shared secret secret secret",
-            "3 Some(true): absent absent absent absent",
-            "3 Some(false): absent absent absent absent",
+            "3 Some(true): shared withheld withheld withheld",
+            "3 Some(false): shared secret secret secret",
             "1 None: shared secret secret secret",
         ];
         assert_eq!(seen, expected);
@@ -2962,8 +2962,8 @@ export const Page = pattern((s:PatternState<State>):{
 "#;
 
 /// The sessions of a program: the first person, another member, the first person with a
-/// limit to what the member reads, and an agent of the first person without and with
-/// that limit. Each says whether it may read a private text of the first person.
+/// limit to what that member may read, and an agent of the first person without and with
+/// that limit. Each says whether it may read a private text.
 async fn programs(server: &Server) -> Vec<(&'static str, bool, Socket)> {
     let (link, _) = super::observations::agent_credentials();
     let chain = vec![link.encode().unwrap()];
@@ -7977,7 +7977,24 @@ pub(super) async fn upgrade(
     n: u8,
     revision: u64,
 ) -> SaveResult {
-    let options = options(n, Condition::ExpectedRevision(revision));
+    upgrade_on(owner, target, source, lock, n, revision, None).await
+}
+
+/// Saves a source again on a branch or in the space.
+pub(super) async fn upgrade_on(
+    owner: &mut Socket,
+    target: Space,
+    source: &str,
+    lock: &PlanLock,
+    n: u8,
+    revision: u64,
+    branch: Option<u64>,
+) -> SaveResult {
+    let condition = Condition::ExpectedRevision(revision);
+    let options = Options {
+        branch,
+        ..options(n, condition)
+    };
     save_next(owner, target, source, lock, options).await.0
 }
 
@@ -12907,19 +12924,21 @@ async fn a_text_for_one_person_reaches_the_sessions_of_that_person() {
         vec![grant.unwrap().encode().unwrap()]
     };
     let first = || vec![key(1).did().clone()];
+    let second = || vec![key(2).did().clone()];
     let mut seen = vec![];
     for (name, app, lock) in &pages {
         // The owner, the owner's agent, a reader of both spaces, and a session of
-        // that reader which reads the first space for the owner. A limit names
-        // nobody or the owner. An agent and a session with a limit are programs,
+        // that reader which reads the first space for the owner. A limit names the
+        // reader or the owner, and the limit of a grant nobody. An agent and a
+        // session with a limit are programs,
         // because the server opens no page for them in a browser (change 8.2 of
         // docs/plans/runtime-layers).
         let sessions = [
             (1, vec![], None, None),
-            (1, vec![], limit(vec![]), None),
+            (1, vec![], limit(second()), None),
             (1, vec![], limit(first()), None),
             (2, agent(), None, None),
-            (2, agent(), limit(vec![]), None),
+            (2, agent(), limit(second()), None),
             (2, agent(), limit(first()), None),
             (2, vec![], None, None),
             (2, vec![], None, Some(false)),
@@ -12965,16 +12984,82 @@ async fn a_text_for_one_person_reaches_the_sessions_of_that_person() {
             [0..3, 3..6, 6..7, 7..9].map(|who| shown[who].join(" "));
         seen.push(format!("{name}: {owner} | {agent} | {reader} | {profile}"));
     }
-    // A session acting for the owner gets the lookup within its limit. A limit
-    // naming nobody excludes the space (IDENT-17). The instance of the main page
-    // has a private input, so the second person has no root to look up.
+    // The sessions in the order above. The main page has the private text as an input,
+    // so nobody without access to the text opens it. A page that looks the text up
+    // shows the rest.
     let expected = [
         "main page: secret refused secret | secret refused secret | refused | secret refused",
-        "lookup: secret refused secret | secret refused secret | none | none none",
-        "near: secret refused secret | secret refused secret | withheld | secret withheld",
-        "far: secret refused secret | secret refused secret | withheld | withheld withheld",
+        "lookup: secret nothing secret | secret nothing secret | none | secret none",
+        "near: secret withheld secret | secret withheld secret | withheld | secret withheld",
+        "far: secret withheld secret | secret withheld secret | withheld | withheld withheld",
     ];
     assert_eq!(seen, expected);
+    server.stop().await;
+}
+
+/// A page with a public list, and with one whose rows can have a private text or tell
+/// something private by their place there.
+const SOME_PRIVATE_ROWS: &str = r#"
+import {handler,pattern,type Confidential,type Default,type MaxConfidentiality,type PatternState} from "@commonfabric/pattern-language";
+type Owner = readonly [{type:"https://commonfabric.org/cfc/atom/User";subject:"OWNER"}];
+type State = {
+    secret:Confidential<Default<string,"">,Owner>;
+    news:Default<{text:string}[],[]>;
+    notes:MaxConfidentiality<Default<{text:string}[],[]>,Owner>;
+};
+const keep = handler<{text:string},State>(({text},s)=>{s.secret=text;});
+const add = handler<{text:string},State>(({text},s)=>{s.news.push({text});s.notes.push({text});});
+const tell = handler<{text:string},State>((_,s)=>{s.notes.push({text:s.secret});});
+const hide = handler<{text:string},State>(({text},s)=>{if (s.secret!=="") {s.notes.push({text});}});
+export const Page = pattern((s:PatternState<State>)=>({
+    keep:keep(s), add:add(s), tell:tell(s), hide:hide(s),
+    news:s.news.map(note=>note.text), notes:s.notes.map(note=>note.text)
+}));
+"#;
+
+/// A session with a limit gets the rows of a list as somebody gets them who may read no
+/// more. Without a limit, an agent gets them as its person does.
+#[tokio::test]
+async fn a_limited_session_reads_the_rows_that_its_limit_admits() {
+    use commonfabric_core_protocol::argument::Argument;
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let mut owner = server.connect(1).await;
+    let space = space_for_root(&mut owner).await;
+    let grant = SpaceVerb::Grant(person(2), Role::Reader);
+    commit(&mut owner, space, 10, grant).await;
+    let source = SOME_PRIVATE_ROWS.replace("OWNER", &did(&id(1)));
+    let page = pattern(&mut owner, space, &source, 11).await;
+    let app = instance(&mut owner, space, &page, 20, &[]).await;
+    let steps = [
+        ("keep", "secret"),
+        ("add", "public"),
+        ("tell", ""),
+        ("hide", "hidden"),
+    ];
+    for (n, (verb, text)) in (21..).zip(steps) {
+        let text = vec![("text", Argument::Text(text.into()))];
+        super::part_lookups::call(&mut owner, app, verb, n, text).await;
+    }
+    let mut wrong = vec![];
+    for (name, private, mut program) in programs(&server).await {
+        for (list, all, less) in [
+            ("news", "public", "public"),
+            ("notes", "public secret hidden", "refused"),
+        ] {
+            let view = page.views.active[&format!("entry#Page.{list}")];
+            let read = open_view(&mut program, subscription(app.0, app.1, view)).await;
+            let mut found = vec!["public", "secret", "hidden"];
+            found.retain(|part| carries(&read, part));
+            if matches!(read, ServerMessage::Refusal(_)) {
+                found.push("refused");
+            }
+            if found.join(" ") != if private { all } else { less } {
+                wrong.push(format!("{name}, {list}: {found:?}"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
     server.stop().await;
 }
 
@@ -12991,11 +13076,10 @@ import {myRole,pattern,type PatternState} from "@commonfabric/pattern-language";
 export const Page = pattern((s:PatternState<{title:string}>)=>({title:s.title,role:""+myRole()}));
 "#;
 
-/// A bound on what a session reads limits what the server sends it, and not what its
-/// handler reads, because the result stays in the space (IDENT-17). The handler can call
-/// a verb of another space, and not decide this with the role, which has the label of
-/// the space (LANG-125). A session whose bound the space does not meet is not told how its
-/// event ended.
+/// The handler can copy the local card and can call a verb of another
+/// space. It cannot decide to call based on the role, which has the label
+/// of the space (LANG-125). The sender learns the disposition only when
+/// the session admits every space that it depends on (IDENT-17, CALL-16).
 #[tokio::test]
 async fn a_handler_reads_a_card_beyond_the_bound_of_its_session() {
     let (_dir, server, mut owner, [near, middle, _]) = three_spaces().await;
@@ -13069,8 +13153,10 @@ async fn a_handler_reads_a_card_beyond_the_bound_of_its_session() {
                     let event = unit_event(&mut owner, app, "copy", n + 2).await;
                     n += 3;
                     let reply = invoke_when_free(tab, event).await;
-                    let outcome = format!("{:?}", reply.outcomes);
-                    eprintln!("{name} {read} {editing}: {outcome}");
+                    let hidden = matches!(
+                        &reply.outcomes[0].kind,
+                        Outcome::Receipt(receipt) if receipt.disposition == Disposition::Undisclosed
+                    );
                     // The other space gets the call after the event has ended.
                     let mut shown = open(&server, 1, app, &page).await;
                     for _ in 0..50 {
@@ -13085,7 +13171,7 @@ async fn a_handler_reads_a_card_beyond_the_bound_of_its_session() {
                         .into_iter()
                         .filter(|text| gives(&shown, text))
                         .collect();
-                    if outcome.contains("Undisclosed") {
+                    if hidden {
                         texts.push("hidden");
                     }
                     stored.push(texts.join("+"));
@@ -13101,15 +13187,18 @@ async fn a_handler_reads_a_card_beyond_the_bound_of_its_session() {
         (
             "near",
             "call",
-            "empty+called | empty+called | empty+called+hidden",
+            "empty+called | empty+called+hidden | empty+called+hidden",
         ),
-        ("near", "choice", "empty | empty | empty+hidden"),
+        // The middle session admits the page alone. A call, even a
+        // refused one, depends on the other space. With the card there,
+        // the choice sees no role and makes no call.
+        ("near", "choice", "empty | empty+hidden | empty+hidden"),
         ("other space", "title", "empty | empty | empty+hidden"),
         ("other space", "role", "empty | empty | empty+hidden"),
         (
             "other space",
             "call",
-            "empty+called | empty+called | empty+called+hidden",
+            "empty+called | empty+called+hidden | empty+called+hidden",
         ),
         ("other space", "choice", "empty | empty | empty+hidden"),
     ];
