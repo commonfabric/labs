@@ -1922,6 +1922,8 @@ fn a_request_is_ready_from_its_binding_until_its_answer_is_settled() {
         ..
     } = effect();
     let ready = [(key, sink.try_into().unwrap())];
+    let pinned = binding::ParkedRead::open(queue.store().path()).unwrap();
+    assert!(queue.fenced().unwrap().is_empty());
     assert_eq!(queue.ready_sinks().unwrap(), ready);
     let answer = Egress {
         response: OutboxResponse::Ok(vec![22]),
@@ -1941,6 +1943,10 @@ fn a_request_is_ready_from_its_binding_until_its_answer_is_settled() {
     queue.settle(&request, answer.response).unwrap();
     assert!(queue.ready().unwrap().is_empty());
 
+    let original = Outbox::at(&pinned.snapshot(), key).unwrap().unwrap();
+    assert_eq!((original.request_id, original.sink_id), ready[0]);
+    assert_eq!(original.attempt, 0);
+    assert_eq!(request.attempt, 1);
     let ingress = queue.response(key).unwrap().unwrap().ingress;
     let stored = queue.response_for_ingress(ingress).unwrap().unwrap();
     assert_eq!(stored.request_id, key);

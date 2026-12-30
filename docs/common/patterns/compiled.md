@@ -2316,9 +2316,12 @@ An `agent` call works for the person whose change made it due, with that
 person's access. A reader's change starts no request. The call gets the error
 `budget`, and the reader's own change stays saved. If the person may only send
 events, the call waits for the next change by a writer and runs for that
-writer. A deployment without an agent queue returns `unsupported` for a run.
-With a queue, the run stays pending until a harness with the requester's chain
-takes it. In `cf test`, a mock answers it.
+writer.
+
+On a server, the space puts an `agent` request in its outbox. The person's
+harness claims it there and sends progress and an answer. If no harness
+answers within a day, the pattern gets an `error` that explains why the
+request ended. In `cf test`, a mock answers it.
 
 Write `once<PerUser<Result>>(send, event)` for a call that each person makes
 for themselves. The call runs as that person when their own change commits

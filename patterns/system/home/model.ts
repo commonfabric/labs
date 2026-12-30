@@ -104,6 +104,7 @@ export interface Persona {
   label: string;
 }
 
+/** A private notice that an installed Home can still hold for an active run. */
 interface AgentNotice {
   requestId: string;
   space: string;
@@ -195,10 +196,7 @@ interface SpaceAct {
   complete: boolean;
 }
 
-/**
- * Follows one request. The notice lasts while the request is active, and the
- * run stays listed with its queue until the requester removes the request.
- */
+/** A worker records a run without copying its prompt or result into Home. */
 const announceAgent = handler<
   RequiresOwner<
     { requestId: string; space: string; queue: string; status: string }
@@ -206,10 +204,19 @@ const announceAgent = handler<
   Pick<HomeInput, "owner" | "agentNotices" | "runs">
 >(({ requestId, space, queue, status }, state, { issuer }) => {
   requireOwner(state.owner, issuer);
-  const run = state.runs.find((r) => r.title === requestId);
+  // Only an installed notice follows a run that changes queues. Replacing
+  // it keeps the notice creation site in the lock for a server rollback.
   const notice = state.agentNotices.find((r) => r.requestId === requestId);
+  if (notice !== undefined) {
+    const ended = status === "removed" || status === "completed" ||
+      status === "canceled";
+    if (ended || notice.space !== space || notice.queue !== queue) {
+      state.agentNotices.remove(notice);
+      if (!ended) state.agentNotices.push({ requestId, space, queue });
+    }
+  }
+  const run = state.runs.find((r) => r.title === requestId);
   if (status === "removed") {
-    if (notice !== undefined) state.agentNotices.remove(notice);
     if (run !== undefined) state.runs.remove(run);
     return;
   }
@@ -217,11 +224,6 @@ const announceAgent = handler<
     run !== undefined &&
     (run.status === "Completed" || run.status === "Canceled")
   ) return;
-  if (status === "completed" || status === "canceled") {
-    if (notice !== undefined) state.agentNotices.remove(notice);
-  } else if (notice === undefined) {
-    state.agentNotices.push({ requestId, space, queue });
-  }
   const label = status === "completed"
     ? "Completed"
     : status === "canceled"
