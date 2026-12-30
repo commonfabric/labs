@@ -11,8 +11,8 @@ use commonfabric_core_store::{
 };
 use commonfabric_core_verify::upgrade::{LockScope, LockSnapshot};
 use space::{
-    CompiledSave, Genesis, Review, ReviewEvidence, ReviewSurface, SaveCondition, SaveRequest,
-    SaveResult, SpaceInstance, SpaceVerb, Subject,
+    CompiledSave, Genesis, Review, ReviewSurface, SaveCondition, SaveRequest, SaveResult,
+    SignedReview, SpaceInstance, SpaceVerb, Subject,
 };
 
 #[path = "memory.rs"]
@@ -87,7 +87,7 @@ impl Actor {
                 self.session,
                 &nonce,
                 verb,
-                Some(&ReviewEvidence {
+                Some(&SignedReview {
                     review,
                     key,
                     signature,
@@ -403,6 +403,7 @@ pub(super) fn open<'a>(
             id: *instance_id.as_bytes(),
             creator: founder.key.did().as_str().into(),
             sessions: Map::new(),
+            columns: Map::new(),
             rooms: Map::new(),
         });
     }

@@ -235,9 +235,6 @@ pub fn configuration(setup: &Setup<'_>, place: &Place) -> Value {
                 "adapter": adapter,
                 "format": setup.format,
                 "address": setup.gateway,
-                // A session's ceiling is within the label of its model
-                // service (AGENT-26).
-                "service": setup.profile.ceiling,
                 "models": {},
                 "attribution": adapter == "openai-compatible",
                 "bounds": { "retry_delay_ms": 1 },
@@ -261,7 +258,7 @@ pub fn configuration(setup: &Setup<'_>, place: &Place) -> Value {
             .native_tools
             .iter()
             .map(|name| {
-                let tool = json!({ "tool": { "type": name }, "destination": nothing });
+                let tool = json!({ "tool": { "type": name }, "recipient": "everyone" });
                 (name.clone(), tool)
             })
             .collect();
@@ -272,7 +269,6 @@ pub fn configuration(setup: &Setup<'_>, place: &Place) -> Value {
     json!({
         "gateways": gateways,
         "surfaces": { SURFACE: [SUBJECT] },
-        "destinations": { "open_internet": nothing, "tool_endpoint": nothing },
         "connections": {
             "standard_io": { "inline_profiles": true, "default_label": nothing,
                              "export_roots": [&place.exports] },

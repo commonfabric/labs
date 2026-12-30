@@ -4,7 +4,7 @@ import { browserCoreCodec } from "../../../core/abi/browser-codec.ts";
 import { RowClientHost, type RowTransportListener } from "../host/mod.ts";
 import { querySocketOutcome } from "../host/transport.ts";
 import { PendingEventsStore } from "../host/pending-events.ts";
-import { decodeControl } from "../protocol/mod.ts";
+import { decodeControl, viewRefusalMessage } from "../protocol/mod.ts";
 import type { RenderEvent } from "../render/mod.ts";
 import { openWorkerCore } from "../worker/mod.ts";
 import { adoptFirst, firstTransport } from "./mod.ts";
@@ -172,6 +172,7 @@ function replay() {
 let listener: RowTransportListener;
 let socket: WebSocket | undefined;
 let ready = false;
+let mountReuse = config.mountReuse === true;
 const queue: Uint8Array<ArrayBuffer>[] = [];
 const counts = { deliver: 0, tick: 0, submit: 0, unsubscribe: 0 };
 const mounted = new MutationObserver(() => {
@@ -193,6 +194,9 @@ export const host = createHost({
   root,
   document: first.document,
   sessionId: config.session,
+  get mountReuse() {
+    return mountReuse;
+  },
   // A relay reset replaces the signing session while the browser socket stays open.
   recoverSaves: () => socket?.readyState === WebSocket.OPEN,
   codec: {
@@ -282,8 +286,8 @@ export const host = createHost({
   onLoadingChange(id, loading) {
     if (id === subscription) loaded = !loading;
   },
-  onSubscriptionRefused() {
-    baseline?.reject(new Error("View unavailable at this position"));
+  onSubscriptionRefused(_, _request, bound, code) {
+    baseline?.reject(new Error(viewRefusalMessage(bound, code)));
   },
   onTick(changes) {
     if (counts.tick !== 1) {
@@ -338,7 +342,12 @@ export const host = createHost({
     };
     live.onmessage = async (event) => {
       if (typeof event.data === "string") {
-        if (JSON.parse(event.data).reset) {
+        const control = JSON.parse(event.data);
+        // Both a reset and a history switch can replace the signed session.
+        if (typeof control.mountReuse === "boolean") {
+          mountReuse = control.mountReuse;
+        }
+        if (control.reset) {
           listener.connected(false);
           listener.connected(true);
         } else toolbar?.receive(event.data);

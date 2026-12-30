@@ -3,6 +3,7 @@ import { expect } from "@std/expect";
 import { describe, it } from "@commonfabric/test-support/test";
 
 import { PendingEventsStore } from "../src/host/pending-events.ts";
+import { EngineSession } from "../src/driver/engine.ts";
 import {
   DeviceKey,
   parseDid,
@@ -220,6 +221,9 @@ describe("D52 session-bound interactions", () => {
         read: () => records,
         write: (_key, queue) => {
           records = queue;
+        },
+        update: (_key, change) => {
+          records = change(records);
         },
       });
     const store = open();
@@ -580,6 +584,58 @@ describe("D52 session-bound interactions", () => {
     }
   });
 
+  for (const answer of ["refusal", "settled"] as const) {
+    it(
+      "neither repeats nor drops an event after an unknown " + answer +
+        " (T-CONN-19)",
+      async () => {
+        const {
+          errors,
+          host,
+          listener,
+          queried,
+          event,
+          sent,
+          subscribe,
+          click,
+        } = recoveryHost(false);
+        try {
+          subscribe();
+          host.submit(click, bytes(16));
+          listener!.connected(false);
+          listener!.connected(true);
+          const { requestId } = decodeOutcomeQuery(await queried.promise);
+          const before = sent.length;
+          listener!.receive(
+            answer === "refusal"
+              ? encodeMessage({
+                kind: "refusal",
+                seq: 1n,
+                subId: 0,
+                requestId,
+                reason: "refused",
+                code: "unknown",
+              })
+              : encodeSettled({
+                kind: "settled",
+                seq: 1n,
+                requestId,
+                state: { kind: "unknown" },
+              }),
+          );
+          expect(errors).toEqual([]);
+          expect(sent).toHaveLength(before);
+          expect(
+            host.accessForTestingOnly.pendingEventSpace(event.clientEventId),
+          )
+            .toBeDefined();
+        } finally {
+          await host.close();
+        }
+      },
+    );
+  }
+
   for (const reason of ["fresh-gesture-required", "unknowable", "not-found"]) {
     for (const throws of [false, true]) {
       const suffix = throws ? " when onError throws" : "";
@@ -827,6 +883,157 @@ describe("D52 session-bound interactions", () => {
     };
   }
 
+  for (
+    const { connection, open, answered, asked } of [
+      {
+        connection: "that is open and answers it",
+        open: true,
+        answered: true,
+        asked: 0,
+      },
+      {
+        connection: "that is open and ends before the answer",
+        open: true,
+        answered: false,
+        asked: 1,
+      },
+      {
+        connection: "that is closed",
+        open: false,
+        answered: false,
+        asked: 1,
+      },
+    ]
+  ) {
+    it(`sends an action once that waited for the key of its space when its view closed, on a connection ${connection}`, async () => {
+      const peer = sharedSocket();
+      const event = decodeClientMessage(peer.event);
+      if (event.kind !== "event") throw new Error("Expected event");
+      const committed: EventOutcome = {
+        kind: "committed",
+        clientEventId: event.clientEventId,
+        generation: 0n,
+        positions: { space: 1n },
+        result: { kind: "value", value: { kind: "unit" } },
+        minted: [],
+      };
+      const store = new PendingEventsStore("server", "actor", "tab");
+      const engine = new EngineSession(peer.socket);
+      const live = new WebSocketRowTransport();
+      live.connect(
+        peer.socket,
+        engine.mount(undefined, (outcome) => {
+          store.settle(outcome);
+        }),
+      );
+      store.track(event, "Press");
+      store.flush((wire) => live.send(wire), 0);
+      const request = decodeResolution(peer.sent[0]);
+      if (request.kind !== "resolve") throw new Error("Expected lookup");
+
+      live.close();
+      if (!open) Object.assign(peer.socket, { readyState: WebSocket.CLOSED });
+      resolved(peer, request.requestId, peer.space, 1n);
+      await new Promise((resolve) => setTimeout(resolve));
+
+      const sent = peer.sent.filter((wire) => wire[5] === 41)
+        .map((wire) => {
+          const event = decodeSigned(wire);
+          return event.kind === "event" && event.clientEventId.toHex();
+        });
+      expect(sent).toEqual(open ? [event.clientEventId] : []);
+      if (answered) {
+        engine.receive({
+          kind: "frame",
+          seq: 2n,
+          plans: bytes(0),
+          identifiers: bytes(0),
+          labels: bytes(0),
+          deltas: [],
+          outcomes: [committed],
+        }, bytes(0));
+      }
+      expect(store.actions).toHaveLength(answered ? 0 : 1);
+
+      // The next session.
+      let queries = 0;
+      const again: Bytes[] = [];
+      const flush = () => {
+        store.flush((wire) => {
+          again.push(wire);
+          return true;
+        }, 0);
+      };
+      store.nextSession();
+      await store.resume(
+        () => {
+          queries++;
+          return Promise.resolve(
+            open
+              ? { kind: "found" as const, outcome: committed }
+              : { kind: "not-recorded" as const, trimmedBeforeMs: 0n },
+          );
+        },
+        () => {},
+        flush,
+        (error) => {
+          throw error;
+        },
+      );
+      flush();
+      expect(queries).toBe(asked);
+      expect(again).toHaveLength(open ? 0 : 1);
+      expect(store.actions).toHaveLength(open ? 0 : 1);
+      peer.transport.close();
+    });
+  }
+
+  it("keeps an action to send again when its space is unavailable after its view closed", async () => {
+    const peer = sharedSocket();
+    const events = [peer.event, peer.event].map((wire, index) => {
+      const event = decodeClientMessage(wire);
+      if (event.kind !== "event") throw new Error("Expected event");
+      return {
+        ...event,
+        clientEventId: index ? bytes(32).fill(9).toHex() : event.clientEventId,
+      };
+    });
+    const store = new PendingEventsStore("server", "actor", "tab");
+    const engine = new EngineSession(peer.socket);
+    const live = new WebSocketRowTransport();
+    live.connect(
+      peer.socket,
+      engine.mount(undefined, (outcome) => {
+        store.settle(outcome);
+      }),
+    );
+    for (const event of events) store.track(event, "Press");
+    store.flush((wire) => live.send(wire), 0);
+    expect(store.hasUnsent).toBe(false);
+    const request = decodeResolution(peer.sent[0]);
+    if (request.kind !== "resolve") throw new Error("Expected lookup");
+
+    live.close();
+    peer.deliver(encodeResolution({
+      kind: "resolved",
+      seq: 1n,
+      requestId: request.requestId,
+      result: { kind: "unavailable", retryAfterMs: 5 },
+    }));
+    await new Promise((resolve) => setTimeout(resolve));
+
+    expect(peer.sent.filter((wire) => wire[5] === 41)).toHaveLength(0);
+    expect(store.hasUnsent).toBe(true);
+    const again: string[] = [];
+    store.flush((wire) => {
+      const event = decodeClientMessage(wire);
+      if (event.kind === "event") again.push(event.clientEventId);
+      return true;
+    }, Date.now() + 1_000);
+    expect(again).toEqual(events.map((event) => event.clientEventId));
+    peer.transport.close();
+  });
+
   it("releases a shared signing lookup on cancellation and starts a fresh one", async () => {
     const peer = sharedSocket();
     const event = decodeClientMessage(peer.event);
@@ -868,10 +1075,11 @@ describe("D52 session-bound interactions", () => {
     peer: ReturnType<typeof sharedSocket>,
     requestId: number,
     space = peer.space,
+    seq = 2n,
   ) {
     peer.deliver(encodeResolution({
       kind: "resolved",
-      seq: 2n,
+      seq,
       requestId,
       spaceKey: peer.publicKey,
       result: {
@@ -1260,53 +1468,60 @@ describe("D52 session-bound interactions", () => {
     expect(sent).toHaveLength(1);
   });
 
-  it("keeps the caller's SPACE-25 recovery ID even when the reply is lost", async () => {
-    const { opening, sent, key, deliver, socket } = welcomeDriver([
-      "base",
-      "d52",
-      "d52-compact",
-    ]);
-    const driver = await opening;
-    const resolving = driver.resolve("cf://localhost/" + key.did + "/~space");
-    const instance = bytes(32, 3).toHex();
-    const plan = bytes(32, 5).toHex();
-    deliver(encodeResolution({
-      kind: "resolved",
-      seq: 1n,
-      requestId: 1,
-      result: {
-        kind: "found",
-        entity: instance,
-        space: parseDid(key.did)!.toHex(),
-        canonical: "cf://localhost/" + key.did + "/~space",
-        target: { kind: "instance", lineage: bytes().toHex(), plan },
-      },
-    }));
-    expect((await resolving).kind).toBe("found");
-    expect(await driver.spaceInstance()).toBe(instance);
-    const recovering = driver.recover(10n, () => true);
-    await Promise.resolve();
-    expect(sent.map((b) => b[5])).toEqual([14, 20, 41]);
-    const recovery = decodeSigned(sent[2]);
-    if (recovery.kind !== "event") throw new Error("Expected recovery event");
-    expect(recovery.planHash.toHex()).toBe(plan);
-    expect(recovery.target.instance.toHex()).toBe(instance);
-    const id = bytes(32, 15).toHex();
-    const call = driver.reviewSpace(
-      { instance: bytes().toHex(), planHash: bytes().toHex(), handler: 1 },
-      bytes(8),
-      () => Promise.resolve(true),
-      id,
-    );
-    await Promise.resolve();
-    expect(sent).toHaveLength(4);
-    socket.onclose!(new CloseEvent("close"));
-    await expect(recovering).rejects.toThrow();
-    await expect(call).rejects.toThrow();
-    const signed = decodeSigned(sent[3]);
-    if (signed.kind !== "event") throw new Error("Missing review");
-    expect(signed.clientEventId.toHex()).toBe(id);
-  });
+  for (const acts of [false, true]) {
+    it(`signs recovery and grants ${acts ? "with" : "without"} signed-acts and keeps the caller's ID on a lost reply`, async () => {
+      const { opening, sent, key, deliver, socket } = welcomeDriver([
+        "base",
+        "d52",
+        "d52-compact",
+        ...(acts ? ["signed-acts"] : []),
+      ]);
+      const driver = await opening;
+      const resolving = driver.resolve("cf://localhost/" + key.did + "/~space");
+      const instance = bytes(32, 3).toHex();
+      const plan = bytes(32, 5).toHex();
+      deliver(encodeResolution({
+        kind: "resolved",
+        seq: 1n,
+        requestId: 1,
+        result: {
+          kind: "found",
+          entity: instance,
+          space: parseDid(key.did)!.toHex(),
+          canonical: "cf://localhost/" + key.did + "/~space",
+          target: { kind: "instance", lineage: bytes().toHex(), plan },
+        },
+      }));
+      expect((await resolving).kind).toBe("found");
+      expect(await driver.spaceInstance()).toBe(instance);
+      const recovering = driver.recover(10n, () => true);
+      await Promise.resolve();
+      expect(sent.map((b) => b[5])).toEqual([14, 20, 41]);
+      const recovery = decodeSigned(sent[2]);
+      if (recovery.kind !== "event") throw new Error("Expected recovery event");
+      expect(recovery.authority.kind).toBe(
+        acts ? "ordinary" : "spaceConfirmation",
+      );
+      expect(recovery.planHash.toHex()).toBe(plan);
+      expect(recovery.target.instance.toHex()).toBe(instance);
+      const id = bytes(32, 15).toHex();
+      const call = driver.reviewSpace(
+        { instance: bytes().toHex(), planHash: bytes().toHex(), handler: 1 },
+        bytes(8),
+        () => Promise.resolve(true),
+        id,
+      );
+      await Promise.resolve();
+      expect(sent).toHaveLength(4);
+      socket.onclose!(new CloseEvent("close"));
+      await expect(recovering).rejects.toThrow();
+      await expect(call).rejects.toThrow();
+      const signed = decodeSigned(sent[3]);
+      if (signed.kind !== "event") throw new Error("Missing review");
+      expect(signed.clientEventId.toHex()).toBe(id);
+      expect(signed.authority.kind).toBe(acts ? "space" : "spaceConfirmation");
+    });
+  }
 
   it("CONN-26 and CLIENT-112 sign immediately, rotate and retain the predecessor", () => {
     const { key, publicKey, binding, target, space } = fixture();
@@ -1505,7 +1720,12 @@ describe("D52 session-bound interactions", () => {
         requestId: 1,
         spaceId: publicKey,
         target: { instance: space.instance, handler: 1 },
-        authority: { kind: "space", surface: 1 },
+        authority: {
+          kind: "space",
+          surface: 1,
+          untilMs: 86_400_042n,
+          act: { space: parseDid(key.did)!, verb: 1, terms: bytes(12) },
+        },
         createdAtMs: 42n,
         eventSeq: 1n,
         planHash: space.planHash,
@@ -1868,6 +2088,7 @@ describe("D52 session-bound interactions", () => {
       snapshotDigest: snapshotDigest(current),
       disclosesDigest: disclosesDigest(current),
       inputsDigest: bytes(),
+      acts: [],
     };
     const event = sign(
       {
@@ -1921,6 +2142,7 @@ describe("D52 session-bound interactions", () => {
     const store = new PendingEventsStore("d52", "principal", "tab", {
       read: () => undefined,
       write: () => {},
+      update: () => {},
     });
     for (
       const [id, gen, kind] of [

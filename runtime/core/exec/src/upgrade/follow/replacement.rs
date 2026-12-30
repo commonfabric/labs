@@ -93,7 +93,7 @@ impl Publication {
                 follow.origin.owner
             }
             Apply::Owner(owner, members)
-                if crate::space_instance::role(members, owner, false) == Some(Role::Owner) =>
+                if crate::space_instance::role(members, owner) == Some(Role::Owner) =>
             {
                 owner
             }

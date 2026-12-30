@@ -287,6 +287,34 @@ fn the_server_composes_a_page_whose_part_applies_a_provider_with_a_lookup() {
     }
 }
 
+/// A press that scans the list supplying a card's values needs the
+/// server's window. A button that only receives a verb can stay local.
+#[test]
+fn a_card_scanning_its_own_list_keeps_the_mounted_window() {
+    for (source, mounted) in [
+        (
+            include_str!("../../../../shell/test/reused-parts.fixture.tsx"),
+            true,
+        ),
+        (
+            include_str!("../../../../shell/test/child-verb.fixture.tsx"),
+            false,
+        ),
+    ] {
+        let compiled = compile(source);
+        let page = decode_executable(&compiled.plan_bytes).unwrap();
+        let [part] = compiled.links.as_slice() else {
+            panic!("Expected one embedded pattern");
+        };
+        let child = decode_executable(&part.plan_bytes).unwrap();
+        let verified = commonfabric_core_verify::verify_plan(&child).unwrap();
+        assert_eq!(
+            demand::needs_mounted_window(&PlanAssets::default(), &page, &verified),
+            mounted
+        );
+    }
+}
+
 /// A handler can make instances of a pattern that keeps fields. The page shows
 /// them through references, and they are no parts of it. So they do not decide
 /// whether the server composes the page, and it still follows what they look up.
@@ -710,7 +738,7 @@ fn prepared_plan(
     prepared_view(dir, plan, VIEW.0)
 }
 
-fn prepared_view(
+pub(super) fn prepared_view(
     dir: &std::path::Path,
     plan: &ExecutablePlan,
     view: u32,
@@ -748,7 +776,8 @@ fn prepared_view(
 #[test]
 fn a_directory_scan_activates_only_its_owner_and_reloads_after_a_write() -> HostResult<()> {
     let dir = tempfile::tempdir()?;
-    let (mut core, mut store, mut labels, actor, request) = prepared_scan(dir.path());
+    let (mut core, mut store, mut labels, actor, mut request) = prepared_scan(dir.path());
+    request.window.count = 50;
     let instance: [u8; 32] = request.instance.as_slice().try_into()?;
     let hash = store
         .read(|s| s.instance(Id::from_bytes(instance)))?
@@ -769,7 +798,9 @@ fn a_directory_scan_activates_only_its_owner_and_reloads_after_a_write() -> Host
         store.write(|w| w.upsert(relation, &row))?;
         Ok(())
     };
-    write(&mut store, 1, instance)?;
+    for id in 10..50 {
+        write(&mut store, id, instance)?;
+    }
     write(&mut store, 2, [3; 32])?;
     let mut worlds = Worlds::default();
     let count = |core: &ExecSpaceCore| {
@@ -779,6 +810,7 @@ fn a_directory_scan_activates_only_its_owner_and_reloads_after_a_write() -> Host
     };
     {
         let sequencer = Sequencer::open(&mut store, Default::default())?;
+        sequencer.store().take_work();
         let read = CoreRead {
             worlds: &mut worlds,
             sequencer: &sequencer,
@@ -788,7 +820,12 @@ fn a_directory_scan_activates_only_its_owner_and_reloads_after_a_write() -> Host
             core.subscribe(read, actor, request)?,
             ViewReply::Delivery(_)
         ));
-        assert_eq!(count(&core), 1);
+        assert_eq!(count(&core), 40);
+        let work = sequencer.store().take_work();
+        // The reference projection can read the rows a second time.
+        // Neither projection needs a separate scan for the IDs.
+        assert!(work.rows_decoded >= 40, "{work:?}");
+        assert!(work.rows_read < work.rows_decoded + 40, "{work:?}");
         assert!(
             core.image
                 .as_ref()
@@ -818,10 +855,71 @@ fn a_directory_scan_activates_only_its_owner_and_reloads_after_a_write() -> Host
         vec![],
         &changed,
         &mut worlds,
-        &mut vec![],
+        &mut BatchDelivery::default(),
     )?;
     assert_eq!(frame.deltas.len(), 1);
-    assert_eq!(count(&core), 2);
+    assert_eq!(count(&core), 41);
+    Ok(())
+}
+
+#[test]
+fn a_directory_row_can_reference_a_target_in_a_later_batch() -> HostResult<()> {
+    let mut plan = fixture();
+    scan_template(&mut plan, REL, ROW);
+    let link = FieldId(2);
+    let mut column = plan.relations[&REL].fields[&KEY].clone();
+    column.ty = field(REF);
+    column.ty.optional = true;
+    let TypeDef::Row { fields } = &mut plan.types[ROW.0 as usize] else {
+        unreachable!()
+    };
+    fields.insert(link, column.ty.clone());
+    plan.relations
+        .get_mut(&REL)
+        .unwrap()
+        .fields
+        .insert(link, column);
+
+    let dir = tempfile::tempdir()?;
+    let (mut core, mut store, mut labels, actor, request) = prepared_plan(dir.path(), &plan);
+    let instance: [u8; 32] = request.instance.as_slice().try_into()?;
+    let state = core.bindings.installations.get_mut(&instance).unwrap();
+    Arc::make_mut(&mut state.selection).directory = Some(install::DirectoryInputs::unbound(
+        instance,
+        actor.principal,
+        executable_hash(&plan).unwrap(),
+    ));
+    let relation = key(&plan, REL);
+    let indexes = store.indexes(relation)?;
+    let id = |n: u32| {
+        let mut bytes = [1; 32];
+        bytes[28..].copy_from_slice(&n.to_be_bytes());
+        bytes
+    };
+    store.write(|w| {
+        for n in 0..=512 {
+            let mut row = empty(id(n), instance, 0, &indexes);
+            row.version = 1;
+            row.fields.insert(KEY.0, Stored::Int(i64::from(n)));
+            if n == 0 {
+                row.fields.insert(link.0, Stored::Ref(id(512)));
+            }
+            w.upsert(relation, &row)?;
+        }
+        Ok(())
+    })?;
+    let sequencer = Sequencer::open(&mut store, Default::default())?;
+    let read = CoreRead {
+        worlds: &mut Worlds::default(),
+        sequencer: &sequencer,
+        labels: &mut labels,
+    };
+    assert!(matches!(
+        core.subscribe(read, actor, request)?,
+        ViewReply::Delivery(_)
+    ));
+    let views = core.bindings.peers[&actor.id].recipient.views(1).unwrap();
+    assert_eq!(views[&(VIEW, 0)].rows.len(), 10);
     Ok(())
 }
 
@@ -936,7 +1034,7 @@ fn a_kept_list_equals_a_loaded_one_after_each_change() -> HostResult<()> {
                 vec![],
                 &changed,
                 worlds,
-                &mut vec![],
+                &mut BatchDelivery::default(),
             )?;
             Ok((worlds.copies(), world::LOADS.get()))
         };
@@ -1024,7 +1122,7 @@ fn a_page_takes_a_loaded_list_only_when_it_reads_it() -> HostResult<()> {
             vec![],
             &[(relation, [1; 32])],
             worlds,
-            &mut vec![],
+            &mut BatchDelivery::default(),
         )?;
         let counts = (world::LOADS.get(), store.take_work().rows_decoded);
         Ok((worlds.copies(), counts))
@@ -1216,7 +1314,7 @@ fn counts_loads(place: bool) -> HostResult<()> {
             &changed,
             // A worker of a batch starts without a copy.
             &mut Worlds::default(),
-            &mut vec![],
+            &mut BatchDelivery::default(),
         )?;
         let case = format!("{change:?} after {time} s");
         if !cursor::check_loads() {
@@ -1272,6 +1370,158 @@ fn refused_first_image_rolls_back_new_and_replacement_registrations() -> HostRes
     Ok(())
 }
 
+/// A change during the wait of a refused page is answered at once with the time
+/// that is left. After that time the page is evaluated, although nothing else
+/// changes and the server has forgotten that it refused the page.
+#[test]
+fn a_change_during_the_wait_of_a_refused_page_is_not_lost() -> HostResult<()> {
+    let dir = tempfile::tempdir()?;
+    let (mut core, mut store, mut labels, actor, request) = prepared_scan(dir.path());
+    let relation = key(&fixture(), REL);
+    let instance: [u8; 32] = request.instance.as_slice().try_into()?;
+    let indexes = store.indexes(relation)?;
+    for n in [1, 2] {
+        let mut row = empty([n; 32], instance, 0, &indexes);
+        row.version = 1;
+        row.fields.insert(KEY.0, Stored::Int(n.into()));
+        store.write(|w| w.upsert(relation, &row))?;
+    }
+    let mut worlds = Worlds::default();
+    let seconds = std::time::Duration::from_secs;
+    let refused = std::time::Instant::now();
+    let time = {
+        let sequencer = Sequencer::open(&mut store, Default::default())?;
+        let read = CoreRead {
+            worlds: &mut worlds,
+            sequencer: &sequencer,
+            labels: &mut labels,
+        };
+        let image = core.image.as_mut().unwrap();
+        core.bindings.keep_refused(image, &read, actor, &request)?;
+        policy_time(&sequencer)?
+    };
+    core.bindings
+        .begin_wait(actor.id, &request, refused, seconds(2));
+    let root = core.image.as_ref().unwrap().sequenced().clone();
+    core.bindings.publish(&root);
+
+    // The published image holds the short list with both rows, as the image
+    // before a commit does when the commit removes one of them.
+    let mut asked = vec![];
+    for n in [1, 2] {
+        let id = [n; 32];
+        store.write(|w| w.delete(relation, &id))?;
+        let now = refused + seconds(10 * u64::from(n));
+        let bindings = &mut core.bindings;
+        asked.extend(bindings.take_changed(&store, &labels, &[(relation, id)], time, now));
+    }
+    let reopen = crate::queue::Reopen {
+        session: actor.id,
+        sub_id: request.sub_id,
+        request_id: request.request_id,
+        wait: seconds(30),
+    };
+    assert_eq!(asked, [reopen]);
+
+    let again = SubscribeMessage {
+        request_id: request.request_id + 1,
+        ..request
+    };
+    let left = |second| core.wait_left(actor.id, &again, refused + seconds(second));
+    assert_eq!((left(39), left(40)), (Some(seconds(1)), None));
+    let sequencer = Sequencer::open(&mut store, Default::default())?;
+    let read = CoreRead {
+        worlds: &mut worlds,
+        sequencer: &sequencer,
+        labels: &mut labels,
+    };
+    let reply = core.subscribe(read, actor, again.clone())?;
+    assert!(matches!(reply, ViewReply::Delivery(_)));
+    // The page is within the limits, so no time is left even at the start.
+    assert_eq!(core.wait_left(actor.id, &again, refused), None);
+    Ok(())
+}
+
+/// The engine loads a list for a refused page up to a bound. It finds a new
+/// row of a longer list in the store, but no removed one.
+#[test]
+fn a_refused_page_loads_only_a_short_list() -> HostResult<()> {
+    for long in [false, true] {
+        let dir = tempfile::tempdir()?;
+        let (mut core, mut store, labels, actor, request) = prepared_scan(dir.path());
+        let instance: [u8; 32] = request.instance.as_slice().try_into()?;
+        let relation = key(&fixture(), REL);
+        let indexes = store.indexes(relation)?;
+        let row = |n: u32| {
+            let mut id = [0; 32];
+            id[..4].copy_from_slice(&n.to_be_bytes());
+            let mut row = empty(id, instance, 0, &indexes);
+            row.version = 1;
+            row.fields.insert(KEY.0, Stored::Int(i64::from(n)));
+            row
+        };
+        let rows = u32::try_from(refused::MAX_LOADED_ROWS)? + u32::from(long);
+        // One transaction with all the rows is over the limit of the write-ahead log.
+        for first in (1..=rows).step_by(1_000) {
+            let last = rows.min(first + 999);
+            store.write(|w| (first..=last).try_for_each(|n| w.upsert(relation, &row(n))))?;
+        }
+
+        let time = {
+            let (mut worlds, mut labels) = (Worlds::default(), LabelStore::open(&store)?);
+            let sequencer = Sequencer::open(&mut store, Default::default())?;
+            let read = CoreRead {
+                worlds: &mut worlds,
+                sequencer: &sequencer,
+                labels: &mut labels,
+            };
+            let image = core.image.as_mut().unwrap();
+            core.bindings.keep_refused(image, &read, actor, &request)?;
+            policy_time(&sequencer)?
+        };
+        let root = core.image.as_ref().unwrap().sequenced().clone();
+        assert_eq!(root.relation(relation).is_some(), !long);
+        core.bindings.publish(&root);
+
+        let now = std::time::Instant::now();
+        let asked = || {
+            vec![crate::queue::Reopen {
+                session: actor.id,
+                sub_id: request.sub_id,
+                request_id: request.request_id,
+                wait: refused::MIN_WAIT,
+            }]
+        };
+        let removed = row(1).id;
+        store.write(|w| w.delete(relation, &removed))?;
+        let changed = [(relation, removed)];
+        let ready = core
+            .bindings
+            .take_changed(&store, &labels, &changed, time, now);
+        assert_eq!(ready, if long { vec![] } else { asked() });
+        if long {
+            let added = row(rows + 1);
+            store.write(|w| w.upsert(relation, &added))?;
+            // The first group contains only removals from an unloaded list.
+            let mut changed = vec![];
+            store.write(|w| {
+                for n in 2..=1_001 {
+                    let id = row(n).id;
+                    w.delete(relation, &id)?;
+                    changed.push((relation, id));
+                }
+                Ok(())
+            })?;
+            changed.push((relation, added.id));
+            let ready = core
+                .bindings
+                .take_changed(&store, &labels, &changed, time, now);
+            assert_eq!(ready, asked());
+        }
+    }
+    Ok(())
+}
+
 #[test]
 fn projection_reset_registers_only_surviving_browser_demand() -> HostResult<()> {
     let dir = tempfile::tempdir()?;
@@ -1296,12 +1546,18 @@ fn projection_reset_registers_only_surviving_browser_demand() -> HostResult<()> 
 
     // A view can be withdrawn through a different worker-local cache.
     let sub = first.sub_id;
+    let demand = &core.bindings.peers[&actor.id].demand[&sub];
+    let instance = demand.subscription.instance.as_slice().try_into().unwrap();
+    let plan = demand.subscription.plan;
+    assert!(core.mounted(actor.id, instance, plan));
     let peer = core.bindings.peers.get_mut(&actor.id).unwrap();
     peer.demand.get_mut(&sub).unwrap().withdrawn = Some(Box::new(first));
+    assert!(!core.mounted(actor.id, instance, plan));
     worlds.reset(&core);
     assert!(worlds.active.is_empty());
     let peer = core.bindings.peers.get_mut(&actor.id).unwrap();
     peer.demand.get_mut(&sub).unwrap().withdrawn = None;
+    assert!(core.mounted(actor.id, instance, plan));
     worlds.reset(&core);
     assert_eq!(worlds.active, initial);
 
@@ -2197,7 +2453,7 @@ export const Page = pattern((s: PatternState<State>) => ({
                     vec![],
                     &[],
                     &mut worlds,
-                    &mut vec![],
+                    &mut BatchDelivery::default(),
                 )?;
                 assert_eq!(delivery.deltas.len(), 1);
                 let peer = &core.bindings.peers[&actor.id];
@@ -2251,7 +2507,7 @@ export const Page = pattern((s: PatternState<State>) => ({
                         vec![],
                         &changed,
                         &mut worlds,
-                        &mut vec![],
+                        &mut BatchDelivery::default(),
                     )?;
                     if revision == 1 {
                         assert_eq!(delivery.deltas.len(), 1);

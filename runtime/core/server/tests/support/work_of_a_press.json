@@ -29,13 +29,13 @@
     }
   },
   "`add` on a page that opens cards, for each card": {
-    "reason": "Releasing each address checks who may see the card. The handler also reads the cards to make one.",
+    "reason": "The handler reads the cards to make one.",
     "growth": {
-      "projections": 2.0,
-      "rows_read": 4.0,
+      "projections": 1.0,
+      "rows_read": 2.0,
       "syncs": 0.0,
       "transactions": 0.0,
-      "writer_rows_read": 3.0
+      "writer_rows_read": 2.0
     }
   },
   "`add` on a page that shows a number of each card, for each card": {
@@ -77,13 +77,12 @@
     }
   },
   "`hit` on a page that opens cards, for each card": {
-    "reason": "Releasing each address checks who may see the card.",
     "growth": {
-      "projections": 1.0,
-      "rows_read": 2.0,
+      "projections": 0.0,
+      "rows_read": 0.0,
       "syncs": 0.0,
       "transactions": 0.0,
-      "writer_rows_read": 1.0
+      "writer_rows_read": 0.0
     }
   },
   "`hit` on a page that shows a number of each card, for each card": {
@@ -136,13 +135,12 @@
     }
   },
   "`note` on a page that opens cards, for each card": {
-    "reason": "Releasing each address checks who may see the card.",
     "growth": {
-      "projections": 1.0,
-      "rows_read": 2.0,
+      "projections": 0.0,
+      "rows_read": 0.0,
       "syncs": 0.0,
       "transactions": 0.0,
-      "writer_rows_read": 1.0
+      "writer_rows_read": 0.0
     }
   },
   "`note` on a page that shows a number of each card, for each card": {

@@ -138,16 +138,15 @@ enum CreateResult {
   | Role | Admits |
   | --- | --- |
   | `sender` | Opening a session with the space, describing the verbs of an instance it holds an address for, and sending events. It reads its own outcomes and, by address, individual rows whose label names it and permits the read |
-  | `reader` | Subscriptions and reads, each decided by labels. A label clause that names the space is satisfied by `reader` or higher |
-  | `writer` | Events whose writes are decided by integrity as any write is ([LABEL-46](08-labels-and-policy.md)), including the write that makes an instance ([DATA-72](05-data-model.md)), and publications of presence, which are writes of the same kind ([LABEL-106](08-labels-and-policy.md)) |
+  | `reader` | Subscriptions, reads, handler events and writes to their own personal state, each decided by labels. A label clause that names the space is satisfied by `reader` or higher |
+  | `writer` | Shared writes, decided by integrity as any write is ([LABEL-46](08-labels-and-policy.md)), including the write that makes an instance ([DATA-72](05-data-model.md)), and publications of presence, which are writes of the same kind ([LABEL-106](08-labels-and-policy.md)) |
   | `owner` | Every act this specification gives to the space's owner (SPACE-12), and the verbs of SPACE-17 |
 
-  A role admits a message. A label that names a principal gives that
-  principal no role. Losing the last role closes access to a private note
-  even for its named reader. The role check adds nothing to the label of a
-  copy in another space, which has its own role check. The `sender` role is
-  proposed, behind the setting `sender_role`,
-  and is a row of [Rulings needed](#rulings-needed).
+  A role admits a message. It never decides a read or a write that labels
+  decide. A label that names a principal gives that principal no role.
+  Losing the last role closes access to a private note even for its named
+  reader. The role check adds nothing to the label of a copy in another
+  space, which has its own role check.
 - **SPACE-11.** A principal's role in a space is the greater of the role in
   its own entry and the role in the `everyone` entry. A principal with
   neither has no role, and every message it sends that names the space
@@ -264,7 +263,7 @@ struct MembershipChange {
   ([FOLLOW-12](25-releases-and-following.md#following)). A session that
   acts for another principal
   ([IDENT-13](22-identity-and-delegation.md#acting-for-a-principal)) never
-  carries such evidence, so an agent or a service changes no membership.
+  carries such evidence. It can redeem, leave and withdraw within its scope.
   An invitation's redemption
   ([SHARE-9](23-sharing-and-invitations.md#redemption)) is the one other
   way an entry is added. SPACE-26 is the one exception to the evidence
@@ -273,16 +272,13 @@ struct MembershipChange {
 - **SPACE-25.** The space instance has no template, so evidence for one of
   its reviewed verbs is not the template evidence of
   [CLIENT-65](09-client-and-rendering.md#trusted-actions).
-  The evidence is a zero-round-trip signature (`"cf-space-gesture-v2\0"`)
-  by the session's signing key, referencing the session's key slot
-  ([CONN-26](17-connection-and-compatibility.md#opening-a-session)), over
-  the session anchor, the 32-byte `space_digest` (SPACE-1), the verb's
-  permanent identifier, the digest of the event's arguments in the encoding
-  of the `abi` crate, the client event identifier, the per-space event
-  sequence (`be64(event_seq)`, CLIENT-112), the time of the gesture on the
-  device's clock, which is no more than `render_validity_ms` behind the
-  server's and no further ahead of it than
-  [CALL-6](20-invocation-and-outcomes.md) lets any event be, and the
+  The session signs the act in the event (`"cf-space-gesture-v3\0"`).
+  The act names the space, the verb and its exact terms. For an invitation
+  these include the identifier and, for a link, the digest of the secret.
+  The signature covers the act, its expiry one day after creation, the
+  session anchor, the space digest, the digest of the event arguments,
+  the client event identifier, the per-space event sequence (CLIENT-112),
+  the device time of the gesture within the bounds of CALL-6 and the
   kind of surface that showed the arguments. An answer to a challenge that
   the server issued has the life of the challenge on the server's clock in
   place of that bound. The tags are 1 for `shell`, 2
@@ -294,7 +290,8 @@ struct MembershipChange {
   `rejected` as `invalid`).
   The server verifies each covered field against the session's
   authenticated key, its `session_anchor`, and the event that carries the
-  evidence, builds none of it (LABEL-25), and consumes the gesture digest
+  evidence. The kernel compares the act with the requested change and
+  checks the current owner role. The server consumes the gesture digest
   in the transaction that commits
   ([CLIENT-69](09-client-and-rendering.md#trusted-actions)).
   A client produces this evidence only on a surface of its own that showed
@@ -302,7 +299,7 @@ struct MembershipChange {
   which the person then acted: the shell's surface outside every pattern's
   elements (CLIENT-73), a native host's own control outside every pattern's
   DOM and web view (where only the person's explicit confirmation authorizes
-  `native` evidence for `grant`, `revoke`, `delete`, `invite`, or `recover`),
+  `native` evidence for `grant`, `revoke`, `delete`, or `invite`),
   or the command line's prompt on a terminal. The command line produces none
   when its input is not a terminal. Evidence presented by a principal whose
   role does not admit the verb, or on a session with an `acts-for` link
@@ -505,10 +502,11 @@ struct MembershipChange {
   depends on the mirror is refused after the fence.
 
 - **T-SPACE-12. Evidence for a verb with no template.** For `grant`,
-  `revoke`, `delete`, `invite`, and `recover`, an event whose evidence
+  `revoke`, `delete`, and `invite`, an event whose evidence
   was signed over other arguments, over another verb, over another
-  space, under another session's anchor, outside the retry window, created
-  more than `render_validity_ms` ago (SPACE-25), replayed under a second client event identifier, or signed by a key that
+  space, under another session's anchor, outside the retry window, past
+  its expiry (SPACE-25), replayed under a second client event identifier,
+  or signed by a key that
   is not the session's signing key is refused, and each is refused again
   after a restart. Changing the signed surface also fails. A `grant` from a
   device whose clock is ahead by less than the bound of CALL-6 commits. A native
@@ -568,7 +566,6 @@ built as this module proposes behind a marker that names the requirement.
 
 | Item | Proposed here | Why it needs a ruling |
 | --- | --- | --- |
-| A role below read | SPACE-10 adds `sender`, off unless `sender_role` is set | The specification orders three capabilities and has none that admits a write without a read |
 | A principal's role with an `everyone` entry | SPACE-11 takes the greater of the two | The specification says the `everyone` entry applies to every principal and does not say how it combines with a principal's own |
 | Several owners, and the last one | SPACE-12, SPACE-13 | Not stated |
 | No owner by configuration | SPACE-14 gives no role to a service principal or to the space's key | The specification gives the owner capability to service principals without defining them |

@@ -218,6 +218,7 @@ impl Schema<'_> {
                 sites: template.reviewed_sites(),
                 shown: template.root.shown_holes(),
             };
+            self.access_disclosures(template, &scene.sites)?;
             self.template_node(
                 &scene,
                 &template.root,
@@ -422,22 +423,28 @@ impl Schema<'_> {
                             )?;
                             shortcuts.insert(*handler);
                         }
-                        let text_edit = match node {
+                        // Where the event of a text control holds its text.
+                        let entered: Option<&[u8]> = match node {
                             TemplateNode::Element { tag, .. }
-                            | TemplateNode::Component { component: tag, .. } => matches!(
-                                (tag.index_key(), name.index_key()),
-                                (b"input" | b"textarea", b"input" | b"change")
+                            | TemplateNode::Component { component: tag, .. } => {
+                                match (tag.index_key(), name.index_key()) {
+                                    (b"input" | b"textarea", b"input" | b"change")
                                     | (
                                         b"cf-input" | b"cf-textarea",
-                                        b"cf-input" | b"cf-change" | b"cf-submit"
-                                    )
-                            ),
-                            _ => false,
+                                        b"cf-input" | b"cf-change" | b"cf-submit",
+                                    ) => Some(b"value"),
+                                    (b"cf-message-input", b"cf-send") => Some(b"message"),
+                                    _ => None,
+                                }
+                            }
+                            _ => None,
                         };
                         for (&field, arg) in &event.arguments {
                             let key = (*handler, field);
-                            let person = text_edit
-                                && matches!(arg, EventArgument::Payload { name } if name.index_key() == b"value");
+                            let person = matches!(
+                                arg,
+                                EventArgument::Payload { name } if Some(name.index_key()) == entered
+                            );
                             let allowed = person && inputs.get(&key).copied().unwrap_or(true);
                             inputs.insert(key, allowed);
                         }
@@ -1604,6 +1611,140 @@ impl Schema<'_> {
         Ok(
             matches!(arguments.get(index),Some(QueryArgument::Parameter{id}) if query.parameters.iter().any(|p|p.id==*id && matches!(p.source,ParameterSource::Input{..}))),
         )
+    }
+
+    /// A membership act is one display. Every field belongs to that display
+    /// alone. A control that contains it discloses every field. A display
+    /// outside a control cannot serve as evidence for any control.
+    pub(super) fn access_disclosures(
+        &self,
+        template: &TemplateDef,
+        sites: &PlanTable<u32, ReviewedSite<'_>>,
+    ) -> Check {
+        let mut owners = PlanTable::new();
+        let mut pending = vec![(&template.root, None)];
+        while let Some((node, enclosing)) = pending.pop() {
+            let (events, children) = match node {
+                TemplateNode::Component {
+                    component,
+                    properties,
+                    children,
+                    events,
+                } if component.index_key() == b"cf-access" => {
+                    require(children.is_empty() && events.is_empty(), InvalidTemplate)?;
+                    let mut names = Vec::new();
+                    for (name, property) in properties {
+                        let (Attribute::Hole { hole } | Attribute::Named { hole, .. }) = property
+                        else {
+                            return Err(InvalidTemplate);
+                        };
+                        let slot = template.holes.get(hole).ok_or(UnknownHole(*hole))?;
+                        let ty = self.ty(slot.ty)?;
+                        let field = name.index_key();
+                        require(
+                            matches!(ty, TypeDef::Enum { .. } | TypeDef::Union { .. })
+                                == matches!(property, Attribute::Named { .. }),
+                            InvalidTemplate,
+                        )?;
+                        let ty = match ty {
+                            TypeDef::Union { cases } => {
+                                require(
+                                    properties.len() == 7
+                                        && !matches!(field, b"accessAct" | b"accessSpace")
+                                        && cases.len() == 2
+                                        && self.ty(*cases.get(&1).ok_or(InvalidTemplate)?)?
+                                            == &TypeDef::Bool,
+                                    InvalidTemplate,
+                                )?;
+                                self.ty(*cases.get(&0).ok_or(InvalidTemplate)?)?
+                            }
+                            _ => ty,
+                        };
+                        require(
+                            matches!(&slot.sink, SinkClass::ComponentProperty { property } if property == name)
+                                && match field {
+                                    b"accessSubject" => *ty == TypeDef::Principal,
+                                    b"accessMembers" | b"accessUntil" | b"accessLimit" => {
+                                        *ty == TypeDef::Number
+                                    }
+                                    b"accessAct" | b"accessRole" | b"accessSpace" => {
+                                        matches!(ty, TypeDef::String | TypeDef::Enum { .. })
+                                    }
+                                    _ => false,
+                                },
+                            InvalidTemplate,
+                        )?;
+                        names.push(field);
+                        require(owners.insert(*hole, enclosing).is_none(), InvalidTemplate)?;
+                    }
+                    names.sort_unstable();
+                    require(
+                        matches!(
+                            names.as_slice(),
+                            [
+                                b"accessAct",
+                                b"accessRole",
+                                b"accessSpace",
+                                b"accessSubject"
+                            ] | [b"accessAct", b"accessSpace", b"accessSubject"]
+                                | [b"accessAct", b"accessMembers", b"accessSpace"]
+                                | [
+                                    b"accessAct",
+                                    b"accessLimit",
+                                    b"accessRole",
+                                    b"accessSpace",
+                                    b"accessUntil"
+                                ]
+                                | [
+                                    b"accessAct",
+                                    b"accessLimit",
+                                    b"accessMembers",
+                                    b"accessRole",
+                                    b"accessSpace",
+                                    b"accessSubject",
+                                    b"accessUntil"
+                                ]
+                        ),
+                        InvalidTemplate,
+                    )?;
+                    continue;
+                }
+                TemplateNode::Element {
+                    events, children, ..
+                }
+                | TemplateNode::Component {
+                    events, children, ..
+                } => (events, children),
+                TemplateNode::Fragment { children } => {
+                    pending.extend(children.iter().map(|child| (child, enclosing)));
+                    continue;
+                }
+                _ => continue,
+            };
+            let control = events.values().find_map(|event| match event.target {
+                EventBindingTarget::Reviewed { node, .. } => Some(node),
+                _ => None,
+            });
+            pending.extend(children.iter().map(|child| (child, control.or(enclosing))));
+        }
+        for (&id, site) in sites {
+            if let EventBindingTarget::Reviewed { discloses, .. } = &site.event.target {
+                for hole in discloses {
+                    if let Some(owner) = owners.get(hole) {
+                        require(*owner == Some(id), InvalidEventBinding)?;
+                    }
+                }
+            }
+        }
+        for (hole, owner) in &owners {
+            if let Some(id) = owner {
+                require(
+                    matches!(&sites[id].event.target, EventBindingTarget::Reviewed { discloses, .. } if discloses.contains(hole)),
+                    InvalidEventBinding,
+                )?;
+            }
+        }
+        Ok(())
     }
 
     fn template_node(
@@ -2961,7 +3102,7 @@ fn allowed_tag(tag: &Text, native: bool) -> bool {
         track u ul var video wbr
     ";
     const COMPONENTS: &str = "
-        cf-avatar cf-badge cf-button cf-card cf-cell-link cf-cfc-authorship cf-cfc-label
+        cf-access cf-avatar cf-badge cf-button cf-card cf-cell-link cf-cfc-authorship cf-cfc-label
         cf-cfc-render-boundary cf-checkbox cf-chip cf-code-editor cf-collapsible cf-copy-button
         cf-custody-answer cf-drag-source cf-drop-zone cf-empty-state cf-fab cf-file cf-heading
         cf-hstack cf-image-input cf-input cf-keybind cf-link-preview cf-list-item

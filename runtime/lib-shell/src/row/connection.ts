@@ -8,6 +8,7 @@ import {
   encodeSpaceMessage,
   type EndSession,
   FrameWriter,
+  invitesBack,
   type ResultValue,
   spaceArguments,
   type SpaceRequest,
@@ -16,6 +17,7 @@ import {
 } from "@commonfabric/client/protocol";
 
 import { browserSupport } from "../../../client/src/boot/manifest.ts";
+import { ServerUnavailable } from "../../../client/src/driver/connection.ts";
 import { EngineSession } from "../../../client/src/driver/engine.ts";
 import { arrivedAt } from "../../../client/src/host/session-sockets.ts";
 import { directorySocket } from "../../../client/src/host/transport.ts";
@@ -48,12 +50,16 @@ import {
 /** The transport closed before the server accepted or refused the device. */
 export class DeviceHandshakeInterrupted extends Error {}
 
-/** Starts control handling before the first challenge and keeps it through renewal. */
+/**
+ * Starts control handling before the first challenge and keeps it through
+ * renewal. `end` receives what ended the session, except a refusal because the
+ * server is unavailable, which rejects with `ServerUnavailable`.
+ */
 export async function connectDevice(
   deployment: Deployment,
   device: DeviceIdentity,
   did: string,
-  end: (message: EndSession) => Promise<void>,
+  end: (message: EndSession, socket: WebSocket) => Promise<void>,
   firstView?: string,
 ) {
   const { identity, base } = deployment;
@@ -73,7 +79,7 @@ export async function connectDevice(
   function finish(message: EndSession) {
     ending = true;
     socket.close();
-    return end(message);
+    return end(message, socket);
   }
   let proof: Awaited<ReturnType<DeviceIdentity["open"]>> | undefined;
   let challenged = false;
@@ -100,6 +106,14 @@ export async function connectDevice(
       event.stopImmediatePropagation();
       const message = decodeControl(bytes);
       if (message.kind === "closing" || message.kind === "refused") {
+        if (
+          message.kind === "refused" &&
+          (message.reason === "unavailable" || invitesBack(message))
+        ) {
+          ready.reject(new ServerUnavailable(message.retryAfterMs));
+          socket.close();
+          return;
+        }
         if (
           message.reason === "authority" || message.reason === "authentication"
         ) {
@@ -281,7 +295,9 @@ export async function exchangeGenesis(
 ) {
   const maxWaitMs = options?.maxWaitMs ?? SETTLE_BUDGET_MS;
   let deadline = performance.now() + maxWaitMs;
-  let late: Error = new Error("Space operation refused");
+  let late: Error = new Error(
+    "The server did not answer the space creation request.",
+  );
   let current = request;
   let fallbackId = request.requestId;
   while (true) {
@@ -303,14 +319,14 @@ export async function exchangeGenesis(
           retryAfterMs = reply.result.retryAfterMs;
           break;
         }
-        throw new Error("Space operation refused");
+        throw new Error("The server declined to create this space.");
       }
       if (reply.kind === "refusal") {
         if (reply.reason === "busy") {
           retryAfterMs = reply.retryAfterMs;
           break;
         }
-        throw new Error("Space operation refused");
+        throw new Error("The server declined to create this space.");
       }
     }
     if (!(late instanceof DirectoryBusy)) {
@@ -731,12 +747,15 @@ export async function registerProfile(
  * Mints an `IDENT-11` persona principal controlled by `device.rootPrincipal`,
  * sets up its Home and default-public Profile space, issues an `IDENT-24`
  * `reads-for` delegation from the person's root key, and discards the persona key.
+ * `opened` opens each session, and decides whether to wait for a server that is
+ * unavailable.
  */
 export async function mintPersona(
   deployment: Deployment,
   device: DeviceIdentity,
   prompt: RootPrompt,
   label: string,
+  opened: <T>(open: () => Promise<T>) => Promise<T>,
 ) {
   const personaKey = new SigningKey();
   const principal = personaKey.did;
@@ -747,21 +766,30 @@ export async function mintPersona(
     notBefore: BigInt(Date.now()),
   }));
   // Create the persona's Home space with the persona key before discarding it.
-  await registerHome({ ...deployment, channels: undefined }, personaKey);
-  // Record the control statement in the persona's Home space while the key exists.
-  const { socket: setupSocket, profileRoot } = await directorySocket(
-    deployment.base.href,
-    deployment.identity,
+  await opened(() =>
+    registerHome({ ...deployment, channels: undefined }, personaKey)
   );
-  let setupDriver: RowDriver | undefined;
-  try {
-    setupDriver = await RowDriver.authenticate(
-      setupSocket,
-      spaceDigest(principal),
-      personaKey,
+  // Record the control statement in the persona's Home space while the key exists.
+  const { setupDriver, profileRoot } = await opened(async () => {
+    const { socket, profileRoot } = await directorySocket(
+      deployment.base.href,
       deployment.identity,
-      { authority: deployment.base.host },
     );
+    try {
+      const setupDriver = await RowDriver.authenticate(
+        socket,
+        spaceDigest(principal),
+        personaKey,
+        deployment.identity,
+        { authority: deployment.base.host },
+      );
+      return { setupDriver, profileRoot };
+    } catch (error) {
+      socket.close();
+      throw error;
+    }
+  });
+  try {
     const spaceInst = await spaceInstanceSettled(setupDriver);
     const api = await describeSettled(setupDriver, spaceInst);
     const recordVerb = api.exports.find((e) =>
@@ -777,8 +805,7 @@ export async function mintPersona(
       );
     }
   } finally {
-    if (setupDriver) await setupDriver.close();
-    else setupSocket.close();
+    await setupDriver.close();
   }
   const readsFor = await device.issueReadsFor(principal, prompt);
   // Verify delegated access through the control statement without the persona key.
@@ -789,11 +816,8 @@ export async function mintPersona(
     const profileSpaceHex = genesis.space;
     const profileDid = didFromDigest(Uint8Array.fromHex(profileSpaceHex));
     const noopEnd = () => Promise.resolve();
-    const homeConn = await connectDevice(
-      deployment,
-      personaDevice,
-      principal,
-      noopEnd,
+    const homeConn = await opened(() =>
+      connectDevice(deployment, personaDevice, principal, noopEnd)
     );
     try {
       const created = await homeConn.exchange({
@@ -804,11 +828,8 @@ export async function mintPersona(
       if (created.kind !== "created" || created.result.kind !== "created") {
         throw new Error("Persona profile creation refused");
       }
-      const profileConn = await connectDevice(
-        deployment,
-        personaDevice,
-        profileDid,
-        noopEnd,
+      const profileConn = await opened(() =>
+        connectDevice(deployment, personaDevice, profileDid, noopEnd)
       );
       try {
         const profileInst = await spaceInstanceSettled(profileConn.driver);

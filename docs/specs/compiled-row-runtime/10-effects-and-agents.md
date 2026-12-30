@@ -279,6 +279,13 @@ declares one.
   access that sending needs. The request is then canceled before its next
   attempt, also if an earlier attempt failed, and another reader of the row
   asks for themselves.
+- **EFFECT-86.** A model request can declare a key, `key` in `generateText` and
+  `generateObject`, of the types that the key of `once` has
+  ([LANG-136](02-pattern-language.md)). The digest covers the key as well as the
+  payload, so a new key asks again with an unchanged prompt, and an earlier key
+  reads the answer that was stored for it. This differs from `once` and `agent`,
+  where a change under the same key sends nothing. The key's label joins the
+  label of the request. The destination does not get the key.
 - **EFFECT-26.** The rule coalesces: within one interval per call site it
   fires once, for the digest that is current at the end of the interval. A
   request that changes with every keystroke is issued once the person
@@ -885,8 +892,12 @@ to them.
   socket, to the server that holds the space, with the session's token
   in a header (CONN-13). The request names the space and the media type.
   The server admits it for a principal whose role in the space is
-  `writer` or higher, up to the size the deployment allows for one file
-  and the bytes it allows one principal to hold with no row. It refuses
+  `reader` or higher. Each space limits one file to `max_file_bytes` and
+  the pending uploads of one principal to `max_pending_file_bytes`. A
+  reader's uploads count against that limit while a row holds the receipt
+  too. A receipt that no row claims stops counting when it lapses. The
+  write of the reference needs the role of the destination. A storage
+  failure gives a server fault with its cause in the server log. The server refuses
   an upload over the size before it stores the bytes. The blob connector
   stores the bytes once under their hash, and the server returns a
   _receipt_: a keyed token (CLIENT-64) over the space, the principal,
@@ -1051,6 +1062,9 @@ what they receive. The harness connector runs inside the server (EFFECT-55).
   request is stored as its error and holds back no other row. A row edited
   while its request is in flight issues a second request, and only the second
   answer is stored. A row by another author issues only its own request.
+  Where all rows ask with the same prompt and the text as the key, rows with
+  equal texts share one request. An edited text asks once more, and the model
+  service gets no key.
 - **T-EFFECT-24. Events between responses.** Three responses have arrived, and a
   turn has time for one. An event that waits for the space runs after the first
   and after the second. A delivery of 17 responses, more than one turn reads,
@@ -1146,8 +1160,10 @@ what they receive. The harness connector runs inside the server (EFFECT-55).
   fetches the bytes through the row's view, whole and as a range. An
   event whose `BlobRef` argument carries no receipt, a lapsed one, one
   issued to another principal, or one issued for another space is
-  refused. An upload by a `reader` is refused, and one over the size
-  bound is refused before its bytes are stored. Two principals upload
+  refused. A reader uploads a picture to their draft and cannot store
+  it in a shared list. The limit applies separately to each person.
+  A full disk gives a server fault. An upload without a role or over
+  the size bound is refused before its bytes are stored. Two principals upload
   the same bytes: each response equals in bytes the response for bytes
   the store did not hold, and the store holds one copy. After the row is
   removed and the retention time has passed, the bytes are gone and a

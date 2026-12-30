@@ -1,0 +1,1 @@
+{"date": "2026-12-27", "from": {"k": "unit", "s": "core", "n": "runtime/core/exec/tests/space_instance.rs::t_space_3_checks_each_message_class_and_sender_setting"}, "to": {"k": "unit", "s": "core", "n": "runtime/core/exec/tests/space_instance.rs::t_space_3_checks_each_message_class_against_the_role"}}

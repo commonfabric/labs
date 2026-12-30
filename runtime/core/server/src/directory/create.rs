@@ -41,11 +41,24 @@ use crate::{
 use commonfabric_core_ir::plan::LineageId;
 use std::time::SystemTime;
 
-/// Deployment choices for reviewed transfers and integrity-sensitive listings.
+/// Deployment setting for reviewed transfers.
 #[derive(Clone, Copy, Default, Serialize)]
 pub struct CompositionPolicy {
     pub release_by_gesture: bool,
-    pub skip_for_integrity: bool,
+}
+
+fn ignore_sender_role<'de, D: serde::Deserializer<'de>>(input: D) -> Result<bool, D::Error> {
+    bool::deserialize(input)?;
+    eprintln!("The server ignores sender_role. Space owners can grant the sender role.");
+    Ok(true)
+}
+
+fn ignore_invitation_by_secret<'de, D: serde::Deserializer<'de>>(
+    input: D,
+) -> Result<bool, D::Error> {
+    bool::deserialize(input)?;
+    eprintln!("The server ignores invitation_by_secret. Space owners can issue invitation links.");
+    Ok(true)
 }
 
 /// Per-creator limits keyed by canonical principal DID. A named limit takes precedence over the default.
@@ -88,9 +101,9 @@ pub struct CreationPolicy {
     pub default: Option<usize>,
     #[serde(default)]
     pub creators: BTreeMap<String, usize>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "ignore_sender_role")]
     pub sender_role: bool,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "ignore_invitation_by_secret")]
     pub invitation_by_secret: bool,
     #[serde(default)]
     pub invitation_lifetime_ms: i64,

@@ -12,8 +12,8 @@ use commonfabric_core_store::{
 };
 
 use super::{
-    ChangeCause, MembershipChange, ReviewEvidence, Role, Session, SpaceInstance, SpaceVerbId,
-    Subject, VerifiedReview, invitations::InvitationState,
+    ActEvidence, ChangeCause, MembershipChange, Role, Session, SignedReview, SpaceInstance,
+    SpaceVerbId, Subject, VerifiedReview, invitations::InvitationState,
 };
 
 pub use commonfabric_core_store::schema::admin::SpaceVerb;
@@ -27,7 +27,7 @@ impl SpaceInstance {
         session: Session,
         client_event_id: &[u8],
         verb: SpaceVerb,
-        evidence: Option<&ReviewEvidence>,
+        evidence: Option<&SignedReview>,
         now_ms: i64,
     ) -> binding::Result<Outcome> {
         self.invoke_in(
@@ -35,7 +35,7 @@ impl SpaceInstance {
             session,
             client_event_id,
             verb,
-            evidence,
+            evidence.map(ActEvidence::Challenge),
             now_ms,
             None,
         )
@@ -49,7 +49,7 @@ impl SpaceInstance {
         session: Session,
         client_event_id: &[u8],
         verb: SpaceVerb,
-        evidence: Option<&ReviewEvidence>,
+        evidence: Option<ActEvidence<'_>>,
         now_ms: i64,
         writer: Option<(
             &mut commonfabric_core_store::events::ReadAdmission,
@@ -83,15 +83,12 @@ impl SpaceInstance {
             };
             return Ok(out);
         }
-        if session.acts_for {
+        if session.acts_for && id.reviewed() {
             let mut out = not_found(client_event_id);
             out.disposition = Disposition::Refused {
                 reason: Reason::new(ReasonClass::Evidence),
             };
             return Ok(out);
-        }
-        if matches!(verb, SpaceVerb::Invite(_) | SpaceVerb::Withdraw(_)) && !role.is_owner() {
-            return Ok(not_found(client_event_id));
         }
         let instance = self.call.as_ref().map_or_else(
             || content_hash(super::SPACE_INSTANCE.as_bytes()),
@@ -126,7 +123,10 @@ impl SpaceInstance {
         let settled = (|| {
             let decision = if verb == SpaceVerb::Leave {
                 self.check(session, verb, None).map(|_| None)
-            } else if !role.is_owner() {
+            } else if !role.is_owner()
+                && (matches!(verb, SpaceVerb::Withdraw(_))
+                    || matches!(verb, SpaceVerb::Delete(_)) && evidence.is_none())
+            {
                 let missing = ReasonClass::missing_role(Some(role), Role::Owner);
                 Err(Reason::new(missing))
             } else if matches!(verb, SpaceVerb::Withdraw(_)) {
@@ -140,12 +140,12 @@ impl SpaceInstance {
                     Err(class) => Err(Reason::new(class)),
                 }
             } else {
-                self.verify(crypto, session, id, digest, evidence, now_ms)
-                    .and_then(|proof| {
+                self.permit(crypto, session, verb, evidence, now_ms)
+                    .and_then(|(proof, allowed)| {
                         if !matches!(verb, SpaceVerb::Invite(_)) {
                             self.check(session, verb, Some(proof))?;
                         }
-                        Ok(Some(proof.into()))
+                        Ok(Some((proof.into(), allowed)))
                     })
             };
             let review = match decision {
@@ -160,19 +160,27 @@ impl SpaceInstance {
                 }
             };
             if let SpaceVerb::Invite(args) = verb {
-                return self.issue(&call, actor, args, review);
+                let (proof, allowed) = review.expect("reviewed invitation");
+                return self.issue(&call, args, allowed, proof);
             }
-            let result = call.submit_in(&mut self.store, review, None, state, |tx| {
-                match verb {
-                    SpaceVerb::Grant(s, r) => tx.set_member(s, Some(r))?,
-                    SpaceVerb::Revoke(s) => tx.set_member(s, None)?,
-                    SpaceVerb::Leave => tx.leave()?,
-                    SpaceVerb::Delete(_) => tx.record_admin(AdminChange::Delete)?,
-                    SpaceVerb::Withdraw(i) => tx.withdraw(i)?,
-                    _ => unreachable!(),
-                }
-                Ok(Value::Unit)
-            });
+            let result = call.submit_in(
+                &mut self.store,
+                review.map(|(proof, _)| proof),
+                None,
+                state,
+                |tx| {
+                    match verb {
+                        SpaceVerb::Grant(..) | SpaceVerb::Revoke(_) => {
+                            tx.set_member(review.expect("reviewed change").1)?
+                        }
+                        SpaceVerb::Leave => tx.leave()?,
+                        SpaceVerb::Delete(_) => tx.record_admin(AdminChange::Delete)?,
+                        SpaceVerb::Withdraw(i) => tx.withdraw(i)?,
+                        _ => unreachable!(),
+                    }
+                    Ok(Value::Unit)
+                },
+            );
             match result {
                 Err(binding::Error::Format(_)) if id == SpaceVerbId::Withdraw => call.submit(
                     &mut self.store,
@@ -247,9 +255,7 @@ impl SpaceInstance {
                 return Err(guard());
             }
             SpaceVerb::Grant(subject, role) => {
-                if (subject == Subject::Everyone && role.is_owner())
-                    || (role == Role::Sender && !self.sender_role_enabled)
-                {
+                if subject == Subject::Everyone && role.is_owner() {
                     return Err(guard());
                 }
                 (subject, Some(role), ChangeCause::Grant)

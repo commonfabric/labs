@@ -1,6 +1,6 @@
 /**
  * Usage reports of Memory routers as BigQuery returns them, for the tests of
- * the router usage tile and its page. The lines have the shape of those in
+ * the usage tile and its pages. The lines have the shape of those in
  * the infra repository's `memory-router/scripts/test_usage_report.py`.
  */
 
@@ -61,7 +61,12 @@ export function ceilingLine(host: string, hour: number, written: number): Row {
 }
 
 /** The line that says what came of a router's settings file. */
-export function settingsLine(host: string, verdict: string, at: number): Row {
+export function settingsLine(
+  host: string,
+  verdict: string,
+  at: number,
+  more: Record<string, unknown> = {},
+): Row {
   return line(host, at, {
     event: "memory-router-client-settings",
     verdict,
@@ -70,6 +75,7 @@ export function settingsLine(host: string, verdict: string, at: number): Row {
     in_force: false,
     connections: null,
     sessions_ended: 0,
+    ...more,
   });
 }
 
