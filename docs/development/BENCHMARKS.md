@@ -400,6 +400,10 @@ the app's page, and name the page's own handler, as a press on the page does. Th
 server then sends the change at once. It holds the change of a program's call, which
 names an exported verb, until its next delivery, up to 16 ms later.
 
+Each kind of write runs on a server of its own. In the nightly comparison, both
+versions therefore start each kind together, and neither times its edits while the
+other one still handles votes.
+
 A whole burst is one sample, and the first burst of each kind is discarded. The
 server can answer a call with "busy" during a burst. The writer then sends the call
 again after the delay that the server asks for, as a web page does, and the delay is

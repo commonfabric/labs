@@ -777,17 +777,19 @@ async function timeEdits(
 }
 
 /**
- * Times the bursts and the steady load on a copy of a prepared server. The
- * steady load lasts `seconds`.
+ * Times one load on a server of its own, a copy of the prepared one. Two
+ * versions that are compared can then start each load together. The steady load
+ * lasts `seconds`.
  */
-export async function timeWriters(
+export async function timeWriters<L extends Load>(
+  load: L,
   prepared: PreparedWriters,
   iterations: number,
   seconds = steady.seconds,
-): Promise<WriterTimes> {
+): Promise<WriterTimes[L]> {
   const temp = await Deno.makeTempDir({ prefix: "bench-writers-" });
   const copy = join(temp, "server");
-  let times: WriterTimes | undefined;
+  let samples: WriterTimes[L] | undefined;
   try {
     await copyServer(prepared.home, copy);
     await chrome(async (page) => {
@@ -812,18 +814,19 @@ export async function timeWriters(
               await tab.signIn("http://" + local, file);
               return tab;
             };
-            times = {
-              votes: await timeVotes(prepared, local, watch, iterations),
-              messages: await timeMessages(prepared, local, watch, iterations),
-              edits: await timeEdits(prepared, local, seconds),
+            const time: { [K in Load]: () => Promise<WriterTimes[K]> } = {
+              votes: () => timeVotes(prepared, local, watch, iterations),
+              messages: () => timeMessages(prepared, local, watch, iterations),
+              edits: () => timeEdits(prepared, local, seconds),
             };
+            samples = await time[load]();
           }),
       );
     }, ["--disable-features=AlignWakeUps"]);
   } finally {
     await Deno.remove(temp, { recursive: true });
   }
-  return times!;
+  return samples!;
 }
 
 async function main() {
@@ -859,11 +862,14 @@ async function main() {
       temp,
       flags.quick ? 40 : undefined,
     );
-    const times = await timeWriters(
-      await prepareWriters(apps, temp),
-      iterations,
-      flags.quick ? 3 : undefined,
-    );
+    const prepared = await prepareWriters(apps, temp);
+    const time = <L extends Load>(load: L) =>
+      timeWriters(load, prepared, iterations, flags.quick ? 3 : undefined);
+    const times: WriterTimes = {
+      votes: await time("votes"),
+      messages: await time("messages"),
+      edits: await time("edits"),
+    };
     const lines = [[
       "Writes and end",
       "median ms",

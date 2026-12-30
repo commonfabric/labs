@@ -28,11 +28,9 @@ describe("bench-apps-guard", () => {
   const runs = [
     appsRun(times),
     visitRun(visits),
-    writersRun({
-      votes: { saved: samples, seen: samples },
-      messages: { sent: samples, seen: samples },
-      edits: { saved: samples, seen: samples },
-    }),
+    writersRun("votes", { saved: samples, seen: samples }),
+    writersRun("messages", { sent: samples, seen: samples }),
+    writersRun("edits", { saved: samples, seen: samples }),
   ];
 
   describe("appsRun(), visitRun() and writersRun()", () => {

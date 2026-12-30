@@ -140,16 +140,17 @@ export function visitRun(times: VisitTimes): Run {
   };
 }
 
-/** The middle time and byte count of each end of the writes. */
-export function writersRun(times: WriterTimes): Run {
+/** The middle time and byte count of each end of one load of writes. */
+export function writersRun<L extends keyof WriterTimes>(
+  load: L,
+  times: WriterTimes[L],
+): Run {
   return {
     data,
     values: Object.fromEntries(
-      Object.entries(times).flatMap(([load, ends]) =>
-        Object.entries(ends).map((
-          [end, samples],
-        ) => [`${load}.${end}`, middle(samples)])
-      ),
+      Object.entries<Timed[]>(times).map((
+        [end, samples],
+      ) => [`${load}.${end}`, middle(samples)]),
     ),
   };
 }
@@ -220,8 +221,15 @@ export function appsBenchmark(
       async (root) => appsRun(await timeApps(prepared.get(root)!, iterations)),
       async (root) =>
         visitRun(await timeVisits(visited.get(root)!, iterations)),
-      async (root) =>
-        writersRun(await timeWriters(writers.get(root)!, iterations)),
+      // Both versions start each load together, so that both time it while the
+      // other one has the same work.
+      ...(["votes", "messages", "edits"] as const).map(
+        (load) => async (root: string) =>
+          writersRun(
+            load,
+            await timeWriters(load, writers.get(root)!, iterations),
+          ),
+      ),
     ],
   };
 }
