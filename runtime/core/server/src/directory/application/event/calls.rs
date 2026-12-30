@@ -1090,13 +1090,6 @@ impl Live {
             let ended = ReasonClass::ENDED;
             return Ok((self, Some(rejected(ended))));
         }
-        if effects
-            .membership
-            .iter()
-            .any(|basis| basis.check().is_none())
-        {
-            return Ok((self, Some(rejected(ReasonClass::Unavailable))));
-        }
         let target = EventTarget {
             instance: message.instance.as_slice().try_into()?,
             handler: message.handler,

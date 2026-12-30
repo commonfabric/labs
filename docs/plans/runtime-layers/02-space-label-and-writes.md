@@ -108,9 +108,8 @@ pub enum Access { Allowed, Refused(Denied), Unknown([u8; 32]) }
 `can_access`, and the case `Unknown` in `Access` (`kernel/src/denied.rs`), which
 `check_read` and `may_send` (plan 6) return. With the memberships, `can_write`
 lets `Space(T)` into a field declared for Ana if Ana reads T. Encode the atom in
-`store/src/labels/codec.rs`, `protocol/src/payload/evidence.rs` and
-`exec/src/remote/wire.rs` (not in the last one if change 10 of plan 9 has
-landed). _Tests:_ kernel vectors for one clause, alternatives with a user, two
+`store/src/labels/codec.rs` and `protocol/src/payload/evidence.rs`.
+_Tests:_ kernel vectors for one clause, alternatives with a user, two
 spaces, a missing answer. +350 −60. _Person:_ nothing, as in 2 and 3a.
 
 **2. Data of a space carries the clause in memory.** `resolve` and `my_role` use
@@ -183,11 +182,8 @@ and labs#11075.
 
 **3a. Membership of any space on the same server.** `Live` answers `Unknown`
 from the member table of that space, and a change of members evaluates the views
-that asked. [Plan 16](16-groups.md) adds groups to the same lookup. Remove the
-role leases, which nothing uses: only `bind_remote_membership` adds one, and
-nothing calls it. That is `RoleLease`, `RoleCache`, `RoleCheck`, `Fence`,
-`bind_remote_membership`, and their test in `d51_cross_server.rs`. Between
-servers all stays as today: the list of people, and 15 seconds for exports
+that asked. [Plan 16](16-groups.md) adds groups to the same lookup. Between
+servers the list of people and 15 seconds for exports stay in effect
 (`LEASE`, `consumer/images.rs`). _Tests:_ `server/tests/live_multi_space.rs`:
 joining, leaving. +250 −650. Depends on 2.
 

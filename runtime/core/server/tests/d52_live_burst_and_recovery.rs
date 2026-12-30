@@ -2945,14 +2945,8 @@ async fn a_membership_press_commits_the_shown_role_and_the_roster_together() {
         check(4, expected, member).await;
     }
     subscribe(&mut owner, (target.0, instance), view).await;
-    let (mut ben, _) = socket::subscription(
-        server.connect(4).await,
-        target.0.to_vec(),
-        instance.to_vec(),
-        true,
-        template.view.0,
-    )
-    .await;
+    let mut ben = server.connect(4).await;
+    subscribe(&mut ben, (target.0, instance), view).await;
     let leave = EventMessage {
         handler: compiled.updated_lock.exports.active[&format!("verb:{}.depart", compiled.root)],
         instance: instance.to_vec(),

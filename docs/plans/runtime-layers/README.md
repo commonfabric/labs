@@ -80,7 +80,6 @@ only a part of the change needs it.
 | Change | What | Needs | Specification | Until a later change |
 | --- | --- | --- | --- | --- |
 | open PRs | Land [labs#11075](https://github.com/commonfabric/labs/pull/11075), [labs#11033](https://github.com/commonfabric/labs/pull/11033) | review | specs#166 for the first | After labs#11075, an agent with the default profile opens nothing in a private space until its profile names the person |
-| 9.10 | Delete the unused old protocol |  |  | Check [fact 4](#check-these-when-building) first |
 | 15.7 | Review rules |  |  |  |
 | 5.11 trial | Can `Live` open the store of a test? One day, no merge |  |  | Until 5.11, every change to a write or a role is also made in `workloads/src/pattern_test/execution.rs` |
 | 15.2 | The first specs pull requests: specs#172, specs#161, #157, #158, A, #166, B, F |  |  |  |
@@ -293,10 +292,6 @@ The plans rely on these, and nobody has verified them:
 3. Plan 2: what the update gate does today when an update removes the space from
    the declared label of a field. No change builds the rule that the plan
    states.
-4. 9.10: that nothing drops the mark `cf:direct-event` of a value from another
-   server. Reading the code finds no way from `cf-peer/1` to `exec/src/remote/`,
-   and its codec (`protocol/src/payload/evidence.rs`) keeps the mark. Test it
-   with two servers.
 5. 12.1: whether an event for a handler of a sub-pattern passes the comparison
    of plans in `event.rs`.
 6. 6.2c, 6.5, 6.6 and 8.6: which entries the servers of the team have under

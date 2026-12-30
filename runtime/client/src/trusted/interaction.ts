@@ -255,8 +255,8 @@ function target(t: Target, exported = false) {
     w.bytes(fixed(t.instance));
     w.u32(t.handler);
     if (exported) {
-      check(!t.owningRow);
-      w.u8(2);
+      w.u8(t.owningRow ? 3 : 2);
+      if (t.owningRow) w.bytes(fixed(t.owningRow));
     } else option(w, t.owningRow, 32);
   });
 }
@@ -625,7 +625,7 @@ function unsigned(i: Interaction) {
   const a = i.authority;
   switch (a.kind) {
     case "export":
-      check(!i.target.owningRow && !i.afterBurstId && !i.sealedBurst);
+      check(!i.afterBurstId && !i.sealedBurst);
       w.u8(4);
       break;
     case "ordinary":
