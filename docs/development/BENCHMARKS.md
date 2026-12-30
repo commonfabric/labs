@@ -505,11 +505,17 @@ timed, or when no time is left for another version, which takes about 25 minutes
 on the CI machine. A single commit must be confirmed: the task builds and times
 it and the version before it once more. The commit must be slow again, the
 version before it must be fast again, and the commit must add at least half of
-the slowdown. If this does not confirm the commit, for example because several
-small slowdowns add up, all commits since the baseline remain. A search that
+the slowdown. If the new timings disagree, for example because several small
+slowdowns add up, all commits since the baseline remain. If they cannot be taken,
+the commit remains, and the finding says that it is not confirmed. A search that
 stops earlier leaves the range that it had reached. The run's log gives both
 timings. `--finding FILE` receives the slow actions with the commits that
 remain.
+
+`--search-minutes` limits the search, and is 190 by default. The two versions that
+confirm a commit have time of their own after it, so a search that uses all of
+its time can still be confirmed. The time limit of the workflow must cover the
+comparison, its repeat, the search and the two versions.
 
 After a gain lands on `main`, move the baseline to that commit, so that a later
 slowdown is measured from the faster version. Move it too when the generated
