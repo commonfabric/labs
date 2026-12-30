@@ -2827,6 +2827,61 @@ fn a_member_does_not_read_what_another_one_stored_in_a_private_place() {
     }
 }
 
+/// A missing role input has its declared default. The supplied note and the
+/// reference both belong to Ada, who installed them.
+#[test]
+fn an_installer_can_give_a_private_reference_and_a_note_with_a_default_roster() {
+    let board = r#"import {pattern, type PatternState} from "@commonfabric/pattern-language";
+export const Board = pattern((s: PatternState<{revision: number}>) => ({revision: s.revision}));"#;
+    let main = r#"import {pattern, type AnyOf, type Confidential, type CurrentPrincipal,
+  type Default, type InstanceRef, type PatternState, type Principal,
+  type UserRole} from "@commonfabric/pattern-language";
+type Me = {type: "https://commonfabric.org/cfc/atom/User"; subject: CurrentPrincipal};
+type Readers = readonly [AnyOf<readonly [Me, UserRole<"staff">]>];
+interface State {
+  board: Confidential<InstanceRef<{revision: number}>, readonly [Me]>;
+  staff: Default<Principal[], []>;
+  note: Confidential<string, Readers>;
+}
+export const App = pattern((s: PatternState<State>) => ({
+  note: s.note,
+  revision: s.board.revision,
+}));"#;
+    let tests = r#"import {test} from "@commonfabric/pattern-language/test";
+import {App} from "./main.tsx";
+import {Board} from "./board.ts";
+export const own = test("installer", t => {
+  const ada = t.owner("Ada");
+  const ben = t.writer("Ben");
+  const board = Board({revision: 7});
+  const app = App({board, note: "One"});
+  return [ada.sees(app.note, "One"), ada.sees(app.revision, 7), STEP];
+});"#;
+    for step in [r#"ben.sees(app.note, "One")"#, "ben.sees(app.revision, 7)"] {
+        let plan = compile_test_bundle(&CompileRequest {
+            entry: "main.test.tsx".into(),
+            modules: [
+                ("main.test.tsx".into(), tests.replace("STEP", step)),
+                ("main.tsx".into(), main.into()),
+                ("board.ts".into(), board.into()),
+            ]
+            .into(),
+            lock: None,
+            lock_mode: LockMode::Init,
+            edits: Default::default(),
+            limits: Default::default(),
+        })
+        .unwrap();
+        let report = run_test_plan(&plan, 42, None);
+        assert_eq!(report.kind, ResultKind::TestFailed, "{report}");
+        assert_eq!(
+            report.tests[0].failure.as_ref().unwrap().step,
+            step,
+            "{report}"
+        );
+    }
+}
+
 /// The last step asks for a value that Ada's event gave the note.
 #[test]
 fn a_created_instance_keeps_private_what_it_got() {

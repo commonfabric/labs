@@ -662,6 +662,7 @@ impl Runner<'_> {
         });
         let given = inputs.values().filter_map(|binding| match &binding.source {
             Source::Value(value) => Some(value.label),
+            Source::Instance(edge) => Some(edge.label),
             _ => None,
         });
         for id in stored.chain(given) {
@@ -751,9 +752,6 @@ impl Runner<'_> {
                             row.field_labels.insert(col, v.label);
                         }
                         Source::Instance(edge) => {
-                            if edge.label != self.public {
-                                return Err("input not available".into());
-                            }
                             row.fields.insert(
                                 col,
                                 commonfabric_core_store::schema::Value::Ref(edge.instance),

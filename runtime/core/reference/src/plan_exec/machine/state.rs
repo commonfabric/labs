@@ -790,7 +790,8 @@ impl Machine<'_, '_, '_> {
                         &entry.site,
                     )?;
                     let label = value.label.clone();
-                    value.label = self.keep_readers(key.relation, Some(*field), None, label)?;
+                    let place = (!default).then_some(*field);
+                    value.label = self.keep_readers(key.relation, place, None, label)?;
                 }
             }
         }
@@ -982,7 +983,7 @@ impl Machine<'_, '_, '_> {
                 }
                 (Some(value), _) => value.clone(),
                 (None, Some(constant)) => {
-                    if definition.write_ceiling.is_some() {
+                    if definition.write_ceiling.is_some() || definition.floor.is_some() {
                         self.defaults.insert((key.clone(), *field));
                     }
                     self.constant(constant)?

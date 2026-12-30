@@ -52,6 +52,16 @@ fn installed_label(
     for policy in plan.stored_readers(relation, field) {
         let role = |input| match bindings.get(&input).map(|binding| &binding.source) {
             Some(Source::Value(value)) => execution::role_members(&value.value),
+            None => {
+                let id = plan.inputs[&input].default.ok_or("missing role value")?;
+                let Constant::Value { ty, value } = &plan.constants[id.0 as usize] else {
+                    return Err("expected a role value".into());
+                };
+                let public = LabelDictionary::new().public();
+                let datum = commonfabric_core_exec::eval::constant_datum(value, &public);
+                let stored = client::encode_field(plan, *ty, &datum).map_err(debug)?;
+                execution::role_members(&stored)
+            }
             _ => Err("missing role value".into()),
         };
         let readers = execution::dynamic_readers(&plan.policies[&policy], installer, role)?;
@@ -356,14 +366,19 @@ pub(super) fn open<'a>(
         if let Some(&state) = source.names[&ScopeName::Relation].get(&state) {
             for (name, &field) in &source.names[&ScopeName::Field(state)] {
                 let place = (RelationId(state), Some(FieldId(field)));
-                let label = installed_label(root, place, &installer, &bindings)?;
                 let input = &format!("input:{root_name}.{name}");
                 let input = InputId(source.names[&ScopeName::Export][input]);
-                if !label.confidentiality.is_empty()
-                    && let Some(binding) = bindings.get_mut(&input)
-                    && let Source::Value(value) = &mut binding.source
-                {
-                    value.label = space.class(label)?;
+                if !bindings.contains_key(&input) {
+                    continue;
+                }
+                let label = installed_label(root, place, &installer, &bindings)?;
+                if !label.confidentiality.is_empty() {
+                    let class = space.class(label)?;
+                    match &mut bindings.get_mut(&input).unwrap().source {
+                        Source::Value(value) => value.label = class,
+                        Source::Instance(edge) => edge.label = class,
+                        _ => return Err("expected a value or instance".into()),
+                    }
                 }
             }
         }

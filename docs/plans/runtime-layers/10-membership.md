@@ -246,8 +246,9 @@ Changes 2 and 5 do not need each other.
    `SpaceInstance::check`, `shared`, `invitation`, `issue`, `preview` and
    `redeem_digest`
    (`exec/src/space_instance/verbs.rs` and `invitations.rs`). An owner who adds
-   a reader to a Home all the same shows them every row that was stored without
-   the label of LABEL-130. The invitation says so, as every invitation does.
+   a reader to a Home can show them rows stored without the label of LABEL-130.
+   The other labels on those rows still limit what the reader sees. The
+   invitation says so, as every invitation does.
 6. **Answer.** This is a convention of the patterns, and the runtime has no case
    for it. An offer gets an optional field `answers`, a reference to an instance
    that its sender can read, normally the sender's Home. The interface

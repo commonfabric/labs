@@ -1030,6 +1030,7 @@ fn stored_roles(
 /// The audiences that the policies of a plan name for this person and that the store
 /// has no class for. Every projection for the person looks for all of them.
 fn unregistered_audiences(
+    space: [u8; 32],
     plan: &ExecutablePlan,
     roles: &BTreeMap<InputId, Vec<String>>,
     actor: commonfabric_core_store::events::PrincipalId,
@@ -1037,7 +1038,8 @@ fn unregistered_audiences(
 ) -> HostResult<Vec<commonfabric_core_kernel::Label>> {
     let mut missing = Vec::new();
     let name = did(&actor.0);
-    let readers = |def: &PolicyDef| crate::exec_core::audience(def, &name, roles);
+    let readers =
+        |def: &PolicyDef| crate::exec_core::space_audience(plan, space, def, &name, roles);
     let declared = plan.policies.values().flat_map(readers);
     let stored = crate::exec_core::stored_labels(plan, actor, readers);
     for label in declared.chain(stored) {
@@ -1112,7 +1114,7 @@ impl Live {
             .borrow_mut()
             .read(|s| stored_roles(s, &self.application.plans, installed, id, labels, |_| {}))?;
         let roles = inputs::people(roles);
-        unregistered_audiences(plan, &roles, actor, labels)
+        unregistered_audiences(self.core.space_id(), plan, &roles, actor, labels)
     }
 
     /// Adds the labels of an instance's policies for `actor` to the space.

@@ -17,7 +17,12 @@ type Own = readonly [{type: "https://commonfabric.org/cfc/atom/User"; subject: C
 type Pair = readonly [AnyOf<readonly [{type: "https://commonfabric.org/cfc/atom/User"; subject: CurrentPrincipal},
   {type: "https://commonfabric.org/cfc/atom/User"; subject: "bob"}]>];
 type Team = readonly [{type: "https://commonfabric.org/cfc/atom/User"; subject: "team"}];
-interface Entry { size: number; done: Default<boolean, false>; hint?: Confidential<number, Own> }
+interface Entry {
+  size: number;
+  done: Default<boolean, false>;
+  count: Confidential<Default<number, 0>, Own>;
+  hint?: Confidential<number, Own>;
+}
 type State = {
   own: Confidential<number, Own>;
   note: Confidential<Default<Text, "">, Own>;
@@ -262,6 +267,10 @@ fn a_value_keeps_the_acting_person_as_the_reader_of_its_place() {
     assert_eq!(*existence, everyone());
     assert_eq!(fields["size"], everyone());
     assert_eq!(fields["hint"], only(ACTOR));
+    assert_eq!(fields["count"], everyone());
+
+    let stored = store("s.shared.push({size: value, count: 0});", Label::default());
+    assert_eq!(stored.rows[0].1["count"], only(ACTOR));
 }
 
 /// A row keeps the readers that it got when it was added, also for what others

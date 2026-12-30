@@ -373,6 +373,26 @@ pub(crate) fn audience(
     })
 }
 
+/// A policy can refer to both the declaring space and an input of the instance.
+pub(crate) fn space_audience(
+    plan: &ExecutablePlan,
+    space: [u8; 32],
+    def: &PolicyDef,
+    name: &str,
+    roles: &PlanTable<InputId, Vec<String>>,
+) -> HostResult<Label> {
+    Ok(Label {
+        confidentiality: checked(commonfabric_core_exec::cfc::space_readers(
+            plan,
+            &def.confidentiality,
+            name,
+            space,
+            roles,
+        ))?,
+        ..Default::default()
+    })
+}
+
 fn private(name: &str) -> Label {
     Label {
         confidentiality: vec![vec![Atom::User(name.into())]],
@@ -708,23 +728,6 @@ impl BrowserBindings {
         Ok(labels)
     }
 
-    fn policy_label(
-        &self,
-        plan: &ExecutablePlan,
-        def: &PolicyDef,
-        name: &str,
-    ) -> HostResult<Label> {
-        Ok(Label {
-            confidentiality: checked(commonfabric_core_exec::cfc::space_readers(
-                plan,
-                &def.confidentiality,
-                name,
-                self.roots.space,
-            ))?,
-            ..Default::default()
-        })
-    }
-
     /// Lists the label classes that the store must hold before a policy of an
     /// installed plan is bound for a reader, and before a row of a writer is
     /// attested.
@@ -753,10 +756,11 @@ impl BrowserBindings {
                         .filter(|r| !r.is_empty())
                 })
                 .collect();
-            for roster in &rosters {
-                let readers = |def: &PolicyDef, name: &str| match roster {
-                    Some(roles) => audience(def, name, roles),
-                    None => self.policy_label(plan, def, name),
+            let empty = PlanTable::new();
+            for roster in rosters {
+                let roles = roster.unwrap_or(&empty);
+                let readers = |def: &PolicyDef, name: &str| {
+                    space_audience(plan, self.roots.space, def, name, roles)
                 };
                 for &principal in principals {
                     let name = subject(principal);
@@ -882,25 +886,18 @@ impl BrowserBindings {
                     .map(Option::as_ref),
             )?;
         }
-        if let Some(directory) = &state.selection.directory
-            && !directory.roles.is_empty()
-        {
-            crate::directory::application::inputs::bind_roster(
-                plan,
-                &directory.roles,
-                &mut policy,
-                labels,
-                actor.principal,
-            )
-            .ok_or("Invalid role bindings")?;
-        } else {
-            for (&id, def) in &plan.policies {
-                let binding = class(labels, self.policy_label(plan, def, &name)?)?;
-                policy.bindings.insert(id, binding);
-                let floors = checked(integrity_floor(&def.integrity, &name))?;
-                if !floors.is_empty() {
-                    policy.floors.insert(id, floors);
-                }
+        let empty = PlanTable::new();
+        let roles = state
+            .selection
+            .directory
+            .as_ref()
+            .map_or(&empty, |d| &d.roles);
+        for (&id, def) in &plan.policies {
+            let label = space_audience(plan, self.roots.space, def, &name, roles)?;
+            policy.bindings.insert(id, class(labels, label)?);
+            let floors = checked(integrity_floor(&def.integrity, &name))?;
+            if !floors.is_empty() {
+                policy.floors.insert(id, floors);
             }
         }
         policy.policy_space =

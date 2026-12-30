@@ -1940,9 +1940,9 @@ outside `Confidential` and `Default` innermost. For a private note use
 Protect the collection itself if even the existence of an entry is private.
 A label on a field alone can leave the count visible.
 
-A shared field, without `PerUser`, has one value for everybody. If its readers
-name `CurrentPrincipal`, the value belongs to the person who wrote it last, and
-it is unavailable to everybody else. Another person can still replace it by
+A shared field, without `PerUser`, has one value for everybody. If
+`CurrentPrincipal` is its only reader, only the person who wrote the value last
+can read it. Another person can still replace it by
 writing the field. A field of type `Text` keeps the history of its edits, so it
 stays with the person who wrote it first, and nobody else can write it. A
 handler that writes such a `Text` again and also writes a field that everybody

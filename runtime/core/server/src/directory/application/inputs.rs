@@ -745,19 +745,11 @@ pub(crate) fn stored_readers(
     let name = did(&actor.0);
     for policy in policies {
         let declared = &plan.policies[&policy];
-        let readers = match space {
-            Some(space) if roles.is_empty() => commonfabric_core_exec::cfc::space_readers(
-                plan,
-                &declared.confidentiality,
-                &name,
-                space,
-            )
-            .map_err(|_| invalid())?,
-            _ => {
-                let audience = exec_core::audience(declared, &name, &roles);
-                audience.map_err(|_| invalid())?.confidentiality
-            }
+        let audience = match space {
+            Some(space) => exec_core::space_audience(plan, space, declared, &name, &roles),
+            None => exec_core::audience(declared, &name, &roles),
         };
+        let readers = audience.map_err(|_| invalid())?.confidentiality;
         label.confidentiality.extend(readers);
     }
     Ok(label)

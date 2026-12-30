@@ -97,7 +97,7 @@ impl Live {
     ) -> Result<()> {
         let value = matches!(
             bindings.get(&input).map(|binding| &binding.source),
-            Some(Source::Value(_) | Source::Reference(_))
+            Some(Source::Value(_) | Source::Reference(_) | Source::Instance(_))
         );
         let mut policies = plan.policies.values();
         if !value || !policies.any(|policy| policy.confidentiality.names_actor()) {

@@ -1458,7 +1458,9 @@ impl Machine<'_, '_, '_> {
                         default,
                         &entry.site,
                     )?;
-                    self.keep_readers(key.relation, Some(*field), None, &mut value.label)?;
+                    // A default belongs to the row. Nobody wrote the field.
+                    let place = (!default).then_some(*field);
+                    self.keep_readers(key.relation, place, None, &mut value.label)?;
                 }
             }
         }
@@ -1748,7 +1750,10 @@ impl Machine<'_, '_, '_> {
                 (None, Some(constant), _) => {
                     // A command can be declared on the list even when its text
                     // column has no write condition of its own.
-                    if column.write_ceiling.is_some() || !self.plan.interface.commands.is_empty() {
+                    if column.write_ceiling.is_some()
+                        || column.floor.is_some()
+                        || !self.plan.interface.commands.is_empty()
+                    {
                         self.defaults.insert((key.clone(), *field));
                     }
                     self.constant_of(source, constant)?

@@ -635,13 +635,9 @@ pub fn space_readers(
     policy: &ir::Confidentiality,
     principal: &str,
     space: [u8; 32],
+    roles: &ir::PlanTable<ir::InputId, Vec<String>>,
 ) -> Result<Vec<Vec<Atom>>, Refusal> {
-    readers(
-        policy,
-        principal,
-        &ir::PlanTable::new(),
-        Some((plan, space)),
-    )
+    readers(policy, principal, roles, Some((plan, space)))
 }
 
 fn readers(

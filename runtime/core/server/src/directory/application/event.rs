@@ -6706,8 +6706,14 @@ impl super::Worker {
                 super::stored_roles(s, &self.plans, &installed, id, &mut labels, |_| {})
             })?;
             let roles = super::inputs::people(roles);
-            let missing = super::unregistered_audiences(&installed.plan, &roles, actor, &labels)
-                .map_err(|_| unlabeled())?;
+            let missing = super::unregistered_audiences(
+                self.space_id,
+                &installed.plan,
+                &roles,
+                actor,
+                &labels,
+            )
+            .map_err(|_| unlabeled())?;
             if !missing.is_empty() {
                 labels
                     .intern_labels(store, &missing)

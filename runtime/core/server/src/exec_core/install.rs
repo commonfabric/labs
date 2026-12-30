@@ -1670,7 +1670,7 @@ pub(crate) fn initial_state(
         .map(serde_json::from_slice)
         .transpose()?
         .unwrap_or_default();
-    let mut collections = BTreeSet::new();
+    let mut collections = BTreeMap::new();
     for (relation, field, value) in text {
         let def = plan
             .relations
@@ -1683,7 +1683,7 @@ pub(crate) fn initial_state(
         {
             return Err("Expected a space collection".into());
         }
-        collections.insert(RelationId(relation));
+        collections.insert(RelationId(relation), FieldId(field));
         seed.rows.push(SeedRow {
             relation,
             subject: None,
@@ -1734,16 +1734,19 @@ pub(crate) fn initial_state(
         Ok(Some(labels.write(store, |tx| tx.intern_class(readers))?))
     };
     for ((key, _), row) in &mut rows {
-        if !collections.contains(&key.relation) {
+        // seed_rows accepts one text row per relation. The installer gives
+        // one field. A default beside it has only the readers of the row.
+        let Some(&given) = collections.get(&key.relation) else {
             continue;
-        }
+        };
         if let Some(class) = stored(&mut labels, key.relation, None)? {
             row.labels.existence = class;
-        }
-        for &field in row.fields.keys() {
-            if let Some(class) = stored(&mut labels, key.relation, Some(FieldId(field)))? {
+            for &field in row.fields.keys() {
                 row.field_labels.insert(field, class);
             }
+        }
+        if let Some(class) = stored(&mut labels, key.relation, Some(given))? {
+            row.field_labels.insert(given.0, class);
         }
         index_classes(row, &plan.relations[&key.relation], &labels, |shape| {
             labels.find_class(shape)

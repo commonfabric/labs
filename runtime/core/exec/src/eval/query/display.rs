@@ -312,14 +312,52 @@ fn masked_fields(body: &Block, mut hidden: Vec<bool>, editors: bool) -> Result<V
     let [prefix @ .., record, array] = body.instructions.as_slice() else {
         return Err(Refusal::Refused);
     };
-    for instr in prefix {
+    mask_dependencies(prefix, &mut hidden, editors)?;
+    if let RecordNew { fields } = &record.operation
+        && let ArrayNew { elements } = &array.operation
+        && elements.as_slice() == [ValueId(hidden.len() as u32)]
+        && matches!(body.exit, Exit::Return { value: Some(v) } if v.0 as usize == hidden.len()+1)
+    {
+        return Ok(fields
+            .iter()
+            .filter(|e| hidden[e.value.0 as usize])
+            .map(|e| e.field)
+            .collect());
+    }
+    Err(Refusal::Refused)
+}
+
+/// A hidden value can supply an editor's text, but even inside a nested
+/// arm it must never choose which part of the page a person sees.
+fn mask_dependencies(
+    instructions: &[Instruction],
+    hidden: &mut Vec<bool>,
+    editors: bool,
+) -> Result<(), Refusal> {
+    use Operation::*;
+    for instr in instructions {
         let denied = |id: &ValueId| hidden.get(id.0 as usize).copied().unwrap_or(true);
         let affected = match &instr.operation {
             FieldGet { reference } if editors => denied(reference),
             RecordGet { record, .. } if editors => denied(record),
+            RecordNew { fields } if editors => fields.iter().any(|field| denied(&field.value)),
             Constant { .. } | OptionalNone | Null => false,
             Library { arguments, .. } => arguments.iter().any(denied),
             If { condition, yes, no } => {
+                if editors {
+                    if denied(condition) {
+                        return Err(Refusal::Refused);
+                    }
+                    for arm in [yes, no] {
+                        let mut args: Vec<_> = arm.arguments.iter().map(denied).collect();
+                        if args.contains(&true) {
+                            if !matches!(arm.body.exit, Exit::Yield { .. } | Exit::Return { .. }) {
+                                return Err(Refusal::Refused);
+                            }
+                            mask_dependencies(&arm.body.instructions, &mut args, true)?;
+                        }
+                    }
+                }
                 denied(condition) || yes.arguments.iter().chain(&no.arguments).any(denied)
             }
             NumberCompare { left, right, .. }
@@ -342,18 +380,7 @@ fn masked_fields(body: &Block, mut hidden: Vec<bool>, editors: bool) -> Result<V
         }
         hidden.push(affected);
     }
-    if let RecordNew { fields } = &record.operation
-        && let ArrayNew { elements } = &array.operation
-        && elements.as_slice() == [ValueId(hidden.len() as u32)]
-        && matches!(body.exit, Exit::Return { value: Some(v) } if v.0 as usize == hidden.len()+1)
-    {
-        return Ok(fields
-            .iter()
-            .filter(|e| hidden[e.value.0 as usize])
-            .map(|e| e.field)
-            .collect());
-    }
-    Err(Refusal::Refused)
+    Ok(())
 }
 
 // A record that rows receive as their last shared value. The compiler puts
@@ -455,6 +482,40 @@ mod tests {
         RecordNew {
             fields: (0..).zip(values).map(entry).collect(),
         }
+    }
+
+    #[test]
+    fn an_editor_can_mask_its_text_only_when_its_conditions_are_readable() {
+        let choose = |condition, inner| {
+            let arm = Box::new(Arm {
+                arguments: vec![ValueId(0), ValueId(1)],
+                body: block(2, vec![inner]),
+            });
+            Operation::If {
+                condition: ValueId(condition),
+                yes: arm.clone(),
+                no: arm,
+            }
+        };
+        let text = Operation::FieldGet {
+            reference: ValueId(1),
+        };
+        let page = |choice| {
+            block(
+                2,
+                vec![
+                    choice,
+                    record(&[2]),
+                    Operation::ArrayNew {
+                        elements: vec![ValueId(3)],
+                    },
+                ],
+            )
+        };
+        let mask = |choice| masked_fields(&page(choice), vec![false, true], true);
+        assert_eq!(mask(choose(0, text.clone())), Ok(vec![0]));
+        assert_eq!(mask(choose(1, text.clone())), Err(Refusal::Refused));
+        assert_eq!(mask(choose(0, choose(1, text))), Err(Refusal::Refused));
     }
 
     #[test]
