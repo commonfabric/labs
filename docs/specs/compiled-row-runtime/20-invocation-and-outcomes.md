@@ -436,14 +436,9 @@ event settles when its batch is durable. The request leaves afterward
   detail. Tag 5 carries the label of the disposition when the receipt
   shows only that observation, including a refusal without detail. A
   detail the client skips still occupies the detail slot and rules out
-  tag 5. The data of a class that the client does not know can be a detail
-  or a case, as `role` has. The client then accepts one label, under
-  either tag. It keeps the label of tag 5. It drops the label of tag 2
-  together with the detail, as for any detail it skips, and the outcome
-  then has no label ([TOOL-18](27-tool-providers.md)). Each tag carries
-  a nonzero session label identifier (u32) followed by its
-  length-delimited kernel label (CLIENT-20). A lookup can thus be read
-  without a subscription.
+  tag 5. Each tag carries a nonzero session label identifier (u32)
+  followed by its length-delimited kernel label (CLIENT-20). A lookup
+  can thus be read without a subscription.
 
   A stored receipt keeps the full label with the disposition clauses
   first. Its identifier is zero for a single label. Where the result

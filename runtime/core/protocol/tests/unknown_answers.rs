@@ -134,10 +134,10 @@ fn an_unknown_class_is_not_read_as_a_known_one() {
     }
 }
 
-/// A later class can state a case, as `role` does, or a detail. The label of the
-/// refusal then has the tag 5 or 2.
+/// The data of a later class is a detail, whose label has the tag 2. A later
+/// role is a case of a class that has no detail, so its label has the tag 5.
 #[test]
-fn an_unknown_class_with_data_is_read_with_either_label() {
+fn an_unknown_class_with_data_has_the_label_of_a_detail_and_a_later_role_has_not() {
     use commonfabric_core_protocol::outcome::{Disposition, ObservationLabel, encode_label};
     let label = ObservationLabel {
         id: 7,
@@ -159,18 +159,22 @@ fn an_unknown_class_with_data_is_read_with_either_label() {
     // The class, the length of its data, the case and the count of fields.
     let class = tag - 10;
     assert_eq!((bytes[class], bytes[tag]), (12, 5));
-    bytes[class] = LATER;
-    for (sent, kept) in [(5, Some(label)), (2, None)] {
+    for (class_sent, case, sent, kept) in [(LATER, 0, 2, None), (11, 200, 5, Some(label))] {
+        bytes[class] = class_sent;
+        bytes[tag - 5] = case;
         bytes[tag] = sent;
         let Some(Response::Settled(receipt)) = Response::decode(None, &bytes) else {
-            panic!("Expected a refusal with the label {sent}")
+            panic!("Expected a refusal of the class {class_sent}")
         };
         let Disposition::Refused { reason } = receipt.disposition else {
             panic!("Expected a refusal")
         };
-        assert_eq!(reason.class(), ReasonClass::Unknown(LATER));
+        assert_eq!(reason.class(), ReasonClass::Unknown(class_sent));
         assert_eq!(receipt.observation.as_deref(), kept.as_ref());
+        bytes[tag] = 7 - sent;
+        assert_eq!(Response::decode(None, &bytes), None, "{class_sent}");
     }
+    bytes[class] = LATER;
     let count = (tag - 4..tag).find(|&at| bytes[at] == 1).unwrap();
     bytes[count] = 2;
     for tags in [[5, 2], [2, 5], [5, 5]] {

@@ -203,6 +203,11 @@ named features.
   These messages do not state the length of what comes before the list, so a
   client that does not know the reason finds the list only if the reason brings
   no data there.
+
+  A class of refusal added later sends anything that it states beside its name
+  as a detail, so its label has tag 2
+  ([CALL-28](20-invocation-and-outcomes.md)). A client that does not know the
+  class skips the detail and drops this label.
 - **CONN-7.** A client lists the features it understands and the features
   it requires. The server refuses a session that requires a feature the
   server does not offer, and a session that does not list a feature the

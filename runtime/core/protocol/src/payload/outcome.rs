@@ -111,13 +111,8 @@ impl Response {
                 let Self::Settled(receipt) = &mut response else {
                     return None;
                 };
-                // A skipped detail still owns the observation slot. The data of
-                // an unknown class can be a detail or a case, so its one label
-                // can have either tag.
-                if tag == 5
-                    && had_unknown_detail
-                    && !(has_unknown_class(receipt) && std::mem::take(&mut skipped_detail))
-                {
+                // A skipped detail still owns the observation slot.
+                if tag == 5 && had_unknown_detail {
                     return None;
                 }
                 if tag == 2 && std::mem::take(&mut skipped_detail) {
@@ -382,14 +377,18 @@ fn read_reason(r: &mut Reader) -> Result<(Reason, bool)> {
 }
 
 /// Reads a class that states a case beside its name. A class with a case that
-/// this client does not know stays the class that it is. There is no other role.
+/// this client does not know stays the class that it is. A later role is an
+/// unknown class without a detail.
 fn stated(code: u8, bytes: &[u8]) -> Option<ReasonClass> {
     let &[case] = bytes else {
         return None;
     };
     let case = usize::from(case);
     match code {
-        11 => Role::ALL.get(case).copied().map(ReasonClass::Role),
+        11 => {
+            let role = Role::ALL.get(case).copied();
+            Some(role.map_or(ReasonClass::Unknown(code), ReasonClass::Role))
+        }
         12 => {
             let reason = SessionReason::ALL.get(case).copied();
             Some(ReasonClass::Session(reason.unwrap_or(SessionReason::Other)))
@@ -400,11 +399,6 @@ fn stated(code: u8, bytes: &[u8]) -> Option<ReasonClass> {
         }
         _ => None,
     }
-}
-
-fn has_unknown_class(receipt: &Outcome) -> bool {
-    matches!(&receipt.disposition, Disposition::Refused { reason }
-        if matches!(reason.class(), ReasonClass::Unknown(_)))
 }
 
 fn observation_tag(receipt: &Outcome) -> Option<u8> {
