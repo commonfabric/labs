@@ -3,6 +3,7 @@
 //! membership labels and per-user columns.
 
 use super::*;
+use crate::exec_core::part_state;
 use crate::{
     exec_core::{Handles, composition::Frame, mounts, wished_handles},
     http::{PlanAssets, root_view},
@@ -13,12 +14,15 @@ use commonfabric_core_exec::{
     client::{BrowserSubscription, projected, views},
     eval::Evaluator,
 };
+use commonfabric_core_kernel::FactoredLabel;
 use commonfabric_core_kernel::{Clearance, Label};
+use commonfabric_core_store::events::PrincipalId;
 use std::collections::BTreeSet;
 
 #[derive(Default)]
 pub(super) struct Windows {
     branch: Option<u64>,
+    classes: Option<LabelStore>,
     /// The stored pattern references of each instance on the page.
     origins: BTreeMap<[u8; 32], pattern::Origins>,
     patterns: pattern::Patterns,
@@ -146,6 +150,44 @@ impl DirectoryWindows<'_> {
 }
 
 impl mounts::Source for DirectoryWindows<'_> {
+    fn reader(&self) -> Option<PrincipalId> {
+        Some(self.peer.session.principal)
+    }
+
+    fn field(
+        &mut self,
+        at: &part_state::Address,
+        scope: Scope,
+        field: &FieldUse,
+    ) -> Option<Option<(commonfabric_core_store::schema::Value, FactoredLabel)>> {
+        let store = self.live.core.store();
+        let value = if scope == Scope::PerSession {
+            let key = at.tab(self.live.core.space_id(), field);
+            self.peer
+                .columns
+                .lock()
+                .expect("session columns")
+                .get(&key)
+                .cloned()
+        } else {
+            store
+                .read(|s| at.read(s, self.peer.session.principal, scope, field))
+                .ok()?
+        };
+        let Some(value) = value else {
+            return Some(None);
+        };
+        if self.windows.classes.is_none() {
+            self.windows.classes = Some(store.read(|s| Ok(LabelStore::load(s))).ok()?.ok()?);
+        }
+        let classes = self.windows.classes.as_ref()?;
+        classes.label(value.label)?;
+        Some(Some((
+            value.value,
+            classes.class_shape(value.label)?.clone(),
+        )))
+    }
+
     fn opens_parts(&self) -> bool {
         self.peer.verified.parts
     }
@@ -158,7 +200,13 @@ impl mounts::Source for DirectoryWindows<'_> {
         let installed = self
             .live
             .instance_plan(self.peer, id, self.windows.branch)?;
-        let bytes = installed.lock.as_deref()?;
+        let Some(bytes) = installed.lock.as_deref() else {
+            return crate::exec_core::install::installed_lock(
+                self.live.core.store(),
+                installed.hash,
+            )
+            .ok()?;
+        };
         commonfabric_core_compiler::PlanLock::parse(std::str::from_utf8(bytes).ok()?).ok()
     }
 
@@ -723,6 +771,8 @@ impl Live {
 
 /// The view and execution inputs of the handler at an application site.
 pub(super) struct Application {
+    pub parent: (Arc<PlanAsset>, bool),
+    pub state: part_state::Rows,
     pub page: PlanHash,
     pub plan: Arc<PlanAsset>,
     pub projection: Projection,
@@ -888,8 +938,11 @@ impl Live {
         projection.home_inputs = part.inputs;
         projection.external_fields.clear();
         projection.borrowed.clear();
+        let parent = (page.plan, projection.configured);
         projection.configured = false;
         Some(Application {
+            parent,
+            state: part.state,
             page: page.hash,
             plan: part.plan,
             projection,

@@ -209,6 +209,7 @@ impl super::Worker {
 fn changes_one_person(report: &BatchReport, plan: &ExecutablePlan) -> bool {
     !report.wal_retried
         && report.removed.is_empty()
+        && report.parts.iter().all(|(_, partition)| *partition != 0)
         && report.outbox.is_empty()
         && report.rule_firings.is_empty()
         && report.changed.iter().all(|(key, _)| {
@@ -513,6 +514,7 @@ impl Live {
         let delta = BatchReport {
             durable: report.durable.clone(),
             changed: report.changed.clone(),
+            parts: report.parts.clone(),
             ..Default::default()
         };
         let (queue, store, state, frame) = queue.committed(
@@ -1653,7 +1655,7 @@ impl Live {
                             return Err("Missing application receipt".into());
                         };
                         self.application.pending |= !report.outbox.is_empty();
-                        changed = !report.changed.is_empty();
+                        changed = !report.changed.is_empty() || !report.parts.is_empty();
                         personal = resume_rows.is_some()
                             && others.iter().all(|&id| id == instance)
                             && !consumes_claim
@@ -2510,6 +2512,7 @@ fn causes_rules(overlay: &EventOverlay, requests: &[OutboxRequest], effects: &Ef
     !overlay.upserts.is_empty()
         || !overlay.deletes.is_empty()
         || !overlay.personal_columns.is_empty()
+        || !overlay.parts.is_empty()
         || !requests.is_empty()
         || effects.call.is_some()
         || effects.child.is_some()
@@ -2807,6 +2810,8 @@ impl Execution<'_> {
             true
         });
         let mut applied_action = None;
+        let mut parent = None;
+        let mut state = crate::exec_core::part_state::Rows::new();
         let mut projection = if let Some(applied) = applied {
             let Input::Verb(peer, message, ..) = input else {
                 return Err(ReasonClass::Evidence);
@@ -2815,6 +2820,8 @@ impl Execution<'_> {
                 .take()
                 .or_else(|| self.live?.applied_action(peer, message, None))
                 .ok_or(ReasonClass::Evidence)?;
+            parent = Some(part.parent);
+            state = part.state;
             applied_action = part.action;
             part.projection
         } else {
@@ -3809,7 +3816,9 @@ impl Execution<'_> {
                 Change::Set(k, ..)
                 | Change::Remove(k)
                 | Change::Create(k, _)
-                | Change::MoveAfter(k, _) => plan.relations[&k.relation].scope != Scope::PerSession,
+                | Change::MoveAfter(k, _) => {
+                    state.contains_key(k) || plan.relations[&k.relation].scope != Scope::PerSession
+                }
                 _ => true,
             });
         }
@@ -4649,6 +4658,67 @@ impl Execution<'_> {
             };
             let relation = relation_key(k.relation);
             let def = &holder.relations[&k.relation];
+            if let Some(at) = state.get(&k) {
+                if let Some(minimum) = needed_role(def.scope, declared)
+                    && access.is_none_or(|role| role < minimum)
+                {
+                    return refuse(call::Reason::new(ReasonClass::missing_role(
+                        access, minimum,
+                    )));
+                }
+                let row = world.rows.get(&k).ok_or(ReasonClass::NotFound)?;
+                for (&field, datum) in &row.fields {
+                    if !set(field) {
+                        continue;
+                    }
+                    let column = FieldUse {
+                        relation: k.relation,
+                        field,
+                    };
+                    let value = commonfabric_core_store::instances::Labeled {
+                        label: class(&datum.label)?,
+                        value: client::encode_field(plan, known.fields[&field].ty.ty, datum)?,
+                    };
+                    if def.scope != Scope::PerSession {
+                        effects.parts.push((
+                            at.owner,
+                            at.column(&column),
+                            at.lineage,
+                            at.instance,
+                            plan.header.lineage,
+                        ));
+                    }
+                    match def.scope {
+                        Scope::PerSpace => {
+                            space = true;
+                            overlay.parts.insert((instance, 0));
+                            effects.shared_state.push((
+                                at.lineage,
+                                at.column(&column),
+                                at.owner,
+                                value,
+                            ));
+                        }
+                        Scope::PerUser => {
+                            let (page, configured) =
+                                parent.as_ref().ok_or(ReasonClass::NotFound)?;
+                            personal.insert(instance, (&***page, *configured));
+                            overlay.parts.insert((instance, policy.partition));
+                            effects.personal_state(
+                                instance,
+                                (at.lineage, at.column(&column), at.owner, value),
+                            );
+                        }
+                        Scope::PerSession => {
+                            let space = self.core.ok_or(ReasonClass::Policy)?.space_id();
+                            effects
+                                .session_columns
+                                .insert(at.tab(space, &column), value);
+                        }
+                    }
+                }
+                continue;
+            }
             // A personal or tab column has a separate destination. Leave the
             // shared occurrence untouched unless this event also writes it.
             let columns_only = overrides
@@ -4725,10 +4795,11 @@ impl Execution<'_> {
             let Some(row) = world.rows.get(&k) else {
                 if let Some(former) = former {
                     effects.left.insert((relation, id), former);
-                    if def.scope == Scope::PerSpace
-                        && holder.interface.field_scopes.iter().any(|(column, scope)| {
-                            column.relation == k.relation && *scope == Scope::PerUser
-                        })
+                    if !holder.sub_plans.is_empty()
+                        || (def.scope == Scope::PerSpace
+                            && holder.interface.field_scopes.iter().any(|(column, scope)| {
+                                column.relation == k.relation && *scope == Scope::PerUser
+                            }))
                     {
                         effects.removed_owners.push(k.id);
                     }

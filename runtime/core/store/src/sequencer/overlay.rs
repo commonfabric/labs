@@ -70,6 +70,7 @@ impl BatchView<'_> {
 /// The handler's view of preceding accepted writes and on-demand derivation.
 pub struct OverlayView<'a> {
     pub(super) classes: &'a [(crate::LabelClassId, commonfabric_core_kernel::FactoredLabel)],
+    pub(super) part_text: &'a [super::PartEdit],
     pub(super) owned: &'a [([u8; 32], super::OwnedWrite)],
     pub(super) current: &'a super::QueuedEvent,
     pub(super) replay_text: Option<&'a [super::PlaneRecord]>,
@@ -88,6 +89,15 @@ impl OverlayView<'_> {
         &self,
     ) -> &[(crate::LabelClassId, commonfabric_core_kernel::FactoredLabel)] {
         self.classes
+    }
+
+    /// Reads the last accepted edit of a part in this batch.
+    pub fn part_text(&self, field: super::text::Field) -> Option<&crate::instances::Labeled> {
+        self.part_text
+            .iter()
+            .rev()
+            .find(|edit| edit.field == field)
+            .map(|edit| &edit.write.value)
     }
 
     /// Returns only accepted writes from the current principal's partition.
@@ -240,6 +250,7 @@ pub(super) struct BatchRows {
     pub(super) sender_origins: crate::binding::sender::Origins,
     pub(super) changes: BTreeMap<RowKey, RowChange>,
     pub(super) personal_columns: BTreeSet<RowKey>,
+    pub(super) parts: BTreeSet<([u8; 32], u32)>,
     /// Mutated rows that were absent at both ends of the batch diff.
     pub(super) transient_deletes: BTreeSet<RowKey>,
     pub(super) touched: BTreeMap<u32, Option<[u8; 32]>>,

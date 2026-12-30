@@ -152,12 +152,9 @@ fn member_places(plan: &ExecutablePlan) -> impl Iterator<Item = bool> {
     })
 }
 
-/// The server composes a part that receives a collection or a writable
-/// stored field. A projected value alone cannot supply the row that the
-/// handler writes. A session field stays in the browser.
-///
-/// A projection has no values for the fields that a child keeps for itself, so
-/// a page with such a child stays with the browser.
+/// The server composes parts that receive a collection, a writable stored
+/// field or their own state. A projected value alone cannot supply the row
+/// that the handler writes.
 pub(crate) fn passes_storage<'a>(
     assets: &PlanAssets,
     plans: impl IntoIterator<Item = &'a ExecutablePlan>,
@@ -200,11 +197,15 @@ pub(crate) fn passes_storage<'a>(
                     });
                 if let SubPlanTarget::Plan { hash } = site.target
                     && let Some(child) = assets.entries.get(&hash)
-                    && lookups::keeps_field(&child.installed.verified(), |id| {
-                        site.bindings.contains_key(id) || bindings.contains_key(id)
-                    })
                 {
-                    return false;
+                    let bound =
+                        |id: &InputId| site.bindings.contains_key(id) || bindings.contains_key(id);
+                    let child = child.installed.verified();
+                    if part_state::keeps(&child, bound) {
+                        passes = true;
+                    } else if lookups::keeps_field(&child, bound) {
+                        return false;
+                    }
                 }
             }
         }
@@ -796,7 +797,6 @@ impl Demand {
         };
         // Only the server has the values and the plans of the instances that
         // references name, and can resolve a wish that the page leaves to a part.
-        // Only the browser has the fields that a part keeps.
         let parts = || drawn.iter().chain(&providers);
         let keeps_field = |hash: &PlanHash| {
             let asset = &assets.entries[hash];

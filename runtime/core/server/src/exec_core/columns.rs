@@ -236,6 +236,20 @@ pub fn fits_personal(
             )?;
         }
     }
+    if !plan.sub_plans.is_empty() {
+        let ordinary: BTreeSet<_> = plan
+            .interface
+            .field_scopes
+            .keys()
+            .map(|c| flag_key(plan, c))
+            .collect();
+        let parts = flags.iter().filter_map(|(lineage, site, owner, value)| {
+            (*lineage == plan.header.lineage && !ordinary.contains(site))
+                .then_some((*site, *owner, value))
+        });
+        bytes +=
+            snapshot.personal_part_bytes(plan.header.lineage, instance, actor, parts, deletes)?;
+    }
     Ok(bytes <= binding::PERSONAL_BYTES)
 }
 

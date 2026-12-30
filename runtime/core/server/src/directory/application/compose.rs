@@ -3980,6 +3980,8 @@ pub(super) struct Effects {
     pub left: BTreeMap<RowKey, super::Place>,
     /// The instance that owns a list pays for its personal fields.
     flags: BTreeMap<[u8; 32], Vec<PersonalColumn>>,
+    pub shared_state: Vec<PersonalColumn>,
+    pub parts: Vec<(Id, SiteId, LineageId, [u8; 32], LineageId)>,
 }
 
 /// A checked creation staged for the parent invocation's transaction.
@@ -4054,6 +4056,8 @@ impl Effects {
             && self.edit_labels == other.edit_labels
             && self.patterns == other.patterns
             && self.flags == other.flags
+            && self.parts == other.parts
+            && self.shared_state == other.shared_state
             && self.call == other.call
             && destination(self) == destination(other)
             && lenders(self).eq(lenders(other))
@@ -4086,6 +4090,7 @@ impl Effects {
         self.flags
             .values()
             .flatten()
+            .chain(&self.shared_state)
             .map(|(.., value)| &value.value)
             .chain(arguments)
     }
@@ -4099,6 +4104,7 @@ impl Effects {
     ) -> binding::Result<()> {
         if self.external.is_empty()
             && self.flags.is_empty()
+            && self.shared_state.is_empty()
             && self.removed_owners.is_empty()
             && self.child.is_none()
             && self.patterns.is_empty()
@@ -4116,6 +4122,17 @@ impl Effects {
         }
         for (lineage, pattern) in &self.patterns {
             pattern.save(writer, *lineage)?;
+        }
+        for &(owner, site, page, instance, child) in &self.parts {
+            writer.record_part(owner, site, page, instance, child)?;
+        }
+        for (lineage, site, owner, value) in &self.shared_state {
+            let key = StateKey {
+                lineage: *lineage,
+                site: *site,
+                partition: &[0],
+            };
+            writer.handle_state(key, *owner, value, |_, _| Ok(value.clone()))?;
         }
         for (lineage, site, owner, value) in self.flags.values().flatten() {
             let key = StateKey {
@@ -4432,6 +4449,10 @@ impl Effects {
     /// Writes that spend the person's allowance in this instance.
     pub(super) fn personal_columns(&self, instance: [u8; 32]) -> &[PersonalColumn] {
         self.flags.get(&instance).map_or(&[], Vec::as_slice)
+    }
+
+    pub(super) fn personal_state(&mut self, instance: [u8; 32], value: PersonalColumn) {
+        self.flags.entry(instance).or_default().push(value);
     }
 
     pub(super) fn flag(

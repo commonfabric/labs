@@ -263,12 +263,28 @@ impl CreatedPlans<'_> {
         let running = self
             .store
             .read(|s| s.created_plans(root.plan.header.lineage))?;
-        let stored = self.stored(running.iter().filter(|hash| !hashes.contains(hash)))?;
-        let current = if stored.is_empty() {
+        // An application with state needs the same declaration comparison
+        // as a created instance. There is no instance to move for a part.
+        let mut compare = running.clone();
+        let parts = if installed.old.sub_plans.is_empty() {
+            BTreeSet::new()
+        } else {
+            self.store
+                .read(|s| s.stored_parts(root.plan.header.lineage))?
+        };
+        let current = if parts.is_empty() && compare.iter().all(|hash| hashes.contains(hash)) {
             BTreeSet::new()
         } else {
             current()?
         };
+        if !parts.is_empty() {
+            for &hash in current.iter().filter(|h| !hashes.contains(h)) {
+                if parts.contains(&self.plan(hash)?.header.lineage) {
+                    compare.insert(hash);
+                }
+            }
+        }
+        let stored = self.stored(compare.iter().filter(|hash| !hashes.contains(hash)))?;
         let schemas: Vec<_> = stored.iter().map(Stored::schema).collect();
         let named = stored
             .iter()
@@ -350,7 +366,9 @@ impl CreatedPlans<'_> {
         let mut created = Created::default();
         let mut upgrades = BTreeMap::<usize, Vec<PlanHash>>::new();
         for step in steps {
-            upgrades.entry(step.next).or_default().push(step.from);
+            if running.contains(&step.from) {
+                upgrades.entry(step.next).or_default().push(step.from);
+            }
             created.open_to_reader.extend(step.report.open_to_reader);
             for (all, more) in [
                 (&mut created.changes, step.report.changes),

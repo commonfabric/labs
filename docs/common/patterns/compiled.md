@@ -1858,9 +1858,9 @@ including its conditions and lists. The instance saves the text. Without that
 offer, the shown editor is read-only. Open the instance's own page if its
 main template has an editor for the field.
 
-An editor in a pattern that the view applies stays read-only. The server
-cannot yet open that text by its path. Put the editor in the view itself,
-or show an instance that has it.
+A part such as `<Note />` can keep its own shared text. The server follows
+the path from the open page to the editor before it sends the text or accepts
+an edit. Two places that apply `Note` each have their own text.
 
 One session can have 1,024 editors open in each space. An editor past that
 number shows the text that was there when it opened, does not show later
@@ -1873,20 +1873,26 @@ stored reference. If a person types a draft there, the text does not appear, and
 the instance's handlers do not save it. Keep the draft in a `PerUser` field if
 other pages show the instance.
 
-**Limitation for stored fields in a part.**
-A pattern that a page applies as an element, such as
-`<Rating recipe={recipe} />`, can keep `PerSession` fields of its own where the
-browser draws the parts. Where the server draws them, for example because the
+**Stored fields in a part.**
+A part such as `<Rating recipe={recipe} />` can keep a number of stars of
+its own. Give the field a default, for example `PerUser<Default<number, 0>>`.
+The first write stores it. Each place that applies the part has its own
+value. In a list of stored recipes the rating stays with its recipe when the
+list changes order or a filter hides it. Removing the recipe removes the
+rating. Use `PerSpace` for one value that everyone who can read it shares.
+`PerUser` gives each person a separate value. Declare who may read the
+value if it must stay private.
+
+A part can keep `PerSession` fields of its own where the browser draws the parts. Where the server draws them, for example because the
 page also shows the result of `generateText`, a part with such a field is
 missing. Where the browser draws them, a part can be missing if one part of the
 page has such a field and the page passes a list or a `Verb` to that part or to
 another one. To make it work everywhere, keep the field in the page, so that no
 part has a `PerSession` field of its own. Pass the part the value, and pass a
 handler of the page as a `Verb` for its control.
-A part cannot store other data yet. If the page omits a `PerUser` or shared field, the part
-reads its declared default without storing it. Without a default, the place of
-the part shows "This page does not exist, or you cannot open it." The rest of
-the page works.
+
+If the page omits a required input that has no default, the place of the part
+shows "This page does not exist, or you cannot open it." The rest of the page works.
 A part that fails for another reason shows the same text. Where the browser
 draws the parts, they share the limits of the page. Reaching one of these
 limits ends the page.
@@ -1901,7 +1907,7 @@ field's label and write rules still apply.
 If a part keeps a `PerSession` field, keep the writer of the stored field in
 the page and pass the handler as a `Verb`. The compiler gives a notice
 (`DATA-36`) for a handler that needs storage the part cannot use, including a
-field the part would store itself. A page can also show an
+list the part would store itself. A page can also show an
 [instance](#show-another-instances-view) of the pattern, which stores its own
 fields.
 

@@ -601,10 +601,27 @@ pub async fn save_pattern(
     revision: u64,
     source: &str,
 ) -> (u64, commonfabric_core_compiler::PlanLock) {
+    use commonfabric_core_abi::source::SaveResult;
+    let (revision, result) = try_save_pattern(addr, space, lock, revision, source).await;
+    let SaveResult::Accepted { lock, .. } = &result else {
+        panic!("{result:?}")
+    };
+    let lock = commonfabric_core_compiler::PlanLock::parse(std::str::from_utf8(lock).unwrap());
+    (revision.unwrap(), lock.unwrap())
+}
+
+/// Sends a save that can also return diagnostics about stored data.
+pub async fn try_save_pattern(
+    addr: std::net::SocketAddr,
+    space: [u8; 32],
+    lock: &commonfabric_core_compiler::PlanLock,
+    revision: u64,
+    source: &str,
+) -> (Option<u64>, commonfabric_core_abi::source::SaveResult) {
     use commonfabric_core_abi::{
         administration::{Condition, Options},
         session::ClientKind,
-        source::{LockMode, SaveResult, SourceBundle, SourceMessage},
+        source::{LockMode, SourceBundle, SourceMessage},
     };
     use futures_util::StreamExt;
     let (mut owner, _) = open_kind(format!("ws://{addr}/ws"), 1, ClientKind::Row).await;
@@ -628,13 +645,8 @@ pub async fn save_pattern(
     owner.send(Message::Binary(save.into())).await.unwrap();
     let reply = owner.next().await.unwrap().unwrap().into_data();
     let (message, options) = SourceMessage::decode_with(&reply).unwrap();
-    let SourceMessage::SavePatternResult {
-        result: SaveResult::Accepted { lock, .. },
-        ..
-    } = &message
-    else {
+    let SourceMessage::SavePatternResult { result, .. } = message else {
         panic!("{message:?}")
     };
-    let lock = commonfabric_core_compiler::PlanLock::parse(std::str::from_utf8(lock).unwrap());
-    (options.revision.unwrap(), lock.unwrap())
+    (options.revision, result)
 }
