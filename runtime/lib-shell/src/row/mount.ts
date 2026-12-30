@@ -521,6 +521,7 @@ export async function mountPattern(
       setTheme,
       whenSettled: () => drawing.whenSettled(),
       gesturesEntered: () => drawing.gesturesEntered(),
+      journalUnsent: () => drawing.journalUnsent(),
       close: () => {
         closed = true;
         // The host gives its waiting events to the journal first.
@@ -778,10 +779,14 @@ export async function mountAddress(
     return active?.close().catch(report);
   }
 
-  function finish(cause: EndCause, unconfirmed = session.unsaved) {
+  function finish(cause: EndCause, listed?: readonly UnconfirmedAction[]) {
     if (done) return;
     done = true;
     stopRenewals();
+    // The view holds the actions made without a connection. The session takes
+    // them only until it closes.
+    pattern?.journalUnsent();
+    const unconfirmed = listed ?? session.unsaved;
     session.close(pattern?.subscriptions);
     const closing = release();
     unsaved.close();

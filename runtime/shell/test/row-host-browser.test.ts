@@ -1012,6 +1012,22 @@ async function drive(page: Page) {
         await endedAs("first", "closed");
         expect(await unconfirmed()).toBe("11");
 
+        // It also names an action made without a connection.
+        await mount("first");
+        await counter("first", 12).waitFor();
+        network.down = true;
+        for (const session of sessions.filter((s) => s.open)) {
+          session.page.close();
+        }
+        await heard(false);
+        await page.evaluate(watchPress);
+        await counter("first", 12).click();
+        await page.evaluate("press");
+        await page.evaluate(() => host.close("first"));
+        await endedAs("first", "closed");
+        expect(await unconfirmed()).toBe("12");
+        network.down = false;
+
         // So does a mount that fails, here because its element left the page
         // while the mount opened the address again.
         await act(12);
@@ -1104,6 +1120,31 @@ async function drive(page: Page) {
   } finally {
     await Promise.all([listed.shutdown(), unlisted.shutdown()]);
   }
+}
+
+/**
+ * Runs in the page. The page's global `press` resolves when the page has read
+ * the worker's answer to the next press.
+ */
+function watchPress() {
+  const post = Worker.prototype.postMessage;
+  const press = new Promise((resolve) => {
+    Worker.prototype.postMessage = function (
+      this: Worker,
+      message: { id?: number; entry?: string },
+      transfer?: Transferable[] | StructuredSerializeOptions,
+    ) {
+      const options = Array.isArray(transfer) ? { transfer } : transfer;
+      if (message.entry === "submit") {
+        Worker.prototype.postMessage = post;
+        this.addEventListener("message", ({ data }) => {
+          if (data.id === message.id) setTimeout(resolve);
+        });
+      }
+      post.call(this, message, options);
+    };
+  });
+  Object.assign(globalThis, { press });
 }
 
 // Playwright's stable Chrome channel on headless Linux images.
