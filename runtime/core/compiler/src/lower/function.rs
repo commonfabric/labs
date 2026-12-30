@@ -4305,6 +4305,18 @@ impl<'a> Lower<'a, '_> {
         Ok((field, self.read_type(&ty), default))
     }
 
+    fn command_column(&self, columns: Columns, field: FieldId) -> bool {
+        let Columns::Stored(relation) = columns else {
+            return false;
+        };
+        let column = FieldUse { relation, field };
+        self.plan
+            .interface
+            .commands
+            .values()
+            .any(|columns| columns.contains(&column))
+    }
+
     /// Evaluates the argument once and translates local record slots to
     /// durable field IDs. The caller fills omitted columns and checks the write.
     pub(super) fn creation_fields(
@@ -4347,7 +4359,13 @@ impl<'a> Lower<'a, '_> {
                     ) {
                     let optional = self.optional(ty);
                     let value = self.expected(f, &p.value, optional)?;
-                    self.present_or(f, value, default)?
+                    // Keep the presence of a command until the runtime knows
+                    // whether the handler supplied the text (RUN-15).
+                    if self.command_column(columns, FieldId(field)) {
+                        value
+                    } else {
+                        self.present_or(f, value, default)?
+                    }
                 } else {
                     self.expected(f, &p.value, ty)?
                 };
@@ -4435,7 +4453,7 @@ impl<'a> Lower<'a, '_> {
             let value = self
                 .convert_checked_value(f, value, target, Some(&source.ty))
                 .map_err(|error| self.locate(&f.file, span, error))?;
-            let value = if use_default {
+            let value = if use_default && !self.command_column(columns, FieldId(field)) {
                 self.present_or(f, value, default)?
             } else {
                 value
@@ -4468,9 +4486,11 @@ impl<'a> Lower<'a, '_> {
         let mut field_checks = false;
         for (&id, def) in &rel.fields {
             if !def.ty.optional && !fields.iter().any(|e| e.field == id.0) {
-                // Nobody writes the default of a protected field, so the plan
-                // leaves the field out and the runtime fills it in (LANG-120).
-                if def.write_ceiling.is_some()
+                // Only the runtime can fill in a default without treating it as
+                // a handler write (LANG-120). A command declared on a list
+                // covers even a column without its own write condition.
+                if (def.write_ceiling.is_some()
+                    || self.command_column(Columns::Stored(relation), id))
                     && def.default.is_some()
                     && rel.owner_column != Some(id)
                 {
