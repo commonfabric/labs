@@ -194,7 +194,7 @@ describe("usage tile", () => {
     expect(queries[0].query).toContain("INTERVAL 72 HOUR");
     expect(queries[0].query).toContain("TO_JSON_STRING(labels)");
     expect(queries[0].query).toContain(
-      "'memory-router-(usage|client-settings)'",
+      "'memory-router-(usage-hour|usage-ceiling|client-settings)'",
     );
     expect(queries[0].query).toMatch(/ORDER BY timestamp$/);
 
@@ -280,7 +280,10 @@ describe("usage tile", () => {
         status: "good",
         sub: "0 B an hour · report 25m ago · AI 12%",
       });
-      expect((await pageOf(tile, "/usage")).html).toContain("120 of 1,000");
+      expect((await pageOf(tile, "/usage-details")).html).toContain("120 of 1,000");
+      const { html } = await pageOf(tile, "/usage");
+      expect(html).toContain("No requests were refused");
+      expect(html).toContain('href="/usage-details#ai"');
     });
 
     it("is orange near an AI ceiling and red past one", async () => {
@@ -303,7 +306,7 @@ describe("usage tile", () => {
       expect(await tile.collect(context(TABLES, AI))).toMatchObject({
         status: "good",
       });
-      expect((await pageOf(tile, "/usage")).html).toContain(
+      expect((await pageOf(tile, "/usage-details")).html).toContain(
         "Today's number is not reported yet.",
       );
     });
@@ -314,7 +317,7 @@ describe("usage tile", () => {
       await tile.collect(context(TABLES, AI));
       answers.ai_usage = () => new Response("", { status: 403 });
       await expect(tile.collect(context(TABLES, AI))).rejects.toThrow("403");
-      const first = await pageOf(tile, "/usage");
+      const first = await pageOf(tile, "/usage-details");
       expect(first.html).toContain("The AI counter's lines cannot be read since");
       expect(first.html).toContain("120 of 1,000");
       expect((await pageOf(tile)).html).not.toContain("cannot be read");
@@ -322,7 +325,7 @@ describe("usage tile", () => {
       answers.ai_usage = () => queryResult([soFar(130)]);
       answers.x_usage = () => new Response("", { status: 403 });
       await expect(tile.collect(context(TABLES, AI))).rejects.toThrow("403");
-      const { html } = await pageOf(tile, "/usage");
+      const { html } = await pageOf(tile, "/usage-details");
       expect(html).toContain("The routers' reports cannot be read since");
       expect(html).toContain("130 of 1,000");
     });
@@ -332,7 +335,7 @@ describe("usage tile", () => {
       await expect(tile.collect(context(TABLES, "x; DROP")))
         .rejects.toThrow("AI_USAGE_TABLE");
       expect(queries.map(({ query }) => query).join()).not.toContain("DROP");
-      const { html } = await pageOf(tile, "/usage");
+      const { html } = await pageOf(tile, "/usage-details");
       expect(html).toContain("The AI counter's lines cannot be read");
       expect(html).toContain("have no hourly limit");
 
@@ -340,7 +343,7 @@ describe("usage tile", () => {
       const other = createUsage(() => NOW);
       await expect(other.collect(context("x; DROP", AI)))
         .rejects.toThrow("ROUTER_USAGE_TABLES");
-      expect((await pageOf(other, "/usage")).html).toContain("120 of 1,000");
+      expect((await pageOf(other, "/usage-details")).html).toContain("120 of 1,000");
     });
 
     it("is red for a passed limit also while the other source fails", async () => {
@@ -379,7 +382,7 @@ describe("usage tile", () => {
         }));
       const tile = createUsage(() => NOW);
       await tile.collect(context(TABLES, AI));
-      expect((await pageOf(tile, "/usage")).html).toContain("4 clients passed");
+      expect((await pageOf(tile, "/usage-details")).html).toContain("4 clients passed");
       expect((await pageOf(tile)).html).not.toContain("4 clients passed");
     });
   });

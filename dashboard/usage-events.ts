@@ -19,6 +19,7 @@ import {
   type HourFinding,
   hourFindings,
   lastLine,
+  refusalHours,
   type Router,
   type RouterUsage,
   type SettingsRead,
@@ -75,11 +76,11 @@ interface Stretch {
   last: HourFinding;
 }
 
-/** The findings of `router`, with those of consecutive hours taken together. */
-function stretches(router: Router): Stretch[] {
+/** `findings` of one router, with those of consecutive hours taken together. */
+function stretches(findings: readonly HourFinding[]): Stretch[] {
   const found: Stretch[] = [];
   const open = new Map<string, Stretch>();
-  for (const finding of hourFindings(router)) {
+  for (const finding of findings) {
     const key = `${finding.kind} ${finding.about}`;
     const before = open.get(key);
     if (before && before.last.hour + HOUR_MS === finding.hour) {
@@ -226,7 +227,7 @@ function settingsEvents(router: Router): UsageEvent[] {
 }
 
 const routerEvents = (router: Router): UsageEvent[] => [
-  ...stretches(router).map((stretch) => stretchEvent(stretch, router.name)),
+  ...stretches([...hourFindings(router), ...refusalHours(router)]).map((stretch) => stretchEvent(stretch, router.name)),
   ...settingsEvents(router),
 ];
 

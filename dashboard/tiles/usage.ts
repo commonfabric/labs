@@ -3,7 +3,8 @@
  * Memory routers, from the hourly reports that the routers write
  * (`router-usage.ts`), or a service that calls AI models, from what the AI
  * gateway's token counter logs (`ai-usage.ts`). The page behind it,
- * `usage-page.ts`, shows where every limit stands and a history of events.
+ * `usage-overview.ts`, says how clients are served and what needs attention.
+ * `usage-page.ts` shows where every limit stands and a history of events.
  * `router-usage-page.ts` draws the routers' reports hour by hour.
  *
  * An old report is no fault: a router writes an hour's report when the next
@@ -66,7 +67,7 @@ function aiShare({ ai, aiFailure }: UsageRead, now: number): string {
 
 /** The view of what was `read`, as it stands at `now`. */
 export function usageView(read: UsageRead, now: number): TileView {
-  const link = { href: USAGE_PATH, hint: "limits, AI use and history" };
+  const link = { href: USAGE_PATH, hint: "problems, limits, AI use and history" };
   const usage = read.routers ?? { deployments: [], damaged: [], silent: [] };
   const routers = usage.deployments.flatMap((one) => one.routers);
   const written = lastWritten(usage);

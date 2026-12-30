@@ -10,9 +10,14 @@
 import { maxOf } from "@commonfabric/collections/math";
 
 import { aiToday } from "./ai-usage.ts";
-import { ROUTER_USAGE_HOURS } from "./config.ts";
+import {
+  ROUTER_USAGE_HOURS,
+  USAGE_COMPARE_HOURS,
+  USAGE_HEAVY_PART,
+} from "./config.ts";
 import type { LivePageContent } from "./live-page.ts";
 import {
+  type Held,
   HOUR_MS,
   lastWritten,
   settingsHeld,
@@ -35,12 +40,10 @@ import {
   type UsageRead,
 } from "./usage-page.ts";
 import {
-  clientsText,
-  HEAVY_PART,
+  atLeast,
   hourText,
   lastReported,
   nearestLimit,
-  outOf,
   plural,
   type Problem,
   problems,
@@ -66,6 +69,10 @@ function figure(name: string, value: string, about: string): string {
   }</b><span>${escapeHtml(about)}</span></div>`;
 }
 
+/** At least how many clients an hour had. One router alone counts exactly. */
+const leastOf = ({ clients, clientsLeast }: Totals) =>
+  `${clients > clientsLeast ? "at least " : ""}${groupDigits(clientsLeast)}`;
+
 function top(read: UsageRead, found: readonly Problem[], now: number): string {
   const { status, text, about } = verdict(read, found, now);
   const last = lastReported(read, now);
@@ -79,7 +86,7 @@ function top(read: UsageRead, found: readonly Problem[], now: number): string {
   <div class="figures">${
     figure(
       "clients served",
-      last ? clientsText(last) : "—",
+      last ? leastOf(last) : "—",
       last
         ? age > HOUR_MS
           ? `in an hour that ended ${compactSpan(age)} ago`
@@ -88,15 +95,13 @@ function top(read: UsageRead, found: readonly Problem[], now: number): string {
     )
   }${
     figure(
-      "refused something",
-      !last ? "—" : refused === 0 ? "0" : `${groupDigits(refused)} or more`,
-      last
-        ? `${outOf(last, last.refused)}; ${
-          broken === 0
-            ? "no stream broke"
-            : `a stream broke for ${groupDigits(broken)} or more`
-        }`
-        : "",
+      "had requests refused",
+      !last ? "—" : refused === 0 ? "none" : `at least ${groupDigits(refused)}`,
+      !last
+        ? ""
+        : broken === 0
+        ? "no stream broke"
+        : `a stream broke for ${atLeast(last.troubled["broken-streams"], last)}`,
     )
   }${figure("response time", "—", "not measured yet")}${
     figure(
@@ -108,8 +113,11 @@ function top(read: UsageRead, found: readonly Problem[], now: number): string {
 }
 
 function card(one: Problem): string {
-  const command = one.command
-    ? `<code>${escapeHtml(one.command)}</code>`
+  const [login, read] = one.commands ?? [];
+  const command = login && read
+    ? `<small>Open a shell on the router's host:</small><code>${
+      escapeHtml(login)
+    }</code><small>Then, on that host:</small><code>${escapeHtml(read)}</code>`
     : "";
   const row = (name: string, text: string) =>
     `<dt>${name}</dt><dd>${text}</dd>`;
@@ -138,34 +146,30 @@ const HIGH = 96;
 const LOW = 64;
 const GAP = 30;
 
-/** What the hours together show of one client's load and others' trouble. */
+/**
+ * What the hours together show of one client's load and others' trouble. The
+ * two are compared only with enough hours of either kind.
+ */
 function together(hours: readonly Totals[]): string {
   const trouble = hours.filter(({ refused }) => refused.least > 0);
-  if (trouble.length === 0) {
-    return `No client was refused anything in the ${
+  const calm = hours.filter(({ refused }) => refused.least === 0);
+  const heavy = (some: readonly Totals[]) =>
+    some.filter(({ clients, busiestShare }) =>
+      clients > 1 && (busiestShare ?? 0) >= USAGE_HEAVY_PART
+    ).length;
+  const said = trouble.length === 0
+    ? `No requests were refused in the ${
+      plural(hours.length, "hour")
+    } that the routers reported.`
+    : `Clients had requests refused in ${trouble.length} of the ${
       plural(hours.length, "hour")
     } that the routers reported.`;
-  }
-  const heavy = (hour: Totals) =>
-    hour.clients > 1 && (hour.busiestShare ?? 0) >= HEAVY_PART;
-  const both = trouble.filter(heavy).length;
-  const without = hours.filter((hour) => heavy(hour) && hour.refused.least === 0);
-  const half = `${Math.round(100 * HEAVY_PART)}%`;
-  const said = `Clients were refused something in ${
-    plural(trouble.length, "hour")
-  } of ${groupDigits(hours.length)}.`;
-  if (both === 0) {
-    return `${said} In none of these did one client receive ${half} of all data.`;
-  }
-  return `${said} In ${
-    trouble.length === 1 ? "that hour" : `${groupDigits(both)} of these`
-  }, one client received at least ${half} of all data. ` +
-    (without.length === 0
-      ? "That never happened in an hour without a refusal."
-      : `That also happened in ${
-        plural(without.length, "hour")
-      } without a refusal.`) +
-    " Hours that agree do not show that one is the cause of the other.";
+  if (Math.min(trouble.length, calm.length) < USAGE_COMPARE_HOURS) return said;
+  return `${said} One client received at least ${
+    Math.round(100 * USAGE_HEAVY_PART)
+  }% of all data in ${heavy(trouble)} of these ${trouble.length} hours, and in ${
+    heavy(calm)
+  } of the ${calm.length} others. Hours that agree do not show that one is the cause of the other.`;
 }
 
 /** Clients in trouble, and the busiest client's part, hour by hour. */
@@ -197,8 +201,8 @@ function effect(read: UsageRead, now: number): string {
     const share = one.busiestShare;
     const text = [
       `${utc(one.hour)} UTC`,
-      `clients: ${clientsText(one)}`,
-      `refused something: at least ${groupDigits(one.refused.least)}`,
+      `clients: ${leastOf(one)}`,
+      `had requests refused: at least ${groupDigits(one.refused.least)}`,
       `with a stream that broke: at least ${groupDigits(broken)}`,
       share === undefined
         ? "nothing was sent"
@@ -218,10 +222,10 @@ function effect(read: UsageRead, now: number): string {
         step.toFixed(1)
       }" height="${HIGH + GAP + LOW}"><title>${text}</title></rect>`;
   });
-  const half = HIGH + GAP + LOW * (1 - HEAVY_PART);
+  const half = HIGH + GAP + LOW * (1 - USAGE_HEAVY_PART);
   const legend = [
     ["all", "clients"],
-    ["refused", "refused something"],
+    ["refused", "had requests refused"],
     ["broken", "had a stream that broke, or left without closing"],
     ["share", "the busiest client's part of all data sent"],
   ].map(([kind, text]) => `<span><i class="${kind}"></i>${text}</span>`);
@@ -234,11 +238,30 @@ function effect(read: UsageRead, now: number): string {
   }" preserveAspectRatio="none" role="img" aria-label="clients, those in trouble, and the busiest client's part of all data, in each hour"><line x1="0" x2="${WIDTH}" y1="${HIGH}" y2="${HIGH}"/><line class="half" x1="0" x2="${WIDTH}" y1="${half}" y2="${half}"/>${
     columns.join("")
   }</svg></div><div class="axis"><span>${utc(start)}</span><span>dashed line: one client receives ${
-    Math.round(100 * HEAVY_PART)
+    Math.round(100 * USAGE_HEAVY_PART)
   }% of all data</span><span>${utc(end)} UTC</span></div><div class="legend">${
     legend.join("")
   }</div></figure>
-    <p class="note">A client is a key. A person can have several, and a client of two routers counts at each, so the numbers are given as the least and the most. A gap is an hour that no router reported, as when nobody used it. The reports do not say whether the busiest client is among those in trouble.</p></section>`;
+    <p class="note">A client is a key. A person can have several, and a client of two routers counts at each, so each number is the highest of one router: at least so many. A gap is an hour that no router reported, as when nobody used it. The reports do not say whether the busiest client is among those in trouble.</p></section>`;
+}
+
+/** How many clients the routers of one deployment block, and until when. */
+function blocksHeld(held: readonly Held[]): [Status, string] {
+  if (held.length === 0) return ["unknown", "No router says."];
+  const said = new Set(held.map(({ blocks }) => JSON.stringify(blocks ?? null)));
+  if (said.size > 1) {
+    return ["warn", "The routers do not hold the same blocks. See the details."];
+  }
+  const { blocks } = held[0];
+  if (!blocks) return ["unknown", "The routers do not report them yet."];
+  if (blocks.held === 0) return ["good", "None in force."];
+  const [first] = blocks.ends;
+  return [
+    "good",
+    `${plural(blocks.held, "client is", "clients are")} blocked.${
+      first === undefined ? "" : ` The first block ends ${utc(first)} UTC.`
+    }`,
+  ];
 }
 
 /** How each part of the system stands, and what the page cannot see. */
@@ -250,13 +273,16 @@ function parts(read: UsageRead, now: number): string {
   for (const { deployment, held } of routers
     ? settingsHeld(routers.history, now)
     : []) {
+    const name = deployment.replace("memory-router-", "");
     rows.push([
-      `Routers: ${deployment}`,
+      `Routers of ${name}`,
       held.length > 0 ? "good" : "unknown",
       held.length > 0
-        ? `${plural(held.length, "router")} known to run`
-        : "no router is known to run",
+        ? `${plural(held.length, "router")} known to run.`
+        : "No router is known to run.",
     ]);
+    const [status, text] = blocksHeld(held);
+    rows.push([`Blocks in ${name}`, status, text]);
   }
   const hosts = last?.troubled["streams-refused-by-host"].least ?? 0;
   const broken = last?.troubled["broken-streams"].least ?? 0;
@@ -364,7 +390,8 @@ const STYLES = `
   h3{font-size:16px;font-weight:600;margin:0 0 8px;display:flex;align-items:baseline;gap:9px}
   dl{display:grid;grid-template-columns:112px 1fr;gap:5px 14px;margin:0;font-size:13px;line-height:1.45}
   dt{color:var(--text-muted)}dd{margin:0;min-width:0}
-  code{display:block;margin-top:7px;padding:7px 10px;background:var(--page);border:1px solid var(--border);border-radius:6px;font-size:12px;overflow-x:auto;white-space:nowrap}
+  code{display:block;margin-top:7px;padding:7px 10px;background:var(--page);border:1px solid var(--border);border-radius:6px;font-size:12px;overflow-wrap:anywhere}
+  dd small{display:block;margin-top:8px;color:var(--text-muted)}dd small+code{margin-top:3px}
   dd a,nav a,.more a{color:var(--accent);text-decoration:none}
   .said{font-size:14px;margin:0 0 10px;line-height:1.45}
   figure{margin:0;background:var(--surface);border:1px solid var(--border);border-radius:8px;padding:12px 14px}

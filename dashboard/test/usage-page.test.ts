@@ -5,7 +5,7 @@ import { describe, it } from "@commonfabric/test-support/test";
 import { aiDays, aiToday, DAY_MS, readAiUsage } from "../ai-usage.ts";
 import { type AllUsage, limitsNow, readUsage } from "../router-usage.ts";
 import { usageEvents } from "../usage-events.ts";
-import { usagePage } from "../usage-page.ts";
+import { usageDetailsPage } from "../usage-page.ts";
 import {
   finalLines,
   reachedLine,
@@ -35,7 +35,7 @@ const eventsOf = (...rows: string[][]) =>
 const aiEventsOf = (...rows: string[][]) =>
   usageEvents(undefined, readAiUsage(rows));
 const page = (routers: string[][], ai?: string[][], address = "") =>
-  usagePage(
+  usageDetailsPage(
     { routers: routersOf(...routers), ai: ai && readAiUsage(ai) },
     NOW,
     new URLSearchParams(address),
@@ -427,7 +427,7 @@ describe("usageEvents()", () => {
   });
 });
 
-describe("usagePage()", () => {
+describe("usageDetailsPage()", () => {
   const quiet = report(A, HOUR, "everything", "requests", {
     max: 5,
     ceiling: 100,
@@ -573,7 +573,7 @@ describe("usagePage()", () => {
   });
 
   it("is gray while a source cannot be read, and does not call that good", () => {
-    const { body, status } = usagePage({
+    const { body, status } = usageDetailsPage({
       routers: routersOf(quiet),
       ai: readAiUsage([]),
       aiFailure: { since: NOW, reason: "HTTP 403" },
@@ -581,7 +581,7 @@ describe("usagePage()", () => {
     expect(status).toBe("unknown");
     expect(body).toContain("since 2026-12-22 06:26 UTC: HTTP 403");
     expect(body).not.toContain("Nothing is near a limit");
-    expect(usagePage({}, NOW).body).not.toContain("Nothing is near a limit");
+    expect(usageDetailsPage({}, NOW).body).not.toContain("Nothing is near a limit");
   });
 
   it("is red when the source that answered says that a limit is passed", () => {
@@ -592,7 +592,7 @@ describe("usagePage()", () => {
       ceiling: 10,
     });
     const status = (row: string[], which: "routersFailure" | "aiFailure") =>
-      usagePage({
+      usageDetailsPage({
         routers: routersOf(row),
         ai: readAiUsage([]),
         [which]: failure,
@@ -601,7 +601,7 @@ describe("usagePage()", () => {
     expect(status(near, "aiFailure")).toBe("unknown");
     // What was read before the fault may no longer hold.
     expect(status(past, "routersFailure")).toBe("unknown");
-    expect(usagePage({
+    expect(usageDetailsPage({
       routersFailure: failure,
       ai: readAiUsage([reachedLine(HOUR, 0, "loom", 6, 5)]),
     }, NOW).status).toBe("bad");
@@ -817,7 +817,7 @@ describe("usagePage()", () => {
       const { body } = page(starts, undefined, address);
       const names = body.match(/memory-router-x-r\d+(?=<\/td><\/tr>)/g) ?? [];
       for (const name of names) seen.push(name);
-      address = body.match(/href="\/usage\?([^"#]*)#history">older/)?.[1]
+      address = body.match(/href="\/usage-details\?([^"#]*)#history">older/)?.[1]
         .replaceAll("&amp;", "&");
     }
     expect(seen).toHaveLength(250);

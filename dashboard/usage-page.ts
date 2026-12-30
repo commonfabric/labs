@@ -109,18 +109,18 @@ export function aiFindings(usage: AiUsage, now: number): Finding[] {
       const what = `${who} passed the daily limit of ${
         groupDigits(ceiling)
       } tokens${at}, ${effect}. ${again}`;
-      found.push({ kind: "past", what });
+      found.push({ kind: "past", topic: "ai", what, service, refusing });
     } else if (earlier && spent >= (ceiling ?? earlier.ceiling)) {
       const what = `${who} passed the daily limit of ${
         groupDigits(earlier.ceiling)
       } tokens at ${
         clock(earlier.at)
       } UTC. The counter has started again since, and counts from zero`;
-      found.push({ kind: "past", what });
+      found.push({ kind: "past", topic: "ai", what, service, refusing });
     } else if (ceiling !== undefined && tokens >= USAGE_NEAR * ceiling) {
       const share = Math.floor(100 * tokens / ceiling);
       const what = `${who} used ${share}% of the daily limit. ${again}`;
-      found.push({ kind: "near", what });
+      found.push({ kind: "near", topic: "ai", what, service, refusing });
     }
   }
   return found;

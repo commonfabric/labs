@@ -140,6 +140,26 @@ export const ROUTER_USAGE_HOURS = 72;
 export const USAGE_HISTORY_DAYS = 90;
 export const USAGE_NEAR = 0.8;
 
+// When the usage page calls trouble of clients bad: from this many clients, and
+// from this part of them. Below that it is only a warning.
+export const USAGE_MANY_CLIENTS = 3;
+export const USAGE_MANY_PART = 0.1;
+
+// The part of the clients whose streams break in one hour before the page has a
+// card for it. A client that leaves without closing counts among them.
+export const USAGE_BROKEN_PART = 0.25;
+
+// The page gives a part of the clients in percent from this many of them on.
+export const USAGE_PERCENT_CLIENTS = 20;
+
+// The part of all data from which one client is said to load the system, and how
+// many hours with refusals, and how many without, it takes to compare the two.
+export const USAGE_HEAVY_PART = 0.5;
+export const USAGE_COMPARE_HOURS = 5;
+
+// How many hours of a day's AI use it takes to say where the use is going.
+export const USAGE_PROJECT_HOURS = 2;
+
 // Tile display windows and status thresholds (tune here).
 export const TRUST_GOOD = 90, TRUST_WARN = 75; // first-try-green %
 export const DUR_GOOD = 12, DUR_WARN = 20; // median CI minutes
