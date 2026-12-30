@@ -1,5 +1,5 @@
-//! What the binary gives the loop: the configuration's profiles and
-//! destinations, the factory of tool providers, and the machine's clock.
+//! What the binary gives the loop: the configuration's profiles,
+//! the factory of tool providers, and the machine's clock.
 
 use std::{
     collections::BTreeMap,
@@ -12,13 +12,11 @@ use harness_browsing::Browsing;
 use harness_external_tools::ExternalTools;
 use harness_fabric::Fabric;
 use harness_knowledge::Knowledge;
-use harness_loop::{BoxFuture, Clock, Destinations, Fault, Profiles, Provider, Providers};
+use harness_loop::{BoxFuture, Clock, Fault, Profiles, Provider, Providers};
 use harness_records::{
-    Boundary, Class, Destination, Digest, Label, Profile, ProfileName, ProviderEntry,
-    ProviderSource, SnapshotProfile, Timestamp,
+    Boundary, Class, Digest, Profile, ProfileName, ProviderEntry, ProviderSource, SnapshotProfile,
+    Timestamp,
 };
-
-use crate::configuration::DestinationLabels;
 
 /// The providers built into the binary, by the name a profile's entry
 /// states, which the capability description lists (RUN-2).
@@ -53,19 +51,9 @@ impl Profiles for NamedProfiles {
     }
 }
 
-/// The labels of destinations (AGENT-56).
-pub(crate) struct LabeledDestinations(pub(crate) DestinationLabels);
-
-impl Destinations for LabeledDestinations {
-    fn label(&self, destination: &Destination) -> Option<Label> {
-        self.0.label(destination)
-    }
-}
-
 /// Makes the provider of a profile's entry.
 pub(crate) struct ConfiguredProviders {
     pub(crate) work: PathBuf,
-    pub(crate) destinations: DestinationLabels,
     pub(crate) home: PathBuf,
     pub(crate) scripts: BTreeMap<String, Digest>,
 }
@@ -90,18 +78,11 @@ impl Providers for ConfiguredProviders {
     }
 
     fn provider(&self, entry: &ProviderEntry) -> Result<Arc<dyn Provider>, Fault> {
-        let destination = || {
-            entry
-                .destination
-                .as_ref()
-                .and_then(|d| self.destinations.label(d))
-        };
         match &entry.source {
             ProviderSource::ToolEndpoint(_) => Ok(Arc::new(ExternalTools::new(entry)?)),
-            ProviderSource::BuiltIn { provider, .. } if provider == "sandbox" => Ok(Arc::new(
-                harness_sandbox::Sandbox::new(entry, &self.work)?
-                    .with_release(destination().unwrap_or_default()),
-            )),
+            ProviderSource::BuiltIn { provider, .. } if provider == "sandbox" => {
+                Ok(Arc::new(harness_sandbox::Sandbox::new(entry, &self.work)?))
+            }
             ProviderSource::BuiltIn { provider, settings } if provider == "fabric" => {
                 Ok(Arc::new(Fabric::new(settings)?))
             }
@@ -109,7 +90,7 @@ impl Providers for ConfiguredProviders {
                 Ok(Arc::new(Knowledge::new(entry, &self.home, &self.work)?))
             }
             ProviderSource::BuiltIn { provider, .. } if provider == "browsing" => {
-                Ok(Arc::new(Browsing::new(entry, destination())?))
+                Ok(Arc::new(Browsing::new(entry)?))
             }
             ProviderSource::BuiltIn { provider, .. } if provider == "web" => {
                 Ok(Arc::new(harness_web::Web::new(entry)?))

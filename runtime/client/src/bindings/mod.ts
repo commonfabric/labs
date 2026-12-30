@@ -233,6 +233,7 @@ export function bindSelect(element: DomElement, change?: EventHandle<string>) {
 }
 
 export {
+  isPersonAddress,
   type PeopleProvider,
   type PersonAnswer,
   type PersonReference,

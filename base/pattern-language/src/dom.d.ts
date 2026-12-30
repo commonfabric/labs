@@ -2951,6 +2951,7 @@ interface CFAlertElement extends CFHTMLElement {}
 interface CFVStackElement extends CFHTMLElement {}
 interface CFMessageInputElement extends CFHTMLElement {}
 interface CFSubmitInputElement extends CFHTMLElement {}
+interface CFAccessElement extends CFHTMLElement {}
 interface CFPersonInputElement extends CFHTMLElement {}
 interface CFPeopleElement extends CFHTMLElement {}
 interface CFPatternInstallElement extends CFHTMLElement {}
@@ -5354,6 +5355,10 @@ declare global {
       "cf-submit-input": CFDOM.DetailedHTMLProps<
         CFSubmitInputAttributes<CFSubmitInputElement>,
         CFSubmitInputElement
+      >;
+      "cf-access": CFDOM.DetailedHTMLProps<
+        CFHTMLAttributes<CFAccessElement>,
+        CFAccessElement
       >;
       "cf-person-input": CFDOM.DetailedHTMLProps<
         CFPersonInputAttributes<CFPersonInputElement>,

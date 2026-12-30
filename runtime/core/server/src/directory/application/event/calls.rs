@@ -91,10 +91,10 @@ impl Edits {
         plan: PlanHash,
         event: &EventMessage,
     ) -> Self {
-        let returned = ui.returned.take().map(|values| client::SessionResult {
+        let returned = ui.returned.take().map(|changes| client::SessionResult {
             event: event.client_event_id.clone(),
             plan,
-            values,
+            changes,
         });
         Self {
             mounted: mounted.as_ref().map(Arc::downgrade),
@@ -1326,7 +1326,7 @@ impl Live {
 
         // From here on the event passes the checks of a direct call.
         let handler = receiver.export.handler;
-        let required = verb_role(provider.plan.executable(), handler);
+        let required = verb_role(provider.plan.executable(), handler).unwrap_or(Role::Reader);
         let maker = delivery.maker();
         let session = maker.as_deref().filter(|_| call.limited);
         if call.limited && session.is_none() {
@@ -1510,8 +1510,8 @@ impl Live {
         effects.creator_delegate = call.delegate;
         let others = effects.others().map(|(id, _)| *id).collect::<Vec<_>>();
         let person = (actor, maker.as_deref());
-        let mut issues =
-            self.stage_issues(&queued, person, call.instance, &installed, &mut overlay)?;
+        let mut issues = causes_rules(&overlay, &requests, &effects)
+            && self.stage_issues(&queued, person, call.instance, &installed, &mut overlay)?;
         for (target, plan) in effects.others() {
             if *target != call.instance {
                 issues |= self.stage_issues(&queued, person, *target, plan, &mut overlay)?;

@@ -364,6 +364,7 @@ fn reviewed_with_card(
         snapshot_digest: snapshot_digest(&shown, sha256).unwrap(),
         discloses_digest: discloses_digest(&shown, sha256).unwrap(),
         inputs_digest: discloses_digest(&inputs, sha256).unwrap(),
+        acts: vec![],
     };
     let detail = Value::Record([(0, Value::text(&value.into()))].into());
     let mut signed = wire::Signed {
@@ -3155,6 +3156,13 @@ async fn reviewed_after_edit(source: &str, change: ReviewEdit) -> HostResult<()>
     assert_original_disclosure(dir, 7, 79, 0, original)
 }
 
+fn assert_review_snapshot(payload: &[u8], slice: &[u8]) {
+    // These controls disclose a title and no space acts. The three digests
+    // end the signed review.
+    let digests = payload.last_chunk::<96>().unwrap();
+    assert_eq!(sha256(slice), digests[..32]);
+}
+
 fn assert_original_disclosure(
     dir: &Path,
     space: u8,
@@ -3182,10 +3190,7 @@ fn assert_original_disclosure(
         .unwrap();
     let (payload, slice) =
         evidence[4..].split_at(u32::from_le_bytes(evidence[..4].try_into()?) as usize);
-    assert_eq!(
-        sha256(slice),
-        payload[payload.len() - 96..payload.len() - 64]
-    );
+    assert_review_snapshot(payload, slice);
     assert!(slice.windows(title.len()).any(|w| w == title));
     assert!(slice.ends_with(&record.events[index].plan_hash));
     store.park()?;
@@ -3305,10 +3310,7 @@ async fn reviewed_slice_survives_history_trim_and_missing_claim_blocks_recovery(
         payload,
         event.signature.unwrap().signature().unwrap(),
     )?;
-    assert_eq!(
-        sha256(slice),
-        payload[payload.len() - 96..payload.len() - 64]
-    );
+    assert_review_snapshot(payload, slice);
     assert!(payload.windows(6).any(|w| w == br"\u006c"));
     assert!(slice.windows(4).any(|w| w == b"Room"));
     assert!(slice.ends_with(&hash.0));

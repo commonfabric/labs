@@ -15,7 +15,9 @@ import {
   type Bytes,
   type Control,
   decodeControl,
+  decodeServerMessage,
   encodeControl,
+  encodeMessage,
   spaceArguments,
 } from "@commonfabric/client/protocol";
 import { describe, it } from "@commonfabric/test-support/test";
@@ -33,6 +35,7 @@ import {
 } from "../../client/integration/directory.ts";
 import { newestBuild } from "../../client/src/boot/reload.ts";
 import { RowDriver } from "../../client/src/driver/mod.ts";
+import { hasRoute } from "../../client/src/protocol/codec.ts";
 import {
   detachDelegation,
   didFromDigest,
@@ -122,6 +125,7 @@ globalThis.host = {
     mounts.set(id, mount);
     mount.ended.then((end) => {
       const reason = end.message?.reason;
+      element.dataset.lost = end.unconfirmed?.map((a) => a.label).join() ?? "";
       element.dataset.ended = end.kind + (reason ? " " + reason : "");
     });
   },
@@ -233,11 +237,35 @@ interface Network {
   /** Sessions that opened with this chain receive nothing more. */
   silent?: string;
 
-  /** Each session that opens with this chain is lost at its first request. */
+  /**
+   * Each session that opened with this chain loses its connection as soon as
+   * it sends its first request.
+   */
   lost?: string;
 
-  /** Called for each socket that closed for that reason. */
+  /** Called for each signed action that the page sends. */
+  onAction?: () => void;
+
+  /** Called for each socket that closed because the network was down. */
   onRefused?: () => void;
+
+  /** Called for each session that lost its connection after it opened. */
+  onLost?: () => void;
+
+  /** The number of next sockets that the server refuses as unavailable. */
+  unavailable: number;
+
+  /** Called for each socket that the server refused as unavailable. */
+  onUnavailable?: () => void;
+
+  /**
+   * The first session that opens with this chain is refused its view. Unless
+   * `onWithheld` is set, the next two sockets are refused as unavailable.
+   */
+  withheld?: string;
+
+  /** Called when a session is refused its view. */
+  onWithheld?: () => void;
 }
 
 /** One session socket of the page, as its route saw it. */
@@ -270,6 +298,18 @@ async function routeSessions(page: Page, server: string, network: Network) {
       network.onRefused?.();
       return;
     }
+    if (network.unavailable) {
+      network.unavailable--;
+      route.send(Buffer.from(encodeControl({
+        kind: "refused",
+        reason: "unavailable",
+        features: [],
+        retryAfterMs: 100,
+      })));
+      route.close();
+      network.onUnavailable?.();
+      return;
+    }
     const upstream = route.connectToServer();
     const session: Session = { kind: "", chain: "", open: true, page: route };
     sessions.push(session);
@@ -286,6 +326,7 @@ async function routeSessions(page: Page, server: string, network: Network) {
         closed();
         route.close();
         upstream.close();
+        network.onLost?.();
         return;
       }
       if (typeof message !== "string" && !session.kind) {
@@ -300,9 +341,33 @@ async function routeSessions(page: Page, server: string, network: Network) {
           session.chain = control.chain[0]?.toHex() ?? "";
         }
       }
+      if (message[5] === 41) network.onAction?.();
       upstream.send(message);
     });
     upstream.onMessage((message) => {
+      if (session.chain && session.chain === network.withheld) {
+        const bytes = new Uint8Array(message as Buffer);
+        const reply = hasRoute(bytes[5])
+          ? decodeServerMessage(bytes)
+          : undefined;
+        const asked = reply?.kind === "first"
+          ? reply
+          : reply?.kind === "frame"
+          ? reply.deltas.find((d) => d.requestId)
+          : undefined;
+        if (reply && "seq" in reply && asked?.requestId) {
+          if (network.onWithheld) network.onWithheld();
+          else network.unavailable = 2;
+          route.send(Buffer.from(encodeMessage({
+            kind: "refusal",
+            seq: reply.seq,
+            subId: asked.subId,
+            requestId: asked.requestId,
+            reason: "refused",
+          })));
+          return;
+        }
+      }
       if (session.chain !== network.silent || !session.chain) {
         route.send(message);
       }
@@ -391,7 +456,7 @@ async function drive(page: Page) {
         }
         listed.publish(build, deployment, served);
         unlisted.publish(build, deployment, served);
-        const network: Network = { down: false };
+        const network: Network = { down: false, unavailable: 0 };
         const sessions = await routeSessions(page, deployment.url, network);
         const ready = () =>
           page.locator("body[data-ready=true]").waitFor({ state: "attached" });
@@ -455,7 +520,27 @@ async function drive(page: Page) {
             [first, owner.did],
           ),
         ).toEqual([owner.did, did, expect.any(String)]);
+        // A mount whose element leaves the page stops waiting.
+        const waiting = Promise.withResolvers<void>();
+        network.unavailable = Infinity;
+        network.onUnavailable = waiting.resolve;
+        const gone = page.evaluate((a) => {
+          const element = document.createElement("section");
+          element.id = "gone";
+          document.body.append(element);
+          return host.failure("gone", a);
+        }, address);
+        await waiting.promise;
+        await page.evaluate(() => document.getElementById("gone")!.remove());
+        expect(await gone).toBe("The element left the page");
+        const attempts = { after: 0 };
+        network.onUnavailable = () => attempts.after++;
+
+        // An unavailable server delays a mount and does not end it.
+        network.unavailable = 2;
         await mount("first");
+        expect(network.unavailable).toBe(0);
+        expect(attempts.after).toBe(2);
         await mount("second");
         await both(1);
         expect(sessions.map((s) => s.kind)).toEqual(["engine", "engine"]);
@@ -556,19 +641,23 @@ async function drive(page: Page) {
 
         // So does the server's notice of a restart, after the interval it
         // states.
-        for (const session of sessions.filter((s) => s.open)) {
-          session.page.send(Buffer.from(encodeControl({
-            kind: "closing",
-            reason: "restart",
-            retryAfterMs: 200,
-          })));
-          session.page.close();
-        }
+        const restart = () => {
+          for (const session of sessions.filter((s) => s.open)) {
+            session.page.send(Buffer.from(encodeControl({
+              kind: "closing",
+              reason: "restart",
+              retryAfterMs: 200,
+            })));
+            session.page.close();
+          }
+        };
+        restart();
         await counter("first", 4).click();
         await kept(5);
 
         // The page also learns of the loss when a renewal's new connection
-        // drops while the journal asks for the answer to a click.
+        // drops while the journal asks for the answer to a click. Either view
+        // can be the first to move.
         await page.evaluate(() => {
           host.connections.length = 0;
         });
@@ -587,6 +676,16 @@ async function drive(page: Page) {
         network.lost = undefined;
         await heard(true);
         await kept(6);
+        // Each view reports one loss and one return, or nothing where it lost
+        // no connection.
+        await page.waitForFunction(() =>
+          host.connections.findLast(([id]) => id === "second")?.[1] !== false
+        );
+        const told = await page.evaluate(() => host.connections);
+        const toldBy = (view: string) =>
+          told.filter(([id]) => id === view).map(([, now]) => now);
+        expect(toldBy("first")).toEqual([false, true]);
+        expect([[], [false, true]]).toContainEqual(toldBy("second"));
         expect(await page.evaluate(() => host.errors)).toEqual([]);
 
         // After a reload the page restores the renewed device.
@@ -595,11 +694,32 @@ async function drive(page: Page) {
         const restored = await page.evaluate(() => host.restore());
         expect(restored?.slice(0, 2)).toEqual([owner.did, did]);
         await mount("first");
-        await counter("first", 6).waitFor();
+        await mount("second");
+        await both(6);
+
+        // Views wait while a server that restarted refuses sessions. The
+        // intervals between attempts are short again in the new page.
+        await stale(6);
+        restart();
+        network.unavailable = 3;
+        await counter("first", 6).click();
+        await kept(7);
+        expect(network.unavailable).toBe(0);
+        expect(await page.evaluate(() => host.errors)).toEqual([]);
+        // The host hears of the wait once, and not of each attempt.
+        await heard(true);
+        expect(
+          await page.evaluate(() =>
+            host.connections.filter(([id]) => id === "first").map(([, now]) =>
+              now
+            )
+          ),
+        ).toEqual([false, true]);
 
         // A core that cannot read the pattern's plan ends its own mount, so
         // that the host serves the newest build. When that build has the same
         // core, the host learns that the page cannot be shown.
+        await page.evaluate(() => host.close("second"));
         const refusing = refusingCore("invalid_plan");
         served.set("/old.wasm", refusing);
         await page.evaluate(
@@ -621,11 +741,114 @@ async function drive(page: Page) {
         ]);
         await page.evaluate(() => host.close("third"));
         served.set(core, readable);
-        await counter("first", 6).waitFor();
+        await counter("first", 7).waitFor();
+
+        // A view that the server refused is drawn from the start, also when
+        // the server description cannot be read, a socket closes before it
+        // opens a session, and a session loses its connection before the view
+        // is there. The host hears of one loss and one return. The intervals
+        // between attempts are short again in a new mount.
+        await page.evaluate(() => host.close("first"));
+        await mount("first");
+        await counter("first", 7).waitFor();
+        await page.evaluate(() => {
+          host.connections.length = 0;
+        });
+        const redrawn = delegation(
+          owner,
+          did,
+          deployment.identity,
+          2_700_000n,
+        );
+        const description = new URL("/.well-known/cf-server", deployment.url)
+          .href;
+        const faults: string[] = [];
+        network.withheld = detached(redrawn);
+        network.onWithheld = () => {
+          network.withheld = undefined;
+          network.down = true;
+        };
+        network.onRefused = () => {
+          faults.push("socket");
+          network.down = false;
+          network.lost = detached(redrawn);
+        };
+        network.onLost = () => {
+          faults.push("session");
+          network.lost = undefined;
+        };
+        await page.route(description, async (route) => {
+          if (!network.down || faults.length) return await route.fallback();
+          faults.push("description");
+          await route.abort();
+        });
+        await page.evaluate((s) => host.renew(s), redrawn);
+        await heard(false);
+        await heard(true);
+        await counter("first", 7).waitFor();
+        await page.unroute(description);
+        network.onWithheld = network.onRefused = network.onLost = undefined;
+        expect(faults).toEqual(["description", "socket", "session"]);
+        expect(
+          await page.evaluate(() => host.connections.map(([, now]) => now)),
+        ).toEqual([false, true]);
+        expect(await page.evaluate(() => host.errors.splice(0))).toHaveLength(
+          1,
+        );
+
+        // The host hears that a view is gone when the server refuses it and
+        // is then unavailable. The connection was not lost before.
+        await page.evaluate(() => {
+          host.connections.length = 0;
+        });
+        const barred = delegation(
+          owner,
+          did,
+          deployment.identity,
+          3_000_000n,
+        );
+        network.withheld = detached(barred);
+        network.onUnavailable = () => network.withheld = undefined;
+        await page.evaluate((s) => host.renew(s), barred);
+        await heard(false);
+        await heard(true);
+        await counter("first", 7).waitFor();
+        expect(network.unavailable).toBe(0);
+        expect(
+          await page.evaluate(() => host.connections.map(([, now]) => now)),
+        ).toEqual([false, true]);
+        expect((await page.evaluate(() => host.errors.splice(0))).length)
+          .toBeGreaterThan(0);
+
+        // A message that the server could not read ends the mount. The page
+        // does not connect again, and names the action that had no answer.
+        network.silent = detached(barred);
+        const acted = Promise.withResolvers<void>();
+        network.onAction = acted.resolve;
+        await counter("first", 7).click();
+        await acted.promise;
+        const opened = sessions.length;
+        for (const session of sessions.filter((s) => s.open)) {
+          session.page.send(Buffer.from(encodeControl({
+            kind: "closing",
+            reason: "protocol",
+          })));
+          session.page.close();
+        }
+        await endedAs("first", "ended protocol");
+        const unconfirmed = () =>
+          page.locator("#first").evaluate((element) => element.dataset.lost);
+        expect(await unconfirmed()).toBe("7");
+        expect(await page.locator("#first").innerHTML()).toBe("");
+        expect(sessions).toHaveLength(opened);
+        network.silent = undefined;
+        await mount("first");
+        await counter("first", 8).waitFor();
 
         // A revocation ends the mount, and the host learns why.
         await revoke(deployment, owner, home, did);
         await endedAs("first", "ended authority");
+        expect(await unconfirmed()).toBe("");
         expect(await page.locator("#first").innerHTML()).toBe("");
 
         // A delegation that is not renewed ends the mount when it expires.
@@ -635,7 +858,7 @@ async function drive(page: Page) {
           [delegation(owner, brief, deployment.identity, 15_000n), owner.did],
         );
         await mount("third");
-        await counter("third", 6).waitFor();
+        await counter("third", 8).waitFor();
         await endedAs("third", "ended authority");
         expect(await page.locator("#third").innerHTML()).toBe("");
         expect(await page.evaluate(() => host.errors)).toEqual([]);

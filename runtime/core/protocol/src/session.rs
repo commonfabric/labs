@@ -48,6 +48,10 @@ pub const RELEASE_SESSION: &str = "release-session";
 /// so the server sends their addresses and draws none of them (CLIENT-41).
 pub const PARTS: &str = "parts";
 
+/// The feature name for the lists of a tab: an answer to an event states what
+/// the run changed in them (CLIENT-143).
+pub const TAB_LIST_CHANGES: &str = "tab-list-changes";
+
 /// Encodes a release with just its session route.
 pub fn release(session: u32) -> Option<Vec<u8>> {
     Routing {
@@ -170,6 +174,7 @@ pub enum Closing {
     Expired,
     Authority,
     Features,
+    Protocol,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -455,6 +460,7 @@ impl Control {
                     [1] => Closing::Expired,
                     [2] => Closing::Authority,
                     [3] => Closing::Features,
+                    [4] => Closing::Protocol,
                     _ => return Err(Error::Encoding),
                 },
                 retry_after_ms: f.optional_u32(2)?,

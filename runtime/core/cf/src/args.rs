@@ -626,7 +626,7 @@ pub enum Command {
         #[arg(long)]
         sender: Option<String>,
     },
-    /// Review recovery at a history position
+    /// Restore the space at a history position
     Recover { space: String, position: u64 },
     /// Review deletion of the entire space
     Delete { space: String },

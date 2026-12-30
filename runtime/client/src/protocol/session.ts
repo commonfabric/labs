@@ -119,7 +119,13 @@ const refusals = [
   "authentication",
   "unavailable",
 ] as const;
-const endings = ["restart", "expired", "authority", "features"] as const;
+const endings = [
+  "restart",
+  "expired",
+  "authority",
+  "features",
+  "protocol",
+] as const;
 
 /** Terminal responses carry no space information. */
 export type EndSession =

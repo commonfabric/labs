@@ -420,7 +420,9 @@ states that the verb admits a principal whose role is `sender`, and
 - **LANG-27.** Every policy value resolves at compile time to a constant. A
   declaration given through a value the compiler cannot resolve, and a
   declaration the compiler cannot carry into the plan exactly, are compile
-  errors. No policy type is treated as transparent.
+  errors. No policy type is treated as transparent. An exchange rule that
+  requires `TransformedBy` compiles with a notice, because no server gives
+  this evidence yet and the rule therefore never applies.
 - **LANG-28.** A policy type has its meaning by its definition, resolved to
   its declaration. A local alias of a policy type means what the type it
   names means, and a pattern-local type with the same spelling as a policy
@@ -1477,9 +1479,9 @@ const add = handler<{ kind: CardKind; flavor: Flavor }, { cards: Card[] }>(
   sent. Nobody has to be reading: what sends it is the data and not demand. In
   the user scope it is sent for a user by that user's own act: a commit of
   theirs after which the event has a value for them, or their first read of
-  the call's value while it has one. Nothing is sent for a user who may not
-  write to the space. Once they may, their next commit or the next view that
-  they open sends it. No person's event is sent because another person wrote
+  the call's value while it has one. A reader's commit sends the event, but
+  opening a view sends it only for someone who may write to the space.
+  No person's event is sent because another person wrote
   or looked ([EFFECT-61](10-effects-and-agents.md)). An author
   holds a send back by making the event `undefined`, and asks for another by
   changing the key. A later change of `event` under the same key sends

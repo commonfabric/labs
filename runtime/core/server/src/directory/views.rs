@@ -188,7 +188,7 @@ fn export(id: u32, name: &str, kind: ExportKind) -> Export {
             "unname" => "Release a name.",
             "invite" => "Issue the reviewed invitation.",
             "redeem" => "Join using an invitation.",
-            "recover" => "Restore retained state after review.",
+            "recover" => "Restore retained state to this point.",
             "undo" => "Reverse the changes still owned by an event.",
             "merge" => "Replay the branch inputs in order.",
             _ => return export,

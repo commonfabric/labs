@@ -129,7 +129,6 @@ fn a_direct_request_ends_with_the_reason_when_its_profile_may_not_see_the_space(
     let mut world = World::new(vec![says("done")], json!({}));
     world.profile.ceiling = harness_records::Label(readable(&[1]));
     world.write_profiles();
-    world.configure(&json!({"gateways":{"kit":{"service":world.profile.ceiling}}}));
     let mut worker = pattern.start(&world, 2, 30_000);
     let result = worker.event(RESULT);
     pattern.check_arguments(&worker, &result, PRIVATE_SPACE);
@@ -142,12 +141,13 @@ fn a_private_key_raises_the_conversation_of_a_request() {
     let mut world = World::with_bakery(vec![calls("list_flavors", json!({})), held(says("done"))]);
     world.profile.ceiling.0.confidentiality =
         vec![vec![commonfabric_core_kernel::Atom::User(did(1))]];
-    world.profile.providers[0].destination = Some(harness_records::Destination::ToolEndpoint {});
+    let harness_records::ProviderSource::ToolEndpoint(endpoint) =
+        &mut world.profile.providers[0].source
+    else {
+        unreachable!()
+    };
+    endpoint.recipient = harness_records::Recipient::Everyone;
     world.write_profiles();
-    world.configure(&json!({
-        "gateways":{"kit":{"service":world.profile.ceiling}},
-        "destinations":{"tool_endpoint":harness_records::Label::default()}
-    }));
     let _worker = pattern.start(&world, 2, 30_000);
     assert!(world.gateway.wait_for_step(1, LIMIT));
     world.refused(1, "this conversation may not be sent there");
@@ -179,7 +179,6 @@ fn a_text_from_a_queue_that_is_not_the_connectors_is_quoted() {
         let private = vec![vec![commonfabric_core_kernel::Atom::User(did(1))]];
         world.profile.ceiling.0.confidentiality = private.clone();
         world.write_profiles();
-        world.configure(&json!({"gateways":{"kit":{"service":world.profile.ceiling}}}));
         let _worker = pattern.start(&world, 2, 30_000);
         assert!(world.gateway.wait_for_step(0, LIMIT));
         let event = turn_started(&world);
@@ -228,7 +227,6 @@ fn a_request_in_a_private_space_carries_the_readers_of_the_space() {
     );
     world.profile.ceiling = harness_records::Label(pattern.space.clone());
     world.write_profiles();
-    world.configure(&json!({"gateways":{"kit":{"service":world.profile.ceiling}}}));
     let mut worker = pattern.start(&world, 2, 30_000);
     let result = worker.event(RESULT);
     pattern.check_arguments(&worker, &result, "\"done\"");
@@ -940,9 +938,15 @@ fn a_job_records_a_browsing_answer_only_within_its_read_bound() {
             ],
             json!({"loop_tools":["delegate"],"child_profiles":["reader"],"ceiling":pattern.response.clone().unwrap_or_default()}),
         );
-        browsing_child(&world, &host, world.profile.ceiling.clone(), page.clone());
-        world.configure(
-            &json!({"gateways":{"kit":{"service":page}},"destinations":{"sites":{(SITE):page}}}),
+        browsing_child(
+            &world,
+            &host,
+            world.profile.ceiling.clone(),
+            if allowed {
+                json!(harness_records::Label::default())
+            } else {
+                page.clone()
+            },
         );
         let mut worker = run(&mut pattern, &world);
         let result = worker.event(RESULT);
@@ -968,7 +972,7 @@ fn a_job_records_a_browsing_answer_only_within_its_read_bound() {
         let event: harness_records::Event = serde_json::from_slice(&body).unwrap();
         assert_eq!(
             event.labels.unwrap().conversation.0.confidentiality,
-            pattern.response.unwrap_or_default().confidentiality
+            harness_records::Label::default().0.confidentiality
         );
     }
 }
@@ -991,9 +995,6 @@ fn a_private_job_cannot_start_a_public_browsing_child() {
     );
     let public = harness_records::Label::default();
     browsing_child(&world, &host, public.clone(), json!(public));
-    world.configure(
-        &json!({"gateways":{"kit":{"service":ceiling}},"destinations":{"sites":{(SITE):public}}}),
-    );
     let _worker = pattern.start(&world, 2, 30_000);
     assert!(world.gateway.wait_for_step(1, LIMIT));
     let requests = world.gateway.recorded();

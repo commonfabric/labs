@@ -727,6 +727,7 @@ impl Machine<'_, '_, '_> {
                                 let array = world.member_values.get(&slot).filter(|_| window);
                                 let Some(array) = array else {
                                     // An instance without values has no queries either.
+                                    // Another one names each query that it lacks.
                                     let slot = (handle, interface, window.then_some(field));
                                     let name = if window {
                                         contract.outputs.get(&field).map(|o| &o.name)
@@ -910,7 +911,14 @@ impl Machine<'_, '_, '_> {
                     }
                     self.allocate_children(&value)?;
                 }
-                return self.library_result(value);
+                let mut result = self.library_result(value)?;
+                if BootstrapLibraryOp::keeps_writer(op.0)
+                    && let (Some(result), [text]) = (&mut result, arguments.as_slice())
+                {
+                    let label = &mut result.datum.label;
+                    *label = self.labels.with_writer(label, &text.label)?;
+                }
+                return Ok(result);
             }
             RecordGet { record, field } => {
                 return self.project(frame, *record, FieldId(*field));
