@@ -1510,8 +1510,9 @@ collaboration were compared against the real-time targets:
   as the last part of the same digest.
   Within the signed target a handler has tag 0 without an owning row or
   tag 1 followed by its owning row. An explicit call to an exported verb
-  has tag 2. The wire event carries that choice as authority tag 4 with
-  no owning row or burst. The server looks up the verb by its export ID
+  has tag 2 without an owning row or tag 3 followed by its owning row.
+  Both forms carry authority tag 4 on the wire and neither follows nor
+  seals a burst. The server looks up the verb by its export ID
   even when the caller has mounted a handler with the same number.
   An installing `save` signs `"cf-save-v2\0"` over `session_anchor`,
   `space_digest` (and optional branch), `client_event_id`,

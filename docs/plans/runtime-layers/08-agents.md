@@ -263,9 +263,9 @@ result, for example: "Invited Ben to Family. You wrote: 'Invite Ben to Family'."
    that are missing: search, a count, `cf` export, a backup, and another server
    (the limit is in the `chain` of plan 9).
 2. **Pages for every session.** _First, on its own:_ `Authority::Export` marks
-   an event that calls a verb. `protocol/src/interaction.rs` allows it with an
-   owning row, and `client/src/journal.rs`, which signs `Ordinary` today, sets
-   it for every verb call, so the harness does too. _Then_ remove the two
+   an event that calls a verb, with or without an owning row. The native
+   client signs that mark for `cf` and the harness. Deploy both before the
+   server change. _Then_ remove the two
    conditions on the session in `invocation`. An event without the mark is
    classified by the mount test, as a person's is. The rest of `invocation`, and
    `authorize` in `application/event.rs`, stay. Remove the tests in rows 1 to 3

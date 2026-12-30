@@ -10,9 +10,9 @@ use crate::{
 };
 
 #[cfg(not(target_arch = "wasm32"))]
-mod read;
+mod local;
 #[cfg(not(target_arch = "wasm32"))]
-pub use read::*;
+pub use local::*;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod page;
 #[cfg(not(target_arch = "wasm32"))]
