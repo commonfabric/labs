@@ -854,6 +854,21 @@ fn projected_filter_reuse_matches_recomputation_at_every_fuel_boundary() {
             ..Default::default()
         })
         .unwrap();
+    // The filter cannot see the projected row. Its control dependencies
+    // can agree even when the rows name different authors.
+    let identity = SpaceIdentity::new(&[11; 32]);
+    for (i, sender) in [(0, "alice"), (1, "bob")] {
+        let authored = labels
+            .intern(Label {
+                integrity: vec![commonfabric_core_kernel::IntegrityAtom::AuthoredBy {
+                    sender: sender.into(),
+                    message_id: None,
+                }],
+                ..Default::default()
+            })
+            .unwrap();
+        w.rows.get_mut(&key(&identity, i)).unwrap().existence = authored;
+    }
     w.existence.insert(REL, private.clone());
     let (result, counts) = compare(&plan, &w, &mut labels, 100, 10_000);
     let (label, rows) = result.unwrap();

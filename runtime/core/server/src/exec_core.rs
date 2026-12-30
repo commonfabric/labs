@@ -1654,7 +1654,7 @@ impl BrowserBindings {
             Ok(execution) => execution,
             Err(disposition) => {
                 let mut result = finish(disposition)?;
-                result.commit_decision.record_observation(observation);
+                result.commit_decision.record_invocation(observation);
                 return Ok(result);
             }
         };
@@ -1840,7 +1840,7 @@ impl BrowserBindings {
             receipt: Box::new(receipt(request, head.generation, disposition)),
             applied: true,
         };
-        result.commit_decision.record_observation(observation);
+        result.commit_decision.record_invocation(observation);
         Ok(result)
     }
 
@@ -5842,10 +5842,21 @@ fn check_delivery(
         receipt.withhold();
         return Ok(now..=through.get());
     }
-    let label = observation.map(|o| o.label).unwrap_or_default();
+    let decision = observation.as_ref().and_then(|o| o.disposition_label());
+    let label = observation
+        .as_ref()
+        .map(|o| o.label.clone())
+        .unwrap_or_default();
     // A grant to read a Home gives no role for the sender's event
-    // (IDENT-24). The detail is a separate delivery to that sender.
-    let show_detail = FactoredLabel::try_from(label.clone()).is_ok_and(|shape| allows(&shape));
+    // (IDENT-24). Each part of the receipt goes to the sender.
+    let readable =
+        |label: &Label| FactoredLabel::try_from(label.clone()).is_ok_and(|shape| allows(&shape));
+    // Even the class can disclose the result of a private comparison.
+    if !readable(decision.as_ref().unwrap_or(&label)) {
+        receipt.withhold();
+        return Ok(now..=through.get());
+    }
+    let show_result = decision.is_none() || readable(&label);
     // An ID alone stands for the row that has it, in whichever relation.
     let mut visible_in = |id: &[u8; 32], relation: Option<RelationKey>| -> HostResult<bool> {
         for key in snapshot.relations() {
@@ -5924,21 +5935,26 @@ fn check_delivery(
             }
             *minted = keep;
             if let Shown::Value(value) = result
-                && (!show_detail || !references_visible(value, &mut visible)?)
+                && (!show_result || !references_visible(value, &mut visible)?)
             {
                 *result = Shown::Withheld;
             }
         }
-        Disposition::Refused { reason }
-            if !show_detail
-                || matches!(reason.detail(), Some(call::Detail::Row(id)) if !visible(id)?) =>
+        Disposition::Refused { reason } if matches!(reason.detail(), Some(call::Detail::Row(id)) if !visible(id)?) =>
         {
             *reason = Reason::new(reason.class());
         }
         _ => {}
     }
     if let Some(authority) = authority {
-        authority.bind_observation(receipt, label);
+        let shown = match receipt.disposition {
+            Disposition::Committed {
+                result: Shown::Value(_),
+                ..
+            } => label,
+            _ => decision.unwrap_or(label),
+        };
+        authority.bind_observation(receipt, shown);
     }
     Ok(now..=through.get())
 }

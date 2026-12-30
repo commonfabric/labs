@@ -1719,6 +1719,26 @@ export const Panel=pattern((s:PatternState<State>)=>({[UI]:<Button next={next(s)
     assert_eq!(notices(&own), [at(4), ("DATA-36".to_string(), 6)]);
 }
 
+/// The part sends the event of the verb, so the handler can ask for less than the
+/// part gives, but not for more.
+#[test]
+fn a_part_can_send_an_instance_that_gives_more_than_the_handler_asks_for() {
+    let source = r#"import {UI,pattern,handler,type PatternState,type Default,type InstanceRef,type Verb} from '@commonfabric/pattern-language';
+type Thin={name:string};
+type Full={name:string;age:string};
+type State={who:InstanceRef<Full>;picked:Default<{name:string}[],[]>};
+const pick=handler<{peer:InstanceRef<ASKED>},State>(({peer},s)=>{s.picked.push({name:peer.name});});
+const Picker=pattern((s:PatternState<{who:InstanceRef<GIVEN>;pick:Verb<{peer:InstanceRef<GIVEN>}>}>)=>({[UI]:<button onClick={()=>s.pick({peer:s.who})}>{s.who.name}</button>}));
+export const App=pattern((s:PatternState<State>)=>({[UI]:<div><Picker who={s.who} pick={pick(s)}/></div>}));"#;
+    let source = |asked, given| source.replace("ASKED", asked).replace("GIVEN", given);
+    let compiled = |asked, given| match parity(&request(&source(asked, given))) {
+        CompileResponse::Analyzed { executable, .. } => executable.is_some(),
+        CompileResponse::Rejected(_) => false,
+    };
+    assert!(compiled("Thin", "Full"));
+    assert!(!compiled("Full", "Thin"));
+}
+
 #[test]
 fn output_derivations_do_not_export_unrelated_template_columns() {
     let (a, p) = accepted(&request(COUNTER));
@@ -7560,7 +7580,7 @@ fn event_arguments(plan: &ExecutablePlan) -> (Vec<String>, usize) {
             .flat_map(|(_, e)| e.arguments.values())
         {
             match argument {
-                EventArgument::Payload { name } => {
+                EventArgument::Payload { name } | EventArgument::Handle { name } => {
                     names.push(String::from_utf16(&name.to_utf16()).unwrap());
                 }
                 EventArgument::Column { .. } => computed += 1,
@@ -7637,6 +7657,62 @@ fn an_event_arrow_joins_what_the_event_sends_with_values_of_the_view() {
     ] {
         let (_, plan) = accepted(&request(&EVENT_ARROW.replace("VIEW", view)));
         assert_eq!(event_arguments(&plan), (vec![sent.to_owned()], 1), "{view}");
+    }
+}
+
+#[test]
+fn a_drop_sends_the_row_that_the_person_dropped() {
+    let source = r#"import {handler,pattern,UI,type Default,type PatternState} from "@commonfabric/pattern-language";
+interface Thing {name:string;at:Default<number,0>}
+interface State {things:Default<Thing[],[]>;name:Default<string,"">}
+const plain=handler<{sourceCell:Thing},State>((e,_)=>{e.sourceCell.at=1;});
+const inside=handler<{detail:{sourceCell:Thing}},State>(({detail},_)=>{detail.sourceCell.at=1;});
+const maybe=handler<{detail:{sourceCell?:Thing}},State>((e,s)=>{if(e.detail.sourceCell===undefined)s.name="";});
+const nothing=handler<{sourceCell:Thing|null},State>((_,s)=>{s.name="";});
+const hidden=handler<{detail:{sourceCell:Thing|null}},State>((_,s)=>{s.name="";});
+const kept=handler<{thing:Thing|null},State>((_,s)=>{s.name="";});
+const placed=handler<{detail:{sourceCell:Thing};fractionX?:number},State>((e,_)=>{e.detail.sourceCell.at=e.fractionX??0;});
+const put=handler<{to:number;thing:Thing;x?:number},State>((e,_)=>{e.thing.at=e.to+(e.x??0);});
+const named=handler<{name:string},State>((e,s)=>{s.name=e.name;});
+const typed=handler<{detail:{sourceCell:Thing;type:string}},State>((e,_)=>{e.detail.sourceCell.at=1;});
+export default pattern((s:PatternState<State>)=>{
+  const a=put(s);
+  const b=named(s);
+  const c=kept(s);
+  return {[UI]:<main>
+    {s.things.map((thing)=><cf-drag-source $cell={thing}>{thing.name}</cf-drag-source>)}
+    <cf-drop-zone oncf-drop={EVENT}>Here</cf-drop-zone>
+  </main>};
+});"#;
+    for (event, sent) in [
+        ("plain(s)", &["sourceCell"][..]),
+        ("inside(s)", &["sourceCell"]),
+        ("maybe(s)", &["sourceCell"]),
+        ("placed(s)", &["fractionX", "sourceCell"]),
+        ("(e)=>a({to:1,thing:e.sourceCell})", &["sourceCell"]),
+        (
+            "({detail,fractionX})=>a({to:1,thing:detail.sourceCell,x:fractionX})",
+            &["fractionX", "sourceCell"],
+        ),
+    ] {
+        let (_, plan) = accepted(&request(&source.replace("EVENT", event)));
+        let mut names = event_arguments(&plan).0;
+        names.sort();
+        assert_eq!(names, sent, "{event}");
+    }
+    for (event, message) in [
+        // The row is no text and no number.
+        ("(e)=>b({name:e.sourceCell})", "not assignable to String"),
+        ("typed(s)", "the event sends no type"),
+        ("nothing(s)", "Dropped row is not assignable to"),
+        ("hidden(s)", "Dropped row is not assignable to"),
+        (
+            "(e)=>c({thing:e.sourceCell})",
+            "Dropped row is not assignable to",
+        ),
+        ("(e)=>a({to:1,thing:e.row})", "`e.sourceCell`"),
+    ] {
+        refused_with(&request(&source.replace("EVENT", event)), message, event);
     }
 }
 
@@ -7843,6 +7919,10 @@ fn an_event_arrow_says_what_it_cannot_do() {
             "without a default",
         ),
         (
+            "<cf-message-input oncf-send={({...e})=>send({round:s.round,text:e.message})}/>",
+            "name the event, or its fields",
+        ),
+        (
             "<cf-message-input oncf-send={(e,other)=>send({round:s.round,text:e.message})}/>",
             "take only the event",
         ),
@@ -7853,6 +7933,10 @@ fn an_event_arrow_says_what_it_cannot_do() {
         (
             "<cf-message-input oncf-send={({[\"message\"]:text})=>send({round:s.round,text})}/>",
             "name the field of the event",
+        ),
+        (
+            "<cf-message-input oncf-send={(e:{note:string})=>send({round:s.round,text:e.note})}/>",
+            "can use `e.message`",
         ),
         (
             "<cf-message-input oncf-send={([text])=>send({round:s.round,text})}/>",

@@ -33,7 +33,7 @@ export const HOUR_MS = 3_600_000;
  * How long a line counts after it was written. A router that is idle, or that
  * was replaced, writes no newer one.
  */
-const COUNTS_MS = 2 * HOUR_MS;
+export const COUNTS_MS = 2 * HOUR_MS;
 
 /**
  * How long a router's word on its settings file counts. It ends a day before
@@ -159,6 +159,9 @@ export interface AllUsage extends RecentUsage {
    * the last `ROUTER_USAGE_HOURS`, it has only those that an event may need.
    */
   history: RouterUsage;
+
+  /** The Google Cloud project of the tables, where the routers run too. */
+  project?: string;
 }
 
 export const usageKey = (scope: string, resource: string): string =>
@@ -196,7 +199,7 @@ const field = (name: string, value: string) =>
  * limit. So is one on a settings file that the router did not take.
  */
 const QUIET = `REGEXP_CONTAINS(textPayload, 'memory-router-usage-hour') ` +
-  `AND NOT REGEXP_CONTAINS(textPayload, 'connections-past-limit') ` +
+  `AND NOT REGEXP_CONTAINS(textPayload, 'connections-past-limit|refus|rate-limited') ` +
   String.raw`AND NOT REGEXP_CONTAINS(textPayload, r'\bsettings\\?":\\?"[^a]') ` +
   `AND CAST(${field("covered_secs", "[0-9]+")} AS INT64) >= ${WHOLE_HOUR_SECS} ` +
   `AND ${field("past_ceiling", "[0-9]+")} = '0' ` +
@@ -214,7 +217,7 @@ export const routerSql = (table: string): string =>
   `SELECT UNIX_MILLIS(timestamp), TO_JSON_STRING(labels), textPayload ` +
   `FROM \`${table}\` WHERE ${since(`${USAGE_HISTORY_DAYS} DAY`)} ` +
   `AND REGEXP_CONTAINS(textPayload, ` +
-  `'memory-router-(usage|client-settings)') ` +
+  `'memory-router-(usage-hour|usage-ceiling|client-settings)') ` +
   `QUALIFY ${since(`${ROUTER_USAGE_HOURS} HOUR`)} ` +
   `OR NOT COALESCE(${QUIET}, FALSE) ` +
   `OR ROW_NUMBER() OVER (PARTITION BY TO_JSON_STRING(labels) ` +
@@ -460,6 +463,7 @@ export async function fetchUsage(
   return {
     ...joinedUsage(read),
     history: joinedUsage(rows.map(readUsage)),
+    project: tables[0]?.split(".")[0],
     silent: tables.filter((_, index) =>
       read[index].deployments.every(({ routers }) =>
         routers.every(({ hours }) => hours.length === 0)
@@ -484,6 +488,9 @@ export interface Totals {
    */
   clients: number;
 
+  /** The most clients of one router: at least so many are different ones. */
+  clientsLeast: number;
+
   /** What one client received: the highest of the routers' numbers. */
   clientMedian: number;
   clientP99: number;
@@ -496,6 +503,24 @@ export interface Totals {
   /** Addresses with a failed sign-in, and the most from one of them. */
   addressesFailing: number;
   signInsFailed: number;
+
+  /** How many clients had a stream that broke. */
+  broken: Count;
+
+  /**
+   * The least part of what all clients received that went to one of them, or
+   * undefined when nothing was sent.
+   */
+  busiestShare?: number;
+}
+
+/** The clients of the router where the most of them met something. */
+export interface Count {
+  /** How many met it. Of all routers' clients, it is at least so many. */
+  least: number;
+
+  /** How many clients that router had. */
+  of: number;
 }
 
 /** Several routers' reports taken together, as one on `hour`. */
@@ -509,28 +534,42 @@ function together(hour: number, reports: readonly RouterHour[]): Totals {
     usage.get(usageKey("principal", "bytes-to-client")) ?? []
   );
   const highest = (numbers: number[]) => maxOf([0, ...numbers]);
+  const clients = reports.map(({ usage }) =>
+    highest(
+      [...usage].map(([key, { scopes }]) =>
+        key.startsWith(usageKey("principal", "")) ? scopes : 0
+      ),
+    )
+  );
+  // Of two routers with the same number, the one with fewer clients counts.
+  const counted = (numbers: number[]): Count => {
+    const least = highest(numbers);
+    const of = clients.filter((_, index) => numbers[index] === least);
+    return { least, of: minOf(of) };
+  };
+  const bytesToClients = sum(all("everything", "bytes-to-client", "max"));
+  const clientMax = highest(received.map((usage) => usage.max));
   return {
     hour,
     covered: minOf(reports.map(({ covered }) => covered)),
-    bytesToClients: sum(all("everything", "bytes-to-client", "max")),
+    bytesToClients,
     bytesFromClients: sum(all("everything", "bytes-from-client", "max")),
     requests: sum(all("everything", "requests", "max")),
-    clients: sum(reports.map(({ usage }) =>
-      highest(
-        [...usage].map(([key, { scopes }]) =>
-          key.startsWith(usageKey("principal", "")) ? scopes : 0
-        ),
-      )
-    )),
+    clients: sum(clients),
+    clientsLeast: highest(clients),
     clientMedian: highest(received.map((usage) => usage.median)),
     clientP99: highest(received.map((usage) => usage.p99)),
-    clientMax: highest(received.map((usage) => usage.max)),
+    clientMax,
     keysPastLimit: sum(all("principal", "connections-past-limit", "scopes")),
     connectionsPastLimit: highest(
       all("principal", "connections-past-limit", "max"),
     ),
     addressesFailing: sum(all("address", "sign-ins-failed", "scopes")),
     signInsFailed: highest(all("address", "sign-ins-failed", "max")),
+    broken: counted(all("principal", "broken-streams", "scopes")),
+    busiestShare: bytesToClients > 0
+      ? Math.min(1, clientMax / bytesToClients)
+      : undefined,
   };
 }
 
@@ -552,26 +591,35 @@ const cutShort = ({ hour, written }: RouterHour) =>
   written < hour + HOUR_MS - CLOCK_MS;
 
 /**
- * The last hour that `routers` reported, taken together, or undefined without
- * one. A router that has not reported that hour yet counts with the hour
+ * What each of `routers` reported of the last hour that any of them did. A router that has not reported that hour yet counts with the hour
  * before it, unless it stopped in that one. An hour that has not ended at `now`
  * counts for a router that has reported no other.
  */
+export function lastReports(
+  routers: readonly Router[],
+  now: number,
+): { router: string; report: RouterHour }[] {
+  const last = routers.flatMap(({ name, hours }) => {
+    const report = hours.findLast(({ hour }) => hour + HOUR_MS <= now) ??
+      hours.at(-1);
+    return report ? [{ router: name, report }] : [];
+  });
+  const hour = maxOf([0, ...last.map(({ report }) => report.hour)]);
+  return last.filter(({ report }) =>
+    report.hour === hour ||
+    (report.hour + HOUR_MS === hour && !cutShort(report))
+  );
+}
+
+/** `lastReports()` taken together, or undefined without a report. */
 export function lastHour(
   routers: readonly Router[],
   now: number,
 ): Totals | undefined {
-  const last = routers.flatMap(({ hours }) =>
-    hours.findLast(({ hour }) => hour + HOUR_MS <= now) ?? hours.at(-1) ?? []
-  );
-  if (last.length === 0) return undefined;
-  const hour = maxOf(last.map((report) => report.hour));
-  return together(
-    hour,
-    last.filter((one) =>
-      one.hour === hour || (one.hour + HOUR_MS === hour && !cutShort(one))
-    ),
-  );
+  const reports = lastReports(routers, now).map(({ report }) => report);
+  return reports.length === 0
+    ? undefined
+    : together(maxOf(reports.map(({ hour }) => hour)), reports);
 }
 
 /** What a finding is about, the most urgent first. */
@@ -579,21 +627,36 @@ export const FINDING_KINDS = ["past", "near", "fault", "silent"] as const;
 export type FindingKind = typeof FINDING_KINDS[number];
 
 /** What each kind of finding makes of the tile's status. */
-export const FINDING_STATUS: Record<FindingKind, Status> = {
-  past: "bad",
+const FINDING_STATUS: Record<FindingKind, Status> = {
+  past: "warn",
   near: "warn",
   fault: "warn",
   silent: "unknown",
 };
 
+/** What a finding is about, which says what to do about it. */
+export type Topic = "limit" | "connections" | "ai" | "settings" | "reports";
+
 export interface Finding {
   kind: FindingKind;
+  topic: Topic;
   what: string;
+
+  /** For AI: the service, and whether its limit refuses calls. */
+  service?: string;
+  refusing?: boolean;
 
   /** The router and the hour, for a finding in a report. */
   router?: string;
   hour?: number;
 }
+
+/**
+ * How bad a finding is. A passed limit did its work, or only reports. Only when
+ * an AI limit refuses calls does a service of ours stop for the people using it.
+ */
+export const findingStatus = ({ kind, topic, refusing }: Finding): Status =>
+  kind === "past" && topic === "ai" && refusing ? "bad" : FINDING_STATUS[kind];
 
 /** What one scope of each kind is called, and several. */
 const SCOPES: Record<string, { one: string; several: string }> = {
@@ -616,7 +679,7 @@ export const resourceName = (resource: string): string =>
   RESOURCES[resource] ?? resource.replaceAll("-", " ");
 
 /** A finding in one hour. */
-export interface HourFinding extends Pick<Finding, "kind" | "what"> {
+export interface HourFinding extends Pick<Finding, "kind" | "topic" | "what"> {
   hour: number;
 
   /** When the last line that says so was written. */
@@ -637,6 +700,7 @@ const everythingPassed = (resource: string) => {
   const what = `${EVERYTHING} passed the limit on ${resourceName(resource)}`;
   return {
     kind: "past" as const,
+    topic: "limit" as const,
     what,
     about: usageKey("everything", resource),
     always: what,
@@ -660,6 +724,7 @@ function findingsIn(
       const number = `${usage.scopes} ${usage.scopes === 1 ? "key" : "keys"}`;
       found.push({
         kind: "past",
+        topic: "connections",
         what: `${number} passed ${limit}`,
         about: key,
         always: `some keys passed ${limit}`,
@@ -671,6 +736,7 @@ function findingsIn(
       }`;
       found.push({
         kind: "past",
+        topic: "limit",
         what: `${number} passed ${limit}`,
         about: key,
         always: `some ${names.several} passed ${limit}`,
@@ -685,6 +751,7 @@ function findingsIn(
         "which did not act because the router counted the hour in parts";
       found.push({
         kind: "past",
+        topic: "limit",
         what: `${who} used ${number} of ${limit}, ${parts}`,
         about: `${key} in parts`,
         always: `${who} used more than ${limit}, ${parts},`,
@@ -694,6 +761,7 @@ function findingsIn(
       const number = `${Math.floor(100 * share)}%`;
       found.push({
         kind: "near",
+        topic: "limit",
         what: `${who} used ${number} of ${limit}`,
         about: key,
         always: `${who} ${names ? "was" : "were"} near ${limit}`,
@@ -703,7 +771,7 @@ function findingsIn(
   }
   if (uncounted) {
     const what = "some use was not counted";
-    found.push({ kind: "fault", what, about: "", always: what });
+    found.push({ kind: "fault", topic: "reports", what, about: "", always: what });
   }
   return found;
 }
@@ -910,20 +978,24 @@ export function findings(usage: RecentUsage, now: number): Finding[] {
     deployment.routers.map((router) => ({ deployment, router }))
   );
   for (const { deployment, router } of members) {
-    for (const { kind, what, hour, written } of hourFindings(router)) {
-      if (counts(written)) add({ kind, what, router: router.name, hour });
+    for (const { kind, topic, what, hour, written } of hourFindings(router)) {
+      if (counts(written)) {
+        add({ kind, topic, what, router: router.name, hour });
+      }
     }
     const what = settingsFault(router, deployment, now);
-    if (what !== undefined) add({ kind: "fault", what, router: router.name });
+    if (what !== undefined) {
+      add({ kind: "fault", topic: "settings", what, router: router.name });
+    }
   }
   const damaged = usage.damaged.filter(counts).length;
   if (damaged > 0) {
     const what = `damaged lines in the last two hours: ${damaged}`;
-    add({ kind: "fault", what });
+    add({ kind: "fault", topic: "reports", what });
   }
   for (const table of usage.silent) {
     const what = `no report in ${ROUTER_USAGE_HOURS} hours in ${table}`;
-    add({ kind: "silent", what });
+    add({ kind: "silent", topic: "reports", what });
   }
   return [...found.values()].sort((a, b) =>
     FINDING_KINDS.indexOf(a.kind) - FINDING_KINDS.indexOf(b.kind)

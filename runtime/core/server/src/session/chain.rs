@@ -583,25 +583,13 @@ impl Verified {
         receipt: &mut commonfabric_core_store::schema::outcome::Outcome,
         label: Label,
     ) {
-        use commonfabric_core_store::schema::outcome::{Disposition, Reason, Shown};
-        receipt.observation = None;
-        match &mut receipt.disposition {
-            Disposition::Committed {
-                result: result @ Shown::Value(_),
-                ..
-            } => {
-                receipt.observation = self.entry(label).map(Box::new);
-                if receipt.observation.is_none() {
-                    *result = Shown::Withheld;
-                }
-            }
-            Disposition::Refused { reason } if reason.detail().is_some() => {
-                receipt.observation = self.entry(label).map(Box::new);
-                if receipt.observation.is_none() {
-                    *reason = Reason::new(reason.class());
-                }
-            }
-            _ => {}
+        use commonfabric_core_store::schema::outcome::Disposition;
+        if matches!(receipt.disposition, Disposition::Undisclosed) {
+            receipt.observation = None;
+        } else if let Some(entry) = self.entry(label) {
+            receipt.observation = Some(Box::new(entry));
+        } else {
+            receipt.withhold();
         }
     }
 

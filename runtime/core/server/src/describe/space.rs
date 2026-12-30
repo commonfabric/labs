@@ -91,9 +91,7 @@ impl Resolver<'_> {
         mut may_receive: impl FnMut(PlanHash) -> bool,
     ) -> Option<Described> {
         let access = self.access(store)?;
-        let limit = self
-            .verified
-            .and_then(|verified| verified.limit(self.space, self.roles));
+        let limit = self.read_limit();
         if self.space != request.space || !ids.contains(self.space, request.instance) {
             return None;
         }

@@ -2221,16 +2221,37 @@ export const Profile = pattern((s: PatternState<State>) => ({
             // Each session has a `PerSession` text of its own.
             invoke_unit(&mut full, app, "start", 5).await;
             let verb = unit_event(&mut limited, app, "write", 6).await;
-            let written = invoke(&mut limited, verb).await;
-            // The draft is private in both scopes. The handler may write
-            // it, but the session may not learn the disposition (CALL-16).
-            let Outcome::Receipt(outcome) = &written.replies[0].kind else {
-                panic!("{scope} {value}: {written:?}");
+            let query = OutcomeQuery {
+                request_id: 9,
+                space_id: app.0,
+                target: verb.outcome_target().unwrap(),
+                client_event_id: [6; 32],
             };
+            let written = invoke(&mut limited, verb).await;
+            let Outcome::Receipt(receipt) = &written.replies[0].kind else {
+                panic!("{written:?}");
+            };
+            // Admission of a replacement depends on the private field. The
+            // limited session learns only that the event settled (CALL-16).
             assert_eq!(
-                outcome.disposition,
+                receipt.disposition,
                 Disposition::Undisclosed,
-                "{scope} {value}"
+                "{scope} {value} {receipt:?}"
+            );
+            assert!(receipt.observation.is_none());
+            let found = exchange(&mut limited, query.encode().unwrap()).await;
+            let SettledState::Found(hidden) = Settled::decode(&found).unwrap().state else {
+                panic!("The limited session lost its receipt");
+            };
+            assert_eq!(hidden.disposition, Disposition::Undisclosed);
+            assert!(hidden.observation.is_none());
+            let found = exchange(&mut full, query.encode().unwrap()).await;
+            let SettledState::Found(receipt) = Settled::decode(&found).unwrap().state else {
+                panic!("The write has no receipt");
+            };
+            assert!(
+                matches!(receipt.disposition, Disposition::Committed { .. }),
+                "{scope} {value} {receipt:?}"
             );
             let after = read_bytes(&mut limited, app, view, vec![], None).await;
             // The two answers differ in their place in the connection, and in
@@ -6808,6 +6829,8 @@ export const Counter=pattern((s:PatternState<State>)=>({increment:increment(s),v
 
 #[path = "support/configured_references.rs"]
 mod configured_references;
+#[path = "support/created_upgrades.rs"]
+mod created_upgrades;
 #[path = "support/cross_space_verbs.rs"]
 mod cross_space_verbs;
 

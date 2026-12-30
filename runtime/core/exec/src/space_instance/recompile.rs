@@ -187,7 +187,7 @@ impl super::SpaceInstance {
             error => error,
         });
         match saved {
-            Ok(SaveResult::Saved(saved, ..)) => Ok(Ok(saved)),
+            Ok(SaveResult::Saved { saved, .. }) => Ok(Ok(saved)),
             Ok(_) => Err(INVALID.into()),
             Err(AdminError::Save(reason)) => Ok(Err(Declined {
                 for_now: matches!(
@@ -199,6 +199,12 @@ impl super::SpaceInstance {
                             ..
                         }
                         | SaveRefusal::Upgrade(UpgradeRejection::ConsumerContractBroken(_))
+                        | SaveRefusal::Created {
+                            reason: CreatedRefusal::Upgrade(
+                                UpgradeRejection::ConsumerContractBroken(_)
+                            ) | CreatedRefusal::KeptList(_),
+                            ..
+                        }
                 ),
                 reason: format!("The upgrade is refused: {reason:?}"),
             })),

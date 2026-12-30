@@ -823,20 +823,14 @@ async fn private_world(dir: &Path, home: &Inbox, consumer: &Inbox, text: &str) -
             .any(|b| b == b"p\0r\0o\0f\0i\0l\0e\0")
     );
     let reply = routed(&mut s, 1, event_bytes(consumer.call(20, "copy"))).await;
-    // The Home grant covers the input. The profile receives the outcome
-    // of its own event in the other space under its own clearance (CALL-17).
+    // The Home grant covers the input. The handler branches on the
+    // private note, so the profile cannot read the disposition of its
+    // event in the other space (IDENT-24, CALL-16).
     let frame = FrameMessage::decode_batch(&reply).unwrap().0;
     let Outcome::Receipt(receipt) = &frame.replies[0].kind else {
         panic!("{frame:?}")
     };
-    assert!(matches!(
-        &receipt.disposition,
-        Disposition::Committed {
-            result: Shown::Withheld,
-            minted,
-            ..
-        } if minted.is_empty()
-    ));
+    assert_eq!(receipt.disposition, Disposition::Undisclosed);
     assert!(receipt.observation.is_none());
     let reply = routed(&mut s, 0, copies()).await;
     let ServerMessage::First(first) = ServerMessage::decode(&reply).unwrap() else {

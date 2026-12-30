@@ -462,7 +462,7 @@ impl std::ops::Deref for Host {
 /// an answer stays valid until its space changes, and needs no turn.
 fn forget(turn: &Turn) {
     if let Some(live) = &turn.slot.live {
-        live.application.foreign.borrow_mut().clear();
+        live.notes.foreign.borrow_mut().clear();
     }
 }
 
@@ -2077,7 +2077,7 @@ async fn an_export_that_needs_a_third_server_is_waited_for() -> HostResult<()> {
     assert!(greeting.fields.contains_key("greeting"));
     assert!(greeting.basis.busy.is_empty() && greeting.basis.current(shared));
     let live = turn.slot.live.as_ref().unwrap();
-    assert!(live.application.remote.borrow().touched.is_empty());
+    assert!(live.notes.remote.borrow().touched.is_empty());
     Ok(())
 }
 

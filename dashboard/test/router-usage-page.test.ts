@@ -49,8 +49,8 @@ describe("routerUsagePage()", () => {
     const { body, status } = page(
       report(A, HOUR, "principal", "requests", { past_ceiling: 2 }),
     );
-    expect(status).toBe("bad");
-    expect(body).toContain('<span class="dot red"></span>');
+    expect(status).toBe("warn");
+    expect(body).toContain('<span class="dot amber"></span>');
     expect(body).toContain(
       `${A}, hour from 2026-12-22 05:00 UTC: 2 clients passed`,
     );

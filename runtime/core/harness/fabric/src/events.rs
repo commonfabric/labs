@@ -125,8 +125,8 @@ pub(super) fn outcome(
             }
             .cloned();
         }
-        Some("fault") => out = failed(Class::fault(), false, bound),
-        Some("plan-changed") => out = failed(Class::plan_changed(), false, bound),
+        Some("fault") => out = failed(Class::fault(), false, &label),
+        Some("plan-changed") => out = failed(Class::plan_changed(), false, &label),
         _ => return Err("Unrecognized server outcome".into()),
     }
     view.field_referents = out.view.take().unwrap_or_default().field_referents;

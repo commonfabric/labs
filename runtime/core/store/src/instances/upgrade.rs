@@ -2,7 +2,26 @@
 
 use super::*;
 use commonfabric_core_ir::plan::{ExecutablePlan, RefKind, TypeDef};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
+
+/// The plan that an instance leaves when its lineage gets a new version.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Leaves {
+    /// The plan of the pattern that the lineage installs.
+    Installed,
+    /// The plan of a pattern whose instances another pattern creates.
+    Created(PlanHash),
+}
+
+/// The instances that one upgrade moves.
+pub type Moving = BTreeMap<Id, Leaves>;
+
+/// A created pattern's next version, for the instances that run `from`.
+pub struct Successor<'a> {
+    pub from: PlanHash,
+    pub plan: &'a ExecutablePlan,
+    pub hash: PlanHash,
+}
 
 /// Both ends move when an instance binds another in its own lineage.
 pub struct RetainedBinding {
@@ -11,16 +30,39 @@ pub struct RetainedBinding {
     pub input: InputId,
     pub binding: Binding,
     pub child_linked: bool,
-    pub consumer_moves: bool,
-    pub provider_moves: bool,
+    pub consumer_moves: Option<Leaves>,
+    pub provider_moves: Option<Leaves>,
 }
 
-fn moving_instances(db: &Database, lineage: LineageId) -> Result<BTreeSet<Id>> {
-    Ok(db.query(
-        "SELECT id FROM instances WHERE lineage=? AND id NOT IN (SELECT id FROM linked_instances)",
+/// A created instance moves only when `created` names the plan that it runs.
+/// Its pattern can be gone from the source, and then no plan succeeds it.
+fn moving_instances(
+    db: &Database,
+    lineage: LineageId,
+    created: &BTreeSet<PlanHash>,
+) -> Result<Moving> {
+    let instances = db.query(
+        "SELECT id,plan,id IN (SELECT id FROM linked_instances) FROM instances WHERE lineage=?",
         [lineage.0],
-        |r| Ok(Id::from_bytes(r.get(0)?)),
-    )?.into_iter().collect())
+        |r| {
+            Ok((
+                Id::from_bytes(r.get(0)?),
+                PlanHash(r.get(1)?),
+                r.get::<_, bool>(2)?,
+            ))
+        },
+    )?;
+    Ok(instances
+        .into_iter()
+        .filter_map(|(id, plan, linked)| {
+            if !linked {
+                return Some((id, Leaves::Installed));
+            }
+            created
+                .contains(&plan)
+                .then_some((id, Leaves::Created(plan)))
+        })
+        .collect())
 }
 
 // Authenticate while the one-shot capture still exists. Only the contract
@@ -92,7 +134,22 @@ pub(super) fn retired_endpoint(
         .pop())
 }
 
+fn tracks_instances(db: &Database) -> Result<bool> {
+    Ok(!db
+        .query(
+            "SELECT 1 FROM sqlite_schema WHERE name='instances'",
+            [],
+            |_| Ok(()),
+        )?
+        .is_empty())
+}
+
 impl Snapshot<'_> {
+    /// A worker that only keeps source can run without the composition tables.
+    pub fn tracks_instances(&self) -> Result<bool> {
+        tracks_instances(self.db())
+    }
+
     /// Resolves the endpoint and pin from the lifetime containing the fork.
     pub fn retired_endpoint(&self, id: Id, base: u64) -> Result<Option<(Instance, bool)>> {
         retired_endpoint(self.db(), id, base)
@@ -114,6 +171,31 @@ impl Snapshot<'_> {
         Ok(Some((instance, linked)))
     }
 
+    /// The save that supplied the current plan of a created instance.
+    /// This position outlives the branch history in `moved_instances`.
+    pub fn last_move(&self, id: Id) -> Result<Option<u64>> {
+        Ok(self
+            .db()
+            .query(
+                "SELECT moved_batch FROM linked_instances WHERE id=? AND moved_batch IS NOT NULL",
+                [id.as_bytes()],
+                |row| row.get(0),
+            )?
+            .pop())
+    }
+
+    /// The plan that a created instance ran at a batch, if a save has moved the
+    /// instance since then.
+    pub fn plan_before_move(&self, id: Id, base: u64) -> Result<Option<PlanHash>> {
+        let plans = self.db().query(
+            "SELECT plan FROM moved_instances WHERE id=? AND moved_batch>?
+             ORDER BY moved_batch LIMIT 1",
+            params![id.as_bytes(), base],
+            |row| Ok(PlanHash(row.get(0)?)),
+        )?;
+        Ok(plans.into_iter().next())
+    }
+
     /// Returns no verdict when a row-owned instance lacks creation evidence.
     pub fn row_owned_at(&self, id: Id, base: u64) -> Result<Option<bool>> {
         Ok(self
@@ -129,18 +211,38 @@ impl Snapshot<'_> {
             .map_or(Some(false), |batch| batch.map(|b| b <= base)))
     }
 
-    /// Linked instances stay pinned when their origin lineage moves.
-    pub fn moving_instances(&self, lineage: LineageId) -> Result<BTreeSet<Id>> {
-        moving_instances(self.db(), lineage)
+    /// Finds what an upgrade of the lineage moves. A created instance stays
+    /// on its plan unless `created` names that plan.
+    pub fn moving_instances(
+        &self,
+        lineage: LineageId,
+        created: &BTreeSet<PlanHash>,
+    ) -> Result<Moving> {
+        moving_instances(self.db(), lineage, created)
+    }
+
+    /// The plans that the created instances of a lineage run.
+    pub fn created_plans(&self, lineage: LineageId) -> Result<BTreeSet<PlanHash>> {
+        Ok(self
+            .db()
+            .query(
+                "SELECT DISTINCT plan FROM instances
+                 WHERE lineage=? AND id IN (SELECT id FROM linked_instances)",
+                [lineage.0],
+                |r| Ok(PlanHash(r.get(0)?)),
+            )?
+            .into_iter()
+            .collect())
     }
 
     /// Checks authenticated endpoints before testing their successor contracts.
     pub fn retained_bindings_fit(
         &self,
         lineage: LineageId,
+        created: &BTreeSet<PlanHash>,
         accepts: impl FnMut(RetainedBinding) -> Result<bool>,
     ) -> Result<bool> {
-        self.generation_bindings_fit(&self.moving_instances(lineage)?, accepts)
+        self.generation_bindings_fit(&self.moving_instances(lineage, created)?, accepts)
     }
 
     /// Restores overwritten inputs before selecting edges by provider.
@@ -175,8 +277,8 @@ impl Snapshot<'_> {
              UNION ALL SELECT id FROM retired_instances WHERE removed_batch>?1
              AND (created_batch IS NULL OR created_batch<=?1) AND lineage=?2 AND NOT linked",
             params![base, lineage.0],
-            |row| Ok(Id::from_bytes(row.get(0)?)),
-        )?.into_iter().collect::<BTreeSet<_>>();
+            |row| Ok((Id::from_bytes(row.get(0)?), Leaves::Installed)),
+        )?.into_iter().collect::<Moving>();
         if moving.is_empty() {
             return Ok(true);
         }
@@ -215,7 +317,7 @@ impl Snapshot<'_> {
     /// Checks this store against endpoints from all active generations.
     pub fn generation_bindings_fit(
         &self,
-        moving: &BTreeSet<Id>,
+        moving: &Moving,
         accepts: impl FnMut(RetainedBinding) -> Result<bool>,
     ) -> Result<bool> {
         visit(self.db(), moving, None, accepts)
@@ -226,7 +328,7 @@ type Restore<'a> = dyn Fn(Id, InputId, &mut Binding) -> Result<bool> + 'a;
 
 fn visit(
     db: &Database,
-    moving: &BTreeSet<Id>,
+    moving: &Moving,
     branch: Option<(u64, &Restore<'_>)>,
     mut accepts: impl FnMut(RetainedBinding) -> Result<bool>,
 ) -> Result<bool> {
@@ -272,7 +374,7 @@ fn visit(
 }
 
 fn retained(
-    moving: &BTreeSet<Id>,
+    moving: &Moving,
     child: Instance,
     input: InputId,
     binding: Binding,
@@ -287,9 +389,9 @@ fn retained(
         Source::Instance(t) => t.instance,
         Source::Verb(v) => v.target.instance,
     });
-    let consumer_moves = moving.contains(&child.id);
-    let provider_moves = moving.contains(&provider);
-    (consumer_moves || provider_moves).then_some(RetainedBinding {
+    let consumer_moves = moving.get(&child.id).copied();
+    let provider_moves = moving.get(&provider).copied();
+    (consumer_moves.is_some() || provider_moves.is_some()).then_some(RetainedBinding {
         child,
         provider,
         input,
@@ -320,41 +422,49 @@ fn handle_type(plan: &ExecutablePlan, input: InputId) -> Option<u32> {
 
 impl Writer<'_> {
     /// Advances authenticated addresses, their one-shot capture records and
-    /// the instances themselves in the plan publication transaction.
-    pub fn advance_instances(&self, plan: &ExecutablePlan, hash: PlanHash) -> Result<()> {
+    /// the instances themselves in the plan publication transaction. Created
+    /// instances move to the successor of the plan that they run.
+    /// The caller has checked the bindings of every instance that is not removed.
+    pub fn advance_instances(
+        &self,
+        plan: &ExecutablePlan,
+        hash: PlanHash,
+        created: &[Successor<'_>],
+    ) -> Result<()> {
         // Writes under this executable can skip the postings of another.
         self.reset_text(plan.header.lineage, |site| Ok(!site.starts_with(&hash.0)))?;
         self.write_op(|db| {
-            if db
-                .query(
-                    "SELECT 1 FROM sqlite_schema WHERE name='instances'",
-                    [],
-                    |_| Ok(()),
-                )?
-                .is_empty()
-            {
+            if !tracks_instances(db)? {
                 return Ok(());
             }
             let lineage = plan.header.lineage;
             let mut changes = Vec::new();
-            let moving = moving_instances(db, lineage)?;
+            let left = created.iter().map(|next| next.from).collect();
+            let moving = moving_instances(db, lineage, &left)?;
+            let next = |leaves: Leaves| match leaves {
+                Leaves::Installed => Some((plan, hash)),
+                Leaves::Created(from) => created
+                    .iter()
+                    .find(|next| next.from == from)
+                    .map(|next| (next.plan, next.hash)),
+            };
             let valid = visit(db, &moving, None, |mut edge| {
                 let target = match &mut edge.binding.source {
                     Source::Instance(t) => t,
                     Source::Verb(v) => &mut v.target,
                     _ => return Ok(true),
                 };
-                if edge.consumer_moves {
+                if let Some((plan, hash)) = edge.consumer_moves.and_then(next) {
                     target.consumer = hash.0;
                     // Signature and collection type numbers are local to the consumer.
-                    // An update can drop an input only if every instance that had it was
-                    // removed. A branch can still show such an instance, so its binding
-                    // stays, with the number of the last plan that had the input.
+                    // After either endpoint is removed the consumer can drop
+                    // the input. A branch can still show both instances, so
+                    // keep the number of the last plan that had the input.
                     if let Some(number) = handle_type(plan, edge.input) {
                         target.interface = number;
                     }
                 }
-                if edge.provider_moves {
+                if let Some((_, hash)) = edge.provider_moves.and_then(next) {
                     target.provider = hash.0;
                 }
                 changes.push(edge);
@@ -381,6 +491,24 @@ impl Writer<'_> {
                  AND id NOT IN (SELECT id FROM linked_instances)",
                 params![hash.0, lineage.0, hash.0],
             )?;
+            for next in created {
+                let batch = self.instance_batch()?;
+                db.execute(
+                    "INSERT INTO moved_instances SELECT ?,id,plan FROM instances
+                     WHERE lineage=? AND plan=? AND id IN (SELECT id FROM linked_instances)",
+                    params![batch, lineage.0, next.from.0],
+                )?;
+                db.execute(
+                    "UPDATE linked_instances SET moved_batch=?1 WHERE id IN
+                     (SELECT id FROM moved_instances WHERE moved_batch=?1 AND plan=?2)",
+                    params![batch, next.from.0],
+                )?;
+                db.execute(
+                    "UPDATE instances SET plan=? WHERE lineage=? AND plan=?
+                     AND id IN (SELECT id FROM linked_instances)",
+                    params![next.hash.0, lineage.0, next.from.0],
+                )?;
+            }
             Ok(())
         })
     }
