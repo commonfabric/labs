@@ -1652,7 +1652,7 @@ impl Subscription {
         }
         // The choice of the confirmed rows above compares the full columns.
         if windows.draws_parts {
-            views::empty_captures(plan, &mut image, labels).ok()?;
+            views::empty_captures(plan, &mut image, labels);
         }
         let mut expiry = projection.provider_expiry;
         expiry.include(windows.expiry);

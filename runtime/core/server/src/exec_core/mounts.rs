@@ -1153,7 +1153,7 @@ fn mount(
     )?;
     views::release_parts(&mut image, &addresses);
     let emptied =
-        source.draws_applications() && views::empty_captures(&verified, &mut image, labels).ok()?;
+        source.draws_applications() && views::empty_captures(&verified, &mut image, labels);
     if emptied || !addresses.is_empty() {
         let mount = &mut source.places().mounts[ordinal as usize - 1];
         mount.changes = views::diff(&Default::default(), &image).into();

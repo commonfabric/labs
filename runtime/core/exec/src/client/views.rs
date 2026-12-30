@@ -642,37 +642,43 @@ pub fn release_parts(image: &mut Image, parts: &PartAddresses) {
 }
 
 /// Empties each column that only the parts of the page read, where the server
-/// draws the parts. A part's own window has the values that it shows. Returns
-/// whether a column changed.
+/// draws the parts. A part's own window has the values that it shows. A value
+/// that cannot be read or packed stays. Returns whether a column changed.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn empty_captures(
     plan: &ExecutablePlan,
     image: &mut Image,
     labels: &mut LabelDictionary,
-) -> Result<bool, Refusal> {
+) -> bool {
     let mut changed = false;
     let mut captures = PlanTable::new();
     for (&(id, _), output) in image {
-        let types = columns(plan, id)?;
+        let Ok(types) = columns(plan, id) else {
+            continue;
+        };
         let captured = captures
             .entry(id)
             .or_insert_with(|| part_captures(plan, plan.views[&id].query));
         for row in &mut output.rows {
             for column in captured.iter() {
-                let Some(field) = row.fields.get_mut(&column.0) else {
+                let (Some(field), Some(ty)) = (row.fields.get_mut(&column.0), types.get(column))
+                else {
                     continue;
                 };
-                let ty = types.get(column).ok_or(Refusal::InvalidInput)?;
-                let value = field.restore(plan, ty, labels)?;
+                let Ok(value) = field.restore(plan, ty, labels) else {
+                    continue;
+                };
                 let empty = emptied(plan, ty.ty, ty.optional, &value);
-                if empty != value {
-                    *field = Field::pack(plan, ty, &empty, labels)?;
+                if empty != value
+                    && let Ok(empty) = Field::pack(plan, ty, &empty, labels)
+                {
+                    *field = empty;
                     changed = true;
                 }
             }
         }
     }
-    Ok(changed)
+    changed
 }
 
 /// The least value of a type, under the label of `value`. A value stays as it is
@@ -709,13 +715,25 @@ fn emptied(plan: &ExecutablePlan, ty: TypeId, optional: bool, value: &Datum) -> 
 }
 
 /// The columns of `query` that applied patterns read and nothing else on the
-/// page does. A verb that the page passes to a part belongs to the page.
+/// page does. A verb or a query that the page passes to a part belongs to the
+/// page, and so does the order of a list.
 #[cfg(not(target_arch = "wasm32"))]
 fn part_captures(plan: &ExecutablePlan, query: QueryId) -> PlanSet<FieldId> {
     let mut fields = PlanSet::new();
     let mut kept = PlanSet::new();
     let mut functions = Vec::new();
     let mut bindings = Vec::new();
+    // The template of another view can hold the list of these rows.
+    for node in (plan.templates.values()).flat_map(|t| regions_and_lists(&t.root)) {
+        if let TemplateNode::List { view, window, .. } = node
+            && plan.views.get(view).is_some_and(|view| view.query == query)
+        {
+            kept.extend(window.order.iter().filter_map(|key| match key.column {
+                OrderColumn::Field { field } => Some(field),
+                OrderColumn::InputOrder | OrderColumn::RowIdentity => None,
+            }));
+        }
+    }
     // Views of one query share its rows in the browser.
     let views = plan.views.iter().filter(|(_, view)| view.query == query);
     for (&id, _) in views {
@@ -739,10 +757,17 @@ fn part_captures(plan: &ExecutablePlan, query: QueryId) -> PlanSet<FieldId> {
                     } => {
                         let site = &plan.sub_plans[sub_plan].bindings;
                         let passed = site.values().chain(own.values());
-                        bindings.extend(passed.filter(|b| matches!(b, Binding::Verb { .. })));
+                        bindings.extend(passed.filter(|binding| {
+                            matches!(binding, Binding::Verb { .. } | Binding::Query { .. })
+                        }));
                         (None, &[][..])
                     }
-                    _ => (None, &[][..]),
+                    // The holes and the orders above are all that these read.
+                    TemplateNode::Text { .. }
+                    | TemplateNode::Hole { .. }
+                    | TemplateNode::Region { .. }
+                    | TemplateNode::List { .. }
+                    | TemplateNode::MemberView { .. } => (None, &[][..]),
                 };
                 nodes.extend(children);
                 for event in events.into_iter().flat_map(|events| events.values()) {
@@ -764,7 +789,9 @@ fn part_captures(plan: &ExecutablePlan, query: QueryId) -> PlanSet<FieldId> {
                                 kept.insert(*field);
                             }
                             EventArgument::Compute { function } => functions.push(*function),
-                            _ => {}
+                            EventArgument::Handle { .. }
+                            | EventArgument::Constant { .. }
+                            | EventArgument::Payload { .. } => {}
                         }
                     }
                 }
@@ -779,7 +806,10 @@ fn part_captures(plan: &ExecutablePlan, query: QueryId) -> PlanSet<FieldId> {
             Binding::Compute { function } => functions.push(*function),
             Binding::Verb { state, .. } => bindings.extend(state.values()),
             Binding::Query { captured, .. } => bindings.extend(captured.values()),
-            _ => {}
+            Binding::Input { .. }
+            | Binding::Constant { .. }
+            | Binding::Collection { .. }
+            | Binding::Output { .. } => {}
         }
     }
     let Some(functions) = plan.reachable(functions) else {
@@ -2626,8 +2656,9 @@ mod tests {
         assert!(held(finished).is_empty());
     }
 
-    /// The page passes columns 10 to 17 to a part. Column 10 is also a hole of the
-    /// page, and its own events and the verb that it passes read the others up to 15.
+    /// The page passes columns 10 to 19 to a part. Column 10 is also a hole of the
+    /// page. Its own events, the verb and the query that it passes and the order of
+    /// its list read the others, except 16 and 17.
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn only_columns_that_nothing_but_a_part_reads_are_captures_of_the_part() {
@@ -2695,10 +2726,33 @@ mod tests {
             .collect();
         bindings.insert(InputId(15), Binding::Compute { function: shared });
         bindings.insert(InputId(17), Binding::Compute { function: own });
-        bindings.insert(InputId(18), verb);
+        for field in [18, 19] {
+            bindings.insert(InputId(field), column(field));
+        }
+        bindings.insert(InputId(20), verb);
+        let captured = [(ParameterId(0), column(18))].into();
+        bindings.insert(InputId(21), Binding::Query { query, captured });
         template.root = TemplateNode::Fragment {
             children: vec![button, TemplateNode::Application { sub_plan, bindings }],
         };
+        let mut list = plan.templates[&TemplateId(0)].clone();
+        list.view = ViewId(1);
+        list.root = TemplateNode::List {
+            view: fixture::VIEW,
+            item: TemplateId(0),
+            key: ElementIdentity::Input { from: NodeId(0) },
+            window: Window {
+                order: vec![OrderKey {
+                    column: OrderColumn::Field { field: FieldId(19) },
+                    direction: Direction::Ascending,
+                }],
+                anchor: WindowAnchor::Start,
+                direction: Direction::Ascending,
+                offset: None,
+                count: QueryArgument::Constant { id: ConstantId(0) },
+            },
+        };
+        plan.templates.insert(TemplateId(1), list);
         let captures = |plan: &ExecutablePlan| part_captures(plan, query);
         assert_eq!(captures(&plan), [FieldId(16), FieldId(17)].into());
 
@@ -2717,6 +2771,67 @@ mod tests {
             parameters: Default::default(),
         }];
         assert_eq!(captures(&plan), PlanSet::new());
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_column_that_cannot_be_read_stays_and_the_next_one_is_emptied() {
+        use crate::browser_fixture as fixture;
+
+        let mut plan = fixture::fixture();
+        fixture::scan_template(&mut plan, fixture::REL, fixture::ROW);
+        let mut add = |ty| {
+            plan.types.push(ty);
+            TypeId(plan.types.len() as u32 - 1)
+        };
+        let ty = FieldType {
+            ty: add(TypeDef::String),
+            optional: false,
+            requires_integrity: None,
+        };
+        let fields = [10, 11].map(|field| (FieldId(field), ty.clone()));
+        let row_type = add(TypeDef::Row {
+            fields: fields.into(),
+        });
+        plan.views.get_mut(&fixture::VIEW).unwrap().row_type = row_type;
+        let sub_plan = SubPlanUseId(0);
+        let target = SubPlanTarget::Plan {
+            hash: PlanHash([1; 32]),
+        };
+        let bindings = [10, 11].map(|field| {
+            let field = FieldId(field);
+            (InputId(field.0), Binding::Column { field })
+        });
+        plan.sub_plans.insert(
+            sub_plan,
+            SubPlanUse {
+                target,
+                mode: SubPlanMode::Once,
+                bindings: bindings.into(),
+                site: SiteId([3; 32]),
+            },
+        );
+        plan.templates.get_mut(&TemplateId(0)).unwrap().root = TemplateNode::Application {
+            sub_plan,
+            bindings: Default::default(),
+        };
+        let mut labels = LabelDictionary::new();
+        let words = Datum::new(Value::Text("words".into()), labels.public());
+        let read = Field::pack(&plan, &ty, &words, &labels).unwrap();
+        let unread = Field {
+            labels: vec![],
+            ..read.clone()
+        };
+        let mut image = window(1);
+        let mut output = image.remove(&(ViewId(1), 0)).unwrap();
+        output.rows[0].fields = [(10, unread.clone()), (11, read)].into();
+        image.insert((fixture::VIEW, 0), output);
+
+        assert!(empty_captures(&plan, &mut image, &mut labels));
+        let fields = &image[&(fixture::VIEW, 0)].rows[0].fields;
+        assert_eq!(fields[&10], unread);
+        let empty = fields[&11].restore(&plan, &ty, &mut labels).unwrap();
+        assert_eq!(*empty.value, Value::Text("".into()));
     }
 
     #[cfg(not(target_arch = "wasm32"))]
