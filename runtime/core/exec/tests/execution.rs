@@ -2704,6 +2704,14 @@ fn a_reader_pays_for_each_reference_and_its_fields() {
         assert_eq!(failed.label, Ok(Some(expected)));
         entries.reverse();
     }
+
+    // A broken declaration cannot give the reader a row with a withheld field.
+    world.field_labels.remove(&(REL, KEY));
+    let source = Evaluator::new(&verified, &world, &viewer, &identity, &bindings, &writers);
+    let mut rows = Rows::new();
+    let failure = carry(&source, &list, &mut rows, |_| false, &mut labels, &mut 4).unwrap_err();
+    assert!(matches!(failure.refusal, Refusal::Fault(_)));
+    assert!(rows.is_empty());
 }
 
 #[test]
