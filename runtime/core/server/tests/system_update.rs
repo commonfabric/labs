@@ -210,12 +210,23 @@ fn home_with_notices() -> BTreeMap<String, String> {
             "    state.savedPieces.push({ item });\n",
             "",
         ),
-        ("model.ts", "if (moved && !ended)", "if (!ended)"),
     ] {
         let source = modules.get_mut(file).unwrap();
         assert_eq!(source.matches(from).count(), 1, "{from}");
         *source = source.replace(from, to);
     }
+    let model = modules.get_mut("model.ts").unwrap();
+    let start = model.find("  if (notice !== undefined)").unwrap();
+    let end = model.find("  const run = state.runs.find").unwrap();
+    model.replace_range(
+        start..end,
+        r#"  if (status === "removed" || status === "completed" || status === "canceled") {
+    if (notice !== undefined) state.agentNotices.remove(notice);
+  } else if (notice === undefined) {
+    state.agentNotices.push({ requestId, space, queue });
+  }
+"#,
+    );
     modules
 }
 

@@ -207,14 +207,14 @@ const announceAgent = handler<
   // Only an installed notice follows a run that changes queues. Replacing
   // it keeps the notice creation site in the lock for a server rollback.
   const notice = state.agentNotices.find((r) => r.requestId === requestId);
-  const ended = status === "removed" || status === "completed" ||
-    status === "canceled";
-  const moved = notice !== undefined &&
-    (notice.space !== space || notice.queue !== queue);
-  if (notice !== undefined && (ended || moved)) {
-    state.agentNotices.remove(notice);
+  if (notice !== undefined) {
+    const ended = status === "removed" || status === "completed" ||
+      status === "canceled";
+    if (ended || notice.space !== space || notice.queue !== queue) {
+      state.agentNotices.remove(notice);
+      if (!ended) state.agentNotices.push({ requestId, space, queue });
+    }
   }
-  if (moved && !ended) state.agentNotices.push({ requestId, space, queue });
   const run = state.runs.find((r) => r.title === requestId);
   if (status === "removed") {
     if (run !== undefined) state.runs.remove(run);
