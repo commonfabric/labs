@@ -4115,23 +4115,6 @@ impl Execution<'_> {
                 });
             }
         }
-        if !basis.is_empty()
-            && let Some(core) = self.core
-            && let Some(host) = self.application.directory.upgrade()
-        {
-            for (&space, cut) in &basis {
-                if let Some(fence) = host
-                    .federation
-                    .fence(core.space_id(), actor.0, space)
-                    .map_err(|_| ReasonClass::Unavailable)?
-                {
-                    if !fence.check().is_some_and(|confirmed| confirmed == *cut) {
-                        return Err(ReasonClass::Unavailable);
-                    }
-                    effects.membership.push(fence);
-                }
-            }
-        }
         effects.basis = basis.into_values().collect();
         let plan = &installed.plan;
         // A call writes under the receiving handler's declaration. Include
@@ -6592,15 +6575,6 @@ fn commit_batch(
                     labels
                         .consume_in_batch(writer, ConsumedClaim { class: 0, id: *id })
                         .map_err(|_| binding::Error::Format("Cannot consume review nonce"))?;
-                }
-                if effects
-                    .membership
-                    .iter()
-                    .any(|basis| basis.check().is_none())
-                {
-                    return Err(binding::Error::Format(
-                        "Remote membership changed during commit",
-                    ));
                 }
                 if let Some(proof) = proof {
                     if let Some(first) = paired_ingress {
