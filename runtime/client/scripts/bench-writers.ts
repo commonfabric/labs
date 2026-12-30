@@ -95,6 +95,9 @@ export type WriterTimes = {
 
 const colors = ["green", "yellow"] as const;
 
+/** The number of each color in a vote. The names are in alphabetical order. */
+const colorNumbers = { green: 0, yellow: 2 };
+
 const optionName = (n: number) => `Place ${n}`;
 
 /** The lines of the ranking once everybody gave each option the same color. */
@@ -311,8 +314,10 @@ class Writer implements Disposable {
   /** Signs in with a key file and opens the app's page. */
   static async open(target: Target, file: string): Promise<Writer> {
     const { url, identity, space, instance, view } = target;
-    const socket = await sessionSocket(url, identity);
     const key = new SigningKey(await Deno.readFile(file));
+    // The server's first message can arrive right after the socket is made, so
+    // nothing may wait between these two calls.
+    const socket = await sessionSocket(url, identity);
     try {
       await authenticateSocket(socket, { identity, key, core: browserSupport });
     } catch (error) {
@@ -502,12 +507,17 @@ async function timeVotes(
   await watcher.settled();
   for (let n = 0; n <= iterations; n++) {
     // A color that a person chose already would take the vote back.
-    const color = n % colors.length;
-    const votes = await castAll(voters, optionRelation(poll), options, color);
+    const color = colors[n % colors.length];
+    const votes = await castAll(
+      voters,
+      optionRelation(poll),
+      options,
+      colorNumbers[color],
+    );
     await watcher.settled();
     await watcher.page.evaluate(arm, {
       selector: "ol li",
-      exact: ranking(colors[color]),
+      exact: ranking(color),
     });
     const sum = () => voters.reduce((bytes, voter) => bytes + voter.bytes, 0);
     const before = { voters: sum(), watcher: watcher.bytes };
