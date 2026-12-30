@@ -2144,38 +2144,118 @@ test("One commit publishes one set of release artifacts", async () => {
       "${{ github.event.pull_request.number || github.sha }}\n" +
       "  cancel-in-progress: ${{ github.event_name == 'pull_request' }}\n",
   );
+});
 
-  // Waiting alone leaves the second run free to publish over the first once the
-  // first has finished, so the publish itself is what holds the bytes still: a
-  // commit that already has both objects keeps them. The pair is published
-  // together, in the one branch, because publishing just one of them is how a
-  // commit ends up with two builds' halves.
-  const upload = stepBlock(
-    jobBlock(contents, "attest-binaries"),
-    "📤 Upload artifacts to Google Cloud Storage",
+test("a commit keeps the release files that its first build published", async () => {
+  // The step's script runs against a stand-in `gsutil` whose bucket is a
+  // folder. As with the real login, a copy into the bucket cannot replace an
+  // object.
+  const jobs = (parseYaml(await workflow("deno.yml")) as {
+    jobs: Record<string, { steps: { name?: string; run?: string }[] }>;
+  }).jobs;
+  const step = jobs["attest-binaries"].steps.find((step) =>
+    step.name === "📤 Upload artifacts to Google Cloud Storage"
   );
-  const guard =
-    'if gsutil -q stat "$BUCKET/$TARBALL" && gsutil -q stat "$BUCKET/$CHECKSUM"; then';
-  const guardStart = upload.indexOf(guard);
-  assert(
-    guardStart >= 0,
-    "the published pair is not looked for before it is published",
-  );
-  const branchStart = upload.indexOf("\n          else\n", guardStart);
-  const branchEnd = upload.indexOf("\n          fi\n", branchStart);
-  assert(
-    branchStart >= 0 && branchEnd > branchStart,
-    "publishing branch not found",
-  );
-  const branch = upload.slice(branchStart, branchEnd);
+  const script = step?.run;
+  assert(script !== undefined, "the publish step's script not found");
 
-  for (const object of ["$TARBALL", "$CHECKSUM"]) {
-    const copy = `gsutil cp "release/${object}" "$BUCKET/"`;
-    assertStringIncludes(branch, copy);
-    assertEquals(
-      upload.split(copy).length - 1,
-      1,
-      `${copy} runs somewhere other than the branch that publishes the pair`,
+  const gsutil = `
+root="$PWD/bucket"
+case "$1" in
+  -q) test -f "$root/\${3##*/}" ;;
+  cp)
+    case "$2" in
+      gs://*) cp "$root/\${2##*/}" "$3" ;;
+      *)
+        [ "\${2##*/}" != "$FAIL_COPY" ] || exit 1
+        [ ! -e "$root/\${2##*/}" ] || { echo "403 replacing $2" >&2; exit 1; }
+        cp "$2" "$root/"
+        ;;
+    esac
+    ;;
+  *) exit 64 ;;
+esac`;
+  const sha256sum = `echo "digest-of-$(cat "$1")  $1"`;
+  const publish = async (
+    published: Record<string, string>,
+    env: Record<string, string> = {},
+  ) => {
+    const lines = [
+      "mkdir bucket release",
+      ...Object.entries(published).map(([name, text]) =>
+        `echo '${text}' > 'bucket/${name}'`
+      ),
+      "echo second > release/labs-x.tar.gz",
+      "echo digest-of-second > release/labs-x.hash.txt",
+      "echo second > release/labs-x.lcov",
+      `trap 'for f in bucket/*; do echo "\${f#bucket/}=$(cut -d" " -f1 "$f")"; done > "$GITHUB_OUTPUT"' EXIT`,
+      script,
+    ];
+    const run = await runStep(lines.join("\n"), { FAIL_COPY: "", ...env }, {
+      gsutil,
+      sha256sum,
+    });
+    return {
+      run,
+      bucket: Object.fromEntries(
+        run.output.trim().split("\n").map((line) => line.split("=")),
+      ),
+    };
+  };
+  const [tarball, checksum, lcov] = [
+    "labs-x.tar.gz",
+    "labs-x.hash.txt",
+    "labs-x.lcov",
+  ];
+
+  const fresh = await publish({});
+  assertStepCode(fresh.run, 0, "a first build publishes");
+  assertEquals(fresh.bucket, {
+    [tarball]: "second",
+    [checksum]: "digest-of-second",
+    [lcov]: "second",
+  });
+
+  const first = {
+    [tarball]: "first",
+    [checksum]: "digest-of-first",
+    [lcov]: "first",
+  };
+  const repeated = await publish(first);
+  assertStepCode(repeated.run, 0, "a later build passes");
+  assertEquals(repeated.bucket, first);
+
+  // A build that stops between the two copies leaves the tarball alone, and
+  // the next build adds that tarball's checksum.
+  const stopped = await publish({}, { FAIL_COPY: checksum });
+  assertStepFailed(stopped.run, "a failed copy fails the step");
+  assertEquals(stopped.bucket, { [tarball]: "second" });
+  const completed = await publish({ [tarball]: "first" });
+  assertStepCode(completed.run, 0, "a later build completes the pair");
+  assertEquals(completed.bucket, {
+    [tarball]: "first",
+    [checksum]: "digest-of-first",
+    [lcov]: "second",
+  });
+
+  const orphan = { [checksum]: "digest-of-first" };
+  const refused = await publish(orphan);
+  assertStepFailed(refused.run, "a checksum without its tarball is refused");
+  assertEquals(refused.bucket, orphan);
+});
+
+test("no workflow signs in to Google Cloud with a stored key", async () => {
+  for await (
+    const { path } of expandGlob("*.yml", {
+      root: resolve(
+        fromFileUrl(new URL("../.github/workflows", import.meta.url)),
+      ),
+    })
+  ) {
+    const contents = await Deno.readTextFile(path);
+    assert(
+      !/credentials_json|GCP_SA_KEY/.test(contents),
+      `${path} uses a stored Google Cloud key`,
     );
   }
 });
