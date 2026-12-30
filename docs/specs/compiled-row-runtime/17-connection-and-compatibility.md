@@ -624,9 +624,12 @@ struct Welcome {
   - _An unknown kind of outcome leaves the event uncertain_, and so does an
     unknown answer to an `outcome` query, because the event may have taken
     effect. On this session the client neither sends it again nor reports it
-    as refused, and does not hold back later events for it. It removes the
-    event's prediction, and tells the person or the program that it does not
-    know whether the action took effect. After that session,
+    as refused, and does not hold back later events for it. Only later edits
+    of the same value, and an event that carries one, can wait for it,
+    because the server keeps the order of these edits
+    ([STORE-89](06-store-and-commit.md)). It removes the event's prediction,
+    and tells the person or the program that it does not know whether the
+    action took effect. After that session,
     CONN-15 and
     [CALL-10](20-invocation-and-outcomes.md#the-states-of-an-event) apply. An
     unknown answer to another request that changes something, such as
