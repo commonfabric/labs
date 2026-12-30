@@ -105,10 +105,15 @@ across viewers is in
   another space or server is given the receiver's identifiers through the
   dictionary, field by field, so per-field integrity and provenance survive
   the crossing.
-- **LABEL-8.** What may go to a sink is checked at the boundary, from the
-  recipient of the sink and the access of the person who asks (EFFECT-2). It is
-  not interned as a class, because classes would otherwise multiply with every
-  combination of viewers.
+- **LABEL-8.** At commit and at each attempt, the kernel checks whether
+  the person who asks may read what the request carries. That is enough
+  when only the service of the deployment receives it. When the recipient
+  is everyone, the payload must be readable by everyone, for example
+  through a release rule. The space must also be readable by everyone
+  because a value without declared readers carries no label
+  that names the readers of its space. The request's integrity plays no
+  part in this check. The decision is not interned as a class, because
+  classes would otherwise multiply with every combination of viewers.
 - **LABEL-61.** A dictionary entry is immutable. Interning an atom or a
   record whose attributes differ from the stored entry's is a fault, and no
   caller obtains a view of an entry that it can change.
@@ -990,9 +995,8 @@ sequence numbers.
   signature identifies the submitting session but cannot certify human
   input. The timing bound above does not apply to immediate UI delivery.
   Pattern code has no access to the delivery clock.
-- **LABEL-55.** A sink that can receive, in one wave, data whose label does
-  not flow to it may be given a fixed delay. Whether it is given one is
-  decided from the plan alone.
+- **LABEL-55.** The runtime adds no fixed delay to a request to a sink.
+  What timing may reveal remains open in CFC §14.3.
 - **LABEL-56.** A rule fired by a commit is an internal event and is not
   shaped, so a rule in one space follows a commit in another without waiting
   for a tick.

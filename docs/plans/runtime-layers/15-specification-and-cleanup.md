@@ -89,12 +89,8 @@ already forbids needs neither a ruling nor a marker.
 
 2. **Specs pull requests** as ordered above, each with prose, pseudocode, Lean
    and paper. Depends on nothing.
-3. **Requirements that contradict the guide.** This change edits text only:
-   EFFECT-17 and LABEL-55 (no fixed delay; none is built), XSPACE-6 ("the role
-   of the viewer in the space, and the label of the row", not "the grant
-   check"), and DATA-57 (the owner of a space removes a statement if the pattern
-   declares it). Remove the repeats LANG-24, EFFECT-2, XSPACE-42 and VIEW-28.
-   The other texts change in the pull request that changes the code:
+3. This change has landed. The following requirements change with the code
+   that implements them.
 
    | With | Requirement | New text |
    | --- | --- | --- |
@@ -111,7 +107,7 @@ already forbids needs neither a ruling nor a marker.
    | 11.6 | LABEL-103 | The template belongs to the handler's plan. No deployment policy admits it |
 
    REPLICA-38 stays until specs#143 says whether a device may keep rows; nothing
-   is built. +40 −90. Depends on nothing.
+   is built.
 4. **Postponed: citations.** 60 of the 116 requirements of module 08 say what a
    label means. Each names its section, and the pull request lists them. One
    without a section goes into a table "No section yet" at the end, with the

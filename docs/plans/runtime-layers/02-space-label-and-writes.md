@@ -131,7 +131,7 @@ role cannot read the space. Until
 change 4, the callers of `members_label` replace `Space(here)` by the list of
 people, also inside a clause with alternatives: `User(Ana) or Space(here)`
 becomes Ana or one of the list. This change also removes the condition of
-EFFECT-2 that an `everyone` service takes requests only from a space that
+LABEL-8 that an `everyone` service takes requests only from a space that
 everybody may read (`SinkSpec::serves`). `may_send` still compares the label of
 the value with everyone.
 
