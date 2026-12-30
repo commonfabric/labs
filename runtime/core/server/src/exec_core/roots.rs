@@ -188,10 +188,7 @@ impl Homes {
         for principal in [Some(actor), person].into_iter().flatten() {
             if let Some(home) = self.get(principal.0) {
                 for label in home.classes.values() {
-                    if (principal == actor
-                        || auth.is_some_and(|auth| auth.admits_read_label(label)))
-                        && class(&labels, label.clone()).is_err()
-                    {
+                    if class(&labels, label.clone()).is_err() {
                         missing.push(label.clone());
                     }
                 }
@@ -235,8 +232,7 @@ impl Homes {
     ) -> Option<(PrincipalId, Arc<Snapshot>)> {
         let person = Self::person(own, auth, plan, parts)?;
         let root = self.get(person.0)?;
-        root.admits(|label| auth.admits_read_label(label))
-            .then_some((person, root))
+        Some((person, root))
     }
 
     /// Designates the home that `plan` reads. `parts` holds what its parts look
@@ -291,7 +287,15 @@ impl Homes {
             let root = found.map(|(_, root)| root);
             let waits = root.is_none() && self.waits(person.0);
             if let Some(root) = &root {
-                world.wishes.designate(address, root.clone());
+                world.wishes.designate(
+                    address,
+                    Arc::new(SessionRoot {
+                        root: root.clone(),
+                        auth: auth.clone(),
+                        direct: None,
+                        reader: Some(person),
+                    }),
+                );
             } else if waits {
                 world.wishes.close(address, person.0);
             }
@@ -305,8 +309,7 @@ impl Homes {
             }
         }
         if let Some(root) = own
-            && verified
-                .is_none_or(|v| v.owner_metadata() && root.admits(|label| v.admits_label(label)))
+            && verified.is_none_or(Verified::owner_metadata)
         {
             world.wishes.designate(address, root.clone());
             return WishInputs {
@@ -418,7 +421,7 @@ impl WishInputs {
         wish: &WishSpec,
     ) -> ([u8; 32], Option<&'a Arc<Snapshot>>) {
         match wish.source {
-            WishSource::Space => (roots.space, roots.local.get(&actor.principal.0)),
+            WishSource::Space => (roots.space, roots.local_root(actor)),
             WishSource::Home => {
                 let root = self.home(&wish.name);
                 let profile = self.profile.as_ref().map(|(_, profile)| profile);
@@ -822,22 +825,6 @@ pub(crate) struct Snapshot {
 }
 
 impl Snapshot {
-    fn admits(&self, allows: impl Fn(&Label) -> bool) -> bool {
-        if let SnapshotRows::Resident { reader, .. } = &self.rows
-            && let Some(directory) = &reader.selection.directory
-            && !directory
-                .reference_labels(reader.principal)
-                .iter()
-                .all(|shape| {
-                    let label = shape.as_ref().and_then(|s| portable_shape(s).ok());
-                    label.is_some_and(|l| allows(&l))
-                })
-        {
-            return false;
-        }
-        self.classes.values().all(allows)
-    }
-
     /// Binds the dynamic Home to the same sequenced image as local readers.
     pub(super) fn dynamic(
         core: &commonfabric_core_exec::space_instance::SpaceInstance,
@@ -1304,27 +1291,27 @@ impl Roots {
         })
     }
 
-    /// The labels that the session may read here: as itself, or as the person
-    /// whom it reads for, within the bound of that grant (IDENT-24).
+    /// The labels that the session's profile or the person whom it reads for may
+    /// read here (IDENT-24). A handler keeps the profile's own authority.
+    /// The other person's authority always comes with the grant's limit.
     pub(super) fn admits(
         &self,
         actor: ActingSession,
         labels: &LabelStore,
         time: u64,
-    ) -> impl Fn(&FactoredLabel) -> bool + use<'_> {
-        let clearance = |reader| crate::describe::clearance_at(reader, labels, time);
-        let own = clearance(actor.principal);
-        let person = self
-            .reader(actor)
-            .map(clearance)
-            .zip(self.sessions.get(&actor.id));
-        move |label| {
-            own.allows(label)
-                || person.as_ref().is_some_and(|(person, auth)| {
-                    person.allows(label)
-                        && portable_shape(label).is_ok_and(|l| auth.admits_read_label(&l))
-                })
-        }
+    ) -> impl Fn(&FactoredLabel) -> bool + use<> {
+        let own = crate::describe::clearance_at(actor.principal, labels, time, None);
+        let granted = self.reader(actor).map(|person| {
+            let grant = self.sessions[&actor.id].reading_as(person, self.space, &self.roles);
+            let principal = commonfabric_core_kernel::make_principal(time, &grant.facts);
+            commonfabric_core_kernel::Clearance::new(
+                &principal,
+                &[],
+                labels.position(),
+                grant.limit.as_ref(),
+            )
+        });
+        move |label| own.allows(label) || granted.as_ref().is_some_and(|c| c.allows(label))
     }
 
     /// Whether the session may know of an instance.
@@ -1376,8 +1363,21 @@ impl Roots {
             return Some(true);
         };
         let label = labels.dictionary().resolve(labels.label(class)?).ok()?;
-        let admits = self.admits(actor, labels, crate::lifecycle::now() / 1000);
-        Some(admits(label))
+        let auth = self.sessions.get(&actor.id);
+        let permits = |reader, limit: Option<ReadLimit>| {
+            crate::describe::clearance(reader, labels, limit.as_ref()).allows(label)
+        };
+        Some(
+            permits(actor.principal, self.limit(actor))
+                || self.reader(actor).is_some_and(|person| {
+                    permits(
+                        person,
+                        auth.and_then(|auth| {
+                            auth.reading_as(person, self.space, &self.roles).limit
+                        }),
+                    )
+                }),
+        )
     }
 
     /// The person whom a policy names as the current one: the actor, or the person
@@ -1443,10 +1443,13 @@ impl Roots {
                 )
                 .map(|(p, _)| p)
         }) {
-            let fact = Atom::User(subject(person));
-            policy.access.facts.push(fact.clone());
-            policy.access.display.push(fact);
+            policy.access.granted = Some(auth.reading_as(person, self.space, &self.roles));
         }
+    }
+
+    /// The limit that the session states for what it reads here.
+    pub(super) fn limit(&self, actor: ActingSession) -> Option<ReadLimit> {
+        self.sessions.get(&actor.id)?.limit(self.space, &self.roles)
     }
 
     // A grant for the home must never enlarge access to the consumer's
@@ -1528,6 +1531,17 @@ impl Roots {
         self.designate(actor, plan, world)
     }
 
+    /// The main page of this space as the session reads it: with its own role, or
+    /// for the person who lets it read as that person (IDENT-24). A limit that the
+    /// readers of the space exceed leaves none (IDENT-17), as it does for a page.
+    pub(super) fn local_root(&self, actor: ActingSession) -> Option<&Arc<Snapshot>> {
+        let auth = self.sessions.get(&actor.id);
+        self.local
+            .get(&actor.principal.0)
+            .filter(|_| auth.is_none_or(|auth| auth.admits_space(&self.roles)))
+            .or_else(|| self.local.get(&self.reader(actor)?.0))
+    }
+
     /// What the Homes that a page of this session can read offer now.
     pub(super) fn home_offers(&self, actor: ActingSession) -> [Option<Arc<Snapshot>>; 2] {
         let person = self.sessions.get(&actor.id).and_then(Verified::read_home);
@@ -1555,7 +1569,8 @@ impl Roots {
         world: &mut World,
     ) -> WishInputs {
         world.wishes.reset(self.space);
-        if let Some(root) = self.local.get(&actor.principal.0) {
+        let local = self.local_root(actor).cloned();
+        if let Some(root) = &local {
             let source: Arc<dyn wish::Root> = match self.sessions.get(&actor.id) {
                 Some(auth) if auth.has_read_grant() || auth.bounded() => Arc::new(SessionRoot {
                     root: root.clone(),
@@ -1576,7 +1591,7 @@ impl Roots {
             &[],
             world,
         );
-        inputs.local = self.local.get(&actor.principal.0).cloned();
+        inputs.local = local;
         inputs
     }
 
@@ -1850,18 +1865,12 @@ impl BrowserBindings {
             if !role(principal, &self.roots.roles).is_some_and(Role::can_read) {
                 continue;
             }
-            let Some(policy) = self.input_policy(
-                *instance.id.as_bytes(),
-                plan,
-                labels,
-                ActingSession {
-                    id: SessionId(0),
-                    principal,
-                },
-                0,
-                true,
-            )?
-            else {
+            let actor = ActingSession {
+                id: SessionId(0),
+                principal,
+            };
+            let policy = self.base_policy(*instance.id.as_bytes(), labels, actor, 0, None);
+            let Some(policy) = self.input_policy(policy, plan, labels, actor, true)? else {
                 continue;
             };
             let prior = previous
@@ -2004,15 +2013,15 @@ fn local_admission(
             &make_principal(time, &[Atom::User(subject(p))]),
             &[],
             position,
+            auth.limit_as(p).as_ref(),
         )
     };
     let direct = direct.map(clearance);
     let delegated = reader.map(clearance);
     move |shape| {
-        let label = portable_shape(shape)?;
-        let own = direct.as_ref().is_some_and(|c| c.allows(shape)) && auth.admits_label(&label);
-        let via_person =
-            delegated.as_ref().is_some_and(|c| c.allows(shape)) && auth.admits_read_label(&label);
+        portable_shape(shape)?;
+        let own = direct.as_ref().is_some_and(|c| c.allows(shape));
+        let via_person = delegated.as_ref().is_some_and(|c| c.allows(shape));
         Ok(own || via_person)
     }
 }

@@ -101,7 +101,12 @@ export const Links = pattern((s: PatternState<State>) => ({{
         Session::authenticated(
             name.into(),
             self.labels.public(),
-            Clearance::new(&make_principal(0, &facts), &[], MemoPosition::default()),
+            Clearance::new(
+                &make_principal(0, &facts),
+                &[],
+                MemoPosition::default(),
+                None,
+            ),
             vec![1],
             Vec::new(),
             0,
