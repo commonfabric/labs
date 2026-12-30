@@ -353,6 +353,42 @@ fn open_queue_writer(
     Ok((sequencing, ingress, admission))
 }
 
+/// A scan to record with a browser write. Reserve its ingress only for a
+/// newly admitted event. Redelivery must not run the rules again.
+pub(crate) struct RuleScan<'a> {
+    pub handler: u32,
+    pub paused: &'a mut Paused,
+    pub store: &'a mut Store,
+}
+
+impl RuleScan<'_> {
+    pub(super) fn reserve(
+        self,
+        events: &mut ReadAdmission,
+        request: &mut AdmittedRequest,
+    ) -> HostResult<()> {
+        if events.needs_ingress() {
+            events.supply_ingress(self.paused.ingress.take_block(self.store)?);
+        }
+        let target = commonfabric_core_store::events::EventTarget {
+            instance: request.target.instance,
+            handler: self.handler,
+            owning_row: Some(request.queued.plan_hash),
+        };
+        let next = events
+            .reserve_internal(request.session.principal, target)
+            .ok_or("Missing ingress for a rule scan")?;
+        request.scan = Some(Box::new(commonfabric_core_store::sequencer::RuleFiring {
+            source_ingress: request.ingress(),
+            rule: self.handler,
+            ingress: next.ingress(),
+            principal: next.principal().0,
+            target: target.encode(),
+        }));
+        Ok(())
+    }
+}
+
 impl Paused {
     pub(crate) fn is_subscribed(&self, session: SessionId, sub: u32) -> bool {
         self.subscribed.is_subscribed(session, sub)

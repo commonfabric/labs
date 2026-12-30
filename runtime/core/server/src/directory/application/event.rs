@@ -73,7 +73,7 @@ pub(super) mod calls;
 mod issues;
 mod lent;
 mod publication;
-pub(super) use issues::Settled;
+pub(super) use issues::{CallReads, Settled};
 pub(in crate::directory) use issues::{ISSUE_SCANS, RuleKey, RuleRetry};
 pub(super) use lent::Borrowed;
 pub(in crate::directory) use lent::{Lack, writes as writes_lent};
@@ -574,6 +574,7 @@ impl Live {
                 .any(|scope| *scope != Scope::PerSpace)
             || self.application.supplied.contains(installed.hash)
             || self.application.needs_ingress(self.core.store())?
+            || !self.readers(instance)?.is_empty()
         {
             return Ok((self, vec![], false));
         }
@@ -1583,7 +1584,12 @@ impl Live {
                             overlay.0.sender_limits = Some(settings.sender_limits());
                         }
                         let person = (actor, Some(peer));
-                        if causes_rules(&overlay.0, &overlay.1, &overlay.2) {
+                        // A paired edit commits even if the reviewed verb is refused.
+                        // One scan after the batch sees both writes.
+                        if let Some((source, edit)) = &mut paired {
+                            staged_issues =
+                                self.stage_issues(source, person, instance, &installed, edit)?;
+                        } else if causes_rules(&overlay.0, &overlay.1, &overlay.2) {
                             staged_issues = self.stage_issues(
                                 &queued,
                                 person,
@@ -5831,7 +5837,7 @@ impl Live {
                         &self.application.effects,
                     )
                 };
-                let prepared = prepared.unwrap_or_else(|reason| {
+                let mut prepared = prepared.unwrap_or_else(|reason| {
                     // Nobody is shown this refusal, so the log has it. The
                     // log uses the verb number for an exported handler.
                     let name = match handler.exported_verb {
@@ -5855,6 +5861,14 @@ impl Live {
                         Effects::default(),
                     )
                 });
+                let staged = causes_rules(&prepared.0, &prepared.1, &prepared.2)
+                    && self.stage_issues(
+                        &queued,
+                        (actor, None),
+                        target.instance,
+                        &installed,
+                        &mut prepared.0,
+                    )?;
                 let mut store = self.core.into_store()?;
                 let report = commit(
                     &mut store,
@@ -5887,6 +5901,9 @@ impl Live {
                     None,
                     Publication::Application(target.instance, vec![], DeliveryOrigin::Other, None),
                 )?;
+                if staged {
+                    self = self.drain_issues(None, settings)?.0;
+                }
             }
         }
         Ok(self)
@@ -7083,7 +7100,7 @@ impl super::Worker {
         };
         // A branch accepts no evidence of a review, so a merge has none either.
         let needs_review = settings.requires_review(installed.hash, &installed.plan, handler);
-        let prepared = (!needs_review)
+        let mut prepared = (!needs_review)
             .then_some(())
             .ok_or(ReasonClass::Evidence)
             .and_then(|()| {
@@ -7118,6 +7135,18 @@ impl super::Worker {
                     Effects::default(),
                 )
             });
+        if prepared.0.commit_decision.applied()
+            && causes_rules(&prepared.0, &prepared.1, &prepared.2)
+        {
+            issues::stage_replay(
+                self,
+                store,
+                (peer, event.provenance.is_some()),
+                &queued,
+                instance,
+                &mut prepared.0,
+            )?;
+        }
         let report = commit(
             store,
             &mut self.sequencing,
