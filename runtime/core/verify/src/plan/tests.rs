@@ -8100,6 +8100,12 @@ fn a_stored_plan_verifies_with_attributes_that_a_new_plan_may_not_set() {
     for (tag, bound, new) in [
         ("cf-link-preview", &["url"][..], false),
         ("cf-link-preview", &[][..], false),
+        (
+            "cf-cfc-authorship",
+            &["value", "author", "avatar"][..],
+            false,
+        ),
+        ("cf-cfc-authorship", &["value", "author"][..], false),
     ] {
         let mut plan = plan_with_constants(&[], |_| TemplateNode::Component {
             component: tag.into(),

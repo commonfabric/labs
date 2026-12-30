@@ -513,6 +513,7 @@ const boundAlone = ["cf-code-editor"];
  * verifier no longer admits it.
  */
 const undrawn = [
+  "cf-cfc-authorship",
   "cf-cfc-label",
   "cf-cfc-render-boundary",
   "cf-custody-answer",

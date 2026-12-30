@@ -189,10 +189,15 @@ const SAFE_PROPERTIES = new Set([
 const componentProperties = new Map<string, readonly string[]>([
   ["cf-avatar", "alt name size".split(" ")],
   ["cf-badge", "color removable size variant".split(" ")],
+  ["cf-author", ["value"]],
   ["cf-button", "color disabled name outline size type variant".split(" ")],
   ["cf-card", "clickable".split(" ")],
   ["cf-cell-link", "cell label link spaceName static".split(" ")],
-  ["cf-author", ["value"]],
+  [
+    "cf-cfc-authorship",
+    "allowLiteralText author authorName badgePlacement requiredTextIntegrity value verifyTextIntegrity"
+      .split(" "),
+  ],
   ["cf-cfc-label", "atom kind text value variant".split(" ")],
   ["cf-cfc-render-boundary", "maxConfidentiality value".split(" ")],
   ["cf-checkbox", "checked disabled indeterminate".split(" ")],

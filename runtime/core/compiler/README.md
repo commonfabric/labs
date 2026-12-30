@@ -356,9 +356,9 @@ It declares a native `test` with two additional step forms.
   reviewed handler on the singleton row. The handler contract must match the
   action, trusted surface and required event integrity.
 
-For a principal claim, `.authorshipState` compares the delivered value's
-authorship evidence with the author. With `verifyTextIntegrity`, the test runner
-also checks the structured claim and descendant text bindings.
+On `cf-author`, `.textContent` gives the byline for the viewer. It comes from
+the integrity label of the bound value. Check the displayed text separately on
+the control that shows it.
 
 ## Linked patterns
 
