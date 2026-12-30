@@ -235,6 +235,8 @@ export declare namespace JSX {
       | "cf-collapsible"
       | "cf-file"
       | "cf-heading"
+      | "cf-hover-reveal"
+      | "cf-progress"
       | "cf-keybind"
       | "cf-list-item"
       | "cf-profile-badge"
@@ -356,6 +358,12 @@ export declare namespace JSX {
     "cf-separator":
       & Omit<NativeIntrinsic["cf-separator"], "orientation" | "decorative">
       & { orientation?: "horizontal" | "vertical"; decorative?: boolean };
+    "cf-progress":
+      & Omit<NativeIntrinsic["cf-progress"], "value" | "max" | "indeterminate">
+      & { value?: number; max?: number; indeterminate?: boolean };
+    "cf-hover-reveal":
+      & Omit<NativeIntrinsic["cf-hover-reveal"], "revealed">
+      & { revealed?: boolean };
     "cf-chip":
       & Omit<
         NativeIntrinsic["cf-chip"],

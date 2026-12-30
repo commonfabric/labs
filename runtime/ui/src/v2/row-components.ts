@@ -15,6 +15,7 @@ import { CFDropZone } from "./components/cf-drop-zone/cf-drop-zone.ts";
 import { RowCFEmptyState as CFEmptyState } from "./components/cf-empty-state/row.ts";
 import { CFFile } from "./components/cf-file/cf-file.ts";
 import { CFHeading } from "./components/cf-heading/cf-heading.ts";
+import { CFHoverReveal } from "./components/cf-hover-reveal/cf-hover-reveal.ts";
 import { CFHStack } from "./components/cf-hstack/cf-hstack.ts";
 import { RowCFIframe as CFIframe } from "./components/cf-iframe/row.ts";
 import { RowCFInput as CFInput } from "./components/cf-input/row.ts";
@@ -25,6 +26,7 @@ import { RowCFMarkdown as CFMarkdown } from "./components/cf-markdown/row.ts";
 import { CFMessageInput } from "./components/cf-message-input/cf-message-input.ts";
 import { CFPrincipal, CFPrincipalInput } from "./components/principal.ts";
 import { CFSpaceAct } from "./components/space-act.ts";
+import { CFProgress } from "./components/cf-progress/cf-progress.ts";
 import { CFResizableHandle } from "./components/cf-resizable-handle/cf-resizable-handle.ts";
 import { CFResizablePanel } from "./components/cf-resizable-panel/cf-resizable-panel.ts";
 import { CFResizablePanelGroup } from "./components/cf-resizable-panel-group/cf-resizable-panel-group.ts";
@@ -59,6 +61,7 @@ export function registerRowComponents() {
     "cf-empty-state": CFEmptyState,
     "cf-file": CFFile,
     "cf-heading": CFHeading,
+    "cf-hover-reveal": CFHoverReveal,
     "cf-hstack": CFHStack,
     "cf-iframe": CFIframe,
     "cf-input": CFInput,
@@ -70,6 +73,7 @@ export function registerRowComponents() {
     "cf-principal": CFPrincipal,
     "cf-principal-input": CFPrincipalInput,
     "cf-space-act": CFSpaceAct,
+    "cf-progress": CFProgress,
     "cf-resizable-handle": CFResizableHandle,
     "cf-resizable-panel": CFResizablePanel,
     "cf-resizable-panel-group": CFResizablePanelGroup,

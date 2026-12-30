@@ -14,9 +14,11 @@ import { RowCFCheckbox } from "./components/cf-checkbox/row.ts";
 import { CFChip } from "./components/cf-chip/cf-chip.ts";
 import { CFCollapsible } from "./components/cf-collapsible/cf-collapsible.ts";
 import { CFHeading } from "./components/cf-heading/cf-heading.ts";
+import { CFHoverReveal } from "./components/cf-hover-reveal/cf-hover-reveal.ts";
 import { RowCFKeybind as CFKeybind } from "./components/cf-keybind/cf-keybind.ts";
 import { CFListItem } from "./components/cf-list-item/cf-list-item.ts";
 import { RowCFMarkdown } from "./components/cf-markdown/row.ts";
+import { CFProgress } from "./components/cf-progress/cf-progress.ts";
 import { CFResizableHandle } from "./components/cf-resizable-handle/cf-resizable-handle.ts";
 import { CFResizablePanel } from "./components/cf-resizable-panel/cf-resizable-panel.ts";
 import { CFResizablePanelGroup } from "./components/cf-resizable-panel-group/cf-resizable-panel-group.ts";
@@ -41,6 +43,8 @@ test("registering row controls twice preserves their constructors", () => {
       "cf-text": CFText,
       "cf-heading": CFHeading,
       "cf-separator": CFSeparator,
+      "cf-progress": CFProgress,
+      "cf-hover-reveal": CFHoverReveal,
       "cf-chip": CFChip,
       "cf-list-item": CFListItem,
       "cf-keybind": CFKeybind,

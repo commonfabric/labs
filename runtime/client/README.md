@@ -533,7 +533,10 @@ issue names it in `declaration`. Links opening a new tab force
 emphasis, code, lists, quotes and HTTP(S) links through DOM constructors. Raw
 HTML remains text. The display wrappers `cf-theme`, `cf-screen`, `cf-card`,
 `cf-badge`, `cf-avatar`, `cf-profile-badge`, `cf-text` and `cf-heading` provide
-default styling and slots, and `cf-separator` draws a styled divider. `cf-chip`
+default styling and slots, and `cf-separator` draws a styled divider.
+`cf-progress` draws its `value` out of `max` as a bar, or a moving bar while
+`indeterminate`, and `cf-hover-reveal` shows the controls in its `actions` slot
+while the pointer or the focus is on it, or always while `revealed`. `cf-chip`
 sends `cf-click` and `cf-remove` and `cf-list-item` sends `cf-click` without
 data a compiled handler reads, and a list item sends its `expanded` state with
 `cf-expand`. A compiled `cf-keybind` matches shortcuts that bubble to its

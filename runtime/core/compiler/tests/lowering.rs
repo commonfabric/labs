@@ -6891,6 +6891,9 @@ export default pattern((s:PatternState<State>)=>{const up=add(s);const choose=pi
 <cf-heading level={2} noMargin className="title">Title</cf-heading>
 <cf-text variant="caption" tone={s.count > 2 ? "error" : "muted"} block truncate slot="header" role="status" aria-label="Count">{s.count}</cf-text>
 <cf-separator orientation="vertical" decorative/>
+<cf-progress value={s.count} max={10}/>
+<cf-progress indeterminate/>
+<cf-hover-reveal revealed={s.open}><span>Message</span><cf-text slot="actions">React</cf-text></cf-hover-reveal>
 <cf-chip label={s.picked} color="primary" size="sm" removable interactive oncf-remove={up} oncf-click={() => up({})}/>
 <cf-chip label="Clear" removable oncf-remove={clear(s)}/>
 <cf-list-item label="Count" oncf-click={up}/>
@@ -6939,18 +6942,22 @@ export default pattern((s:PatternState<State>)=>{const up=add(s);const choose=pi
         ),
         ("cf-chip", "label removable", "cf-remove"),
         ("cf-heading", "class level noMargin", ""),
+        ("cf-hover-reveal", "revealed", ""),
         (
             "cf-list-item",
             "description disabled expandable expanded label",
             "cf-click cf-expand",
         ),
         ("cf-list-item", "label", "cf-click"),
+        ("cf-progress", "indeterminate", ""),
+        ("cf-progress", "max value", ""),
         ("cf-separator", "decorative orientation", ""),
         (
             "cf-text",
             "aria-label block role slot tone truncate variant",
             "",
         ),
+        ("cf-text", "slot", ""),
     ]
     .into_iter()
     .map(|(tag, properties, events)| (tag.into(), names(properties), names(events)))
@@ -6972,6 +6979,15 @@ export default pattern((s:PatternState<State>)=>{const up=add(s);const choose=pi
         ("level={2}", r#"level="2""#),
         ("noMargin", "noMargin={s.picked}"),
         (r#"orientation="vertical""#, r#"orientation="diagonal""#),
+        ("value={s.count} max", "value={s.picked} max"),
+        ("max={10}", r#"max="10""#),
+        ("max={10}", "min={1}"),
+        (
+            "<cf-progress indeterminate",
+            "<cf-progress indeterminate={s.count}",
+        ),
+        ("revealed={s.open}", "revealed={s.picked}"),
+        ("revealed={s.open}", "revealed={s.open} oncf-click={up}"),
         (r#"size="sm""#, r#"size="s""#),
         (r#"color="primary""#, r#"variant="primary""#),
         (r#"color="primary""#, "color={s.picked}"),
