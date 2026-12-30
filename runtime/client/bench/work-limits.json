@@ -216,22 +216,22 @@
     "bytes": 8267
   },
   "home, 10 spaces: open after a restart": {
-    "rowsRead": 118,
+    "rowsRead": 113,
     "rowsDecoded": 21,
     "steps": 10502,
     "transactions": 0,
     "syncs": 0,
     "messages": 2,
-    "bytes": 123132
+    "bytes": 125491
   },
   "home, 10 spaces: open": {
-    "rowsRead": 10,
+    "rowsRead": 9,
     "rowsDecoded": 0,
-    "steps": 244,
+    "steps": 207,
     "transactions": 0,
     "syncs": 0,
     "messages": 2,
-    "bytes": 123132
+    "bytes": 125491
   },
   "home, 10 spaces: rename a space": {
     "rowsRead": 57,
@@ -252,22 +252,22 @@
     "bytes": 6845
   },
   "home, 100 spaces: open after a restart": {
-    "rowsRead": 298,
+    "rowsRead": 293,
     "rowsDecoded": 201,
     "steps": 15902,
     "transactions": 0,
     "syncs": 0,
     "messages": 2,
-    "bytes": 153642
+    "bytes": 156001
   },
   "home, 100 spaces: open": {
-    "rowsRead": 10,
+    "rowsRead": 9,
     "rowsDecoded": 0,
-    "steps": 244,
+    "steps": 207,
     "transactions": 0,
     "syncs": 0,
     "messages": 2,
-    "bytes": 153642
+    "bytes": 156001
   },
   "home, 100 spaces: rename a space": {
     "rowsRead": 57,
