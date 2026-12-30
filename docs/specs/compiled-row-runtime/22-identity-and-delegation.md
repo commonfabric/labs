@@ -448,7 +448,7 @@ to enter on a device, and IDENT-10 alone would let them link none.
 - **IDENT-15.** A session with an `acts-for` link carries no evidence of a
   person's gesture. The server refuses an event from it that carries
   evidence, with class `evidence`. It therefore takes no reviewed action:
-  it changes no membership
+  it can neither grant nor revoke a role
   ([SPACE-18](21-spaces-and-membership.md#the-space-instance)), issues no
   invitation that a gesture must review
   ([SHARE-5](23-sharing-and-invitations.md#an-invitation)), deletes no

@@ -42,9 +42,7 @@ use crate::{
     inline::{Sent, SentProfiles},
     private,
     surfaces::HeldCaptures,
-    wiring::{
-        ConfiguredProviders, LabeledDestinations, NamedProfiles, SystemClock, order_providers,
-    },
+    wiring::{ConfiguredProviders, NamedProfiles, SystemClock, order_providers},
     worker::Lease,
 };
 
@@ -361,12 +359,10 @@ impl Service {
                 work: work.clone(),
                 home: kept.clone(),
                 scripts: home.skill_scripts()?,
-                destinations: configuration.destinations.clone(),
             }),
             gateways: gateways.clone(),
             profiles: profiles.clone(),
             surfaces: surfaces.clone(),
-            destinations: Arc::new(LabeledDestinations(configuration.destinations.clone())),
             notices: hub.clone(),
             clock: Arc::new(SystemClock),
             options,
@@ -1644,6 +1640,21 @@ mod tests {
             target: target.into(),
             writable: false,
             label: None,
+        }
+    }
+
+    #[test]
+    fn a_service_failure_keeps_the_private_detail_out_of_the_reply() {
+        for failure in [
+            store_failed(StoreError::Failed("private detail".into())),
+            host_failed("private detail".into()),
+        ] {
+            assert_eq!(failure.boundary, Some(Boundary::Store));
+            assert!(
+                !serde_json::to_string(&failure)
+                    .unwrap()
+                    .contains("private detail")
+            );
         }
     }
 

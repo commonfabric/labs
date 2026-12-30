@@ -741,12 +741,7 @@ impl<'p> Machine<'p, '_, '_> {
     /// What led to the operation, with its operands.
     #[cfg_attr(target_arch = "wasm32", inline(never))]
     fn led_by(&mut self) -> Step<Observed> {
-        let mut all = self.branch.clone();
-        if !self.operands.is_empty() {
-            let operands = self.labels.computed(&self.operands);
-            self.labels.depend(&mut all, &operands)?;
-        }
-        Ok(all)
+        Ok(self.labels.combined(&self.branch, &self.operands)?)
     }
 
     /// The label of a value that the operation computes (LABEL-108).

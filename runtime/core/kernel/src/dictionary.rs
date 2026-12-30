@@ -2,6 +2,7 @@
 
 #[cfg(all(target_arch = "wasm32", not(feature = "serde")))]
 use crate::index::Index as DictionaryMap;
+use std::borrow::Cow;
 #[cfg(not(all(target_arch = "wasm32", not(feature = "serde"))))]
 use std::collections::HashMap as DictionaryMap;
 use std::convert::Infallible;
@@ -62,6 +63,7 @@ pub struct Observed(Option<TimedLabel>);
 
 impl Observed {
     /// Whether nothing has been observed yet, not even something public.
+    #[cfg_attr(not(target_arch = "wasm32"), inline)]
     pub fn is_empty(&self) -> bool {
         self.0.is_none()
     }
@@ -164,6 +166,7 @@ impl PairTable {
         })
     }
 
+    #[cfg_attr(not(target_arch = "wasm32"), inline)]
     fn get(&self, place: usize) -> Option<u32> {
         self.0
             .get(place)
@@ -314,6 +317,7 @@ impl LabelDictionary {
     }
 
     /// Records a label that a computation uses without joining it to another one.
+    #[cfg_attr(not(target_arch = "wasm32"), inline)]
     pub fn note(&mut self, _label: &TimedLabel) {
         #[cfg(not(target_arch = "wasm32"))]
         if let Some(trace) = &mut self.trace {
@@ -322,6 +326,7 @@ impl LabelDictionary {
     }
 
     /// Returns the empty confidentiality and integrity label for this dictionary.
+    #[cfg_attr(not(target_arch = "wasm32"), inline)]
     pub fn public(&self) -> TimedLabel {
         TimedLabel {
             class_id: LabelId {
@@ -387,6 +392,7 @@ impl LabelDictionary {
     }
 
     /// Looks up a local class or faults on an unknown or foreign identifier.
+    #[cfg_attr(not(target_arch = "wasm32"), inline)]
     pub fn get(&self, id: LabelId) -> Result<&LabelClass, KernelFault> {
         if id.dictionary_id != self.dictionary_id {
             return Err(KernelFault::UnknownLabel(id));
@@ -398,6 +404,7 @@ impl LabelDictionary {
     }
 
     /// Resolves the immutable label, including any deadlines bound to this handle.
+    #[cfg_attr(not(target_arch = "wasm32"), inline)]
     pub fn resolve<'a>(&'a self, label: &'a TimedLabel) -> Result<&'a FactoredLabel, KernelFault> {
         let class = self.get(label.class_id)?;
         Ok(label.resolved.as_deref().unwrap_or(&class.0))
@@ -479,26 +486,56 @@ impl LabelDictionary {
     }
 
     /// Adds an input to what a result depends on.
+    #[cfg_attr(not(target_arch = "wasm32"), inline)]
     pub fn depend(&mut self, on: &mut Observed, input: &TimedLabel) -> Result<(), KernelFault> {
-        on.0 = Some(match &on.0 {
-            Some(before) if self.absorbs(before, input) => return Ok(()),
-            Some(before) => self.join_ids(before, input)?,
-            None if self.resolve(input)?.integrity().is_empty() => {
-                self.note(input);
-                input.clone()
-            }
-            // The join of a single input with itself takes away the claims about
-            // that input alone, such as who wrote it.
-            None => self.join_ids(input, input)?,
-        });
+        let Some(before) = &mut on.0 else {
+            *on = self.observed(input)?;
+            return Ok(());
+        };
+        let (place, cached) = self.lookup_join(before, input);
+        if let Some(index) = cached {
+            // Both handles are local and have no deadlines. Only the class changes.
+            before.class_id.index = index;
+        } else {
+            *before = self.join_other(before, input, place)?;
+        }
         Ok(())
     }
 
     /// What a result depends on that has this one input.
+    #[cfg_attr(not(target_arch = "wasm32"), inline)]
     pub fn observed(&mut self, input: &TimedLabel) -> Result<Observed, KernelFault> {
-        let mut observed = Observed::default();
-        self.depend(&mut observed, input)?;
-        Ok(observed)
+        // A self-join removes the claims about this value alone, such as its
+        // author. An input without evidence already has that form.
+        let label = if self.resolve(input)?.integrity().is_empty() {
+            self.note(input);
+            input.clone()
+        } else {
+            self.join_ids(input, input)?
+        };
+        Ok(Observed(Some(label)))
+    }
+
+    /// Adds the dependencies of the operands to those of the branch. Each
+    /// side already excludes claims about a single value.
+    #[cfg_attr(not(target_arch = "wasm32"), inline)]
+    pub fn combined(
+        &mut self,
+        branch: &Observed,
+        operands: &Observed,
+    ) -> Result<Observed, KernelFault> {
+        let Some(added) = &operands.0 else {
+            if let Some(before) = &branch.0 {
+                self.resolve(before)?;
+            }
+            return Ok(branch.clone());
+        };
+        if let Some(before) = &branch.0 {
+            return Ok(Observed(Some(self.join_ids(before, added)?)));
+        }
+        self.resolve(added)?;
+        self.note(added);
+        Ok(operands.clone())
     }
 
     /// What a result depends on that has one public input without a certificate.
@@ -519,6 +556,7 @@ impl LabelDictionary {
     }
 
     /// The label of a new value.
+    #[cfg_attr(not(target_arch = "wasm32"), inline)]
     pub fn computed(&self, from: &Observed) -> TimedLabel {
         from.0.clone().unwrap_or_else(|| self.public())
     }
@@ -526,13 +564,13 @@ impl LabelDictionary {
     /// The label of an unchanged value. It keeps the evidence about the value,
     /// and what led to it adds only limits (§8.9.2). With several sources of one
     /// equal value, it keeps the evidence that all of them have.
+    #[cfg_attr(not(target_arch = "wasm32"), inline)]
     pub fn passed_on(
         &mut self,
         sources: &[&TimedLabel],
         by: LedBy<'_>,
     ) -> Result<TimedLabel, KernelFault> {
-        let mut sources = sources.iter();
-        let Some(first) = sources.next() else {
+        let Some((&first, others)) = sources.split_first() else {
             return Ok(match by {
                 LedBy::Data(observed) => self.computed(observed),
                 LedBy::Declared(declared) => {
@@ -541,8 +579,27 @@ impl LabelDictionary {
             });
         };
         self.resolve(first)?;
-        let mut label = (*first).clone();
-        for source in sources {
+        let label = if others.is_empty() {
+            Cow::Borrowed(first)
+        } else {
+            Cow::Owned(self.common_source(first, others)?)
+        };
+        match by {
+            LedBy::Data(Observed(None)) => Ok(label.into_owned()),
+            LedBy::Data(Observed(Some(observed))) => self.observe(&label, observed),
+            LedBy::Declared(declared) => self.declare(&label, declared),
+        }
+    }
+
+    /// Keeps only the evidence shared by all sources of the same value.
+    #[inline(never)]
+    fn common_source(
+        &mut self,
+        first: &TimedLabel,
+        others: &[&TimedLabel],
+    ) -> Result<TimedLabel, KernelFault> {
+        let mut label = first.clone();
+        for source in others {
             self.note(&label);
             self.note(source);
             let theirs = self.resolve(source)?;
@@ -558,11 +615,35 @@ impl LabelDictionary {
                 joined.exchange_units().to_vec(),
             )?)?;
         }
-        match by {
-            LedBy::Data(Observed(None)) => Ok(label),
-            LedBy::Data(Observed(Some(observed))) => self.observe(&label, observed),
-            LedBy::Declared(declared) => self.declare(&label, declared),
+        Ok(label)
+    }
+
+    /// Gives a computed text the claims about who wrote and entered `source`. The
+    /// operation must be one that leaves the text as its writer wrote it (§8.7.2).
+    pub fn with_writer(
+        &mut self,
+        computed: &TimedLabel,
+        source: &TimedLabel,
+    ) -> Result<TimedLabel, KernelFault> {
+        let mut integrity: Vec<_> = self
+            .resolve(source)?
+            .integrity()
+            .iter()
+            .filter(|atom| atom.names_writer())
+            .cloned()
+            .collect();
+        let result = self.resolve(computed)?;
+        if integrity.is_empty() {
+            return Ok(computed.clone());
         }
+        integrity.extend_from_slice(result.integrity());
+        self.intern(FactoredLabel::new(
+            crate::Label {
+                confidentiality: result.confidentiality().to_vec(),
+                integrity,
+            },
+            result.exchange_units().to_vec(),
+        )?)
     }
 
     /// Whether a label restricts no reader. Its integrity does not matter.
@@ -713,15 +794,26 @@ impl LabelDictionary {
         left: &TimedLabel,
         right: &TimedLabel,
     ) -> Result<TimedLabel, KernelFault> {
+        let (place, cached) = self.lookup_join(left, right);
+        if let Some(index) = cached {
+            return Ok(self.first_class(index));
+        }
+        self.join_other(left, right, place)
+    }
+
+    /// Records both inputs and returns the table position and any known result.
+    #[cfg_attr(not(target_arch = "wasm32"), inline)]
+    fn lookup_join(
+        &mut self,
+        left: &TimedLabel,
+        right: &TimedLabel,
+    ) -> (Option<usize>, Option<u32>) {
         self.note(left);
         self.note(right);
         let place = self
             .first_pair(left, right)
             .and_then(|(a, b)| PairTable::place(a, b));
-        if let Some(index) = place.and_then(|place| self.first_joins.get(place)) {
-            return Ok(self.first_class(index));
-        }
-        self.join_other(left, right, place)
+        (place, place.and_then(|place| self.first_joins.get(place)))
     }
 
     /// Joins two labels whose result has no place, or none yet.
@@ -980,6 +1072,43 @@ mod tests {
         assert_eq!(labels.can_access_id(&clearance, &label), Ok(false));
     }
 
+    /// LABEL-120. The readers come from the computed label alone.
+    #[test]
+    fn a_text_that_stays_as_written_keeps_who_wrote_and_entered_it() {
+        use crate::{IntegrityAtom, links::direct_event};
+        let mut labels = LabelDictionary::new();
+        let writers = [
+            IntegrityAtom::AuthoredBy {
+                sender: "did:alice".into(),
+                message_id: None,
+            },
+            IntegrityAtom::AuthoredFor {
+                principal: "did:alice".into(),
+                delegate: "did:agent".into(),
+            },
+            direct_event("did:alice".into()),
+        ];
+        let certified = |name: &str| IntegrityAtom::PolicyCertified {
+            policy_id: name.into(),
+            enforcer: None,
+        };
+        let mut text = Label::default();
+        text.integrity.extend(writers.clone());
+        text.integrity.push(certified("text"));
+        let text = labels.intern(text).unwrap();
+        let computed = Label {
+            integrity: vec![certified("operation")],
+            ..readers(&[Atom::User("did:alice".into())])
+        };
+        let mut expected = computed.clone();
+        expected.integrity.extend(writers);
+        let computed = labels.intern(computed).unwrap();
+        let result = labels.with_writer(&computed, &text).unwrap();
+        assert_eq!(result, labels.intern(expected).unwrap());
+        // A text without a writer gives the computed label itself.
+        assert_eq!(labels.with_writer(&text, &computed).unwrap(), text);
+    }
+
     #[test]
     fn evidence_of_a_transformation_does_not_cover_what_led_to_the_value() {
         use crate::{IntegrityAtom, Operation, PolicyRef, TransformedBy};
@@ -1142,7 +1271,9 @@ mod tests {
                     assert_eq!(passed, labels.declare(value, other));
 
                     let mut both = labels.observed(value).unwrap();
+                    let combined = labels.combined(&both, &observed).unwrap();
                     labels.depend(&mut both, other).unwrap();
+                    assert_eq!(combined, both);
                     let joined = labels.join_ids(value, other).unwrap();
                     assert_eq!(labels.computed(&both), joined);
 
@@ -1175,6 +1306,9 @@ mod tests {
         assert!(nothing.is_empty());
         assert_eq!(labels.computed(&nothing), labels.public());
         for value in every_label(&mut labels) {
+            let input = labels.observed(&value).unwrap();
+            assert_eq!(labels.combined(&input, &nothing).unwrap(), input);
+            assert_eq!(labels.combined(&nothing, &input).unwrap(), input);
             let passed = labels.passed_on(&[&value], LedBy::Data(&nothing));
             assert_eq!(passed, Ok(value));
         }
@@ -1346,6 +1480,11 @@ mod tests {
             assert_eq!(dictionary.get(id), Err(fault));
             let mut observed = dictionary.observed_public();
             let before = observed.clone();
+            let invalid = Observed(Some(unknown.clone()));
+            for inputs in [Observed::default(), before.clone()] {
+                assert_eq!(dictionary.combined(&invalid, &inputs), Err(fault));
+                assert_eq!(dictionary.combined(&inputs, &invalid), Err(fault));
+            }
             assert_eq!(dictionary.observed(&unknown), Err(fault));
             assert_eq!(dictionary.depend(&mut observed, &unknown), Err(fault));
             assert_eq!(observed, before);
@@ -1360,6 +1499,8 @@ mod tests {
             assert_eq!(dictionary.resolve(&unknown), Err(fault));
             assert_eq!(dictionary.join_ids(&unknown, &public), Err(fault));
             assert_eq!(dictionary.join_ids(&public, &unknown), Err(fault));
+            assert_eq!(dictionary.with_writer(&unknown, &public), Err(fault));
+            assert_eq!(dictionary.with_writer(&public, &unknown), Err(fault));
             assert_eq!(dictionary.shared_integrity(&unknown, &public), Err(fault));
             assert_eq!(dictionary.shared_integrity(&public, &unknown), Err(fault));
             assert_eq!(dictionary.can_write_ids(&unknown, &public), Err(fault));
@@ -1433,6 +1574,16 @@ mod tests {
             let (_, trace) = labels
                 .traced(|labels| labels.passed_on(&[&first], LedBy::Data(&observed)).unwrap());
             assert_eq!(labels.met(&trace, &second).unwrap(), both);
+            let branch = labels.observed(&first).unwrap();
+            let mut accumulated = branch.clone();
+            let (_, trace) =
+                labels.traced(|labels| labels.depend(&mut accumulated, &both).unwrap());
+            assert_eq!(accumulated, branch);
+            assert_eq!(labels.met(&trace, &second).unwrap(), both);
+            for base in [Observed::default(), branch] {
+                let (_, trace) = labels.traced(|labels| labels.combined(&base, &observed).unwrap());
+                assert_eq!(labels.met(&trace, &second).unwrap(), both);
+            }
             assert!(labels.absorbs(&first, &both));
             let (_, trace) = labels.traced(|labels| {
                 assert!(!labels.absorbs(&first, &both));
