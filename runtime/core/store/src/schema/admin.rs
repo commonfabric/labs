@@ -285,8 +285,11 @@ pub enum SpaceVerb<'a> {
     Leave,
     Delete([u8; 32]),
 
-    /// The same reviewed deletion, conditional on nobody else having access.
-    DeleteIfUnshared([u8; 32]),
+    /// Keeps an explicit condition in the signed arguments, even when false.
+    DeleteWithGuard {
+        space: [u8; 32],
+        only_if_unshared: bool,
+    },
 
     Invite(Invite<'a>),
     Withdraw(InvitationId),
@@ -306,7 +309,7 @@ impl SpaceVerb<'_> {
             Self::Grant(..) => SpaceVerbId::Grant,
             Self::Revoke(_) => SpaceVerbId::Revoke,
             Self::Leave => SpaceVerbId::Leave,
-            Self::Delete(_) | Self::DeleteIfUnshared(_) => SpaceVerbId::Delete,
+            Self::Delete(_) | Self::DeleteWithGuard { .. } => SpaceVerbId::Delete,
             Self::Invite(_) => SpaceVerbId::Invite,
             Self::Withdraw(_) => SpaceVerbId::Withdraw,
             Self::Redeem(..) => SpaceVerbId::Redeem,
@@ -328,10 +331,10 @@ impl SpaceVerb<'_> {
                 return bytes;
             }
             Self::Leave => return 0u32.to_le_bytes().to_vec(),
-            Self::Delete(id) | Self::DeleteIfUnshared(id) => id.as_slice().into(),
+            Self::Delete(id) | Self::DeleteWithGuard { space: id, .. } => id.as_slice().into(),
             Self::Grant(subject, _) | Self::Revoke(subject) => subject.key(),
         };
-        let fields = if matches!(self, Self::Grant(..) | Self::DeleteIfUnshared(_)) {
+        let fields = if matches!(self, Self::Grant(..) | Self::DeleteWithGuard { .. }) {
             2u32
         } else {
             1
@@ -345,9 +348,12 @@ impl SpaceVerb<'_> {
             bytes.extend(2u32.to_le_bytes());
             bytes.push(7); // ABI enum.
             bytes.extend((role as u32).to_le_bytes());
-        } else if matches!(self, Self::DeleteIfUnshared(_)) {
+        } else if let Self::DeleteWithGuard {
+            only_if_unshared, ..
+        } = self
+        {
             bytes.extend(2u32.to_le_bytes());
-            bytes.extend([1, 1]); // ABI boolean true.
+            bytes.extend([1, u8::from(only_if_unshared)]); // ABI boolean.
         }
         bytes
     }

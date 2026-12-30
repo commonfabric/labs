@@ -2382,8 +2382,8 @@ fn t_ident_15_delegated_owner_may_follow_apply_and_unfollow() {
         "--out",
         "link",
     ]);
-    // Send the raw calls so the client-side prohibition on signing as
-    // an agent cannot stand in for the server's decision.
+    // The agent can deliver the publisher's statement. It cannot repeat
+    // a release or use that statement for a different verb.
     let statement = field(&s.ok(&["releases", &source, lineage]), "1");
     for verb in ["publish", "retract", "deprecate", "hand-over"] {
         let refusal = s.run(
@@ -2395,9 +2395,9 @@ fn t_ident_15_delegated_owner_may_follow_apply_and_unfollow() {
                 "--delegation",
                 "link",
             ],
-            4,
+            26,
         );
-        assert_eq!(refusal["class"], "session");
+        assert_eq!(refusal["class"], "guard");
     }
     s.run(
         2,

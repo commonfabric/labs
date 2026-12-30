@@ -141,10 +141,11 @@ impl SpaceInstance {
 }
 
 /// Decodes the release for its verb. The store verifies the signature and
-/// publisher against the owner who submitted it.
+/// publisher against the owner who submitted it. A device signature also
+/// needs the source's current decision about the signing chain.
 #[macro_export]
 macro_rules! submit_publication {
-    ($space:expr, $event:expr, $verb:expr, $bytes:expr, $audience:expr, $replacement:expr $(,)?) => {{
+    ($space:expr, $event:expr, $verb:expr, $bytes:expr, $audience:expr, $replacement:expr $(, admit = $admit:expr)? $(,)?) => {{
         use commonfabric_core_identity::releases::{Action, SignedStatement, Statement};
         use $crate::space_instance::{PrincipalId, following::{Audience, StatementFacts, Target, Verb as PublicationVerb}};
         let bytes: &[u8] = $bytes;
@@ -152,6 +153,9 @@ macro_rules! submit_publication {
         let signed = SignedStatement::decode(bytes).ok();
         let facts = signed.as_ref().and_then(|s| {
             let Statement::Publication(p) = &s.statement else { return None };
+            if !(p.chain.is_empty() $(|| ($admit)(p))?) {
+                return None;
+            }
             let mut revision = None;
             let mut replacement = None;
             let verb = match &p.action {

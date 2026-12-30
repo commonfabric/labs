@@ -271,6 +271,7 @@ struct MembershipChange {
   true. At commit the server then refuses with class `guard` if another
   subject has any role, the space has a publication or an invitation is
   active. A `sender` entry in a home space does not count (SPACE-13).
+  Omitting the field or signing it as false leaves out this condition.
 - **SPACE-25.** The space instance has no template, so evidence for one of
   its reviewed verbs is not the template evidence of
   [CLIENT-65](09-client-and-rendering.md#trusted-actions).
@@ -463,7 +464,7 @@ struct MembershipChange {
   the original genesis is refused. A second server given the directory
   refuses it too. A `delete` without evidence is refused even for an
   unshared space, on the owner's own session, a device's session and an
-  agent's session. A reviewed deletion with `onlyIfUnshared` is refused
+  agent's session. A reviewed deletion with `onlyIfUnshared` true is refused
   while another principal has a role, while `everyone` does, while an
   invitation is active and while a publication exists. A principal's home
   space names a `sender` and lists a space only the principal reads, a

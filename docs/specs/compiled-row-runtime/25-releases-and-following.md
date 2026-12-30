@@ -77,7 +77,7 @@ following space has none in the publisher's.
   | Previous | The digest of the statement of the release before, or none for the first |
   | Base | The lowest release number from which this release upgrades in one event (FOLLOW-23) |
   | Publisher | The publisher's principal |
-  | Signature | By the signing key of the session that published, with that session's chain |
+  | Signature | By the publisher or its representative, with the signing key's chain |
 
   The chain holds `represents` links only
   ([IDENT-9](22-identity-and-delegation.md#representing-a-principal)), and
@@ -96,12 +96,15 @@ following space has none in the publisher's.
   release statement and, the first time, the audience. It is admitted from
   an owner of the source whose session's principal is the publisher.
   Any session with that authority may deliver the publisher's signed
-  statement. It commits only where the statement
-  verifies (FOLLOW-8), its number and its previous digest continue the
-  publication, and its plans are the plans the source runs for the lineage
-  at that commit. Otherwise it is refused with class `guard` and records
-  nothing. What a publisher releases is therefore what the publisher's own
-  space runs, and it has passed that space's installation.
+  statement. At admission the source checks that each link of the signing
+  chain is live and that its scope covers the space, the owner role and
+  the verb. If the source cannot check revocation, it refuses the statement.
+  The statement commits only where it verifies (FOLLOW-8), its number and
+  its previous digest continue the publication, and its plans are the plans
+  the source runs for the lineage at that commit. Otherwise the source
+  refuses it with class `guard` and records nothing. What a publisher
+  releases is therefore what the publisher's own space runs, and it has
+  passed that space's installation.
 - **FOLLOW-5.** The source records, with each statement, the time of the
   batch that committed it. It keeps the _material_ of each release for as
   long as the publication exists: the plans, the lock, and the bundle
@@ -678,7 +681,7 @@ claim that a follower is safe from a publisher it chose to follow.
 | A publisher maps the grants of a trusted pattern onto another pattern | Only the followed publisher's map takes effect with no owner, and that publisher could put the same code in a release (FOLLOW-57). What passes is the table of FOLLOW-58 | A delegated verb of one pattern can hold for a pattern the owner has not seen |
 | An operator wakes spaces to force a release | A wake is an occasion and installs only what the space's own follow admits (FOLLOW-54) | An operator decides when the cost of a wake is paid, as it decides when a server restarts |
 | An agent hands a space to a publisher | The agent's delegation has to hold the `owner` role and the verb `follow` in its scope (IDENT-14). The follow records the delegate (FOLLOW-9), shows in the `follows` view, and is withdrawn by any owner | By the owner's ruling an agent with that scope makes a space follow any publisher, whose releases are then installed whole. An agent with the `owner` role in scope can also `save` and `apply`, as LIFE-59 lets it. Tying the follow to what the person asked for is not specified |
-| A revoked device publishes | `publish` needs a session, which a revoked chain does not open (IDENT-20) | A release published before the revocation stands until the publisher retracts it |
+| A revoked device publishes | The source checks revocation on the signing chain and the delivering session (IDENT-20, FOLLOW-4) | A release published before the revocation stands until the publisher retracts it |
 
 ## Failure modes this design rules out
 
@@ -717,10 +720,12 @@ claim that a follower is safe from a publisher it chose to follow.
   server would have had to sign, with plans other than those the source
   runs, and with a number or a previous digest that does not continue.
   An agent with the verb and owner role in scope delivers a valid
-  statement from the publisher. Two `publish` events in one batch commit one. After an upgrade of the
-  source, the material of each earlier release is still read, and `forget`
-  is refused. After a hand-over, a statement signed for the first
-  publisher is refused (FOLLOW-1, FOLLOW-2, FOLLOW-4, FOLLOW-5, FOLLOW-6).
+  statement from the publisher. The same agent cannot publish a statement
+  signed by a revoked device. Two `publish` events in one batch commit one.
+  After an upgrade of the source, the material of each earlier release is
+  still read, and `forget` is refused. After a hand-over, a statement
+  signed for the first publisher is refused (FOLLOW-1, FOLLOW-2, FOLLOW-4,
+  FOLLOW-5, FOLLOW-6).
 - **T-FOLLOW-3. Who reads a publication.** With the audience `members`, a
   reader of the source reads `releases` and material, and a principal with
   no role gets a refusal equal in bytes, counts, and fuel to the refusal

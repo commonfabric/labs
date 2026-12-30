@@ -644,7 +644,13 @@ mod event {
                 }
                 SpaceVerbId::Revoke => SpaceVerb::Revoke(subject),
                 SpaceVerbId::Delete if conditional => {
-                    SpaceVerb::DeleteIfUnshared(key.try_into().ok()?)
+                    if r.u32().ok()? != 2 || r.byte().ok()? != 1 {
+                        return None;
+                    }
+                    SpaceVerb::DeleteWithGuard {
+                        space: key.try_into().ok()?,
+                        only_if_unshared: crate::payload::boolean(&mut r).ok()?,
+                    }
                 }
                 SpaceVerbId::Delete => SpaceVerb::Delete(key.try_into().ok()?),
                 _ => return None,

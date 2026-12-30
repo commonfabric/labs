@@ -402,7 +402,19 @@ fn t_space_7_binds_review_to_the_arguments_and_retries_to_the_actor_and_target()
     refused(call(&mut s, A, 11, grant, Some(&evidence)), Evidence);
     assert_eq!(s.role(B), None);
     refused(call(&mut s, A, 12, Delete(ID), None), Evidence);
-    refused(call(&mut s, A, 13, DeleteIfUnshared(ID), None), Evidence);
+    refused(
+        call(
+            &mut s,
+            A,
+            13,
+            DeleteWithGuard {
+                space: ID,
+                only_if_unshared: true,
+            },
+            None,
+        ),
+        Evidence,
+    );
     assert_eq!(call(&mut s, A, 5, grant, Some(&evidence)), original);
     assert_eq!(s.role(B), None);
 }

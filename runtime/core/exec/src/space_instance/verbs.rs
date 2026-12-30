@@ -130,8 +130,13 @@ impl SpaceInstance {
             } else {
                 self.permit(crypto, session, verb, evidence, now_ms)
                     .and_then(|(proof, allowed)| {
-                        if matches!(verb, SpaceVerb::DeleteIfUnshared(_))
-                            && self.shared(actor, now_ms).map_err(Reason::new)?
+                        if matches!(
+                            verb,
+                            SpaceVerb::DeleteWithGuard {
+                                only_if_unshared: true,
+                                ..
+                            }
+                        ) && self.shared(actor, now_ms).map_err(Reason::new)?
                         {
                             return Err(Reason::new(ReasonClass::Guard));
                         }
@@ -167,7 +172,7 @@ impl SpaceInstance {
                             tx.set_member(review.expect("reviewed change").1)?
                         }
                         SpaceVerb::Leave => tx.leave()?,
-                        SpaceVerb::Delete(_) | SpaceVerb::DeleteIfUnshared(_) => {
+                        SpaceVerb::Delete(_) | SpaceVerb::DeleteWithGuard { .. } => {
                             tx.record_admin(AdminChange::Delete)?
                         }
                         SpaceVerb::Withdraw(i) => tx.withdraw(i)?,
@@ -257,7 +262,7 @@ impl SpaceInstance {
             }
             SpaceVerb::Revoke(subject) => (subject, None, ChangeCause::Revoke),
             SpaceVerb::Leave => (Subject::Principal(actor), None, ChangeCause::Leave),
-            SpaceVerb::Delete(confirm) | SpaceVerb::DeleteIfUnshared(confirm) => {
+            SpaceVerb::Delete(confirm) | SpaceVerb::DeleteWithGuard { space: confirm, .. } => {
                 if confirm != self.space_id() || self.other_owner(Subject::Principal(actor)) {
                     return Err(guard());
                 }

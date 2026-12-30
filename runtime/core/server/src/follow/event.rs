@@ -99,6 +99,42 @@ fn parse(verb: Verb, args: &BTreeMap<u32, Value>) -> Option<Command<'_>> {
     }
 }
 
+/// A representing device can sign a statement that another session delivers.
+/// Check its authority at the source before recording the statement. Later
+/// readers verify the signature at the recorded time.
+fn admits_signer(
+    peer: &Peer,
+    statement: &commonfabric_core_identity::releases::PublicationStatement,
+    source: SpaceId,
+    name: &str,
+    time: u64,
+) -> bool {
+    use commonfabric_core_identity::{Role as Ceiling, verify_chain};
+
+    let chain = &statement.chain;
+    if statement.publisher.digest() != peer.session.principal.0
+        || statement.source_space.digest() != source
+        || chain
+            .first()
+            .is_none_or(|link| link.issuer != statement.publisher)
+    {
+        return false;
+    }
+    let signer = &chain.last().expect("nonempty chain").delegate;
+    verify_chain(chain, signer, None, time, |link| {
+        !peer.verified.accepts(link) || peer.verified.revoked(link)
+    })
+    .is_ok_and(|authority| {
+        !authority.acts_for
+            && authority.scope.role == Ceiling::Owner
+            && authority.scope.spaces.contains(&statement.source_space)
+            && authority
+                .scope
+                .verbs
+                .contains(&(views::LINEAGE.0, name.to_owned()))
+    })
+}
+
 impl Shared {
     /// Rechecks the active follow and the exact signed release before cutover.
     pub(in crate::directory) fn replay_apply(
@@ -265,7 +301,19 @@ impl Shared {
                                 plan,
                             });
                     commonfabric_core_exec::submit_publication!(
-                        live.core, event, verb, bytes, audience, plan
+                        live.core,
+                        event,
+                        verb,
+                        bytes,
+                        audience,
+                        plan,
+                        admit = |statement| admits_signer(
+                            peer,
+                            statement,
+                            live.core.space_id(),
+                            name,
+                            event.now_ms as u64
+                        )
                     )?
                 }
                 Command::Standing(scope, settings) => {

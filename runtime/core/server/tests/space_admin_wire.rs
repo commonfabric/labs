@@ -717,6 +717,93 @@ async fn an_agent_can_record_what_its_principal_signed() {
 }
 
 #[tokio::test]
+async fn an_agent_delivers_a_release_only_with_a_live_signing_chain() {
+    use self::core::following::Verb;
+    use commonfabric_core_identity::releases::{Action, PublicationStatement, Statement};
+
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let (mut owner, source) = setup(&server).await;
+    let home = (id(1), create(&mut owner, &genesis(1, 1, 7)).await);
+    let (lock, plan) = install(&mut owner, source).await;
+    let lineage = commonfabric_core_compiler::PlanLock::parse(std::str::from_utf8(&lock).unwrap())
+        .unwrap()
+        .lineage;
+    let start = now() / 1000 * 1000;
+    let link = |n, kind| {
+        Delegation::issue(
+            &key(1),
+            key(n).did().clone(),
+            Some(key(99).did().clone()),
+            kind,
+            Scope::ALL,
+            start,
+            Some(start + 55000),
+        )
+        .unwrap()
+    };
+    let (mut agent, _) = server
+        .open(4, vec![link(4, Kind::ActsFor).encode().unwrap()])
+        .await;
+    let revoked = link(5, Kind::Represents);
+    let revoke = commonfabric_core_identity::Revocation::sign(
+        &key(1),
+        key(1).did().clone(),
+        Target::Id(revoked.id),
+    )
+    .unwrap();
+    let record = event(
+        home,
+        2,
+        SpaceVerbId::RevokeDelegation,
+        one(revoke.encode().unwrap()),
+        None,
+    );
+    assert_eq!(result(&invoke(&mut owner, record).await), &Value::Unit);
+
+    let publish = |device, delegation| {
+        let statement = Statement::Publication(PublicationStatement {
+            publisher: key(1).did().clone(),
+            source_space: MlDsa65Did::from_digest(source.0),
+            lineage: hex::decode(&lineage).unwrap().try_into().unwrap(),
+            number: 1,
+            previous: None,
+            chain: vec![delegation],
+            action: Action::Release {
+                plan,
+                subplans: vec![],
+                lock: content_hash(&lock),
+                bundle: None,
+                revision: 1,
+                base: 0,
+                issued_at_ms: start,
+            },
+        })
+        .sign(&key(device))
+        .unwrap();
+        let args = arguments(
+            &[
+                (1, Value::Bytes(statement.encode().unwrap())),
+                (2, Value::Enum(0)),
+            ]
+            .into(),
+        )
+        .unwrap();
+        EventMessage {
+            handler: Verb::Publish as u32,
+            ..event(source, device, SpaceVerbId::Leave, args, None)
+        }
+    };
+    let refusal = invoke(&mut agent, publish(5, revoked)).await;
+    assert!(
+        matches!(&refusal.outcomes[0].kind, Outcome::Refused { reason } if reason.class() == ReasonClass::Guard)
+    );
+    let accepted = invoke(&mut agent, publish(6, link(6, Kind::Represents))).await;
+    assert_eq!(result(&accepted), &Value::Unit);
+    server.stop().await;
+}
+
+#[tokio::test]
 async fn a_delegated_guest_can_join_and_leave_only_within_scope() {
     let dir = tempfile::tempdir().unwrap();
     let server = Server::start(dir.path(), 99).await;

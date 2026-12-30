@@ -516,8 +516,11 @@ fn review_terms(verb: SpaceVerbId, bytes: &[u8]) -> Result<(Vec<u8>, Json)> {
         }
         SpaceVerb::Revoke(s) => json!({"subject":subject(s)?}),
         SpaceVerb::Delete(id) => json!({"space":MlDsa65Did::from_digest(id).as_str()}),
-        SpaceVerb::DeleteIfUnshared(id) => {
-            json!({"space":MlDsa65Did::from_digest(id).as_str(), "onlyIfUnshared":true})
+        SpaceVerb::DeleteWithGuard {
+            space,
+            only_if_unshared,
+        } => {
+            json!({"space":MlDsa65Did::from_digest(space).as_str(), "onlyIfUnshared":only_if_unshared})
         }
         SpaceVerb::Invite(i) => json!({
             "id":hex::encode(i.id),"role":format!("{:?}",i.role).to_lowercase(),
@@ -566,7 +569,17 @@ mod tests {
             (SpaceVerb::Revoke(subject), json!({"subject":did})),
             (SpaceVerb::Delete(member.0), json!({"space":did})),
             (
-                SpaceVerb::DeleteIfUnshared(member.0),
+                SpaceVerb::DeleteWithGuard {
+                    space: member.0,
+                    only_if_unshared: false,
+                },
+                json!({"space":did,"onlyIfUnshared":false}),
+            ),
+            (
+                SpaceVerb::DeleteWithGuard {
+                    space: member.0,
+                    only_if_unshared: true,
+                },
                 json!({"space":did,"onlyIfUnshared":true}),
             ),
             (
