@@ -72,6 +72,7 @@ T-REPLICA-15
 # runtime/core/server/tests/describe_read.rs and runtime/core/server/src/session/held_plans.rs.
 T-CONN-17
 T-SERVER-19
+T-SERVER-20
 
 # Identity and delegation: a device linked by the holder of a root key.
 # Run by the product that holds the root key (CFS), against this server.
