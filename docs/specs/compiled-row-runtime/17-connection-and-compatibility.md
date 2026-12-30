@@ -123,6 +123,17 @@ named features.
   `d52-compact` in `welcome`. A client listing only `d52` for signed
   interactions receives `update-required` naming `d52-compact`. A server
   without the required feature refuses the open with `features` (CONN-7).
+  The server includes `signed-acts` in every signed session's `welcome`,
+  even with a custom offer list. With `signed-acts`, a session signs the
+  terms of a membership act
+  ([SPACE-25](21-spaces-and-membership.md)). A review without acts ends
+  at the input digest (tag 1). A review with acts uses tag 5 and appends
+  the count and the acts to both the message and the signed bytes. A
+  signed space act uses tag 6. Recovery needs only the role. A client
+  talking to a server without this feature signs a space confirmation
+  (tag 2) for reviewed verbs, including recovery. A server that requires
+  signed acts accepts such a confirmation only for recovery on the
+  reserved instance. A page must reload to sign a membership act.
   With `mount-reuse`, a single-subscription browser delta can omit an
   unchanged policy or reference unchanged child windows in the preceding
   confirmed policy on that socket. A parent ordinal of `0xffffffff` followed
@@ -382,8 +393,19 @@ closes that connection without an `open`.
      `first-drawing`. The plans that `open` names (CONN-8) are left out
      of the response as out of any other `first`.
 - **CONN-10.** A nonce is used once. An `open` that names a nonce the
-  server did not send on this connection, or that arrives after the time
-  the deployment's configuration allows, is refused.
+  server did not send on this connection, or for which no `challenge` is
+  outstanding, is refused with `authentication`. The deployment's
+  configuration limits the time for an answer to a `challenge`. After that
+  time the nonce is not accepted, and the reason is `unavailable`, because a
+  late answer says nothing about the credentials and a new `challenge` can
+  succeed:
+
+  - Where the connection carries no session, the server sends the refusal
+    when the time ends, whether or not an `open` comes.
+  - Where it carries a session, the server sends nothing when the time ends,
+    because the client could take the refusal for one of its first session.
+    It refuses the next `open`, unless it has sent another `challenge`.
+    Only one `open` gets this reason.
 - **CONN-11.** A `refused` has one of these reasons, and the connection ends
   after it, unless it answers a further `open` (CONN-24):
 
@@ -392,7 +414,7 @@ closes that connection without an `open`.
   | `features` | The client requires a feature the server lacks | Reports the features. A new build of the server is needed |
   | `update-required` | The client lacks a feature the server requires, or its core runs none of the server's plan formats and profiles | Loads a newer build (CONN-21) or reports that the tool has to be updated |
   | `authentication` | The signature, the chain, or the stated scope does not hold, or an operator blocked the client (CONN-23) | Does not retry by itself with the same credentials |
-  | `unavailable` | The server cannot open a session now | Waits and connects again. The wait is at least the stated time, and at least an interval that grows with each refusal up to 10 seconds. A random part is added |
+  | `unavailable` | The server cannot open a session now, or the answer to its `challenge` did not come in time (CONN-10) | Waits and connects again. The wait is at least the stated time, and at least an interval that grows with each refusal up to 10 seconds. A random part is added |
 
   A principal the deployment's configuration does not admit gets
   `authentication`. Nothing in a `refused` depends on a space.
@@ -560,6 +582,16 @@ struct Welcome {
   `NotRecorded` falls before `trimmed_before_ms` or cannot exclude a
   `journal_gap_gen`, and presenting the action for a fresh gesture only when
   `NotRecorded` proves non-execution, CONN-15, CONN-16, CLIENT-112).
+
+  When the shell stops after an end, it offers to connect again. While events
+  wait, it sends them on the next session, as above. If it cannot store them
+  for that, it lists them, and connects without them only when the person
+  chooses so. Asked again, it tries to store them again. After `protocol`, one
+  of those that it sent on that session, and that the server may not have read,
+  can be the message that the server could not read. The shell then also offers
+  to connect without these and the later ones that depend on them. It lists
+  them, and gives them up only when the person confirms. It removes them from
+  storage before it connects.
 - **CONN-18.** A session that does not read its messages is not ended for
   that. The server drops its queued deltas and marks its subscriptions
   for resynchronization
@@ -618,14 +650,27 @@ struct Welcome {
 A part of CONN-27 is built. A page of the browser shell that opens or shows a
 pattern connects again by itself after a lost connection, `restart` and
 `expired`. It keeps its views and their events while it does, and goes on after
-`unavailable`. Its own wait has the bounds above, but after a lost connection
-it makes the first attempt at once. Its random time is at most half of the
-wait, and is not held to a minute. Before it loads a newer build, it writes its
-events to storage, or tells the person which were not confirmed. The FUSE row
-mount connects again without a wait, when an operation needs the server, after a
-lost connection, `restart`, `expired` and `unavailable`. After any other reason
-it stops, and a person mounts it again. The rest of CONN-27, and CONN-28, are
-not built.
+`unavailable`. It waits before each attempt as above, but a person cannot ask
+for an attempt during a wait. Before it loads a newer build, it writes its
+events to storage, or tells the person which were not confirmed. After an end
+with a reason that it does not know, it connects by itself only if the server
+stated a time. The FUSE row mount connects again without a wait, when an
+operation needs the server, after a lost connection, `restart`, `expired` and
+`unavailable`. After a reason that it does not know with a stated time, it does
+so once that time has passed, and earlier operations fail. After any other
+reason it stops, and a person mounts it again. The native client connects again
+by itself for a write that it sent, unless its program turns that off. It makes
+one attempt at once after a lost connection. After `restart`, `expired` and
+`unavailable` it waits as above, within the limit that its program sets for the
+write. Its own wait starts again with each write. The rest of CONN-27 is not
+built.
+
+CONN-28 is built in the browser client and the FUSE mount, for the end of a
+request and for an event. Three parts are not built. An event that stays
+uncertain is not reported as `Unknowable` after the retry window. An unknown
+result of a save, a `create` or an installation ends more than its own request.
+Guest code in an embedded view gets a fault for an uncertain event. The native
+client does not follow CONN-28.
 
 ### Builds and assets
 
@@ -676,7 +721,7 @@ not built.
   | The principal's role, and what a refusal said | Never. Each is asked again |
   | Which builds a tab loaded because a server asked for a newer one | The tab closes |
   | Which builds a page loaded because its core could not read a plan | The tab closes |
-  | An unsettled event and its bytes | It settles or is rejected ([CALL-10](20-invocation-and-outcomes.md#the-states-of-an-event)) |
+  | An unsettled event and its bytes | It settles or is rejected, or its person gives it up ([CALL-10](20-invocation-and-outcomes.md#the-states-of-an-event)) |
 
   An engine client keeps these in its replica, which
   [Client replica](30-client-replica.md) specifies. A browser with no
@@ -729,10 +774,13 @@ not built.
 - **T-CONN-4. Authentication.** A session opens with a signature over the
   nonce, the server's identity, and the authority. An `open` with a nonce
   from another connection, with a signature made for another server's
-  identity, with a second use of a nonce, and after the allowed time is
-  each refused with `authentication`. A client that holds the
-  deployment's identity ends a connection whose `welcome` carries a
-  signature by another key. The Rust and the TypeScript implementation
+  identity, with a second use of a nonce, and without a `challenge` is
+  each refused with `authentication`. A connection that gets no `open` in the
+  allowed time is refused with `unavailable` and a time to wait. So is a late
+  further `open`, after which the open session goes on, the same `open` is
+  refused with `authentication`, and a new `further` opens a session.
+  A client that holds the deployment's identity ends a connection whose
+  `welcome` carries a signature by another key. The Rust and the TypeScript implementation
   read one file of `open` envelopes. Each verifies the valid one as the
   same signing key. Each refuses to decode one whose public key has
   another length, and one whose signature field is not the one encoding of
@@ -831,7 +879,15 @@ not built.
   chain. The same device opens a session without that delegation. A service
   that acts for two people keeps its session for the second. After the stated
   time each opens a session again when its program asks, and an event within
-  the retry window settles once. This part of the test is not built.
+  the retry window settles once.
+
+  `cf serve` has no such block, so its tests do not cover this part. The memory
+  router, which serves sessions in front of a deployment's servers, has it. The
+  router's own tests in the infrastructure repository, in
+  `memory-router/tests/crab_router.rs`, `memory-router/tests/clients.rs` and
+  `memory-router/src/crab_link.rs`, cover each case but one. A router offers one
+  session for each connection, so the case of another session on the same
+  connection does not arise there.
 - **T-CONN-14. Several sessions on one connection.** On one connection a
   client opens a session as a person and a second as a profile of that
   person. Each gets its own `welcome` and number. A subscription on one is

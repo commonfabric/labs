@@ -389,29 +389,54 @@ as the two branches of an `if`. If it creates them through a `PatternRef`, give
 the constant in each place its own name. An event that reaches more than one of
 these places is refused with `unsupported`, and none of its changes are saved.
 
-The first instance of a pattern gives the space the tables for all its later
-instances. If you then add, change or remove a field in the created pattern, an
-event that creates an instance is refused with `unsupported`. The instances that
-exist keep their version of the pattern and go on working. A row that one of
-them adds has the default of each field that its version lacks. What a person
-enters there for a field that you removed is not kept. The page says so to that
-person above the instance's view, if they may read the value and its row. It
-names the field if they may also fetch the pattern's source. Two things can
-fail in them. They cannot add a row if a field that their version lacks has no default.
-A value that they show from a field that you removed is not available if that
-field had no default. Creation is also refused when its view starts to need
-another index, for example for the first five rows of a list in another order.
-The server's log names the pattern or the list whose fields or indexes changed.
-Creation works again when you save the earlier version. A new list is no
-problem, because it gets a table of its own. When several patterns in the source
-share a list, saving the installed pattern adds every ordered index that
-any of those patterns needs on the list.
+When you save a new version of a pattern, the instances that it has created take
+the new version of their own pattern in the same step. A new field gets its
+default in all of them. The save is refused when existing instances cannot take
+the new version, for example because a field has another type, because a new field
+has no default, or because a policy admits more readers. The message names the
+created pattern, what is wrong and what you can do. No migration reaches a
+created pattern. You have these ways:
 
-If you remove the created pattern from the source, its instances stay too. The
-pages that refer to them still show them. If the server cannot load the version
-of an instance that a page draws, only the place of that instance is unavailable,
-and the rest of the page stays. If the page reads an exported value of such an
-instance, ask `isUnavailable` first.
+- To store a field with another type, keep the old field and add one with
+  another name.
+- Give a new field or a new input a default.
+- Undo the change.
+- Give the pattern another name. When the compiler then asks whether the new
+  pattern continues the old one, retire the old names. The existing instances
+  keep their last version and their data, and the new pattern begins without
+  instances. The same happens to the instances of a pattern that you remove from
+  the source.
+
+When several patterns in the source share a list, saving the installed pattern
+adds every ordered index that any of those patterns needs on the list.
+
+Several patterns can have lists whose rows are of one `interface`. If you retire
+the names of one of these patterns, existing instances of the others can keep
+their last version too, with their rows. The answer to the save then says so.
+
+An instance that keeps an earlier version goes on working, and the pages that
+refer to it still show it. If the server cannot load that version, only the place
+of the instance is unavailable, and the rest of the page stays. If the page reads
+an exported value of such an instance, ask `isUnavailable` first.
+
+If you passed such an instance a list and later add a field there, a row that
+the instance adds has the default of that field. It cannot add a row if the
+field has no default, or one whose readers depend on the person. A save that
+takes away or changes a field which the instance needs in that list is refused.
+
+If an earlier version writes to a field that the table no longer has, the
+page tells the person that the value was not kept, if they may read the value
+and its row. It names the field if they may also fetch the pattern's source.
+
+A created pattern without instances can change in any way.
+
+A space that follows the releases of a pattern does not yet move created
+instances when it installs a release. They keep their version until someone saves
+the pattern in that space. If a release added a field to the created pattern or
+changed the type of one, an event that creates an instance is refused there with
+`unsupported`.
+[What the owner can do](../../development/cf.md#when-a-release-changes-a-created-pattern)
+depends on the change.
 
 ```tsx
 // Shown as a compiled pattern.
@@ -504,11 +529,11 @@ some of them. If it names anybody else, it does not open, and the log of the
 server says so.
 
 You can add a field to that `interface` later if the field is optional or has a
-default, unless the `interface` refers to itself. An instance that exists does
-not see the new field. For each other field, the version of the pattern that the
-instance runs decides. While the instance shares the list, a save is refused if
-it removes a field that this version has or changes the field's type or scope,
-and also if the scope of the list changes.
+default, unless the `interface` refers to itself. An instance that the save moves
+to the new version sees the field. An instance that stays on an earlier version
+does not. While such an instance shares the list, a save is refused if it removes
+a field that the earlier version has or changes the field's type or scope, and
+also if the scope of the list changes.
 
 A view can also pass a collection to a child, as in
 `<Reviews reviews={s.reviews} />`. Both then declare a list of the same
@@ -613,6 +638,17 @@ when the provider exports keyed rows. The values can repeat. A readable
 board with no activity returns an empty array. An optional field can be
 absent. A list of keyed rows is unavailable when its provider is on another
 server. Export a single array value for a reader there.
+
+A page can store rows of the type that its cards return, as `Line` in
+`InstanceRef<{ texts: Line[] }>` beside `lines: Line[]`. The page then reads the
+fields of each returned line, whether the card returns its list whole, sorted,
+filtered or cut. A handler of the page can change such a line if it is in a list
+of the page, which the page gave to the card. It cannot change a line that only
+the card stores. Call a verb of the card for that. A `map` can copy a line
+field for field. If it changes a value or renames a field, the result cannot
+stand for the stored line. The compiler refuses a mismatch it can see. A
+mismatch found when the page reads the result makes that result unavailable.
+Give changed records their own type, as in `{ texts: { text: string }[] }`.
 
 Match record fields by name. A provider can export more fields than the reader
 uses in a record, also inside a list, an optional value, a value that can be
@@ -1718,18 +1754,30 @@ export default pattern((s: PatternState<State>) => {
 });
 ```
 
-- Adding a review sends one request. Rows with equal prompts share one
-  request and its answer if the same people can read them.
+- Adding a review sends one request. Rows with equal prompts, and equal keys if
+  you pass one, share one request and its answer if the same people can read
+  them.
 - Editing the text sends a new request. The third argument of `once` lets the
   new answer replace the stored topic. Without it, only the first answer is
   stored. An answer to the old text that arrives later is not stored.
-- A failed request is sent again only when the text changes, when the time in
-  `freshness_interval_ms` has passed if you set it, or after the server has
-  removed the stored answer. Store `answer.error` in the same way to show it.
-  The error is `Timeout` if the service did not answer in time. It is `Expired`
-  if the server did not send the request in time, for example because many others
-  waited in front of it, or if an update of the pattern replaced the request
-  before its answer was stored.
+- A failed request is sent again only when the text or its `key` changes, when
+  the time in `freshness_interval_ms` has passed if you set it, or after the
+  server has removed the stored answer. Store `answer.error` in the same way to
+  show it. The error is `Timeout` if the service did not answer in time. It is
+  `Expired` if the server did not send the request in time, for example because
+  many others waited in front of it, or if an update of the pattern replaced the
+  request before its answer was stored.
+- To ask again with the same text, pass a `key` and change it:
+  `generateText({ prompt: review.text, key: { of: review, attempt:
+  review.attempt } })`, where the handler of a "Try again" button adds one to
+  `review.attempt`. Only that review asks again. Without the row in the key, two
+  reviews with the same text and the same attempt share one answer. Always use a
+  value that the key did not have before: with an earlier key, the call shows
+  the answer that was stored for it and asks nobody. Pass the attempt also in the
+  third argument of `once`, as `` `${review.attempt} ${review.text}` ``, so that
+  the new answer is stored. The key can be a text, a number, a boolean, a
+  person, a row or a record of these. If the value can be missing, write what to
+  use then, as in `review.attempt ?? 0`. The model does not get the key.
 - Each call site sends at most 64 requests per second for one person, or
   `maxRequests` if you set it. The rest follow in the next seconds. The server
   can also have a limit for all requests of a person to a service. Visitors who
@@ -1837,20 +1885,23 @@ part has a `PerSession` field of its own. Pass the part the value, and pass a
 handler of the page as a `Verb` for its control.
 A part cannot store other data yet. If the page omits a `PerUser` or shared field, the part
 reads its declared default without storing it. Without a default, the place of
-the part shows "This page does not exist, or you cannot open it." and the rest of the page works.
-The same applies when a handler of the part reads or writes a field that the page
-passed, as in `<Rating stars={state.stars} />`. A part that fails for another
-reason shows the same text.
-One case still refuses the whole page: where the browser draws the parts, they
-share the limits of the page, and reaching one of these limits ends it. On a
-page that can show instances, a part whose handler writes a passed field is
-drawn, but its control changes nothing, and no message says so. A part can show
-a stored field that the page passes. Keep the field in the page, and put the
-control that writes it there too, or pass a handler of the page to the part as a
-`Verb`. The compiler gives a notice (`DATA-36`) where a page draws a part with a
-handler that uses a stored field, whether the page passes it or not, or a list
-or a `Verb` that the page passes. It gives none about a `PerSession` field that
-the page does not pass. A page can also show an
+the part shows "This page does not exist, or you cannot open it." The rest of
+the page works.
+A part that fails for another reason shows the same text. Where the browser
+draws the parts, they share the limits of the page. Reaching one of these
+limits ends the page.
+
+A page can pass a stored field to a part, as in
+`<Rating stars={state.stars} />`. When the server draws the part, its handler
+can read and write that field. Declare the same scope on both sides. A change
+to a `PerSpace` field appears for everyone who can read it. A change to a
+`PerUser` field updates the row for the person who pressed the control. The
+field's label and write rules still apply.
+
+If a part keeps a `PerSession` field, keep the writer of the stored field in
+the page and pass the handler as a `Verb`. The compiler gives a notice
+(`DATA-36`) for a handler that needs storage the part cannot use, including a
+field the part would store itself. A page can also show an
 [instance](#show-another-instances-view) of the pattern, which stores its own
 fields.
 
@@ -2250,9 +2301,12 @@ An `agent` call works for the person whose change made it due, with that
 person's access. A reader's change starts no request. The call gets the error
 `budget`, and the reader's own change stays saved. If the person may only send
 events, the call waits for the next change by a writer and runs for that
-writer. A deployment without an agent queue returns `unsupported` for a run.
-With a queue, the run stays pending until a harness with the requester's chain
-takes it. In `cf test`, a mock answers it.
+writer.
+
+On a server, the space puts an `agent` request in its outbox. The person's
+harness claims it there and sends progress and an answer. If no harness
+answers within a day, the pattern gets an `error` that explains why the
+request ended. In `cf test`, a mock answers it.
 
 Write `once<PerUser<Result>>(send, event)` for a call that each person makes
 for themselves. The call runs as that person when their own change commits
@@ -2600,8 +2654,10 @@ is shown at its position. A list of texts counts as one value, so
 A list that the view makes does not have it, even if each text in it does. Where
 the input requires an author, the compiler refuses such a list. Show one pattern
 for each text instead: `{texts.map((text) => <Quote text={text} />)}`. Each one
-then decides about its own text. A text that the view computes, such as
-`text.trim()`, has no author, so nothing is shown for it.
+then decides about its own text. A slice of a text has no author, so nothing
+is shown for it. On a single text, `trim`, `trimStart` and `trimEnd` keep its
+author and the mark that a person entered it. Mapping `trim` over a list
+does not give the resulting list an author.
 
 For a list of stored rows, require the claim on a field of the `interface`, as
 in `interface Item { text: RequiresIntegrity<string, Reviewed> }`. If a text in
@@ -2875,11 +2931,19 @@ confirmed result separate.
   person typed opens for each person whom its limits name, except in the
   arguments and first rows of a [new
   instance](#create-an-instance-in-a-handler). It counts as typed if a handler
-  stores the text of an input unchanged, before any check, branch or loop, and
-  the pattern does not export that handler. Do not trim it first: the link
-  ignores spaces around the address. Any other URL is composed by code, and its
-  link does not open. That includes a trimmed one, a template, a literal that
-  code chooses, and one that comes from another server.
+  takes it from the event of a text control, as with `e.value`, and the text
+  keeps its entry mark on the way to the link. A check, a loop or a helper
+  that passes the text through keeps its mark. A choice between two typed
+  URLs keeps the chosen text's mark and adds the limits of what decided the
+  choice. `trim`, `trimStart` and `trimEnd` may remove whitespace and keep the
+  mark. A helper that slices the text or builds a new URL loses it. A draft
+  that waits in `PerSession` state until a button stores it does not count.
+  Let the control's own event, such as `oncf-submit`, store the address.
+  The control's event still counts when the pattern also exports the handler.
+  An address that another program passes through the exported verb does not
+  count. Any other URL is composed by code, and its link does not open. That
+  includes a slice, a template, a literal that code chooses, and one that comes
+  from another server.
 - To request navigation to a new row's address, end the handler with
   `return open(row)`. The result is `Opened<T>`. Only a confirmed gesture in
   the originating mounted view requests navigation. Other callers receive
@@ -2926,10 +2990,73 @@ confirmed result separate.
 ## Move a row by dragging it
 
 A `cf-drag-source` identifies the row with `$cell` and names the kind of drag
-with `type`. A `cf-drop-zone` accepts that kind with `accept` and calls its
-`oncf-drop` handler. The event does not say which row was dropped, so the
-compiler refuses a handler that asks for it. Until it does, move a row with a
-button in that row, which passes the row to its handler.
+with `type`. A `cf-drop-zone` accepts that kind with `accept`. Its `oncf-drop`
+sends the row that the person dropped as `e.sourceCell`, and the place inside
+the zone as `e.fractionX` and `e.fractionY`, as a press does:
+
+```tsx
+// Shown as a compiled pattern.
+import {
+  type Default,
+  handler,
+  pattern,
+  type PatternState,
+  UI,
+} from "@commonfabric/pattern-language";
+
+interface Card {
+  title: string;
+  x: Default<number, 0>;
+}
+
+interface State {
+  cards: Default<Card[], []>;
+}
+
+const place = handler<{ card: Card; x?: number }, State>(({ card, x }) => {
+  card.x = x ?? 0.5;
+});
+
+export default pattern((s: PatternState<State>) => {
+  const put = place(s);
+  return {
+    [UI]: (
+      <main>
+        {s.cards.map((card) => (
+          <section>
+            <cf-drag-source $cell={card} type="card">{card.title}</cf-drag-source>
+            <button type="button" onClick={() => put({ card, x: 0 })}>
+              Move {card.title} to the start
+            </button>
+          </section>
+        ))}
+        <cf-drop-zone
+          accept="card"
+          oncf-drop={(e) => put({ card: e.sourceCell, x: e.fractionX })}
+        >
+          <p>Drop a card here</p>
+        </cf-drop-zone>
+      </main>
+    ),
+  };
+});
+```
+
+- The handler's field says which rows it takes. A handler that is bound without
+  an arrow takes the row in a field named `sourceCell`, or in
+  `detail.sourceCell`.
+- The person can drop a row that this page shows, in any part of it. A drop of
+  any other row, or of a row of another type, is refused.
+- The row keeps its label. A drop of a private row does not release it.
+- Check permission to move that row to the destination inside the handler, even
+  when the source is disabled in the view.
+- On a touch screen the person holds the row for a moment and then drags it. A
+  finger that moves at once scrolls the page.
+- Offer a second way, such as the button above, to people who do not use a
+  pointer.
+
+The [board example](../../../base/pattern-language/survey/mixed-board/main.tsx)
+uses `board-card` for both `type` and `accept`.
 
 ## Describe a view to a screen reader
 
@@ -3152,8 +3279,9 @@ cf read "$app/count"
 
 Keep `root.lock` with the entry. The save also writes `root.lock.revisions`,
 which lets the next save from this directory refuse to overwrite someone
-else's. Leave that file out of version control. An upgrade changes every instance of that
-lineage in the space, except the instances that a handler created. Preview it with `cf check "$space" main.tsx --lock root.lock --update-lock`.
+else's. Leave that file out of version control. An upgrade moves the installed
+instances together. The save names any created patterns whose instances keep
+an earlier version. Preview it with `cf check "$space" main.tsx --lock root.lock --update-lock`.
 Use the sections and names in the diagnostic. Pass `--rename SECTION:OLD=NEW`
 to preserve an ID or `--retire SECTION:NAME` to reserve it permanently.
 Repeat the same flags with `cf save` after reviewing the changes. Only a

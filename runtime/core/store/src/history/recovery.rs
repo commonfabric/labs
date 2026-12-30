@@ -58,9 +58,6 @@ pub fn recover_event(
     event: &crate::space::SpaceEvent<'_>,
     release: impl FnOnce(&RecoveryReport) -> crate::space::SpaceResult,
 ) -> Result<RecoveryReport> {
-    if event.review.is_none() {
-        return Err(crate::binding::Error::Format("Recovery requires review").into());
-    }
     let input = Input {
         actor: event.admission.principal(),
         ingress: event.admission.ingress(),
@@ -135,6 +132,13 @@ pub(super) fn restore(
                     continue;
                 }
                 later.supply(&mut row);
+                if !snapshot.accepts_row(relation, &row)? {
+                    return Err(Error::LayoutChanged(Location {
+                        relation,
+                        id,
+                        field: None,
+                    }));
+                }
                 if let Some((policy, input)) = &mut owner {
                     let live = snapshot.get(relation, &id)?;
                     policy.prepare(

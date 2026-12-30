@@ -186,7 +186,7 @@ pub enum Delegation {
 pub struct AgentRequest {
     /// Request ID, as `cf agent ls` prints it
     pub id: String,
-    /// The queue's instance address, for a request the home does not list
+    /// The address of the space that made the request
     #[arg(long, value_hint = clap::ValueHint::Url)]
     pub queue: Option<String>,
 }
@@ -195,7 +195,7 @@ pub struct AgentRequest {
 pub enum Agent {
     /// List your agent requests
     Ls {
-        /// List your requests in this queue instance instead of the home's
+        /// List only your requests in this space
         #[arg(long, value_hint = clap::ValueHint::Url)]
         queue: Option<String>,
     },
@@ -626,7 +626,7 @@ pub enum Command {
         #[arg(long)]
         sender: Option<String>,
     },
-    /// Review recovery at a history position
+    /// Restore the space at a history position
     Recover { space: String, position: u64 },
     /// Review deletion of the entire space
     Delete { space: String },

@@ -355,6 +355,7 @@ pub(in crate::directory) struct Action {
     /// The whole text of the control, or the name of its action.
     pub words: Option<String>,
     pub disclosed: BTreeMap<String, String>,
+    pub acts: Vec<commonfabric_core_kernel::trusted::interaction::Act>,
     pub bindings: BTreeMap<String, (Vec<u8>, Vec<u8>)>,
     pub inputs: BTreeMap<u32, String>,
     /// Optional numeric fields supplied by a pointer press.
@@ -1035,6 +1036,8 @@ fn action_for(
         words: template.reviewed_words(action.action_node, &plan.constants, &|hole| {
             disclosed.get(&hole.0.to_string()).cloned()
         }),
+        // Text disclosures cannot stand in for a typed access control.
+        acts: vec![],
         disclosed,
         bindings,
         inputs,

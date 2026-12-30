@@ -969,7 +969,6 @@ struct Execution<'a> {
     member_asset: Option<&'a Arc<PlanAsset>>,
     windows: Option<&'a std::collections::BTreeSet<RelationId>>,
     capture: Option<Capture>,
-    request: Option<crate::connectors::RequestWrite>,
     live: Option<&'a Live>,
     core: Option<&'a commonfabric_core_exec::space_instance::SpaceInstance>,
     store: &'a Store,
@@ -1223,7 +1222,6 @@ impl Live {
             member_asset: None,
             windows: None,
             capture: None,
-            request: None,
             live: Some(self),
             core: Some(&self.core),
             store: self.core.store(),
@@ -1896,16 +1894,6 @@ impl Execution<'_> {
                             )?
                         {
                             restricted.insert(relation, readers);
-                        }
-                        // The bundled queue verbs select exactly one request by ID.
-                        if let Some(request) = &self.request {
-                            if request.row.relation == relation
-                                && collection.is_none()
-                                && let Some(row) = snapshot.get(key, request.row.id.as_bytes())?
-                            {
-                                collect(key, row.into());
-                            }
-                            continue;
                         }
                         // A collection bound from another instance is
                         // loaded for every request.

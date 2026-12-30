@@ -3,11 +3,9 @@
 
 use std::path::Path;
 
-use commonfabric_core_exec::outbox::SinkSpec;
-use commonfabric_core_exec::space_instance::{Session, SpaceInstance};
 use commonfabric_core_identity::SigningKey;
 use commonfabric_core_ir::plan::*;
-use commonfabric_core_server::directory::system::{Pattern, REQUESTS, REQUESTS_SOURCE};
+use commonfabric_core_server::directory::system::Pattern;
 use commonfabric_core_store::{
     binding::{SourceFiles, SourcePlan, Store},
     events::PrincipalId,
@@ -15,72 +13,12 @@ use commonfabric_core_store::{
 
 use super::installed;
 
-const SINK: [u8; 32] = [8; 32];
-
 pub fn key(n: u8) -> SigningKey {
     SigningKey::from_seed(&[n; 32])
 }
 
 pub fn principal() -> PrincipalId {
     PrincipalId(key(1).did().to_bytes())
-}
-
-pub fn spec() -> SinkSpec {
-    SinkSpec {
-        sink_id: SINK,
-        integrity: vec![],
-        repeatable: false,
-        idempotent: true,
-        max_retries: 0,
-        max_requests: 64,
-        max_response_bytes: 4096,
-        recipient: commonfabric_core_kernel::Recipient::Service,
-    }
-}
-
-pub fn install_queue(dir: &Path) -> [u8; 32] {
-    let mut store = Store::open(installed::path(dir, 10)).unwrap();
-    let files = SourceFiles {
-        entry: "main.tsx".into(),
-        modules: [("main.tsx".into(), REQUESTS_SOURCE.as_bytes().to_vec())].into(),
-        lock: REQUESTS
-            .compiled
-            .updated_lock
-            .to_json()
-            .unwrap()
-            .into_bytes(),
-    };
-    store
-        .install_plans_with_source(
-            &[SourcePlan {
-                plan: &REQUESTS.plan,
-                entry: "main.tsx",
-                export: "HarnessRequests",
-                debug: Some(&REQUESTS.compiled.debug_frame),
-            }],
-            &files.record("test").unwrap(),
-            Some(&files),
-        )
-        .unwrap();
-    let mut core = SpaceInstance::open(store, false).unwrap();
-    let session = Session {
-        principal: principal(),
-        session_signing_key: principal().0,
-        acts_for: false,
-    };
-    let target = core
-        .instantiate(
-            session,
-            REQUESTS.plan.header.lineage,
-            &Default::default(),
-            false,
-            9,
-        )
-        .unwrap();
-    core.into_store().unwrap().park().unwrap();
-    // Both issuers can write. The workers have access only by delegation.
-    installed::writer(dir, 10, 4);
-    *target.instance_id.as_bytes()
 }
 
 pub fn home(dir: &Path) {

@@ -927,7 +927,14 @@ impl Machine<'_, '_, '_> {
                     }
                     self.allocate_children(&value)?;
                 }
-                return self.library_result(value);
+                let mut result = self.library_result(value)?;
+                if BootstrapLibraryOp::keeps_writer(op.0)
+                    && let (Some(result), [text]) = (&mut result, arguments.as_slice())
+                {
+                    let label = &mut result.datum.label;
+                    *label = self.labels.with_writer(label, &text.label)?;
+                }
+                return Ok(result);
             }
             RecordGet { record, field } => {
                 return self.project(frame, *record, FieldId(*field));
@@ -1628,9 +1635,11 @@ impl Machine<'_, '_, '_> {
         let mut label = self.operation_label()?;
         let reply = if Request::idle(payload) {
             Reply::Idle
-        } else if let Some(mut request) = Request::encode(payload, self.labels) {
+        } else if let Some(mut request) =
+            Request::encode(payload, self.labels, Some((self.plan, rule)))
+        {
             request.label = label.clone();
-            self.charge(request.bytes.len() as u64)?;
+            self.charge((request.bytes.len() + request.key.len()) as u64)?;
             match host.key(rule, &request, self.labels) {
                 Err(error) => Reply::Settled(Err(error.into())),
                 Ok(key) => {
@@ -1654,7 +1663,7 @@ impl Machine<'_, '_, '_> {
                     let current = rows.get(&stored);
                     let answer = current.or_else(|| {
                         let sink = host.previous_sink(rule)?;
-                        let previous = key.with_sink(sink, &request.bytes);
+                        let previous = key.with_sink(sink, &request.key, &request.bytes);
                         let stored = crate::RowKey {
                             relation: RelationId(rule.0),
                             id: Id::from_bytes(previous.row_id(self.environment.identity)),

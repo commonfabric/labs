@@ -52,7 +52,7 @@ mod flows;
 mod imports;
 pub(crate) use imports::StoredTypes;
 mod member_query;
-pub use member_query::{MemberColumn, MemberQuery, MemberResult, Translation};
+pub use member_query::{MemberColumn, MemberQuery, MemberResult, StoredRow, Translation};
 mod lookup;
 mod profile;
 mod query;
@@ -487,12 +487,11 @@ impl<'a> VerifiedPlan<'a> {
     }
 
     /// Returns whether every binding supplies this field from a text control.
-    /// Exported and indirect calls cannot establish that origin.
+    /// Indirect calls cannot establish that origin. The host knows whether an
+    /// event came from a binding or from a call by the verb's export.
     pub fn person_input(&self, id: HandlerId, field: FieldId) -> bool {
         self.session_handler(id).is_some_and(|h| {
-            h.bound
-                && h.exported_verb.is_none()
-                && self.checks.get().person_inputs.get(&(id, field)) == Some(&true)
+            h.bound && self.checks.get().person_inputs.get(&(id, field)) == Some(&true)
         })
     }
 

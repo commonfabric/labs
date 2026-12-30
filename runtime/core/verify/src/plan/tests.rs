@@ -999,7 +999,8 @@ fn bound_mark_must_match_direct_and_reference_bindings() {
 }
 
 fn event_mut(plan: &mut ExecutablePlan) -> &mut EventBinding {
-    let TemplateNode::Element { events, .. } = &mut plan.templates.get_mut(&TEMPLATE).unwrap().root
+    let (TemplateNode::Element { events, .. } | TemplateNode::Component { events, .. }) =
+        &mut plan.templates.get_mut(&TEMPLATE).unwrap().root
     else {
         unreachable!()
     };
@@ -1031,6 +1032,148 @@ fn verifies_scalar_payloads_and_reserves_handles_for_references() {
             },
         );
     });
+}
+
+fn drop_plan() -> (ExecutablePlan, TypeId, TypeId) {
+    let mut plan = query_fixture();
+    plan.effects.clear();
+    let detail = TypeId(plan.types.len() as u32);
+    plan.types.push(TypeDef::Record {
+        fields: [(0, field(ROW_REF))].into(),
+    });
+    let argument = TypeId(plan.types.len() as u32);
+    plan.types.push(TypeDef::Row {
+        fields: [(FIELD, field(detail))].into(),
+    });
+    plan.types[EVENT_SIG.0 as usize] = TypeDef::Signature {
+        parameters: vec![argument],
+        result: UNIT,
+    };
+    plan.functions[1].body.parameters[0] = argument;
+    plan.handlers.get_mut(&RECEIVE).unwrap().argument_row_type = argument;
+    let mut event = event_mut(&mut plan).clone();
+    event.argument_row_type = argument;
+    event.arguments.insert(
+        FIELD,
+        EventArgument::Handle {
+            name: "sourceCell".into(),
+        },
+    );
+    plan.templates.get_mut(&TEMPLATE).unwrap().root = TemplateNode::Component {
+        component: "cf-drop-zone".into(),
+        properties: Default::default(),
+        children: vec![],
+        events: [("cf-drop".into(), event)].into(),
+    };
+    (plan, argument, detail)
+}
+
+#[test]
+fn a_drop_handle_supplies_a_row_directly_or_alone_in_detail() {
+    let (mut plan, argument, detail) = drop_plan();
+    verify_plan(&plan).unwrap();
+
+    mutation(&plan, InvalidEventBinding, |changed| {
+        event_mut(changed).arguments.insert(
+            FIELD,
+            EventArgument::Payload {
+                name: "detail".into(),
+            },
+        );
+    });
+    mutation(&plan, InvalidReferenceOrigin, |changed| {
+        event_mut(changed)
+            .arguments
+            .insert(FIELD, EventArgument::Handle { name: "".into() });
+    });
+    // A wrapper cannot turn a handle into a scalar, grant a writable
+    // reference, or supply another field beside the dropped row.
+    for fields in [
+        [(0, field(STRING))].into(),
+        [(0, field(WRITABLE))].into(),
+        [(0, field(ROW_REF)), (1, field(INT))].into(),
+    ] {
+        mutation(&plan, InvalidReferenceOrigin, |changed| {
+            changed.types[detail.0 as usize] = TypeDef::Record { fields };
+        });
+    }
+    plan.types[argument.0 as usize] = TypeDef::Row {
+        fields: [(FIELD, field(ROW_REF))].into(),
+    };
+    verify_plan(&plan).unwrap();
+}
+
+/// A drop zone takes a row shown on the page. A guest can name a row
+/// only through a collection the page gave it.
+#[test]
+fn a_guest_verb_cannot_take_the_handle_of_a_drop_zone() {
+    let mut plan = query_fixture();
+    plan.effects.clear();
+    let mut event = event_mut(&mut plan).clone();
+    let name = "sourceCell";
+    event
+        .arguments
+        .insert(FIELD, EventArgument::Payload { name: name.into() });
+    let file = |path: &str| GuestFile {
+        specifier: path.into(),
+        path: "".into(),
+        hash: [1; 32],
+        size: 1,
+        media_type: guest_media_type(path.as_bytes()).into(),
+    };
+    let guest = |event: EventBinding, kind: &str| {
+        let binding = GuestBinding {
+            name: "move".into(),
+            kind: "verb".into(),
+            hole: None,
+            ty: event.argument_row_type,
+            shape: ValueShape {
+                name: "move".into(),
+                kind: "record".into(),
+                fields: vec![ValueShape {
+                    name: name.into(),
+                    kind: kind.into(),
+                    fields: vec![],
+                }],
+            },
+        };
+        TemplateNode::Guest {
+            frame: Box::new(GuestFrame {
+                version: 1,
+                document: file("index.html"),
+                script: file("guest.js"),
+                assets: vec![],
+                grants: vec![],
+                bindings: vec![binding],
+            }),
+            events: [("move".into(), event)].into(),
+        }
+    };
+    // The guest can send an ordinary value under this name.
+    plan.templates.get_mut(&TEMPLATE).unwrap().root = guest(event, "bigint");
+    verify_plan(&plan).unwrap();
+
+    let (mut plan, argument, _) = drop_plan();
+    plan.types[argument.0 as usize] = TypeDef::Row {
+        fields: [(FIELD, field(ROW_REF))].into(),
+    };
+    let row = EventArgument::GuestRow {
+        name: name.into(),
+        collection: FIELD,
+    };
+    mutation(&plan, InvalidEventBinding, |changed| {
+        event_mut(changed).arguments.insert(FIELD, row.clone());
+    });
+    // Neither the drop handle nor a guest row without a collection works.
+    for guest_row in [false, true] {
+        mutation(&plan, InvalidEventBinding, |changed| {
+            let mut event = event_mut(changed).clone();
+            if guest_row {
+                event.arguments.insert(FIELD, row.clone());
+            }
+            changed.templates.get_mut(&TEMPLATE).unwrap().root = guest(event, "ref");
+        });
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -5761,6 +5904,21 @@ fn only_control_bindings_can_establish_person_input() {
         inputs.get(&(RECEIVE, FIELD)) == Some(&true)
     };
     assert!(direct(&plan));
+    // The text of a message box is under another name.
+    for (field, person) in [("message", true), ("value", false)] {
+        let mut sent = plan.clone();
+        let mut event = event.clone();
+        event
+            .arguments
+            .insert(FIELD, EventArgument::Payload { name: field.into() });
+        sent.templates.get_mut(&TEMPLATE).unwrap().root = TemplateNode::Component {
+            component: "cf-message-input".into(),
+            properties: Default::default(),
+            events: [("cf-send".into(), event)].into(),
+            children: vec![],
+        };
+        assert_eq!(direct(&sent), person, "{field}");
+    }
     let site = SubPlanUseId(0);
     let verb = Binding::Verb {
         handler: RECEIVE,

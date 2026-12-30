@@ -520,6 +520,7 @@ struct Resident {
     callers: usize,
     open: bool,
     subscribed: bool,
+    watches_requests: bool,
     activity: Instant,
     fenced: bool,
     /// When to try reopening the space, if it is fenced and can be reopened.
@@ -647,6 +648,7 @@ impl Drop for Turn {
             || resident.activity != self.slot.last_activity
             || resident.subscribed != subscribed;
         resident.subscribed = subscribed;
+        resident.watches_requests &= subscribed;
         resident.activity = self.slot.last_activity;
         resident.open = self.slot.live.is_some();
         let fenced = self.slot.fenced();
@@ -1473,6 +1475,10 @@ fn reconcile(
         Registration::Active { owner, .. } if owner == active.owner => {
             if let Some(mut live) = recovered.open(root, policy, id, effects)? {
                 super::restore::transfer_engine_intent(live.core.store(), id, catalog)?;
+                // A lease can commit just before a crash leaves its space
+                // missing from the person's list, or still there after removal.
+                let people = live.core.store().read(|s| s.requesters())?;
+                catalog.replace_requests(id, &people)?;
                 // The server can have stopped after the last commit and before
                 // the catalog had the rules in other spaces that it evaluates.
                 // Who made the commit is not known any more.
@@ -2082,6 +2088,38 @@ impl Shared {
         self.registry.lock().unwrap().signal.clone()
     }
 
+    /// Register before reading the catalog so a concurrent insertion cannot
+    /// fall between the baseline and the first change.
+    pub(super) fn watch_requests(&self, id: SpaceId) {
+        if let Some(slot) = self.registry.lock().unwrap().slots.get_mut(&id) {
+            slot.watches_requests = true;
+        }
+    }
+
+    pub(super) fn refresh_requests(&self, source: SpaceId) {
+        let watching: Vec<_> = self
+            .registry
+            .lock()
+            .unwrap()
+            .slots
+            .iter()
+            .filter_map(|(&id, slot)| (id != source && slot.watches_requests).then_some(id))
+            .collect();
+        for id in watching {
+            let Some(shared) = self.weak.upgrade() else {
+                return;
+            };
+            self.tasks.spawn(async move {
+                if let Some(mut turn) = shared.turn_once_admitted(id).await
+                    && let Some(live) = turn.slot.live.as_mut()
+                    && let Err(error) = live.publish_requests()
+                {
+                    turn.slot.fence(&*error);
+                }
+            });
+        }
+    }
+
     pub(super) fn readers(&self, id: SpaceId) -> Option<Readers> {
         let registry = self.registry.lock().unwrap();
         let slot = registry.slots.get(&id)?;
@@ -2098,6 +2136,7 @@ impl Shared {
                 callers: 0,
                 open: false,
                 subscribed: false,
+                watches_requests: false,
                 activity: Instant::now(),
                 fenced: false,
                 reopen_at: None,
@@ -2691,6 +2730,8 @@ impl Shared {
         live.application.space_id = id;
         live.application.homes = self.homes.clone();
         live.application.home = home;
+        let people = live.core.store().read(|s| s.requesters())?;
+        self.catalog.replace_requests(id, &people)?;
         live.attach_head(self)?;
         if let Some(head) = self.heads.get(id) {
             let p = head.root.positions();

@@ -33,7 +33,7 @@ describe("registry", () => {
       "labs coverage debt",
       "cfs coverage debt",
       "model spend",
-      "router usage",
+      "usage",
       "onboarding",
       "dau",
       "github users",
@@ -85,7 +85,7 @@ describe("registry", () => {
       ...repositoryLines,
       ["key benchmarks", "all benchmarks"],
       ["github spend", "cloud spend", "model spend"],
-      ["production", "prod errors", "router usage"],
+      ["production", "prod errors", "usage"],
       ["onboarding", "dau", "github users", "discord online"],
     ];
     const brokenLines = (arrangement: string[][]) => {

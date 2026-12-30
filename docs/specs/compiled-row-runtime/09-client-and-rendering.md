@@ -469,9 +469,37 @@ states what a committed outcome and a refusal carry:
   moment. The client keeps what it shows, marks the view as loading, and
   asks again after the stated time. A `busy` that names the `subscribe` of
   an open view ends that view, for example because its space moves to
-  another server. The client then subscribes again in the same way. A page
-  whose own space the server cannot open asks again until it opens, and says
-  so after ten seconds.
+  another server, or because a commit made the view reach a bound that the
+  viewer may be told (READ-20). The client then subscribes again in the same
+  way. The other views of the session stay open. A page whose own space the
+  server cannot open asks again until it opens, and says so after ten seconds.
+
+  When a mounted view receives a refusal with a bound for its `subscribe`,
+  the client removes what the view showed, says which limit was reached,
+  and keeps the subscription. A retry brings the values of the tab and their
+  provenance from that request until the view opens again. For views served
+  through the engine queue, the server keeps the subscription as one of the session's
+  subscriptions, until the session ends, the client sends `unsubscribe`, the
+  session has no free subscription for it, or the person may no longer read
+  the space. When a commit changes, adds, or removes a row of the view's own
+  pattern that this person may read completely, the server sends one `busy`
+  that names the refused `subscribe`, and the client subscribes again after
+  the stated time. The server evaluates a refused view for no other reason.
+  It waits after an evaluation that reached a bound for twenty times as long
+  as the evaluation took, but at least one second and at most one minute, so
+  that one view takes only a small part of the time of its space. The `busy`
+  states what is left of this time, or one second if less is left. A
+  `subscribe` of the same view and window that comes from the session before
+  the time is over is answered with `busy` and what is left, and evaluates
+  nothing. A change within this time can therefore take up to one minute to
+  bring the view back, because the server cannot tell without an evaluation
+  whether the view is within the bound. The client subscribes at the end of
+  the time even if nothing else changes. A new session does not wait.
+  A projection made directly by the directory ends at the limit and needs
+  a new subscription. Other changes, such as one to an
+  instance of another pattern or the passing of time, send no `busy`. Neither
+  does the removal of a row from a long collection that the server has not
+  loaded, because it cannot tell who could read the row.
 - **CLIENT-26.** After a `plan-changed` outcome the client subscribes again,
   naming the plans it holds, and the `first` message carries the new plan.
   The client uses the same subscription identifier. The new view replaces
@@ -557,6 +585,12 @@ A template holds:
   pointer, and the argument's optional field is then absent. It does not
   supply the size of the element, which follows from the values shown there,
   or the pointer's place in the window, from which the size can be calculated.
+- **CLIENT-143.** A drop sends the row that the person dropped as a reference
+  that the core resolves itself. The core accepts it only where a value that it
+  drew on this page for this person is that row, in any part of the page, and
+  takes the value with the label that it has there. It gives one answer to a
+  row that exists and is not shown, to a row of another type, and to a row that
+  does not exist.
 - **CLIENT-134.** A template sets only the attributes listed for its
   element. Every element and component takes `class`, `id`, `role`, `slot`,
   `style`, `title`, `data-*` and `aria-*`, except `aria-activedescendant`,
@@ -1570,8 +1604,11 @@ collaboration were compared against the real-time targets:
   labeled render slice of that action (each disclosed binding's value, its
   kernel label record, and the component provenance at
   `rendered_positions`), the canonical value digest `discloses_digest` of
-  the action's declared `discloses` bindings, and the digest of the values
-  the person entered. No server-issued pre-flight nonce is requested or
+  the action's declared `discloses` bindings, the digest of the values
+  the person entered, and the ordered list of space acts on the pressed
+  control. Each act names the space, the verb and the exact terms (SPACE-25).
+  The server compares this list with the control it delivered, including
+  when the list is empty. No server-issued pre-flight nonce is requested or
   waited for.
 - **CLIENT-80.** The server verifies that the signed handles for the
   instance and the owning row belong to the identifiers delivered to this

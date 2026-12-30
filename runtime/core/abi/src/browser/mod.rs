@@ -456,6 +456,8 @@ impl Core {
                     let outcome = match response {
                         Response::Busy { .. } => Outcome::Busy,
                         Response::Rejected { reason } => Outcome::Refused(reason),
+                        // The event may have taken effect, so it refuses no other.
+                        Response::Unknown => Outcome::Undisclosed,
                         Response::Settled(receipt) => match receipt.disposition {
                             Disposition::Committed { minted, .. } => {
                                 allocations = minted
@@ -500,16 +502,15 @@ impl Core {
                 // Not-found has distinct codes for directory and subscription requests.
                 let busy = reason == 1;
                 match reason {
-                    0 | 5..=7 => {}
                     1 => {
                         read.u32()?;
                     }
+                    2 | 3 if reason != 2 + u8::from(sub != 0) => return Err(Error::Encoding),
+                    // A bound and its value.
                     4 => {
-                        read.byte()?;
-                        read.u64()?;
+                        read.take(9)?;
                     }
-                    code if code == 2 + u8::from(sub != 0) => {}
-                    _ => return Err(Error::Encoding),
+                    _ => {}
                 }
                 read.finish_message()?;
                 self.browser
@@ -2130,6 +2131,61 @@ mod tests {
         );
     }
 
+    fn refused_request(sub: u32, reason: u8, detail: &[u8]) -> Vec<u8> {
+        let mut request = b"CRAB\x01\x06".to_vec();
+        request.extend((21 + detail.len() as u32).to_le_bytes());
+        request.extend(1u64.to_le_bytes());
+        request.extend(sub.to_le_bytes());
+        request.extend(1u32.to_le_bytes());
+        request.push(reason);
+        request.extend(detail);
+        request.extend([0; 4]);
+        request
+    }
+
+    /// A mounted view can be refused at a limit, or for a plan that the server
+    /// cannot run. The host says which.
+    #[test]
+    fn accepts_each_refusal_reason() {
+        let limit = [1, 0, 0, 0, 1, 0, 0, 0, 0];
+        let retry = 250u32.to_le_bytes();
+        for (sub, reason, detail) in [
+            (7, 0, &[][..]),
+            (7, 1, &retry),
+            (0, 2, &[]),
+            (7, 3, &[]),
+            (7, 4, &limit),
+            (7, 5, &[]),
+            (7, 6, &[]),
+            (7, 7, &[]),
+        ] {
+            let reply = Core::default().deliver(&refused_request(sub, reason, detail));
+            assert_eq!(reply, b"CRAB\x01\0\x01\0\0\0\0\0\0\0\0\0\0\0");
+        }
+    }
+
+    #[test]
+    fn a_malformed_refusal_leaves_the_delivery_number_free() {
+        let mut core = Core::default();
+        // A busy reply carries its delay. A limit carries its kind and value.
+        // The two missing-target codes belong to different requests.
+        for (sub, code, detail) in [
+            (7, 1, &[0; 3][..]),
+            (7, 2, &[]),
+            (0, 3, &[]),
+            (7, 4, &[0; 8]),
+        ] {
+            let reply = core.deliver(&refused_request(sub, code, detail));
+            assert_eq!(reply[5], 1, "subscription {sub}, reason {code}");
+        }
+        let mut missing = refused_request(7, 5, &[]);
+        missing[22..26].fill(0);
+        assert_eq!(core.deliver(&missing)[5], 1);
+        assert_eq!(core.deliver(&refused_request(7, 5, &[]))[5], 0);
+        // A reason that this build does not know is whole without a detail.
+        assert_eq!(Core::default().deliver(&refused_request(7, 8, &[]))[5], 0);
+    }
+
     #[test]
     fn a_refused_subscription_ends_once_with_its_id() {
         let mut core = Core::default();
@@ -2151,5 +2207,24 @@ mod tests {
             core.tick(tick),
             b"CRAB\x01\0\0\0\0\0\0\0\0\0\xff\xff\xff\xff\xff\xff\xff\xff\0\0\0\0"
         );
+    }
+
+    #[test]
+    fn t_conn_19_an_unknown_reason_refuses_only_its_subscription() {
+        let refuse = |reason| {
+            let mut core = Core::default();
+            let mut request =
+                *b"CRAB\x01\x06\x15\0\0\0\x01\0\0\0\0\0\0\0\x07\0\0\0\x01\0\0\0\0\0\0\0\0";
+            request[26] = reason;
+            let delivered = core.deliver(&request);
+            (delivered, core.tick(b"CRAB\x01\0\0\0\0\0\0\0\0"))
+        };
+        let refused = refuse(0);
+        assert_eq!(refused.0[5], 0);
+        for unknown in [8, 200, 255] {
+            assert_eq!(refuse(unknown), refused);
+        }
+        // This reason is for a request that names no subscription.
+        assert_eq!(refuse(2).0[5], 1);
     }
 }

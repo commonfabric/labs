@@ -5,10 +5,9 @@ use super::{
     press::{Press, SignedPage},
     socket::{receive, signed_session, subscribe},
     stock::{
-        Deployment, address, call, connect, installed, make_home, request_queue::*, serve_work,
-        serve_work_for,
+        Deployment, call, connect, fields, installed, instantiate, make_home, request_queue::*,
+        request_view, scoped_for, serve_work, waiting, work_for,
     },
-    stock::{asked_by, fields, instantiate, scoped_for, work_for},
     support::{LIMIT, World, calls, held, says},
 };
 use commonfabric_core_client::{Address, Client, Entity, Read, TypedEdit, at, parse_lenient};
@@ -26,7 +25,7 @@ use commonfabric_core_store::{
 };
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value as Json, json};
-use std::time::Duration;
+use std::collections::BTreeSet;
 use tokio::time::timeout;
 use tokio_tungstenite::tungstenite::Message;
 
@@ -374,15 +373,14 @@ async fn a_request_that_waits_for_its_rule_keeps_the_command() {
         ),
         ("return {", "return {\n    answers,"),
     ]);
-    // Every request takes durable writes in the queue and in Home. The first
-    // request and the delegation must both last until the last row arrives.
+    // The delegation must last until the last request arrives.
     let wait = 4 * LIMIT;
     let lifetime = LIMIT + wait;
-    let bench = Bench::start(&source, false, lifetime).await;
+    let bench = Bench::start(&source, false).await;
     let outcome = bench.press(1, &[], None).await;
     assert!(matches!(outcome, Outcome::Committed { .. }), "{outcome:?}");
     let bench = bench.restart().await;
-    let mut worker = scoped_for(
+    let worker = scoped_for(
         bench.dir.path(),
         bench.serving.addr,
         2,
@@ -393,23 +391,25 @@ async fn a_request_that_waits_for_its_rule_keeps_the_command() {
     )
     .await;
     let queued = timeout(wait, async {
-        // The queue appends requests in admission order. Read all the prompts
-        // once, after the last request arrives, even if it is in the baseline.
+        // Requests can arrive in any order, including in the first frame.
+        let mut seen = BTreeSet::new();
         let mut stream = worker
             .follow_handle(&bench.requests, Read::default())
             .await
             .unwrap();
-        loop {
+        while seen.len() < ROWS {
             let delivery = stream.next().await.unwrap();
-            let mut edits = delivery.changes.into_values().flatten();
-            if edits
-                .any(|edit| matches!(edit, TypedEdit::Place { at, .. } if at as usize == ROWS - 1))
-            {
-                break;
+            for edit in delivery.changes.into_values().flatten() {
+                if let TypedEdit::Update(row) = edit {
+                    seen.insert(row.id);
+                }
             }
         }
         drop(stream);
-        worker.read(&bench.requests, Read::default()).await.unwrap()
+        worker
+            .read_named(&bench.requests, Read::default())
+            .await
+            .unwrap()
     });
     let queued = queued.await.expect("every request is queued");
     let commands: Vec<_> = prompts(&queued).iter().map(|p| command(&p[1].1)).collect();
@@ -514,7 +514,7 @@ async fn another_persons_press_gives_no_command() {
 /// number of the control.
 #[tokio::test]
 async fn an_agent_cannot_press_a_control_for_its_person() {
-    let mut bench = Bench::start(BAKERY, true, 2 * LIMIT).await;
+    let mut bench = Bench::start(BAKERY, true).await;
     let mut page = bench.open(1).await;
     let now = commonfabric_core_client::now();
     let link = Delegation::issue(
@@ -553,7 +553,7 @@ async fn an_agent_cannot_press_a_control_for_its_person() {
     let reply = agent.socket.next().await.unwrap().unwrap().into_data();
     let failure = Failure::decode(&reply).unwrap();
     assert_eq!(failure.reason, Reason::StaleRender);
-    let requests = bench.owner.read(&bench.requests, Read::default());
+    let requests = bench.owner.read_named(&bench.requests, Read::default());
     assert!(prompts(&requests.await.unwrap()).is_empty());
 
     // The same press from the page of the person starts the run.
@@ -640,13 +640,12 @@ async fn take_a_wish_from(n: u8, connected: bool) {
     if n != 10 {
         everyone_reads(root, n);
     }
-    let queue = install_queue(root);
     home(root);
-    let serving = serve_work(root, queue, CreationPolicy::default()).await;
+    let serving = serve_work(root, CreationPolicy::default()).await;
     let mut owner = connect(root, serving.addr, 1, 1, &[]).await;
     make_home(&mut owner).await;
 
-    let base = address(serving.addr, queue, "requests");
+    let base = request_view(serving.addr, "requests");
     let space = Address::new(
         base.authority().clone(),
         Some(key(n).did().to_string()),
@@ -754,13 +753,10 @@ fn everyone_reads(root: &std::path::Path, n: u8) {
     store.park().unwrap();
 }
 
-/// A server with one installed bakery, its request queue, and the Homes of
-/// the two people who can write.
+/// A bakery that two people can write to, and its owner's Home.
 struct Bench {
     dir: tempfile::TempDir,
     plan: commonfabric_core_ir::plan::ExecutablePlan,
-    queue: [u8; 32],
-    lifetime: Duration,
     serving: Deployment,
     owner: Client,
     requests: Address,
@@ -769,26 +765,24 @@ struct Bench {
 impl Bench {
     /// Everybody can read the space unless it is `private`, so a harness that
     /// reads only public values finds the requests.
-    async fn start(source: &str, private: bool, lifetime: Duration) -> Self {
+    async fn start(source: &str, private: bool) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
         std::fs::create_dir(root.join("public")).unwrap();
         let (plan, lineage) = install_work(root, source);
+        installed::writer(root, 10, 4);
         if !private {
             everyone_reads(root, 10);
         }
-        let queue = install_queue(root);
         home(root);
-        let serving = serve_work_for(root, queue, CreationPolicy::default(), lifetime).await;
+        let serving = serve_work(root, CreationPolicy::default()).await;
         let mut owner = connect(root, serving.addr, 1, 1, &[]).await;
-        let requests = address(serving.addr, queue, "requests");
+        let requests = request_view(serving.addr, "requests");
         make_home(&mut owner).await;
         instantiate(&mut owner, &requests, &lineage, json!({}), 29).await;
         Self {
             dir,
             plan,
-            queue,
-            lifetime,
             serving,
             owner,
             requests,
@@ -802,9 +796,9 @@ impl Bench {
         self.serving.task.await.unwrap().unwrap();
         let root = self.dir.path();
         let policy = CreationPolicy::default();
-        let serving = serve_work_for(root, self.queue, policy, self.lifetime).await;
+        let serving = serve_work(root, policy).await;
         let owner = connect(root, serving.addr, 1, 1, &[]).await;
-        let requests = address(serving.addr, self.queue, "requests");
+        let requests = request_view(serving.addr, "requests");
         Self {
             serving,
             owner,
@@ -868,7 +862,7 @@ impl Bench {
 }
 
 async fn run(case: Case) -> Ran {
-    let mut bench = Bench::start(&case.source, case.private, 2 * LIMIT).await;
+    let mut bench = Bench::start(&case.source, case.private).await;
     if let Some(author) = case.author {
         let mut writer = connect(bench.dir.path(), bench.serving.addr, author, author, &[]).await;
         let draft = json!({"text": case.shown[0]});
@@ -893,12 +887,13 @@ async fn run(case: Case) -> Ran {
             .collect(),
         ..Label::default()
     };
-    let mut worker = connect(bench.dir.path(), bench.serving.addr, 2, 1, readers).await;
-    let queued = worker.read(&bench.requests, Read::default()).await.unwrap();
-    // A press by someone else can put that person's request in the same queue.
-    let parts = asked_by(&queued, 1)["9"].as_str().unwrap();
-    let parts: Vec<(String, Label)> = serde_json::from_str(parts).unwrap();
-    let (text, label) = parts[1].clone();
+    let worker = connect(bench.dir.path(), bench.serving.addr, 2, 1, readers).await;
+    waiting(&worker, &bench.requests).await;
+    let queued = worker
+        .read_named(&bench.requests, Read::default())
+        .await
+        .unwrap();
+    let (text, label) = prompts(&queued)[0][1].clone();
     let command = command(&label);
 
     let steps = [
@@ -974,7 +969,7 @@ async fn run(case: Case) -> Ran {
 fn prompts(queued: &Json) -> Vec<Vec<(String, Label)>> {
     let edits = queued["edits"].as_array().unwrap();
     let rows = edits.iter().filter_map(|edit| edit["fields"].as_object());
-    let prompts = rows.map(|row| &row.values().next().unwrap()["9"]);
+    let prompts = rows.map(|row| &row["promptParts"]);
     let parse = |parts: &Json| serde_json::from_str(parts.as_str().unwrap()).unwrap();
     prompts.map(parse).collect()
 }

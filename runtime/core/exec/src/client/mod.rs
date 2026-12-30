@@ -1992,15 +1992,27 @@ impl BrowserCore {
             &verified, &world, &session, &identity, &bindings, &authority,
         );
         evaluator.origin = EventOrigin::Session;
+        evaluator.from_view = true;
         // A deadline may pass between the last paint and this gesture.
-        if row.as_ref().is_some_and(|row| {
-            self.snapshots[&id]
-                .deadlines
-                .rows
-                .iter()
-                .any(|(key, end)| *key == row.id && (*end < 0 || (*end as u64) < policy.time))
-        }) {
+        let deadlines = &self.snapshots[&id].deadlines.rows;
+        let expired = |id: &Id| {
+            let mut deadlines = deadlines.iter();
+            deadlines.any(|(key, end)| key == id && (*end < 0 || (*end as u64) < policy.time))
+        };
+        if row.as_ref().is_some_and(|row| expired(&row.id)) {
             return Err(Refusal::Refused);
+        }
+        let source_binding = source.as_ref().map_or(binding, |child| &child.binding);
+        let mut dropped = PlanTable::new();
+        for argument in source_binding.arguments.values() {
+            if gesture.event_type.index_key() == b"cf-drop"
+                && let EventArgument::Handle { name } = argument
+                && let Some(crate::Reference::Row(key)) = gesture.handles.get(name)
+                && let Some(value) = self.shown_row(id, made, &gesture.instance, source_plan, key)
+                && !expired(&key.id)
+            {
+                dropped.insert(name.clone(), value);
+            }
         }
         let pressed = self.pressed(&gesture, made);
         if let Some(pressed) = &pressed
@@ -2022,12 +2034,14 @@ impl BrowserCore {
                 &authority,
             )
         });
-        let source_binding = source.as_ref().map_or(binding, |child| &child.binding);
         let fields = prediction::arguments(
             &browser,
             &gesture,
             source_binding,
-            row.as_ref(),
+            prediction::Place {
+                row: row.as_ref(),
+                dropped: &dropped,
+            },
             supplied.as_ref().unwrap_or(&Evaluator {
                 plan: &child_plan,
                 world: child_world.as_ref().unwrap_or(&world),
@@ -2579,6 +2593,47 @@ impl BrowserCore {
         known.then_some((&earlier.mounts, &earlier.trees))
     }
 
+    /// The reference and its label where the page shows a row, in any part of
+    /// it, to the person who made a gesture. Another row gets the same answer
+    /// as one that does not exist. A row that the page shows as a public value
+    /// is public, although another part shows it as a private one.
+    #[cfg_attr(target_arch = "wasm32", inline(never))]
+    fn shown_row(
+        &self,
+        id: u32,
+        made: u32,
+        painted: &InstanceRef,
+        plan: PlanHash,
+        row: &crate::RowKey,
+    ) -> Option<Datum> {
+        let (mounts, trees) = self.page(id, made)?;
+        let (shown, _, _) = trees.shown(id, mounts.root(id), painted)?;
+        let mut nodes = Vec::new();
+        for root in shown
+            .page
+            .into_iter()
+            .chain(shown.parts.iter().map(|part| part.root))
+        {
+            root.collect_nodes(&mut nodes);
+        }
+        let mut found = None;
+        for (_, node) in nodes {
+            if node.plan != plan {
+                continue;
+            }
+            for value in node.values() {
+                if matches!(&*value.value, Value::Reference(crate::Reference::Row(key)) if key == row)
+                {
+                    if self.labels.is_public(&value.label) {
+                        return Some(value.clone());
+                    }
+                    found.get_or_insert(value);
+                }
+            }
+        }
+        found.cloned()
+    }
+
     /// Whether a new baseline, painted or not, kept the view and the row that
     /// the page's own plan showed at `instance` to the person who made a gesture.
     #[cfg_attr(target_arch = "wasm32", inline(never))]
@@ -2925,6 +2980,7 @@ impl BrowserCore {
         evaluator.session_inputs = Some(&event.session_values);
         evaluator.committed_session = true;
         evaluator.origin = EventOrigin::Session;
+        evaluator.from_view = true;
         let mut args = event.args.clone();
         if event.handler.is_none() {
             for &input in verified.handlers[&handler].state.values() {

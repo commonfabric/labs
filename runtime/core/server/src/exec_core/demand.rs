@@ -152,14 +152,13 @@ fn member_places(plan: &ExecutablePlan) -> impl Iterator<Item = bool> {
     })
 }
 
-/// Returns whether a page that mounts `plans` needs the server to compose its
-/// children, because one of them receives a stored collection. The browser
-/// composes a child from values in its parent's rows, and a collection is not
-/// one of them.
+/// The server composes a part that receives a collection or a writable
+/// stored field. A projected value alone cannot supply the row that the
+/// handler writes. A session field stays in the browser.
 ///
 /// A projection has no values for the fields that a child keeps for itself, so
 /// a page with such a child stays with the browser.
-pub(crate) fn passes_collection<'a>(
+pub(crate) fn passes_storage<'a>(
     assets: &PlanAssets,
     plans: impl IntoIterator<Item = &'a ExecutablePlan>,
 ) -> bool {
@@ -175,7 +174,30 @@ pub(crate) fn passes_collection<'a>(
                     .bindings
                     .values()
                     .chain(bindings.values())
-                    .any(|binding| matches!(binding, Binding::Collection { .. }));
+                    .any(|binding| match binding {
+                        Binding::Collection { .. } => true,
+                        Binding::Input { input } => {
+                            let ty = plan.inputs[input].ty;
+                            let TypeDef::Reference {
+                                kind: RefKind::Writable { row_type, field },
+                            } = plan.types[ty.0 as usize]
+                            else {
+                                return false;
+                            };
+                            plan.relations.iter().any(|(&relation, def)| {
+                                let column = FieldUse { relation, field };
+                                def.row_type == row_type
+                                    && plan
+                                        .interface
+                                        .field_scopes
+                                        .get(&column)
+                                        .copied()
+                                        .unwrap_or(def.scope)
+                                        != Scope::PerSession
+                            })
+                        }
+                        _ => false,
+                    });
                 if let SubPlanTarget::Plan { hash } = site.target
                     && let Some(child) = assets.entries.get(&hash)
                     && lookups::keeps_field(&child.installed.verified(), |id| {
@@ -822,7 +844,7 @@ impl Demand {
                 needs_mounted_window(assets, plan, &child)
                     || !child.interface.opened_handlers.is_empty()
             })
-            || passes_collection(
+            || passes_storage(
                 assets,
                 std::iter::once(plan).chain(
                     drawn

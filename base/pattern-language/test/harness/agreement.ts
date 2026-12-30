@@ -275,10 +275,10 @@ const rejections = new Map([
     column: 15,
   }],
   ["mixed-board", {
-    rule: "Type error",
-    message: "the event sends no detail",
-    line: 260,
-    column: 23,
+    rule: "Unresolved type",
+    message: "object is outside LANG-100, write a record type or JSX.Element",
+    line: 399,
+    column: 32,
   }],
   ["syntax-48", {
     rule: "LANG-35",

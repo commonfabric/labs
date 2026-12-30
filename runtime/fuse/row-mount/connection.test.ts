@@ -234,6 +234,32 @@ describe("connection", () => {
   });
 
   for (
+    const end of [closing("unknown"), refused("unknown")]
+  ) {
+    it(`waits for the time that the server states after a \`${end.kind}\` with an unknown reason, and stops without one (T-CONN-18)`, async () => {
+      const first = end.kind === "refused" ? ["lost" as const] : [];
+      const lost = first.map(() => ["EAGAIN", "EAGAIN"]);
+      const told = (code: string) => Array(3).fill([code, "unknown"]);
+      expect(await failures([...first, { ...end, retryAfterMs: 60_000 }], 3))
+        .toEqual({
+          errors: [...lost, ...told("EAGAIN")].slice(0, 3),
+          opened: 1 + first.length,
+        });
+      expect(await failures([...first, end], 3)).toEqual({
+        errors: [...lost, ...told("EIO")].slice(0, 3),
+        opened: 1 + first.length,
+      });
+      // The time has passed at the next operation.
+      const { opened } = await failures([
+        ...first,
+        { ...end, retryAfterMs: 0 },
+        closing("authority"),
+      ], 3);
+      expect(opened).toBe(2 + first.length);
+    });
+  }
+
+  for (
     const [reason, code] of [
       ["authentication", "EACCES"],
       ["features", "EIO"],
