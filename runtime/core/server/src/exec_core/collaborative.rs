@@ -33,6 +33,23 @@ pub(crate) fn field(plan: &ExecutablePlan, address: &Address) -> Field {
     }
 }
 
+/// Whether the store of this space keeps the edits of a text. It keeps none for a
+/// text of a tab or of a field with an owner of its own, nor for a text that
+/// another instance supplies.
+pub(crate) fn has_history(
+    plan: &ExecutablePlan,
+    world: &commonfabric_core_exec::World,
+    source: &Address,
+) -> bool {
+    let column = FieldUse {
+        relation: source.0.relation,
+        field: source.1,
+    };
+    plan.relations[&column.relation].scope != Scope::PerSession
+        && !plan.interface.field_scopes.contains_key(&column)
+        && !world.borrowed_text.contains_key(source)
+}
+
 /// A single writer shares the accepted prefix between its principal-specific
 /// projections. The sequencer owns the durable edits and their attribution.
 #[derive(Clone, Default)]

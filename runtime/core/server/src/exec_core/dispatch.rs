@@ -103,6 +103,8 @@ pub(super) struct Edits {
     /// Whether a change is a request to a service.
     requests: bool,
     text: Vec<Staged>,
+    /// The texts that the first edits found, by the field that holds them.
+    before: BTreeMap<(commonfabric_core_exec::RowKey, FieldId), commonfabric_core_exec::Datum>,
 }
 
 /// Labels of an event's writes that the space does not store yet and may add.
@@ -181,7 +183,13 @@ impl Edits {
                     }
                     self.edited.insert(row.clone());
                 }
-                Change::Set(..) if matches!(entry.text, Some(TextWrite::Edit(_))) => {}
+                Change::Set(row, field, _) if matches!(entry.text, Some(TextWrite::Edit(_))) => {
+                    let fields = world.rows.get(row).map(|row| &row.fields);
+                    if let Some(text) = fields.and_then(|fields| fields.get(field)) {
+                        let address = (row.clone(), *field);
+                        self.before.entry(address).or_insert_with(|| text.clone());
+                    }
+                }
                 Change::Remove(row) | Change::Set(row, ..) => {
                     self.edited.insert(row.clone());
                 }
@@ -238,7 +246,7 @@ impl Edits {
     }
 
     fn persist_rows(
-        self,
+        mut self,
         context: &RowContext,
         plan: &ExecutablePlan,
         projection: &world::Projection,
@@ -257,6 +265,14 @@ impl Edits {
         let partition = partition(actor.principal);
         let dictionary = &projection.dictionary;
         let world = &projection.world;
+        let state = &host.installations[&instance];
+        let directory = state.selection.directory.as_ref();
+        for entry in self.text.iter_mut().filter_map(|entry| entry.text.as_mut()) {
+            entry.retain_positions(|source| {
+                collaborative::has_history(plan, world, source)
+                    && !state.external(source.0.relation, source.1)
+            });
+        }
         // A row that refers to a new class is never committed, so any number
         // stands for it until the loop has found the others.
         let new = RefCell::new(Vec::<FactoredLabel>::new());
@@ -295,6 +311,20 @@ impl Edits {
                     field: *field,
                 }) == Some(&Scope::PerSession)
             });
+        // The first edit of a text also stores its row, and so does the first
+        // position in it. Until then a reader gets the declared defaults of a
+        // row that does not exist.
+        let sources = self.text.iter().flat_map(|entry| match &entry.text {
+            Some(TextWrite::Position { source, .. }) => vec![source],
+            Some(TextWrite::Created(created)) => created.iter().map(|(_, s, _)| s).collect(),
+            _ => vec![],
+        });
+        for (row, _) in self.before.keys().chain(sources) {
+            let stored = overlay.get(key(plan, row.relation), row.id.as_bytes())?;
+            if stored.is_none() {
+                self.edited.insert(row.clone());
+            }
+        }
         for row_key in self.edited {
             let r = row_key.relation;
             let k = key(plan, r);
@@ -304,8 +334,7 @@ impl Edits {
             }
             let id = *row_key.id.as_bytes();
             let before = overlay.get(k, &id)?;
-            let state = &host.installations[&instance];
-            let owner = if let Some(directory) = &state.selection.directory {
+            let owner = if let Some(directory) = directory {
                 // The directory takes the events that write to such a list.
                 if directory.borrowed.contains_key(&r) {
                     return Err("Borrowed collection is read-only".into());
@@ -442,6 +471,7 @@ impl Edits {
                     initial
                         .get(&row_key)
                         .and_then(|row| row.fields.get(field))
+                        .or_else(|| self.before.get(&(row_key.clone(), *field)))
                         .ok_or("Missing initial text")?
                 } else {
                     value

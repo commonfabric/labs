@@ -1810,14 +1810,183 @@ fn plan_assets_install_allows_active_followed_plan_and_refuses_replacement() {
     );
 }
 
+/// A new space with two members, and what the presses of one batch did to it.
+struct Pressed {
+    answers: HostResult<Vec<Disposition>>,
+    store: Store,
+    plan: ExecutablePlan,
+    lock: commonfabric_core_compiler::PlanLock,
+    _dir: tempfile::TempDir,
+}
+
+impl Pressed {
+    /// `Board` is the root of `source`. Each press names a member and a handler.
+    /// `edit` changes the store before the presses. It gets the first member.
+    fn new(
+        source: &str,
+        presses: [(usize, &str); 3],
+        edit: impl FnOnce(&mut Store, &ExecutablePlan, PrincipalId) -> HostResult<()>,
+    ) -> HostResult<Self> {
+        Self::from_sessions(source, presses, [const { None }; 3], edit)
+    }
+
+    /// The session of a press can have limits of its own.
+    fn from_sessions(
+        source: &str,
+        presses: [(usize, &str); 3],
+        mut limits: [Option<crate::lifecycle::chain::Verified>; 3],
+        edit: impl FnOnce(&mut Store, &ExecutablePlan, PrincipalId) -> HostResult<()>,
+    ) -> HostResult<Self> {
+        use crate::{
+            protocol::ClientMessage,
+            queue::{Running, SpaceConfig},
+        };
+        use commonfabric_core_store::members::Subject;
+        let compiled = compile(source);
+        let dir = tempfile::tempdir()?;
+        let plan = decode_executable(&compiled.plan_bytes)?;
+        let hash = write(dir.path(), &plan);
+        let mut paths = vec![
+            dir.path()
+                .join(format!("{}.plan", crate::auth::hex(&hash.0))),
+        ];
+        for link in &compiled.links {
+            let path = dir
+                .path()
+                .join(format!("{}.plan", crate::auth::hex(&link.plan_hash)));
+            std::fs::write(&path, &link.plan_bytes)?;
+            paths.push(path);
+        }
+        let lock = compiled.updated_lock;
+        let mut seed = Bootstrap::default();
+        for (name, &board) in &lock.relations.active {
+            if !name.starts_with("entry#Board/") {
+                continue;
+            }
+            for (name, &field) in &lock.fields[&board].active {
+                for kind in ["input", "state"] {
+                    let input = lock.exports.active[&format!("{kind}:entry#Board.{name}")];
+                    seed.inputs.push([input, board, field]);
+                }
+            }
+        }
+        let members = [1, 2].map(|n| PrincipalId(SigningKey::from_seed(&[n; 32]).did().digest()));
+        let assets = Arc::new(PlanAssets::load(&paths)?);
+        let mut core = ExecSpaceCore::new(assets, members.to_vec(), seed);
+        core.bind_deployment(&SigningKey::from_seed(&[99; 32]));
+        // No table for a text holds what this makes of the text "unfit".
+        core.guard_for_test = Some(|overlay| {
+            for (_, row) in &mut overlay.upserts {
+                for value in row.fields.values_mut() {
+                    if *value == Stored::Text(b"unfit".to_vec()) {
+                        *value = Stored::Bool(true);
+                    }
+                }
+            }
+        });
+        let config = SpaceConfig {
+            id: vec![1; 32],
+            database: dir.path().join("db"),
+            limits: Default::default(),
+        };
+        let mut store = Store::open(&config.database)?;
+        store.set_member(Subject::Principal(members[0]), Some(Role::Owner))?;
+        store.set_member(Subject::Principal(members[1]), Some(Role::Writer))?;
+        let queue = config.queue(true)?;
+        let running = Running::from_store(store, &config, &mut core, &queue, None)?;
+        let (mut store, _paused) = running.pause();
+        edit(&mut store, &plan, members[0])?;
+        let instance = store.configured_instance(plan.header.lineage)?;
+        let mut sessions = vec![];
+        for (n, (member, handler)) in presses.into_iter().enumerate() {
+            let (session, output) = queue.connect(members[member], members[member]).unwrap();
+            if let Some(verified) = limits[n].take() {
+                core.authorities().insert(session.acting.id, verified);
+            }
+            let event = EventMessage {
+                space: config.id.clone(),
+                instance: instance.as_bytes().to_vec(),
+                handler: lock.handlers.active[&format!("entry#{handler}")],
+                owning_row: None,
+                plan: Some(hash.0),
+                arguments: vec![0; 4],
+                client_event_id: vec![n as u8; 32],
+                created_at_ms: crate::lifecycle::now() as f64,
+                evidence: None,
+                dependencies: vec![],
+                session_values: vec![],
+                statement: vec![],
+            };
+            queue.request(session.clone(), ClientMessage::Event(event), 1)?;
+            sessions.push((session, output));
+        }
+        let batch = queue.take_step().unwrap().batch().unwrap();
+        assert_eq!(batch.events.len(), presses.len());
+        let mut labels = LabelStore::open(&store)?;
+        let mut sequencer = Sequencer::open(&mut store, Default::default())?;
+        let delivery = core.batch(
+            SpaceResources {
+                sequencer: &mut sequencer,
+                labels: &mut labels,
+                worlds: &mut Default::default(),
+                admission_work: Default::default(),
+            },
+            &batch.events,
+        );
+        drop(sequencer);
+        let generation = store.read(|s| s.image_positions())?.generation;
+        let disposition = |outcome| match outcome {
+            Outcome::Receipt(receipt) => {
+                assert_eq!(receipt.generation, generation);
+                receipt.disposition
+            }
+            other => panic!("Expected a receipt, got {other:?}"),
+        };
+        Ok(Self {
+            answers: delivery.map(|d| d.outcomes.into_iter().map(disposition).collect()),
+            store,
+            plan,
+            lock,
+            _dir: dir,
+        })
+    }
+
+    /// The first press is refused, and the others are committed.
+    fn refuses_only_the_first(&self) {
+        let answers = self.answers.as_ref().unwrap();
+        assert!(
+            matches!(&answers[0], Disposition::Refused { reason }
+                if reason.class() == ReasonClass::Policy),
+            "{answers:?}"
+        );
+        for disposition in &answers[1..] {
+            assert!(
+                matches!(disposition, Disposition::Committed { .. }),
+                "{answers:?}"
+            );
+        }
+    }
+
+    /// The stored values of the field, whose name only one relation has.
+    fn read(&self, name: &str) -> HostResult<Vec<Stored>> {
+        let mut fields = self.lock.fields.iter();
+        let (relation, field) = fields
+            .find_map(|(r, f)| Some((RelationId(*r), *f.active.get(name)?)))
+            .unwrap();
+        let rows = self
+            .store
+            .read(|s| s.scan_relation(key(&self.plan, relation)))?;
+        let mut rows = rows.into_iter();
+        Ok(rows
+            .by_ref()
+            .filter_map(|row| row.fields.get(&field).cloned())
+            .collect())
+    }
+}
+
 #[test]
 fn a_change_without_a_writer_declines_its_event_and_keeps_the_rest_of_the_batch() -> HostResult<()>
 {
-    use crate::{
-        protocol::ClientMessage,
-        queue::{Running, SpaceConfig},
-    };
-    use commonfabric_core_store::members::Subject;
     // Only the directory writer creates instances. The per-session column
     // lets the machine stage one here, after its other checks.
     let source = r#"
@@ -1841,121 +2010,274 @@ export const Board=pattern((s:PatternState<State>)=>({[UI]:<div><span>{s.title}<
  {s.marks.map(m=><p>{m.name}{m.open?"open":"shut"}</p>)}
 </div>}));
 "#;
-    let compiled = compile(source);
-    let dir = tempfile::tempdir()?;
-    let plan = decode_executable(&compiled.plan_bytes)?;
-    let hash = write(dir.path(), &plan);
-    let mut paths = vec![
-        dir.path()
-            .join(format!("{}.plan", crate::auth::hex(&hash.0))),
-    ];
-    for link in &compiled.links {
-        let path = dir
-            .path()
-            .join(format!("{}.plan", crate::auth::hex(&link.plan_hash)));
-        std::fs::write(&path, &link.plan_bytes)?;
-        paths.push(path);
-    }
-    let lock = &compiled.updated_lock;
-    let mut seed = Bootstrap::default();
-    let board = lock.relations.active["entry#Board/PerSpace"];
-    for (name, &field) in &lock.fields[&board].active {
-        for kind in ["input", "state"] {
-            let input = lock.exports.active[&format!("{kind}:entry#Board.{name}")];
-            seed.inputs.push([input, board, field]);
-        }
-    }
-    let members = [1, 2].map(|n| PrincipalId(SigningKey::from_seed(&[n; 32]).did().digest()));
-    let mut core = ExecSpaceCore::new(Arc::new(PlanAssets::load(&paths)?), members.to_vec(), seed);
-    core.bind_deployment(&SigningKey::from_seed(&[99; 32]));
-    let config = SpaceConfig {
-        id: vec![1; 32],
-        database: dir.path().join("db"),
-        limits: Default::default(),
-    };
-    let mut store = Store::open(&config.database)?;
-    store.set_member(Subject::Principal(members[0]), Some(Role::Owner))?;
-    store.set_member(Subject::Principal(members[1]), Some(Role::Writer))?;
-    let queue = config.queue(true)?;
-    let running = Running::from_store(store, &config, &mut core, &queue, None)?;
-    let (mut store, _paused) = running.pause();
-    let instance = store.configured_instance(plan.header.lineage)?;
-    let mut sessions = vec![];
-    for (n, (member, handler)) in [
-        (members[0], "make"),
-        (members[1], "mark"),
-        (members[0], "mark"),
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        let (session, output) = queue.connect(member, member).unwrap();
-        let event = EventMessage {
-            space: config.id.clone(),
-            instance: instance.as_bytes().to_vec(),
-            handler: lock.handlers.active[&format!("entry#{handler}")],
-            owning_row: None,
-            plan: Some(hash.0),
-            arguments: vec![0; 4],
-            client_event_id: vec![n as u8; 32],
-            created_at_ms: crate::lifecycle::now() as f64,
-            evidence: None,
-            dependencies: vec![],
-            session_values: vec![],
-            statement: vec![],
-        };
-        queue.request(session.clone(), ClientMessage::Event(event), 1)?;
-        sessions.push((session, output));
-    }
-    let batch = queue.take_step().unwrap().batch().unwrap();
-    assert_eq!(batch.events.len(), 3);
-    let mut labels = LabelStore::open(&store)?;
-    let mut sequencer = Sequencer::open(&mut store, Default::default())?;
-    let delivery = core.batch(
-        SpaceResources {
-            sequencer: &mut sequencer,
-            labels: &mut labels,
-            worlds: &mut Default::default(),
-            admission_work: Default::default(),
-        },
-        &batch.events,
+    let pressed = Pressed::new(
+        source,
+        [(0, "make"), (1, "mark"), (0, "mark")],
+        |_, _, _| Ok(()),
     )?;
-    let settled = delivery
-        .outcomes
-        .into_iter()
-        .map(|outcome| match outcome {
-            Outcome::Receipt(receipt) => receipt.disposition,
-            other => panic!("Expected a receipt, got {other:?}"),
-        })
-        .collect::<Vec<_>>();
-    assert!(
-        matches!(&settled[0], Disposition::Refused { reason }
-            if reason.class() == ReasonClass::Policy),
-        "{settled:?}"
-    );
-    for disposition in &settled[1..] {
-        assert!(
-            matches!(disposition, Disposition::Committed { .. }),
-            "{settled:?}"
-        );
-    }
-    drop(sequencer);
-    let read = |name: &str| {
-        let (relation, field) = lock
-            .fields
-            .iter()
-            .find_map(|(r, f)| Some((RelationId(*r), *f.active.get(name)?)))
+    pressed.refuses_only_the_first();
+    assert!(pressed.read("piece")?.is_empty());
+    // The refused handler wrote a title that no later event may read.
+    assert_eq!(pressed.read("text")?, vec![Stored::Text(b"!".to_vec()); 2]);
+    Ok(())
+}
+
+const OWN: &str = r#"
+import {handler,pattern,UI,type Default,type PatternState,type PerUser} from "@commonfabric/pattern-language";
+type State={mine:PerUser<Default<string,"">>;log:Default<{text:string}[],[]>};
+const mark=handler<void,State>((_,s)=>{s.log.push({text:s.mine+"!"});});
+export const Board=pattern((s:PatternState<State>)=>({[UI]:<div><span>{s.mine}</span>
+ <button onClick={mark(s)}>Mark</button>{s.log.map(l=><p>{l.text}</p>)}</div>}));
+"#;
+
+/// Stores two rows for the state of one member, which has one.
+fn store_state_twice(
+    store: &mut Store,
+    plan: &ExecutablePlan,
+    member: PrincipalId,
+) -> HostResult<()> {
+    let own = plan
+        .relations
+        .iter()
+        .find(|(_, r)| r.scope == Scope::PerUser);
+    let (&relation, definition) = own.unwrap();
+    let relation = key(plan, relation);
+    let indexes = store.indexes(relation)?;
+    let rows = [7, 8].map(|id| {
+        let mut row = empty([id; 32], member.0, partition(member), &indexes);
+        row.version = 1;
+        let texts = definition.fields.keys();
+        row.fields = texts.map(|field| (field.0, Stored::Text(vec![]))).collect();
+        row
+    });
+    store.write(|w| rows.iter().try_for_each(|row| w.upsert(relation, row)))?;
+    Ok(())
+}
+
+/// A session of the second member that also reads for the first one, but nothing
+/// that is private.
+fn session_with_limits() -> crate::lifecycle::chain::Verified {
+    use commonfabric_core_abi::session::{ClientKind, Open};
+    use commonfabric_core_identity::{Covered, ReadDelegation, ReadsFor, Role, Scope};
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let _entered = runtime.enter();
+    let host =
+        crate::lifecycle::Deployment::new(SigningKey::from_seed(&[99; 32]), Default::default())
             .unwrap();
-        let rows = store.read(|s| s.scan_relation(key(&plan, relation)))?;
-        HostResult::Ok(
-            rows.into_iter()
-                .filter_map(|row| row.fields.get(&field).cloned())
-                .collect::<Vec<_>>(),
+    let server = SigningKey::from_seed(&[99; 32]);
+    let signer = SigningKey::from_seed(&[2; 32]);
+    let start = crate::lifecycle::now() / 1000 * 1000;
+    let grant = ReadDelegation::issue(
+        &SigningKey::from_seed(&[1; 32]),
+        signer.did().clone(),
+        Some(server.did().clone()),
+        ReadsFor,
+        Scope {
+            role: Role::Reader,
+            further: false,
+            verbs: Covered::Only(vec![]),
+            reads: Some(vec![]),
+            ..Scope::ALL
+        },
+        start,
+        Some(start + 60_000),
+    )
+    .unwrap();
+    let nonce = [3; 16];
+    let challenge = crate::lifecycle::open_bytes(&nonce, server.did().as_str(), "localhost");
+    let mut open = Open {
+        kind: ClientKind::Row,
+        understands: vec!["base".into()],
+        requires: vec![],
+        client_nonce: [4; 16],
+        keys: vec![],
+        signing_key: signer.public_key().to_vec(),
+        signature: signer.try_sign1(&challenge).unwrap(),
+        chain: vec![],
+        scope: None,
+        client: None,
+    };
+    open.present(grant.issuer_key.as_slice());
+    let grant = grant.encode_detached().unwrap();
+    let (lease, _) = host
+        .open(
+            &nonce,
+            "localhost",
+            open,
+            Some(&grant),
+            &mut Default::default(),
+        )
+        .unwrap();
+    lease.verified().unwrap()
+}
+
+/// A press from a session that may not read the rows of the page does not end the
+/// presses of others, nor those of the same person's other session.
+#[test]
+fn an_event_outside_the_limits_of_its_session_is_refused_alone() -> HostResult<()> {
+    let owner = SigningKey::from_seed(&[1; 32]).did().to_string();
+    let source = OWN
+        .replace("import {", "import {type Confidential,")
+        .replace(
+            "type State={",
+            &format!(
+                r#"type State={{secret:Confidential<Default<string,"">,readonly[{{type:"https://commonfabric.org/cfc/atom/User";subject:"{owner}"}}]>;"#
+            ),
+        )
+        .replace(
+            "export const Board",
+            r#"const hide=handler<void,State>((_,s)=>{s.secret="secret";});
+export const Board"#,
+        )
+        .replace("<button", "<button onClick={hide(s)}>Hide</button><button");
+    let presses = [(0, "hide"), (1, "mark"), (1, "mark")];
+    let limits = || [None, Some(session_with_limits()), None];
+    let pressed = Pressed::from_sessions(&source, presses, limits(), |_, _, _| Ok(()))?;
+    let answers = pressed.answers.as_ref().unwrap();
+    let refused = matches!(&answers[1], Disposition::Refused { reason }
+        if reason.class() == ReasonClass::Policy);
+    let committed = |n: usize| matches!(answers[n], Disposition::Committed { .. });
+    assert!(refused && committed(0) && committed(2), "{answers:?}");
+    assert_eq!(pressed.read("text")?, vec![Stored::Text(b"!".to_vec())]);
+
+    // The same session may press on a page without private rows.
+    let presses = [(0, "mark"), (1, "mark"), (1, "mark")];
+    let pressed = Pressed::from_sessions(OWN, presses, limits(), |_, _, _| Ok(()))?;
+    assert_eq!(pressed.read("text")?.len(), 3, "{:?}", pressed.answers);
+    Ok(())
+}
+
+/// A store that cannot be read is not carried on with, also if only the row of one
+/// person is damaged. The second press reads each person's own field of the row
+/// that the first one adds.
+#[test]
+fn a_damaged_store_answers_no_event_of_the_batch() -> HostResult<()> {
+    let source = OWN.replace(
+        "{text:string}",
+        "{text:string;seen:PerUser<Default<boolean,false>>}",
+    );
+    let presses = [(1, "mark"), (0, "mark"), (1, "mark")];
+    let pressed = Pressed::new(&source, presses, |_, _, _| Ok(()))?;
+    assert_eq!(pressed.answers.as_ref().unwrap().len(), 3);
+    assert_eq!(pressed.read("text")?.len(), 3);
+
+    type Damage = fn(&mut Store, &ExecutablePlan, PrincipalId) -> HostResult<()>;
+    let no_table: Damage = |store, _, _| {
+        rusqlite::Connection::open(store.path())?.execute("DROP TABLE owner_state", [])?;
+        Ok(())
+    };
+    for damage in [no_table, store_state_twice] {
+        let pressed = Pressed::new(&source, presses, damage)?;
+        let error = pressed.answers.as_ref().unwrap_err();
+        assert!(error.is::<binding::Error>(), "{error:?}");
+        assert!(pressed.read("text")?.is_empty());
+    }
+    Ok(())
+}
+
+/// A press needs a label that the space does not have yet, so it runs twice. The store
+/// refuses what the first one wrote. The same label serves the later presses.
+#[test]
+fn a_press_that_is_refused_after_its_second_run_leaves_no_label_behind() -> HostResult<()> {
+    let user = |n| {
+        let person = SigningKey::from_seed(&[n; 32]).did().to_string();
+        format!(r#"{{type:"https://commonfabric.org/cfc/atom/User";subject:"{person}"}}"#)
+    };
+    let people = |last| {
+        format!(
+            "readonly[AnyOf<readonly[{},{},{}]>]",
+            user(1),
+            user(2),
+            user(last)
         )
     };
-    assert!(read("piece")?.is_empty());
-    // The refused handler wrote a title that no later event may read.
-    assert_eq!(read("text")?, vec![Stored::Text(b"!".to_vec()); 2]);
+    let source = r#"
+import {handler,pattern,UI,type AnyOf,type Confidential,type CurrentPrincipal,type Default,type PatternState,type PerUser} from "@commonfabric/pattern-language";
+type Own=readonly[{type:"https://commonfabric.org/cfc/atom/User";subject:CurrentPrincipal}];
+type State={mine:PerUser<Confidential<Default<string,"">,Own>>;
+ one:Confidential<Default<{name:string}[],[]>,ONE>;
+ other:Confidential<Default<{name:string}[],[]>,OTHER>};
+const spoil=handler<void,State>((_,s)=>{ if (s.one.length<1 && s.other.length<1) s.mine="unfit"; });
+const mark=handler<void,State>((_,s)=>{ if (s.one.length<1 && s.other.length<1) s.mine="mark"; });
+export const Board=pattern((s:PatternState<State>)=>({[UI]:<div><span>{s.mine}</span>
+ <button onClick={spoil(s)}>Spoil</button><button onClick={mark(s)}>Mark</button>
+ {s.one.map(l=><p>{l.name}</p>)}{s.other.map(l=><p>{l.name}</p>)}</div>}));
+"#;
+    let source = source
+        .replace("ONE", &people(3))
+        .replace("OTHER", &people(4));
+    let presses = [(1, "spoil"), (0, "mark"), (1, "mark")];
+    let pressed = Pressed::new(&source, presses, |_, _, _| Ok(()))?;
+    let answers = pressed.answers.as_ref().unwrap();
+    let tables = ReasonClass::Unsupported(Unsupported::Tables);
+    assert!(
+        matches!(&answers[0], Disposition::Refused { reason } if reason.class() == tables),
+        "{answers:?}"
+    );
+    let stored = |d: &Disposition| matches!(d, Disposition::Committed { .. });
+    assert!(answers[1..].iter().all(stored), "{answers:?}");
+    let mark = vec![Stored::Text(b"mark".to_vec()); 2];
+    assert_eq!(pressed.read("mine")?, mark);
+    // The space has the label once.
+    let labels = LabelStore::open(&pressed.store)?;
+    let classes = (0..labels.next_class(0)?).filter_map(|id| labels.class_shape(id));
+    let both = classes.filter(|label| label.confidentiality().len() == 2);
+    assert_eq!(both.count(), 1);
+    Ok(())
+}
+
+/// Two people edit their own text for the first time in one batch.
+#[test]
+fn one_batch_stores_the_first_edits_of_two_people() -> HostResult<()> {
+    let source = OWN
+        .replace("type PerUser}", "type PerUser,type Text}")
+        .replace("Default<string", "Default<Text")
+        .replace(
+            r#"s.log.push({text:s.mine+"!"});"#,
+            r#"s.mine.applyChanges([{from:0,to:0,insert:"!"}]);"#,
+        );
+    for presses in [[0, 1, 0], [1, 0, 0], [0, 0, 1]] {
+        let presses = presses.map(|member| (member, "mark"));
+        let pressed = Pressed::new(&source, presses, |_, _, _| Ok(()))?;
+        let mut texts: Vec<_> = pressed.read("mine")?;
+        texts.sort_by_key(|text| format!("{text:?}").len());
+        let expected = ["!", "!!"].map(|text| Stored::Text(text.into()));
+        assert_eq!(texts, expected, "{:?}", pressed.answers);
+    }
+    Ok(())
+}
+
+/// A position moves with the later edits of its text, which the store keeps. If the
+/// store cannot read them, no event of the batch gets an answer, and the position is
+/// not stored without them.
+#[test]
+fn a_position_in_a_text_with_a_damaged_history_is_not_stored() -> HostResult<()> {
+    let source = OWN
+        .replace("type PerUser}", "type PerUser,type Text,type TextRange}")
+        .replace(r#"Default<string,"">"#, r#"Default<Text,"abc">"#)
+        .replace("{text:string}", "{at:TextRange}")
+        .replace(r#"{text:s.mine+"!"}"#, "{at:s.mine.range(1,2)}")
+        .replace("{l.text}", "{`${l.at.from}`}");
+    let presses = [(0, "mark"), (1, "mark"), (0, "mark")];
+    let positions = |store: &Store| -> HostResult<i64> {
+        let db = rusqlite::Connection::open(store.path())?;
+        Ok(db.query_row("SELECT count(*) FROM text_anchors", [], |r| r.get(0))?)
+    };
+    let pressed = Pressed::new(&source, presses, |_, _, _| Ok(()))?;
+    let answers = pressed.answers.as_ref().unwrap();
+    let stored = |d: &Disposition| matches!(d, Disposition::Committed { .. });
+    assert!(answers.iter().all(stored), "{answers:?}");
+    // Each range has two ends.
+    assert_eq!(positions(&pressed.store)?, 6);
+
+    let pressed = Pressed::new(&source, presses, |store, _, _| {
+        rusqlite::Connection::open(store.path())?.execute("DROP TABLE text_heads", [])?;
+        Ok(())
+    })?;
+    let error = pressed.answers.as_ref().unwrap_err();
+    assert!(error.is::<binding::Error>(), "{error:?}");
+    assert_eq!(positions(&pressed.store)?, 0);
+    assert!(pressed.read("at")?.is_empty());
     Ok(())
 }
 

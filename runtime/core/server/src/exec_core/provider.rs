@@ -832,7 +832,7 @@ impl BrowserBindings {
             };
             for (field, value) in &row.fields {
                 let mut held = Vec::new();
-                checked(commonfabric_core_exec::instances::visit_handles(
+                diagnostics::from_store(commonfabric_core_exec::instances::visit_handles(
                     plan,
                     relation.fields[field].ty.ty,
                     value,
@@ -1322,11 +1322,11 @@ impl BrowserBindings {
             let Value::Reference(Reference::Handle(id)) = *datum.value else {
                 return Err("Mismatched instance binding".into());
             };
-            let mark = checked(
-                parent
-                    .world
-                    .stored_label(key, *field, &mut parent.dictionary),
-            )?
+            let mark = diagnostics::from_store(parent.world.stored_label(
+                key,
+                *field,
+                &mut parent.dictionary,
+            ))?
             .ok_or("Unlabeled input")?;
             // Nothing on the page may tell where a reference leads that its reader
             // may not read. The page is as if the reference were empty.
@@ -1600,7 +1600,7 @@ pub(crate) fn readable_field(
     clearance: &Clearance,
     labels: &mut LabelDictionary,
 ) -> HostResult<bool> {
-    let label = checked(world.stored_label(key, field, labels))?;
+    let label = diagnostics::from_store(world.stored_label(key, field, labels))?;
     Ok(match label {
         Some(label) => labels.can_access_id(clearance, &label)?,
         None => false,
@@ -2045,7 +2045,7 @@ pub(super) fn resolve_external_handles(
         };
         for (field, value) in &row.fields {
             let mut held = Vec::new();
-            checked(commonfabric_core_exec::instances::visit_handles(
+            diagnostics::from_store(commonfabric_core_exec::instances::visit_handles(
                 plan,
                 relation.fields[field].ty.ty,
                 value,

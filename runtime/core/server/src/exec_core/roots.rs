@@ -1955,7 +1955,8 @@ pub(crate) fn check_local_shapes<'a>(
     let admits = local_admission(auth, direct, reader, labels.position(), time);
     for shape in shapes {
         if !admits(shape.ok_or("Missing label class")?)? {
-            return Err("Read outside delegation scope".into());
+            let refused = commonfabric_core_exec::Refusal::Refused;
+            return Err(super::diagnostics::Failure::new("delegation_scope", refused).into());
         }
     }
     Ok(())

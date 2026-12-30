@@ -69,6 +69,32 @@ impl fmt::Display for Failure {
 
 impl Error for Failure {}
 
+/// The stored rows of the event's own instance do not fit their plan. Unlike a
+/// [`Failure`], this ends the batch. In an instance that a handler calls, every such
+/// error is the answer to the event.
+#[derive(Debug)]
+pub(super) struct Damaged(Failure);
+
+impl fmt::Display for Damaged {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.0.fmt(f)
+    }
+}
+
+impl Error for Damaged {}
+
+/// The result of turning stored rows into values. A field that names a row which was
+/// removed since gives [`Refusal::Refused`], which is not damage.
+pub(super) fn from_store<T>(result: Result<T, Refusal>) -> crate::HostResult<T> {
+    result.map_err(|error| {
+        let failure = Failure::new("stored_rows", error);
+        match error {
+            Refusal::Refused => failure.into(),
+            Refusal::InvalidInput | Refusal::Limit | Refusal::Missing => Damaged(failure).into(),
+        }
+    })
+}
+
 fn diagnostic(
     plan: Option<PlanHash>,
     view: Option<ViewId>,
@@ -76,7 +102,8 @@ fn diagnostic(
     step: &'static str,
     error: &(dyn Error + 'static),
 ) -> String {
-    let failure = error.downcast_ref::<Failure>();
+    let damaged = error.downcast_ref::<Damaged>().map(|damaged| &damaged.0);
+    let failure = error.downcast_ref::<Failure>().or(damaged);
     let phase = failure.and_then(|f| f.phase).unwrap_or(phase);
     let step = failure.map_or(step, |f| f.step);
     let variant = failure.map_or_else(|| "HostError".into(), |f| format!("{:?}", f.variant));
