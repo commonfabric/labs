@@ -495,6 +495,7 @@ async function viewer(
         react: demo.handlers["fabrichat/rows.tsx#react"],
       };
       expected.commentNext = expected.comment;
+      expected.commentThird = expected.comment;
       handler = expected[key];
       if (!Number.isInteger(handler)) {
         throw new Error("Missing handler for " + key);
@@ -559,11 +560,15 @@ export async function browserSample(
       event = "click",
     ) => {
       stage = key;
-      const peerTab = key === "thread" ||
-          (demo.name === "topics" &&
-            !["comment", "commentNext", "add", "reference"].includes(key))
-        ? undefined
-        : bob;
+      const peerTab = key !== "thread" && (demo.name !== "topics" || [
+          "comment",
+          "commentNext",
+          "commentThird",
+          "add",
+          "reference",
+        ].includes(key))
+        ? bob
+        : undefined;
       await page.evaluate(arm, { ...target, event });
       if (peerTab) await peerTab.page.evaluate(arm, target);
       const before = alice.bytes();
@@ -819,6 +824,28 @@ export async function browserSample(
           }, () => button("Post Comment").click());
         }
 
+        // Each person's page has its own copy of the board on the server. The
+        // first save after the third person arrives is left out, too.
+        stage = "third viewer navigation";
+        const third = await open(2);
+        await third.open();
+        await go(
+          third.page,
+          { selector: "article ol li:last-child p", expected: comment },
+          () => link(third.page, sidebar, from).click(),
+        );
+        const last = "Last comment " + token;
+        for (const text of ["Third comment " + token, last]) {
+          stage = "commentThird setup";
+          await input(page, "Comment").fill(text);
+          await measure("commentThird", {
+            selector: "article ol li:last-child p",
+            expected: text,
+          }, () => button("Post Comment").click());
+        }
+        await third.page.close();
+        pages.splice(pages.indexOf(third.page), 1);
+
         stage = "mention setup";
         const { target, term, matches } = mentionTarget(demo.topics, first);
         const to = target.numericId;
@@ -852,7 +879,7 @@ export async function browserSample(
         }));
         await measure(
           "backlink",
-          { selector: "article ol li:last-child p", expected: comment },
+          { selector: "article ol li:last-child p", expected: last },
           () => link(page, incoming, from).click(),
         );
         await Promise.all([page, peer].map((tab) => mode(tab, "Activity")));

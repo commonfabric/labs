@@ -624,8 +624,14 @@ impl Live {
                         }
                         Replay::Event(store, e) => {
                             let policy = &directory.policy;
-                            self.application
-                                .replay(store, peer, e, id, self.generation, policy)
+                            self.application.replay(
+                                &self.notes,
+                                store,
+                                peer,
+                                e,
+                                (id, self.generation),
+                                policy,
+                            )
                         }
                     },
                 );

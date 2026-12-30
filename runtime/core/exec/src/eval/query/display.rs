@@ -25,7 +25,7 @@ impl Evaluator<'_> {
                 ..self.as_view()
             },
             (query, args, Some((view, display))),
-            labels.public(),
+            labels.observed_public(),
             labels,
             budget,
             counts,

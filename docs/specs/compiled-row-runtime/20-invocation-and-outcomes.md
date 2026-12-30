@@ -433,9 +433,18 @@ event settles when its batch is durable. The request leaves afterward
   entry when it withholds the observation. In particular a hidden row
   contributes no dictionary entry (LABEL-33, DATA-61). The optional
   tagged fields of the receipt use tag 1 for a result and 2 for a
-  detail. Each carries a nonzero session label identifier (u32) followed
-  by its length-delimited kernel label (CLIENT-20). A lookup can thus
-  be read without a subscription.
+  detail. Tag 5 carries the label of the disposition when the receipt
+  shows only that observation, including a refusal without detail. A
+  detail the client skips still occupies the detail slot and rules out
+  tag 5. Each tag carries a nonzero session label identifier (u32)
+  followed by its length-delimited kernel label (CLIENT-20). A lookup
+  can thus be read without a subscription.
+
+  A stored receipt keeps the full label with the disposition clauses
+  first. Its identifier is zero for a single label. Where the result
+  adds limits, the identifier is `0x40000000` plus the number of
+  disposition clauses. Delivery replaces it with the current session's
+  identifier for the label actually shown.
 - **CALL-31.** An event can write a value that the installed version has no
   field for, because its instance runs an earlier version (LIFE-15). The
   event commits without that value. The reply to it then carries tag 4. The

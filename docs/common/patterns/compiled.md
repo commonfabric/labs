@@ -653,8 +653,9 @@ Give changed records their own type, as in `{ texts: { text: string }[] }`.
 Match record fields by name. A provider can export more fields than the reader
 uses in a record, also inside a list, an optional value, a value that can be
 `null` or the values of a map. It can add a field later without a change to its
-readers. A reader stops working when the provider removes or renames a field
-the reader declares, or changes its type. The lock has an entry for the
+readers. If the provider removes or renames a required field the reader
+declares, or changes its type, the value that contains it becomes
+unavailable to the reader. The lock has an entry for the
 exported value and none for the fields inside it, so `--rename` cannot name
 such a field. `cf check` and `cf save` refuse such an update when a reader in
 the same space was bound with `instantiate` or `cf bind`. They do not see a
@@ -668,7 +669,7 @@ handler that reads the field is refused, and the message names it. A query that
 is gone acts in the same way. If the reader declares the field as optional and
 the provider has none of that name, it reads `undefined` instead.
 Tuples and the members of a tagged union are matched whole, so adding a field
-to one member stops its readers in the same way. A wish for a single record also
+to one member makes the value unavailable in the same way. A wish for a single record also
 matches it whole, and a wish for a list matches its records by name. The records
 of a wished list cannot have a field that requires integrity. Keep the order and
 the tags of a union's members when you change it. A reader tells the members
@@ -3202,7 +3203,8 @@ successful save updates the lock. See [Spaces and source](../../development/cf.m
 for revision guards and examples.
 
 You can change what the source asks of the instances that its rows refer to, as
-the `Shown` in `InstanceRef<Shown>`. If a stored instance does not give one of
-these fields, the field is unavailable to the source, as described in
-[Read another instance's rows](#read-another-instances-rows). An instance that is
-bound to an input still has to give all fields, or the save is refused.
+the `Shown` in `InstanceRef<Shown>`. If a stored instance does not give a
+required field, the field is unavailable to the source. An absent optional
+field reads as `undefined`. See
+[Read another instance's rows](#read-another-instances-rows). An instance
+bound to an input must give every required field, or the save is refused.

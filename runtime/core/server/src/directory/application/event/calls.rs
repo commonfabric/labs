@@ -923,7 +923,7 @@ impl Live {
     /// Whether an event could not read other spaces at one state, and this
     /// server serves all of those spaces.
     pub(super) fn missed_local_sources(&self) -> bool {
-        let busy = self.application.busy_sources.borrow();
+        let busy = self.notes.busy_sources.borrow();
         let directory = self.application.directory.upgrade();
         !busy.is_empty()
             && directory.is_some_and(|directory| {
@@ -1471,7 +1471,7 @@ impl Live {
         );
         let over_day = execution.over_day.get();
         // A busy space or conflicting cuts need a fresh evaluation.
-        let busy = self.application.busy_sources.borrow().first().copied();
+        let busy = self.notes.busy_sources.borrow().first().copied();
         if let Some(space) = busy {
             let served = self.missed_local_sources();
             self.application.reserved()?.release(&entry);
@@ -1556,14 +1556,9 @@ impl Live {
         self.application
             .receipts
             .deliver_to(self.core.store(), actor, target, &mut receipt)?;
-        // The label describes a result or a detail, so it goes only with one
-        // that this space shows the person, as for a direct call.
-        let shown = match &receipt.disposition {
-            Disposition::Committed { result, .. } => matches!(result, call::Shown::Value(_)),
-            Disposition::Refused { reason } => reason.detail().is_some(),
-            _ => false,
-        };
-        let observation = observation.filter(|_| shown);
+        // Even a refusal without detail can depend on a private row.
+        let observation =
+            observation.filter(|_| !matches!(receipt.disposition, Disposition::Undisclosed));
         Ok(match receipt.disposition {
             Disposition::Committed { .. } => Answer {
                 refusal: None,
@@ -1578,6 +1573,7 @@ impl Live {
             // so a changed plan does not say that it did not run.
             hidden => Answer {
                 unknown: hidden != Disposition::Fault,
+                observation,
                 ..Answer::unchanged(hidden)
             },
         })
