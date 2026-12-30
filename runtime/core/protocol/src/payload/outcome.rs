@@ -408,6 +408,24 @@ fn observation_tag(receipt: &Outcome) -> Option<u8> {
             ..
         } => Some(1),
         Disposition::Refused { reason } if reason.detail().is_some() => Some(2),
+        Disposition::Refused { reason } => match reason.class() {
+            ReasonClass::Invalid
+            | ReasonClass::NotFound
+            | ReasonClass::Expired
+            | ReasonClass::Dependency
+            | ReasonClass::Handler
+            | ReasonClass::Policy
+            | ReasonClass::Guard
+            | ReasonClass::Evidence
+            | ReasonClass::Budget
+            | ReasonClass::Unavailable
+            | ReasonClass::StaleRender
+            | ReasonClass::Role(_)
+            | ReasonClass::Session(_)
+            | ReasonClass::Unsupported(_)
+            // A class added later that states a case has the tag 2 (CONN-6, CALL-28).
+            | ReasonClass::Unknown(_) => Some(5),
+        },
         Disposition::Undisclosed => None,
         // A reader that only understands result and detail labels skips
         // this extension and applies its fallback to the class.
