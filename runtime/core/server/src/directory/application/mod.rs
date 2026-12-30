@@ -1058,28 +1058,33 @@ impl Live {
         mut self,
         peer: &Peer,
         instance: [u8; 32],
+        plan: &InstancePlan,
         settings: &CreationPolicy,
     ) -> HostResult<Self> {
         let actor = peer.session.principal;
-        let Some(plan) = self.instance_plan(peer, instance, None) else {
-            return Ok(self);
-        };
-        let missing_site = self.reader.borrow_mut().read(|s| {
-            let relations = s.relations();
-            for (&id, query) in &plan.plan.queries {
-                if let Some(site) =
-                    commonfabric_core_exec::eval::postings::Site::new(&plan.plan, query, 0)
-                    && relations.contains(&RelationKey {
+        let mut sites = plan
+            .plan
+            .queries
+            .iter()
+            .filter_map(|(&id, query)| {
+                commonfabric_core_exec::eval::postings::Site::new(&plan.plan, query, 0)
+                    .map(|site| (id, site.relation))
+            })
+            .peekable();
+        let missing_site = sites.peek().is_some()
+            && self.reader.borrow_mut().read(|s| {
+                let relations = s.relations();
+                for (id, relation) in sites {
+                    if relations.contains(&RelationKey {
                         lineage: plan.plan.header.lineage,
-                        relation: site.relation,
-                    })
-                    && ExecSpaceCore::directory_site(s, &plan.plan, plan.hash, id)?.is_none()
-                {
-                    return Ok(true);
+                        relation,
+                    }) && ExecSpaceCore::directory_site(s, &plan.plan, plan.hash, id)?.is_none()
+                    {
+                        return Ok(true);
+                    }
                 }
-            }
-            Ok(false)
-        })?;
+                Ok(false)
+            })?;
         if missing_site {
             let mut store = self.core.into_store()?;
             ExecSpaceCore::ensure_directory_text(
@@ -1094,7 +1099,7 @@ impl Live {
             )?;
             settings.configure(&mut self.core);
         }
-        self.prepare_actor(actor, instance, &plan, settings)
+        self.prepare_actor(actor, instance, plan, settings)
     }
 
     /// The labels of the plan's policies for `actor` that the space does not have
