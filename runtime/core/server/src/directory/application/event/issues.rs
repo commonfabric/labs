@@ -1330,7 +1330,11 @@ impl Live {
                     request: None,
                     outcome: Outcome::Failed(reason, class),
                 };
-                let row = marker.row(store.indexes(refused.relation)?);
+                let row = marker.row(
+                    &refused.installed.plan,
+                    RuleId(refused.call.rule),
+                    store.indexes(refused.relation)?,
+                );
                 overlay.upserts.push((refused.relation, row));
             }
             let report = commit(
@@ -2474,7 +2478,7 @@ impl Live {
                         prepared
                             .0
                             .upserts
-                            .push((relation, marker.row(store.indexes(relation)?)));
+                            .push((relation, marker.row(plan, id, store.indexes(relation)?)));
                         if limited {
                             let configured = crate::exec_core::install::is_configured(
                                 &store,
@@ -2796,20 +2800,13 @@ impl Response {
         } else {
             None
         };
-        use commonfabric_core_store::outbox::Failure;
-        let bytes = match &self.result.response {
-            OutboxResponse::Ok(bytes) if !lost && (!task.unbounded || actual.is_some()) => {
-                Some(bytes.as_slice())
+        let response = match &self.result.response {
+            OutboxResponse::Ok(_) if lost || (task.unbounded && actual.is_none()) => {
+                &OutboxResponse::Unknown
             }
-            OutboxResponse::Error(Failure::Expired) => {
-                Some(b"No agent answered this request within a day.".as_slice())
-            }
-            OutboxResponse::Error(Failure::Canceled) => {
-                Some(b"The agent request was canceled.".as_slice())
-            }
-            _ => None,
+            response => response,
         };
-        firing::answer(plan, output, &task.schema, bytes, &mut row)?;
+        firing::answer(plan, output, &task.schema, response, &mut row)?;
         let mut effects = Effects::default();
         let mut class = self.result.label;
         if let Some(actual) = actual {
