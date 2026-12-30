@@ -167,8 +167,7 @@ One after the other, because they edit the same file: `event.rs`: 5.3, 5.4a,
 | 2.5 | A write keeps the label of its value | 2.3a, 2.5b, 1.5 | A | **Deploy on the same day as 3.5.** Alone, a click passes a private value of a shared row on without its limit |
 | 3.5 | Use provenance; remove rules 1 and 2 | 3.1, 3.4, 4.2, 2.5 | A, specs#158 | Alone, one private argument refuses the whole event. Run `bin/cf test patterns/` before and after and compare the labels of written rows |
 | 5.4b | Calls and values of the tab | 5.4a, branch `claude/child-session-state-66b773` |  | A tab open before reloads |
-| 5.5 | Collaborative text in the directory | 5.2 |  |  |
-| 5.6 | Cost of the directory's path | 5.4a, 5.5 |  |  |
+| 5.6 | Cost of the directory's path | 5.4a |  |  |
 | 9.2 | Several calls, calls with writes | 5.4a; signed acts: 10.2 |  | Deliver waiting rows before 9.3b |
 | 10.3 | Handlers call the space | 10.2, 5.4a; 9.2 for another space | B |  |
 | 1.9 | An input, a role and a row opened by its address withhold only themselves | 1.5, 1.6 |  |  |

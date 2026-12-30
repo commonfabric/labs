@@ -6367,8 +6367,16 @@ impl Shared {
                 // tested as any other instance it was not sent. Admission
                 // still refuses each reference it was not sent.
                 let hidden = || peer.access(live).is_some() && peer.direct_read(live).is_none();
+                // An editor sends offsets encoded in a separate submission.
+                // The mounted editor and field are checked by the writer.
+                let mounted_input = matches!(invocation, Some(super::engine::Invocation::Action))
+                    && m.handler == commonfabric_core_abi::collaborative::EDIT
+                    && m.instance.as_slice().try_into().is_ok_and(|id| {
+                        peer.ids.lock().unwrap().contains(live.core.space_id(), id)
+                    });
                 if branch.is_none()
                     && m.plan.is_some()
+                    && !mounted_input
                     && !peer.ids.lock().unwrap().permits(m)
                     && (!hidden()
                         && live
@@ -6423,6 +6431,17 @@ impl Shared {
                     if matches!(&kind, Some(crate::protocol::Outcome::Busy { .. })) {
                         peer.await_repeat(&admission, id, &m.client_event_id);
                         live.notes.forget_reads();
+                    }
+                    // An edit rejected before the batch has no commit to
+                    // refresh its stream. Discard the author's stale cursor
+                    // and send the checked baseline before the refusal.
+                    if mounted_input
+                        && let Some(outcome) = &kind
+                        && !matches!(outcome, crate::protocol::Outcome::Receipt(_))
+                        && let Some(engine) = &mut live.engine
+                    {
+                        engine.settle_edit(peer, m, outcome);
+                        live = live.send_carets()?;
                     }
                     let event = kind.map(|kind| EventOutcome {
                         client_event_id: m.client_event_id.clone(),
@@ -13088,6 +13107,19 @@ export const Page = pattern((s: PatternState<PageState>) => ({{
             EditorPage,
         ) -> HostResult<()>,
     ) -> HostResult<()> {
+        editor_page_with_policy(source, Default::default(), check)
+    }
+
+    fn editor_page_with_policy(
+        source: &str,
+        policy: super::super::CreationPolicy,
+        check: impl FnOnce(
+            &Shared,
+            &mut Turn,
+            [(&Arc<Peer>, &mut DeliveryQueue); 2],
+            EditorPage,
+        ) -> HostResult<()>,
+    ) -> HostResult<()> {
         let host = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
         let (_lease, mut owner, mut inbox) = connect(&host);
         let (_other_lease, mut other, mut others) = connect_as(&host, AuthorityCase::Direct, 4);
@@ -13099,7 +13131,7 @@ export const Page = pattern((s: PatternState<PageState>) => ({{
             root.path(),
             super::super::CreationPolicy {
                 default: Some(1),
-                ..Default::default()
+                ..policy
             },
         )?;
         let (id, _) = create_space(&directory, &owner)?;
@@ -13492,6 +13524,21 @@ export const Page = pattern((s: PatternState<PageState>) => ({{
 
     #[test]
     fn a_part_serves_its_own_shared_text_to_another_writer() -> HostResult<()> {
+        check_part_editor(Default::default)?;
+        #[cfg(feature = "measure")]
+        {
+            let forced = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            check_part_editor(|| super::super::CreationPolicy {
+                force_directory: Some(forced.clone()),
+                ..Default::default()
+            })?;
+            // One missing and one mounted occurrence in each of two pages.
+            assert_eq!(forced.load(std::sync::atomic::Ordering::Relaxed), 4);
+        }
+        Ok(())
+    }
+
+    fn check_part_editor(policy: impl Fn() -> super::super::CreationPolicy) -> HostResult<()> {
         use commonfabric_core_exec::client::views::Edit;
         use commonfabric_core_ir::plan::SubPlanTarget;
         let source = r#"
@@ -13510,8 +13557,9 @@ export const Page=pattern((s:PatternState<State>)=>({
             } else {
                 source.to_owned()
             };
-            with_editor_page(
+            editor_page_with_policy(
                 &source,
+                policy(),
                 |shared, turn, [(owner, inbox), (other, others)], page| {
                     let plan = &page.plan.plan;
                     let view = crate::http::root_view(plan).unwrap();

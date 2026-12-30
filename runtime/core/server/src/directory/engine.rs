@@ -502,6 +502,33 @@ impl Engine {
             .collect()
     }
 
+    /// Identify the editor through the same subscription that serves its text.
+    pub(super) fn editor_input(
+        &self,
+        peer: &Peer,
+        editor: &commonfabric_core_abi::collaborative::Editor,
+        hash: commonfabric_core_ir::plan::PlanHash,
+        instance: SpaceId,
+    ) -> Option<commonfabric_core_ir::plan::InputId> {
+        let actor = self.clients.get(&peer.id)?.session.acting;
+        self.core
+            .borrow()
+            .editor_input(actor, editor, hash, &instance)
+    }
+
+    /// Record the event ID before the committed version reaches subscribers.
+    pub(super) fn settle_edit(
+        &mut self,
+        peer: &Peer,
+        message: &crate::protocol::EventMessage,
+        outcome: &crate::protocol::Outcome,
+    ) {
+        if let Some(client) = self.clients.get(&peer.id) {
+            let id = client.session.acting.id;
+            self.paused().settle_edit(id, message, outcome);
+        }
+    }
+
     pub(super) fn mounted(
         &self,
         peer: &Peer,
@@ -1215,9 +1242,8 @@ pub(super) fn invocation(
     if crate::exec_core::is_refresh(event) {
         return directory_mounted.then_some(Invocation::Action);
     }
-    // Only the queue keeps the versions of a shared text.
     if event.handler == commonfabric_core_abi::collaborative::EDIT {
-        return None;
+        return directory_mounted.then_some(Invocation::Action);
     }
     if event.plan != Some(installed.hash.0) && applied_control(event).is_some() {
         return Some(Invocation::Action);

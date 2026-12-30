@@ -49,6 +49,18 @@ fn addressed(plan: &ExecutablePlan, editor: &Editor) -> Option<InputId> {
     plan.shared_editor(template, hole)
 }
 
+impl ExecSpaceCore {
+    pub(crate) fn editor_input(
+        &self,
+        actor: ActingSession,
+        editor: &Editor,
+        hash: PlanHash,
+        instance: &[u8],
+    ) -> Option<InputId> {
+        self.bindings.editor_input(actor, editor, hash, instance)
+    }
+}
+
 impl BrowserBindings {
     /// The input of the editor that an address names in `instance`, which runs
     /// the plan `hash`. As for a press, the page does not have to show the
