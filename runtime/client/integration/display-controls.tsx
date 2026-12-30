@@ -85,7 +85,7 @@ export const Controls = pattern((state: PatternState<State>) => ({
       <cf-progress value={state.taps} max={4} />
       <cf-hover-reveal revealed={state.removals > 0}>
         <p>Message</p>
-        <cf-text slot="actions">React</cf-text>
+        <cf-button slot="actions">React</cf-button>
       </cf-hover-reveal>
       <cf-list-item
         label="Settings"
