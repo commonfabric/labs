@@ -32,8 +32,8 @@ const MAX_TEXT: usize = 4096;
 /// How many calls are kept that differ only in labels.
 const MAX_LABELS: usize = 8;
 
-/// A limit for what the kept calls of one paint hold. The call that reaches it
-/// is the last one that is kept.
+/// The budget for the kept calls of one paint. The first call that would
+/// exceed it ends collection, but the earlier calls can still be reused.
 const MAX_KEPT_BYTES: usize = 64 * 1024 * 1024;
 
 /// What an entry costs besides its arguments and the allocations of its call.
@@ -79,19 +79,32 @@ struct Totals {
 }
 
 impl Totals {
-    /// Gives the size of the arguments of a call that is now kept. A value that
-    /// several of them hold counts once.
-    fn hold(&self, args: &[Datum]) -> usize {
+    /// Reserves space for the entire call. A value shared by several arguments
+    /// counts once. When the budget runs out, discard the addresses, including
+    /// any from the call that did not fit. No later call will need them.
+    fn reserve(&self, args: &[Datum], allocated: usize) -> bool {
+        let mut bytes = self
+            .bytes
+            .get()
+            .saturating_add(ENTRY_BYTES)
+            .saturating_add(allocated);
         let mut held = self.held.borrow_mut();
         let mut pending: Vec<_> = args.iter().collect();
-        let mut bytes = 0_usize;
-        while let Some(datum) = pending.pop() {
+        while bytes <= MAX_KEPT_BYTES {
+            let Some(datum) = pending.pop() else {
+                self.bytes.set(bytes);
+                return true;
+            };
             if held.insert(Rc::as_ptr(&datum.value)) {
                 bytes = bytes.saturating_add(datum.value.allocation_bytes());
-                pending.extend(datum.children());
+                if bytes <= MAX_KEPT_BYTES {
+                    pending.extend(datum.children());
+                }
             }
         }
-        bytes
+        self.bytes.set(MAX_KEPT_BYTES);
+        *held = HashSet::new();
+        false
     }
 }
 
@@ -158,9 +171,7 @@ impl Calls {
 
     fn keep(&self, known: &mut Function, hash: u64, kept: Kept) {
         let entries = known.kept.entry(hash).or_default();
-        if entries.len() < MAX_LABELS {
-            let bytes = self.totals.hold(&kept.args) + ENTRY_BYTES + kept.outcome.allocated;
-            self.totals.bytes.set(self.totals.bytes.get() + bytes);
+        if entries.len() < MAX_LABELS && self.totals.reserve(&kept.args, kept.outcome.allocated) {
             entries.push(Rc::new(kept));
         }
     }

@@ -249,7 +249,10 @@ and this section is built on its proposal.
      commits.
   2. It opens a session whose idempotency key is the request's key, and starts
      the turn the request holds. A request delivered twice opens one session.
-     A part is a direct command where its label holds the evidence of a press
+     A part with a caveat is quoted, including when the requester wrote it
+     or a delegate wrote it for the requester. The worker presents no command
+     evidence for that part. A part without a caveat is a direct command
+     where its label holds the evidence of a press
      (LABEL-129) with the requester as its subject and the digest of this
      part's bytes. The worker then presents its own evidence with the part
      (AGENT-50): its own name as the kernel, the subject and the surface of

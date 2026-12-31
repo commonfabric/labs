@@ -265,6 +265,10 @@ fn atoms() -> Vec<kernel::Atom> {
             },
         },
         Atom::Redacted { digest: [5; 32] },
+        Atom::Caveat {
+            kind: kernel::PROMPT_RISK.into(),
+            source: [42; 32],
+        },
     ]
 }
 
@@ -284,6 +288,7 @@ fn atom_variant(atom: &kernel::Atom) -> &'static str {
         Atom::CustodySeal => "custody_seal",
         Atom::Runtime { .. } => "runtime",
         Atom::Redacted { .. } => "redacted",
+        Atom::Caveat { .. } => "caveat",
     }
 }
 
@@ -419,6 +424,7 @@ fn t_run_8_the_label_schema_admits_every_atom_the_kernel_writes() {
             "custody_seal",
             "runtime",
             "redacted",
+            "caveat",
         ],
     );
     let mut sampled: Vec<&str> = integrity.iter().map(integrity_variant).collect();
@@ -462,7 +468,7 @@ fn t_run_8_the_label_schema_admits_every_atom_the_kernel_writes() {
     // One label of every atom satisfies the schema, decodes as this crate's
     // label, and is the kernel's label again.
     let label = kernel::Label {
-        confidentiality: vec![atoms.clone(), vec![kernel::Atom::CustodySeal]],
+        confidentiality: atoms.into_iter().map(|atom| vec![atom]).collect(),
         integrity: integrity.clone(),
     };
     let written = serde_json::to_value(&label).unwrap();
@@ -486,6 +492,13 @@ fn t_run_8_the_label_schema_admits_every_atom_the_kernel_writes() {
         .cloned()
         .collect();
     assert_eq!(missed, Vec::<String>::new());
+}
+
+#[test]
+fn a_caveat_cannot_be_an_alternative_to_a_reader_in_a_record() {
+    let risk = kernel::Atom::caveat(kernel::PROMPT_RISK, [42; 32]).unwrap();
+    let mixed = json!({ "confidentiality": [[risk, {"user": "ada"}]], "integrity": [] });
+    assert!(serde_json::from_value::<Label>(mixed).is_err());
 }
 
 #[test]

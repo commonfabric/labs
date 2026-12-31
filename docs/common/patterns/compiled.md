@@ -1899,18 +1899,28 @@ other pages show the instance.
 A part such as `<Rating recipe={recipe} />` can keep a number of stars of
 its own. Give the field a default, for example `PerUser<Default<number, 0>>`.
 The first write stores it. Each place that applies the part has its own
-value. In a list of stored recipes the rating stays with its recipe when the
-list changes order or a filter hides it. Removing the recipe removes the
-rating. Use `PerSpace` for one value that everyone who can read it shares.
+value. In a list of stored recipes the rating stays with its recipe through
+a `map`, a change of order or a filter that hides it. If the recipe chooses
+which pattern to show, each pattern keeps a separate rating. Switching
+back brings back the rating for that pattern. Removing the recipe removes
+all of its ratings. Use `PerSpace` for one value that everyone who can read
+it shares.
 `PerUser` gives each person a separate value. Declare who may read the
 value if it must stay private.
 
-A part can keep `PerSession` fields of its own where the browser draws the parts. Where the server draws them, for example because the
-page also shows the result of `generateText`, a part with such a field is
-missing. Where the browser draws them, a part can be missing if one part of the
-page has such a field and the page passes a list or a `Verb` to that part or to
-another one. To make it work everywhere, keep the field in the page, so that no
-part has a `PerSession` field of its own. Pass the part the value, and pass a
+A part can keep a `PerSession` field with a default. When the browser draws
+the part, it keeps the value in the tab. When the server draws a pattern
+chosen by a value and binds its state, it keeps the tab fields on that
+connection. This works for parts beside the chosen pattern and inside it
+too. Reloading the page starts those counters or drafts at their defaults.
+
+If the server needs to draw the parts, pass each `PerUser` input without
+a default from the page. Leaving one unbound keeps the parts in the
+browser, even when a pattern chosen by a value keeps its own state.
+
+Where the browser draws the parts, a part can be missing if one keeps a
+tab field and the page passes a list or a `Verb` to any of them. In that
+case keep the field in the page, pass the part the value, and pass a
 handler of the page as a `Verb` for its control.
 
 If the page omits a required input that has no default, the place of the part
@@ -1973,6 +1983,23 @@ A shared field has one value for everybody. Under the proposed rules in
 whose only reader is `CurrentPrincipal` would be readable by its last writer.
 Shared `Text` would keep the first writer's restriction because it keeps
 the history of edits. Keep private drafts in separate user partitions.
+
+For text that someone else supplied, give the field a caveat clause.
+Use a type such as
+`type Risk = { type: "https://commonfabric.org/cfc/atom/Caveat"; kind: "prompt-injection-risk-unscreened"; source: "cfrow1:2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a" }`.
+Use the public reference of the source entry for `source`. It is a
+literal in the published pattern and travels with the value. Keep private
+row identifiers, messages and addresses out of it. The compiler expands
+standard prompt names to concept URIs. A different kind needs a full URI.
+
+Put the acting person's `User` clause and `Risk` in separate positions of
+the same tuple for a personal field. Use
+`PerSpace<Confidential<AuthoredForCurrentUser<WriteAuthorizedBy<string, typeof publish>>, readonly [Risk]>>`
+for text supplied for the room. The latter accepts a person or a delegate.
+A reader can still require direct authorship. A caveat follows a computed
+title, and an agent quotes the title even when it works for the writer.
+A caveat releases no private data. A copy into a room still needs the
+release of each private clause.
 
 For an audience supplied as a principal or roster input named `participants`,
 use `Confidential<string, readonly [UserRole<"participants">]>`.
@@ -2974,7 +3001,9 @@ handler reads rows outside the window. Give a button or a submitting
 computed in the view. Give one `span` the same group as its
 `data-pending-output`. Use an empty element or a single text value. Keep the
 output and controls in ordinary layout elements in the same pattern instance.
-A component, link, control, or trusted surface cannot contain the output.
+A `cf-screen` can contain the layout, and a layout element can have
+`role="group"`. Keep the output outside other components, links, controls,
+and trusted surfaces.
 
 For a choice among buttons with `aria-pressed`, each button can also supply
 `data-pending-pressed` for a click on itself and `data-pending-rest` for a
@@ -2988,8 +3017,14 @@ The browser removes the preview if the worker returns no event, the action
 settles, or the session disconnects. Unmounting the view clears the preview
 even if the worker has yet to reply. If events overlap on one output, the
 browser shows confirmed values until the outstanding actions settle. Use a
-stable group name unique to the item, and keep any display that requires a
-confirmed result separate.
+stable group name and keep any display that requires a confirmed result
+separate.
+
+In a list, put the literal `data-pending-scope="item"` on the output and
+each control to reuse a group name in every item. Only controls and outputs
+in the same innermost list item can then match. Matching stops at a pattern
+slot, so a nested pattern cannot use the list item that contains it. Without
+this attribute, group names must be unique across the pattern instance.
 
 ## Show a destination
 

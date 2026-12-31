@@ -126,8 +126,11 @@ of a session of its own (AGENT-39).
   one turn: the store records each capture a turn was started with, and a part
   that presents a capture another turn has used is context. Evidence with no
   such identifier is not accepted. A part is text or an image, and an image is
-  an attachment under AGENT-48. A part with no accepted evidence is context,
-  whatever role its sender stated. A part's label is tested against the ceiling
+  an attachment under AGENT-48. An unverified direct command becomes context.
+  A quote stays a quote. A part whose effective label carries a caveat is
+  quoted even with a matching command capture. The single-loop policy admits
+  the prompt concepts of §10.1 as data under §18.3. The conversation keeps
+  those constraints. The remaining clauses are tested against the ceiling
   before the part enters the context, and a part above the ceiling refuses the
   turn or the message that carried it.
 - **AGENT-49.** A session keeps, from one turn to the next, its model context,

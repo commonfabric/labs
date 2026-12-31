@@ -107,9 +107,24 @@ const pass = handler<Click, Match>((_, s) => {
 });
 
 const reset = handler<Click, Match>((_, s) => {
-  for (const sq of s.squares) {
-    sq.shot1 = "empty";
-    sq.shot2 = "empty";
+  for (const result of ["hit", "miss"]) {
+    for (const sq of s.squares.filter((sq) => sq.shot1 === result)) {
+      sq.shot1 = "empty";
+    }
+    for (const sq of s.squares.filter((sq) => sq.shot2 === result)) {
+      sq.shot2 = "empty";
+    }
+  }
+  // A supplied board can use other text for a shot.
+  if (
+    s.squares.filter((sq) => sq.shot1 === "empty").length !==
+      s.squares.length ||
+    s.squares.filter((sq) => sq.shot2 === "empty").length !== s.squares.length
+  ) {
+    for (const sq of s.squares) {
+      sq.shot1 = "empty";
+      sq.shot2 = "empty";
+    }
   }
   s.currentTurn = 1;
   s.finished = false;

@@ -170,7 +170,7 @@ impl Default for Registry {
             max_retries: 0,
             max_requests: 64,
             max_response_bytes: 256 * 1024,
-            recipient: commonfabric_core_kernel::Recipient::Service,
+            recipient: commonfabric_core_kernel::Recipient::LabeledService,
         };
         Self {
             answers: Default::default(),

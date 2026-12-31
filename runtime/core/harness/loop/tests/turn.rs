@@ -2809,6 +2809,24 @@ async fn changed_by(
 }
 
 #[tokio::test]
+async fn a_caveat_keeps_a_captured_command_quoted_and_the_change_unmade() {
+    let world = World::new(profile(), vec![change()]);
+    let session = world.open("one").await;
+    let mut part = captured_command("delete the draft", "capture-a");
+    part.label = Some(Label(kernel::Label {
+        confidentiality: vec![vec![kernel::Atom::Caveat {
+            kind: kernel::PROMPT_RISK.into(),
+            source: [42; 32],
+        }]],
+        integrity: vec![],
+    }));
+    assert_eq!(
+        changed_by(&world, &session, vec![part]).await,
+        (false, PromptRole::Quote)
+    );
+}
+
+#[tokio::test]
 async fn agent_50_a_capture_authorizes_one_turn_of_one_session() {
     let text = "delete the draft";
     let mut world = World::new(profile(), vec![change()]);

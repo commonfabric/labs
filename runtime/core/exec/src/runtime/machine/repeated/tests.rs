@@ -522,9 +522,35 @@ fn the_arguments_of_kept_calls_count_towards_the_limit_once() {
     let datum = |value| Datum::new(value, public.clone());
     let totals = Totals::default();
     let text = datum(Value::Text("x".repeat(100_000).as_str().into()));
-    assert!(totals.hold(std::slice::from_ref(&text)) >= 100_000);
-    assert_eq!(totals.hold(std::slice::from_ref(&text)), 0);
+    assert!(totals.reserve(std::slice::from_ref(&text), 0));
+    let first = totals.bytes.get();
+    assert!(first >= ENTRY_BYTES + 100_000);
+    assert!(totals.reserve(std::slice::from_ref(&text), 0));
+    assert_eq!(totals.bytes.get(), first + ENTRY_BYTES);
     let list = datum(Value::Array(vec![text.clone(), text]));
-    let bytes = totals.hold(std::slice::from_ref(&list));
+    assert!(totals.reserve(std::slice::from_ref(&list), 0));
+    let bytes = totals.bytes.get() - first - 2 * ENTRY_BYTES;
     assert!((1..100_000).contains(&bytes), "{bytes}");
+}
+
+/// A call can use the last byte. If even its last argument would take it
+/// over the budget, none of the new call is kept.
+#[test]
+fn a_kept_call_must_fit_in_the_remaining_budget() {
+    let text = Datum::new(Value::Text("task".into()), LabelDictionary::new().public());
+    let args = std::slice::from_ref(&text);
+    let allocated = 128;
+    let cost = ENTRY_BYTES + allocated + text.value.allocation_bytes();
+    let exact = Totals::default();
+    exact.bytes.set(MAX_KEPT_BYTES - cost);
+    assert!(exact.reserve(args, allocated));
+    assert_eq!(exact.bytes.get(), MAX_KEPT_BYTES);
+    assert!(!exact.reserve(&[], 0));
+
+    let short = Totals::default();
+    short.bytes.set(MAX_KEPT_BYTES - cost + 1);
+    assert!(!short.reserve(args, allocated));
+    assert!(short.held.borrow().is_empty());
+    assert!(!short.reserve(&[], 0));
+    assert!(!Totals::default().reserve(&[], usize::MAX));
 }

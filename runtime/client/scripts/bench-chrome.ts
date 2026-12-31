@@ -220,6 +220,7 @@ export function arm(
     listing,
     article,
     exact,
+    every,
     count,
     total,
   }: {
@@ -231,6 +232,8 @@ export function arm(
     listing?: number[];
     article?: ReturnType<typeof discussion>;
     exact?: string[];
+    /** Texts that must all be shown, each by any matching element. */
+    every?: string[];
     count?: number;
     total?: number;
   },
@@ -332,6 +335,15 @@ export function arm(
           values.length !== exact.length ||
           exact.some((value) => !values.includes(value))
         ) return;
+      }
+      if (every) {
+        const values = Array.from(
+          document.querySelectorAll(selector),
+          (node) => content(node) ?? "",
+        );
+        if (!every.every((text) => values.some((v) => v.includes(text)))) {
+          return;
+        }
       }
       if (
         mark &&

@@ -961,12 +961,21 @@ fn checked<T>(result: Result<T, commonfabric_core_exec::Refusal>) -> HostResult<
     result.map_err(|error| Failure::new("execution", error).into())
 }
 
+fn view_encoding(roots: &roots::Roots, peer: &Peer) -> commonfabric_core_abi::ViewEncoding {
+    roots
+        .sessions
+        .get(&peer.actor.id)
+        .map(|s| s.views)
+        .unwrap_or_default()
+}
+
 fn encode_first(
+    encoding: commonfabric_core_abi::ViewEncoding,
     first: &mut CheckedFirst,
     expose: &dyn Fn(&Label) -> Label,
 ) -> HostResult<FirstMessage> {
     let bytes = first
-        .encode_with(|first| commonfabric_core_abi::encode_first_for(first, expose))
+        .encode_with(|first| encoding.first(first, expose))
         .ok_or("Invalid first encoding")?;
     let ServerMessage::First(reply) = ServerMessage::decode(&bytes)? else {
         return Err("Expected first".into());
@@ -2332,6 +2341,7 @@ impl BrowserBindings {
         })
         .map_err(|error| Failure::new("first_views", error))?;
         let reply = encode_first(
+            view_encoding(&self.roots, peer),
             &mut checked_first,
             &Self::delivery_labels(&self.roots, &self.assets, peer, reader)?,
         )?;
@@ -2904,7 +2914,11 @@ impl BrowserBindings {
                     let mut checked_first = checked(with_release_reader(reader.clone(), || {
                         release.first_views(&first, &[], &bindings, None, empty)
                     }))?;
-                    let reset = encode_first(&mut checked_first, &expose)?;
+                    let reset = encode_first(
+                        view_encoding(&self.roots, peer),
+                        &mut checked_first,
+                        &expose,
+                    )?;
                     match action {
                         Reset::Retire => ends.replaced.push(reset),
                         Reset::Withdraw => {
@@ -2912,7 +2926,8 @@ impl BrowserBindings {
                         }
                     }
                 }
-                commonfabric_core_abi::encode_frame_for(&delivery, &expose)
+                view_encoding(&self.roots, peer)
+                    .frame(&delivery, &expose)
                     .ok_or("Invalid frame encoding")?
             };
             let ServerMessage::Frame(reply) = ServerMessage::decode(&bytes)? else {
