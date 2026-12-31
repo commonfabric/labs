@@ -543,6 +543,12 @@ may be optional or allow `null`, and the list of the parent may not be a `Wish`.
 If the patterns are in two files, export the `interface` from one and import it
 in the other.
 
+A child can read a field that only a handler of its page may write, such as
+a title of type `WriteAuthorizedBy<string, typeof rename>`. To change it,
+the child takes a verb that the page binds to `rename`. Its view can call
+the verb with `onClick={() => s.rename({ text: "Pear" })}`. The compiler
+reports a direct assignment by a handler of the child at the write.
+
 A child can also take an object that the view writes, as in
 `<Pair both={{ title: s.title, price: "x" }} />`. Declare its type as a `type`.
 An input whose type is an `interface`, as in `item: Item`, refers to a stored

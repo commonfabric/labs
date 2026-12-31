@@ -445,6 +445,10 @@ states that the verb admits a principal whose role is `sender`, and
   through the written type of its `const` (LANG-102). A write by any
   other handler is a compile error at the write (LANG-80), and the commit
   check refuses it in a plan the compiler did not emit (LABEL-103).
+  A child drawn in a page can read such a field in its view and its handlers.
+  When only handlers of the page may write it, the child changes it through
+  a verb bound to one of them. For a separate instance that receives a list
+  at creation, the owner's writer requirement is checked at commit (LABEL-47).
   When a handler creates a row and leaves out such a field, the row starts
   with the field's declared default. Nobody writes that value (§8.15.4), so
   it needs neither the named writer, nor the gesture of LANG-121, nor the

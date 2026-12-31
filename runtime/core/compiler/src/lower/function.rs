@@ -1489,6 +1489,8 @@ impl<'a> Lower<'a, '_> {
             branch: f.branch.clone(),
             earlier: f.earlier.clone(),
             ceiling,
+            // A collection's writers govern membership. Each field has its own.
+            writers: def.map_or(policies.authorized_writers, |field| field.write_ceiling),
             dynamic: policies.authorized_writers.is_some(),
         }
     }
