@@ -900,7 +900,7 @@ impl Live {
         branch: Option<u64>,
         (instance, mut installed, handler, required): (SpaceId, InstancePlan, HandlerId, Role),
         native: bool,
-        application: Option<Box<super::windows::Application>>,
+        mut application: Option<Box<super::windows::Application>>,
     ) -> HostResult<(Self, Option<Outcome>, Option<Publication>)> {
         let actor = peer.session.principal;
         if peer.access(&self).is_none_or(|r| r < required)
@@ -1117,6 +1117,11 @@ impl Live {
                 certificates.push(authored(actor));
             }
             let mut ids = labels.intern_labels(&mut store, &certificates)?;
+            // The walk that found the part preceded admission. The first
+            // press by a writer can add the class of its arguments here.
+            if let Some(part) = &mut application {
+                part.projection.classes = LabelStore::open(&store)?;
+            }
             if bound.is_some() && ui.is_some() {
                 capture_class = ids.pop();
             }

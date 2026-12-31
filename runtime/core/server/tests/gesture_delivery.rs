@@ -565,7 +565,13 @@ export default pattern((s: PatternState<Page>) => ({
     installed::writer(dir.path(), 7, 2);
     let mut app = Harness::start(dir, compiled, &[1, 2]).await;
     app.fire(0, click("Add")).await;
-    for (person, button) in [(0, "Outside"), (0, "Inside"), (0, "Inside"), (0, "More")] {
+    for (person, button) in [
+        (0, "Outside"),
+        (0, "Inside"),
+        (0, "Inside"),
+        (1, "More"),
+        (1, "Inside"),
+    ] {
         let press = app.fire(person, click(button)).await;
         assert!(
             matches!(press.outcome, Some(Outcome::Committed { .. })),
@@ -575,7 +581,7 @@ export default pattern((s: PatternState<Page>) => ({
     }
     assert_eq!(texts(app.view(0), "b"), ["1"]);
     assert_eq!(texts(app.view(0), "span"), ["Outside:1", "Inside:2"]);
-    assert_eq!(texts(app.view(1), "span"), ["Outside:0", "Inside:0"]);
+    assert_eq!(texts(app.view(1), "span"), ["Outside:0", "Inside:1"]);
     app.reload(0).await;
     assert_eq!(texts(app.view(0), "span"), ["Outside:0", "Inside:0"]);
     app.shutdown().await;
