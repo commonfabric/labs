@@ -180,9 +180,49 @@ const mounted = new MutationObserver(() => {
 });
 let saving: Promise<void> | undefined;
 
-/** Keeps unconfirmed text invocations retryable across a tab reload. */
+/** Messages that wait until the events among and before them are stored. */
+let held: Uint8Array<ArrayBuffer>[] = [];
+
+/**
+ * Stores the events that have no answer, then sends the messages that wait for
+ * this. A failure is reported, and the messages are sent without a stored copy.
+ * While the store does not answer, the messages wait until the page closes.
+ */
+function save() {
+  const current: Promise<void> = events.persist().then((result) => {
+    if (!result.saved) {
+      console.error("Could not save unconfirmed actions", result.error);
+    }
+    // A later event is not stored yet. The messages before it wait with it.
+    if (saving !== current) return;
+    saving = undefined;
+    release();
+  });
+  saving = current;
+}
+
+/** Sends the messages that wait, in their order. */
+function release() {
+  const messages = held;
+  held = [];
+  for (const bytes of messages) transmit(bytes);
+}
+
+/** Sends a message now, or keeps it until the socket can take it. */
+function transmit(bytes: Uint8Array<ArrayBuffer>) {
+  if (ready && socket?.readyState === WebSocket.OPEN) socket.send(bytes);
+  else if (queue.length < 256) queue.push(bytes);
+  else return false;
+  return true;
+}
+
+/** Keeps unconfirmed events retryable across a tab reload. */
 const closeSession = async () => {
-  await Promise.all([host.close(), saving]);
+  // The page can end before the store answers. The server then has the events.
+  const stored = saving;
+  saving = undefined;
+  release();
+  await Promise.all([host.close(), stored]);
 };
 
 function createHost(options: ConstructorParameters<typeof BrowserHost>[0]) {
@@ -231,12 +271,6 @@ export const host = createHost({
   },
   onTextEdit(event) {
     events.track(event, "Edit document");
-    // A pagehide callback may never get another IndexedDB task.
-    saving = events.persist().then((result) => {
-      if (!result.saved) {
-        console.error("Could not save text edits", result.error);
-      }
-    });
   },
   onOutcome(outcome) {
     events.settle(outcome).catch((error) =>
@@ -348,6 +382,8 @@ export const host = createHost({
           mountReuse = control.mountReuse;
         }
         if (control.reset) {
+          // The host sends the events of the ended session again.
+          held = [];
           listener.connected(false);
           listener.connected(true);
         } else toolbar?.receive(event.data);
@@ -410,9 +446,12 @@ export const host = createHost({
       return () => socket?.close();
     },
     send(bytes) {
-      if (ready && socket?.readyState === WebSocket.OPEN) socket.send(bytes);
-      else if (queue.length < 256) queue.push(bytes);
-      else return false;
+      // A pagehide callback may never get another IndexedDB task, so an event
+      // is stored before it is sent.
+      if (bytes[5] === 3) save();
+      if (!saving) return transmit(bytes);
+      if (held.length + queue.length >= 256) return false;
+      held.push(bytes);
       return true;
     },
     close() {

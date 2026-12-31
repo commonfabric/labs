@@ -48,6 +48,8 @@ const exact = { exact: true };
 async function open(page: Page, url: string, errors: string[]) {
   await page.addInitScript(controlWire);
   const edits: TextEdit[] = [];
+  /** The handler of each event that reached the socket. */
+  const handlers: (number | string)[] = [];
   let publication: EditorRequest | undefined;
   page.on("pageerror", (error) => errors.push(error.message));
   page.on("console", (message) => {
@@ -59,12 +61,14 @@ async function open(page: Page, url: string, errors: string[]) {
       if (typeof payload === "string") return;
       if (payload[5] === 41) {
         const event = decodeSigned(new Uint8Array(payload));
+        if (event.kind === "event") handlers.push(event.target.handler);
         if (event.kind === "event" && event.target.handler === textHandler) {
           edits.push(decodeTextEdit(event.arguments));
         }
         return;
       }
       const message = decodeClientMessage(new Uint8Array(payload));
+      if (message.kind === "event") handlers.push(message.handler);
       if (message.kind === "event" && message.handler === textHandler) {
         edits.push(decodeTextEdit(message.arguments));
       }
@@ -113,6 +117,7 @@ async function open(page: Page, url: string, errors: string[]) {
     title: input("Note title"),
     content: page.locator("cf-code-editor textarea"),
     edits,
+    handlers,
     get publication() {
       return publication;
     },
@@ -180,6 +185,37 @@ function controlWire() {
       super.send(data);
     }
   };
+}
+
+/**
+ * Keeps the store of a page busy with one transaction, so that no later write
+ * ends. The returned function lets the writes go on.
+ */
+async function occupyStore({ page }: Viewer) {
+  await page.evaluate(() =>
+    new Promise<void>((resolve, reject) => {
+      const open = indexedDB.open("cf.row");
+      open.onerror = () => reject(open.error);
+      open.onsuccess = () => {
+        const store = open.result.transaction("records", "readwrite")
+          .objectStore("records");
+        let busy = true;
+        document.addEventListener("free-store", () => {
+          busy = false;
+          open.result.close();
+        }, { once: true });
+        const wait = () => {
+          if (busy) store.get("busy").onsuccess = wait;
+        };
+        wait();
+        resolve();
+      };
+    })
+  );
+  return () =>
+    page.evaluate(() => {
+      document.dispatchEvent(new Event("free-store"));
+    });
 }
 
 /** Signs an actual directory revocation as the space owner. */
@@ -330,7 +366,9 @@ async function install(dir: string) {
 }
 
 /** Compiles the shipped source and serves it with an empty database. */
-async function exercise(visit: (alice: Viewer, bob: Viewer) => Promise<void>) {
+async function exercise(
+  visit: (alice: Viewer, bob: Viewer, errors: string[]) => Promise<void>,
+) {
   const dir = await Deno.makeTempDir();
   try {
     await install(dir);
@@ -349,7 +387,7 @@ async function exercise(visit: (alice: Viewer, bob: Viewer) => Promise<void>) {
             open(peer, origin + "1", errors),
           ]);
           expect(alice.identity).not.toBe(bob.identity);
-          await visit(alice, bob);
+          await visit(alice, bob, errors);
           await Promise.all([page.close(), peer.close()]);
           expect(errors).toEqual([]);
         } catch (error) {
@@ -525,6 +563,75 @@ describe("shared-note", { ignore: unitOnly }, () => {
       for (const viewer of viewers) {
         await confirmed(viewer, version + 1, revision + "!");
       }
+    });
+  });
+
+  it("sends an edit and a press only once they are stored, in their order", async () => {
+    await exercise(async (alice, bob, errors) => {
+      const viewers = [alice, bob];
+      const { page } = alice;
+      const held = page.locator("html[data-held='1']");
+      const pending = page.locator("cf-code-editor[data-pending=true]");
+      const both = (version: number, text: string) =>
+        Promise.all(viewers.map((viewer) => confirmed(viewer, version, text)));
+      await alice.content.press("a");
+      await both(1, "a");
+      await alice.textarea("Comment").fill("How many?");
+      await alice.click("Post comment");
+      await bob.button("Resolve").waitFor();
+
+      // The next page sends what this one stored.
+      let free = await occupyStore(alice);
+      await alice.hold();
+      await select(alice, 1);
+      await alice.content.press("b");
+      await pending.waitFor();
+      expect(await held.count()).toBe(0);
+      await free();
+      await held.waitFor({ state: "attached" });
+      await alice.reload();
+      await both(2, "ab");
+
+      free = await occupyStore(alice);
+      await alice.hold();
+      await alice.button("Resolve").click();
+      await page.getByText("Resolved", exact).waitFor();
+      expect(await held.count()).toBe(0);
+      await free();
+      await held.waitFor({ state: "attached" });
+      await alice.reload();
+      for (const viewer of viewers) await viewer.button("Reopen").waitFor();
+
+      // A press does not overtake the edit before it.
+      free = await occupyStore(alice);
+      const sent = alice.handlers.length;
+      await select(alice, 2);
+      await alice.content.press("c");
+      await pending.waitFor();
+      await alice.button("Reopen").click();
+      await page.getByText("Open", exact).waitFor();
+      expect(alice.handlers.length).toBe(sent);
+      await free();
+      await both(3, "abc");
+      await bob.button("Resolve").waitFor();
+      const [first, second, ...rest] = alice.handlers.slice(sent);
+      expect(first).toBe(textHandler);
+      expect(second).not.toBe(textHandler);
+      expect(rest).toEqual([]);
+
+      // Without a store, the page reports it and still sends.
+      await page.evaluate(() => {
+        IDBFactory.prototype.open = () => {
+          throw new Error("No store");
+        };
+      });
+      await select(alice, 3);
+      await alice.content.press("d");
+      await both(4, "abcd");
+      await page.evaluate(() => {});
+      expect(errors.splice(0).join("\n")).toContain(
+        "Could not save unconfirmed actions",
+      );
     });
   });
 
