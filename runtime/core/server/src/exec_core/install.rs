@@ -1281,11 +1281,7 @@ impl BrowserBindings {
                 },
             };
             let excluded = if self.directory_instances.is_some() {
-                store
-                    .read(|s| s.instance_owners(lineage))?
-                    .into_iter()
-                    .filter(|&id| id != owner)
-                    .collect()
+                store.read(|s| s.other_instance_owners(lineage, owner))?
             } else {
                 BTreeSet::new()
             };

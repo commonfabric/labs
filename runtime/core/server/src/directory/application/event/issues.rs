@@ -264,6 +264,9 @@ impl super::super::Subscription {
         live: &Live,
         peer: &Peer,
     ) -> Option<([u8; 32], InstancePlan, ViewId)> {
+        if self.window.plan.rules.is_empty() {
+            return None;
+        }
         let installed = self.current(live, peer, None)?;
         installed
             .sends_on_read(self.window.slot)

@@ -2,9 +2,10 @@
   "counter": {
     "load": {
       "bytes": 68479,
-      "rows": 106,
+      "rows": 50,
       "syncs": 0,
-      "transactions": 0
+      "transactions": 0,
+      "readSteps": 1562
     },
     "presses": {
       "+ Increment": {
@@ -26,7 +27,7 @@
   "habit-tracker": {
     "load": {
       "bytes": 108205,
-      "rows": 114,
+      "rows": 55,
       "syncs": 0,
       "transactions": 0
     },
@@ -43,7 +44,7 @@
   "topics": {
     "load": {
       "bytes": 94977,
-      "rows": 70,
+      "rows": 57,
       "syncs": 0,
       "transactions": 0,
       "readSteps": 2269
@@ -90,7 +91,7 @@
   "lunch-poll": {
     "load": {
       "bytes": 146364,
-      "rows": 108,
+      "rows": 48,
       "syncs": 0,
       "transactions": 0
     },
@@ -128,7 +129,7 @@
   "shared-note": {
     "load": {
       "bytes": 157368,
-      "rows": 117,
+      "rows": 61,
       "syncs": 0,
       "transactions": 0
     },
@@ -166,9 +167,10 @@
   "budget-tracker": {
     "load": {
       "bytes": 158354,
-      "rows": 157,
+      "rows": 100,
       "syncs": 0,
-      "transactions": 0
+      "transactions": 0,
+      "readSteps": 4270
     },
     "presses": {
       "Add Expense": {
@@ -190,7 +192,7 @@
   "project-list": {
     "load": {
       "bytes": 144313,
-      "rows": 106,
+      "rows": 50,
       "syncs": 0,
       "transactions": 0
     },
@@ -214,7 +216,7 @@
   "battleship": {
     "load": {
       "bytes": 288841,
-      "rows": 106,
+      "rows": 50,
       "syncs": 0,
       "transactions": 0
     },
@@ -245,47 +247,53 @@
   "many-spaces": {
     "load": {
       "bytes": 93724,
-      "rows": 130,
+      "rows": 52,
       "syncs": 0,
-      "transactions": 0
+      "transactions": 0,
+      "readSteps": 1855
     },
     "presses": {
       "Star Counter 3": {
         "local": true,
         "bytes": 5915,
-        "rows": 52,
+        "rows": 31,
         "syncs": 1,
-        "transactions": 1
+        "transactions": 1,
+        "readSteps": 1015
       },
       "Unstar Counter 3": {
         "local": true,
         "bytes": 5911,
-        "rows": 49,
+        "rows": 28,
         "syncs": 1,
-        "transactions": 1
+        "transactions": 1,
+        "readSteps": 917
       },
       "Increment Counter 3": {
         "local": true,
         "bytes": 6007,
-        "rows": 36,
+        "rows": 15,
         "syncs": 1,
-        "transactions": 1
+        "transactions": 1,
+        "readSteps": 413
       },
       "Decrement Counter 3": {
         "local": true,
         "bytes": 6007,
-        "rows": 39,
+        "rows": 18,
         "syncs": 1,
-        "transactions": 1
+        "transactions": 1,
+        "readSteps": 511
       }
     }
   },
   "long-list": {
     "load": {
       "bytes": 79694,
-      "rows": 129,
+      "rows": 71,
       "syncs": 0,
-      "transactions": 0
+      "transactions": 0,
+      "readSteps": 2179
     },
     "presses": {
       "Mark 1.3": {
@@ -322,7 +330,7 @@
   "bar-42": {
     "load": {
       "bytes": 270952,
-      "rows": 65,
+      "rows": 50,
       "syncs": 0,
       "transactions": 0
     },
@@ -364,7 +372,7 @@
   "cuttings": {
     "load": {
       "bytes": 205847,
-      "rows": 65,
+      "rows": 50,
       "syncs": 0,
       "transactions": 0
     },
@@ -388,7 +396,7 @@
   "do-you-know-anyone-notebook": {
     "load": {
       "bytes": 115550,
-      "rows": 109,
+      "rows": 50,
       "syncs": 0,
       "transactions": 0
     },
@@ -412,7 +420,7 @@
   "do-you-know-anyone": {
     "load": {
       "bytes": 120637,
-      "rows": 114,
+      "rows": 49,
       "syncs": 0,
       "transactions": 0
     },
@@ -421,7 +429,7 @@
   "laundry-room": {
     "load": {
       "bytes": 430015,
-      "rows": 117,
+      "rows": 50,
       "syncs": 0,
       "transactions": 0
     },
@@ -445,7 +453,7 @@
   "line-4-is-bruno": {
     "load": {
       "bytes": 1092864,
-      "rows": 130,
+      "rows": 50,
       "syncs": 0,
       "transactions": 0
     },
@@ -483,7 +491,7 @@
   "line-4-blank-network": {
     "load": {
       "bytes": 428562,
-      "rows": 129,
+      "rows": 50,
       "syncs": 0,
       "transactions": 0
     },
@@ -507,7 +515,7 @@
   "mikas-shop": {
     "load": {
       "bytes": 786958,
-      "rows": 124,
+      "rows": 50,
       "syncs": 0,
       "transactions": 0
     },
@@ -531,7 +539,7 @@
   "nine-assumptions": {
     "load": {
       "bytes": 240305,
-      "rows": 120,
+      "rows": 51,
       "syncs": 0,
       "transactions": 0
     },
@@ -540,7 +548,7 @@
   "nine-part-machine": {
     "load": {
       "bytes": 154614,
-      "rows": 111,
+      "rows": 48,
       "syncs": 0,
       "transactions": 0
     },
@@ -564,7 +572,7 @@
   "nine-part-machine-box-office": {
     "load": {
       "bytes": 78507,
-      "rows": 108,
+      "rows": 48,
       "syncs": 0,
       "transactions": 0
     },
@@ -573,7 +581,7 @@
   "oat-milk-court": {
     "load": {
       "bytes": 257995,
-      "rows": 117,
+      "rows": 50,
       "syncs": 0,
       "transactions": 0
     },
@@ -582,7 +590,7 @@
   "one-paragraph": {
     "load": {
       "bytes": 182523,
-      "rows": 116,
+      "rows": 50,
       "syncs": 0,
       "transactions": 0
     },
@@ -591,7 +599,7 @@
   "oven-2-is-lying": {
     "load": {
       "bytes": 281301,
-      "rows": 132,
+      "rows": 51,
       "syncs": 0,
       "transactions": 0
     },
@@ -600,7 +608,7 @@
   "shadow-line": {
     "load": {
       "bytes": 163392,
-      "rows": 114,
+      "rows": 49,
       "syncs": 0,
       "transactions": 0
     },
@@ -624,7 +632,7 @@
   "snowed-at-christmas": {
     "load": {
       "bytes": 379956,
-      "rows": 124,
+      "rows": 50,
       "syncs": 0,
       "transactions": 0
     },
@@ -669,7 +677,7 @@
   "two-sleeves": {
     "load": {
       "bytes": 1189002,
-      "rows": 127,
+      "rows": 50,
       "syncs": 0,
       "transactions": 0
     },
