@@ -1920,7 +1920,8 @@ impl BrowserBindings {
                         tab,
                     },
                     run,
-                    from_tab.then_some(&carried),
+                    // A page can send its event again after it has moved on.
+                    (from_tab || carried != Default::default()).then_some(&carried),
                     fuel,
                     &mut result,
                 )
@@ -1982,10 +1983,13 @@ impl BrowserBindings {
             if !edits.is_empty() {
                 self.session_edits.insert(request.ingress(), edits);
             }
+            let named = self.roots.sessions.get(&actor.id);
+            let named = named.is_some_and(|session| session.called_values);
             let results = left.iter_mut().filter_map(|left| {
+                let own = left.instance == policy.instance;
                 Some(client::SessionResult {
                     event: message.client_event_id.clone(),
-                    called: (left.instance != policy.instance).then_some(left.instance),
+                    called: left.names_instance(own, named).then_some(left.instance),
                     plan: left.plan,
                     changes: left.changes.take()?,
                 })
@@ -1995,13 +1999,15 @@ impl BrowserBindings {
                 self.session_results.insert(request.ingress(), results);
             }
         }
-        left.retain(|left| from_tab && !(left.fields.is_empty() && left.given.is_empty()));
+        left.retain(|left| {
+            from_tab && !(left.fields.is_empty() && left.lists.is_empty() && left.given.is_empty())
+        });
         for left in &left {
             let mount = (self.roots.space, left.instance, left.plan);
-            let given = left.given.iter().map(|field| (mount, field.clone()));
             let values = columns::SessionValues {
                 fields: [(mount, left.fields.clone())].into(),
-                given: given.collect(),
+                lists: left.lists.iter().map(|&id| (mount, id)).collect(),
+                given: left.given.iter().map(|f| (mount, f.clone())).collect(),
                 ..Default::default()
             };
             self.columns

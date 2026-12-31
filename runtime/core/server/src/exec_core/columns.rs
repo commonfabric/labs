@@ -19,9 +19,12 @@ pub(crate) struct SessionValues {
     /// Session fields that the browser does not write itself: those of an
     /// instance that the server draws inside a page, or that a page calls.
     pub fields: BTreeMap<Mount, Controls>,
-    /// Session fields that a verb wrote which another instance called, and which
-    /// made a call itself. They can hold data of the space
-    /// ([`commonfabric_core_exec::across::page::Inputs`]).
+    /// Session lists that a called verb changed. Only the browser has their rows,
+    /// and it can still be waiting for them.
+    pub lists: BTreeSet<(Mount, RelationId)>,
+    /// Session fields that a called verb wrote. They can hold data of the space
+    /// ([`commonfabric_core_exec::across::page::Inputs`]), and so can what the
+    /// tab makes of them later. So they stay here as long as the session.
     pub given: BTreeSet<(Mount, FieldUse)>,
 }
 
@@ -30,7 +33,10 @@ pub(crate) type Mount = ([u8; 32], [u8; 32], PlanHash);
 
 impl SessionValues {
     fn is_empty(&self) -> bool {
-        self.columns.is_empty() && self.fields.is_empty() && self.given.is_empty()
+        self.columns.is_empty()
+            && self.fields.is_empty()
+            && self.lists.is_empty()
+            && self.given.is_empty()
     }
 
     /// Later values replace earlier ones, field by field.
@@ -39,13 +45,27 @@ impl SessionValues {
         for (mount, fields) in later.fields {
             self.fields.entry(mount).or_default().extend(fields);
         }
+        self.lists.extend(later.lists);
         self.given.extend(later.given);
+    }
+
+    /// The lists of one instance that a called verb changed.
+    pub(crate) fn lists_of(&self, mount: &Mount) -> BTreeSet<RelationId> {
+        let lists = self.lists.iter().filter(|(at, _)| at == mount);
+        lists.map(|&(_, id)| id).collect()
+    }
+
+    /// Whether a called verb changed the tab's fields or lists of this instance.
+    pub(crate) fn gives(&self, instance: [u8; 32]) -> bool {
+        self.lists.iter().any(|(mount, _)| mount.1 == instance)
+            || self.given.iter().any(|(mount, _)| mount.1 == instance)
     }
 
     fn spaces(&self) -> BTreeSet<[u8; 32]> {
         let columns = self.columns.keys().map(|key| key.0);
         columns
             .chain(self.fields.keys().map(|mount| mount.0))
+            .chain(self.lists.iter().map(|(mount, _)| mount.0))
             .chain(self.given.iter().map(|(mount, _)| mount.0))
             .collect()
     }
@@ -64,8 +84,11 @@ impl SessionValues {
                     .saturating_add(field.references.len() * size_of::<[u8; 36]>())
             })
         });
+        let lists = self.lists.len() * size_of::<(Mount, RelationId)>();
         let given = self.given.len() * size_of::<(Mount, FieldUse)>();
-        columns.chain(fields).fold(given, usize::saturating_add)
+        columns
+            .chain(fields)
+            .fold(lists + given, usize::saturating_add)
     }
 }
 
@@ -145,6 +168,12 @@ impl Sessions {
             values
                 .fields
                 .retain(|mount, _| mount.0 != space || !remove(&mount.1, None));
+            values
+                .lists
+                .retain(|(mount, _)| mount.0 != space || !remove(&mount.1, None));
+            values
+                .given
+                .retain(|(mount, _)| mount.0 != space || !remove(&mount.1, None));
             values.spaces().contains(&space)
         });
         if entries.is_empty() {
@@ -415,8 +444,6 @@ pub(crate) struct Tab {
     handlers: Vec<HandlerId>,
     changes: Vec<commonfabric_core_exec::runtime::Staged>,
     allocations: commonfabric_core_ir::plan::PlanTable<Id, client::Creation>,
-    /// What called handlers wrote that made a call themselves.
-    pub given: BTreeSet<FieldUse>,
 }
 
 impl Tab {
@@ -433,8 +460,9 @@ impl Tab {
 
     /// Puts the values that the event brings for one instance into its world.
     /// `source` is the dictionary of their labels, if it is not `labels`, and
-    /// `supplied` the label of what the person states. Returns nothing if the
-    /// plan does not admit one of them.
+    /// `supplied` the label of what the person states. The browser can have the
+    /// values of an earlier version of the plan. A verb cannot read one that has no
+    /// place in this version. Returns nothing if a value names no person.
     #[allow(clippy::too_many_arguments)]
     pub fn carry(
         &mut self,
@@ -462,18 +490,17 @@ impl Tab {
             if *key != client::session_key(policy.instance, key.relation, policy.partition) {
                 continue;
             }
-            let relation = plan.relations.get(&key.relation)?;
-            let ty = &relation.fields.get(field)?.ty;
-            if relation.scope != Scope::PerSession || relation.presence() {
-                return None;
-            }
+            let relation = plan.relations.get(&key.relation);
+            let relation = relation.filter(|r| r.scope == Scope::PerSession && !r.presence());
+            let Some(def) = relation.and_then(|relation| relation.fields.get(field)) else {
+                continue;
+            };
             let slot = (key.clone(), *field);
-            if matches!(*value.value, Value::Reason(_)) {
+            if matches!(*value.value, Value::Reason(_))
+                || !client::valid_input(plan, &def.ty, value)
+            {
                 self.withheld.insert(slot);
                 continue;
-            }
-            if !client::valid_input(plan, ty, value) {
-                return None;
             }
             let value = admit(value)?;
             if let Some(row) = world.rows.get_mut(key) {
@@ -484,16 +511,14 @@ impl Tab {
         let Some(lists) = carried.called.get(&policy.instance) else {
             return Some(());
         };
-        if !client::tab_lists::valid_called(plan, policy, lists) {
-            return None;
-        }
         let mut stated = client::tab_lists::TabLists::new();
         for (&id, rows) in lists {
             // The event's own handler can read this list too.
             if self.lists.contains(&id) {
                 continue;
             }
-            let Some(rows) = rows else {
+            let fits = client::tab_lists::fits_called(plan, policy, id, rows.as_deref());
+            let Some(rows) = rows.as_ref().filter(|_| fits) else {
                 self.withheld_lists.insert(id);
                 continue;
             };
@@ -507,6 +532,12 @@ impl Tab {
         self.lists.extend(stated.keys());
         self.unchecked = stated;
         Some(())
+    }
+
+    /// Notes the lists that an earlier event of the session left with rows which
+    /// this one can lack.
+    pub fn expect(&mut self, lists: BTreeSet<RelationId>) {
+        self.withheld_lists.extend(lists);
     }
 
     /// Whether the person may name every row that the brought rows refer to. They
@@ -566,9 +597,6 @@ impl Tab {
         stored: impl Fn(&commonfabric_core_exec::RowKey) -> bool,
     ) -> &[commonfabric_core_exec::runtime::Staged] {
         let first = self.changes.len();
-        let mut sends = run.changes.iter();
-        let calls = sends.any(|entry| matches!(entry.change, Change::SendMember(..)));
-        let given = calls && !(self.of_event && self.handlers.is_empty());
         for entry in std::mem::take(&mut run.changes) {
             let of_tab = match &entry.change {
                 Change::Create(key, _)
@@ -585,12 +613,6 @@ impl Tab {
             }
             if let Change::Set(key, field, _) = &entry.change {
                 self.fields.insert((key.clone(), *field));
-                if given {
-                    self.given.insert(FieldUse {
-                        relation: key.relation,
-                        field: *field,
-                    });
-                }
             }
             self.changes.push(entry);
         }
@@ -642,8 +664,41 @@ impl Tab {
         client::called_writes(plan, &self.changes, instance, partition, labels)
     }
 
+    /// The fields that called handlers set.
+    pub fn given(&self, (instance, partition): Owner) -> BTreeSet<FieldUse> {
+        let changes = self.changes[self.own..].iter();
+        let fields = changes.filter_map(|entry| match &entry.change {
+            Change::Set(key, field, _)
+                if *key == client::session_key(instance, key.relation, partition) =>
+            {
+                Some(FieldUse {
+                    relation: key.relation,
+                    field: *field,
+                })
+            }
+            _ => None,
+        });
+        fields.collect()
+    }
+
+    /// The lists that called handlers changed.
+    pub fn changed_lists(&self, (instance, partition): Owner) -> BTreeSet<RelationId> {
+        let changes = self.changes[self.own..].iter();
+        let keys = changes.filter_map(|entry| match &entry.change {
+            Change::Create(key, _)
+            | Change::Remove(key)
+            | Change::Set(key, ..)
+            | Change::MoveAfter(key, _) => Some(key),
+            _ => None,
+        });
+        keys.filter(|key| **key != client::session_key(instance, key.relation, partition))
+            .map(|key| key.relation)
+            .collect()
+    }
+
     /// What the browser learns of the changes. Refused if it would not learn what
-    /// a called handler changed, and would go on with other values.
+    /// a called handler changed, and would go on with other values. A browser of an
+    /// earlier build learns nothing of another instance and keeps its values.
     pub fn left(
         &self,
         plan: &ExecutablePlan,
@@ -663,6 +718,9 @@ impl Tab {
         };
         let left = client::tab_changes(plan, &ran, world, owner, labels, delivery);
         let called = &self.changes[self.own..];
+        if !self.of_event && told == client::Told::Nothing {
+            return Ok(None);
+        }
         if client::hides_list(plan, called, owner, left.as_ref())
             || self.of_event && client::hides_field(plan, called, owner, left.as_ref())
         {
@@ -703,18 +761,49 @@ impl BrowserBindings {
             .fields
             .get(&mount)
             .cloned();
-        if let Some(view) = overlay {
-            let staged = self.columns.0.lock().expect("pending columns");
-            for (&(session, ingress), values) in staged.iter() {
-                if session == id
-                    && view.applied(ingress)
-                    && let Some(later) = values.fields.get(&mount)
-                {
-                    fields.get_or_insert_default().extend(later.clone());
-                }
+        self.staged_values(id, overlay, |values| {
+            if let Some(later) = values.fields.get(&mount) {
+                fields.get_or_insert_default().extend(later.clone());
+            }
+        });
+        fields
+    }
+
+    /// Visits what the earlier events of a batch left for the session.
+    fn staged_values(
+        &self,
+        id: SessionId,
+        overlay: Option<&OverlayView>,
+        mut visit: impl FnMut(&SessionValues),
+    ) {
+        let Some(view) = overlay else { return };
+        let staged = self.columns.0.lock().expect("pending columns");
+        for (&(session, ingress), values) in staged.iter() {
+            if session == id && view.applied(ingress) {
+                visit(values);
             }
         }
-        fields
+    }
+
+    /// The lists of an instance that called verbs changed for this session, after
+    /// the same events as in [`Self::session_fields`].
+    pub(super) fn session_lists(
+        &self,
+        id: SessionId,
+        (instance, plan): ([u8; 32], PlanHash),
+        overlay: Option<&OverlayView>,
+    ) -> BTreeSet<RelationId> {
+        let mount = (self.roots.space, instance, plan);
+        let mut lists = BTreeSet::new();
+        let connection = self
+            .directory_links
+            .get(&id)
+            .and_then(|link| link.columns());
+        if let Some(connection) = connection {
+            lists = connection.lock().expect("session values").lists_of(&mount);
+        }
+        self.staged_values(id, overlay, |values| lists.extend(values.lists_of(&mount)));
+        lists
     }
 
     /// Puts the fields that the server holds into the world of the instance.

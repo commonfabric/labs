@@ -1016,20 +1016,42 @@ impl Execution<'_> {
         values.fields.get(&mount).cloned()
     }
 
-    /// The session fields of an instance that a called verb wrote which made a call
-    /// itself, under any version of the plan.
+    /// The lists of an instance that called verbs changed for this session.
+    pub(super) fn session_lists(
+        &self,
+        peer: &Peer,
+        instance: [u8; 32],
+        hash: PlanHash,
+    ) -> std::collections::BTreeSet<RelationId> {
+        let values = peer.columns.lock().expect("session values");
+        let space = self.core.map(|core| core.space_id());
+        space.map_or_else(Default::default, |space| {
+            values.lists_of(&(space, instance, hash))
+        })
+    }
+
+    /// The session fields of an instance that called verbs wrote, under any version
+    /// of the plan: those that the browser has `stated`, and those that only the
+    /// server knows of.
     pub(super) fn given_fields(
         &self,
         peer: &Peer,
         instance: [u8; 32],
+        plan: &ExecutablePlan,
+        stated: &commonfabric_core_ir::plan::PlanSet<FieldUse>,
     ) -> std::collections::BTreeSet<FieldUse> {
+        let mut given: std::collections::BTreeSet<_> = stated.iter().cloned().collect();
         let values = peer.columns.lock().expect("session values");
         let space = self.core.map(|core| core.space_id());
-        let given = values.given.iter();
+        let here = |mount: &crate::exec_core::columns::Mount| {
+            Some(mount.0) == space && mount.1 == instance
+        };
+        let fields = values.given.iter().filter(|(mount, _)| here(mount));
+        given.extend(fields.map(|(_, field)| field.clone()));
+        for (_, relation) in values.lists.iter().filter(|(mount, _)| here(mount)) {
+            given.extend(client::tab_lists::given_list(plan, *relation));
+        }
         given
-            .filter(|((at, id, _), _)| Some(*at) == space && *id == instance)
-            .map(|(_, field)| field.clone())
-            .collect()
     }
 
     /// Adds those fields to the rows of an instance. An instance with a page of

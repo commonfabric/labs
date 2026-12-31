@@ -1164,10 +1164,31 @@ server's durable store (DATA-24).
     instance. The server holds the fields for as long as the session lasts, so
     this concerns a field only once the tab continues with a new session
     (CLIENT-7).
+  - The value or the rows do not fit the current plan of the instance, and the
+    browser does not have that plan yet. A value whose field that plan no
+    longer has is left out instead.
 
   If a called verb reads such a field or list, the server refuses the event as
   unavailable. It does not read another value instead, since the tab holds one
   that it does not know.
+
+  The message also names the fields of the event's own instance that a called
+  verb has written in this tab, and the fields of each list that one has
+  changed. The caller can have taken what it sent from data that the space
+  stores. If the event calls another space, the server labels what the handler
+  sends accordingly (XSPACE-68).
+
+  Until an event has its answer, the browser does not know what the verbs that
+  it called left in the tab. A new gesture waits for that answer if both of
+  these hold:
+  - The earlier event called an instance whose exported verbs can change a
+    session-scope field or list. If the browser cannot tell which instances the
+    event called, it can have called every one.
+  - The new gesture can read the same field or list, because it calls that
+    instance too or runs a handler of it.
+
+  The later gestures of the page then wait as well, in their order. A called
+  verb that changes only stored rows makes no gesture wait.
   An event with no tab behind it, such as one from a rule or from `cf call`,
   reads the defaults, and what it writes to session-scope rows ends with it. A
   press that calls a verb in another space belongs to its tab in the same way,
@@ -1248,7 +1269,8 @@ server's durable store (DATA-24).
   whether the handler of the page or another verb called it. The server's run
   of the verb decides the value, since the browser can lack the rows and the
   plan of the called instance. The outcome comes with one result for each
-  instance that has changes, and names the instance. A result has the fields,
+  instance that has changes, and names the instance. The result for the event's
+  own instance names it too if a called verb changed the tab there. A result has the fields,
   and the steps of CLIENT-143 for the lists. If a handler calls an instance
   more than once, or a verb calls back into the instance of the event, the
   result has what all these runs left, and the later write of a field counts.
@@ -1261,7 +1283,8 @@ server's durable store (DATA-24).
   opens later, no other tab does, and a refused event changes nothing. The
   server keeps the session-scope fields of an instance that it draws inside a
   page, or that a page calls, in memory for as long as the session lasts. It
-  keeps no list. It drops what a call writes when no tab is behind it. It
+  keeps no list, only the names of the lists and fields that called verbs have
+  changed. It drops what a call writes when no tab is behind it. It
   sends these values only to a session that understands `called-values`. In
   any other tab the event commits, and the fields and lists of the called
   instance stay as they are there.

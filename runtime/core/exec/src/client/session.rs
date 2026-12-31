@@ -16,7 +16,7 @@ use commonfabric_core_kernel::Label;
 #[derive(Clone, Debug, PartialEq)]
 pub struct SessionResult {
     pub event: Vec<u8>,
-    /// The instance that the changes belong to, if a handler called its verb.
+    /// The instance that the changes belong to, if a called verb made some of them.
     /// Otherwise they are those of the instance that got the event.
     pub called: Option<[u8; 32]>,
     /// The plan that declares the fields.
@@ -545,10 +545,125 @@ pub(super) struct Unshown {
     pub lost: bool,
 }
 
+/// What called verbs changed in the tab.
+#[derive(Default)]
+pub(super) struct Given {
+    fields: PlanSet<FieldUse>,
+    lists: PlanSet<RelationId>,
+}
+
+/// The instances whose verbs an event calls.
+pub(super) struct Calls {
+    /// Those that this browser's run of the handler called.
+    instances: Vec<[u8; 32]>,
+    /// Whether the event calls no other one.
+    known: bool,
+}
+
+impl Calls {
+    /// Whether the event can call this instance.
+    fn reach(&self, instance: &[u8]) -> bool {
+        !self.known || self.instances.iter().any(|called| called == instance)
+    }
+}
+
 impl BrowserCore {
+    /// The instances that a handler calls. `run` is this browser's run of it, if
+    /// it could make one. This browser cannot know the instances without a run,
+    /// after one that read stored values, or if a called instance can pass the
+    /// call on.
+    pub(super) fn calls(&self, policy: &BrowserPolicy, run: Option<Run>) -> Calls {
+        let mut calls = Calls {
+            instances: vec![],
+            known: false,
+        };
+        let Some(run) = run.filter(|run| run.result.is_ok()) else {
+            return calls;
+        };
+        // This browser can lack what the run read from the space, and then the
+        // run used a default.
+        calls.known = !run.observations.stored;
+        for entry in &run.changes {
+            if let RowChange::SendMember(target, ..) = &entry.change
+                && let Value::Reference(Reference::Handle(id)) = &*target.value
+            {
+                calls.instances.push(*id.as_bytes());
+                let plan = policy.members.get(id);
+                calls.known &= plan.is_some_and(|plan| {
+                    self.plans.get(plan).is_some_and(|plan| {
+                        let plan = plan.verified();
+                        let mut verbs = plan.interface.verbs.values();
+                        plan.interface.delegate.is_none()
+                            && !verbs.any(|verb| calls_member(&plan, verb.handler))
+                    })
+                });
+            }
+        }
+        calls
+    }
+
+    /// The pending events that can still change values of the tab which an event
+    /// of `page` reads. Only the server runs the verbs that they call, so this
+    /// browser has the new values once it has the answer. `own` is the handler of
+    /// the event if it belongs to the page's instance. The browser has no value of
+    /// an instance whose plan it lacks. The event then states none.
+    pub(super) fn awaited(
+        &self,
+        page: &BrowserSubscription,
+        policy: &BrowserPolicy,
+        own: Option<HandlerId>,
+        calls: Option<&Calls>,
+    ) -> Vec<Vec<u8>> {
+        let space = &page.space;
+        let earlier = || self.pending.iter().filter(|event| event.space == *space);
+        if !earlier().any(|event| event.calls.is_some() || !event.known) {
+            return vec![];
+        }
+        let members = policy.members.iter();
+        let mut instances: PlanTable<&[u8], PlanHash> = members
+            .map(|(id, &plan)| (id.as_bytes().as_slice(), plan))
+            .collect();
+        for shown in self.snapshots.values() {
+            let shown = &shown.request;
+            if shown.space == *space {
+                instances.insert(&shown.instance, shown.plan);
+            }
+        }
+        let mut awaited = PlanSet::new();
+        for (instance, plan) in instances {
+            let Some(plan) = self.plans.get(&plan) else {
+                continue;
+            };
+            let plan = plan.verified();
+            let called = calls.is_some_and(|calls| calls.reach(instance));
+            let verbs = plan.interface.verbs.values().map(|verb| verb.handler);
+            let own = own.filter(|_| *instance == *page.instance);
+            let readers = verbs.filter(|_| called).chain(own);
+            let readers: Vec<_> = readers
+                .filter_map(|handler| plan.handlers.get(&handler))
+                .collect();
+            let changed = verbs_change(&plan, &readers);
+            for event in earlier() {
+                let by_verb = changed
+                    && event
+                        .calls
+                        .as_ref()
+                        .is_some_and(|calls| calls.reach(instance));
+                // The browser could not run this handler of the instance itself.
+                let by_handler =
+                    called && event.instance == instance && event.changes_tab && !event.known;
+                if by_verb || by_handler {
+                    awaited.insert(event.id.clone());
+                }
+            }
+        }
+        awaited.into_iter().collect()
+    }
+
     /// Takes what the server's run left in the tab for an instance whose verb a
     /// handler of a pending event called.
     pub(super) fn called_session(&mut self, index: usize, left: SessionResult) {
+        self.note_given(index, &left);
         let event = &self.pending[index];
         // Outcomes arrive in the order of their events.
         self.unshown.retain_mut(|earlier| {
@@ -569,6 +684,43 @@ impl BrowserCore {
             left,
             lost: false,
         });
+    }
+
+    /// Notes what the verbs that an event called changed in the instance that the
+    /// result names.
+    pub(super) fn note_given(&mut self, index: usize, left: &SessionResult) {
+        let Some(instance) = left.called else {
+            return;
+        };
+        let event = &self.pending[index];
+        let changes = &left.changes;
+        let fields = changes.fields.iter().flatten().map(|(field, _)| field);
+        let fields = fields.chain(changes.kept.iter().map(|(field, _)| field));
+        let given = self.given.entry((event.space.clone(), instance));
+        let given = given.or_default();
+        given.fields.extend(fields.cloned());
+        let lists = changes.lists.iter().flatten().map(|(id, _)| *id);
+        given.lists.extend(lists);
+    }
+
+    /// The fields of a page's own instance that called verbs wrote. What the tab
+    /// makes of them later can still hold the same data, so each stays in the set.
+    pub(super) fn given(
+        &self,
+        page: &BrowserSubscription,
+        plan: &ExecutablePlan,
+    ) -> PlanSet<FieldUse> {
+        let instance = <[u8; 32]>::try_from(page.instance.as_slice());
+        let given = instance.ok().and_then(|instance| {
+            let at = (page.space.clone(), instance);
+            self.given.get(&at)
+        });
+        let Some(given) = given else {
+            return PlanSet::new();
+        };
+        let lists = given.lists.iter();
+        let lists = lists.flat_map(|&id| tab_lists::given_list(plan, id));
+        given.fields.iter().cloned().chain(lists).collect()
     }
 
     /// Makes the values of instances final whose plan is here.
@@ -612,43 +764,20 @@ impl BrowserCore {
 
     /// What this tab has changed in other instances and one of their verbs can
     /// read. The server runs the verbs that a handler calls, and the event names
-    /// these fields and lists (CLIENT-53). `run` is this browser's run of the
-    /// handler, if it could make one. A field or list has its value if the server
-    /// may have it and the run called the instance. All have theirs if this browser
-    /// cannot know the called instances: without a run, after one that read stored
-    /// values, or if a called instance can pass the call on.
+    /// these fields and lists (CLIENT-53). A field or list has its value if the
+    /// server may have it and the event can call the instance.
     pub(super) fn called_values(
         &mut self,
         space: &[u8],
         policy: &BrowserPolicy,
-        run: Option<Run>,
+        calls: &Calls,
     ) -> Result<TabValues, Refusal> {
-        let mut called = vec![];
-        let mut known = false;
-        if let Some(run) = run
-            && run.result.is_ok()
-        {
-            // This browser can lack what the run read from the space, and then
-            // the run used a default.
-            known = !run.observations.stored;
-            for entry in &run.changes {
-                if let RowChange::SendMember(target, ..) = &entry.change
-                    && let Value::Reference(Reference::Handle(id)) = &*target.value
-                {
-                    called.push(*id.as_bytes());
-                    let plan = policy.members.get(id);
-                    known &= plan.is_some_and(|plan| {
-                        self.plans.get(plan).is_some_and(|plan| {
-                            let plan = plan.verified();
-                            let mut verbs = plan.interface.verbs.values();
-                            plan.interface.delegate.is_none()
-                                && !verbs.any(|verb| calls_member(&plan, verb.handler))
-                        })
-                    });
-                }
-            }
-        }
-        let sends = |instance: &[u8; 32]| !known || called.contains(instance);
+        let sends = |instance: &[u8; 32]| calls.reach(instance);
+        // An instance can have a new version of its pattern since the tab got a value.
+        let latest = |instance: &[u8; 32], hash: PlanHash| {
+            let latest = policy.members.get(&Id::from_bytes(*instance));
+            latest.copied().filter(|latest| *latest != hash)
+        };
         let mut edits = vec![];
         // The changes of the lists of each instance, and its plan.
         let mut rows = PlanTable::<[u8; 32], (PlanHash, Vec<(u64, Staged)>)>::new();
@@ -660,7 +789,15 @@ impl BrowserCore {
                 let Ok(instance) = <[u8; 32]>::try_from(instance) else {
                     return;
                 };
+                let latest = latest(&instance, plan);
+                let next = latest.and_then(|latest| Some((latest, self.plans.get(&latest)?)));
                 for entry in entries {
+                    if let Some((_, next)) = &next
+                        && !fits(next.verified().executable(), entry)
+                    {
+                        continue;
+                    }
+                    let plan = next.as_ref().map_or(plan, |(latest, _)| *latest);
                     let (RowChange::Set(row, ..)
                     | RowChange::Create(row, _)
                     | RowChange::MoveAfter(row, _)
@@ -832,6 +969,32 @@ pub(super) fn verbs_read(plan: &ExecutablePlan, field: &FieldUse) -> bool {
         let mut columns = reads.through_parameters.values();
         reads.fields.contains(field) || columns.any(|fields| fields.contains(&field.field))
     })
+}
+
+/// Whether a verb of the plan can change a value of the tab that one of the
+/// `readers` reads.
+fn verbs_change(plan: &ExecutablePlan, readers: &[&HandlerDef]) -> bool {
+    let reads = |slot: &FieldUse| {
+        readers.iter().any(|reader| {
+            let reads = &reader.effects.reads;
+            let mut columns = reads.through_parameters.values();
+            reads.fields.contains(slot) || columns.any(|fields| fields.contains(&slot.field))
+        })
+    };
+    let lists = |id: &RelationId| {
+        plan.relations[id].scope == Scope::PerSession
+            && readers.iter().any(|reader| {
+                let reads = &reader.effects.reads;
+                reads.relations.contains(id) || reads.fields.iter().any(|f| f.relation == *id)
+            })
+    };
+    !readers.is_empty()
+        && plan.interface.verbs.values().any(|verb| {
+            let def = &plan.handlers[&verb.handler];
+            let effects = &def.effects;
+            session_writes(plan, def).iter().any(reads)
+                || effects.creates.iter().chain(&effects.removes).any(lists)
+        })
 }
 
 /// Whether the handler can call the verb of an instance that a reference names.

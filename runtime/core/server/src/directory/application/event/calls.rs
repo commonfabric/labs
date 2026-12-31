@@ -519,7 +519,8 @@ impl Execution<'_> {
     }
 
     /// Checks a handler's only change as a call into another space. Returns
-    /// `None` if it is not one. `paired` is true for an event that also
+    /// `None` if it is not one. The browser has `stated` which of the session's
+    /// fields a called verb wrote. `paired` is true for an event that also
     /// carries an edit.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn outgoing(
@@ -532,6 +533,7 @@ impl Execution<'_> {
         world: &World,
         home_inputs: &BTreeMap<InputId, Datum>,
         known: &BTreeMap<Id, ExternalInstance>,
+        stated: &commonfabric_core_ir::plan::PlanSet<FieldUse>,
         paired: bool,
         labels: &mut LabelDictionary,
     ) -> Result<Option<Outgoing>, ReasonClass> {
@@ -607,7 +609,7 @@ impl Execution<'_> {
                 .into_keys()
                 .chain(home_inputs.keys().copied())
                 .collect(),
-            given: self.given_fields(peer, instance),
+            given: self.given_fields(peer, instance, plan, stated),
         };
         let page = page(plan, &inputs, handler);
         // The page can also show the exports of other instances and send them.

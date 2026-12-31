@@ -1836,7 +1836,10 @@ impl Live {
                                 changes,
                             };
                             let own = ui.and_then(|ui| ui.returned.take());
-                            let own = own.map(|changes| result(None, installed.hash, changes));
+                            // It names its instance if a verb that the event called
+                            // changed the tab here.
+                            let given = session.gives(instance).then_some(instance);
+                            let own = own.map(|changes| result(given, installed.hash, changes));
                             let called = called
                                 .into_iter()
                                 .map(|c| result(Some(c.instance), c.plan, c.changes));
@@ -2852,6 +2855,21 @@ fn handler_site(instance: [u8; 32], effect: EffectId) -> SiteId {
     SiteId(commonfabric_core_ir::bundle::content_hash(&bytes))
 }
 
+/// The tab's values of other instances that an event brings.
+fn carried_values(
+    carried: &mut columns::Carried,
+) -> impl Iterator<Item = &mut commonfabric_core_exec::Datum> {
+    let lists = carried
+        .called
+        .values_mut()
+        .flat_map(|lists| lists.values_mut());
+    let listed = lists
+        .flatten()
+        .flatten()
+        .flat_map(|row| row.fields.values_mut());
+    carried.fields.values_mut().chain(listed)
+}
+
 impl Execution<'_> {
     /// The service with this name, if it takes requests from this space. The
     /// commit checks the space too, also for a replayed event, which has no `core`.
@@ -3714,7 +3732,14 @@ impl Execution<'_> {
             // Its label therefore applies before the limit on field reads.
             if let Some(live) = self.live {
                 let branch = installed.branch.as_ref().map(|(view, _)| view.branch_id);
-                for &(id, _) in &kept {
+                let mut named: std::collections::BTreeSet<_> =
+                    kept.iter().map(|&(id, _)| id).collect();
+                for value in carried_values(&mut carried) {
+                    super::inputs::store_handles(value, &mut external)
+                        .ok_or(ReasonClass::Invalid)?;
+                    named.extend(value.instances());
+                }
+                for id in named {
                     if !external.contains_key(&id)
                         && let Some((_, existence)) = live.visible_instance(peer, id, branch)
                         && existence != Default::default()
@@ -3722,6 +3747,12 @@ impl Execution<'_> {
                         let label = labels.intern(existence).map_err(|_| ReasonClass::Policy)?;
                         protected.insert(id, label);
                     }
+                }
+            }
+            if !protected.is_empty() {
+                for value in carried_values(&mut carried) {
+                    super::inputs::observe_instances(value, &protected, &mut labels)
+                        .ok_or(ReasonClass::Policy)?;
                 }
             }
             kept.retain(|&(_, interface)| {
@@ -4490,6 +4521,7 @@ impl Execution<'_> {
             &world,
             &home_inputs,
             &effects.external,
+            &carried.given,
             prefix.is_some(),
             &mut labels,
         )?;
@@ -5154,8 +5186,16 @@ impl Execution<'_> {
                 let fields = part.tab.kept(plan, owner, &labels)?;
                 let space = self.core.ok_or(ReasonClass::Policy)?.space_id();
                 let mount = (space, part.instance, part.installed.hash);
-                let given = part.tab.given.iter().map(|field| (mount, field.clone()));
-                effects.session.given.extend(given);
+                let lists = part.tab.changed_lists(owner);
+                effects
+                    .session
+                    .lists
+                    .extend(lists.into_iter().map(|id| (mount, id)));
+                let given = part.tab.given(owner).into_iter();
+                effects
+                    .session
+                    .given
+                    .extend(given.map(|field| (mount, field)));
                 if !fields.is_empty() {
                     effects.session.fields.insert(mount, fields);
                 }

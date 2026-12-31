@@ -191,6 +191,18 @@ pub struct Submission {
     actor: usize,
     pub predicted: View,
     pub event: Option<EventMessage>,
+    reply: Vec<u8>,
+}
+
+impl Submission {
+    /// Whether the core made no event of the gesture, because it needs the answer
+    /// to `earlier` first.
+    #[allow(dead_code)]
+    pub fn waits_for(&self, earlier: &Submission) -> bool {
+        let earlier = &earlier.event.as_ref().unwrap().client_event_id;
+        let mut parts = self.reply.windows(earlier.len());
+        self.event.is_none() && parts.any(|part| part == earlier)
+    }
 }
 
 /// The actor's submission and correlated server outcome. Local gestures have no outcome.
@@ -1175,11 +1187,12 @@ impl Harness {
     fn submit_timed(&mut self, actor: usize, encoded: Vec<u8>) -> Submission {
         let viewer = &mut self.viewers[actor];
         let reply = viewer.core.submit(&encoded);
-        let event = viewer.paint(b'S', reply);
+        let event = viewer.paint(b'S', reply.clone());
         Submission {
             actor,
             predicted: viewer.view.clone(),
             event,
+            reply,
         }
     }
 

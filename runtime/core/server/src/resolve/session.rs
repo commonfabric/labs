@@ -469,6 +469,7 @@ pub(crate) fn take_called(
     let called = client::TabValues {
         fields,
         called: std::mem::take(&mut values.called),
+        given: std::mem::take(&mut values.given),
         ..Default::default()
     };
     (calls || called == client::TabValues::default()).then_some(called)

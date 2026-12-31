@@ -37,8 +37,9 @@ pub struct Inputs {
     /// The inputs whose values the instance was created with, or gets from
     /// another instance.
     pub bound: BTreeSet<InputId>,
-    /// The session's fields that a verb wrote which another instance called, and
-    /// which made a call itself.
+    /// The session's fields that a verb wrote which another instance called, or
+    /// another handler of this one. The caller can have taken what it sent from
+    /// stored data.
     pub given: BTreeSet<FieldUse>,
 }
 
@@ -674,8 +675,6 @@ impl<'a> Analysis<'a> {
                 used.stored = true;
             } else {
                 stores = self.stores(def, &event, &used, called);
-                // Another instance in the tab can call an exported verb.
-                used.stored |= def.exported_verb.is_some();
             }
             fields.retain(|field| {
                 let Some(contents) = stores.remove(field) else {
@@ -730,12 +729,6 @@ impl<'a> Analysis<'a> {
     /// everything that it reads or receives. A call to an instance already
     /// shows what decided the call, so this leaves out which instance that is,
     /// and what the call's target exports if `called` names it.
-    ///
-    /// Another instance in the tab can call an exported verb. Its argument, and
-    /// what decided that it runs, then count as stored data. Such a run can make a
-    /// call only inside the space, and [`Inputs::given`] has the fields that it
-    /// then wrote. So this does not concern a write that only happens together with
-    /// a call.
     fn stores(
         &self,
         def: &HandlerDef,
@@ -790,7 +783,6 @@ impl<'a> Analysis<'a> {
             if !walk.others.contains(&write.field) && !in_rows.contains(&write.field.field) {
                 let stored = stores.entry(write.field.clone()).or_default();
                 stored.add(&walk.contents(write, called));
-                stored.stored |= def.exported_verb.is_some() && write.calls.is_empty();
             }
         }
         stores
@@ -1707,7 +1699,8 @@ impl<'a> Analysis<'a> {
     /// The result of an operation that depends on all of its operands.
     fn computed(&self, operation: &Operation, values: &[Origin]) -> Origin {
         let mut operands = Contents::default();
-        operation.operands(|id| operands.add(&self.value(values, id).all()));
+        let mut visited = operation.clone();
+        visited.visit_operands(|id| operands.add(&self.value(values, id).all()));
         self.body(operation).result(operands).into()
     }
 
@@ -1835,9 +1828,8 @@ struct Frame {
     block: u32,
     /// The blocks after which the next instruction can run.
     open: BTreeSet<u32>,
-    /// The instances that the handler has called whenever that one runs, as in
-    /// [`Sending`].
-    called: Option<BTreeSet<Option<InputId>>>,
+    /// The instances that the handler has called whenever that one runs.
+    called: Option<BTreeSet<InputId>>,
     /// What decides whether the rest of its current block is skipped. A
     /// condition has the block that it chose if only that one goes on.
     skipped: BTreeMap<usize, Option<u32>>,
@@ -1852,9 +1844,8 @@ struct Frame {
 struct Outcome {
     /// What its result is made from.
     contents: Contents,
-    /// The instances that it has called if the next instruction runs, as in
-    /// [`Sending`].
-    called: BTreeSet<Option<InputId>>,
+    /// The instances that it has called if the next instruction runs.
+    called: BTreeSet<InputId>,
 }
 
 impl From<Contents> for Outcome {
@@ -1886,11 +1877,10 @@ struct Write {
     calls: Vec<Sending>,
 }
 
-/// A call that a handler makes.
+/// A call that a handler makes to the instance that an input names.
 #[derive(Clone)]
 struct Sending {
-    /// The input that names the called instance, if only one is possible.
-    instance: Option<InputId>,
+    instance: InputId,
     /// What decides whether it is reached.
     causes: Causes,
 }
@@ -1903,14 +1893,11 @@ impl Walk<'_, '_> {
         let mut add = |condition: &usize, shown: &dyn Fn(&Sending, bool) -> bool| {
             let mut condition = self.conditions[*condition].clone();
             for call in &write.calls {
-                let Some(instance) = &call.instance else {
-                    continue;
-                };
                 if shown(call, false) {
-                    condition.references.remove(instance);
+                    condition.references.remove(&call.instance);
                 }
-                if called.contains(instance) && shown(call, true) {
-                    condition.exports.remove(instance);
+                if called.contains(&call.instance) && shown(call, true) {
+                    condition.exports.remove(&call.instance);
                 }
             }
             contents.add(&condition);
@@ -1939,7 +1926,7 @@ impl Walk<'_, '_> {
         let steps = self.calls.len() + call.causes.len();
         self.analysis.steps.charge(steps)
             && self.calls.iter().all(|(instance, causes)| {
-                !exports && instance.is_some() && *instance != call.instance
+                !exports && instance.is_some_and(|instance| instance != call.instance)
                     || causes.get(&cause) == Some(side)
                     // An earlier condition decides which of the two can run.
                     || call.causes.range(..cause).any(|(earlier, side)| {
@@ -2193,7 +2180,7 @@ impl Walk<'_, '_> {
         }
         let mut operands = Contents::default();
         let mut parameters = vec![];
-        operation.operands(|id| {
+        operation.clone().visit_operands(|id| {
             let value = value(self, id);
             operands.add(&value.contents);
             parameters.extend(value.parameter);
@@ -2218,12 +2205,10 @@ impl Walk<'_, '_> {
         }
         let mut called = BTreeSet::new();
         if let Operation::SendMember { member, .. } = operation {
-            let named = value(self, member).contents.only_reference();
-            called.insert(named.first().copied());
+            called = value(self, member).contents.only_reference();
         }
         if body.sends {
-            let instance = called.first().copied().flatten();
-            self.calls.push((instance, causes.clone()));
+            self.calls.push((called.first().copied(), causes.clone()));
         }
         Some(Outcome { contents, called })
     }

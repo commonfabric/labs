@@ -730,9 +730,13 @@ export const browserCoreCodec: HostCoreCodec = {
   decodeSubmit(payload: Bytes): SubmitResult {
     const read = new FrameReader(payload, "payload");
     const render = batch(read);
-    if (!read.bool()) {
-      return publications(render, read.rest());
+    const kind = read.u8();
+    if (kind === 0) return publications(render, read.rest());
+    if (kind === 2) {
+      const awaits = read.list(() => read.identifier());
+      return { ...publications(render, read.rest()), awaits };
     }
+    if (kind !== 1) throw new TypeError("Unknown submission");
     const subId = read.u32();
     const event = decodeClientMessage(read.blob());
     if (event.kind !== "event") throw new TypeError("Expected core event");

@@ -884,6 +884,19 @@ describe("browserCoreCodec.decodeSubmit", () => {
       independentOf: ["05", "0600"],
     });
   });
+
+  it("names the pending events that a gesture without an event waits for", () => {
+    const write = new FrameWriter("payload");
+    write.u32(0);
+    write.u32(0);
+    write.u8(2);
+    write.list(["05", "0600"], (id) => write.identifier(id));
+    expect(abi.browserCoreCodec.decodeSubmit(write.finish())).toEqual({
+      templates: [],
+      changes: [],
+      awaits: ["05", "0600"],
+    });
+  });
 });
 
 describe("browserCoreCodec.decodeChanges", () => {

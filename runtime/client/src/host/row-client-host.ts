@@ -1324,6 +1324,9 @@ export class RowClientHost {
     const drawing = this.#drawing;
     const place = drawing && this.#renderer.place(event.instance);
     edits.start(event);
+    // The events whose answers the core needs before this gesture (CLIENT-53).
+    let awaited: readonly string[] = [];
+    let held = false;
     // A press that waits in the line also shows nothing of what it does.
     const signs = this.#renderer.pendingSigns;
     const displays = this.#renderer.pendingDisplays;
@@ -1455,6 +1458,20 @@ export class RowClientHost {
         () => core.submit(bytes, now, undefined, () => dispatched = true),
         (payload) => {
           const result = codec.decodeSubmit(payload);
+          if (!result.event && result.awaits) {
+            awaited = result.awaits;
+            held = this.#line.keep(gesture);
+            if (held) {
+              displays.discard(event);
+              if (this.#pressed === entered) this.#pressed = earlier;
+              return;
+            }
+            // The host has dropped the event that the core waits for.
+            edits.finish(event);
+            giveBack();
+            submitted?.();
+            return this.#refuseChanged();
+          }
           if (preview && dispatched) {
             if (
               !result.event || result.subId !== preview.subId ||
@@ -1528,6 +1545,7 @@ export class RowClientHost {
     const gesture: Gesture = {
       waits: () =>
         this.#drawing !== undefined || predictedItem && waitsForItem() ||
+        awaited.some((id) => this.#pending.spaceFor(id) !== undefined) ||
         press !== undefined && epoch === this.#recoveryEpoch &&
           (this.#awaits(repeated()) || press.waits()),
       run: () => {
@@ -1542,9 +1560,11 @@ export class RowClientHost {
         const painted = edits.open || press || predictedItem
           ? this.#tick()
           : undefined;
+        held = false;
         const entered = painted ? painted.then(submit) : submit();
         // The sign of a gesture that made no event ends here.
         const finish = () => {
+          if (held) return;
           this.#unentered.delete(event);
           signs.finish(event);
         };

@@ -611,12 +611,16 @@ function fixture(
 
   /** Presses the button, which can hand over a way to `restore` its text. */
   function submit(
-    result: RenderBatch & { readonly event?: EventMessage },
+    result: RenderBatch & {
+      readonly event?: EventMessage;
+      readonly awaits?: readonly string[];
+    },
     subId = 1,
     restore?: () => void,
     control = root.elements("button")[0]!,
   ): void {
     if (result.event) gestures.push({ ...result, event: result.event, subId });
+    else if (result.awaits) gestures.push({ ...result, event: undefined });
     else {gestures.push({
         changes: result.changes,
         templates: result.templates,
@@ -766,6 +770,50 @@ describe("host", () => {
       f.transport.setConnected(false);
       expect(f.text()).toBe("confirmed");
       await f.host.close();
+    });
+
+    // CLIENT-53. The core cannot state what the first press changes in the tab.
+    it("keeps a press whose event needs the answer to another one", () => {
+      const f = fixture();
+      f.open();
+      f.paint([mountScreen, setHole(1, 0, "confirmed"), setHole(1, 1, "")]);
+      const sent = () => f.transport.events().map((e) => e.clientEventId);
+      f.submit({ event: event("one"), changes: [] });
+      f.submit({ awaits: [id("one")], changes: [] });
+      // This one stays behind the press before it, and enters the core once.
+      f.submit({ event: event("two"), changes: [] });
+      expect(f.submissions).toHaveLength(2);
+      expect(sent()).toEqual([id("one")]);
+      f.scheduler.advance(150);
+      const [button] = f.root.elements("button");
+      expect(button!.getAttribute("aria-busy")).toBe("true");
+
+      // The core's answer when the first press in the line enters it again.
+      f.submit({ event: event("three"), changes: [] }, 1, undefined, f.root);
+      f.transport.receive(frame(2n, [committed("one")]));
+      f.scheduler.paint();
+      expect(f.submissions).toHaveLength(4);
+      expect(sent()).toEqual(["one", "two", "three"].map(id));
+      f.transport.receive(frame(3n, [committed("two"), committed("three")]));
+      f.scheduler.paint();
+      expect(button!.getAttribute("aria-busy")).toBe(null);
+      expect(f.notices).toEqual([]);
+      expect(f.errors).toEqual([]);
+    });
+
+    it("tells the person about a press that needs an answer which cannot come", () => {
+      const f = fixture();
+      f.open();
+      f.paint([mountScreen, setHole(1, 0, "confirmed"), setHole(1, 1, "")]);
+      let restored = 0;
+      const press = { awaits: [id("gone")], changes: [] };
+      f.submit(press, 1, () => restored++);
+      expect(f.transport.events()).toEqual([]);
+      expect(f.notices).toHaveLength(1);
+      expect(restored).toBe(1);
+      f.submit({ event: event("next"), changes: [] });
+      expect(f.transport.events()).toHaveLength(1);
+      expect(f.errors).toEqual([]);
     });
 
     it("marks a press on the server's drawing, and then shows what it sends", async () => {

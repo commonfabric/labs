@@ -156,3 +156,53 @@ async fn an_earlier_browser_cannot_lose_a_list_of_the_member() {
     assert_eq!(shown(&app, 0)[0], ["1", "0", "none"]);
     app.shutdown().await;
 }
+
+/// An earlier browser keeps its own lines if a verb adds one, as if it had not
+/// called the verb. A verb that reads none of them commits (CLIENT-54).
+#[tokio::test]
+async fn an_earlier_browser_can_call_a_verb_that_only_adds_a_line() {
+    let take = "s.sent = s.sent + 1; s.lines.push({ text: \"added\" });";
+    let mut app = page(take, "item.take();").await;
+    app.reconnect_earlier(0).await;
+    write(&mut app, 0, 0).await;
+    for sent in ["1", "2"] {
+        committed(&app.fire(0, click("Note")).await);
+        assert_eq!(shown(&app, 0)[0], [sent, "1", "none"]);
+    }
+    app.shutdown().await;
+}
+
+/// A press at once after another one waits if the first called a verb that can
+/// change what the second one's verb reads. The browser has the new lines only with
+/// the answer (CLIENT-53).
+#[tokio::test]
+async fn a_press_waits_for_the_answer_to_a_call_that_changes_what_it_reads() {
+    let mut app = page(EMPTY, "item.take();").await;
+    write(&mut app, 0, 0).await;
+    let first = app.submit(0, click("Note"));
+    assert!(app.submit(0, click("Note")).waits_for(&first));
+    // The poll has its own lines, and the note's own button reads none.
+    let other = app.submit(0, click("Poll"));
+    let line = app.submit(0, click("Write").nth(0));
+    assert!(!line.waits_for(&first));
+    committed(&app.settle(first).await);
+    committed(&app.settle(other).await);
+    assert_eq!(shown(&app, 0)[0], ["1", "1", "none"]);
+    committed(&app.fire(0, click("Note")).await);
+    assert_eq!(shown(&app, 0)[0], ["2", "0", "none"]);
+    app.shutdown().await;
+}
+
+/// The verb writes only what everyone shares, so the next press does not wait.
+#[tokio::test]
+async fn a_press_does_not_wait_for_a_call_that_changes_nothing_in_the_tab() {
+    let mut app = page("s.sent = s.sent + s.lines.length + 1;", "item.take();").await;
+    write(&mut app, 0, 0).await;
+    let first = app.submit(0, click("Note"));
+    let second = app.submit(0, click("Note"));
+    assert!(second.event.is_some());
+    committed(&app.settle(first).await);
+    committed(&app.settle(second).await);
+    assert_eq!(shown(&app, 0)[0], ["4", "1", "none"]);
+    app.shutdown().await;
+}

@@ -10053,6 +10053,86 @@ export const Page=pattern((s:PatternState<{board:Board}>)=>({
     server.stop().await;
 }
 
+/// The tab has values of an instance whose pattern then gets a new version. Its
+/// verbs run without the values that have no place there (CLIENT-53).
+#[tokio::test]
+async fn a_button_works_after_an_update_of_the_pattern_that_it_calls() {
+    use super::gesture::{Harness, click};
+    let board = r#"
+import {handler,pattern,type Default,type PatternState,type PerSession,UI} from "@commonfabric/pattern-language";
+type State={note:Default<string,"">;kept:PerSession<Default<string,"none">>;gone:PerSession<Default<string,"none">>;
+    lines:PerSession<Default<{text:string}[],[]>>;old:PerSession<Default<{text:string}[],[]>>};
+const mark=handler<void,State>((_,s)=>{s.kept="kept";s.gone="gone";s.lines.push({text:"line"});s.old.push({text:"old"});});
+const take=handler<void,State>((_,s)=>{s.note=`${s.kept} ${s.gone} ${s.lines.length} ${s.old.length}`;});
+export const Page=pattern((s:PatternState<State>)=>({
+    note:s.note, version:"first", mark:mark(s), take:take(s),
+    [UI]:<section><button onClick={mark(s)}>Own mark</button></section>
+}));
+"#;
+    let changed = board
+        .replace(r#"gone:PerSession<Default<string,"none">>;"#, "")
+        .replace("old:PerSession<Default<{text:string}[],[]>>", "")
+        .replace(r#"s.gone="gone";"#, "")
+        .replace(r#"s.old.push({text:"old"});"#, "")
+        .replace(" ${s.gone}", "")
+        .replace(" ${s.old.length}", "")
+        .replace("first", "second");
+    let page = r#"
+import {type InstanceRef,pattern,type PatternState,UI,type Verb} from "@commonfabric/pattern-language";
+type Board=InstanceRef<{note:string;version:string;mark:Verb<void>;take:Verb<void>}>;
+export const Page=pattern((s:PatternState<{board:Board}>)=>({
+    [UI]:<div>SHOWN<b>{s.board.version}</b><p>{s.board.note}</p>
+    <button onClick={()=>s.board.mark()}>Mark</button>
+    <button onClick={()=>s.board.take()}>Take</button></div>
+}));
+"#;
+    let mut wrong = vec![];
+    for (shown, button) in [
+        ("{s.board}", "Own mark"),
+        ("{s.board}", "Mark"),
+        ("", "Mark"),
+    ] {
+        // The browser needs the plan of the board to send its lists, and it has none
+        // for a board that the page does not show.
+        let pushed = [
+            r#"s.lines.push({text:"line"});"#,
+            r#"s.old.push({text:"old"});"#,
+        ];
+        let version = |source: &str| match shown {
+            "" => pushed
+                .iter()
+                .fold(source.into(), |all: String, push| all.replace(push, "")),
+            _ => source.to_owned(),
+        };
+        let lines = usize::from(!shown.is_empty());
+        let (_dir, server, mut owner, [space, ..]) = three_spaces().await;
+        let lock = pattern(&mut owner, space, &version(board), 1).await;
+        let made = instance(&mut owner, space, &lock, 2, &[]).await;
+        let paper = pattern(&mut owner, space, &page.replace("SHOWN", shown), 3).await;
+        let bound = [("board", Value::Ref(made.1))];
+        let paper_at = instance(&mut owner, space, &paper, 4, &bound).await;
+        let view = paper.views.active["entry#Page.[UI]"];
+        let mut app = Harness::visit(server.addr, &[(paper_at, view, 1)]).await;
+        let marked = app.fire(0, click(button)).await.outcome;
+        let taken = app.fire(0, click("Take")).await.outcome;
+        let note = app.view(0).one("p").text.clone();
+        let expected = format!("kept gone {lines} {lines}");
+        assert_eq!(note, expected, "{button}: {marked:?} {taken:?}");
+
+        accepted(upgrade(&mut owner, space, &version(&changed), &lock, 5, 1).await);
+        app.wait(0, |view| view.one("b").text == "second").await;
+        for _ in 0..2 {
+            let taken = app.fire(0, click("Take")).await.outcome;
+            let note = app.view(0).one("p").text.clone();
+            if note != format!("kept {lines}") {
+                wrong.push(format!("{shown} {button}: {note}: {taken:?}"));
+            }
+        }
+        server.stop().await;
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
 /// CLIENT-53 and CLIENT-54: one press calls the note and the poll, and the note
 /// calls the poll again. Each call reads what the earlier ones left in the tab,
 /// and only this tab gets what they wrote.

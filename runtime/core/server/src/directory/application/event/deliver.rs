@@ -702,6 +702,7 @@ impl Execution<'_> {
                 labels,
             )
             .ok_or(ReasonClass::Invalid)?;
+            tab.expect(self.session_lists(peer, id, installed.hash));
         }
         Ok(Participant {
             instance: id,
@@ -725,8 +726,9 @@ impl Execution<'_> {
         })
     }
 
-    /// Lets a called handler read the instances that its argument names. One
-    /// that the person cannot read fails only a handler that reads it.
+    /// Lets a called handler read the instances that its argument and the values of
+    /// its tab name. One that the person cannot read fails only a handler that
+    /// reads it.
     fn show_argument(
         &self,
         calls: &Calls<'_>,
@@ -749,6 +751,21 @@ impl Execution<'_> {
             },
         )
         .map_err(|_| ReasonClass::Policy)?;
+        for (key, row) in &part.world.rows {
+            let relation = &plan.relations[&key.relation];
+            if relation.scope != Scope::PerSession || calls.carried.is_none() {
+                continue;
+            }
+            for (id, value) in &row.fields {
+                let Some(def) = relation.fields.get(id) else {
+                    continue;
+                };
+                visit_handles(&plan, def.ty.ty, value, &mut |id, interface| {
+                    edges.insert((id, interface));
+                })
+                .map_err(|_| ReasonClass::Policy)?;
+            }
+        }
         edges.retain(|&(_, interface)| reads_instance(&plan, definition.function, interface));
         if edges.is_empty() {
             return Ok(());

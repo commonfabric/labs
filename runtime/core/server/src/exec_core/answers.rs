@@ -85,9 +85,12 @@ impl Kept {
     /// build knows no result that names its instance, and would lose the rest of
     /// the frame with it.
     pub(crate) fn for_session(mut self, session: &crate::lifecycle::chain::Verified) -> Self {
-        let named = session.called_values;
-        self.results
-            .retain(|result| named || result.called.is_none());
+        if !session.called_values {
+            for result in &mut self.results {
+                result.called.take_if(|called| *called == self.instance);
+            }
+            self.results.retain(|result| result.called.is_none());
+        }
         self
     }
 }

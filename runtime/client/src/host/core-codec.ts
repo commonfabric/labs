@@ -42,7 +42,15 @@ export interface RenderBatch {
 export type SubmitResult =
   & RenderBatch
   & (
-    | { readonly event?: undefined }
+    | {
+      readonly event?: undefined;
+
+      /**
+       * The pending events whose answers the gesture needs before it can enter
+       * (CLIENT-53).
+       */
+      readonly awaits?: readonly string[];
+    }
     | {
       readonly event: EventMessage;
       readonly subId: number;

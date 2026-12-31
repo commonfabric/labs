@@ -1787,24 +1787,19 @@ fn composing(exports: &str) -> String {
 
 #[tokio::test]
 async fn an_exported_verb_can_send_a_draft_and_clear_it() {
-    for (exports, class) in [
-        ("send:send(s),", None),
-        ("send:send(s),edit:edit(s),", Some(ReasonClass::Policy)),
-    ] {
+    for exports in ["send:send(s),", "send:send(s),edit:edit(s),"] {
         let mut spaces = Spaces::new(&composing(exports)).await;
         let mut page = spaces.page(2).await;
         for draft in [4.0, 5.0] {
             let press = spaces.submit(&page, "send", draft);
             let called = reply(&mut page, press).await;
-            assert_eq!(refused(&called), class, "{exports}: {draft}: {called:?}");
+            assert_eq!(refused(&called), None, "{exports}: {draft}: {called:?}");
         }
-        spaces.count(if class.is_none() { 9.0 } else { 0.0 }).await;
+        spaces.count(9.0).await;
         spaces.stop().await;
     }
 }
 
-/// So what such a verb stores together with its call comes from a page of the
-/// view itself, and never from the instance that called it.
 #[tokio::test]
 async fn a_verb_that_another_instance_calls_cannot_call_another_space() {
     let caller = r#"
@@ -1834,9 +1829,58 @@ export const Page = pattern((s:PatternState<State>)=>({ask:ask(s),fill:fill(s)})
     spaces.stop().await;
 }
 
-/// The page rule lets the composer clear its draft with the call because no other
-/// instance can start that call. If one could, its choice would decide what the
-/// tab keeps, and the draft could carry it into the board's space.
+/// A verb of the composer that another instance called fills the draft with data of
+/// the view's space. The draft then gets the label of that space when the person
+/// sends it to the board, also from a new session, and in no other tab.
+#[tokio::test]
+async fn a_draft_that_another_instance_filled_keeps_its_space() {
+    use super::gesture::{Harness, click};
+    let caller = r#"
+import {pattern,handler,type Default,type PatternState,type InstanceRef,type Verb,UI}
+    from "@commonfabric/pattern-language";
+type State = {composer:InstanceRef<{edit:Verb<{by:number}>}>;secret:Default<number,7>};
+const fill = handler<void,State>((_,s)=>{s.composer.edit({by:s.secret});});
+export const Page = pattern((s:PatternState<State>)=>({
+    [UI]:<button onClick={fill(s)}>Fill</button>
+}));
+"#;
+    let composer =
+        composing("send:send(s),edit:edit(s),").replace("<p>{s.note}</p>", "<b>{s.draft}</b>");
+    let mut spaces = Spaces::new(&composer).await;
+    let lock = pattern(&mut spaces.owner, spaces.view_home, caller, 200).await;
+    let bound = [("composer", Value::Ref(spaces.view.1))];
+    let caller = instance(&mut spaces.owner, spaces.view_home, &lock, 201, &bound).await;
+    let page = lock.views.active["entry#Page.[UI]"];
+    let view = spaces.view_lock.views.active["entry#View.[UI]"];
+    let addr = spaces.server.as_ref().unwrap().addr;
+    let mut tab = Harness::visit(addr, &[(spaces.view, view, 2), (spaces.view, view, 2)]).await;
+    let draft = |tab: &Harness, index| tab.view(index).one("b").text.clone();
+
+    tab.turn(0, caller, page).await;
+    let filled = tab.fire(0, click("Fill")).await.outcome.unwrap();
+    assert_eq!(refused(&filled), None, "{filled:?}");
+    tab.turn(0, spaces.view, view).await;
+    assert_eq!(draft(&tab, 0), "7");
+    for reconnected in [false, true] {
+        if reconnected {
+            tab.reconnect_at(0, spaces.view, view).await;
+            assert_eq!(draft(&tab, 0), "7");
+        }
+        let sent = tab.fire(0, click("Send")).await.outcome.unwrap();
+        let policy = Some(ReasonClass::Policy);
+        assert_eq!(refused(&sent), policy, "{reconnected}: {sent:?}");
+    }
+    spaces.count(0.0).await;
+
+    tab.fire(1, click("Edit")).await;
+    let sent = tab.fire(1, click("Send")).await.outcome.unwrap();
+    assert_eq!(refused(&sent), None, "{sent:?}");
+    spaces.count(3.0).await;
+    spaces.stop().await;
+}
+
+/// The composer clears its draft with the call. Another instance cannot start that
+/// call, so its choice does not decide what the tab keeps.
 #[tokio::test]
 async fn a_call_from_another_instance_sends_no_draft_and_clears_none() {
     use super::gesture::{Harness, click};

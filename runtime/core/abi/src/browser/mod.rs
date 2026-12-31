@@ -101,7 +101,18 @@ impl Core {
                     encode_reply(|| {
                         let mut output = Writer::success();
                         render::commands(&mut output, &result.render, &result.children)?;
-                        output.byte(u8::from(result.event.is_some()))?;
+                        let awaits = !result.awaits.is_empty();
+                        output.byte(if awaits {
+                            2
+                        } else {
+                            u8::from(result.event.is_some())
+                        })?;
+                        if awaits {
+                            output.len(result.awaits.len())?;
+                            for id in &result.awaits {
+                                blob_out(&mut output, id)?;
+                            }
+                        }
                         if let Some(event) = result.event {
                             output.u32(event.subscription)?;
                             blob_out(&mut output, &event_message(&event)?)?;
@@ -1078,6 +1089,7 @@ fn row_target(
 fn event_values(event: &Event, fields: &mut [commonfabric_core_kernel::Stated]) -> Result<Vec<u8>> {
     let mut kept = event.session_values.clone();
     let spare = &event.spare_values;
+    kept.given = spare.given.clone();
     for (instance, lists) in &spare.called {
         let named = lists.keys().map(|&id| (id, None)).collect();
         kept.called.insert(*instance, named);
@@ -1272,10 +1284,12 @@ fn resumed_values(values: SessionFields) -> Result<SessionFields> {
 }
 
 /// Encodes the values of a tab that an event carries. The lists follow the
-/// fields, and those of other instances follow the lists.
+/// fields, those of other instances follow the lists, and the names of the fields
+/// that called verbs wrote come last.
 fn tab_values(values: &TabValues, causes: &Causes) -> Result<Vec<u8>> {
     let fields = session_values(&values.fields, causes)?;
-    if values.lists.is_empty() && values.called.is_empty() {
+    let given = !values.given.is_empty();
+    if values.lists.is_empty() && values.called.is_empty() && !given {
         return Ok(fields);
     }
     let mut output = Writer::payload();
@@ -1288,7 +1302,7 @@ fn tab_values(values: &TabValues, causes: &Causes) -> Result<Vec<u8>> {
         output.u32(relation.0)?;
         tab_rows(&mut output, rows, causes)?;
     }
-    if !values.called.is_empty() {
+    if !values.called.is_empty() || given {
         count(&mut output, values.called.len())?;
         for (instance, lists) in &values.called {
             output.bytes(instance)?;
@@ -1297,6 +1311,13 @@ fn tab_values(values: &TabValues, causes: &Causes) -> Result<Vec<u8>> {
                 output.u32(relation.0)?;
                 output.bytes(&list_rows(rows, causes)?)?;
             }
+        }
+    }
+    if given {
+        count(&mut output, values.given.len())?;
+        for use_ in &values.given {
+            output.u32(use_.relation.0)?;
+            output.u32(use_.field.0)?;
         }
     }
     Ok(output.finish())
@@ -1742,10 +1763,20 @@ impl Inputs<'_> {
                 Ok((instance, lists))
             })?;
         }
+        let mut given = PlanSet::new();
+        if !read.remaining().is_empty() {
+            for _ in 0..read.count(MAX_ITEMS, 8)? {
+                let (relation, field) = (RelationId(read.u32()?), FieldId(read.u32()?));
+                if !given.insert(FieldUse { relation, field }) {
+                    return Err(Error::Encoding);
+                }
+            }
+        }
         Ok(TabValues {
             fields,
             lists,
             called,
+            given,
         })
     }
 }
@@ -1867,7 +1898,13 @@ impl Core {
         created: &NewRows,
     ) -> Option<SessionFields> {
         let values = Self::tab_values(bytes, label, created)?;
-        (values.lists.is_empty() && values.called.is_empty()).then_some(values.fields)
+        let TabValues {
+            lists,
+            called,
+            given,
+            fields,
+        } = values;
+        (lists.is_empty() && called.is_empty() && given.is_empty()).then_some(fields)
     }
 }
 
@@ -2346,6 +2383,10 @@ mod tests {
             },
         };
         let causes = Causes::from([(row(6).id, cause)]);
+        let slot = |relation, field| FieldUse {
+            relation: RelationId(relation),
+            field: FieldId(field),
+        };
         let encode = |owner: RowKey| {
             let field = Datum::new(
                 Value::Reference(Reference::Field {
@@ -2365,6 +2406,7 @@ mod tests {
                 fields: [((owner, FieldId(7)), field)].into(),
                 lists: [(RelationId(8), rows.clone())].into(),
                 called: [([7; 32], [(RelationId(8), Some(rows))].into())].into(),
+                given: [slot(8, 1)].into(),
             };
             (arguments.finish(), values)
         };
@@ -2493,15 +2535,22 @@ mod tests {
             let named = lists.iter().map(|(&id, rows)| (id, Some(rows.clone())));
             let named = named.chain([(RelationId(6), None)]).collect();
             let of_others = PlanTable::from([([7; 32], named)]);
-            for (lists, called) in [
-                (lists.clone(), PlanTable::new()),
-                (TabLists::new(), of_others.clone()),
-                (lists.clone(), of_others),
+            let field = |field| FieldUse {
+                relation: RelationId(3),
+                field: FieldId(field),
+            };
+            let given = PlanSet::from([field(1), field(4)]);
+            for (lists, called, given) in [
+                (lists.clone(), PlanTable::new(), PlanSet::new()),
+                (TabLists::new(), of_others.clone(), PlanSet::new()),
+                (lists.clone(), of_others, given.clone()),
+                (TabLists::new(), PlanTable::new(), given),
             ] {
                 let values = TabValues {
                     fields: fields.clone(),
                     lists,
                     called,
+                    given,
                 };
                 let bytes = tab_values(&values, &Causes::new()).unwrap();
                 assert_eq!(decode(&bytes), Some(values));

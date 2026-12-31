@@ -483,45 +483,18 @@ fn a_draft_that_can_hold_stored_data_is_not_supplied() {
     );
 }
 
+/// The host knows which fields a called verb wrote. An export alone tells nothing.
 #[test]
-fn a_draft_that_another_instance_can_fill_is_not_supplied() {
-    let clear = r#"const clear = handler<void,State>((_,s)=>{s.draft="";});"#;
-    // Without a mark, this handler changes the draft and calls nothing.
-    let choose = r#"const choose = handler<void,State>((_,s)=>{
-        if (s.board===undefined) throw new Error("Not connected.");
-        if (s.marks.length===0) { s.draft="none"; return; }
-        s.board.post({text:s.draft}); s.draft="";
-    });"#;
-    for (more, exports, stored) in [
-        ("", "", false),
-        ("", "edit:edit(s),", true),
-        // The host knows when another instance has called this one, which then
-        // makes a call itself. Otherwise the page cleared the draft.
-        ("", "send:send(s),", false),
-        ("", "edit:edit(s),send:send(s),", true),
-        (clear, "send:send(s),clear:clear(s),", true),
-    ] {
-        let view = View::exporting(&format!("{EDIT}{SEND}{more}"), "", exports, DRAFT);
-        let session = view.page().session;
-        assert_eq!(session.contains(&view.field("draft")), stored, "{exports}");
-    }
-    let mut view = View::exporting(&format!("{EDIT}{SEND}"), "", "send:send(s),", DRAFT);
-    view.inputs.given = [view.field("draft")].into();
-    assert!(view.page().session.contains(&view.field("draft")));
-    // The event can name the called instance.
-    let give = r#"const give = handler<{to:Board},State>(({to},s)=>{
-        to.post({text:s.draft}); s.draft="";
-    });"#;
-    for (handler, button, exports, stored) in [
-        (choose, "choose(s)", "", false),
-        (choose, "choose(s)", "choose:choose(s),", true),
-        (give, "()=>give(s)({to:main})", "", false),
-        (give, "()=>give(s)({to:main})", "give:give(s),", false),
-    ] {
-        let markup = DRAFT.replace("send(s)", button);
-        let view = View::exporting(&format!("{EDIT}{handler}"), "", exports, &markup);
-        let session = view.page().session;
-        assert_eq!(session.contains(&view.field("draft")), stored, "{exports}");
+fn a_draft_that_another_instance_filled_is_not_supplied() {
+    let copy = "const copy = handler<void,State>((_,s)=>{s.draft=s.tab;});";
+    let markup = format!("{DRAFT}<button onClick={{copy(s)}}>Copy</button>");
+    let exports = "edit:edit(s),send:send(s),";
+    let mut view = View::exporting(&format!("{EDIT}{SEND}{copy}"), "", exports, &markup);
+    let draft = view.field("draft");
+    assert!(!view.page().session.contains(&draft));
+    for (name, stored) in [("draft", true), ("tab", true), ("pick", false)] {
+        view.inputs.given = [view.field(name)].into();
+        assert_eq!(view.page().session.contains(&draft), stored, "{name}");
     }
 }
 

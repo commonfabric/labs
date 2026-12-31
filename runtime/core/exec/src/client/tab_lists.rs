@@ -32,6 +32,21 @@ pub struct TabValues {
     pub lists: TabLists,
     /// The lists of other instances, which a handler of the event can call.
     pub called: PlanTable<[u8; 32], CalledLists>,
+    /// The fields of the event's own instance that a called verb wrote. They can
+    /// hold data that the space stores.
+    pub given: PlanSet<FieldUse>,
+}
+
+/// The fields of a list, each of which a verb that changes the list can write.
+pub fn given_list(
+    plan: &ExecutablePlan,
+    relation: RelationId,
+) -> impl Iterator<Item = FieldUse> + '_ {
+    let fields = plan.relations.get(&relation).into_iter();
+    fields.flat_map(move |def| {
+        let fields = def.fields.keys();
+        fields.map(move |&field| FieldUse { relation, field })
+    })
 }
 
 impl TabValues {
@@ -394,22 +409,25 @@ pub fn valid_lists(
     })
 }
 
-/// Whether the lists that an event brings for a called instance are lists of a tab
-/// there, with values that their fields can have.
-pub fn valid_called(plan: &ExecutablePlan, policy: &BrowserPolicy, lists: &CalledLists) -> bool {
-    lists.iter().all(|(&relation, rows)| {
-        let mut ids = PlanSet::new();
-        is_list(plan, policy, relation)
-            && rows.iter().flatten().all(|row| {
-                let fields = &plan.relations[&relation].fields;
-                let mut stated = row.fields.iter();
-                ids.insert(row.id)
-                    && stated.all(|(field, value)| {
-                        let def = fields.get(field);
-                        def.is_some_and(|def| valid_input(plan, &def.ty, value))
-                    })
-            })
-    })
+/// Whether a list that an event brings for a called instance is a list of a tab
+/// there, with values that its fields can have.
+pub fn fits_called(
+    plan: &ExecutablePlan,
+    policy: &BrowserPolicy,
+    relation: RelationId,
+    rows: Option<&[TabRow]>,
+) -> bool {
+    let mut ids = PlanSet::new();
+    is_list(plan, policy, relation)
+        && rows.iter().copied().flatten().all(|row| {
+            let fields = &plan.relations[&relation].fields;
+            let mut stated = row.fields.iter();
+            ids.insert(row.id)
+                && stated.all(|(field, value)| {
+                    let def = fields.get(field);
+                    def.is_some_and(|def| valid_input(plan, &def.ty, value))
+                })
+        })
 }
 
 /// Whether the person may name every row that the stated rows refer to. The

@@ -314,6 +314,10 @@ pub struct Submission {
 
     /// The pending events of the same space that `event` can run before.
     pub independent_of: Vec<Vec<u8>>,
+
+    /// The pending events whose answers the gesture needs first. It has made no
+    /// event then, and the host enters it again after them (CLIENT-53).
+    pub awaits: Vec<Vec<u8>>,
 }
 
 struct SessionOverlay {
@@ -480,6 +484,8 @@ struct Pending {
     /// Whether this browser knows what the handler does to the tab. It ran the
     /// handler to its end without needing a value only the server knows.
     known: bool,
+    /// The instances whose verbs the handler calls, if it can call any.
+    calls: Option<session::Calls>,
     args: Vec<Datum>,
     session_values: SessionFields,
     lists: TabLists,
@@ -568,6 +574,8 @@ pub struct BrowserCore {
     /// The values per tab of every instance, whether or not a page shows it.
     session_local: Vec<SessionOverlay>,
     unshown: Vec<session::Unshown>,
+    /// What called verbs changed in each instance of a space.
+    given: PlanTable<(Vec<u8>, [u8; 32]), session::Given>,
     // Only paints register templates. Changes queued between paints
     // survive a failed publication and precede the next diff.
     staged: Vec<Change>,
@@ -1301,6 +1309,7 @@ impl BrowserCore {
         let mut differing = PlanMap::new();
         let mut finalized = Vec::new();
         let mut called = Vec::new();
+        let mut named = Vec::new();
         let mut seen = PlanSet::new();
         for (position, settlement) in frame.settlements.into_iter().enumerate() {
             if !seen.insert(settlement.id.clone()) {
@@ -1384,6 +1393,7 @@ impl BrowserCore {
                         }
                     }
                     if let Some(result) = own.filter(|result| result.plan == hash) {
+                        named.push((index, result));
                         let event = &self.pending[index];
                         let mut edits = match replay {
                             Some(edits) => edits,
@@ -1451,6 +1461,9 @@ impl BrowserCore {
         // Stage the only remaining fallible writes before consuming pending
         // events. Until then a failed frame leaves every replay unchanged.
         self.stage_rows(&mut replacement)?;
+        for (index, result) in named {
+            self.note_given(index, result);
+        }
         for (index, result) in called {
             self.called_session(index, result);
         }
@@ -2479,6 +2492,38 @@ impl BrowserCore {
             });
             refresh
         } else {
+            let running = remote.or(match &target {
+                Target::Handler(id, _) => Some(*id),
+                _ => None,
+            });
+            // A part can show a button for a handler of the page's plan.
+            let source = self.plans[&route.unwrap_or(plan)].verified();
+            let mut calls = None;
+            if let Some(handler) = running
+                && self.called_values
+                && calls_member(source.executable(), handler)
+            {
+                let run = (remote, route) == (None, None);
+                let run = run.then(|| {
+                    evaluator.predict_handler(
+                        handler,
+                        args.clone(),
+                        ordinal,
+                        &mut self.labels,
+                        BUDGET,
+                        &mut Default::default(),
+                    )
+                });
+                calls = Some(self.calls(&policy, run.and_then(Result::ok)));
+            }
+            let own = running.filter(|_| route.is_none());
+            let awaits = self.awaited(&request, &policy, own, calls.as_ref());
+            if !awaits.is_empty() {
+                return publish(Submission {
+                    awaits,
+                    ..Default::default()
+                });
+            }
             let mut session_values = PlanTable::new();
             for ((row, field), value) in &observed.fields {
                 if session_fields.contains(&FieldUse {
@@ -2495,30 +2540,11 @@ impl BrowserCore {
                 &args,
                 &target,
             );
-            let running = remote.or(match &target {
-                Target::Handler(id, _) => Some(*id),
-                _ => None,
-            });
-            // A part can show a button for a handler of the page's plan.
             let mut spare_values = TabValues::default();
-            let source = self.plans[&route.unwrap_or(plan)].verified();
-            if let Some(handler) = running
-                && self.called_values
-                && calls_member(source.executable(), handler)
-            {
-                let run = (remote, route) == (None, None);
-                let run = run.then(|| {
-                    evaluator.predict_handler(
-                        handler,
-                        args.clone(),
-                        ordinal,
-                        &mut self.labels,
-                        BUDGET,
-                        &mut Default::default(),
-                    )
-                });
-                let run = run.and_then(Result::ok);
-                spare_values = self.called_values(&request.space, &policy, run)?;
+            if let Some(calls) = &calls {
+                let given = self.given(&request, source.executable());
+                spare_values = self.called_values(&request.space, &policy, calls)?;
+                spare_values.given = given;
             }
             if let Some(named) = spare_values.named() {
                 let candidates = self.pending.iter().map(|event| prediction::Candidate {
@@ -2596,6 +2622,7 @@ impl BrowserCore {
                         writes_session(&verified, &verified.handlers[&id], &world)
                     }),
                     known,
+                    calls,
                     args,
                     session_values,
                     lists,
@@ -2677,6 +2704,7 @@ impl BrowserCore {
                 children: render.children,
                 event,
                 independent_of,
+                ..Default::default()
             })
         };
         if preview {

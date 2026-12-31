@@ -720,6 +720,7 @@ impl Transaction<'_, '_> {
                     if brought.is_none() {
                         return Ok(Err(refused(ReasonClass::Invalid)));
                     }
+                    tab.expect(host.session_lists(actor.id, destination, Some(self.overlay)));
                 }
                 let participant = Participant {
                     projection,
@@ -854,9 +855,20 @@ pub(super) struct Left {
     pub fields: Controls,
     /// The fields that the page of the event shows now.
     pub edits: Controls,
+    /// The lists that called handlers changed, and the fields that they set.
+    pub lists: BTreeSet<RelationId>,
     pub given: BTreeSet<FieldUse>,
     /// What the browser learns.
     pub changes: Option<client::TabChanges>,
+}
+
+impl Left {
+    /// Whether the result says which instance it is from: another one than the
+    /// event's `own`, or that one after a called verb changed the tab there. An
+    /// older browser reads no named result.
+    pub(super) fn names_instance(&self, own: bool, named: bool) -> bool {
+        !own || named && !(self.given.is_empty() && self.lists.is_empty())
+    }
 }
 
 impl BrowserBindings {
@@ -899,7 +911,8 @@ impl BrowserBindings {
             plan: hash,
             fields,
             edits,
-            given: tab.given.clone(),
+            lists: tab.changed_lists(owner),
+            given: tab.given(owner),
             changes: changes.filter(|changes| own || !changes.is_empty()),
         }))
     }
