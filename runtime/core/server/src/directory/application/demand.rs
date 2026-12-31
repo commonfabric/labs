@@ -8,7 +8,10 @@ use crate::{
     HostResult,
     connectors::{Charge, Counted, Rates, Registry, Service, UnsentRequests, note_refusal},
     directory::CreationPolicy,
-    lifecycle::{chain::Verified, now},
+    lifecycle::{
+        chain::{SessionLimits, Verified},
+        now,
+    },
     protocol::{ReasonClass, Unsupported},
     queue::journal,
 };
@@ -107,9 +110,10 @@ pub(in crate::directory) struct Reader<'a> {
     pub actor: PrincipalId,
     pub peer: Option<&'a Peer>,
     pub consumer: Consumer,
-    /// The person whose event began the chain in which a rule reads them, or
-    /// `NOBODY`.
-    pub cause: Option<PrincipalId>,
+    /// The person whose event began the chain in which a rule reads them, or the
+    /// name of the limits that their session had, with these limits. For a view,
+    /// the limits of the viewer's session if it has any.
+    pub cause: Option<(PrincipalId, Option<&'a SessionLimits>)>,
     /// The person for whom the requests of a rule count.
     pub payer: Option<PrincipalId>,
     /// Whether they belong to a chain that nobody started (EFFECT-87).
@@ -125,7 +129,13 @@ impl<'a> Reader<'a> {
                 session: u64::from_le_bytes(peer.id[..8].try_into()?),
                 id: sub.into(),
             },
-            cause: None,
+            // A read grant can change who asks the service. It gives no
+            // authority to act as the grantor when the answer arrives.
+            cause: match peer.verified.limits() {
+                Some(limits) => Some((PrincipalId(limits.name), Some(limits))),
+                None if peer.verified.has_read_grant() => Some((peer.session.principal, None)),
+                None => None,
+            },
             payer: None,
             unattended: false,
         })
@@ -426,10 +436,11 @@ impl Activation {
         };
         let named = crate::exec_core::cursor::rule(&installed.plan, self.id);
         let windows = Default::default();
-        let worker = &live.application;
+        let notes = &live.notes;
         // The page does not wait for what the request waits for.
-        let before = (worker.busy_sources.take(), worker.blocked.take());
-        worker.remote.borrow_mut().request = true;
+        let before = (notes.busy_sources.take(), notes.blocked.take());
+        notes.remote.borrow_mut().request = true;
+        let limit = peer.limit(live);
         let rows = live.projection_of(
             peer,
             instance,
@@ -438,12 +449,13 @@ impl Activation {
             named,
             &windows,
             None,
+            limit.as_ref(),
             true,
             reader.payer,
         );
-        worker.remote.borrow_mut().request = false;
-        worker.blocked.replace(before.1);
-        (rows, !worker.busy_sources.replace(before.0).is_empty())
+        notes.remote.borrow_mut().request = false;
+        notes.blocked.replace(before.1);
+        (rows, !notes.busy_sources.replace(before.0).is_empty())
     }
 
     /// Computes each request again and checks it before transferring it to the

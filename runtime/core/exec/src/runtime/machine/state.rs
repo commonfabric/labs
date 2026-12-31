@@ -5,8 +5,8 @@ use commonfabric_core_ir::{
     plan::*,
 };
 use commonfabric_core_kernel::{
-    Access, FactoredLabel, IntegrityAtom, IntegrityPattern, Label, LabelDictionary, TimedLabel,
-    decisions::authorize_write, integrity_satisfies_floor, ref_writes::Writer,
+    Access, FactoredLabel, IntegrityAtom, IntegrityPattern, Label, LabelDictionary, Observed,
+    TimedLabel, decisions::authorize_write, integrity_satisfies_floor, ref_writes::Writer,
 };
 use commonfabric_core_store::schema::projection::{Creation, Place};
 
@@ -56,17 +56,24 @@ impl Machine<'_, '_, '_> {
     }
 
     pub(super) fn row(&self, key: &RowKey) -> Option<&Row> {
+        self.row_with(key, || self.environment.world.rows.get(key))
+    }
+
+    /// A scan already has the stored row. References and changes made during
+    /// this run take precedence over it just as they do for a single read.
+    fn row_with<'a>(
+        &'a self,
+        key: &RowKey,
+        stored: impl FnOnce() -> Option<&'a Row>,
+    ) -> Option<&'a Row> {
         if let Some(target) = self.environment.world.references.get(key) {
             return target.get(self.environment.session).ok();
         }
         match self.overlay.rows.get(key) {
             Some(row) => row.as_ref(),
-            None if self.environment.in_scope(key) => self
-                .environment
-                .world
-                .rows
-                .get(key)
-                .or_else(|| self.overlay.fetched.get(key)),
+            None if self.environment.in_scope(key) => {
+                stored().or_else(|| self.overlay.fetched.get(key))
+            }
             None => None,
         }
     }
@@ -215,13 +222,13 @@ impl Machine<'_, '_, '_> {
             .rows
             .range(start.clone()..)
             .take_while(|(key, _)| key.relation == relation);
-        for (key, _) in snapshot {
+        for (key, row) in snapshot {
             if !self.environment.in_scope(key) {
                 continue;
             }
             self.charge(1)?;
             keys.push(key.clone());
-            if let Some(value) = self.scan_reference(key, cursor)? {
+            if let Some(value) = self.scan_reference(key, Some(row), cursor)? {
                 records.insert(key.clone(), value);
             }
         }
@@ -239,7 +246,7 @@ impl Machine<'_, '_, '_> {
             bound = std::ops::Bound::Excluded(key.clone());
             self.charge(1)?;
             if !world.rows.contains_key(&key)
-                && let Some(value) = self.scan_reference(&key, cursor)?
+                && let Some(value) = self.scan_reference(&key, None, cursor)?
             {
                 records.insert(key, value);
             }
@@ -289,8 +296,13 @@ impl Machine<'_, '_, '_> {
         self.result(Value::Array(items), false)
     }
 
-    fn scan_reference(&mut self, key: &RowKey, cursor: bool) -> Step<Option<TimedLabel>> {
-        let Some(row) = self.row(key) else {
+    fn scan_reference(
+        &mut self,
+        key: &RowKey,
+        stored: Option<&Row>,
+        cursor: bool,
+    ) -> Step<Option<TimedLabel>> {
+        let Some(row) = self.row_with(key, || stored) else {
             return Ok(None);
         };
         let label = row.existence.clone();
@@ -936,7 +948,37 @@ impl Machine<'_, '_, '_> {
             }
         }
         collect_files(&datum.value, &mut evidence);
+        #[cfg(not(target_arch = "wasm32"))]
+        if !(creating && self.is_default(key, field)) {
+            evidence.extend(self.command(
+                FieldUse {
+                    relation: key.relation,
+                    field,
+                },
+                datum,
+            )?);
+        }
         self.add_evidence(datum, evidence)
+    }
+
+    /// The claim that the person who pressed a control gave this text as a
+    /// command. An equal text is enough, because the person approved the text
+    /// itself and not where the handler takes it from.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn command(&mut self, column: FieldUse, value: &Datum) -> Step<Option<IntegrityAtom>> {
+        let Some(handler) = self.handler else {
+            return Ok(None);
+        };
+        let environment = &self.environment;
+        let (session, plan) = (&environment.session, &environment.plan);
+        if !session.commands_in(plan, handler, self.ingress, &column) {
+            return Ok(None);
+        }
+        let Value::Text(text) = &*written(value).value else {
+            return Ok(None);
+        };
+        self.charge(text.index_key().len() as u64)?;
+        Ok(self.environment.session.command(text))
     }
 
     /// The claims about one value that a firing passes on with a value it stores
@@ -1268,7 +1310,7 @@ impl Machine<'_, '_, '_> {
     /// Checks the whole batch under the dependencies of atomic admission.
     #[cfg_attr(target_arch = "wasm32", inline(never))]
     pub(super) fn commit(&mut self) -> Step<()> {
-        self.operands = None;
+        self.operands = Observed::default();
         let mut changes = std::mem::take(&mut self.overlay.staged);
         let world = self.environment.world;
         for entry in &changes {
@@ -1281,6 +1323,7 @@ impl Machine<'_, '_, '_> {
         }
         let attempted = self.operation_label()?;
         // Prior field labels bound the observation of atomic admission.
+        let mut replaced = vec![];
         for entry in &changes {
             if let Change::Set(key, field, _) = &entry.change
                 && let Some(previous) = previous_field_label(self.snapshot, key, *field)
@@ -1294,7 +1337,26 @@ impl Machine<'_, '_, '_> {
                             .map(|v| v.label.clone())
                     })
             {
-                self.operand(&previous)?;
+                let row = self.snapshot.rows.get(key);
+                if let Some(row) = row.or_else(|| self.overlay.fetched.get(key))
+                    && self
+                        .lent(key.relation)
+                        .map_or(self.plan, Lent::plan)
+                        .replaces_unseen(key.relation, *field)
+                {
+                    replaced.push((row.existence.clone(), previous));
+                } else {
+                    self.operand(&previous)?;
+                }
+            }
+        }
+        // Whoever stored a replaced value finds it gone. That may tell them
+        // only what everybody who knows the row may know.
+        // RULING-PENDING(LABEL-131)
+        let decided = self.operation_label()?;
+        for (existence, previous) in &replaced {
+            if !self.labels.can_write_ids(&decided, existence)? {
+                self.operand(previous)?;
             }
         }
         self.branch_on()?;
@@ -1305,12 +1367,14 @@ impl Machine<'_, '_, '_> {
             changes.retain(|entry| entry.is_session(self.plan));
         }
         let admission = self.branch.clone();
-        let overwrite = admission
-            .as_ref()
-            .map(|label| self.overwrite_label(label, &attempted))
-            .transpose()?;
+        let mut overwrite = Observed::default();
+        if !admission.is_empty() {
+            let label = self.labels.computed(&admission);
+            let label = self.overwrite_label(&label, &attempted)?;
+            self.labels.depend(&mut overwrite, &label)?;
+        }
         for entry in &mut changes {
-            Self::join_into(self.labels, admission.as_ref(), &mut entry.label)?;
+            Self::join_into(self.labels, &admission, &mut entry.label)?;
             self.charge(1)?;
             if let Change::Set(key, ..)
             | Change::Create(key, _)
@@ -1348,7 +1412,7 @@ impl Machine<'_, '_, '_> {
                 }
             }
             if let Change::Set(key, field, value) = &mut entry.change {
-                self.join_write(overwrite.as_ref(), value)?;
+                self.join_write(&overwrite, value)?;
                 self.stamp_field(&entry.site, value)?;
                 self.attest(key, *field, value, false, Some(&entry.site))?;
                 self.admit(&entry.destination, &value.label, false, &entry.site)?;
@@ -1369,13 +1433,21 @@ impl Machine<'_, '_, '_> {
                 if !self.labels.can_write_ids(&entry.label, &readable_at)? {
                     return Err(Failure::write_refused(&entry.site));
                 }
+                let row = self
+                    .snapshot
+                    .rows
+                    .get(key)
+                    .or_else(|| self.overlay.fetched.get(key));
+                let row = row.map(|row| row.existence.clone());
+                self.keep_readers(key.relation, Some(*field), row.as_ref(), &mut value.label)?;
             } else {
                 self.admit(&entry.destination, &entry.label, false, &entry.site)?;
             }
             if let Change::Create(key, row) = &mut entry.change {
-                Self::join_into(self.labels, admission.as_ref(), &mut row.existence)?;
+                Self::join_into(self.labels, &admission, &mut row.existence)?;
+                self.keep_readers(key.relation, None, None, &mut row.existence)?;
                 for (field, value) in row.fields.iter_mut() {
-                    self.join_write(self.branch.clone().as_ref(), value)?;
+                    self.join_write(&self.branch.clone(), value)?;
                     self.stamp_field(&entry.site, value)?;
                     self.attest(key, *field, value, true, None)?;
                     self.charge(1)?;
@@ -1386,6 +1458,9 @@ impl Machine<'_, '_, '_> {
                         default,
                         &entry.site,
                     )?;
+                    // A default belongs to the row. Nobody wrote the field.
+                    let place = (!default).then_some(*field);
+                    self.keep_readers(key.relation, place, None, &mut value.label)?;
                 }
             }
         }
@@ -1403,11 +1478,49 @@ impl Machine<'_, '_, '_> {
         Ok(())
     }
 
+    /// Adds the readers that the place declares through the acting person
+    /// (LABEL-130). Admission comes first, so they do not limit the event's
+    /// other writes.
+    // RULING-PENDING(LABEL-130)
+    // SPEC-PENDING https://github.com/commonfabric/specs/pull/173
+    fn keep_readers(
+        &mut self,
+        relation: RelationId,
+        field: Option<FieldId>,
+        row: Option<&TimedLabel>,
+        label: &mut TimedLabel,
+    ) -> Step<()> {
+        let lent = self.lent(relation);
+        let plan = lent.map_or(self.plan, Lent::plan);
+        let world = lent.map_or(self.environment.world, Lent::rules);
+        let mut bind_collection = true;
+        if let Some(row) = row
+            && let Some(collection) = plan.stored_readers(relation, None).next()
+        {
+            let readers = world
+                .policies
+                .get(&collection)
+                .ok_or_else(Failure::policy_unavailable)?;
+            // A row keeps its own restrictions even when its label alone
+            // does not cover the collection's declared readers.
+            *label = self.labels.declare(label, row)?;
+            bind_collection = !self.labels.can_write_ids(readers, row)?;
+        }
+        for policy in plan.readers_for_write(relation, field, bind_collection) {
+            let readers = world
+                .policies
+                .get(&policy)
+                .ok_or_else(Failure::policy_unavailable)?;
+            *label = self.labels.declare(label, readers)?;
+        }
+        Ok(())
+    }
+
     // Admission observes the whole batch. Preserve what the value passes on
     // across that join. Policy claims must pass through attest().
-    fn join_write(&mut self, observation: Option<&TimedLabel>, value: &mut Datum) -> Step<()> {
+    fn join_write(&mut self, led_by: &Observed, value: &mut Datum) -> Step<()> {
         let kept = self.passed_on(value)?;
-        Self::join_into(self.labels, observation, &mut value.label)?;
+        Self::join_into(self.labels, led_by, &mut value.label)?;
         self.add_evidence(value, kept)
     }
 
@@ -1633,7 +1746,12 @@ impl Machine<'_, '_, '_> {
                 }
                 (Some(value), _, _) => value.clone(),
                 (None, Some(constant), _) => {
-                    if column.write_ceiling.is_some() {
+                    // A command can be declared on the list even when its text
+                    // column has no write condition of its own.
+                    if column.write_ceiling.is_some()
+                        || column.floor.is_some()
+                        || !self.plan.interface.commands.is_empty()
+                    {
                         self.defaults.insert((key.clone(), *field));
                     }
                     self.constant_of(source, constant)?
@@ -1649,7 +1767,7 @@ impl Machine<'_, '_, '_> {
             }
             Self::storable(&value)?;
             let kept = self.passed_on(&value)?;
-            Self::join_into(self.labels, Some(&existence), &mut value.label)?;
+            value.label = Self::join(self.labels, &existence, &value.label)?;
             self.add_evidence(&mut value, kept)?;
             self.attest(&key, *field, &mut value, true, None)?;
             values.insert(*field, value);

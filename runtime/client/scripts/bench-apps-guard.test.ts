@@ -9,7 +9,8 @@ import {
   dataName,
   steps,
 } from "./bench-apps.ts";
-import { appsBenchmark, appsRun } from "./bench-apps-guard.ts";
+import { appsBenchmark, appsRun, visitRun } from "./bench-apps-guard.ts";
+import { visitSteps, type VisitTimes } from "./bench-first-visit.ts";
 
 describe("bench-apps-guard", () => {
   const benchmark = appsBenchmark({ ms: 10, bytes: 5 }, 3, "unused");
@@ -21,11 +22,28 @@ describe("bench-apps-guard", () => {
     ]),
   ) as AppTimes;
 
+  const visits = Object.fromEntries(
+    visitSteps.map((step) => [step, samples]),
+  ) as VisitTimes;
+
   describe("appsRun()", () => {
-    it("returns the middle time and byte count of every compared action", () => {
+    it("returns the middle time and byte count of every step of the apps", () => {
       const { data, values } = appsRun(times);
       expect(data).toBe(dataName);
-      expect(Object.keys(values)).toEqual(Object.keys(benchmark.actions));
+      expect(Object.keys(values)).toHaveLength(
+        Object.keys(apps).length * steps.length,
+      );
+      for (const value of Object.values(values)) {
+        expect(value).toEqual({ ms: 3, bytes: 300 });
+      }
+    });
+  });
+
+  describe("visitRun()", () => {
+    it("returns the middle time and byte count of every step of a visit", () => {
+      const { data, values } = visitRun(visits);
+      expect(data).toBe(dataName);
+      expect(Object.keys(values)).toHaveLength(visitSteps.length);
       for (const value of Object.values(values)) {
         expect(value).toEqual({ ms: 3, bytes: 300 });
       }
@@ -33,6 +51,13 @@ describe("bench-apps-guard", () => {
   });
 
   describe("appsBenchmark()", () => {
+    it("compares every step of the apps and of a first visit", () => {
+      expect(Object.keys(benchmark.actions)).toEqual([
+        ...Object.keys(appsRun(times).values),
+        ...Object.keys(visitRun(visits).values),
+      ]);
+    });
+
     it("describes each action in words of its own", () => {
       const names = Object.values(benchmark.actions);
       expect(new Set(names).size).toBe(names.length);

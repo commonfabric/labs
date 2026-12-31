@@ -724,6 +724,7 @@ export type Check = "gate" | "ceiling" | "destination";
 
 export type Subject =
   | { "call": CallId }
+  | { "outcome_part": { "call": CallId; "index": number } }
   | "prompt"
   | { "prompt_part": number }
   | { "handle": Handle }

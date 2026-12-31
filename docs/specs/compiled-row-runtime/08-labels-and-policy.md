@@ -105,10 +105,15 @@ across viewers is in
   another space or server is given the receiver's identifiers through the
   dictionary, field by field, so per-field integrity and provenance survive
   the crossing.
-- **LABEL-8.** What may go to a sink is checked at the boundary, from the
-  recipient of the sink and the access of the person who asks (EFFECT-2). It is
-  not interned as a class, because classes would otherwise multiply with every
-  combination of viewers.
+- **LABEL-8.** At commit and at each attempt, the kernel checks whether
+  the person who asks may read what the request carries. That is enough
+  when only the service of the deployment receives it. When the recipient
+  is everyone, the payload must be readable by everyone, for example
+  through a release rule. The space must also be readable by everyone
+  because a value without declared readers carries no label
+  that names the readers of its space. The request's integrity plays no
+  part in this check. The decision is not interned as a class, because
+  classes would otherwise multiply with every combination of viewers.
 - **LABEL-61.** A dictionary entry is immutable. Interning an atom or a
   record whose attributes differ from the stored entry's is a fault, and no
   caller obtains a view of an entry that it can change.
@@ -275,6 +280,27 @@ Checks run in four places:
 - **LABEL-73.** Every path that writes passes the same admission: a
   handler's write, a statement, a rule's write, a migration, an undo, and a
   merge.
+- **LABEL-130.** A declaration of readers can name the acting principal
+  (`CurrentPrincipal`). At a read, that is whoever reads. So a write stores
+  the clause bound to the principal of its event: in the label of the field,
+  and, where the declaration is on a collection, in the existence label of
+  the row and in the label of each of its fields. Every later reader is
+  checked against the stored clause (§8.12.5). The principal is the one of
+  LABEL-24 and LABEL-99. For the values given at an installation it is
+  whoever installs. A default in a pattern's source has no writer and gets
+  no clause, and neither does a field that each principal has for itself. A
+  role in the clause is stored with the members it has at the write. The
+  clause is added after the event is admitted, so it does not limit the
+  other writes of the event. This requirement is proposed, and is a row of
+  [Rulings needed](#rulings-needed).
+- **LABEL-131.** A write that replaces a value in such a place does not
+  depend on the label of that value, if everybody who may know the row may
+  also know what decided the event. Otherwise the label of the replaced
+  value counts as something that decided the event, because the person who
+  stored the value finds it gone (§8.12.5). A write to a collaborative text
+  always depends on it: the edit says how long the text before it was, and
+  the field keeps its edits (LABEL-95). This requirement is proposed, and is
+  part of the same row as LABEL-130.
 - **LABEL-74.** A check that lacks an input it needs refuses. This holds
   for a missing baseline in a comparison of declared labels, a missing set
   of members, a grant lookup that names no resource or no grantee, a
@@ -366,21 +392,57 @@ Checks run in four places:
   asymmetric signature verified through `@commonfabric/identity`. A keyed
   hash is called a keyed hash, and the holders of its key are named as
   trusted.
-- **LABEL-129.** `PromptSlotBound` in the integrity of a text is the evidence
-  that a person gave this text by a press. It names the person, the control, the
-  event of the press and the digest of the text. The interface section of a plan
-  can list the text fields in which the press of a control leaves this evidence
-  (`commands`). A server opens a space that has such a text, and runs a plan
-  that has such a list. Neither is made yet: the compiler writes no list, and no
-  press leaves the evidence.
-  The evidence is a claim about one value, as authorship is. An unchanged copy
-  that a firing writes keeps it (LABEL-108), and any other value and a join do
-  not. It adds no reader of the text. It goes to another space or server with
-  the rest of the label. It does not go to a harness: a press counts only for
-  the run that it started, and the request of a run does not say which press
-  that is. A harness that gets it takes no text as a command because of it.
-  [specs#169](https://github.com/commonfabric/specs/pull/169) proposes when the
-  text of a press is a command.
+- **LABEL-129.** A text that a person gave by a press can keep the evidence of
+  it, in a field that declares this with `CommandByAction` (LANG-121). When the
+  server has verified the gesture, it binds the texts of the press: the texts
+  that the person entered, those that the control disclosed, and the whole text
+  of the control, which has each disclosed value in its place. A control that
+  shows words beside a value that it does not disclose, or beside a component
+  with words of its own, has no such text, because its words alone are not what
+  the person saw. A control without words has the name of its action instead,
+  also if it shows only a computed label. The control's name,
+  its surface and the evidence that it requires are literals of the pattern
+  (LANG-122), so no value can take the name of a declared control. A nonempty
+  text that the handler of this event writes into a field that declares this
+  handler, action, surface and evidence, and that equals one of the bound texts
+  or one of these after `trim()`, carries `PromptSlotBound` in its integrity,
+  with the role `direct-command`. The plan lists these fields for each control
+  (`commands` in its interface section). The verifier requires that each is a
+  text and that a reviewed press calls the handler, and the engine checks at
+  each write who may write the field. When the event runs, the server evaluates
+  the page of this person again, and accepts only a control that its templates
+  then show. The browser checks visibility and occlusion at the press
+  (CLIENT-65). The server can verify only what the template shows. The evidence has the kind of
+  the program that checked the press as the kernel, the person as the subject,
+  the control as the surface, the event of the press as its space and its event
+  number, and the digest of the text.
+  The surface names the control by the names of its surface and its action, and
+  by its plan, its template and its node. The evidence has no digest of what the
+  control disclosed, because a reader of the text need not be a reader of every
+  value there. A pattern cannot write or declare it, and a delegate's session
+  and a review that the server's challenge starts give none. It is a claim about
+  one value, as authorship is: an unchanged copy that a firing writes keeps it
+  (LABEL-108), and any other value, a join, and a copy that a person's own later
+  event writes do not. It adds no reader of the text. Who reads the text can
+  also read who pressed which control. The evidence goes where the text goes,
+  also to another space or server, as the rest of its label does. Each press
+  makes a label of its own.
+  A command holds only for the chain of events that the press began. Where the
+  server builds the request of an `agent` call, it leaves out the evidence of
+  every press that did not begin the chain of this request. The run then has the
+  text as background. The store names the events that began a chain in the space
+  (VIEW-90), also after a restart. The answer to a request begins a chain of its
+  own. An event that the pressed handler sends to another instance does not
+  carry the texts of the press, so what its handler stores has no such evidence.
+  The search for a press ends after 1,000 commits of a chain. A rule that a
+  change of another space starts gets the presses with the queued change.
+  When the rule handles several queued changes together, it gets their
+  combined presses. If the server stops before it has queued the change, or
+  a pattern was installed or changed in the same commit, the rule gets none. A run that a read of a page starts has
+  no press.
+  A harness decides what it accepts, and tells the model which control gave the
+  command (RUN-15). The rule is proposed in
+  [specs#169](https://github.com/commonfabric/specs/pull/169).
 - **LABEL-110.** When evaluating exchange rules and policy clauses that
   name a space, the kernel generates the `HasRole` point fact (`reader` or
   higher under
@@ -954,9 +1016,8 @@ sequence numbers.
   signature identifies the submitting session but cannot certify human
   input. The timing bound above does not apply to immediate UI delivery.
   Pattern code has no access to the delivery clock.
-- **LABEL-55.** A sink that can receive, in one wave, data whose label does
-  not flow to it may be given a fixed delay. Whether it is given one is
-  decided from the plan alone.
+- **LABEL-55.** The runtime adds no fixed delay to a request to a sink.
+  What timing may reveal remains open in CFC §14.3.
 - **LABEL-56.** A rule fired by a commit is an internal event and is not
   shaped, so a rule in one space follows a commit in another without waiting
   for a tick.
@@ -1339,6 +1400,18 @@ D13 limits input shaping to the input in LABEL-58 that wakes pattern code.
   `AuthoredFor`, which meets a requirement for `authored-for` and none for
   `authored-by`. Each can replace what the other wrote.
 
+- **T-LABEL-46. Who has a value in a private place.** A list and a field
+  declare the acting principal as their reader, and the values that people
+  store have no label of their own. One person, their agent and a second
+  person each add a row and write the field. Each person and their agent
+  read their own rows, and the field while they wrote it last. A person whom
+  the declaration also names by a role reads all of it. The same holds after
+  a restart, for a value given at the installation, and for one that a
+  handler gives to a new instance. A shared field that the same event writes
+  stays readable to everyone. A private fact cannot decide that another
+  person's value is replaced. The evaluator and the reference interpreter
+  store the same labels.
+
 ## Interfaces to other modules
 
 - [Pattern language](02-pattern-language.md) gives authors the types that
@@ -1364,48 +1437,25 @@ Under
 most of this design is host arrangement or conforming implementation. The
 items below are, or may be, semantic gaps. Each is in one of three states.
 
-No row holds up the build. This runtime is written new, and some of these
-can only be decided well once it runs and there are measurements and
-patterns written against it. A row with no ruling is built as the
-requirement it names proposes. Each site built on such a row carries a
-marker, so the sites can be listed. The marker is a comment of the form
-`RULING-PENDING(LABEL-92)`, naming the proposed requirement the site
-implements. A script lists every marker and fails when one names an
-identifier that no parked or open row cites, or when a parked or open
-row's requirement that has been built has no marker. It runs at every
-milestone's gate, and its list is what the owner reads at the revisit.
+A site that implements a parked or open requirement carries a comment such
+as `RULING-PENDING(LABEL-80)`. The inventory in `tasks/check-ruling-markers.ts`
+names the requirements with implementations, those without one and those
+the owner has decided. The check reports unknown or decided markers and
+any implemented proposal that has lost its last marker.
 
 Where the proposal is in doubt, a marked site does what the ruled requirements
 already decide. It refuses nothing that they admit, and admits nothing that they
 refuse. Refusing more is not the safe choice
 ([Runtime layers](../../development/runtime-layers.md#reasons-for-a-restriction-that-do-not-hold)).
-Where the proposal is itself a relaxation, the site is behind a setting that is
-off unless a deployment turns it on. [Settings for proposed
-relaxations](#settings-for-proposed-relaxations) lists them. After the build
-the owner goes through every parked and open row with what was learned, rules
-on it, and the ruling is filed with the CFC specification under the
-correspondence procedure, with its proof. A ruling that differs from what was
-built changes the code at the marked sites. The deployment does not move to
-this engine (D19) while a marker names a row with no ruling, unless the owner
-records for that row that it moves as built.
+When the owner decides a requirement, move it to the ruled inventory and
+remove its markers. A ruling that changes what CFC decides goes through the
+correspondence procedure, including its proof.
 
 ### Settings for proposed relaxations
-
-A proposed requirement is a relaxation when it shows a viewer something,
-or admits a write, that the rules already ruled would refuse. Each has
-one setting, read per space from the deployment's configuration, and off
-unless set. A package that builds another relaxation adds its row here in
-the same change, and the marker script fails on a marked site that reads
-a setting this table does not list.
 
 | Setting | Requirement | With it off |
 | --- | --- | --- |
 | `release_by_gesture` | LABEL-94 | A pattern reference installed from a labeled place keeps the label of where it was found, whatever gesture installed it (DATA-76). |
-
-This setting does not change a rule on confidentiality or lets a handler run
-without the integrity it requires (LABEL-93). A test
-that depends on a setting runs with it off and with it on, and states
-what holds in each case.
 
 ### Ruled by the owner
 
@@ -1439,7 +1489,7 @@ correspondence procedure, which is where its text and its proof belong.
 | A gesture after an upgrade | A gesture names a plan by hash. A source edit that changes the hash needs a fresh gesture (CLIENT-70). |
 | Authority and labels after a runtime update | A plan that a trusted server compiled again from the same bundle, with a later version of the compiler, keeps the write authority and the endorsements of the plan it replaces, with no act of a principal, and the record says that the server did it. The update may loosen everything the compiler derived from the source, and a looser label applies to rows already stored. A statement under LIFE-91 covers everything that a comparison of the two plans shows (LIFE-90, LIFE-91, LABEL-126). The specification states it in §8.15.12.1 and in route 4 of §8.12.7 ([specs#162](https://github.com/commonfabric/specs/pull/162)). |
 | The report of a blind run | It holds published kinds with coarse counts over the whole deployment, and whoever runs the server turns it on (LIFE-93). The specification states it in §9.6.1 ([specs#163](https://github.com/commonfabric/specs/pull/163)). |
-| Who may read a plan's source | A member who can see an instance, or an owner, subject to the session limits in LABEL-96. |
+| Who may read a plan's source | A member who can see an instance, or an owner even for an unused pattern, subject to the session limits in LABEL-96 (LIFE-72). |
 | What a value read through a wish carries | The label of the export and of the root's field behind it. The root instance is the supplier of the reference, and a wish adds no integrity and no confidentiality (LABEL-98). A thing a home offers, such as a profile, is data in a space of its own, and each reader of a reference to it is given what that reader may read, which may be nothing (DATA-95). |
 | Writing a reference taken from a person's home into shared state | No wish and no gesture releases the reference's label. The write is checked as any flow, and commits against a declared confidentiality only where the act that writes it is itself a release under the declared policies, as sending a message releases its author's profile to the conversation (LABEL-98). |
 | Data written with no label | It is governed by its space. A principal's role in the space decides who reads it and who writes it, and a policy the pattern declares applies to it as to any event's argument (D38, LABEL-106). |
@@ -1458,8 +1508,13 @@ correspondence procedure, which is where its text and its proof belong.
 | Following a link | Following a link is the person's act. The label kernel decides from the URL's labels and from who entered it whether the person is sent it. No surface of the host reviews it, and nothing is opened with no gesture (LABEL-109). |
 | The acting principal of a firing that a person's write caused | An event issued once in the space scope runs as the creator of the instance. One in the user scope runs as its user, and an agent's run as the person whose event began the chain that made it due. Each is checked for access when it runs, and carries no evidence of a gesture and no new authorship (VIEW-90, LABEL-108). [specs#165](https://github.com/commonfabric/specs/pull/165) states the rule. |
 | Point space membership in labels, and zero-round-trip signed interactions with speculative burst overlays | Space membership generates the `HasRole` point fact per cached `(principal, space)` pair from published space roles before fixed-point evaluation (LABEL-110, §4.9.3, §18.4.5). Discrete events, installing saves, and reviewed gestures sign the session anchor with no pre-flight server nonce, reconstructing the labeled action render slice and recomputing current-value disclosure digests at commit (CLIENT-65, CLIENT-72, pending `commonfabric/specs` filing for compact template-slice reconstruction), and burst micro-frames reflect only non-reviewed, side-effect-free checked overlays that revert if unsealed by their deadline (LABEL-111, CLIENT-113 to CLIENT-116). |
-| Deletion with no evidence of a gesture | A session of the principal's own key, with no delegation and no scope, deletes with no evidence a space in which no other subject has an entry of any role (a `sender` in a home space excepted), which has no publication, and to which no invitation is active ([SPACE-26](21-spaces-and-membership.md#the-end-of-a-space)). Every other `delete` needs evidence (SPACE-18). §3.6.2 lets an owner delete a space and names no gesture for it. |
+| Deleting a space | An owner supplies evidence of a gesture even for an empty space ([SPACE-18](21-spaces-and-membership.md#the-space-instance)). §3.6.2 lets an owner delete a space and names no gesture for it. |
 | What a delegate writes for a principal | It carries `AuthoredFor { principal, delegate }` and never `AuthoredBy` the principal. Either atom meets a requirement for `authored-for` the principal, and only `AuthoredBy` meets one for `authored-by`. An event that no session sent carries neither, and attests no representation (LABEL-108, LABEL-112, §4.9.6, [specs#160](https://github.com/commonfabric/specs/pull/160)). |
+| Which keys name principals and spaces | D30 settles IDENT-1 and IDENT-23. The runtime accepts only ML-DSA-65 identifiers and signatures. |
+| The acting principal of a device or profile | A device represents the issuer. A profile acts as itself. Its writes name the profile (IDENT-9, IDENT-11, IDENT-12). |
+| The acting principal of an agent’s session | The issuer is the acting principal. The event records the delegate, and the write carries no authorship of the issuer (D33, IDENT-13, IDENT-16, LABEL-112). |
+| A deleted space | Resolution returns the same result as for a missing space, including to a former member (ADDR-15, SPACE-23, LABEL-33). |
+| The caveats of a picture that the server downloads for a person | The owner ruled on 2026-12-25 that such a picture is marked as from the web, without its address, and that every member sees it. [specs#170](https://github.com/commonfabric/specs/pull/170) states the ruling: both prompt caveats for an origin that is not named, an `ExternalIngest` atom of the channel `picture-address`, and a rule by which a display shows these bytes. LABEL-105 mints the atom. The kernel has no caveat atom, so the label has no caveat and no input of a model checks one: a reader can tell the picture from an uploaded file by its channel only. The picture that an agent asks for has the same label (EFFECT-76). |
 
 ### Parked
 
@@ -1485,6 +1540,7 @@ proposed.
 | --- | --- |
 | Labels on rows and columns in place of paths in a document | The envelope of §4.6.4 is defined over paths |
 | The label of a test for a row's presence | LABEL-80 gives an absent result the existence label the relation declares. The specification's rule on existence labels has to confirm that this is the label, and say what a relation declares. |
+| A declaration of readers that names the acting principal | LABEL-130 stores it bound to the principal of the event, and LABEL-131 says when the label of a replaced value counts. The specification has to state both ([specs#173](https://github.com/commonfabric/specs/pull/173), open). Whether the ruling that every write carries the existence label of a row that the same event creates covers this clause has to be confirmed. As built it does not: an event that adds a private row can also write a shared field. |
 | A strict read and a withheld row outside its window | Whether a strict read is refused for a withheld row that no window of the result would show is not stated, and the answer decides what a refusal reveals |
 | What each row mode reveals | §8.17 has to state, for each mode, what a less-cleared viewer learns and who may declare the mode on which data |
 | An atom the engine classifies differently from the registry | Today's runtime treats an ingest atom as provenance where the specification binds it to the admitted bytes. This engine follows the registry under LABEL-15, and the difference between the two runtimes is a finding under LABEL-18. |
@@ -1505,7 +1561,6 @@ proposed.
 | The server's listings as row-set reads | [READ-15 and READ-16](19-interface-and-reads.md#what-reading-reveals) apply §8.17 to every view that lists things, and return no count, cursor, or order that depends on unreadable rows. That the rule covers the server's own listings, and what the mark "more rows follow" may reveal, has to be confirmed. |
 | A role whose list not everyone may read | Only the helpers may read the list `helpers` for a surprise party. A page has notes with `UserRole<"helpers">`. The server refuses to create the instance with this private list (`invalid`). The server cannot resolve a role from a private binding. A label that enumerates the helpers can disclose their names to anyone who can observe its metadata. §4.6.4.1 requires protection of those observations. Can a label refer to the list while each person learns only whether they belong? The kernel has a fact for membership in a space (LABEL-110, §4.9.3), but none for membership in a list. No clause requires refusing the whole instance. This remains open as SIDE-271. |
 | A name readable by every reader of a space | [ADDR-17](18-addresses.md#resolution) makes a bound name, and the identifier it is bound to, readable by every reader. A name says that an entity exists, so binding one releases that fact. |
-| One result for everything not found | [ADDR-15](18-addresses.md#resolution) and [SPACE-23](21-spaces-and-membership.md#the-end-of-a-space) give a deleted space the result a missing one gets, for every principal. §8.2.7 requires one normalized outcome and does not say that a former member is included. |
 | A principal's role where `everyone` has an entry | SPACE-11 takes the greater of the principal's own entry and the `everyone` entry, whereas §4.9.3 resolves `acl[principal] ?? acl["*"]` (taking an explicit entry first and falling back to `"*"` only when absent). How the two combine when an explicit entry is lower than `everyone` has to be ruled. |
 | Several owners, the last owner, and no owner by configuration | SPACE-12 to SPACE-14 make owners equal, refuse a change that leaves none, and give no role to a service principal or to the key that names a space. §4.9.3 gives the owner capability to service principals without defining them. |
 | Evidence for a verb with no template | [SPACE-25](21-spaces-and-membership.md#the-space-instance) defines evidence for the reviewed verbs of the space instance as a zero-round-trip signature over the session anchor, the space, the verb, its arguments, the client event identifier, the event sequence, the time, and the surface, and counts a terminal prompt and a host's native control (pending Q22) as surfaces. §6 defines a reviewed surface as a rendered tree with a disclosure set, and has no surface for an act that no pattern draws. Whether either control gives the assurance a policy asks for is open. The record distinguishes `terminal`, `shell`, and `native`, so a policy can refuse any surface it does not accept. |
@@ -1514,19 +1569,16 @@ proposed.
 | The arguments of a reviewed action | LANG-122 lets an argument read the rows of the lists the action sits in, disclosed values, and what the person entered, and nothing else. §3.8.4 requires integrity of the parameters of an intent and does not say which rendered values a parameter may be computed from. |
 | A principal read from a label | LANG-123 and LABEL-104 let a pattern read the subject of an `authored-by`, an `authored-for` or a `represents-principal` atom as a value, which carries the confidentiality of the labeled value and no integrity. §4.6.4.1 permits a bounded inspection of confidentiality labels and says nothing of reading an integrity atom's subject. |
 | The label and the integrity of bytes a person uploads | LABEL-105 gives the bytes no label apart from the field that holds their reference, and mints `ExternalIngest` at the upload, bound to the bytes' digest. The registry binds that atom to bytes a trusted host boundary admitted and does not name a member's upload as such a boundary, and nothing states that one stored copy may serve two fields with different labels. |
-| The caveats of a picture that the server downloads for a person | The owner ruled on 2026-12-25 that such a picture is marked as from the web, without its address, and that every member sees it. [specs#170](https://github.com/commonfabric/specs/pull/170) states the ruling: both prompt caveats for an origin that is not named, an `ExternalIngest` atom of the channel `picture-address`, and a rule by which a display shows these bytes. LABEL-105 mints the atom. The kernel has no caveat atom, so the label has no caveat and no input of a model checks one: a reader can tell the picture from an uploaded file by its channel only. The picture that an agent asks for has the same label (EFFECT-76). |
 | The members of a home space | SPACE-13 fixes a home space's owner and admits no `reader` or `writer`. §3.6.4 says a personal space has fixed membership and also that it can be converted. |
-| The acting principal of a device's session | [IDENT-9](22-identity-and-delegation.md#representing-a-principal) makes a session whose chain only represents act as the principal represented, and counts gesture evidence signed by the device's key as that principal's. §4.9.1 requires one authenticated acting principal and defines no delegation. |
-| A profile that acts as itself | IDENT-11 and IDENT-12 let a person open a session as a profile through the profile's control statement, with no access of the person's. Not stated. |
-| The acting principal, the integrity, and the access of an agent's session | [IDENT-13 to IDENT-16](22-identity-and-delegation.md#acting-for-a-principal) make the issuer the acting principal, let the agent's writes represent the issuer without the issuer's authorship, record the delegate, and give the session the issuer's access narrowed by the delegation's scope. §13.13.19.7 lets an agent act only under a person's job intent. |
+| The access of an agent’s session | IDENT-14 narrows the issuer’s access by every link in the chain. Which scope applies and what an agent may do without a gesture (IDENT-15) remain open. |
 | Comparing hidden atoms across sessions | [CLIENT-20 and CLIENT-89](09-client-and-rendering.md#the-protocol) scope a commitment to one issuer on one deployment. The question is which comparisons of hidden label metadata §4.6.4 permits. |
 | A bound on reads that a session states for itself | IDENT-17 has the server apply it. Not stated. |
 | An agent writes after stating a read bound | [IDENT-26](22-identity-and-delegation.md#acting-for-a-principal) proposes the stated bound as a confidentiality floor on every event argument. The specification leaves this floor open. |
 | A device linked by the holder of a root key | [IDENT-27 to IDENT-29](22-identity-and-delegation.md#linking-a-device-through-the-root-keys-holder) let a service that holds a person's root key sign a device's `represents` delegation as the person, on a one-time code, and renew it on the device key's signed request with nobody present, bounded only by a link that lapses when the device is not used, until the person removes the device. §4.9.5 attributes a delegation to the principal whose signature establishes it and does not consider a key that another party holds. §8.12.7 (route 2c) and §8.12.10 accept, for an owner release or a restore, a command a trusted host runs as the principal on the principal's own instruction; a renewal that nobody asked for is not such an instruction. |
 | When a revoked delegation stops | IDENT-20 and IDENT-21 stop it at the next use on the server that holds the revocation and within the lease on another. This joins the parked row on a mirror held under a lease. |
 | An invitation addressed to a principal | [SHARE-3](23-sharing-and-invitations.md#an-invitation) and [SHARE-9](23-sharing-and-invitations.md#redemption) make it a grant of membership to a named principal, consumed once in the redeeming transaction, with the redemption taken as the invitee's consent. §4.3.5 defines single-use grants and no grant of membership. |
+| A direct command that is stored before a run takes it | LABEL-129 keeps `PromptSlotBound` with a text that a person gave by a press, in a field that declares it, also where another person wrote the text that the control disclosed. §18.3.1 does not say whether stored text may keep this evidence. [specs#169](https://github.com/commonfabric/specs/pull/169) proposes it. |
 | What a preview of an invitation shows | SHARE-11 shows the issuer's note and optional name claims, the role, the expiry, the issuer, and the root lineage to a principal with no role. Not stated. |
-| An owner reads the bundle of a lineage with no instance | [LIFE-72](13-lifecycle-and-migration.md#administration) and LABEL-96 allow an owner to read an unused pattern. |
 | An owner reads the times of a space's positions | The `history` view of LIFE-68 shows when a space changed, which says when others acted. §14.3.7 leaves counters and cursors open. |
 | What a follow conveys | FOLLOW-28 has it convey the admission of one upgrade event and no integrity: the event writes only through migration functions and defaults (LIFE-6, LIFE-7). §8.15.4 gives initialization a narrow authority of the runtime's own record, and says nothing of a standing permission to install code. |
 | Who reads a publication | FOLLOW-7 gives the statements and the material of a release to the audience its publisher declared, which may be every principal. LABEL-96 governs reads of the original in its space. |

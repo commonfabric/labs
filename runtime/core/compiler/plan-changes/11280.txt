@@ -1,0 +1,1 @@
+A part can send an instance that gives more than the handler asks for.

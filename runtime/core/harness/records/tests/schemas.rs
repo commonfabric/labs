@@ -2233,6 +2233,19 @@ fn the_loops_classes_are_the_alternatives_of_their_schema() {
 }
 
 #[test]
+fn a_tool_refusal_keeps_missing_evidence_distinct_from_a_label_that_prevents_sending() {
+    for (class, name) in [(Class::evidence(), "evidence"), (Class::label(), "label")] {
+        let refusal = Disposition::Refused { class };
+        let record = json!({"state":"refused", "class":name});
+        assert_eq!(serde_json::to_value(&refusal).unwrap(), record);
+        assert_eq!(
+            serde_json::from_value::<Disposition>(record).unwrap(),
+            refusal
+        );
+    }
+}
+
+#[test]
 fn a_digest_is_the_sha_256_of_its_bytes_in_hexadecimal() {
     let digest = Digest::of(b"abc");
     assert_eq!(
@@ -2252,8 +2265,9 @@ fn the_public_label_is_the_one_with_no_clause_and_no_atom() {
     assert!(public.is_public());
     for (_, document) in documents("ToolOutcome") {
         if let Some(label) = document.get("label") {
+            let empty = label["confidentiality"] == json!([]) && label["integrity"] == json!([]);
             let label: Label = serde_json::from_value(label.clone()).unwrap();
-            assert!(!label.is_public(), "{label:?}");
+            assert_eq!(label.is_public(), empty, "{label:?}");
         }
     }
     let vouched = kernel::Label {
@@ -2610,7 +2624,10 @@ fn t_tool_18_an_example_report_lists_what_the_outcomes_of_its_run_showed() {
             };
             let read = runs.entry(run).or_default();
             if event["kind"] == "tool-call-outcome" {
-                read.add(&serde_json::from_value(event["body"].clone()).unwrap());
+                read.add(
+                    &serde_json::from_value(event["body"].clone()).unwrap(),
+                    None,
+                );
             }
             if let Some(report) = event.pointer("/body/report") {
                 let report: TerminalReport = serde_json::from_value(report.clone()).unwrap();
@@ -2643,7 +2660,7 @@ fn t_tool_18_a_source_is_listed_once_for_each_label_with_the_calls_that_read_it(
         ("second", &public, vec![hours.clone(), hours.clone()]),
         ("third", &private, vec![part.clone(), notes.clone()]),
     ] {
-        sources.add(&call_that_read(call, label, read));
+        sources.add(&call_that_read(call, label, read), None);
     }
 
     let listed = |read: &SourceRead, label: &Label, calls: &[&str]| ReportedSource {
@@ -2714,7 +2731,7 @@ fn t_tool_18_a_source_is_whole_only_where_the_model_was_shown_all_that_was_read(
         let mut call = call_that_read("read", &Label::default(), vec![notes]);
         change(&mut call);
         let mut sources = ReportedSources::default();
-        sources.add(&call);
+        sources.add(&call, None);
         let listed: Vec<_> = sources.listed.iter().map(|s| s.read.whole).collect();
         assert_eq!(listed, Vec::from_iter(whole), "{case}");
     }
@@ -2726,6 +2743,6 @@ fn t_tool_18_a_report_counts_the_reads_after_its_thousandth_source() {
         .map(|n| SourceRead::file(format!("{n}.md"), b"rye"))
         .collect();
     let mut sources = ReportedSources::default();
-    sources.add(&call_that_read("read", &Label::default(), read));
+    sources.add(&call_that_read("read", &Label::default(), read), None);
     assert_eq!((sources.listed.len(), sources.left_out), (1000, 2));
 }

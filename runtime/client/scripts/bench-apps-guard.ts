@@ -1,7 +1,7 @@
 /**
- * Times FabriChat, Lunch Poll and Home in the web page of this checkout against
- * those of an accepted version on the same machine, and fails when a step takes
- * longer, or moves more bytes over the socket, than the limits allow.
+ * Times FabriChat, Lunch Poll, Home and a new person's first visit in the web
+ * page of this checkout against those of an accepted version on the same machine,
+ * and fails when a step takes longer, or moves more bytes, than the limits allow.
  */
 
 import { parseArgs } from "@std/cli/parse-args";
@@ -16,6 +16,7 @@ import {
   type Prepared,
   steps,
   timeApps,
+  type Timed,
 } from "./bench-apps.ts";
 import {
   type Benchmark,
@@ -25,6 +26,13 @@ import {
   type Run,
   run,
 } from "./bench-guard.ts";
+import {
+  type PreparedVisit,
+  prepareVisit,
+  timeVisits,
+  visitSteps,
+  type VisitTimes,
+} from "./bench-first-visit.ts";
 import { summarize } from "./bench-stats.ts";
 
 const usage = `deno task bench-apps-guard [--baseline COMMIT] [--limit PERCENT]
@@ -35,15 +43,15 @@ Compares this checkout with the commit in apps-timing-baseline.json. Each versio
 is built and its apps are installed and filled once. Both versions then run at
 the same moment, four times, and the middle of the four ratios is compared.
 --limit is the slowdown, in percent, that fails the run. --bytes-limit is the
-growth in socket bytes that does. With --report-only either one is printed and
+growth in bytes that does. With --report-only either one is printed and
 the run passes.
 Otherwise a failed comparison is repeated once. With --finding, the steps that
 fail again are written to FILE, with the commits that can hold the cause. The
 search builds and times versions between the baseline and this checkout, first
 the one that --passed names, and starts none that would exceed --search-minutes.`;
 
-/** What a report calls each step. The names identify the actions, so keep them. */
-const actions = Object.fromEntries(
+/** What a report calls each step of the apps. */
+const appActions = Object.fromEntries(
   Object.entries(apps).flatMap(([name, { title, write }]) => [
     [
       `${name}.open`,
@@ -62,17 +70,48 @@ const actions = Object.fromEntries(
   ]),
 );
 
+/** What a report calls each step of a first visit. */
+const visitActions: Record<typeof visitSteps[number], string> = {
+  open: "Open the site in an empty browser",
+  home: "Create an identity and its Home",
+  profile: "Create a profile",
+  name: "Save the name of a profile",
+  room: "Create a first FabriChat room",
+  enter: "Open a first FabriChat room",
+};
+
+/** What a report calls each step. The names identify the actions, so keep them. */
+const actions = {
+  ...appActions,
+  ...Object.fromEntries(
+    visitSteps.map((step) => ["visit." + step, visitActions[step]]),
+  ),
+};
+
+/** The middle time and byte count of some samples. */
+const middle = (samples: Timed[]) => ({
+  ms: summarize(samples.map((s) => s.ms)).medianMs,
+  bytes: summarize(samples.map((s) => s.bytes)).medianMs,
+});
+
 /** The middle time and byte count of each step of each app. */
 export function appsRun(times: AppTimes): Run {
   return {
     data: dataName,
     values: Object.fromEntries(
       Object.entries(times).flatMap(([name, samples]) =>
-        steps.map((step) => [`${name}.${step}`, {
-          ms: summarize(samples[step].map((s) => s.ms)).medianMs,
-          bytes: summarize(samples[step].map((s) => s.bytes)).medianMs,
-        }])
+        steps.map((step) => [`${name}.${step}`, middle(samples[step])])
       ),
+    ),
+  };
+}
+
+/** The middle time and byte count of each step of a first visit. */
+export function visitRun(times: VisitTimes): Run {
+  return {
+    data: dataName,
+    values: Object.fromEntries(
+      visitSteps.map((step) => ["visit." + step, middle(times[step])]),
     ),
   };
 }
@@ -108,13 +147,14 @@ export function appsBenchmark(
   temp: string,
 ): Benchmark {
   const prepared = new Map<string, Prepared>();
+  const visited = new Map<string, PreparedVisit>();
   return {
     name: "Apps",
     actions,
     measures: {
       ms: { name: "time", unit: "ms", limitPercent: limits.ms },
       bytes: {
-        name: "socket bytes",
+        name: "bytes",
         unit: "B",
         limitPercent: limits.bytes,
       },
@@ -125,7 +165,7 @@ export function appsBenchmark(
       ...["docs", "dashboard", "skills", ".github", "*.md"]
         .map((path) => ":!" + path),
     ],
-    versionMinutes: 25,
+    versionMinutes: 30,
     async prepare(root) {
       const version = {
         assets: await build(root, temp),
@@ -133,9 +173,12 @@ export function appsBenchmark(
         patterns: join(root, "patterns"),
       };
       prepared.set(root, await prepareApps(version, temp));
+      visited.set(root, await prepareVisit(version, temp));
     },
     programs: [
       async (root) => appsRun(await timeApps(prepared.get(root)!, iterations)),
+      async (root) =>
+        visitRun(await timeVisits(visited.get(root)!, iterations)),
     ],
   };
 }

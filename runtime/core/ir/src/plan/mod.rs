@@ -902,6 +902,14 @@ pub struct InterfaceDef {
     pub never_relax: bool,
 }
 
+impl InterfaceDef {
+    /// Whether a press on this control leaves its evidence in this field.
+    pub fn commands_in(&self, control: &CommandControl, column: &FieldUse) -> bool {
+        let columns = self.commands.get(control);
+        columns.is_some_and(|columns| columns.contains(column))
+    }
+}
+
 impl MinimumInterface {
     /// The web presentation also has a query declaration, with no caller argument.
     pub fn has_member_queries(&self) -> bool {
@@ -946,6 +954,71 @@ pub fn is_plain_scalar(types: &[TypeDef], ty: TypeId) -> bool {
 }
 
 impl ExecutablePlan {
+    /// The declarations of readers that a value keeps when it is stored in a
+    /// field, or a row when it is created if `field` is absent. They name the
+    /// acting person, so only the write tells who that is (LABEL-130). A place
+    /// that each person has for themselves keeps none.
+    pub fn stored_readers(
+        &self,
+        relation: RelationId,
+        field: Option<FieldId>,
+    ) -> impl Iterator<Item = PolicyId> + '_ {
+        self.readers_for_write(relation, field, true)
+    }
+
+    /// The declarations that a write binds to its author. A row that already
+    /// carries its collection's readers keeps them when another person edits it.
+    pub fn readers_for_write(
+        &self,
+        relation: RelationId,
+        field: Option<FieldId>,
+        bind_collection: bool,
+    ) -> impl Iterator<Item = PolicyId> + '_ {
+        let shared = |field| {
+            let column = FieldUse { relation, field };
+            let scope = self.interface.field_scopes.get(&column);
+            scope.is_none_or(|scope| *scope == Scope::PerSpace)
+        };
+        let declared = self
+            .relations
+            .get(&relation)
+            .filter(|definition| definition.scope == Scope::PerSpace && field.is_none_or(shared))
+            .map(|definition| match field {
+                Some(field) => [
+                    definition.policies.declared_floor.filter(|floor| {
+                        bind_collection || Some(*floor) != definition.policies.existence
+                    }),
+                    definition.fields.get(&field).and_then(|field| field.floor),
+                ],
+                None => [definition.policies.existence, None],
+            });
+        declared.into_iter().flatten().flatten().filter(move |id| {
+            let policy = self.policies.get(id);
+            policy.is_some_and(|policy| policy.confidentiality.names_actor())
+        })
+    }
+
+    /// Whether a write to the field can put a value in place of another
+    /// person's and depend on nothing of it, not even on its label. An edit of
+    /// a collaborative text depends on the text before it, and the field keeps
+    /// the history of its text.
+    pub fn replaces_unseen(&self, relation: RelationId, field: FieldId) -> bool {
+        let definition = self.relations.get(&relation);
+        let column = definition.and_then(|definition| definition.fields.get(&field));
+        column.is_some_and(|column| column.storage != StorageClass::CollaborativeText)
+            && self.stored_readers(relation, Some(field)).next().is_some()
+    }
+
+    /// The policies that say who may write a field: its own, and the one of the
+    /// list that has it.
+    pub fn writer_policies(&self, column: &FieldUse) -> impl Iterator<Item = PolicyId> + use<> {
+        let relation = self.relations.get(&column.relation);
+        let field = relation.and_then(|relation| relation.fields.get(&column.field));
+        let own = field.and_then(|field| field.write_ceiling);
+        let rows = relation.and_then(|relation| relation.policies.authorized_writers);
+        own.into_iter().chain(rows)
+    }
+
     /// Every shared editor, by the template and the hole of its value, with the
     /// input that it edits.
     pub fn shared_editors(&self) -> impl Iterator<Item = (TemplateId, HoleId, InputId)> {

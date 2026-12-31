@@ -968,7 +968,7 @@ and a case that shows it:
   VIEW-70](07-queries-views-and-rules.md#rules). An event over the allowance is
   held until a wait reaches the time at which it may be sent, and is then sent
   as the same principal. The recipient of each sink is the service of the
-  deployment, so a principal may send what they may read (EFFECT-2). A test does
+  deployment, so a principal may send what they may read (LABEL-8). A test does
   not show what a sink whose recipient is everyone refuses. A request of `agent` is
   pending until a wait, which gives it the next reply queued for the harness's
   sink, and it stays pending where none is queued. Requests that one step
@@ -1153,8 +1153,7 @@ an outcome, a retry key, and a place in the batch log
   was saved and not yet used, or one whose instances were removed. An
   owner reads its bundle with `source`, whether or not any subscription
   carries the plan. This follows
-  [LABEL-96](08-labels-and-policy.md) and is a row of
-  [Rulings needed](08-labels-and-policy.md#rulings-needed). Rows that
+  [LABEL-96](08-labels-and-policy.md). Rows that
   the space holds for a lineage with no instance do not keep the space or
   its other instances from opening, also after the lineage is forgotten.
   A statement about a removed entity can be such a row
@@ -1565,7 +1564,6 @@ Every row is also in
 | Item | Why it needs a ruling |
 | --- | --- |
 | Declared-policy changes that are local to a branch | A rehearsal tests a tightened policy without changing the main line, while revocations stay global |
-| An owner reads the bundle of a lineage with no instance | LIFE-72 and LABEL-96 allow an owner to read an unused pattern |
 | An owner reads the times of a space's positions | The `history` view of LIFE-68 shows when the space changed, which says when others acted |
 
 ## Open questions

@@ -34,13 +34,16 @@ export const Card = pattern((s: PatternState<State>)=>({
 }
 
 /** Records every page subscription, including a request which never gets a reply. */
-function openings(page: Page) {
+function openings(page: Page, plans?: number[]) {
   const ids: string[] = [];
   page.on("websocket", (socket) => {
     socket.on("framesent", ({ payload }) => {
       if (typeof payload === "string" || payload[5] !== 0) return;
       const message = decodeClientMessage(new Uint8Array(payload));
-      if (message.kind === "subscribe" && message.page) ids.push(message.space);
+      if (message.kind === "subscribe" && message.page) {
+        ids.push(message.space);
+        plans?.push(message.heldPlanHashes.length);
+      }
     });
   });
   return ids;
@@ -109,7 +112,8 @@ describe("A page opens its parts", { ignore: unitOnly }, () => {
           await chrome(async (page) => {
             const remote = where === "another server";
             if (remote) await intercept(page, "not-supported");
-            const opened = openings(page);
+            const plans: number[] = [];
+            const opened = openings(page, plans);
             const { errors, sockets } = await open(page);
             const part = page.locator("cf-part");
             if (remote) await part.getByText(/not supported yet/).waitFor();
@@ -121,6 +125,9 @@ describe("A page opens its parts", { ignore: unitOnly }, () => {
             expect(opened).toEqual(
               where === "the same instance" ? [] : [other?.space ?? own.space],
             );
+            // Only a place in this space can name the page's pinned plan.
+            if (where === "the same space") expect(plans).toEqual([1]);
+            if (other) expect(plans).toEqual([0]);
             expect(errors).toEqual([]);
           });
         }, cards()),

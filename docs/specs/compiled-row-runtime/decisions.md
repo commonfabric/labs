@@ -61,19 +61,18 @@ These decisions govern the modules listed here.
 | A guest frame is granted pointer lock, a gamepad, and media that plays with no gesture only where its declaration asks for each, and never fullscreen | The owner | LANG-133, PLAN-104, CLIENT-74 |
 | The address bar is a display to the viewer. A pattern may put a value private to the viewer in the URL of the viewer's page, after the `#`, which no browser sends to a server | The owner, 2026-12-22 | CLIENT-132 and SHARE-29. §8.10.6 of the specification gives a display the acting user as its audience |
 | A presence entry is released to whoever may read its field, under a label the client derived and the server checked. A guest frame's label starts empty and is the label of what the frame sends | The owner | LABEL-106, LABEL-107 |
-| A derived position causes a change only by issuing an event once for a key. It runs as the creator of the instance, or in the user scope as its user. `agent` is issued this way and runs as the principal whose event began the chain that made it due. It is run by the harness the requester delegated to in their home, and its request carries no direct command, whoever wrote its words | The owner | LANG-136, LANG-137, VIEW-90, LABEL-108, EFFECT-61, EFFECT-62, RUN-15. D14 stands as written |
+| A derived position causes a change only by issuing an event once for a key. It runs as the creator of the instance, or in the user scope as its user. `agent` is issued this way and runs as the principal whose event began the chain that made it due. It is run by the harness the requester delegated to in their home | The owner | LANG-136, LANG-137, VIEW-90, LABEL-108, EFFECT-61, EFFECT-62. D14 stands as written |
+| A press on a declared control that shows a text makes that text a command. A command counts only for the run that its press started | The owner, 2026-12-24 | LANG-121, LABEL-129, EFFECT-62, RUN-15 |
 | A harness follows the requester's list on the server. The request, its inputs and its result stay in the outbox of the space that asked | The owner | EFFECT-84, EFFECT-85, RUN-15 |
 | One incremental execution engine serves every pattern feature and client kind over one memory image, with no stateless fallback evaluator | The owner. D50 | VIEW-91, VIEW-92, SERVER-60 |
 | Cross-space derived views propagate in topological waves up to 16 hops, wake parked spaces only on rule triggers, catch up cold spaces from persisted watermarks, and record telemetry for idle-budgeted background catch-up of shared hubs | The owner. D51 | STORE-87, STORE-90, SERVER-61 to SERVER-63, XSPACE-57 to XSPACE-61 |
 | Space membership in labels is evaluated by a point lookup against published space roles rather than by expanding member lists into per-principal disjunctions | The owner | LABEL-110, XSPACE-61 |
 | Every interaction is signed with zero pre-flight nonce exchange; reviewed actions verify current-value disclosure digests at commit; and high-frequency burst edits reflect live to other clients as pending overlays that revert automatically if unsealed at their deadline | The owner. D52 | STORE-86, STORE-88, STORE-89, LABEL-111, CLIENT-65 to CLIENT-72, CLIENT-80, CLIENT-90, CLIENT-112 to CLIENT-116, CONN-26, SPACE-25 |
-| A session of the principal's own key deletes, with no evidence of a gesture, a space that nobody else can read | The owner, 2026-12-22 | SPACE-26, which also refuses a space with a publication or an active invitation. Every other `delete` needs evidence of a gesture (SPACE-18), and a session under a delegation or with a scope deletes nothing without it |
 | An agent's access lasts 30 days by default | The owner, 2026-12-23 | IDENT-8, for a delegation of the kind `acts-for`. A deployment may set another bound. The lifetimes of the other kinds are not part of this ruling |
 | What a person removes leaves the space's file after 30 days, and the backups follow after a time of their own | The owner, 2026-12-25 | STORE-64, SERVER-46, EFFECT-60. A deployment may state another window. A lifetime that a pattern declares, and how a store stays verifiable after a deletion, are open questions of module 06 |
 | Work that a person's own device left waiting goes ahead after the device is removed | The owner, 2026-12-25 | IDENT-20 |
 | One event may make several instances, up to a stated bound | The owner, 2026-12-25 | LANG-88 |
 | An agent's request for a picture at a web address is treated as its request for text. What an agent has read is to mark what it writes, later and for both | The owner, 2026-12-25 | EFFECT-76, AGENT-56 |
-| A row with no ruling is built as proposed, marked, and behind a setting where it relaxes a rule | Module 08, rule 7 of the plan | Every rule of modules 21 to 23 on principals and members is built this way |
 
 ## Proposed decisions
 
@@ -180,19 +179,17 @@ and an implementer does not settle one silently.
 ## Rulings the CFC specification has to make
 
 [Rulings needed](08-labels-and-policy.md#rulings-needed) holds each row
-with its reason. This table groups them, and says which are behind a
-setting because they relax a rule that is already ruled. Every row is
-built as proposed and marked.
+with its reason. This table groups the questions by topic.
 
-| Topic | Rows | Requirements | Setting |
-| --- | --- | --- | --- |
-| Outcomes | The parts of an outcome under separate labels. What the sender of an undisclosed outcome learns. An outcome delivered after access changed | CALL-15, CALL-16, CALL-21 | None |
-| Metadata | Who may read an interface. Listings as row-set reads. A name readable by every reader. One result for everything not found | READ-6, READ-15, READ-16, ADDR-15, ADDR-17, SPACE-23 | None |
-| Members | A principal's role where `everyone` has an entry. Several owners, the last owner, no owner by configuration. Adding a member as a release. Removing a member. The members of a home space. Evidence for a verb with no template | SPACE-11 to SPACE-18, SPACE-25 | None |
-| Delegation | The acting principal of a device's session. A profile that acts as itself. The acting principal, integrity, and access of an agent's session. A bound a session states for itself. When a revoked delegation stops. A device linked by the holder of a root key | IDENT-9 to IDENT-21, IDENT-27 to IDENT-29 | None |
-| Invitations | An invitation addressed to a principal. What a preview shows | SHARE-3, SHARE-9, SHARE-11 | None |
-| Administration | An owner reads the bundle of a lineage with no instance. An owner reads the times of a space's positions | LIFE-68, LIFE-72 | None |
-| Following | Ruled by the owner: the acting principal of an upgrade under a follow, a follow whose issuer is no longer an owner, what a release may add, who records a follow, and the installer of a rule a release adds. Open: what a follow conveys, who reads a publication, and what a follower's read tells the source | LABEL-99, FOLLOW-7, FOLLOW-10, FOLLOW-12, FOLLOW-27, FOLLOW-28, FOLLOW-32 to FOLLOW-34, FOLLOW-43 | None |
+| Topic | Rows | Requirements |
+| --- | --- | --- |
+| Outcomes | The parts of an outcome under separate labels. What the sender of an undisclosed outcome learns. An outcome delivered after access changed | CALL-15, CALL-16, CALL-21 |
+| Metadata | Who may read an interface. Listings as row-set reads. A name readable by every reader | READ-6, READ-15, READ-16, ADDR-17 |
+| Members | A principal's role where `everyone` has an entry. Several owners, the last owner, no owner by configuration. Adding a member as a release. Removing a member. The members of a home space. Evidence for a verb with no template | SPACE-11 to SPACE-15, SPACE-18, SPACE-25 |
+| Delegation | The access of an agent. A bound a session states for itself. When a revoked delegation stops. A device linked by the holder of a root key | IDENT-14, IDENT-15, IDENT-17, IDENT-20, IDENT-21, IDENT-27 to IDENT-29 |
+| Invitations | An invitation addressed to a principal. What a preview shows | SHARE-3, SHARE-9, SHARE-11 |
+| Administration | An owner reads the times of a space's positions | LIFE-68 |
+| Following | Ruled by the owner: the acting principal of an upgrade under a follow, a follow whose issuer is no longer an owner, what a release may add, who records a follow, and the installer of a rule a release adds. Open: what a follow conveys, who reads a publication, and what a follower's read tells the source | LABEL-99, FOLLOW-7, FOLLOW-10, FOLLOW-12, FOLLOW-27, FOLLOW-28, FOLLOW-32 to FOLLOW-34, FOLLOW-43 |
 
 The specification has no model of identity or of one principal acting
 for another, so the rows on delegation are not gaps in an existing rule.

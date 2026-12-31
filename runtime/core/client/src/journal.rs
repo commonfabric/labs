@@ -58,7 +58,9 @@ impl LabeledOutcome {
         if let Some(entry) = &receipt.observation {
             match receipt.disposition {
                 Disposition::Committed { .. } => reply.result_label = Some(entry.label.clone()),
-                Disposition::Refused { .. } => reply.detail_label = Some(entry.label.clone()),
+                Disposition::Refused { .. } | Disposition::PlanChanged | Disposition::Fault => {
+                    reply.detail_label = Some(entry.label.clone())
+                }
                 _ => {}
             }
         }
@@ -1322,7 +1324,7 @@ impl Client {
                     arguments: m.arguments.clone(),
                     dependencies,
                     session_scope_values: m.session_values.clone(),
-                    authority: Authority::Ordinary,
+                    authority: Authority::Export,
                     // An earlier server takes no signature over a statement.
                     statement: if self.statements {
                         m.statement.clone()

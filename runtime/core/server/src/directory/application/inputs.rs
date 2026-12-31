@@ -242,7 +242,7 @@ impl Inputs {
             }
             let turn = live.source(space).ok_or_else(|| {
                 // Another turn can hold the provider for a moment.
-                if live.application.busy_sources.borrow().contains(&space) {
+                if live.notes.busy_sources.borrow().contains(&space) {
                     ReasonClass::Unavailable
                 } else {
                     ReasonClass::NotFound
@@ -608,6 +608,24 @@ impl Inputs {
                 Some(layout.map_err(AdminError::Refused)?)
             };
             let label = rel.policies.existence.map_or(stamp(0), declared);
+            let mut field_labels = BTreeMap::new();
+            for (&id, column) in &rel.fields {
+                let floors = [rel.policies.declared_floor, column.floor];
+                let floors = floors.into_iter().flatten();
+                let mut declared = floors.map(declared).collect::<BTreeSet<_>>();
+                if declared.is_empty() && self.floor.is_some() {
+                    declared.insert(stamp(0));
+                }
+                if declared.is_empty() {
+                    continue;
+                }
+                let mut shape = FactoredLabel::default();
+                for class in declared {
+                    shape = shape.join(classes.class_shape(class).ok_or_else(invalid)?);
+                }
+                let class = stored_class(store, &mut classes, &shape)?;
+                field_labels.insert(id.0, class);
+            }
             for (i, fields) in seeds.iter().enumerate() {
                 let mut row = initial_occurrence(
                     &identity,
@@ -618,13 +636,7 @@ impl Inputs {
                     &indexes,
                     label,
                 );
-                for (&id, column) in &rel.fields {
-                    if let Some(p) = column.floor.or(rel.policies.declared_floor) {
-                        row.field_labels.insert(id.0, declared(p));
-                    } else if self.floor.is_some() {
-                        row.field_labels.insert(id.0, stamp(0));
-                    }
-                }
+                row.field_labels.extend(&field_labels);
                 let mut own = row.clone();
                 let mut table = rel;
                 if let Some(layout) = &layout {
@@ -636,12 +648,7 @@ impl Inputs {
                     let shape = row
                         .index_label(table, index, |id| classes.class_shape(id))
                         .ok_or_else(invalid)?;
-                    let id = match classes.find_class(&shape) {
-                        Some(id) => id,
-                        None => classes
-                            .write(store, |tx| tx.intern_class_shape(&shape))
-                            .map_err(refusal(ReasonClass::Policy))?,
-                    };
+                    let id = stored_class(store, &mut classes, &shape)?;
                     row.visibility.insert(index, id);
                 }
                 own.visibility.clone_from(&row.visibility);
@@ -654,8 +661,9 @@ impl Inputs {
         }
         let mut labels = LabelDictionary::new();
         let mut map = BTreeMap::new();
+        let fields = rows.iter().flat_map(|(_, row)| row.field_labels.values());
         let used = policy.bindings.values().chain(stored.values());
-        for &class in used.chain(raised.values()) {
+        for &class in used.chain(raised.values()).chain(fields) {
             let shape = classes
                 .class_shape(class)
                 .and_then(bindings::portable)
@@ -670,6 +678,81 @@ impl Inputs {
             rows,
         })
     }
+}
+
+/// Adds the readers that each of `places` declares through `actor`, who gives
+/// the values of a new instance.
+pub(super) fn keep_readers(
+    store: &mut Store,
+    plan: &ExecutablePlan,
+    places: &BTreeMap<InputId, FieldUse>,
+    bindings: &mut BTreeMap<InputId, Binding>,
+    actor: PrincipalId,
+) -> Result<()> {
+    for (input, place) in places {
+        let mut classes = LabelStore::open(store).map_err(refusal(ReasonClass::Invalid))?;
+        let field = Some(place.field);
+        let readers = stored_readers(plan, None, place.relation, field, actor, || {
+            Ok(roles(plan, bindings, Some(&classes)))
+        })?;
+        let class = match bindings.get_mut(input).map(|binding| &mut binding.source) {
+            Some(Source::Value(value)) => &mut value.label,
+            _ => continue,
+        };
+        let given = classes.class_shape(*class).ok_or_else(invalid)?;
+        let mut confidentiality = given.confidentiality().to_vec();
+        confidentiality.extend(readers.confidentiality);
+        let label = commonfabric_core_kernel::Label {
+            confidentiality,
+            integrity: given.integrity().to_vec(),
+        };
+        let label = FactoredLabel::new(label, given.exchange_units().to_vec());
+        let label = label.map_err(|_| invalid())?;
+        *class = stored_class(store, &mut classes, &label)?;
+    }
+    Ok(())
+}
+
+/// The class of a label, which the store gets if it has none.
+fn stored_class(store: &mut Store, classes: &mut LabelStore, label: &FactoredLabel) -> Result<u32> {
+    if let Some(class) = classes.find_class(label) {
+        return Ok(class);
+    }
+    classes
+        .write(store, |tx| tx.intern_class_shape(label))
+        .map_err(refusal(ReasonClass::Policy))
+}
+
+/// The readers that a value keeps in a field, or a row if there is no `field`,
+/// because `actor` stores it (LABEL-130). `space` binds the policies of a
+/// module. `roles` is asked only for a place that declares such readers.
+pub(crate) fn stored_readers(
+    plan: &ExecutablePlan,
+    space: Option<[u8; 32]>,
+    relation: RelationId,
+    field: Option<FieldId>,
+    actor: PrincipalId,
+    roles: impl FnOnce() -> commonfabric_core_store::binding::Result<
+        Option<BTreeMap<InputId, Vec<String>>>,
+    >,
+) -> Result<commonfabric_core_kernel::Label> {
+    let mut label = commonfabric_core_kernel::Label::default();
+    let mut policies = plan.stored_readers(relation, field).peekable();
+    if policies.peek().is_none() {
+        return Ok(label);
+    }
+    let roles = roles()?.ok_or_else(invalid)?;
+    let name = did(&actor.0);
+    for policy in policies {
+        let declared = &plan.policies[&policy];
+        let audience = match space {
+            Some(space) => exec_core::space_audience(plan, space, declared, &name, &roles),
+            None => exec_core::audience(declared, &name, &roles),
+        };
+        let readers = audience.map_err(|_| invalid())?.confidentiality;
+        label.confidentiality.extend(readers);
+    }
+    Ok(label)
 }
 
 fn parameters(plan: &ExecutablePlan) -> impl Iterator<Item = &AtomParameter> {
@@ -1362,7 +1445,7 @@ impl Reference {
             return false;
         };
         let nobody = make_principal(0, &[]);
-        let requirement = Clearance::new(&nobody, &floor, self.position);
+        let requirement = Clearance::new(&nobody, &floor, self.position, None);
         !floor.is_empty() && requirement.allows(&self.evidence)
     }
 
@@ -1519,10 +1602,21 @@ pub(crate) fn apply_references(
     Some(())
 }
 
+/// A bound value in this column keeps its readers when bind_columns
+/// puts it in the singleton row (LABEL-130).
+pub(crate) fn keeps_readers(plan: &ExecutablePlan, column: Option<&FieldUse>) -> bool {
+    column.is_some_and(|place| {
+        plan.stored_readers(place.relation, Some(place.field))
+            .next()
+            .is_some()
+    })
+}
+
 pub(crate) fn readable(
     binding: &Binding,
     labels: &LabelStore,
     admits: impl Fn(&FactoredLabel) -> bool,
+    keeps_readers: impl FnOnce() -> bool,
 ) -> Option<()> {
     let class = match &binding.source {
         Source::Value(value) => value.label,
@@ -1530,7 +1624,10 @@ pub(crate) fn readable(
         Source::Verb(edge) => edge.target.label,
         _ => return None,
     };
-    admits(labels.dictionary().resolve(labels.label(class)?).ok()?).then_some(())
+    let label = labels.dictionary().resolve(labels.label(class)?).ok()?;
+    // A private value with its own readers withholds just that field.
+    // A reference to a target still needs its reader here.
+    (admits(label) || matches!(binding.source, Source::Value(_)) && keeps_readers()).then_some(())
 }
 
 pub(crate) fn bind_roster(

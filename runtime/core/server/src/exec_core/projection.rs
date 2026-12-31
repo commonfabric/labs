@@ -132,6 +132,27 @@ fn a_departure_invalidates_both_loads_of_a_refresh() {
 }
 
 impl Read<'_> {
+    fn released_page(&self, k: RelationKey, owner: &[u8; 32]) -> Option<&world::ReleasedPage> {
+        self.host
+            .released_page
+            .as_ref()
+            .filter(|page| page.at(self.root, k, owner))
+    }
+
+    pub(super) fn collection_len(
+        &self,
+        snapshot: &binding::Snapshot,
+        k: RelationKey,
+        owner: &[u8; 32],
+    ) -> binding::Result<usize> {
+        if !binding::is_unwanted()
+            && let Some(page) = self.released_page(k, owner)
+        {
+            return Ok(page.count());
+        }
+        snapshot.collection_len_in(self.root, k, owner)
+    }
+
     /// Whether the viewer's page can show why a list has no rows.
     pub(super) fn list_reasons(&self) -> bool {
         let session = self.roots.sessions.get(&self.actor.id);
@@ -208,9 +229,14 @@ impl Read<'_> {
         let mut rows = Vec::new();
         let mut references = BTreeMap::new();
         let mut targets = BTreeSet::new();
+        let k = key(plan, source);
+        let shared = scope
+            .selection
+            .directory
+            .as_ref()
+            .and_then(|d| self.released_page(k, &d.collection_instance(source)));
         for id in ids {
-            let Some(row) = pages.get(self.root, snapshot, key(plan, source), id.as_bytes())?
-            else {
+            let Some(row) = pages.read_page(self.root, snapshot, shared, k, id.as_bytes())? else {
                 return Ok(None);
             };
             if target.is_some() {
@@ -1399,6 +1425,10 @@ impl Read<'_> {
                 None
             };
             views::release_parts(&mut result, &parts);
+            // `prediction_rows` compares stored rows with these columns.
+            if demand.project_children && demand.prediction.is_empty() {
+                views::empty_captures(plan, &mut result, dictionary);
+            }
             self.release_links(
                 plan,
                 &mut result,
@@ -1694,6 +1724,7 @@ impl ExecSpaceCore {
             read.labels,
             actor,
             policy_time(read.sequencer)?,
+            host.roots.limit(actor).as_ref(),
         )?;
         let installation = &host.installations[&policy.instance];
         let mut demand = Demand::new(

@@ -94,7 +94,8 @@ trait Provider {
   | Disposition | `ok`; `failed`, with a class and whether the model can correct it; `refused`, with a class; `withheld`, with a class; or `pending`, on a person or on the provider |
   | Model view | What the model may be shown: text, typed fields, and attachments, within the tool's bound on size |
   | Raw output | The whole output, for the run's records and not for the model |
-  | Label | The label of the model view |
+  | Label | The outer label covers membership, order, count and every part without a label of its own |
+  | Parts | An optional list. Each part names a text span by index or a field by JSON Pointer, indexes the outcome's label table and may state its own origin. TOOL-8 applies to each part. A part inherits the confidentiality of its enclosing parts and keeps its own evidence |
   | Referents | The things the view names: an identity, a kind, a label, and a summary of shape for each |
   | Usage | What a model call inside the provider consumed, if there was one |
   | Resources | Anything durable the call created outside the session, with how it is found, how long it is kept, and how it is removed (AH-TOOL-9) |
@@ -205,7 +206,7 @@ engine's protocol, and a _server outcome_ is the outcome of
   ([READ-8](19-interface-and-reads.md)). A description's label is the
   label of its instance's existence, until the row of module 08 on who may
   read an instance's interface is ruled.
-- **TOOL-17.** A read's outcome carries the label of the rows it returned,
+- **TOOL-17.** A read's outcome labels each returned row and each field separately,
   from the label identifiers the server sent with them
   ([READ-10](19-interface-and-reads.md),
   [CLIENT-20](09-client-and-rendering.md)). Each row or instance a result
@@ -241,12 +242,10 @@ engine's protocol, and a _server outcome_ is the outcome of
   | No record, and the retry window has passed | `failed`, with the class `unknown-effect`, and the call is not sent again |
 
   The provider never sends an event again after a committed, an
-  `Undisclosed`, or a refused outcome. An outcome's label is the one the
-  server sends with its result or its detail. Where the server sends none,
-  the label is the engine session's bound on reads, which the server holds
-  everything it sends such a session within (IDENT-17). The two fixed
-  views carry the same label, because the disposition has a label of its
-  own (CALL-15).
+  `Undisclosed`, or a refused outcome. The provider uses the label of the observation
+  the server shows, including the disposition alone (CALL-28). If the server
+  supplies none, the engine session's bound on reads covers what the server
+  may have revealed (IDENT-17).
 - **TOOL-19.** Where the description says a verb needs a person's
   confirmation
   ([EFFECT-45](10-effects-and-agents.md#tools)), the provider records the
@@ -350,8 +349,8 @@ tools. It is a mediator for what a process in the container read.
   size, depth and names. A link, a submodule, a hidden file, a path that a
   file system could read as another, or a listing the host cut short refuses
   the whole skill, and the refusal names its reason. So does a file under
-  `scripts/` that is not text, or a manifest that does not let a model start
-  the skill. It follows no redirect.
+  `scripts/` that is not text. A package holds at most 256 files of at most
+  256 KiB each and 16 MiB in total. Acquisition follows no redirect.
   Its outcome holds the skill's metadata and none of the skill's text.
 - **TOOL-49.** The harness records the identifier, commit, source address
   and digests of an acquired skill for the session that acquired it. That
@@ -359,7 +358,13 @@ tools. It is a mediator for what a process in the container read.
   and read the skill; no other session does. A read compares the file with
   its digest and refuses content that changed. The text carries the label of
   an external ingest from its address (TOOL-8), whatever the label of the
-  provider's entry asserts.
+  provider's entry asserts. A skill with `disable-model-invocation: true`
+  stays out of the catalog. To use it, the person gives a direct command
+  consisting of `/` followed by its name, including the owner and repository
+  for an acquired skill. The skills provider matches that command in the
+  current turn on each resource read and each approved local script call.
+  Acquired scripts run only inside the sandbox. A missing skill gives
+  `not-found`.
 - **TOOL-50.** Searching and acquiring are a provider entry of their own,
   labeled by origin and with a destination, and reading is another. A
   session that may no longer send anything to the registry can still read
@@ -491,8 +496,8 @@ supplies a tool endpoint, whose tools are called "the kit's tools".
   named `addOrder` is offered under that name, and a verb named `finish`
   under the name TOOL-14 makes from it. Each verb's class is the class of
   its declared effects. The author's description is in a part marked as
-  quoted material. A read of the query gives an outcome whose label is the
-  join of its rows' labels, and the model names each row by a handle
+  quoted material. A read of the query gives an outcome with the labels of its
+  rows and fields. The model names each visible row by a handle
   (TOOL-17). A list of 500 rows is read in pages. Between two pages the last
   row that was shown leaves the list, then the last row shown moves to its
   end, then a row is added and one that was not shown moves to the front.

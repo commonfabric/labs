@@ -1713,10 +1713,30 @@ export const Panel=pattern((s:PatternState<State>)=>({[UI]:<Button next={next(s)
         "{direct}\nexport const App=pattern((s:PatternState<State>)=>({{[UI]:<Panel n={{s.n}}/>}}));"
     );
     // The page can supply the field that Panel writes. Only the nested
-    // verb lacks a prediction. Without that binding Panel needs storage.
+    // verb lacks a prediction. Without that binding Panel keeps its own field.
     assert_eq!(notices(&nested), [at(4)]);
     let own = nested.replace("<Panel n={s.n}/>", "<Panel/>");
-    assert_eq!(notices(&own), [at(4), ("DATA-36".to_string(), 6)]);
+    assert_eq!(notices(&own), [at(4)]);
+}
+
+/// The part sends the event of the verb, so the handler can ask for less than the
+/// part gives, but not for more.
+#[test]
+fn a_part_can_send_an_instance_that_gives_more_than_the_handler_asks_for() {
+    let source = r#"import {UI,pattern,handler,type PatternState,type Default,type InstanceRef,type Verb} from '@commonfabric/pattern-language';
+type Thin={name:string};
+type Full={name:string;age:string};
+type State={who:InstanceRef<Full>;picked:Default<{name:string}[],[]>};
+const pick=handler<{peer:InstanceRef<ASKED>},State>(({peer},s)=>{s.picked.push({name:peer.name});});
+const Picker=pattern((s:PatternState<{who:InstanceRef<GIVEN>;pick:Verb<{peer:InstanceRef<GIVEN>}>}>)=>({[UI]:<button onClick={()=>s.pick({peer:s.who})}>{s.who.name}</button>}));
+export const App=pattern((s:PatternState<State>)=>({[UI]:<div><Picker who={s.who} pick={pick(s)}/></div>}));"#;
+    let source = |asked, given| source.replace("ASKED", asked).replace("GIVEN", given);
+    let compiled = |asked, given| match parity(&request(&source(asked, given))) {
+        CompileResponse::Analyzed { executable, .. } => executable.is_some(),
+        CompileResponse::Rejected(_) => false,
+    };
+    assert!(compiled("Thin", "Full"));
+    assert!(!compiled("Full", "Thin"));
 }
 
 #[test]
@@ -6165,28 +6185,12 @@ export default pattern((s:PatternState<State>)=>({title:s.title}));"#;
         r#"TrustedActionUiContract<string,"Save","Surface",[]>"#,
         r#"TrustedActionUiContract<string,"Save","Surface",["Rendered",string]>"#,
         r#"Cfc<string,{confidentiality:[];unknown:true}>"#,
+        r#"Cfc<string,{uiContract:{helper:"UiAction";action:"Save";trustedPattern:"Surface";requiredEventIntegrity:["Surface"];command:string}}>"#,
+        r#"Cfc<string,{uiContract:{helper:"UiAction";action:"Save";trustedPattern:"Surface";requiredEventIntegrity:["Surface"];command:"other"}}>"#,
         r#"Cfc<string,{uiContract:{helper:"UiAction";action:"Save";trustedPattern:"Surface"}}>"#,
     ] {
         refused(&request(&src.replace("POLICY", policy)), "PLAN-50");
     }
-}
-
-/// A plan lists the texts in which a press gives a command only once every
-/// server can read such a plan (LABEL-129).
-#[test]
-fn no_plan_lists_the_commands_of_a_press_yet() {
-    let src = r#"
-    import {handler,pattern,type PatternState,type NAME} from '@commonfabric/pattern-language';
-    const save=handler<void,{title:string}>((_,s)=>{s.title="ok"});
-    type State={title:NAME<string,typeof save,"Save","Surface">};
-    export const App=pattern((s:PatternState<State>)=>({save:save(s)}));"#;
-    let (_, plan) = accepted(&request(&src.replace("NAME", "TrustedActionWrite")));
-    assert!(plan.interface.commands.is_empty());
-    let declared = check_types(&request(&src.replace("NAME", "CommandByAction")));
-    assert!(
-        matches!(declared, CompileResponse::Rejected(_)),
-        "{declared:?}"
-    );
 }
 
 #[test]
@@ -6527,6 +6531,40 @@ export default pattern((s:PatternState<State>)=>({[UI]:<div>
         &request(&source.replace("text={s.name}", "text={42}")),
         "Type error",
     );
+}
+
+#[test]
+fn a_membership_press_keeps_the_subject_and_role_of_the_call() {
+    use commonfabric_core_ir::plan::{EventTarget, SpaceAction};
+    let source = r#"import {pattern,handler,space,UI,type PatternState,type Principal} from "@commonfabric/pattern-language";
+    type State = { guest:Principal };
+    const invite = handler<{person:Principal},State>(({person})=>{
+        space().give(person, "reader" as const);
+    });
+    export default pattern((s:PatternState<State>)=>{
+        const give={act:"give",role:"reader",subject:s.guest,space:"here"} as const;
+        const send=invite(s);
+        return {[UI]:<button data-ui-pattern="Family" data-ui-event-integrity="Family" data-ui-action="Invite" discloses={[give]}
+            onClick={()=>send({person:give.subject})}><cf-access value={give}/></button>};
+    });"#;
+    for (role, action) in [
+        ("reader", SpaceAction::GiveReader),
+        ("writer", SpaceAction::GiveWriter),
+        ("owner", SpaceAction::GiveOwner),
+    ] {
+        let (_, plan) = accepted(&request(&source.replace("reader", role)));
+        let mut writers = plan.interface.reviewed_writers.iter();
+        let writer = writers.next().unwrap();
+        assert!(writers.next().is_none());
+        let sends = &plan.handlers[writer].effects.sends;
+        assert_eq!(sends.len(), 1);
+        assert!(sends.contains(&EventTarget::Space { action }));
+    }
+    refused(
+        &request(&source.replace(r#"give(person, "reader""#, r#"give("everyone", "owner""#)),
+        "Type error",
+    );
+    refused(&request(&source.replace("reader", "other")), "Type error");
 }
 
 #[test]
@@ -7284,21 +7322,16 @@ fn component_properties_and_events_have_registered_types() {
         assert!(verify_plan(&altered).is_err(), "{name}");
     }
     let with = |added: &str| src.replace("<cf-empty-state", &format!("{added}<cf-empty-state"));
-    let claim = "<cf-cfc-authorship $value={s.text} author={s.text}/>";
-    accepted(&request(&with(claim)));
-    for (removed, message) in [
-        ("<cf-link-preview url={s.text}/>", "use <a href> instead"),
-        (
-            claim.replace("/>", " avatar={s.text}/>").as_str(),
-            "remove avatar, which draws nothing",
-        ),
-    ] {
-        refused_with(&request(&with(removed)), message, removed);
-    }
+    accepted(&request(&with("<cf-author $value={s.text}/>")));
+    refused_with(
+        &request(&with("<cf-link-preview url={s.text}/>")),
+        "use <a href> instead",
+        "cf-link-preview",
+    );
     for (wrong, message) in [
         (
-            "<cf-cfc-authorship $value={s.text}/>",
-            "supply one author claim",
+            "<cf-author $value={s.text}>Ada</cf-author>",
+            "takes no children",
         ),
         (
             "<cf-iframe/>",
@@ -7306,7 +7339,7 @@ fn component_properties_and_events_have_registered_types() {
         ),
         (
             "<p data-ui-pattern={s.text}/>",
-            "use literal trusted surface metadata",
+            "write `data-ui-pattern` as a quoted text",
         ),
         (
             "<p discloses={s.text}/>",
@@ -8014,60 +8047,57 @@ fn a_literal_component_property_is_a_template_constant() {
 }
 
 #[test]
+fn a_question_requires_an_instance_with_a_done_view() {
+    let src = r#"import {handler, pattern, type PatternState, type InstanceRef, type Default} from "@commonfabric/pattern-language";
+    type Asked = {title:string;done:boolean};
+    type Home = {cards:Default<{shows:InstanceRef<Asked>}[],[]>};
+    export const Card = pattern((s:PatternState<{title:string}>)=>({title:s.title, done:false}));
+    const ask = handler<string,Home>((title,s)=>{
+        const shows:InstanceRef<Asked> = Card({title});
+        s.cards.push({shows});
+    });
+    export default pattern((s:PatternState<Home>)=>({ask:ask(s)}));"#;
+    linked(&request(src));
+    refused(&request(&src.replace(", done:false", "")), "Type error");
+}
+
+#[test]
+fn a_record_author_gets_the_rendered_name_without_a_record_shape() {
+    use commonfabric_core_ir::plan::{Attribute, TemplateNode};
+    let (_, plan) = accepted(&request(
+        r#"import {pattern, type PatternState, UI} from "@commonfabric/pattern-language";
+    export default pattern((s:PatternState<{body:{text:string}}>)=>({ [UI]:<cf-author $value={s.body}/> }));"#,
+    ));
+    let TemplateNode::Component { properties, .. } = &plan.templates.values().next().unwrap().root
+    else {
+        panic!("Expected a component")
+    };
+    assert!(matches!(
+        properties.get(&"value".into()),
+        Some(Attribute::Hole { .. })
+    ));
+}
+
+#[test]
 fn cfc_components_keep_public_properties_and_a_public_text_ceiling() {
-    use commonfabric_core_ir::plan::{Attribute, Constant, Literal, SinkClass, TemplateNode};
+    use commonfabric_core_ir::plan::SinkClass;
     let src = r#"import {pattern, type PatternState, UI} from "@commonfabric/pattern-language";
     export default pattern((s:PatternState<{body:string;sender:string}>)=>({ [UI]:<div>
         <cf-cfc-label $value={s.body} variant="badge" />
         <cf-cfc-render-boundary maxConfidentiality={[]} $value={s.body}><span>{s.body}</span></cf-cfc-render-boundary>
-        <cf-cfc-authorship $value={s.body} author={s.sender} verifyTextIntegrity allowLiteralText={false}
-            requiredTextIntegrity={{kind:"authored-by",subject:s.sender}}>{s.body}</cf-cfc-authorship>
+        <cf-author $value={s.body}/>
         <cf-custody-answer $terms={s.body} $policy={s.body} $output={s.body}/>
     </div>}));"#;
     let (_, plan) = accepted(&request(src));
     let holes = &plan.templates.values().next().unwrap().holes;
-    // A literal property is part of the template. The renderer writes it
-    // through the same property sink as a hole.
-    let mut nodes = vec![&plan.templates.values().next().unwrap().root];
-    let mut literal = None;
-    while let Some(node) = nodes.pop() {
-        if let TemplateNode::Component {
-            properties,
-            children,
-            ..
-        } = node
-        {
-            nodes.extend(children);
-            literal = literal.or(properties.get(&"allowLiteralText".into()));
-        } else if let TemplateNode::Element { children, .. } = node {
-            nodes.extend(children);
-        }
-    }
-    let Some(Attribute::Constant { value }) = literal else {
-        panic!("allowLiteralText is not a constant")
-    };
-    assert!(matches!(
-        plan.constants[value.0 as usize],
-        Constant::Value {
-            value: Literal::Bool { value: false },
-            ..
-        }
-    ));
-    for key in [
-        "value",
-        "author",
-        "requiredTextIntegrity",
-        "terms",
-        "policy",
-        "output",
-    ] {
+    for key in ["value", "terms", "policy", "output"] {
         assert!(holes.values().any(|hole|matches!(&hole.sink,SinkClass::ComponentProperty{property} if property.index_key()==key.as_bytes())));
     }
     assert!(holes.values().any(|hole|matches!(hole.sink,SinkClass::Trusted{policy} if plan.policies[&policy].confidentiality.clauses.is_empty())));
     for (old, new) in [
         ("variant=\"badge\"", "cfcLabel={s.body}"),
-        ("verifyTextIntegrity", "textIntegrityState=\"ok\""),
-        ("authored-by", "other"),
+        ("<cf-author ", "<cf-author author={s.sender} "),
+        ("<cf-author ", "<cf-author avatar={s.sender} "),
         ("$output={s.body}", "answer={s.body}"),
         ("maxConfidentiality={[]}", "maxConfidentiality={[s.body]}"),
         (
@@ -9263,6 +9293,11 @@ fn t_label_38_t_client_24_reviewed_writers_and_disclosed_holes() {
     type State = { title:Default<string,"Room">; notes:TrustedActionWrite<Note[], typeof addNote,"AddNote","Room"> };
     const addNote = handler<{text:string},State>(({text},s)=>{s.notes.push({text});});
     export default pattern((s:PatternState<State>)=>({[UI]:<div>{s.title}<cf-submit-input discloses={[s.title]} data-ui-pattern="Room" data-ui-event-integrity="Room" data-ui-action="AddNote" onSubmit={addNote(s)} /></div>}));"#;
+    let byline = source.replace("<div>{s.title}", "<div><cf-author $value={s.title}/>");
+    refused(&request(&byline), "LANG-122");
+    accepted(&request(
+        &byline.replace("/><cf-submit-input", "/>{s.title}<cf-submit-input"),
+    ));
     // A valid binding in one named view cannot cover another template.
     let views = source.replace("[UI]:", r#"[UI.terminal]:<div>{s.title}<cf-submit-input discloses={[s.title]} data-ui-pattern="Room" data-ui-event-integrity="Room" data-ui-action="AddNote" onSubmit={addNote(s)} /></div>,[UI.web]:"#);
     let (_, named) = accepted(&request(&views));
@@ -11328,7 +11363,12 @@ fn every_drawn_property_belongs_to_its_component() {
     for (tag, name) in commonfabric_core_verify::drawn_properties() {
         if tag != "*" {
             let component = &table.components[tag];
-            assert!(component.attributes.contains_key(name), "{tag} {name}");
+            let binding = if (tag, name) == ("cf-author", "value") {
+                "$value"
+            } else {
+                name
+            };
+            assert!(component.attributes.contains_key(binding), "{tag} {name}");
         }
     }
 }

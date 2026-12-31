@@ -226,18 +226,19 @@ struct Reader<'a> {
 
 impl<'a> Reader<'a> {
     fn new(peer: &'a Peer, classes: &'a LabelStore) -> Self {
+        let person = peer.session.principal;
+        let limit = peer.verified.limit_as(person);
         Self {
             peer,
             classes,
-            clearance: crate::describe::clearance(peer.session.principal, classes),
+            clearance: crate::describe::clearance(person, classes, limit.as_ref()),
         }
     }
 
     /// The label, if the session may read what bears it.
     fn readable(&self, shape: &FactoredLabel) -> Option<Label> {
         let label = plain(shape)?;
-        let admitted = self.clearance.allows(shape) && self.peer.verified.admits_label(&label);
-        admitted.then_some(label)
+        self.clearance.allows(shape).then_some(label)
     }
 
     fn stored(&self, class: LabelClassId) -> Option<Label> {
@@ -377,7 +378,11 @@ fn fields(
     let claimed = lease.claims > 0;
     let report = lease.report.as_ref();
     let result = lease.result.as_deref();
-    let result = result.and_then(|result| std::str::from_utf8(result).ok());
+    let result = result.and_then(|bytes| {
+        commonfabric_core_exec::space_instance::requests::failure(bytes)
+            .map(|(_, message)| message)
+            .or_else(|| std::str::from_utf8(bytes).ok())
+    });
     let inputs = if names_instance {
         match &instance {
             Some(label) => (json(json!(task.inputs)), label.clone()),

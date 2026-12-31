@@ -721,10 +721,23 @@ impl Machine<'_, '_, '_> {
         }
         let attempted = self.operation_label()?;
         // Prior field labels bound the observation of atomic admission.
+        let mut replaced = vec![];
         for entry in &changes {
             if let Change::Set(key, field, _) = &entry.change
                 && let Some(previous) = previous_field_label(world, key, *field)
             {
+                if self.plan.replaces_unseen(key.relation, *field) {
+                    replaced.push((&world.rows[key].existence, previous));
+                } else {
+                    self.operand(previous)?;
+                }
+            }
+        }
+        // Whoever stored a replaced value finds it gone. That may tell them
+        // only what everybody who knows the row may know.
+        let decided = self.operation_label()?;
+        for (existence, previous) in replaced {
+            if !self.labels.can_write_ids(&decided, existence)? {
                 self.operand(previous)?;
             }
         }
@@ -757,12 +770,14 @@ impl Machine<'_, '_, '_> {
                 if !has_integrity_floor && !self.preserves_field_integrity(key, *field, &label)? {
                     return Err(RunFault::WriteRefused(entry.site.clone()).into());
                 }
-                value.label = label;
+                let row = world.rows.get(key).map(|row| &row.existence);
+                value.label = self.keep_readers(key.relation, Some(*field), row, label)?;
             } else {
                 self.admit(&entry.destination, &entry.label, false, &entry.site)?;
             }
             if let Change::Create(key, row) = &mut entry.change {
-                row.existence = self.joined(admission.as_ref(), &row.existence)?;
+                let existence = self.joined(admission.as_ref(), &row.existence)?;
+                row.existence = self.keep_readers(key.relation, None, None, existence)?;
                 for (field, value) in &mut row.fields {
                     let label = self.joined(admission.as_ref(), &value.label)?;
                     value.label = self.attest(key, *field, value, label, true)?;
@@ -774,6 +789,9 @@ impl Machine<'_, '_, '_> {
                         default,
                         &entry.site,
                     )?;
+                    let label = value.label.clone();
+                    let place = (!default).then_some(*field);
+                    value.label = self.keep_readers(key.relation, place, None, label)?;
                 }
             }
         }
@@ -810,6 +828,41 @@ impl Machine<'_, '_, '_> {
             observed.exchange_units().to_vec(),
         )?;
         Ok(self.labels.intern(label)?)
+    }
+
+    /// Adds the readers that the place declares through the acting person
+    /// (LABEL-130). Admission comes first, so they do not limit the event's
+    /// other writes.
+    fn keep_readers(
+        &mut self,
+        relation: RelationId,
+        field: Option<FieldId>,
+        row: Option<&TimedLabel>,
+        mut label: TimedLabel,
+    ) -> Step<TimedLabel> {
+        let world = self.environment.world;
+        let plan = self.plan;
+        let mut bind_collection = true;
+        if let Some(row) = row
+            && let Some(collection) = plan.stored_readers(relation, None).next()
+        {
+            let readers = world
+                .policies
+                .get(&collection)
+                .ok_or(RunFault::PolicyUnavailable)?;
+            // A row keeps its own restrictions even when its label alone
+            // does not cover the collection's declared readers.
+            label = self.labels.declare(&label, row)?;
+            bind_collection = !self.labels.can_write_ids(readers, row)?;
+        }
+        for policy in plan.readers_for_write(relation, field, bind_collection) {
+            let readers = world
+                .policies
+                .get(&policy)
+                .ok_or(RunFault::PolicyUnavailable)?;
+            label = self.labels.declare(&label, readers)?;
+        }
+        Ok(label)
     }
 
     /// Checks the evidence that readers of the pre-commit snapshot can require.
@@ -928,7 +981,7 @@ impl Machine<'_, '_, '_> {
                 }
                 (Some(value), _) => value.clone(),
                 (None, Some(constant)) => {
-                    if definition.write_ceiling.is_some() {
+                    if definition.write_ceiling.is_some() || definition.floor.is_some() {
                         self.defaults.insert((key.clone(), *field));
                     }
                     self.constant(constant)?

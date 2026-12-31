@@ -5,15 +5,22 @@
 
 #[path = "support/bundle.rs"]
 mod bundle;
+#[path = "support/event_paths.rs"]
+mod event_paths;
 #[allow(dead_code)]
 #[path = "../../tests/browser/fixture.rs"]
 mod fixture;
+#[allow(dead_code)]
+#[path = "support/gesture.rs"]
+mod gesture;
 #[allow(dead_code)]
 #[path = "support/installed.rs"]
 mod installed;
 #[allow(dead_code)]
 #[path = "support/socket.rs"]
 mod socket;
+#[path = "support/stopped.rs"]
+mod stopped;
 
 use std::fs;
 
@@ -433,17 +440,36 @@ async fn a_history_fork_after_the_last_unsubscribe_keeps_the_directory_session()
 
 #[tokio::test]
 async fn signed_export_and_handler_with_the_same_number_on_one_mount() {
+    signed_calls(true).await;
+}
+
+#[tokio::test]
+async fn both_ordinary_and_explicit_calls_reach_an_unambiguous_verb() {
+    signed_calls(false).await;
+}
+
+async fn signed_calls(collide: bool) {
     use commonfabric_core_identity::sha256;
     use commonfabric_core_protocol::interaction as wire;
 
-    let (dir, hash, lock, _) = seed_export(true);
+    let (dir, hash, lock, _) = seed_export(collide);
     let (addr, stop, task) = installed::serve(dir.path()).await;
     let (mut browser, session) =
         socket::signed_view(addr, 7, hash, 1, lock.views.active["entry#Topics.[UI]"]).await;
-    for (id, authority, title) in [
-        (1, wire::Authority::Export, "Filed"),
-        (2, wire::Authority::Ordinary, "Closed"),
-    ] {
+    let close = lock.handlers.active["entry#close"];
+    let file = if collide {
+        close
+    } else {
+        lock.exports.active["verb:entry#Topics.file"]
+    };
+    let mut actions = vec![
+        (1, wire::Authority::Export, file, "Filed"),
+        (2, wire::Authority::Ordinary, close, "Closed"),
+    ];
+    if !collide {
+        actions.push((3, wire::Authority::Ordinary, file, "Filed"));
+    }
+    for (id, authority, handler, title) in actions {
         let mut signed = wire::Signed {
             request_id: id.into(),
             session_slot: session.session_slot,
@@ -459,7 +485,7 @@ async fn signed_export_and_handler_with_the_same_number_on_one_mount() {
                 action: wire::Action::Event(Box::new(wire::Event {
                     target: wire::Target {
                         instance: browser.instance,
-                        handler: lock.handlers.active["entry#close"],
+                        handler,
                         owning_row: None,
                     },
                     plan_hash: hash.0,
@@ -2238,6 +2264,61 @@ type Board = {
     }
 }
 
+// LABEL-130. The person whose event creates an instance stores the values that
+// the creation gives it.
+#[tokio::test]
+async fn a_created_instance_keeps_the_readers_of_a_value_that_it_gets() {
+    use commonfabric_core_kernel::Atom;
+    use commonfabric_core_store::{instances::Source, labels::LabelStore};
+    let source = notes_with(
+        r#"type Own = readonly [{ type: "https://commonfabric.org/cfc/atom/User"; subject: CurrentPrincipal }];
+type Inputs = { title: Default<string, "Note">; wish: Confidential<string, Own> };
+export const Note = pattern<Inputs, Shown>((s: PatternState<Inputs>) => ({
+  [UI]: <p>{s.title}{s.wish}</p>
+}));"#,
+        r#"  const piece: InstanceRef<Shown> = Note({ title: "New", wish: "Rye bread" });
+  s.topics.push({ name: "New", piece });
+"#,
+    )
+    .replace(
+        "  handler, once,",
+        "  handler, once, type Confidential, type CurrentPrincipal,",
+    );
+    let (dir, hash, lock) = seed_pattern(&source);
+    let (addr, stop, task) = installed::serve(dir.path()).await;
+    save(addr, &lock, 1, &source).await;
+    let view = lock.views.active["entry#Topics.[UI]"];
+    let (mut author, _) = socket::connect_view(addr, 7, hash, 1, false, view).await;
+    let make = click(&author, hash, &lock, "make", 1);
+    let made = settle(&mut author, &make).await;
+    assert!(matches!(made, Outcome::Committed { .. }), "{made:?}");
+    drop(author);
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+
+    let [commonfabric_core_store::schema::Value::Ref(piece)] =
+        stored(dir.path(), &lock, "piece")[..]
+    else {
+        panic!("The creation stored no reference");
+    };
+    let store = Store::open(installed::path(dir.path(), 7)).unwrap();
+    let labels = LabelStore::open(&store).unwrap();
+    let readers = |class| labels.class_shape(class).unwrap().confidentiality();
+    let piece = commonfabric_core_ir::identity::Id::from_bytes(piece);
+    let bindings = store.read(|s| s.bindings(piece)).unwrap();
+    let given = |name: &str| {
+        let input = lock.exports.active[&format!("input:entry#Note.{name}")];
+        let binding = &bindings[&commonfabric_core_ir::plan::InputId(input)];
+        let Source::Value(value) = &binding.source else {
+            panic!("{binding:?}");
+        };
+        readers(value.label)
+    };
+    let author = vec![vec![Atom::User(socket::key(1).did().as_str().into())]];
+    assert_eq!(given("wish"), author);
+    assert_eq!(given("title"), Vec::<Vec<Atom>>::new());
+}
+
 /// Replaces the pattern whose instances `make` creates.
 fn notes_with(note: &str, make: &str) -> String {
     let source = notes_with_lines(make);
@@ -2564,9 +2645,8 @@ export const Note = pattern((s: PatternState<Shared>) => ({
     assert_eq!(stored(dir.path(), &lock, "rank").len(), 2002);
 }
 
-#[tokio::test]
-async fn a_button_starts_an_event_that_a_pattern_sends_once() {
-    let source = NOTES
+fn once_source() -> String {
+    NOTES
         .replace(
             "export const Topics = pattern((s: PatternState<Board>) => ({",
             r#"const note = handler<{ by: number }, Pick<Board, "count">>(({ by }, s) => {
@@ -2579,7 +2659,12 @@ export const Topics = pattern((s: PatternState<Board>) => {
   send,
   pending: sent.pending,"#,
         )
-        .replace("  </div>\n}));", "  </div>\n};});");
+        .replace("  </div>\n}));", "  </div>\n};});")
+}
+
+#[tokio::test]
+async fn a_button_starts_an_event_that_a_pattern_sends_once() {
+    let source = once_source();
     let (dir, hash, lock) = seed_pattern(&source);
     let (addr, stop, task) = installed::serve(dir.path()).await;
     save(addr, &lock, 1, &source).await;
@@ -2595,29 +2680,20 @@ export const Topics = pattern((s: PatternState<Board>) => {
     assert_eq!(stored(dir.path(), &lock, "count"), [number(100)]);
 }
 
-// T-SERVER-9. The last commit is an hour ahead, as if the clock had since been
-// set back.
-#[tokio::test]
-async fn an_event_is_never_earlier_than_the_last_commit() {
+/// A committed batch puts a lower bound on the event time of the next
+/// batch. This also fixes the time that DATA-17 puts in each new identifier.
+fn advance_clock(root: &std::path::Path, hash: PlanHash) -> i64 {
     use commonfabric_core_store::{
         log::EventOutcome,
         sequencer::{BatchLimits, BatchOptions, EventOverlay, OverlayView, QueuedEvent, Sequencer},
     };
 
-    // An event that creates an instance runs in the directory.
-    let source = NOTES.replace(
-        r#"make = handler<void, Pick<Board, "topics">>((_, s) => {"#,
-        r#"make = handler<void, Pick<Board, "count" | "topics">>((_, s, { time }) => {
-  s.count = time;"#,
-    );
-    assert_ne!(source, NOTES);
-    let (dir, hash, lock) = seed_pattern(&source);
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
         .as_secs();
     let ahead = now as i64 + 3600;
-    let mut store = Store::open(installed::path(dir.path(), 7)).unwrap();
+    let mut store = Store::open(installed::path(root, 7)).unwrap();
     let event = QueuedEvent {
         ingress: 1 << 40,
         principal: [1; 32],
@@ -2644,6 +2720,22 @@ async fn an_event_is_never_earlier_than_the_last_commit() {
         )
         .unwrap();
     drop(store);
+    ahead
+}
+
+// T-SERVER-9. The last commit is an hour ahead, as if the clock had since been
+// set back.
+#[tokio::test]
+async fn an_event_is_never_earlier_than_the_last_commit() {
+    // An event that creates an instance runs in the directory.
+    let source = NOTES.replace(
+        r#"make = handler<void, Pick<Board, "topics">>((_, s) => {"#,
+        r#"make = handler<void, Pick<Board, "count" | "topics">>((_, s, { time }) => {
+  s.count = time;"#,
+    );
+    assert_ne!(source, NOTES);
+    let (dir, hash, lock) = seed_pattern(&source);
+    let ahead = advance_clock(dir.path(), hash);
 
     let (addr, stop, task) = installed::serve(dir.path()).await;
     save(addr, &lock, 1, &source).await;

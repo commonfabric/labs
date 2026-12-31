@@ -130,7 +130,7 @@ pub struct SignedDelegation<K> {
 }
 
 impl<K: wire::WireKind> SignedDelegation<K> {
-    /// RULING-PENDING(IDENT-11) Only this exact shape is perpetual.
+    /// Only this exact shape is perpetual.
     pub fn is_control(&self) -> bool {
         self.kind.tag() == Kind::Represents as u8
             && self.scope == Scope::ALL
@@ -380,7 +380,6 @@ pub fn verify_chain(
     {
         return Err(Invalid);
     }
-    // RULING-PENDING(IDENT-9) RULING-PENDING(IDENT-12)
     let issuer = links.first().map_or(signer, |l| &l.issuer);
     let mut principal = issuer;
     let mut acts_for = false;
@@ -400,7 +399,7 @@ pub fn verify_chain(
         if revoked(link) {
             return Err(Invalid);
         }
-        // RULING-PENDING(IDENT-13) A subsequent representative preserves the actor.
+        // A subsequent representative preserves the actor.
         if link.kind == Kind::ActsFor {
             principal = &link.delegate;
             acts_for = true;
