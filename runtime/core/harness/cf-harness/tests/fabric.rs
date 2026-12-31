@@ -810,6 +810,61 @@ fn t_tool_12_two_conversations_acting_for_one_person_share_a_skill() {
     assert_eq!(registry.asked(), requests);
 }
 
+#[test]
+#[ignore = "requires a separately built cf executable"]
+fn t_tool_12_a_grandchild_reads_the_persons_skill_without_its_own_fabric_provider() {
+    use harness_records::LoopTool;
+    let b = Bakery::start();
+    let registry = registry::Registry::start();
+    let mut profile = b.profile(&[]);
+    profile["providers"]
+        .as_array_mut()
+        .unwrap()
+        .extend([registry.entry(), registry::reader()]);
+    let world = World::new(
+        vec![
+            calls("acquire_skill", json!({"id":registry::ID})),
+            calls(
+                "delegate",
+                json!({"profile":"helper","goal":"Have the reader check the bread skill."}),
+            ),
+            calls(
+                "delegate",
+                json!({"profile":"reader","goal":"Read the bread skill."}),
+            ),
+            calls(
+                "read_skill_resource",
+                json!({"skill":registry::ID,"path":"SKILL.md"}),
+            ),
+            says("Read."),
+            says("Checked."),
+            says("Done."),
+        ],
+        profile,
+    );
+    let mut parent = world.profile.clone();
+    parent.child_profiles.push("helper".into());
+    parent.loop_tools.push(LoopTool::Delegate);
+    let mut reader = world.profile.clone();
+    reader.providers.drain(..2);
+    let mut helper = reader.clone();
+    helper.child_profiles.push("reader".into());
+    helper.loop_tools.push(LoopTool::Delegate);
+    world.write_named(&[("main", &parent), ("helper", &helper), ("reader", &reader)]);
+    let mut serving = world.serve();
+    let c = &mut serving.client;
+    let session = c.open(None).unwrap().session;
+    c.order(
+        &session,
+        "Acquire the bread skill and have the helper check it.",
+    )
+    .unwrap();
+    let events = c.after_runs(&session, 1);
+    assert_eq!(states(&events), ["ok", "ok"], "{events:#?}");
+    let requests = world.gateway.recorded();
+    assert!(String::from_utf8_lossy(&requests[4].body).contains("order_supplies"));
+}
+
 // AGENT-36, T-TOOL-20. The server turns text at an instance input into an
 // edge, so the tools take an instance as a handle and refuse its address.
 #[test]

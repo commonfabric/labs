@@ -648,6 +648,25 @@ pub(super) fn bindings(call: Call<'_>, verb: &str, args: &mut Value) -> Result<(
     Ok(())
 }
 
+/// The first field of a Home row is the space ID or the profile's
+/// address. A profile on another server is outside this deployment.
+fn home_space(root: &Address, name: &str, item: Option<client::TypedValue>) -> Option<MlDsa65Did> {
+    let client::TypedValue::Record(fields) = item? else {
+        return None;
+    };
+    let Some(client::TypedValue::Text(text)) = fields.get(&0) else {
+        return None;
+    };
+    if name == "spaces" {
+        return text.parse().ok();
+    }
+    let profile = parse_lenient(text, None).ok()?;
+    if profile.authority() != root.authority() {
+        return None;
+    }
+    profile.space()?.parse().ok()
+}
+
 impl Engine {
     /// SPACE-24. A delegation covering every space has no directory of its
     /// own. Home records the spaces the person created or joined.
@@ -694,21 +713,7 @@ impl Engine {
                     }
                     let items = self.client.read_list(&export(&root, name)?).await?;
                     for item in items {
-                        let Some(client::TypedValue::Record(fields)) = item else {
-                            continue;
-                        };
-                        let Some(client::TypedValue::Text(text)) = fields.get(&0) else {
-                            continue;
-                        };
-                        let id = if name == "spaces" {
-                            text.parse().ok()
-                        } else {
-                            parse_lenient(text, None)
-                                .ok()
-                                .filter(|a| a.authority() == root.authority())
-                                .and_then(|a| a.space()?.parse().ok())
-                        };
-                        if let Some(id) = id {
+                        if let Some(id) = home_space(&root, name, item) {
                             add(&id)?;
                         }
                     }
@@ -721,6 +726,8 @@ impl Engine {
     /// Keeps each page in one space so its handles, query position and
     /// membership label all come from the same read.
     pub(super) async fn instances(&mut self, call: Call<'_>) -> Result<ToolOutcome> {
+        // Membership and its label can change without a new space plan.
+        self.client.clear_cache();
         let spaces = self.instance_spaces().await?;
         let parameters = commonfabric_core_protocol::argument::encode_parameters(&[])
             .ok_or("Invalid instance query")?;
@@ -734,7 +741,8 @@ impl Engine {
             )
         };
         let mut cursor = call.references.iter().find(|r| r.pointer == "/more");
-        for (i, base) in spaces.iter().enumerate() {
+        let mut result: Option<ToolOutcome> = None;
+        for base in &spaces {
             if let Some(previous) = cursor
                 && !previous.referent.identity.starts_with(&page(base)?.prefix)
             {
@@ -747,26 +755,46 @@ impl Engine {
             };
             let d = match self.client.describe_labeled(base).await {
                 Ok(d) => d,
-                Err(e) if readers::not_found(&*e) => continue,
+                Err(e) if readers::not_found(&*e) => {
+                    self.governed = self.ceiling.clone();
+                    continue;
+                }
                 Err(e) => return Err(e),
             };
+            // Even a space without an instances view can decide whether
+            // a continuation exists. Without evidence, keep the ceiling.
+            let label = catalog::description(&d).unwrap_or_else(|_| self.ceiling.clone());
+            self.governed = join(&self.governed, &label);
             let Some(e) = d.exports.iter().find(|e| e.name == "instances") else {
                 continue;
             };
+            // Offer a continuation only once another list is visible.
+            if let Some(mut out) = result {
+                let mut fields = out
+                    .view
+                    .as_mut()
+                    .and_then(|v| v.fields.take())
+                    .ok_or("Missing rows")?;
+                readers::govern(&mut out, &self.governed);
+                page(base)?.follow(&mut out, &mut fields)?;
+                out.view.get_or_insert_default().fields = Some(fields);
+                return Ok(out);
+            }
             let mut out = self
                 .read(base, e, json!({}), true, Call { references, ..call }, false)
                 .await?;
-            let mut fields = out
+            let fields = out
                 .view
-                .as_mut()
-                .and_then(|v| v.fields.take())
+                .as_ref()
+                .and_then(|v| v.fields.as_ref())
                 .ok_or("Missing rows")?;
-            if fields.get("more").is_none()
-                && let Some(next) = spaces.get(i + 1)
-            {
-                page(next)?.follow(&mut out, &mut fields)?;
+            if fields.get("more").is_some() {
+                readers::govern(&mut out, &self.governed);
+                return Ok(out);
             }
-            out.view.get_or_insert_default().fields = Some(fields);
+            result = Some(out);
+        }
+        if let Some(mut out) = result {
             readers::govern(&mut out, &self.governed);
             return Ok(out);
         }
@@ -1241,6 +1269,32 @@ mod tests {
             .confidentiality
             .push(vec![Atom::User(user.did().to_string())]);
         label
+    }
+
+    #[test]
+    fn t_tool_20_home_profiles_contribute_only_spaces_on_this_server() {
+        use crate::tests::{key, row};
+        use client::TypedValue::{Record, Text};
+        let home = row(1, 1);
+        let other = row(2, 2);
+        let id = key(2).did().clone();
+        let item = |s: String| Some(Record([(0, Text(s))].into()));
+        assert_eq!(
+            home_space(&home, "spaces", item(id.to_string())),
+            Some(id.clone())
+        );
+        assert_eq!(
+            home_space(&home, "profiles", item(other.to_string())),
+            Some(id.clone())
+        );
+        let foreign = format!("cf://another.example/{id}/~root");
+        assert_eq!(home_space(&home, "profiles", item(foreign)), None);
+        assert_eq!(home_space(&home, "spaces", item("broken".into())), None);
+        assert_eq!(home_space(&home, "spaces", None), None);
+        assert_eq!(
+            home_space(&home, "spaces", Some(Record(Default::default()))),
+            None
+        );
     }
 
     #[test]

@@ -1,7 +1,8 @@
 {
+  "skill_owner": "did:key:z6MkAda",
   "schema": {
     "name": "Snapshot",
-    "revision": 9
+    "revision": 10
   },
   "session": "ses_91c2",
   "opened": 1797238825800,

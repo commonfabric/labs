@@ -1084,7 +1084,12 @@ async fn a_second_conversation_for_the_person_reads_the_skill_with_its_private_o
         &label.0,
         &Label::default().0
     ));
-    let other = place.open(&place.reader(), "three", None).await;
+    // A parent session ID alone cannot authorize a different or
+    // ambiguous child to see a person-tagged private skill.
+    let ambiguous = place.open(&place.reader(), "helper", Some("one")).await;
+    read.context.session = "helper".into();
+    assert!(ambiguous.invoke(read.call()).await.unwrap().view.is_none());
+    let other = place.open(&place.reader(), "three", Some("one")).await;
     other.bind_person("ben");
     read.context.session = "three".into();
     let hidden = other.invoke(read.call()).await.unwrap();

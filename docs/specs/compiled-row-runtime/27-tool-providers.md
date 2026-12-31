@@ -360,8 +360,11 @@ tools. It is a mediator for what a process in the container read.
 - **TOOL-49.** The harness records the identifier, commit, source address
   and digests of an acquired skill for the person whose delegation the
   open providers authenticate. Sessions acting for that person with the
-  same store can list and read it within their ceilings. Without a single
-  authenticated issuer, a receipt belongs to its session and its children.
+  same store can list and read it within their ceilings. A child without
+  a delegation inherits this person in its snapshot, also on restore.
+  This binding grants no authority to make commands. Without a single
+  authenticated issuer, an untagged receipt belongs to its session and
+  its direct children. A person-tagged receipt needs that person.
   A read compares the file with
   its digest and refuses content that changed. The text carries the label of
   an external ingest from its address (TOOL-8), whatever the label of the

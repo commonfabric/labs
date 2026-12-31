@@ -301,7 +301,10 @@ and it goes in the profile's `providers`:
 bounds what the session reads. To read the person's own data, or anything in a
 space that not everyone can read, its confidentiality names that person. The
 local home is such a space. The entry can also allow the target's own exports by
-name. The harness reads these settings from the profile alone.
+name. To list instances, add `fabric_instances` to `tools`. To let the agent
+manage them, also allow the operations the person wants it to use, such as
+`fabric_name`, `fabric_bind` or `fabric_remove`. The harness reads these
+settings from the profile alone.
 
 ## Who may give a command
 

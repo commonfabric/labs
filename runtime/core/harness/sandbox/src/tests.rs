@@ -279,3 +279,32 @@ fn a_mounted_label_must_fit_both_the_session_and_the_network_destination() {
     ));
     assert!(cfc::admits(&request.label, &context.ceiling, None));
 }
+
+#[test]
+fn a_rejected_sandbox_request_identifies_the_input_before_any_process_starts() {
+    use tools::Refusal;
+    let (root, profile) = fixture();
+    let context: harness_records::CallContext =
+        serde_json::from_str(include_str!("../../records/examples/CallContext.read.json")).unwrap();
+    let mounts = Mounts::open(&profile, &root.path().join("work"), &[]).unwrap();
+    let request = |tool, input: serde_json::Value| Request::new(tool, &input, &context, &mounts);
+    for input in [json!({}), json!({"command":"echo\0pwd"})] {
+        assert!(matches!(request("bash", input), Err(Refusal::Command)));
+    }
+    for name in ["", ".shell", "a/b", "too-long-for-a-terminal-name-of-32"] {
+        assert!(matches!(
+            request("bash", json!({"command":"pwd","terminal":name})),
+            Err(Refusal::TerminalName)
+        ));
+    }
+    let terminal = request("bash", json!({"command":"pwd","terminal":"shell.1"})).unwrap();
+    assert_eq!(terminal.terminal.as_deref(), Some("shell.1"));
+    for path in ["/outside", "/workspace/../other"] {
+        assert!(matches!(
+            request("read_file", json!({"path":path})),
+            Err(Refusal::Path)
+        ));
+    }
+    let file = request("read_file", json!({"path":"/workspace/notes.txt"})).unwrap();
+    assert_eq!(file.args.last().unwrap(), "/workspace/notes.txt");
+}

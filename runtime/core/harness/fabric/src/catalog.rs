@@ -279,6 +279,21 @@ impl Catalog {
     ) -> Result<Self> {
         let space = space(target)?;
         let admin = client.describe_labeled(&space).await?;
+        let mut catalog = Self::for_space(target, admin, scope, governed, client.retry_window_ms)?;
+        catalog
+            .refresh(client, target, scope, governed, true)
+            .await?;
+        Ok(catalog)
+    }
+
+    /// The space tools stay fixed when the target pattern changes.
+    fn for_space(
+        target: &Address,
+        admin: Described,
+        scope: &Scope,
+        governed: &Label,
+        window: u64,
+    ) -> Result<Self> {
         let mut catalog = Self {
             tools: BTreeMap::new(),
             exports: BTreeMap::new(),
@@ -288,7 +303,6 @@ impl Catalog {
             space_plan: admin.plan_hash.0,
             label: Label::default(),
         };
-        let window = client.retry_window_ms;
         for (name, text, props, required, effect, reference) in [
             (
                 "fabric_describe",
@@ -420,9 +434,6 @@ impl Catalog {
             }
             catalog.tools.insert(name, item);
         }
-        catalog
-            .refresh(client, target, scope, governed, true)
-            .await?;
         Ok(catalog)
     }
 
@@ -445,6 +456,18 @@ impl Catalog {
             None,
         )?;
         let d = client.describe_labeled(&address).await?;
+        self.update(address, d, scope, governed, initial, client.retry_window_ms)
+    }
+
+    fn update(
+        &mut self,
+        address: Address,
+        d: Described,
+        scope: &Scope,
+        governed: &Label,
+        initial: bool,
+        window: u64,
+    ) -> Result<Vec<DescribedTool>> {
         let label = views::join(&description(&d)?, governed);
         self.address = address;
         self.plan = d.plan_hash.0;
@@ -471,7 +494,7 @@ impl Catalog {
             {
                 continue;
             }
-            let mut item = describe(e, &name, label.clone(), client.retry_window_ms)?;
+            let mut item = describe(e, &name, label.clone(), window)?;
             item.descriptor.title = e.name.clone();
             if exports.insert(name.clone(), e.clone()).is_some() {
                 return Err("Ambiguous Fabric export".into());
@@ -686,6 +709,115 @@ mod tests {
         assert_eq!(names(&one), ["orders", "close"]);
         let order = &other_tools(&d, &Scope::ALL)[1];
         assert_eq!(order["input"]["properties"]["bread"]["type"], "integer");
+    }
+
+    #[test]
+    fn t_tool_20_management_uses_the_scope_even_when_the_target_is_read_only() {
+        use crate::tests::{key, row};
+        use commonfabric_core_identity::Covered;
+
+        let target = row(1, 2);
+        let managed = |name| Export {
+            requirements: vec!["owner".into()],
+            callable: None,
+            ..verb(name, vec![])
+        };
+        let tools = |scope| {
+            let admin = described(vec![
+                managed("name"),
+                managed("bind"),
+                managed("remove"),
+                managed("instantiate"),
+            ]);
+            Catalog::for_space(&target, admin, &scope, &Label::default(), 60_000)
+                .unwrap()
+                .tools
+        };
+        let many = tools(Scope::ALL);
+        assert!(many.contains_key("fabric_instances"));
+        assert_eq!(
+            many["fabric_instances"].descriptor.references[0].pointer,
+            "/more"
+        );
+        assert_eq!(
+            many["fabric_name"].descriptor.references[0].pointer,
+            "/entity"
+        );
+        assert_eq!(
+            many["fabric_remove"].descriptor.references[0].pointer,
+            "/instance"
+        );
+        assert_eq!(
+            many["fabric_bind"].descriptor.references[1].pointer,
+            "/reference"
+        );
+        assert!(!many.contains_key("fabric_instantiate"));
+        let single = tools(Scope {
+            spaces: Covered::Only(vec![key(1).did().clone()]),
+            ..Scope::ALL
+        });
+        let reader = tools(Scope {
+            role: Role::Reader,
+            ..Scope::ALL
+        });
+        for name in [
+            "fabric_instances",
+            "fabric_name",
+            "fabric_bind",
+            "fabric_remove",
+        ] {
+            assert!(!single.contains_key(name));
+            assert!(!reader.contains_key(name));
+        }
+        let limited = tools(Scope {
+            verbs: Covered::Only(vec![([4; 32], "name".into())]),
+            ..Scope::ALL
+        });
+        assert!(limited.contains_key("fabric_name"));
+        assert!(!limited.contains_key("fabric_remove"));
+    }
+
+    #[test]
+    fn t_tool_20_a_refresh_relabels_space_tools_and_keeps_only_known_target_exports() {
+        use commonfabric_core_protocol::outcome::ObservationLabel;
+        let target = crate::tests::row(1, 2);
+        let admin = described(vec![
+            sample("instances", ExportKind::View),
+            verb("instantiate", vec![]),
+        ]);
+        let public = Label::default();
+        let mut catalog = Catalog::for_space(&target, admin, &Scope::ALL, &public, 60_000).unwrap();
+        let handles = &catalog.tools["fabric_instantiate"].descriptor.references;
+        assert_eq!(handles[0].pointer, "/handles");
+        let mut current = described(vec![
+            sample("orders", ExportKind::View),
+            verb("order", vec![]),
+        ]);
+        current.existence = Some(ObservationLabel {
+            id: 1,
+            label: public.0.clone(),
+        });
+        catalog
+            .update(
+                target.clone(),
+                current.clone(),
+                &Scope::ALL,
+                &public,
+                true,
+                60_000,
+            )
+            .unwrap();
+        assert_eq!(catalog.exports.len(), 2);
+        current.exports[1] = verb("cancel", vec![]);
+        let private = people(&["did:ana"]);
+        let changed = catalog
+            .update(target, current, &Scope::ALL, &private, false, 60_000)
+            .unwrap();
+        assert_eq!(changed.len(), 3);
+        assert_eq!(catalog.tools["fabric_instances"].label, Some(private));
+        assert!(catalog.exports.contains_key("orders"));
+        assert!(!catalog.exports.contains_key("order"));
+        assert!(!catalog.tools.contains_key("cancel"));
     }
 
     #[test]

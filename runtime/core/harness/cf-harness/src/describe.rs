@@ -150,3 +150,27 @@ pub(crate) async fn describe(
     });
     Ok(description)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_binary_advertises_the_snapshot_that_keeps_a_childs_skill_owner() {
+        let description = capabilities();
+        let child: harness_records::Snapshot =
+            serde_json::from_str(include_str!("../../records/examples/Snapshot.child.json"))
+                .unwrap();
+        let snapshot = description
+            .schemas
+            .iter()
+            .find(|s| s.name == "Snapshot")
+            .unwrap();
+        assert!(child.skill_owner.is_some());
+        assert_eq!(snapshot.revision, child.schema.revision);
+        for provider in ["skills", "fabric"] {
+            assert!(description.providers.iter().any(|name| name == provider));
+        }
+        assert!(description.profile.is_none());
+    }
+}

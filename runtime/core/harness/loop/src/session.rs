@@ -339,6 +339,41 @@ struct Assembled {
 }
 
 impl Assembled {
+    /// A child without a delegation keeps the person it inherited at
+    /// opening. This identity selects a skill catalog only. A typed
+    /// command still needs its own evidence and a live delegation.
+    fn bind_skills(&self, inherited: Option<&str>) -> Option<String> {
+        let issuers = self
+            .providers
+            .iter()
+            .filter_map(|opened| opened.provider.delegation_issuer())
+            .collect::<BTreeSet<_>>();
+        let person = match issuers.len() {
+            0 => inherited?,
+            1 => *issuers.first()?,
+            _ => return None,
+        };
+        for opened in &self.providers {
+            opened.provider.bind_person(person);
+        }
+        Some(person.to_owned())
+    }
+
+    /// Restore a child's catalog even when its parent has not reopened.
+    /// A root session must authenticate its own delegation again.
+    fn restore_skills(&self, snapshot: &Snapshot) -> Option<String> {
+        // An optional provider that opens for the first time on restore
+        // cannot give an ownerless session access to a person's catalog.
+        if snapshot.schema.revision >= 10 && snapshot.skill_owner.is_none() {
+            return None;
+        }
+        let inherited = snapshot
+            .parent
+            .as_ref()
+            .and(snapshot.skill_owner.as_deref());
+        self.bind_skills(inherited)
+    }
+
     async fn close(&self) {
         for opened in &self.providers {
             opened.provider.close().await;
@@ -561,7 +596,12 @@ impl Harness {
         if matches!(digests.network, NetworkPosture::General {}) {
             reduced_assurance.push(ReducedAssurance::GeneralNetwork);
         }
+        let parent_live = parent.as_ref().and_then(|p| self.live(&p.session).ok());
+        let inherited = parent_live
+            .as_ref()
+            .and_then(|p| p.snapshot.skill_owner.as_deref());
         let snapshot = Snapshot {
+            skill_owner: assembled.bind_skills(inherited),
             prompt_from_request: request.prompt_confidentiality.is_some(),
             schema: Stamp::current(),
             session: request.session.clone(),
@@ -804,22 +844,6 @@ impl Harness {
             }
             return Err(refused);
         }
-        let mut issuers = providers
-            .iter()
-            .filter_map(|p| p.provider.delegation_issuer())
-            .map(str::to_owned)
-            .collect::<BTreeSet<_>>();
-        if issuers.is_empty()
-            && let Some(parent) = parent
-            && let Ok(inherited) = self.delegation_issuers(&parent.session)
-        {
-            issuers.extend(inherited);
-        }
-        if issuers.len() == 1 {
-            for opened in &providers {
-                opened.provider.bind_person(issuers.first().unwrap());
-            }
-        }
         Ok(Assembled {
             gateway,
             support,
@@ -946,7 +970,10 @@ impl Harness {
                 return Err(failure::store(error));
             }
         };
-        let differs = if support.credential != snapshot.credential {
+        let person = assembled.restore_skills(snapshot);
+        let differs = if snapshot.skill_owner.is_some() && person != snapshot.skill_owner {
+            Some("skill_owner")
+        } else if support.credential != snapshot.credential {
             Some("credential")
         } else if support.adapter != model.adapter || support.format != model.format {
             Some("model")
@@ -2375,6 +2402,26 @@ mod tests {
                 },
             })))
         }
+    }
+
+    #[test]
+    fn only_a_child_can_restore_its_skill_owner_without_a_live_delegation() {
+        let mut snapshot: Snapshot =
+            serde_json::from_str(include_str!("../../records/examples/Snapshot.child.json"))
+                .unwrap();
+        let gateway = EmptyEnv.gateway(&snapshot.profile.model, None).unwrap();
+        let session = Assembled {
+            support: gateway.support(),
+            gateway,
+            providers: vec![],
+            states: vec![],
+        };
+        assert_eq!(
+            session.restore_skills(&snapshot).as_deref(),
+            Some("did:key:z6MkAda")
+        );
+        snapshot.parent = None;
+        assert_eq!(session.restore_skills(&snapshot), None);
     }
 
     impl Profiles for EmptyEnv {

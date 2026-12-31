@@ -7884,6 +7884,13 @@
           "$ref": "#/$defs/SessionId",
           "description": "The session."
         },
+        "skill_owner": {
+          "description": "The authenticated person whose acquired skills this session can read, inherited by a child without a delegation of its own.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "tools": {
           "description": "The session's tools: those the profile allows among those its providers described, and the loop's tools it is offered. The list is fixed when the session is accepted (TOOL-4).",
           "items": {
