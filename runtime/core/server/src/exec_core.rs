@@ -1965,7 +1965,10 @@ impl BrowserBindings {
             worlds.invalidate_instance(request.target.instance);
             return finish(disposition);
         }
-        if !self.columns.fits(actor.id, overlay, &self.directory_links) {
+        if !self
+            .columns
+            .fits(&self.sessions, actor.id, overlay, &self.directory_links)
+        {
             return decline(ReasonClass::Budget);
         }
         if let Disposition::Committed { positions, .. } = &mut disposition {

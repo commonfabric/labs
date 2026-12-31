@@ -152,7 +152,7 @@ One after the other, because they edit the same file: `event.rs`: 5.6, then
 | 6.6 | The caller limits the result | 2.2, 3.5 | specs#166 | Removes the rule of labs#11075. Whoever runs a harness changes `profiles.json` |
 | 5.7 | Remove the queue's implementation | 5.4b, 5.6 within 10% |  | Before it, every integration test of a page with the setting of 5.2 |
 | 5.11 | `cf test` uses the server | 5.7 and the trial of step 0 |  | It says what a slower `cf test` shows about the server's path |
-| 9.3b | Calls that no open page makes | 9.3a |  | Deliver or end waiting calls before deployment |
+| 9.3b | Calls that no open page makes | 9.3a |  | Deliver or end waiting calls before deploying 9.3b or returning to a server that handles one call per event |
 | 9.4 | References and vectors as arguments | nothing |  |  |
 | 2.6 | An author can name the readers of another space | 2.4, 2.5 |  |  |
 | 13.11 | A handler leaves rows out too | 13.3 | E | Decide first which label the handler's writes have |

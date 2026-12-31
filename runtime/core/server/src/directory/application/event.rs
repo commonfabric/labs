@@ -1480,9 +1480,21 @@ impl Live {
                     execution.run(input, &installed, instance, handler, &queued, registry)
                 };
                 let prepared = prepared.and_then(|writes| {
-                    crate::exec_core::columns::fits(&peer.columns, [&writes.2.session_columns])
-                        .then_some(writes)
-                        .ok_or(ReasonClass::Budget)
+                    if !writes.2.session_columns.is_empty() {
+                        let directory = self
+                            .application
+                            .directory
+                            .upgrade()
+                            .ok_or(ReasonClass::Unavailable)?;
+                        if !directory.columns.fits(
+                            &peer.columns,
+                            [&writes.2.session_columns],
+                            !writes.2.calls.is_empty(),
+                        ) {
+                            return Err(ReasonClass::Budget);
+                        }
+                    }
+                    Ok(writes)
                 });
                 let over_day = execution.over_day.get();
                 // A busy source or conflicting source cuts require a fresh

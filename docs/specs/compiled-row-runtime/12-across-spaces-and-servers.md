@@ -399,8 +399,10 @@ communicate.
      call whose verb reads a third space waits while that space is in use.
   3. Each answer and the removal of its call commit together. The calling
      space answers the waiting sessions with the last such commit. A refusal
-     leaves the draft in the tab. When all calls commit, the tab applies the
-     edits that the person has not since replaced. An undisclosed answer
+     leaves the draft in the tab. When all direct calls commit, the tab applies
+     the edits that the person has not since replaced. A field of a row that
+     belongs to the connection survives closing the view. Pending values count
+     toward the connection's limit. An undisclosed answer
      withholds the outcome. Otherwise the first refusal in handler order
      decides it. Receipts stay for two days to allow for clock differences.
   4. Evidence of a reviewed press belongs only to its own verb. A commit of

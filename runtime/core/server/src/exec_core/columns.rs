@@ -13,25 +13,6 @@ type Connection = Arc<Mutex<SessionColumns>>;
 /// Charge keys, class IDs and decoded values across all spaces on a socket.
 const SESSION_BYTES: usize = 1024 * 1024;
 
-pub(crate) fn fits<'a>(
-    columns: &Connection,
-    writes: impl IntoIterator<Item = &'a SessionColumns>,
-) -> bool {
-    let changes = writes.into_iter().flatten().collect::<BTreeMap<_, _>>();
-    if changes.is_empty() {
-        return true;
-    }
-    let current = columns.lock().expect("session columns");
-    let values = current
-        .iter()
-        .filter(|(key, _)| !changes.contains_key(key))
-        .map(|(_, v)| v)
-        .chain(changes.values().copied());
-    values.fold(0usize, |bytes, value| {
-        bytes.saturating_add(size_of::<Key>() + size_of::<u32>() + value.value.decoded_bytes())
-    }) <= SESSION_BYTES
-}
-
 type WeakColumns = std::sync::Weak<Mutex<SessionColumns>>;
 
 #[derive(Default)]
@@ -53,6 +34,47 @@ impl Connections {
 pub(crate) struct Sessions(Mutex<BTreeMap<[u8; 32], Connections>>);
 
 impl Sessions {
+    /// A call may fail, or answer before another call on the same connection.
+    /// Reserve the largest possible value of each field across all spaces.
+    /// An immediate write supersedes every earlier value of its fields.
+    pub(crate) fn fits<'a>(
+        &self,
+        connection: &Connection,
+        writes: impl IntoIterator<Item = &'a SessionColumns>,
+        delayed: bool,
+    ) -> bool {
+        let writes = writes.into_iter().flatten().collect::<BTreeMap<_, _>>();
+        if writes.is_empty() {
+            return true;
+        }
+        let sessions = self.0.lock().expect("column sessions");
+        let handle = Arc::downgrade(connection);
+        let mut sizes = BTreeMap::new();
+        let mut include = |columns: &Connection| {
+            let columns = columns.lock().expect("session columns");
+            for (key, value) in columns.iter() {
+                let size = sizes.entry(key.clone()).or_insert(0usize);
+                *size = (*size).max(value.value.decoded_bytes());
+            }
+        };
+        include(connection);
+        for (owner, _, pending) in sessions.values().flat_map(|entries| &entries.waiting) {
+            if owner.ptr_eq(&handle)
+                && let Some(values) = pending.upgrade()
+            {
+                include(&values);
+            }
+        }
+        for (key, value) in writes {
+            let bytes = value.value.decoded_bytes();
+            let size = sizes.entry(key.clone()).or_default();
+            *size = if delayed { (*size).max(bytes) } else { bytes };
+        }
+        sizes.values().fold(0usize, |bytes, size| {
+            bytes.saturating_add(size_of::<Key>() + size_of::<u32>() + size)
+        }) <= SESSION_BYTES
+    }
+
     pub(crate) fn wait(&self, connection: &Connection, first: u64, values: &Connection) {
         let Some(space) = values
             .lock()
@@ -91,9 +113,6 @@ impl Sessions {
         let mut sessions = self.0.lock().expect("column sessions");
         let entries = sessions.entry(space).or_default();
         let handle = Arc::downgrade(connection);
-        if call.is_some() && !fits(connection, [&values]) {
-            return false;
-        }
         for (owner, sequence, pending) in &entries.waiting {
             if owner.ptr_eq(&handle)
                 && call.is_none_or(|at| *sequence < at)
@@ -527,6 +546,7 @@ impl Pending {
 
     pub fn fits(
         &self,
+        sessions: &Sessions,
         actor: SessionId,
         view: &OverlayView<'_>,
         peers: &BTreeMap<SessionId, Arc<dyn DirectoryLinks>>,
@@ -538,12 +558,13 @@ impl Pending {
         let Some(columns) = peers.get(&actor).and_then(|peer| peer.columns()) else {
             return false;
         };
-        fits(
+        sessions.fits(
             &columns,
             staged.iter().filter_map(|(&(id, ingress), writes)| {
                 (id == actor && (ingress == view.ingress() || view.applied(ingress)))
                     .then_some(writes)
             }),
+            false,
         )
     }
 

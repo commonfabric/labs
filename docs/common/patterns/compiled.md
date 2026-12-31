@@ -2944,8 +2944,9 @@ different verbs, or through different handlers of the view.
 
 A handler can write to its own space and call several boards. The writes
 commit first. Calls to the same space run in order, even if one fails.
-A refusal leaves the local writes in place. Changes to `PerSession` state,
-such as clearing a draft, wait until all the boards have accepted the calls.
+A refusal by a called space leaves the local writes in place. The tab waits
+for all direct answers. It applies changes to `PerSession` state, such as
+clearing a draft, only if every direct call succeeds.
 
 [XSPACE-67 to XSPACE-70](../../specs/compiled-row-runtime/12-across-spaces-and-servers.md#writes-across-spaces)
 say how labels cross and which calls the runtime does not support yet, such as

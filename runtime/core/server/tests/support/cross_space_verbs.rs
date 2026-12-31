@@ -2870,10 +2870,9 @@ async fn a_refusal_keeps_the_draft_and_does_not_cancel_the_next_call() {
     assert_receipts(&spaces, 2);
 }
 
-/// Even an exported verb without a page can edit a tab column of a row.
-#[tokio::test]
-async fn a_call_changes_a_tab_column_only_if_it_is_still_current() {
-    let view = VIEW.replace("type Default,", "type Default,type PerSession,")
+/// An exported verb that edits a tab column of a row.
+fn tab_column() -> String {
+    VIEW.replace("type Default,", "type Default,type PerSession,")
         .replace("type State = {",r#"type Item = {title:string; note:PerSession<Default<string,"empty">>};
             type State = {items:Default<Item[],[]>;"#)
         .replace("s.board=board;",r#"s.board=board; s.items.push({title:"row"});"#)
@@ -2885,8 +2884,40 @@ async fn a_call_changes_a_tab_column_only_if_it_is_still_current() {
             });
             const edit = handler<void,State>((_,s)=>{for(const row of s.items) row.note="later";});
             const reset ="#)
-        .replace("reset:reset(s),",r#"submit:submit(s),edit:edit(s),notes:s.items.map(row=>row.note).join(""),reset:reset(s),"#);
-    let mut spaces = sending_from(serde_json::json!({"sender_rate":1}), &view).await;
+        .replace("reset:reset(s),",r#"submit:submit(s),edit:edit(s),notes:s.items.map(row=>row.note).join(""),reset:reset(s),"#)
+}
+
+#[tokio::test]
+async fn a_tab_column_survives_unsubscribing_while_the_call_waits() {
+    let mut spaces = Spaces::new(&tab_column()).await;
+    spaces
+        .restart(|s| {
+            s.open_view();
+            interrupt(&s.database(s.board), "INSERT ON events");
+        })
+        .await;
+    let notes = export(&spaces.view_shape, "notes").id;
+    subscribe(&mut spaces.tab, spaces.view, notes).await;
+    let event = spaces.exported("submit", [Argument::Number(Number::new(1.))]);
+    send(&mut spaces, &event).await;
+    let close = ClientMessage::Unsubscribe(UnsubscribeMessage { sub_id: notes });
+    spaces
+        .tab
+        .send(Message::Binary(close.encode().unwrap().into()))
+        .await
+        .unwrap();
+    assert_eq!(settled(&mut spaces, &event).await, SettledState::Admitted);
+    repair(&spaces.database(spaces.board));
+    let called = reply(&mut spaces.tab, event).await;
+    assert_eq!(refused(&called), None, "{called:?}");
+    let shown = read_rows(&mut spaces.tab, spaces.view, notes).await;
+    assert!(holds(&shown, "sent"), "{shown:?}");
+    spaces.stop().await;
+}
+
+#[tokio::test]
+async fn a_call_changes_a_tab_column_only_if_it_is_still_current() {
+    let mut spaces = sending_from(serde_json::json!({"sender_rate":1}), &tab_column()).await;
     spaces.restart(Spaces::open_view).await;
     let notes = export(&spaces.view_shape, "notes").id;
     let by = |n| Argument::Number(Number::new(n));

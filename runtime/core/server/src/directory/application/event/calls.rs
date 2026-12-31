@@ -201,8 +201,8 @@ impl Edits {
         }
     }
 
-    /// Takes the values that `call` still changes. Gives nothing if the page
-    /// has gone or if there is nothing left to change.
+    /// Dropping the page cancels its controls. Occurrence fields belong to
+    /// the connection and survive until the person closes it.
     fn resume(
         mut self,
         engine: Option<&mut Engine>,
@@ -210,15 +210,19 @@ impl Edits {
         instance: [u8; 32],
         call: u64,
     ) -> Option<Self> {
-        self.values = if let Some(mounted) = &self.mounted {
-            let mounted = mounted.upgrade()?;
-            let mut mount = mounted.lock().expect("live controls");
-            mount.waiting.take(call)?
+        let values = if let Some(mounted) = &self.mounted {
+            mounted
+                .upgrade()
+                .and_then(|state| state.lock().expect("live controls").waiting.take(call))
         } else if self.held {
-            engine?.awaited(peer, (instance, self.plan), call)?
+            engine.and_then(|engine| engine.awaited(peer, (instance, self.plan), call))
         } else {
-            Default::default()
+            Some(Controls::default())
         };
+        if values.is_none() {
+            self.returned = None;
+        }
+        self.values = values.unwrap_or_default();
         (!self.is_empty()).then_some(self)
     }
 }

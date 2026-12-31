@@ -38,7 +38,7 @@ Paths start in `runtime/core/server/src/` unless they name another crate.
 `deliver_along` (`directory/calls.rs`) takes the turn of the called space.
 `receive_call` runs the verb as an event of its own, including further
 calls up to VIEW-70. `settle_call` records each answer. A press waits for
-all its answers before changing the tab.
+all its direct answers before changing the tab.
 
 **Reads.** From another server, `peer_protocol/` sends images of exports over
 `cf-peer/1`. An image counts for 15 seconds (`LEASE`, `consumer/images.rs`).
