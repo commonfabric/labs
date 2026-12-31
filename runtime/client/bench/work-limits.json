@@ -249,7 +249,7 @@
     "transactions": 1,
     "syncs": 1,
     "messages": 2,
-    "bytes": 6853
+    "bytes": 7099
   },
   "home, 100 spaces: open after a restart": {
     "rowsRead": 293,
@@ -285,6 +285,6 @@
     "transactions": 1,
     "syncs": 1,
     "messages": 2,
-    "bytes": 9573
+    "bytes": 9819
   }
 }
