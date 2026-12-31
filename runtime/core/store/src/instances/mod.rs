@@ -842,14 +842,23 @@ impl Snapshot<'_> {
         Ok(held.into_keys().collect())
     }
 
-    /// Returns the physical owners sharing a schema, including retained rows
-    /// of instances that no longer participate in the live directory.
-    pub fn instance_owners(&self, lineage: LineageId) -> Result<Vec<[u8; 32]>> {
-        self.db().query(
-            "SELECT id FROM instances WHERE lineage=? AND owner IS NULL",
-            [lineage.0],
-            |row| row.get(0),
-        )
+    /// The physical owners beside the configured instance, including retained
+    /// rows of instances that no longer participate in the live directory.
+    pub fn other_instance_owners(
+        &self,
+        lineage: LineageId,
+        instance: [u8; 32],
+    ) -> Result<BTreeSet<[u8; 32]>> {
+        let mut others = BTreeSet::new();
+        self.db().scan(
+            "SELECT id FROM instances WHERE lineage=? AND owner IS NULL AND id<>?",
+            [lineage.0, instance],
+            |row| {
+                others.insert(row.get(0)?);
+                Ok(true)
+            },
+        )?;
+        Ok(others)
     }
 
     /// Reads the installed inputs of one instance.

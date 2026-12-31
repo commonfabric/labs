@@ -174,6 +174,27 @@ impl ReadNotes {
 /// Why an instance cannot use a place of a list.
 type Unmet = (super::SpaceId, RelationId, Option<FieldId>, event::Lack);
 
+/// A dependency keeps watching its source until the last demand leaves.
+/// A handle also identifies an immutable instance address. The lease grants
+/// no right to follow that address or read anything there.
+#[derive(Clone, Copy)]
+pub(super) struct Lease {
+    pub space: super::SpaceId,
+    pub address: Option<(Id, (u64, i64))>,
+}
+
+impl Lease {
+    /// This writer only adds addresses. A new writer, an unlogged row change
+    /// or a commit by another connection calls for a fresh lookup.
+    pub fn version(store: &Store) -> Option<(u64, i64)> {
+        let (writer, epoch) = store.plan_cache_epoch();
+        if !epoch.is_multiple_of(2) {
+            return None;
+        }
+        Some((writer, store.plan_cache_position().ok()?.2))
+    }
+}
+
 pub(super) struct Worker {
     /// The revision of each lineage whose source was last looked at.
     pub compared: BTreeMap<LineageId, u64>,
@@ -244,7 +265,7 @@ pub(super) struct Worker {
     mounts: RefCell<bindings::Mounts>,
     pub home: bool,
     pub directory: Reach,
-    pub leases: BTreeMap<crate::exec_core::Target, super::SpaceId>,
+    pub leases: BTreeMap<crate::exec_core::Target, Lease>,
     pub catalog_edges: BTreeMap<super::SpaceId, super::catalog::EdgeKind>,
     pub watching: std::collections::BTreeSet<super::SpaceId>,
     /// The refused writes and the unavailable lists that the log already names.
@@ -1245,12 +1266,17 @@ impl Live {
         if plan.policies.is_empty() {
             return Ok(vec![]);
         }
-        let id = Id::from_bytes(instance);
-        let roles = self
-            .reader
-            .borrow_mut()
-            .read(|s| stored_roles(s, &self.application.plans, installed, id, labels, |_| {}))?;
-        let roles = inputs::people(roles);
+        // Only a policy that names an input needs the stored bindings.
+        // Principal and space audiences still need their classes registered.
+        let roles = if inputs::uses_roles(plan) {
+            let id = Id::from_bytes(instance);
+            let roles = self.reader.borrow_mut().read(|s| {
+                stored_roles(s, &self.application.plans, installed, id, labels, |_| {})
+            })?;
+            inputs::people(roles)
+        } else {
+            BTreeMap::new()
+        };
         unregistered_audiences(self.core.space_id(), plan, &roles, actor, labels)
     }
 
@@ -1579,11 +1605,8 @@ impl Execution<'_> {
         let configured = ui.is_some_and(Ui::configured);
         let other_owners = if configured {
             reader
-                .read(|s| s.instance_owners(plan.header.lineage))
+                .read(|s| s.other_instance_owners(plan.header.lineage, instance))
                 .ok()?
-                .into_iter()
-                .filter(|&id| id != instance)
-                .collect::<std::collections::BTreeSet<_>>()
         } else {
             Default::default()
         };

@@ -137,15 +137,34 @@ pub struct Window<'a> {
 }
 
 /// Readers of one store can share physical results within a stable writer
-/// epoch. Keep only one count and one short page, independent of fan-out.
+/// epoch. Keep one count, one short page and two single classes at most.
 #[derive(Default)]
 pub(super) struct CollectionReads {
     epoch: u64,
     length: Option<(RelationKey, [u8; 32], usize)>,
     page: Option<CollectionPage>,
+    admission: Option<(ClassSource, u32)>,
+    visibility: Option<(ClassSource, Index, i64, u32)>,
+}
+
+/// Class numbers describe stored rows. Each viewer still decides which
+/// classes it admits. A commit on another connection changes the version.
+#[derive(Clone, Copy, PartialEq)]
+struct ClassSource {
+    relation: RelationKey,
+    owner: [u8; 32],
+    reader: (u64, i64),
 }
 
 impl Snapshot<'_> {
+    fn class_source(&self, relation: RelationKey, owner: &[u8; 32]) -> Option<ClassSource> {
+        Some(ClassSource {
+            relation,
+            owner: *owner,
+            reader: self.reader_version()?,
+        })
+    }
+
     fn collection_reads(&self) -> Option<MutexGuard<'_, CollectionReads>> {
         let (shared, _, _) = self.combined?;
         let mut reads = shared.collections.lock().expect("collection reads");
@@ -2155,8 +2174,23 @@ impl Snapshot<'_> {
     ) -> Result<bool> {
         let schema = self.catalog.schema(relation)?;
         let table = schema.table(relation);
+        let source = self.class_source(relation, owner);
+        if let Some(source) = source
+            && let Some((at, class)) = self.collection_reads().and_then(|r| r.admission)
+            && source == at
+        {
+            super::unwanted::check()?;
+            return Ok(admits(class));
+        }
         let mut checked = BTreeSet::new();
-        for (column, condition) in schema.projection_labels(reads) {
+        let complete = std::cell::Cell::new(true);
+        for (column, condition) in schema.projection_labels(|id| {
+            let read = reads(id);
+            if !read {
+                complete.set(false);
+            }
+            read
+        }) {
             let select = format!(
                 "SELECT {column} FROM {table} INDEXED BY {table}_admit_{column}
                  WHERE owner=? AND {condition}"
@@ -2187,6 +2221,16 @@ impl Snapshot<'_> {
                     .pop();
             }
         }
+        // Existence is read even by plans that omit fields. If every field
+        // has that same class, any subset of them gives the same single class.
+        if complete.get()
+            && checked.len() == 1
+            && let Some(class) = checked.first()
+            && let Some(source) = source
+            && let Some(mut saved) = self.collection_reads()
+        {
+            saved.admission = Some((source, *class));
+        }
         Ok(true)
     }
 
@@ -2199,7 +2243,37 @@ impl Snapshot<'_> {
         now: i64,
         owner: &[u8; 32],
     ) -> Result<Vec<u32>> {
-        self.index_classes(relation, index, now, Some(owner))
+        let source = self.class_source(relation, owner);
+        if let Some(source) = source
+            && let Some((at, key, time, class)) = self.collection_reads().and_then(|r| r.visibility)
+            && at == source
+            && key == index
+        {
+            super::unwanted::check()?;
+            // Expiry is inclusive. No row may have crossed that boundary
+            // between the two reads, even if the second viewer is earlier.
+            let table = self.catalog.schema(relation)?.table(relation);
+            if time == now
+                || self
+                    .db
+                    .query(
+                        &format!("SELECT 1 FROM {table} WHERE expiry >= ? AND expiry < ? LIMIT 1"),
+                        [time.min(now), time.max(now)],
+                        |_| Ok(()),
+                    )?
+                    .is_empty()
+            {
+                return Ok(vec![class]);
+            }
+        }
+        let classes = self.index_classes(relation, index, now, Some(owner))?;
+        if let [class] = classes.as_slice()
+            && let Some(source) = source
+            && let Some(mut saved) = self.collection_reads()
+        {
+            saved.visibility = Some((source, index, now, *class));
+        }
+        Ok(classes)
     }
 
     fn index_classes(
