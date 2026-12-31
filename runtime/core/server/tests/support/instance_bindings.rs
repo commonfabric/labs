@@ -11009,6 +11009,17 @@ export const Page=pattern((s:PatternState<State>)=>({
         let committed = matches!(pressed, Some(Outcome::Committed { .. }));
         assert!(committed, "{name}: {pressed:?}");
     }
+    // The page has no value of the poll yet, and draws it inside of its own view.
+    let first = app.submit(0, click("Flag"));
+    let second = app.submit(0, click("Flag"));
+    assert!(second.waits_for(&first));
+    for press in [first, second] {
+        let flagged = app.settle(press).await.outcome;
+        let committed = matches!(flagged, Some(Outcome::Committed { .. }));
+        assert!(committed, "{flagged:?}");
+    }
+    assert_eq!(app.view(0).one("i").text, "none flagged flagged");
+
     app.fire(0, click("Note line")).await;
     for tab in [0, 0, 0, 1] {
         app.fire(tab, click("Poll line")).await;
@@ -11033,8 +11044,9 @@ export const Page=pattern((s:PatternState<State>)=>({
     }
 
     // Nothing that a space stores changes here.
-    for marks in ["none flagged", "none flagged flagged"] {
+    for flags in [3, 4] {
         press(&mut app, 0, "Flag").await;
+        let marks = format!("none{}", " flagged".repeat(flags));
         assert_eq!(app.view(0).one("i").text, marks);
     }
     press(&mut app, 1, "Count").await;

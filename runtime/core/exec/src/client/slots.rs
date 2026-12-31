@@ -255,6 +255,17 @@ impl Trees {
             .map(|context| &context.world)
     }
 
+    /// The instances that the subscriptions which `within` admits draw, each with
+    /// its plan.
+    pub(super) fn instances(
+        &self,
+        within: impl Fn(u32) -> bool,
+    ) -> impl Iterator<Item = (&[u8], PlanHash)> {
+        let trees = self.trees.iter().filter(move |(id, _)| within(**id));
+        let contexts = trees.flat_map(|(_, tree)| &tree.active);
+        contexts.map(|context| (context.instance.as_slice(), context.hash))
+    }
+
     pub fn remove(&mut self, id: u32) {
         self.trees.remove(&id);
     }

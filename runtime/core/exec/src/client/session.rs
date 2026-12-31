@@ -634,6 +634,18 @@ impl BrowserCore {
                 instances.insert(&shown.instance, shown.plan);
             }
         }
+        // A page also draws instances inside of its own view, and the tab can hold
+        // values of one that no page shows.
+        let within = |id| {
+            let page = self.snapshots.get(&id);
+            page.is_some_and(|page| page.request.space == *space)
+        };
+        for (instance, plan) in self.trees.instances(within) {
+            instances.entry(instance).or_insert(plan);
+        }
+        for local in self.session_local.iter().filter(|at| at.space == *space) {
+            instances.entry(&local.instance).or_insert(local.plan);
+        }
         // A part that the server draws can show an instance that is neither.
         for event in earlier() {
             instances.entry(&event.instance).or_insert(event.plan);
