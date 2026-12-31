@@ -385,13 +385,13 @@ Call a pattern in a handler to create an instance of it, and keep the reference
 in a row. The instance, its rows and the other changes of the event are saved
 together. If the event is refused, none of them exist.
 
-An event can create one instance, and it must be an event that someone sends:
-from a control on the page, or by calling the verb. When `once` or the response
-to a web request runs the handler, the event is refused with `unsupported`, and
-none of its changes are saved. A handler can create one in several places, such
-as the two branches of an `if`. If it creates them through a `PatternRef`, give
-the constant in each place its own name. An event that reaches more than one of
-these places is refused with `unsupported`, and none of its changes are saved.
+An event can create several instances, also in a loop. It must be an event that
+someone sends: from a control on the page, or by calling the verb. When `once`
+or the response to a web request runs the handler, the event is refused with
+`unsupported`, and none of its changes are saved. The same happens if the
+handler calls an instance that it has just created, because the instance exists
+only when the event is saved. If a handler creates instances through a
+`PatternRef` in several places, give the constant in each place its own name.
 
 When you save a new version of a pattern, the instances that it has created take
 the new version of their own pattern in the same step. A new field gets its
@@ -521,7 +521,6 @@ The server refuses these changes from the new instance. The first two get
 - Only the owner may write the collection, as with `ownerPrincipal`, and somebody
   else presses. The owner is the person who created the instance that owns it.
 - The change comes from a `once` rule or a member event, or is made on a branch.
-- The handler changes the list and also calls another instance.
 - The change sets a `PerSession` field of a row.
 
 A handler cannot create an instance with a collection that is `PerUser`, or that
@@ -858,6 +857,13 @@ A field that can be absent or `null`, such as `card?: InstanceRef<…>`, shows
 nothing while it holds no instance. To show something else instead, write
 `{state.card || <p>No card yet</p>}`. `??` works too for a field that is never
 `null`. As everywhere in a pattern, it replaces only an absent value.
+
+A page can show a list of an instance that can be absent, such as
+`board?: InstanceRef<{ items: Item[] }>`. Write
+`{state.board?.items.map(…)}` or `{state.board && state.board.items.map(…)}`.
+Write `(state.board?.items ?? []).filter(…).map(…)` to filter or sort the list
+first. For a field that can be `null`, and for an instance in a row of a list,
+give the instance to a pattern of its own that shows the list.
 
 The two sides of a condition in braces can show different kinds of values. One
 can be an element and the other an instance, a text or a `map`, as in

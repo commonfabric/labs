@@ -496,18 +496,15 @@ impl Execution<'_> {
     }
 
     /// Lets a handler's calls take along the labels of what it read. The
-    /// field that receives a value in another space decides whether it admits
-    /// the label. A space that knows no instance elsewhere keeps the ceiling.
+    /// field that receives a value decides whether it admits the label.
     pub(super) fn admit_calls(
         &self,
         plan: &ExecutablePlan,
         handler: HandlerId,
         world: &mut World,
-        known: &BTreeMap<Id, ExternalInstance>,
         labels: &mut LabelDictionary,
-    ) -> Result<(), ReasonClass> {
-        let definition = plan.handlers.get(&handler).ok_or(ReasonClass::Invalid)?;
-        let sends = &definition.effects.sends;
+    ) -> Option<()> {
+        let sends = &plan.handlers.get(&handler)?.effects.sends;
         let calls = sends.iter().filter_map(|target| match target {
             commonfabric_core_ir::plan::EventTarget::Member { interface, verb } => {
                 Some(Destination::Member(*interface, *verb))
@@ -515,24 +512,13 @@ impl Execution<'_> {
             _ => None,
         });
         let mut calls = calls.peekable();
-        if calls.peek().is_none() {
-            return Ok(());
-        }
-        if known.is_empty()
-            && !self
-                .reader
-                .borrow_mut()
-                .read(|s| s.has_external_instances())
-                .map_err(|_| ReasonClass::Unavailable)?
-        {
-            return Ok(());
-        }
+        calls.peek()?;
         // Every label is within a clause that nobody satisfies.
         let ceiling = labels.intern(Label {
             confidentiality: vec![vec![]],
             integrity: vec![],
         });
-        let ceiling = ceiling.map_err(|_| ReasonClass::Policy)?;
+        let ceiling = ceiling.ok()?;
         for call in calls {
             let policy = WritePolicy {
                 ceiling: ceiling.clone(),
@@ -540,7 +526,7 @@ impl Execution<'_> {
             };
             world.destinations.insert(call, policy);
         }
-        Ok(())
+        Some(())
     }
 
     /// Checks a handler's only change as a call into another space. Returns
@@ -1921,7 +1907,7 @@ impl Live {
             && effects.removed_owners.is_empty()
             && effects.external.is_empty()
             && effects.patterns.is_empty()
-            && effects.child.is_none();
+            && effects.children.is_empty();
         let settles = effects.settles.as_ref().map(|settled| settled.sequence);
         let refusable = settles.is_none();
         let mut decision = overlay.commit_decision.clone();

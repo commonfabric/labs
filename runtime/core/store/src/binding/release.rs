@@ -133,7 +133,7 @@ impl ReleaseMigration {
                     },
                 );
             }
-            w.installed.set(catalog).map_err(|_| STALE)
+            w.set_installed(catalog).map_err(|_| STALE)
         })?;
         Ok(Self {
             _lease: Arc::new(()),
@@ -789,7 +789,7 @@ pub(super) fn reclaim_page(w: &Writer<'_>, lineage: LineageId, limit: u32) -> Re
             db.execute("DELETE FROM layouts WHERE relation=?", [&name])?;
             let mut catalog = w.catalog.clone();
             catalog.layouts.retain(|_, (table, _)| table != &name);
-            w.installed.set(catalog).map_err(|_| STALE)?;
+            w.set_installed(catalog).map_err(|_| STALE)?;
         }
         Ok(true)
     })

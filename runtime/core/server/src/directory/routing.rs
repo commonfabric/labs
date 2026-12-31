@@ -22401,8 +22401,8 @@ export const Cards=pattern((s:PatternState<State>)=>({fill:fill(s),add:add(s),cr
         Ok(())
     }
 
-    /// A private name cannot determine a public creation or a call to a
-    /// public verb. Leaving other rows out must preserve both refusals.
+    /// A private name cannot determine a public creation or a public write
+    /// by a called handler. Leaving other rows out must preserve both refusals.
     #[tokio::test]
     async fn a_private_name_stays_private_in_a_creation_and_a_call() -> HostResult<()> {
         let code = CARDS_WITH_PRIVATE_TEXT
@@ -22410,6 +22410,7 @@ export const Cards=pattern((s:PatternState<State>)=>({fill:fill(s),add:add(s),cr
                 "names:Default<{name:string}[],[]>",
                 "names:Confidential<Default<{name:string}[],[]>,Mine>",
             )
+            .replace("said:Said", r#"said:PerSpace<Default<string,"">>"#)
             .replace(
                 "const create=",
                 r#"const seed=handler<void,State>((_,s)=>{
@@ -22957,11 +22958,11 @@ export const Relay=pattern((s:PatternState<State>)=>{
                 registry.set_paid([n; 32]);
             }
             turn.slot.live.as_mut().unwrap().application.effects = Arc::new(registry);
-            let verified = commonfabric_core_verify::verify_plan(&self.plan)?;
             let mut effects = self.plan.effects.iter();
             let Some((model, _)) = effects.find(|(_, e)| e.sink == "model".into()) else {
                 return Ok(None);
             };
+            let verified = commonfabric_core_verify::verify_plan(&self.plan)?;
             let site = Site::from_plan(&verified, self.instance, RuleId(model.0), "model")?;
             Ok(Some(site.relation))
         }
@@ -25022,6 +25023,66 @@ export const Tasks=pattern((s:PatternState<State>)=>({
             };
             let started = vec![actor; agents];
             assert_eq!(space.agents(shared).await?, started, "{case}");
+        }
+        Ok(())
+    }
+
+    /// As above, where an instance that the event calls makes two requests. The
+    /// limits are kept for both answers, and forgotten after the last one.
+    #[tokio::test]
+    async fn requests_of_a_called_instance_keep_the_limits_of_the_session() -> HostResult<()> {
+        let code = r#"
+import {pattern,handler,fetch,agent,type InstanceRef,type PatternState,type Default,type Verb} from "@commonfabric/pattern-language";
+interface Saving {save:Verb<void>}
+type Saved={saved:Default<number,0>};
+const save=handler<void,Saved>((_,s)=>{
+ s.saved=s.saved+1; fetch({method:"POST",url:"/save",body:"fig",sink:"save"});
+});
+const Saver=pattern((s:PatternState<Saved>)=>({save:save(s)}));
+interface State {tasks:Default<{text:string}[],[]>; saver?:InstanceRef<Saving>}
+const add=handler<void,State>((_,s)=>{
+ const saver:InstanceRef<Saving>=Saver({});
+ s.saver=saver; s.tasks.push({text:"fig"});
+});
+const post=handler<void,State>((_,s)=>{
+ const saver=s.saver;
+ if(saver!==undefined){saver.save();saver.save();}
+});
+export const Tasks=pattern((s:PatternState<State>)=>({
+ add:add(s),post:post(s),
+ run:agent<string>(s.tasks.length>1?{prompt:"Sort the tasks"}:undefined).pending
+}));"#;
+        let here = AuthorityCase::Within(SigningKey::from_seed(&[3; 32]).did().digest());
+        for ends in [false, true] {
+            let host = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
+            let (_lease, creator, _out) = connect(&host);
+            let (lease, peer, _output) = connect_as(&host, here, 2);
+            let dir = tempfile::tempdir()?;
+            let directory = open_watched(dir.path())?;
+            let shared = &directory.shared;
+            let space = RuleSpace::install(&directory, &creator, code, |_| {}).await?;
+            space.open_to_all(dir.path())?;
+            let mut turn = shared.turn(space.id).await.unwrap();
+            turn.slot.wake(shared, space.id)?;
+            let asked = Arc::new(Mutex::new(vec![]));
+            let services = [(8, "save"), (9, "harness")];
+            space.connect_sinks(&mut turn, &services, &asked)?;
+            space.submit(shared, &mut turn, 1, &creator, "add")?;
+            space.submit(shared, &mut turn, 2, &peer, "post")?;
+            let limits = PrincipalId(peer.verified.limits().unwrap().name);
+            assert_eq!(space.waiting(&turn)?, [limits], "ends: {ends}");
+            space.copies(shared, &mut turn, space.relation("text"), 0..1, true)?;
+            if ends {
+                drop(lease);
+            }
+            shared.deliver(turn);
+            rules_have_run(shared).await?;
+            assert_eq!(*asked.lock().unwrap(), [8, 8], "ends: {ends}");
+            let started = [creator.session.principal];
+            assert_eq!(space.agents(shared).await?, started, "ends: {ends}");
+            let mut turn = shared.turn(space.id).await.unwrap();
+            turn.slot.wake(shared, space.id)?;
+            assert!(space.waiting(&turn)?.is_empty(), "ends: {ends}");
         }
         Ok(())
     }
