@@ -16,13 +16,14 @@ use crate::{
 };
 
 /// Gives each sent argument the number that the provider uses for it, and
-/// supplies the optional arguments that were not sent with the label of the
+/// supplies the optional arguments that were not sent with the limits of the
 /// sent record.
 pub fn member_argument(
     provider: &crate::VerifiedPlan,
     sent: Arguments<'_>,
     received: Arguments<'_>,
     event: &Datum,
+    labels: &mut LabelDictionary,
 ) -> Result<Datum, Refusal> {
     let (TypeDef::Row { fields }, Value::Record(values)) =
         (&provider.types[received.row.0 as usize], &*event.value)
@@ -36,10 +37,19 @@ pub fn member_argument(
     }
     for (id, field) in fields {
         if field.optional && !record.contains_key(&id.0) {
-            record.insert(id.0, Datum::new(Value::Undefined, event.label.clone()));
+            let by = labels
+                .observed(&event.label)
+                .map_err(|_| Refusal::Refused)?;
+            record.insert(id.0, Datum::new(Value::Undefined, labels.computed(&by)));
         }
     }
-    Ok(Datum::new(Value::Record(record), event.label.clone()))
+    if &record == values {
+        return Ok(event.clone());
+    }
+    let inputs = labels
+        .observed(&event.label)
+        .map_err(|_| Refusal::Refused)?;
+    Ok(Datum::new(Value::Record(record), labels.computed(&inputs)))
 }
 
 /// A typed reference resolved by the host at the current snapshot.
@@ -95,9 +105,9 @@ impl Member {
             .map_err(|_| Refusal::Refused)?;
         let sent = Arguments::required(reader, *interface, *verb).ok_or(Refusal::Refused)?;
         let received = Arguments::received(provider, handler).ok_or(Refusal::Refused)?;
-        let mut argument = member_argument(provider, sent, received, event)?;
+        let mut argument = member_argument(provider, sent, received, event, labels)?;
         let selection = crate::cfc::join(labels, &send.label, &target.label)?;
-        argument.label = crate::cfc::join(labels, &selection, &event.label)?;
+        argument.label = crate::cfc::observe(labels, &argument.label, &selection)?;
         Ok((handler, argument))
     }
 }

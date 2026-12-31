@@ -5,7 +5,7 @@
 use std::{
     borrow::Cow,
     collections::{BTreeMap, BTreeSet, HashMap, VecDeque},
-    sync::Arc,
+    sync::{Arc, MutexGuard},
 };
 
 use rusqlite::{Params, Row as SqlRow, params, params_from_iter, types::Value as Sql};
@@ -136,6 +136,47 @@ pub struct Window<'a> {
     pub limit: u32,
 }
 
+/// Readers of one store can share physical results within a stable writer
+/// epoch. Keep only one count and one short page, independent of fan-out.
+#[derive(Default)]
+pub(super) struct CollectionReads {
+    epoch: u64,
+    length: Option<(RelationKey, [u8; 32], usize)>,
+    page: Option<CollectionPage>,
+}
+
+impl Snapshot<'_> {
+    fn collection_reads(&self) -> Option<MutexGuard<'_, CollectionReads>> {
+        let (shared, _, _) = self.combined?;
+        let mut reads = shared.collections.lock().expect("collection reads");
+        // A pinned reader can outlive a commit. Check after taking the lock
+        // so an old snapshot cannot replace a newer result.
+        let epoch = self.stable_epoch()?;
+        if reads.epoch != epoch {
+            *reads = CollectionReads {
+                epoch,
+                ..Default::default()
+            };
+        }
+        Some(reads)
+    }
+}
+
+#[derive(PartialEq)]
+struct PageKey {
+    relation: RelationKey,
+    owner: [u8; 32],
+    index: Index,
+    class: LabelClassId,
+    reverse: bool,
+    limit: u32,
+}
+
+struct CollectionPage {
+    key: PageKey,
+    ids: Vec<([u8; 32], u32)>,
+}
+
 /// Input for a second representation of a relation. Headers precede all
 /// decoded batches so references can resolve across batches. Each row
 /// belongs to one batch and batches may arrive out of order.
@@ -180,6 +221,16 @@ impl super::Reader {
     }
 }
 
+/// The entry numbers (SEARCH-46) of a relation's rows that a build has yet to
+/// read: those after `after`, up to `last`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TextNumbers {
+    pub after: i64,
+    pub last: i64,
+    /// Whether one batch can hold all numbers of the relation.
+    pub few: bool,
+}
+
 impl Snapshot<'_> {
     /// The generation and the number of the last batch in the log.
     pub fn log_head(&self) -> Result<(u64, u64)> {
@@ -191,11 +242,16 @@ impl Snapshot<'_> {
 
     /// Stops after one decoder range when deciding whether to share a scan.
     pub fn multiple_ranges(&self, relation: RelationKey) -> Result<bool> {
+        self.longer_than(relation, RANGE)
+    }
+
+    /// Whether a collection holds more than `rows` rows. It counts no further.
+    pub fn longer_than(&self, relation: RelationKey, rows: usize) -> Result<bool> {
         let table = self.catalog.schema(relation)?.table(relation);
         Ok(!self
             .db
             .query(
-                &format!("SELECT 1 FROM {table} LIMIT 1 OFFSET {RANGE}"),
+                &format!("SELECT 1 FROM {table} LIMIT 1 OFFSET {rows}"),
                 [],
                 |_| Ok(()),
             )?
@@ -229,6 +285,15 @@ impl Snapshot<'_> {
             .transpose()
     }
 
+    /// Whether a row from the history still has the form of its table. A table
+    /// can change the type of a field while it is empty.
+    pub(crate) fn accepts_row(&self, relation: RelationKey, row: &Row) -> Result<bool> {
+        let schema = self.catalog.schema(relation)?;
+        let mut fields = std::borrow::Cow::Borrowed(&row.fields);
+        let fits = schema.normalize_values(&mut fields, &row.field_labels);
+        Ok(fits.is_ok())
+    }
+
     /// Checks whether a new text site can start with no postings.
     pub fn relation_is_empty(&self, relation: RelationKey) -> Result<bool> {
         let table = self.catalog.schema(relation)?.table(relation);
@@ -238,24 +303,84 @@ impl Snapshot<'_> {
             .is_empty())
     }
 
-    /// Reads a bounded backfill batch in stable identifier order (SEARCH-46).
-    pub fn text_backfill(&self, relation: RelationKey, after: &[u8]) -> Result<Vec<Row>> {
+    /// The entry numbers (SEARCH-46) of a relation's rows.
+    pub fn text_numbering(&self, relation: RelationKey) -> Result<Option<TextNumbers>> {
+        let range = self.db.query(
+            "SELECT min(n), max(n), count(*) FROM search_rows WHERE relation = ?",
+            [relation.relation.0],
+            |raw| {
+                let range = raw.get::<_, Option<i64>>(0)?.zip(raw.get(1)?);
+                Ok((range, raw.get::<_, i64>(2)?))
+            },
+        )?;
+        let (range, count) = range.into_iter().next().unwrap_or_default();
+        Ok(range.map(|(first, last)| TextNumbers {
+            after: first - 1,
+            last,
+            few: count <= Self::NUMBERS,
+        }))
+    }
+
+    /// How many entry numbers a batch reads.
+    const NUMBERS: i64 = 1024;
+
+    /// Reads a bounded batch of the rows with these entry numbers, in the order of
+    /// the numbers, with the last number that it looked at. Returns `None` if no
+    /// number is left. An index appends entries in this order, which can
+    /// differ from identifier order.
+    pub fn text_backfill(
+        &self,
+        relation: RelationKey,
+        numbers: TextNumbers,
+    ) -> Result<Option<(i64, Vec<Row>)>> {
         let schema = self.catalog.schema(relation)?;
         let table = schema.table(relation);
+        // The numbers of all relations are one sequence. A long list reads those
+        // between its first and its last one and passes over the others. The few
+        // numbers of a short list can lie far apart, so it looks up its own.
+        // Vector indexes share this sequence and can use shorter keys. Count
+        // every number toward the bound, but only look up possible row IDs.
+        let sql = if numbers.few {
+            "SELECT n, CASE WHEN length(id) = 32 THEN id END FROM search_rows
+             WHERE relation = ?1 AND +n > ?2 AND +n <= ?3 ORDER BY +n LIMIT ?4"
+        } else {
+            "SELECT n, CASE WHEN relation = ?1 AND length(id) = 32 THEN id END
+             FROM search_rows WHERE n > ?2 AND n <= ?3 ORDER BY n LIMIT ?4"
+        };
+        let numbers = self.db.query(
+            sql,
+            params![
+                relation.relation.0,
+                numbers.after,
+                numbers.last,
+                Self::NUMBERS
+            ],
+            |raw| Ok((raw.get::<_, i64>(0)?, raw.get::<_, Option<[u8; 32]>>(1)?)),
+        )?;
+        let Some(&(mut through, ..)) = numbers.last() else {
+            return Ok(None);
+        };
         let sql = format!(
-            "SELECT {} FROM {table} WHERE id > ? ORDER BY id LIMIT 1024",
+            "SELECT {} FROM {table} WHERE id = ?",
             schema.value_columns().join(", ")
         );
         let mut rows = Vec::new();
         let mut bytes = 0;
-        self.db.scan(&sql, [after], |raw| {
-            let row = read_row(raw, schema)?.decode(self.db, self.catalog, &table, schema)?;
-            bytes += row.fields.values().map(Value::decoded_bytes).sum::<usize>();
-            rows.push(row);
+        for (number, id) in numbers {
+            let Some(id) = id else { continue };
+            self.db.scan(&sql, [id], |raw| {
+                let row = read_row(raw, schema)?.decode(self.db, self.catalog, &table, schema)?;
+                bytes += row.fields.values().map(Value::decoded_bytes).sum::<usize>();
+                rows.push(row);
+                Ok(true)
+            })?;
             // Finish the crossing row so even one oversized document advances the cursor.
-            Ok(bytes < 8 * 1024 * 1024)
-        })?;
-        Ok(rows)
+            if bytes >= 8 * 1024 * 1024 {
+                through = number;
+                break;
+            }
+        }
+        Ok(Some((through, rows)))
     }
 
     /// Seeks a live prefix of a fixed-width index without reading row payloads.
@@ -286,13 +411,36 @@ impl Snapshot<'_> {
         // Most scoped indexes omit expiry. An empty range on this same
         // snapshot lets SQLite answer from the index without fetching each
         // payload. Any expired row keeps the predicate ahead of LIMIT.
-        let query = if owner.is_some() {
+        let mut page = None;
+        let query = if let Some(owner) = owner {
             let table = schema.table(relation);
             let probe = format!(
                 "SELECT 1 FROM {table} INDEXED BY {table}_exp
                  WHERE expiry IS NOT NULL AND expiry < ? LIMIT 1"
             );
             if self.db.query(&probe, [now], |_| Ok(()))?.is_empty() {
+                // No row has expired, so the IDs are independent of the
+                // reader's time. Bound retention to one unfiltered page.
+                if window.prefix.is_empty()
+                    && window.limit <= 64
+                    && let Some(reads) = self.collection_reads()
+                {
+                    super::unwanted::check()?;
+                    let key = PageKey {
+                        relation,
+                        owner: *owner,
+                        index: window.index,
+                        class: window.class,
+                        reverse: window.reverse,
+                        limit: window.limit,
+                    };
+                    if let Some(saved) = &reads.page
+                        && saved.key == key
+                    {
+                        return Ok(saved.ids.clone());
+                    }
+                    page = Some((reads, key));
+                }
                 query
             } else {
                 query.live(now)
@@ -301,11 +449,18 @@ impl Snapshot<'_> {
             query.live(now)
         };
         let order = schema.order(access, window.reverse, window.prefix.len());
-        self.db.query(
+        let ids = self.db.query(
             &query.select("id, part", &order),
             query.params(window.limit as usize),
             |r| Ok((r.get(0)?, r.get(1)?)),
-        )
+        )?;
+        if let Some((mut reads, key)) = page {
+            reads.page = Some(CollectionPage {
+                key,
+                ids: ids.clone(),
+            });
+        }
+        Ok(ids)
     }
 
     /// Loads every row in an installed relation inside the snapshot.
@@ -404,11 +559,23 @@ impl Snapshot<'_> {
 
     /// An upper bound on the number of live rows for omitted scan work.
     pub fn collection_len(&self, relation: RelationKey, owner: &[u8; 32]) -> Result<usize> {
+        let mut reads = self.collection_reads();
+        if let Some((key, instance, count)) = reads.as_ref().and_then(|r| r.length)
+            && key == relation
+            && instance == *owner
+        {
+            super::unwanted::check()?;
+            return Ok(count);
+        }
         let table = self.catalog.schema(relation)?.table(relation);
         let sql = format!(
             "SELECT count(*) FROM {table} INDEXED BY {table}_admit_exist WHERE part=0 AND owner=?"
         );
-        Ok(self.db.query(&sql, params![owner], |r| r.get(0))?[0])
+        let count = self.db.query(&sql, params![owner], |r| r.get(0))?[0];
+        if let Some(reads) = &mut reads {
+            reads.length = Some((relation, *owner, count));
+        }
+        Ok(count)
     }
 
     /// Register visible targets before decoding any reference fields.
@@ -438,6 +605,10 @@ impl Snapshot<'_> {
             schema.value_columns().join(", ")
         );
 
+        let mut deliver = |rows| {
+            super::unwanted::check()?;
+            consume(rows)
+        };
         let mut ranges = Vec::<Vec<RawRow>>::new();
         self.db.scan(&select, params_from_iter(owner), |raw| {
             if ranges.last().is_none_or(|rows| rows.len() == RANGE) {
@@ -466,6 +637,7 @@ impl Snapshot<'_> {
         let mut last = HashMap::new();
         let mut addresses = Vec::with_capacity(ranges.len());
         for (i, part) in ranges.iter().enumerate() {
+            super::unwanted::check()?;
             let mut keys = Vec::new();
             for row in part {
                 row.visit_blobs(catalog, table, schema, |hash| keys.push(hash))?;
@@ -492,7 +664,7 @@ impl Snapshot<'_> {
                 .enumerate()
             {
                 if tasks.len() == width {
-                    consume(
+                    deliver(
                         tasks
                             .pop_front()
                             .unwrap()
@@ -500,6 +672,8 @@ impl Snapshot<'_> {
                             .map_err(|_| Error::Format("Row decoder failed"))??,
                     )?;
                 }
+                // Rows without external values are decoded without a statement.
+                super::unwanted::check()?;
                 let values = BlobCache::fetch(self.db, keys, &mut fetched)?;
                 for (hash, _) in &values {
                     if last[hash] == i {
@@ -511,10 +685,12 @@ impl Snapshot<'_> {
                     let decoded = part
                         .into_iter()
                         .map(|row| {
+                            super::unwanted::check()?;
                             *attempted += 1;
                             row.decode_with_blobs(None, catalog, table, schema, &mut blobs)
                         })
                         .collect::<Result<Vec<_>>>()?;
+                    super::unwanted::check()?;
                     if let Some(visit) = parallel {
                         visit(ScanBatch::Rows(&decoded));
                     }
@@ -525,21 +701,25 @@ impl Snapshot<'_> {
                     if let Some(visit) = inline {
                         visit(ScanBatch::Rows(&decoded));
                     }
-                    consume(decoded)?;
+                    deliver(decoded)?;
                     continue;
                 }
                 if i + 1 == count {
                     let last = decode();
                     for task in tasks {
-                        consume(
+                        deliver(
                             task.join()
                                 .map_err(|_| Error::Format("Row decoder failed"))??,
                         )?;
                     }
-                    consume(last?)?;
+                    deliver(last?)?;
                     break;
                 }
-                tasks.push_back(std::thread::Builder::new().spawn_scoped(scope, decode)?);
+                let asked = super::unwanted::asked();
+                tasks.push_back(
+                    std::thread::Builder::new()
+                        .spawn_scoped(scope, move || asked.during(decode))?,
+                );
             }
             Ok(())
         });
@@ -1017,7 +1197,67 @@ impl WindowRead<'_> {
     }
 }
 
-impl Writer<'_> {
+enum Write<'a> {
+    Insert(&'a mut String),
+    Upsert,
+    Replace(&'a RawRow),
+}
+
+/// The stored representation of a row verified in this write transaction.
+pub(crate) struct CheckedRow<'w, 'db> {
+    writer: &'w Writer<'db>,
+    relation: RelationKey,
+    prior: RawRow,
+}
+
+impl CheckedRow<'_, '_> {
+    /// Applies the change after history has retained the prior values.
+    pub(crate) fn apply(self, after: Option<&Row>) -> Result<()> {
+        let id = self.prior.row.id;
+        match after {
+            Some(row) if row.id == id => {
+                self.writer
+                    .write_row(self.relation, row, Write::Replace(&self.prior))
+            }
+            Some(_) => Err(Error::Format("Mismatched replacement row")),
+            None => self
+                .writer
+                .delete_row(self.relation, &id, Some(self.prior))
+                .map(|_| ()),
+        }
+    }
+}
+
+impl<'db> Writer<'db> {
+    /// Checks the sequencer's prior value and retains its packed bytes and
+    /// column keys for blob accounting and index maintenance.
+    pub(crate) fn check_row(
+        &self,
+        relation: RelationKey,
+        id: &[u8; 32],
+        expected: &Row,
+    ) -> Result<CheckedRow<'_, 'db>> {
+        let schema = self.catalog.schema(relation)?;
+        let table = schema.table(relation);
+        let changed = || Error::Format("Durable row changed outside the sequencer");
+        let mut prior = previous_row(self.db, &table, id, schema)?.ok_or_else(changed)?;
+        prior.unpack(
+            Some(self.db),
+            self.catalog,
+            &table,
+            schema,
+            &mut BlobCache::default(),
+        )?;
+        if &prior.row != expected {
+            return Err(changed());
+        }
+        Ok(CheckedRow {
+            writer: self,
+            relation,
+            prior,
+        })
+    }
+
     /// Returns one row by primary identifier inside the active write transaction.
     pub fn get(&self, relation: RelationKey, id: &[u8; 32]) -> Result<Option<Row>> {
         let schema = self.catalog.schema(relation)?;
@@ -1036,7 +1276,7 @@ impl Writer<'_> {
                 Box::new(row.clone()),
             )
         });
-        self.write_row(relation, row, None)
+        self.write_row(relation, row, Write::Upsert)
     }
 
     /// Inserts a row absent in the sequencer snapshot. The primary key
@@ -1047,15 +1287,10 @@ impl Writer<'_> {
         row: &Row,
         sql: &mut String,
     ) -> Result<()> {
-        self.write_row(relation, row, Some(sql))
+        self.write_row(relation, row, Write::Insert(sql))
     }
 
-    fn write_row(
-        &self,
-        relation: RelationKey,
-        row: &Row,
-        insert: Option<&mut String>,
-    ) -> Result<()> {
+    fn write_row(&self, relation: RelationKey, row: &Row, write: Write<'_>) -> Result<()> {
         self.row_operation(|| {
             self.note_change(relation);
             let schema = self.catalog.schema(relation)?;
@@ -1063,22 +1298,26 @@ impl Writer<'_> {
             let aggregates = self.catalog.aggregates.contains_key(&relation);
             let files = schema.can_hold_files();
             if aggregates || files {
-                let prior = if insert.is_none() {
-                    self.get(relation, &row.id)?
-                } else {
-                    None
+                let fetched;
+                let prior = match &write {
+                    Write::Insert(_) => None,
+                    Write::Replace(prior) => Some(&prior.row),
+                    Write::Upsert => {
+                        fetched = self.get(relation, &row.id)?;
+                        fetched.as_ref()
+                    }
                 };
                 if files {
-                    super::files::change(self.db, prior.as_ref(), Some(row))?;
+                    super::files::change(self.db, prior, Some(row))?;
                 }
                 if aggregates {
-                    self.update_aggregates(relation, prior.as_ref(), Some(row))?;
+                    self.update_aggregates(relation, prior, Some(row))?;
                 }
             }
-            if insert.is_none() {
+            if !matches!(write, Write::Insert(_)) {
                 super::sender::refresh(self.db, relation, schema, row)?;
             }
-            write_values(self.db, self.catalog, &table, &table, schema, row, insert)?;
+            write_values(self.db, self.catalog, &table, &table, schema, row, write)?;
             clear_row_deadlines(self.db, relation, &row.id)
         })
     }
@@ -1094,18 +1333,38 @@ impl Writer<'_> {
 
     /// Deletes a row and releases its large value references and deadline bindings.
     pub fn delete(&self, relation: RelationKey, id: &[u8; 32]) -> Result<bool> {
+        self.delete_row(relation, id, None)
+    }
+
+    fn delete_row(
+        &self,
+        relation: RelationKey,
+        id: &[u8; 32],
+        checked: Option<RawRow>,
+    ) -> Result<bool> {
         self.row_operation(|| {
             let schema = self.catalog.schema(relation)?;
             let table = schema.table(relation);
-            let Some(prior) = previous_row(self.db, &table, id, schema)? else {
-                return Ok(false);
+            let decoded = checked.is_some();
+            let prior = match checked {
+                Some(prior) => prior,
+                None => {
+                    let Some(prior) = previous_row(self.db, &table, id, schema)? else {
+                        return Ok(false);
+                    };
+                    prior
+                }
             };
             self.note_change(relation);
             let hashes = prior.blob_hashes(self.catalog, &table, schema)?;
             let aggregates = self.catalog.aggregates.contains_key(&relation);
             let files = schema.can_hold_files();
             if aggregates || files {
-                let before = prior.decode(self.db, self.catalog, &table, schema)?;
+                let before = if decoded {
+                    prior.row
+                } else {
+                    prior.decode(self.db, self.catalog, &table, schema)?
+                };
                 if files {
                     super::files::change(self.db, Some(&before), None)?;
                 }
@@ -1173,14 +1432,26 @@ impl RawRow {
     }
 
     fn decode_with_blobs(
-        self,
+        mut self,
         db: Option<&Database>,
         catalog: &Catalog,
         table: &str,
         schema: &Schema,
         blobs: &mut BlobCache,
     ) -> Result<Row> {
-        let mut row = self.row;
+        self.unpack(db, catalog, table, schema, blobs)?;
+        Ok(self.row)
+    }
+
+    fn unpack(
+        &mut self,
+        db: Option<&Database>,
+        catalog: &Catalog,
+        table: &str,
+        schema: &Schema,
+        blobs: &mut BlobCache,
+    ) -> Result<()> {
+        let row = &mut self.row;
         if let Some(db) = db {
             db.record_decode();
         }
@@ -1206,7 +1477,7 @@ impl RawRow {
             };
             row.fields.insert(field, kind.load(stored)?);
         }
-        Ok(row)
+        Ok(())
     }
 
     pub(super) fn blob_hashes(
@@ -1324,7 +1595,7 @@ pub(super) fn upsert(
     schema: &Schema,
     row: &Row,
 ) -> Result<()> {
-    write_values(db, catalog, relation, table, schema, row, None)
+    write_values(db, catalog, relation, table, schema, row, Write::Upsert)
 }
 
 fn write_values(
@@ -1334,7 +1605,7 @@ fn write_values(
     table: &str,
     schema: &Schema,
     row: &Row,
-    insert: Option<&mut String>,
+    write: Write<'_>,
 ) -> Result<()> {
     schema.accepts_columns(row).map_err(Error::Format)?;
     let mut fields = Cow::Borrowed(&row.fields);
@@ -1354,7 +1625,7 @@ fn write_values(
         Some(hash)
     };
     let payload = layout.encode(&packed, &mut externalize)?;
-    let change_blobs = insert.is_none()
+    let change_blobs = matches!(write, Write::Upsert)
         && (schema
             .fields
             .values()
@@ -1363,10 +1634,14 @@ fn write_values(
                 .layouts
                 .values()
                 .any(|(owner, layout)| owner == relation && !layout.fields().is_empty()));
-    let prior = if change_blobs {
-        previous_row(db, table, &row.id, schema)?
-    } else {
-        None
+    let fetched;
+    let prior = match &write {
+        Write::Replace(prior) => Some(*prior),
+        Write::Upsert if change_blobs => {
+            fetched = previous_row(db, table, &row.id, schema)?;
+            fetched.as_ref()
+        }
+        _ => None,
     };
     // SQLite rewrites both directions of every index whose columns
     // appear in SET. Skip unchanged keys when updating a packed field.
@@ -1473,7 +1748,7 @@ fn write_values(
         }
     }
 
-    if let Some(sql) = insert {
+    if let Write::Insert(sql) = write {
         if sql.is_empty() {
             let columns = schema.value_columns();
             *sql = format!(
@@ -1672,13 +1947,112 @@ fn verified_blob<T: for<'a> From<&'a [u8]>>(db: &Database, hash: &[u8; 32]) -> R
     Ok(value)
 }
 
+/// What `refs` is for a value that nothing refers to (STORE-76). SQLite writes a
+/// whole value again if its count takes another number of bytes, as 1 and 2 do.
+/// From this number on a count keeps its width, so a change writes one page. An
+/// older server counts from zero, and keeps a value that it finds with this number.
+const UNHELD: i64 = 1 << 60;
+
+/// Establish the count format before a writer can interpret any count as
+/// biased. An older server can still add a plain count after this point.
+/// Even one byte per reference would exceed SQLite's database size at 2^60.
+pub(super) fn prepare_blob_counts(db: &Database) -> Result<()> {
+    let marker = db.query(
+        "SELECT v = X'01' FROM meta WHERE k='wide_blob_counts'",
+        [],
+        |row| row.get::<_, bool>(0),
+    )?;
+    match marker.as_slice() {
+        [true] => return Ok(()),
+        [] => (),
+        _ => return Err(Error::Format("Unknown blob count format")),
+    }
+    if !db
+        .query(
+            "SELECT 1 FROM blobs WHERE refs >= ? LIMIT 1",
+            [UNHELD],
+            |_| Ok(()),
+        )?
+        .is_empty()
+    {
+        return Err(Error::Format("Ambiguous blob reference count"));
+    }
+    db.execute(
+        "INSERT INTO meta (k, v) VALUES ('wide_blob_counts', X'01')",
+        [],
+    )?;
+    Ok(())
+}
+
+impl super::Store {
+    /// Widen old counts before a large copy. This changes no ownership, so
+    /// each group can commit independently even if the event later fails.
+    pub(crate) fn widen_counts<'a>(
+        &mut self,
+        fields: impl Iterator<Item = &'a Value>,
+        verify: impl Fn(&Database) -> Result<()>,
+    ) -> Result<()> {
+        let old = self.read(|snapshot| {
+            let mut old = BTreeMap::new();
+            for value in fields {
+                let compound;
+                let bytes = match value {
+                    Value::Bytes(bytes) | Value::Text(bytes) | Value::Opaque(bytes) => bytes,
+                    Value::Record(_)
+                    | Value::Array(_)
+                    | Value::Union(..)
+                    | Value::Vector(_)
+                    | Value::Blob(_) => {
+                        compound = key::Kind::Compound.store(value)?;
+                        &compound
+                    }
+                    _ => continue,
+                };
+                if let Some(hash) = external_hash(bytes)
+                    && !snapshot
+                        .db
+                        .query(
+                            "SELECT 1 FROM blobs WHERE hash=? AND refs < ?",
+                            params![hash, UNHELD],
+                            |_| Ok(()),
+                        )?
+                        .is_empty()
+                {
+                    old.insert(hash, bytes.len());
+                }
+            }
+            Ok(old)
+        })?;
+        let mut pending = old.into_iter().peekable();
+        while pending.peek().is_some() {
+            self.write_batch(|writer| {
+                verify(writer.db())?;
+                let mut total = 0;
+                while let Some(&(hash, size)) = pending.peek() {
+                    if total > 0 && total + size > 8 << 20 {
+                        break;
+                    }
+                    writer.db().execute(
+                        "UPDATE blobs SET refs = refs + ?2 WHERE hash = ?1 AND refs < ?2",
+                        params![hash, UNHELD],
+                    )?;
+                    total += size;
+                    pending.next();
+                }
+                Ok(())
+            })?;
+        }
+        Ok(())
+    }
+}
+
 /// Adds a durable reference to a blob, checking its identity and reference count.
 pub(crate) fn retain_blob(db: &Database, hash: &[u8; 32], bytes: &[u8]) -> Result<()> {
     if db.execute(
-        "INSERT INTO blobs (hash, refs, bytes) VALUES (?, 1, ?)
-         ON CONFLICT(hash) DO UPDATE SET refs = refs + 1
-         WHERE bytes = excluded.bytes AND refs < 9223372036854775807",
-        params![hash, bytes],
+        "INSERT INTO blobs (hash, refs, bytes) VALUES (?1, ?3 + 1, ?2)
+         ON CONFLICT(hash) DO UPDATE SET refs = refs + 1 + iif(refs < ?3, ?3, 0)
+         WHERE bytes = excluded.bytes AND refs < 2 * ?3 - 1 AND refs != ?3 - 1",
+        params![hash, bytes, UNHELD],
     )? != 1
     {
         return Err(Error::Format(
@@ -1688,6 +2062,33 @@ pub(crate) fn retain_blob(db: &Database, hash: &[u8; 32], bytes: &[u8]) -> Resul
     Ok(())
 }
 
+/// Adds a durable reference to a blob that the store has.
+pub(crate) fn retain_existing(db: &Database, hash: &[u8; 32]) -> Result<()> {
+    if db.execute(
+        "UPDATE blobs SET refs = refs + 1 + iif(refs < ?2, ?2, 0)
+         WHERE hash = ?1 AND refs < 2 * ?2 - 1 AND refs != ?2 - 1",
+        params![hash, UNHELD],
+    )? != 1
+    {
+        return Err(Error::Format("Missing blob or reference count overflow"));
+    }
+    Ok(())
+}
+
+/// Removes a value that an older server left without a reference. Returns
+/// whether there was one.
+pub(super) fn remove_unheld(db: &Database) -> Result<bool> {
+    // The index `blobs_unheld` has the same condition, with the number in it.
+    let removed = db.execute(
+        &format!(
+            "DELETE FROM blobs WHERE hash =
+             (SELECT hash FROM blobs WHERE refs = {UNHELD} LIMIT 1)"
+        ),
+        [],
+    )?;
+    Ok(removed != 0)
+}
+
 /// Releases one durable blob reference and removes the blob when it is unheld.
 pub(crate) fn release_blob(db: &Database, hash: &[u8; 32]) -> Result<()> {
     release_references(db, hash, 1)
@@ -1695,12 +2096,14 @@ pub(crate) fn release_blob(db: &Database, hash: &[u8; 32]) -> Result<()> {
 
 pub(super) fn release_references(db: &Database, hash: &[u8; 32], refs: u64) -> Result<()> {
     if db.execute(
-        "DELETE FROM blobs WHERE hash = ? AND refs = ?",
-        params![hash, refs],
+        "DELETE FROM blobs WHERE hash = ?1 AND ?2 < ?3 AND refs IN (?2, ?3 + ?2)",
+        params![hash, refs, UNHELD],
     )? == 0
         && db.execute(
-            "UPDATE blobs SET refs = refs - ?1 WHERE hash = ?2 AND refs > ?1",
-            params![refs, hash],
+            "UPDATE blobs SET refs = refs - ?2 + iif(refs < ?3, ?3, 0)
+             WHERE hash = ?1 AND ?2 < ?3 AND
+             (refs BETWEEN ?2 + 1 AND ?3 - 1 OR refs BETWEEN ?3 + ?2 + 1 AND 2 * ?3 - 1)",
+            params![hash, refs, UNHELD],
         )? == 0
     {
         return Err(Error::Format("A row references an unknown large value"));
@@ -2118,7 +2521,18 @@ mod tests {
             OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_CREATE,
         )?;
         db.batch(&schema.create_table(&table))?;
+        db.batch("CREATE TABLE search_rows (n INTEGER PRIMARY KEY, relation INTEGER, id BLOB)")?;
         for id in 1..=12u8 {
+            // Another relation interleaves its numbers. Vector indexes
+            // contribute short keys under both relation numbers.
+            let number = 100 - 2 * i64::from(id);
+            let key = [id; 32];
+            let other = if id <= 5 { &key[..8] } else { &key[..] };
+            let relation = if id == 5 { 1 } else { 2 };
+            db.execute(
+                "INSERT INTO search_rows VALUES (?,1,?), (?,?,?)",
+                params![number, key, number + 1, relation, other],
+            )?;
             db.execute(
                 &format!(
                     "INSERT INTO {table} VALUES (?,0,zeroblob(32),NULL,0,0,0,0,0,NULL,0,NULL,?)"
@@ -2138,12 +2552,29 @@ mod tests {
             combined: None,
         };
         db.take_work();
-        let page = snapshot.text_backfill(relation, &[])?;
-        assert_eq!(page.len(), 8);
-        assert_eq!(db.take_work().rows_read, 8);
-        let rest = snapshot.text_backfill(relation, &page.last().unwrap().id)?;
-        assert_eq!(rest.len(), 4);
-        assert_eq!(rest[0].id, [9; 32]);
+        let range = snapshot.text_numbering(relation)?.expect("numbers");
+        assert_eq!((range.after, range.last, range.few), (75, 98, true));
+        // A long list looks at the numbers from 76 to 98, a short one at its own.
+        // Neither reads a row that follows the bound.
+        for (few, looked) in [(false, 23), (true, 13)] {
+            let batch = |after| {
+                let numbers = TextNumbers {
+                    after,
+                    few,
+                    ..range
+                };
+                snapshot.text_backfill(relation, numbers)
+            };
+            db.take_work();
+            let (through, page) = batch(range.after)?.expect("a batch");
+            assert_eq!((through, page.len()), (90, 8));
+            assert_eq!(page[0].id, [12; 32]);
+            assert_eq!(db.take_work().rows_read, looked + 8);
+            let (through, rest) = batch(through)?.expect("a batch");
+            assert_eq!((through, rest.len()), (98, 4));
+            assert_eq!(rest[0].id, [4; 32]);
+            assert!(batch(through)?.is_none());
+        }
         Ok(())
     }
 

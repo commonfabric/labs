@@ -133,6 +133,11 @@ export class FrameReader {
     return session === undefined ? {} : { session };
   }
 
+  /** Whether the cursor is at the end of the frame. */
+  get done(): boolean {
+    return this.#offset === this.#bytes.length;
+  }
+
   /** Returns the rest of the frame. */
   rest(): Bytes {
     return this.bytes(this.#bytes.length - this.#offset);
@@ -140,7 +145,7 @@ export class FrameReader {
 
   /** Requires that the frame end at the current cursor. */
   end(): void {
-    if (this.#offset !== this.#bytes.length) {
+    if (!this.done) {
       throw new TypeError("Trailing frame bytes");
     }
   }
@@ -309,6 +314,28 @@ export function readEnvelope(bytes: Bytes) {
   return { kind, body };
 }
 
+/**
+ * Returns a copy of `frame` with other contents in one of its byte fields.
+ *
+ * @param field The field's contents, as the view of `frame` that a
+ *   `FrameReader` returned.
+ */
+export function replaceField(frame: Bytes, field: Bytes, value: Bytes): Bytes {
+  const start = field.byteOffset - frame.byteOffset;
+  const writer = new FrameWriter("payload");
+  writer.bytes(frame.subarray(0, start - 4));
+  writer.blob(value);
+  writer.bytes(frame.subarray(start + field.length));
+  const bytes = writer.finish();
+  const bodyStart = header.length + 5;
+  new DataView(bytes.buffer).setUint32(
+    header.length + 1,
+    bytes.length - bodyStart,
+    true,
+  );
+  return bytes;
+}
+
 /** Local delivery metadata. Only the transport can mark a received baseline. */
 export const baselineMode = new WeakMap<Uint8Array, "live" | "discard">();
 
@@ -317,10 +344,20 @@ export function deliveryFragment(
   bytes: Bytes,
   mode: number,
   ordinal: bigint,
+  recovered?: readonly boolean[],
 ): Bytes {
   const { kind, body } = readEnvelope(bytes);
   if (kind < 4 || kind > 7 || body.length < 8) {
     throw new TypeError("Expected a view delivery");
+  }
+  if (recovered) {
+    const writer = new FrameWriter();
+    writer.u8(kind | mode);
+    writer.u32(body.length + 4 + recovered.length);
+    writer.u64(ordinal);
+    writer.list(recovered, (answer) => writer.u8(Number(answer)));
+    writer.bytes(body.subarray(8));
+    return writer.finish();
   }
   const fragment = new Uint8Array(bytes);
   const discard = kind === 4 && baselineMode.get(bytes) === "discard";
@@ -336,6 +373,9 @@ export function deliveryFragment(
 /** Explains a limit of the browser core, given as its name and value. */
 function pageLimit(detail: string): string | undefined {
   const [, name, value] = /^([a-z-]+) (\d{1,20})$/.exec(detail) ?? [];
+  if (name === "plan-bytes") {
+    return `The compiled patterns on this page exceed the limit of ${value} bytes.`;
+  }
   if (name === "plans") {
     return `This page loaded more than ${value} compiled patterns, the most ` +
       "that one page can hold.";

@@ -229,6 +229,7 @@ export function firstTransport(
   let pending: Bytes[] | undefined = [];
   let listener: RowTransportListener;
   return {
+    requiresStoredOwner: live.requiresStoredOwner,
     get welcome() {
       return live.welcome;
     },
@@ -248,6 +249,7 @@ export function firstTransport(
           pending.push(bytes);
         },
         fail: (error) => listener.fail(error),
+        busy: (request, retryAfterMs) => listener.busy?.(request, retryAfterMs),
       });
     },
     send(bytes) {
@@ -270,8 +272,8 @@ export { browserSupport, type BuildManifest, loadBuild } from "./manifest.ts";
 export {
   DeploymentUnavailable,
   newestBuild,
-  reloadForUpdate,
   type SignedDescription,
+  storeThenReload,
 } from "./reload.ts";
 export {
   PendingEventsStore,

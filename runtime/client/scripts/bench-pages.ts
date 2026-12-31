@@ -365,6 +365,8 @@ const acceptedSchema = z.record(
       costSchema.extend({
         /** Whether the page shows the effect before the server answers. */
         local: z.boolean(),
+        /** Rows read on the first press, before later presses can reuse them. */
+        firstRows: z.number().optional(),
       }),
     ),
   }),
@@ -386,6 +388,7 @@ export function workOf(pages: Record<string, Samples>): Accepted {
       presses: Object.fromEntries(
         Object.entries(presses).map(([key, samples]) => [key, {
           local: samples.every((s) => s.local),
+          firstRows: samples[0].work.rows,
           ...cost(samples),
         }]),
       ),
@@ -430,6 +433,15 @@ export function regressions(accepted: Accepted, measured: Accepted): string[] {
         continue;
       }
       compare(label, old, press);
+      if (old.firstRows !== undefined) {
+        if (press.firstRows === undefined) {
+          found.push(label + ": missing row count for the first press");
+        } else if (press.firstRows > old.firstRows * (1 + limitPercent / 100)) {
+          found.push(
+            `${label}: first press grew from ${old.firstRows} to ${press.firstRows} rows`,
+          );
+        }
+      }
       if (old.local && !press.local) {
         found.push(label + ": the page now waits for the server");
       }
@@ -538,7 +550,7 @@ export function fillIn(value: z.core.util.JSONType, n: number, row?: string) {
 }
 
 /** Runs `cf` and returns its output. */
-type Cf = (...args: string[]) => Promise<string>;
+export type Cf = (...args: string[]) => Promise<string>;
 
 /**
  * Calls a verb of an instance as often as the list says. `sources` holds the
@@ -610,11 +622,11 @@ interface Installed {
 }
 
 /** Makes an instance of a pattern in a new space and returns its address. */
-async function instantiate(
+export async function instantiate(
   cf: Cf,
   me: string,
   root: string,
-  listed: z.infer<typeof instanceSchema>,
+  listed: z.input<typeof instanceSchema>,
 ): Promise<string> {
   const { address: space } = parsed(
     z.object({ address: z.string() }),
@@ -627,7 +639,7 @@ async function instantiate(
       ...["save", space, join(root, listed.entry), "--root", base, "--first"],
     ),
   );
-  const bindings = JSON.stringify(listed.bindings).replaceAll(
+  const bindings = JSON.stringify(listed.bindings ?? {}).replaceAll(
     '"$me"',
     () => JSON.stringify(me),
   );
@@ -783,8 +795,19 @@ async function main() {
       const urlOf = (local: string, name: string) =>
         `http://${local}/` +
         encodeURIComponent("cf://" + local + installed[name].path);
+      const devtools = await page.context().newCDPSession(page);
       const signIn = async (local: string) => {
-        await page.goto("http://" + local);
+        const origin = "http://" + local;
+        // A server can get the port of an earlier one, for which Chrome still
+        // holds a sign-in and files. The page of that server is closed first,
+        // because it could store them again.
+        await page.goto("about:blank");
+        await devtools.send("Storage.clearDataForOrigin", {
+          origin,
+          storageTypes: "all",
+        });
+        await devtools.send("Network.clearBrowserCache");
+        await page.goto(origin);
         const file = page.getByLabel("Identity key file");
         await file.setInputFiles(person.file);
         await file.waitFor({ state: "detached" });
@@ -836,7 +859,9 @@ async function main() {
               await rounds(`, ${listed.visitors} visitors`, visitors);
             }
             results[listed.name] = samples;
-            console.error("Timed " + listed.name);
+            // A median hides an opening that differs from the others.
+            const bytes = samples.loads.map((load) => load.bytes).join(", ");
+            console.error(`Timed ${listed.name}, bytes per opening: ${bytes}`);
           });
         await attempt(listed.name, async () => {
           try {

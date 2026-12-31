@@ -207,10 +207,13 @@ bytes from outside keep the label they arrived with.
     scripts, styles and comments. It does not guess which part of a page is the
     main content. Tools differ in that, so it stays a choice of the author. Only
     a handler can call it.
-16. [ ] **Parse a mail message.** One built-in function splits a MIME message
-    into decoded headers, addresses, date, text, HTML and attachments, and
-    handles character sets and nested parts. A malformed message gives the parts
-    that could be read and a list of problems. _Needs_ step 12.
+16. [x] **Parse a mail message.** `parseMail` splits a MIME message into decoded
+    headers, addresses, date, text, HTML and attachments, and handles character
+    sets and nested parts
+    ([LANG-148](../specs/compiled-row-runtime/02-pattern-language.md)). A
+    malformed message gives the parts that could be read and a list of problems.
+    Only a handler that runs on the server and leaves the tab’s `PerSession`
+    state unchanged can call it.
 
 Steps 15 and 16 are built in for now and are meant to move into WebAssembly
 modules once patterns can use them. Keep each a function of its arguments, with
@@ -286,21 +289,18 @@ result on every target
 
 ## Events of a shared list
 
-20. [ ] **Events of a shared list are independent.** Send the `once` event of
+20. [x] **Events of a shared list are independent.** Send the `once` event of
     each row of a shared list whatever the results of the other rows are. This
-    holds for a callback that reads its own row and single values
-    ([VIEW-110](../specs/compiled-row-runtime/07-queries-views-and-rules.md)).
-    Open: a callback that also reads another list, as in
+    holds for a callback that reads its own row and single values, and for one
+    that also reads a list in a way that is the same for every row
+    ([VIEW-110](../specs/compiled-row-runtime/07-queries-views-and-rules.md)), as in
     `s.reviews.map((r) => once(classify, { text: r.text, topics: s.topics.map((t) => t.name).join() }))`.
-    It is evaluated with all rows together, because reading the second list
-    again for each row costs the product of both lists. The part that does not
-    depend on the row can be computed once, before the rows, with a label of its
-    own. Its cost then counts once and not for each row, so a row's share of the
-    fuel (VIEW-110) pays only for the work of that row. An event then has the
-    label of its row and of that part. A failure of that part stops all events,
-    because all of them depend on it. VIEW-110 lists the other rules that take all
-    rows together: after a sort, a `slice` or a `flatMap`, and where a callback
-    reads the index, the array or another instance. They stay as they are.
+    What does not depend on the row is computed once, before the rows. An event
+    has the label of its row and of that part, and a failure of that part stops
+    all events, because all of them depend on it. VIEW-110 lists the rules that
+    take all rows together: after a sort, a `slice` or a `flatMap`, and where a
+    callback reads the index, the array, another instance, or a list in a way
+    that depends on the row.
     _Done when_ each row's event is sent on a first run, after a change of a
     single value, and on a retry, also for a callback that reads another list.
     _Needs_ steps 1 and 2.
@@ -321,13 +321,14 @@ result on every target
 
 ## Asking a model again
 
-22. [ ] **A key for model calls.** A model call replays its stored answer while
+22. [x] **A key for model calls.** A model call replays its stored answer while
     the request and its label class are the same (EFFECT-24, EFFECT-25). An
-    author can limit how long an answer stays fresh (EFFECT-27), but cannot ask
-    again on demand, as a "Try again" button does. Accept an optional `key` in
-    `generateText` and `generateObject`, as in `generateText({ prompt:
-    review.text, key: review.attempt })`, with the types of key that `once`
-    takes (LANG-136). A change of the prompt or of the key asks again. This
+    author can limit how long an answer stays fresh (EFFECT-27). To ask again on
+    demand, as a "Try again" button does, `generateText` and `generateObject`
+    accept an optional `key` (EFFECT-86), as in `generateText({ prompt:
+    review.text, key: { of: review, attempt: review.attempt } })`, with the
+    types of key that `once` takes (LANG-136). A change of the prompt or of the
+    key asks again. This
     differs from `once` and `agent`, where a change under the same key sends
     nothing. The key is not sent to the model, and its label joins the request's
     label.
@@ -382,9 +383,11 @@ and step 25 follows 13. Step 10 waits for a ruling. Pull requests #10798 to
 composition](https://github.com/commonfabric/labs/pull/10794) and change the
 compiler's lowering. Check them before editing the same files.
 
-Continuous integration enforces a size limit for the browser module, 655,360
-gzip bytes (`runtime/core/wasm-size-ceiling.txt`). The owner set it for all of
-these steps together, and CORE-17 does not allow a raise for a single change.
+Continuous integration enforces a size limit for the browser module, 1,048,576
+gzip bytes (`runtime/core/wasm-size-ceiling.txt`). The owner authorized this
+temporary headroom for the planned runtime and performance work before a later
+shrink, and CORE-17 does not allow a single change to raise the ceiling on its
+own.
 Steps 3, 11, 18 and 19 add code that the browser needs, and steps 12 and 14 may.
 Every step keeps code that only the server runs out of the browser build,
 measures what it adds, and states the size before and after in its pull
@@ -424,8 +427,12 @@ These wait for the [compiled-row cutover](compiled-row-cutover.md) to finish.
   yet.
 - **A lasting record of omitted rows.** The server prints how many rows a list
   left out, except on a page that it loads without those rows, such as a page
-  that waits for a generated answer. LABEL-84 wants a record that is written with
-  the read.
+  that waits for a generated answer. An input hold can also end because
+  the viewer loses access to a field that the view never uses. Record the
+  skips for the whole collection even if the visible window stays the same
+  (REPLICA-10). LABEL-84 requires a durable record written with the read and
+  readable only by the audience the policy names. The count must stay out of
+  ordinary process logs (LABEL-41).
 - **Held events after a failed retry.** The server tries an event that the rate
   limit held again after the interval (VIEW-69). If the whole trigger query
   fails in that retry, an event that runs as a person stays held and is never

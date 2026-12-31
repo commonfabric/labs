@@ -1,15 +1,15 @@
-//! Retain the observation that governed disclosure, before the runtime
-//! converts a handler return or fault to an unlabeled wire value.
+//! Keep the dependencies of a disposition separate from those of its result.
 
 use super::*;
-use crate::runtime::{Run, RunFault};
-use commonfabric_core_kernel::{Label, join_labels};
-use commonfabric_core_store::schema::outcome::{Detail, Disposition, Reason, Shown};
+use crate::runtime::Run;
+use commonfabric_core_kernel::TimedLabel;
+use commonfabric_core_store::schema::outcome::{Disposition, ObservationLabel, Shown};
 
-fn result_label(value: &Datum, labels: &LabelDictionary) -> Option<Label> {
-    let mut label = super::views::portable(labels, &value.label).ok()?;
+fn value_label(value: &Datum, labels: &mut LabelDictionary) -> Option<TimedLabel> {
+    let mut label = value.label.clone();
     for child in value.children() {
-        label = join_labels(&label, &result_label(child, labels)?);
+        let part = value_label(child, labels)?;
+        label = labels.join_ids(&label, &part).ok()?;
     }
     Some(label)
 }
@@ -23,74 +23,71 @@ impl Evaluator<'_> {
         labels: &mut LabelDictionary,
         budget: u64,
         viewer: &Clearance,
-    ) -> (Result<(Run, Disposition), Disposition>, Option<Label>) {
-        let initial = self.allocations.map(|a| {
-            let counters = a.0.take();
-            a.0.set(counters.clone());
-            counters
-        });
-        let mut outcome = self.invoke(handler, args.clone(), ingress, labels, budget, viewer);
-        let label = match &mut outcome {
-            Ok((
-                run,
-                Disposition::Committed {
-                    result: shown @ Shown::Value(_),
-                    ..
-                },
-            )) => {
-                let label = run
-                    .result
-                    .as_ref()
-                    .ok()
-                    .and_then(|v| result_label(v, labels));
-                if label.is_none() {
-                    *shown = Shown::Withheld;
-                }
-                label
-            }
-            Err(Disposition::Refused { reason })
-                if matches!(
-                    reason.detail(),
-                    Some(Detail::Handler(_) | Detail::Limit { .. })
-                ) =>
-            {
-                // The invocation API discards failed traces. Recover the fault
-                // from the same immutable snapshot and fuel limit. No staged
-                // effects from this trace are admitted or committed.
-                let counters = self
-                    .allocations
-                    .zip(initial)
-                    .map(|(a, start)| (a, a.0.replace(start)));
-                let trace = self.trace_handler(handler, args, ingress, labels, budget);
-                if let Some((a, end)) = counters {
-                    a.0.set(end);
-                }
-                let label = trace.ok().and_then(|run| {
-                    let error = run.result.err()?;
-                    if labels.can_access_id(viewer, &run.branch_label) != Ok(true)
-                        || labels.can_access_id(viewer, &error.label) != Ok(true)
-                    {
-                        return None;
-                    }
-                    let detail = match error.fault {
-                        RunFault::FailedAssertion(text) => Detail::Handler(text.to_utf16()),
-                        _ => {
-                            let (limit, value) = run.bound?;
-                            Detail::Limit { limit, value }
-                        }
-                    };
-                    if reason.detail() != Some(&detail) {
-                        return None;
-                    }
-                    super::views::portable(labels, &error.label).ok()
-                });
-                if label.is_none() {
-                    *reason = Reason::new(reason.class());
-                }
-                label
-            }
-            _ => None,
+    ) -> (
+        Result<(Run, Disposition), Disposition>,
+        Option<ObservationLabel>,
+    ) {
+        // Only the event is supplied by the caller. Reading a state parameter
+        // contributes through the trace, not just because the slot is bound.
+        let mut decision = match args.first() {
+            None => Some(labels.public()),
+            Some(arg) => value_label(arg, labels),
         };
-        (outcome, label)
+        let mut outcome = self.invoke_observing(
+            handler,
+            args,
+            ingress,
+            labels,
+            budget,
+            viewer,
+            |run, labels| {
+                decision = decision.take().and_then(|mut known| {
+                    if let Some(floors) = self.plan().interface.event_floors.get(&handler) {
+                        for policy in floors.values() {
+                            known = labels
+                                .join_ids(&known, self.world.policies.get(policy)?)
+                                .ok()?;
+                        }
+                    }
+                    known = labels.join_ids(&known, &run.branch_label).ok()?;
+                    known = labels.join_ids(&known, &run.fuel_label).ok()?;
+                    if let Err(fault) = &run.result {
+                        known = labels.join_ids(&known, &fault.label).ok()?;
+                    }
+                    Some(known)
+                });
+            },
+        );
+        let (disposition, result) = match &mut outcome {
+            Ok((run, disposition)) => (disposition, run.result.as_ref().ok()),
+            Err(disposition) => (disposition, None),
+        };
+        if matches!(disposition, Disposition::Undisclosed) {
+            return (outcome, None);
+        }
+        let Some(label) = decision.and_then(|id| {
+            if labels.can_access_id(viewer, &id) != Ok(true) {
+                return None;
+            }
+            super::views::portable(labels, &id).ok()
+        }) else {
+            *disposition = Disposition::Undisclosed;
+            return (outcome, None);
+        };
+        let mut observed = ObservationLabel { id: 0, label };
+        if let Disposition::Committed {
+            result: shown @ Shown::Value(_),
+            ..
+        } = disposition
+        {
+            let value = result
+                .and_then(|v| value_label(v, labels))
+                .and_then(|id| super::views::portable(labels, &id).ok());
+            match value {
+                None => *shown = Shown::Withheld,
+                Some(value) => observed.with_result(&value),
+            }
+        }
+        (outcome, Some(observed))
     }
 }

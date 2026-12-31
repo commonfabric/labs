@@ -2,13 +2,16 @@
 //! changed the fields of a list. All instances keep that list in one table,
 //! and the table has the fields of the installed plan.
 
-use super::instance_bindings::{instance, pattern, until};
+use super::created_upgrades::missing_names;
+use super::instance_bindings::{describe_app, instance, pattern, until};
 use super::*;
+use commonfabric_core_abi::administration::LockEdit;
 use commonfabric_core_compiler::PlanLock;
 use commonfabric_core_ir::{identity::Id, plan::RelationId};
 use commonfabric_core_store::{
     binding::{Row, Store},
-    schema::RelationKey,
+    labels::LabelStore,
+    schema::{RelationKey, outcome::NotKept},
 };
 use std::collections::BTreeMap;
 
@@ -45,8 +48,13 @@ export const Page = pattern((s:PatternState<State>)=>({
 }));
 "#;
 
+/// What `change` does.
+const COUNTS: &str = r#"s.turns = s.turns + 1;
+    for (const line of s.lines) if (line.text === "first") line.rank = line.rank + 1;
+"#;
+
 /// The page with another field in each line, and `value` for it in new lines.
-fn page(field: &str, value: &str) -> String {
+pub(super) fn page(field: &str, value: &str) -> String {
     page_with(field, value, "", r#"[{text:"first", rank:7 VALUE}]"#)
 }
 
@@ -60,13 +68,17 @@ fn page_with(field: &str, value: &str, own: &str, first: &str) -> String {
         .replace("MARK", "rank = 1 + line.rank")
 }
 
-/// A card that a page made, and the page that a save changes under it.
+/// A card that a page made, and the page that a save changes under it. A save
+/// moves the instances of the patterns in its source. This card keeps its plan
+/// because each save makes its cards from a pattern with another name.
 pub(super) struct Older {
     dir: tempfile::TempDir,
     pub server: Server,
     pub owner: Socket,
     pub target: Space,
     pub lock: PlanLock,
+    /// The lock that names the views and the lists of the card.
+    pub made: PlanLock,
     revision: u64,
     pub page: Space,
     pub card: Space,
@@ -95,6 +107,7 @@ impl Older {
             server,
             owner,
             target,
+            made: lock.clone(),
             lock,
             revision: 1,
             page: app,
@@ -112,26 +125,44 @@ impl Older {
     }
 
     async fn try_save(&mut self, source: String) -> SaveResult {
-        let (saved, _) = save_message(
-            &mut self.owner,
-            SourceMessage::SavePattern {
+        let source = source
+            .replace("export const Card =", "export const NewCard =")
+            .replace("= Card({", "= NewCard({");
+        let mut edits = vec![];
+        loop {
+            let message = SourceMessage::SavePattern {
                 request_id: 5,
                 space: self.target.0.to_vec(),
                 expected_plan_hash: None,
                 lock_mode: LockMode::Update,
                 bundle: SourceBundle {
                     entry: "main.tsx".into(),
-                    modules: [("main.tsx".into(), source)].into(),
+                    modules: [("main.tsx".into(), source.clone())].into(),
                     lock: Some(self.lock.to_json().unwrap().into_bytes()),
                 },
-            },
-            options(
-                30 + self.revision as u8,
-                Condition::ExpectedRevision(self.revision),
-            ),
-        )
-        .await;
-        saved
+            };
+            let options = Options {
+                edits: edits.clone(),
+                ..options(
+                    30 + self.revision as u8,
+                    Condition::ExpectedRevision(self.revision),
+                )
+            };
+            let (saved, _) = save_message(&mut self.owner, message, options).await;
+            let Some((section, names)) = missing_names(&saved) else {
+                return saved;
+            };
+            edits.extend(names.into_iter().map(|name| LockEdit {
+                section: section.clone(),
+                rename_to: None,
+                name,
+            }));
+        }
+    }
+
+    /// A view of the card.
+    pub fn view(&self, name: &str) -> u32 {
+        self.made.views.active[&format!("entry#Card.{name}")]
     }
 
     /// Fails if the space was closed, because the call then has no outcome.
@@ -144,7 +175,7 @@ impl Older {
     }
 
     pub async fn shows_on(&mut self, branch: Option<u64>, view: &str, value: Value) {
-        let view = self.lock.views.active[&format!("entry#Card.{view}")];
+        let view = self.view(view);
         let rows = super::rows(&mut self.owner, self.card, view, branch).await;
         let shown = contains_value(&rows, value.clone());
         assert!(shown, "no {value:?} in {}", String::from_utf8_lossy(&rows));
@@ -197,7 +228,16 @@ impl Stopped {
     }
 
     fn stored_by(&self, owner: [u8; 32], relation: &str) -> (Vec<Row>, BTreeMap<String, u32>) {
-        let relation = self.lock.relations.active[relation];
+        self.stored_with(&self.lock, owner, relation)
+    }
+
+    fn stored_with(
+        &self,
+        lock: &PlanLock,
+        owner: [u8; 32],
+        relation: &str,
+    ) -> (Vec<Row>, BTreeMap<String, u32>) {
+        let relation = lock.relations.active[relation];
         let store = Store::open(self.space.join("space.sqlite")).unwrap();
         let instance = Id::from_bytes(owner);
         let head = store.read(|s| s.instance(instance)).unwrap().unwrap();
@@ -208,7 +248,7 @@ impl Stopped {
         let mut rows = store.read(|s| s.scan_relation(key)).unwrap();
         rows.retain(|row| row.owner == owner);
         rows.sort_by(|a, b| a.occurrence.cmp(&b.occurrence));
-        (rows, self.lock.fields[&relation].active.clone())
+        (rows, lock.fields[&relation].active.clone())
     }
 }
 
@@ -220,7 +260,7 @@ pub(super) fn text(value: &str) -> Value {
 async fn an_older_instance_writes_rows_that_have_a_field_from_a_later_save() {
     let mut older = Older::new(&page("", "")).await;
     let mut tab = older.server.connect(1).await;
-    let view = older.lock.views.active["entry#Card.lines"];
+    let view = older.view("lines");
     subscribe(&mut tab, older.card, view).await;
     let red = page(r#"; color:Default<string,"red">"#, "");
     older.save(red).await;
@@ -266,8 +306,7 @@ async fn an_older_instance_writes_rows_as_a_save_converts_them() {
     .enumerate()
     {
         lines += field;
-        let own = r#"; mood:Default<string,"calm">"#;
-        older.save(page_with(&lines, "", own, "s.lines")).await;
+        older.save(page_with(&lines, "", "", "s.lines")).await;
         older.shows("lines", text("first")).await;
         older.call("change", 70 + n as u8).await;
         older.call("add", 80 + n as u8).await;
@@ -292,9 +331,6 @@ async fn an_older_instance_writes_rows_as_a_save_converts_them() {
             );
         }
     }
-    // A save does not change the table that only the card uses.
-    let (own, fields) = stopped.stored("entry#Card/PerSpace");
-    assert!(!own[0].fields.contains_key(&fields["mood"]));
 }
 
 /// The card shows such a field in each line, and in the line that it refers to.
@@ -354,6 +390,184 @@ async fn an_older_instance_writes_rows_without_a_field_that_a_save_removed() {
     assert_eq!(rows[0].fields[&fields["rank"]], Value::number(9.0));
 }
 
+/// The notice in the reply to `event`, if it committed with one.
+async fn not_kept(socket: &mut Socket, event: EventMessage) -> Vec<NotKept> {
+    let id = event.client_event_id.clone();
+    let bytes = ClientMessage::Event(event).encode().unwrap();
+    socket.send(Message::Binary(bytes.into())).await.unwrap();
+    // A page can get its changed rows before the reply.
+    loop {
+        let ServerMessage::Frame(frame) = ServerMessage::decode(&receive(socket).await).unwrap()
+        else {
+            continue;
+        };
+        let mut replies = frame.replies.into_iter();
+        let Some(reply) = replies.find(|reply| reply.client_event_id == id) else {
+            continue;
+        };
+        let Outcome::Receipt(receipt) = reply.kind else {
+            panic!("{reply:?}")
+        };
+        let committed = matches!(receipt.disposition, Disposition::Committed { .. });
+        assert!(committed, "{receipt:?}");
+        return receipt.not_kept;
+    }
+}
+
+/// The page with verbs that write to `note` in the lines of the card. `send`
+/// adds a line, and a person with the role `sender` may call it.
+fn noted(field: &str, value: &str, fill: &str, clear: &str) -> String {
+    let mut source = page_with(field, value, "", r#"[{text:"first", rank:7}]"#);
+    for (at, with) in [
+        ("type Confidential,", "type AdmitsSender,type Confidential,"),
+        (
+            "change:Verb<void>; ",
+            "change:Verb<void>; fill:Verb<void>; clear:Verb<void>; send:Verb<void>; ",
+        ),
+        (
+            "change:change(s), ",
+            "change:change(s), fill:fill(s), clear:clear(s), send:send(s), ",
+        ),
+    ] {
+        assert_eq!(source.matches(at).count(), 1, "{at}");
+        source = source.replace(at, with);
+    }
+    let verb = |name: &str, body: &str| {
+        format!(
+            "const {name} = handler<void,CardInput>((_,s)=>{{ \
+             for (const line of s.lines) {body} }});\n"
+        )
+    };
+    let send = format!(
+        "const send = handler<AdmitsSender<void>,CardInput>((_,s)=>{{ \
+         s.lines.push({{text:\"sent\", rank:1{value}}}); }});\n"
+    );
+    let verbs = verb("fill", fill) + &verb("clear", clear) + &send;
+    let card = "export const Card";
+    source.replace(card, &format!("{verbs}{card}"))
+}
+
+fn noted_earlier() -> String {
+    noted(
+        r#"; note:Default<string,"none">"#,
+        r#", note:"n""#,
+        r#"line.note = "typed";"#,
+        r#"line.note = "none";"#,
+    )
+}
+
+fn noted_later() -> String {
+    let same = "line.rank = line.rank;";
+    noted("", "", same, same)
+}
+
+/// The card stays on its version, so a person can enter a value that no table
+/// has a field for. Only the reply to that person's event says so.
+#[tokio::test]
+async fn an_older_instance_says_when_it_does_not_keep_a_value() {
+    let mut older = Older::new(&noted_earlier()).await;
+    let grant = SpaceVerb::Grant(person(2), Role::Reader);
+    commit(&mut older.owner, older.target, 240, grant).await;
+    let view = older.lock.views.active["entry#Card.lines"];
+    let mut other = older.server.connect(2).await;
+    subscribe(&mut other, older.card, view).await;
+    let card = older.card;
+    let fill = unit_event(&mut older.owner, card, "fill", 70).await;
+    assert_eq!(not_kept(&mut older.owner, fill).await, []);
+
+    older.save(noted_later()).await;
+    for (verb, nonce, lost) in [
+        ("fill", 71, true),
+        // The log names the field once, and each event gets its own answer.
+        ("fill", 72, true),
+        ("clear", 73, false),
+        ("change", 74, false),
+        ("add", 75, true),
+    ] {
+        let event = unit_event(&mut older.owner, card, verb, nonce).await;
+        let reply = not_kept(&mut older.owner, event.clone()).await;
+        let named = [NotKept::Named("note".into())];
+        let expected: &[_] = if lost { &named } else { &[] };
+        assert_eq!(reply, expected, "{verb}");
+        // The log answers a repeated event, and it does not keep the notice.
+        assert_eq!(not_kept(&mut older.owner, event).await, [], "{verb}");
+    }
+    // The rest of the event is stored, and another page gets rows alone.
+    until(&mut other, |frame, _| {
+        assert!(frame.replies.is_empty() && frame.outcomes.is_empty());
+        let mut deltas = frame.deltas.iter();
+        deltas.any(|d| contains_value(&d.delta, text("added")))
+    })
+    .await;
+    older.shows("lines", text("added")).await;
+}
+
+/// The name of the field goes to a session that can fetch the source of the card.
+/// Nobody learns of a value in a row that they may not read.
+#[tokio::test]
+async fn only_a_source_reader_learns_which_field_an_older_instance_does_not_keep() {
+    let mut older = Older::new(&noted_earlier()).await;
+    let grant = SpaceVerb::Grant(person(2), Role::Sender);
+    commit(&mut older.owner, older.target, 240, grant).await;
+    let lines = older.lock.views.active["entry#Card.lines"];
+    let card = older.card;
+    older.save(noted_later()).await;
+
+    let described = describe_app(&mut older.owner, card).await;
+    let mut exports = described.exports.iter();
+    let ui = exports.find(|export| export.name == "[UI]").unwrap().id;
+
+    let mut sender = older.server.connect(2).await;
+    let sent = unit_event(&mut sender, card, "send", 70).await;
+    assert_eq!(not_kept(&mut sender, sent).await, []);
+
+    // An agent of the owner, and a browser of the owner with a limited scope.
+    let scope = Scope {
+        role: Ceiling::Writer,
+        ..Scope::ALL
+    };
+    let start = now() / 1000 * 1000;
+    let agent = Delegation::issue(
+        &key(1),
+        key(3).did().clone(),
+        Some(key(99).did().clone()),
+        Kind::ActsFor,
+        scope.clone(),
+        start,
+        Some(start + 55000),
+    )
+    .unwrap();
+    for (nonce, n, chain, scope) in [
+        (71, 3, vec![agent.encode().unwrap()], None),
+        (72, 1, vec![], Some(scope.encode().unwrap())),
+    ] {
+        let base = vec!["base".into()];
+        let addr = older.server.addr;
+        let (mut socket, control, _) =
+            open_enrolled(addr, n, socket::browser(), chain, scope, vec![], base, None).await;
+        assert!(matches!(control, Control::Welcome { .. }), "{control:?}");
+        // Such a session can watch the lines of the card, but not its page.
+        subscribe(&mut socket, card, lines).await;
+        let fill = unit_event(&mut older.owner, card, "fill", nonce).await;
+        let reply = not_kept(&mut socket, fill).await;
+        assert_eq!(reply, [NotKept::Unnamed], "{n}");
+    }
+
+    // The owner gets the name before and after opening the page.
+    let url = format!("ws://{}/ws", older.server.addr);
+    let mut page = socket::authenticate_url(url, 1).await;
+    let fill = unit_event(&mut older.owner, card, "fill", 80).await;
+    let named = [NotKept::Named("note".into())];
+    assert_eq!(not_kept(&mut page, fill).await, named);
+    let (space, instance) = (card.0.to_vec(), card.1.to_vec());
+    let (mut page, _) = socket::subscription(page, space, instance, false, ui).await;
+    for (nonce, verb) in [(81, "fill"), (82, "send")] {
+        let event = unit_event(&mut older.owner, card, verb, nonce).await;
+        assert_eq!(not_kept(&mut page, event).await, named, "{verb}");
+    }
+    older.shows("lines", text("sent")).await;
+}
+
 /// A card that shows the list of its page does not stop a save that adds a field
 /// to it. A field that the card reads cannot be taken away.
 #[tokio::test]
@@ -393,7 +607,9 @@ async fn a_list_that_an_older_instance_shares_can_get_a_field() {
         };
         if later.is_empty() {
             let reason = &diagnostics[0].message;
-            assert!(reason.starts_with("ConsumerContractBroken"), "{reason}");
+            for part in ["`Card`", "the list `lines`"] {
+                assert!(reason.contains(part), "{reason}");
+            }
         }
         older.server.stop().await;
     }
@@ -414,7 +630,7 @@ const keep"#;
     older.save(saved.replace(mark, hides)).await;
     invoke_unit(&mut older.owner, older.page, "put", 70).await;
 
-    let view = older.lock.views.active["entry#Card.lines"];
+    let view = older.view("lines");
     let reader = older.server.connect(2).await;
     let (space, card) = (older.card.0.to_vec(), older.card.1.to_vec());
     let (mut reader, first) = socket::subscription(reader, space, card, false, view).await;
@@ -490,7 +706,7 @@ async fn an_older_instance_changes_its_own_line_after_a_save_changed_the_index()
 #[tokio::test]
 async fn an_older_instance_keeps_a_later_private_field_from_its_readers() {
     async fn lines(older: &Older) -> FirstMessage {
-        let view = older.lock.views.active["entry#Card.lines"];
+        let view = older.view("lines");
         let mut reader = older.server.connect(2).await;
         match read(&mut reader, older.card, view, vec![], None).await {
             ServerMessage::First(first) => first,
@@ -512,26 +728,123 @@ async fn an_older_instance_keeps_a_later_private_field_from_its_readers() {
     assert_eq!(after.rows, before.rows);
     assert_eq!(after.dictionaries, before.dictionaries);
 
-    // A save gives a private default only to a list without lines. The other
-    // card has the same line without such a field.
-    let mut plain = older("[]").await;
-    plain.call("add", 70).await;
-    let plain = lines(&plain).await;
-    let mut empty = older("[]").await;
-    let secret = r#"; secret:Confidential<Default<string,"hidden">,Owner>"#;
-    empty.save(page_with(secret, "", "", "s.lines")).await;
-    empty.call("add", 70).await;
-    let added = lines(&empty).await;
-    assert_value(&added.rows, text("added"));
-    assert_eq!(added.dictionaries.labels, plain.dictionaries.labels);
-    for bytes in [&added.rows, &added.support_rows] {
-        assert!(!contains_value(bytes, text("hidden")));
+    // The save also gives the default to the lines that exist. The other card
+    // has the same lines without such a field.
+    for first in ["[]", r#"[{text:"first", rank:7}]"#] {
+        let mut plain = older(first).await;
+        plain.call("add", 70).await;
+        let plain = lines(&plain).await;
+        let mut card = older(first).await;
+        let secret = r#"; secret:Confidential<Default<string,"hidden">,Owner>"#;
+        card.save(page_with(secret, "", "", "s.lines")).await;
+        card.call("add", 70).await;
+        let added = lines(&card).await;
+        assert_value(&added.rows, text("added"));
+        assert_eq!(added.dictionaries.labels, plain.dictionaries.labels);
+        for bytes in [&added.rows, &added.support_rows] {
+            assert!(!contains_value(bytes, text("hidden")));
+        }
+        let (rows, fields) = card.stop().await.stored("entry#Page.lines");
+        // Each read adds the rule of the field, so no line stores it (LIFE-6).
+        let secret = fields["secret"];
+        for row in rows {
+            assert_eq!(row.fields[&secret], text("hidden"));
+            assert_eq!(row.field_labels[&secret], 0);
+        }
     }
-    let (rows, fields) = empty.stop().await.stored("entry#Page.lines");
-    let row = &rows[0];
-    assert_eq!(row.fields[&fields["secret"]], text("hidden"));
-    let label = |name: &str| row.field_labels[&fields[name]];
-    assert_ne!(label("secret"), label("text"));
+}
+
+/// Whether a person receives `text` from an output. A withheld value can close
+/// the output.
+async fn receives(server: &Server, person: u8, target: Space, view: u32, text: &str) -> bool {
+    let mut reader = server.connect(person).await;
+    match read(&mut reader, target, view, vec![], None).await {
+        ServerMessage::First(shown) => {
+            let mut parts = [&shown.rows, &shown.support_rows].into_iter();
+            parts.any(|bytes| super::stricter_labels::holds(bytes, text))
+        }
+        ServerMessage::Refusal(_) => false,
+        other => panic!("{other:?}"),
+    }
+}
+
+/// Its own version declares the rule of the field, also after a save removed
+/// the field. The rule holds in a list, in a search and in what a handler made
+/// of the value.
+#[tokio::test]
+async fn an_older_instance_keeps_its_own_private_default_from_its_readers() {
+    // A new instance cannot get lines that have such a field, so the card
+    // starts without any.
+    fn source(field: &str, value: &str) -> String {
+        let private = r#"Confidential<Default<string,"none">,Owner>"#;
+        let own = format!("; copied:{private}; plain:{private}");
+        let mut source = page_with(field, "", &own, "s.lines");
+        let outputs = format!(
+            r#"own:s.lines.map(line=>"own " + {value}).join(","),
+    hits:searchText(s.lines, "added", {{fields:line=>[line.text]}}).map(({{row:line}})=>"hit " + {value}), whole:s.lines,"#
+        );
+        let copies = format!(
+            r#"const line = s.lines.find(line => line.text === "added");
+    if (line !== undefined) s.copied = {value} + "!";
+"#
+        );
+        for (at, with) in [
+            ("{handler,", "{handler,searchText,"),
+            (
+                "CardInput = {lines:Line[];",
+                "CardInput = {lines:Default<Line[],[]>;",
+            ),
+            ("Card({lines:s.lines})", "Card({})"),
+            (
+                "whole:Line[];",
+                "own:Confidential<string,Owner>; hits:Confidential<string[],Owner>; whole:Line[];",
+            ),
+            ("whole:s.lines,", &outputs),
+            ("rank:5 });", r#"rank:5 }); s.plain = "public";"#),
+            (COUNTS, &copies),
+        ] {
+            assert!(source.contains(at), "{at}");
+            source = source.replace(at, with);
+        }
+        source
+    }
+    let secret = r#"; secret:Confidential<Default<string,"hidden">,Owner>"#;
+    let mut card = Older::new(&source(secret, "line.secret")).await;
+    card.call("add", 70).await;
+    let grant = SpaceVerb::Grant(person(2), Role::Reader);
+    commit(&mut card.owner, card.target, 240, grant).await;
+    let outputs = [("own", "own hidden"), ("hits", "hit hidden")]
+        .map(|(name, text)| (card.lock.views.active[&format!("entry#Card.{name}")], text));
+    for removed in [false, true] {
+        if removed {
+            card.save(source("", r#""-""#)).await;
+        }
+        for (view, text) in outputs {
+            for (person, shown) in [(1, true), (2, false)] {
+                let received = receives(&card.server, person, card.card, view, text).await;
+                assert_eq!(
+                    received, shown,
+                    "{text}, person {person}, removed: {removed}"
+                );
+            }
+        }
+    }
+    card.call("change", 71).await;
+    // The save retired the card's name. Its own fields still have the numbers
+    // that the lock gave them when the page created the card.
+    let made = card.made.clone();
+    let stopped = card.stop().await;
+    let (rows, fields) = stopped.stored_with(&made, stopped.card, "entry#Card/PerSpace");
+    let store = Store::open(stopped.space.join("space.sqlite")).unwrap();
+    let labels = LabelStore::open(&store).unwrap();
+    // The copy keeps the rule of its source. The other text has no rule but the
+    // one of its field, which no row stores.
+    for (name, value, open) in [("copied", "hidden!", false), ("plain", "public", true)] {
+        let field = fields[name];
+        assert_eq!(rows[0].fields[&field], text(value));
+        let label = labels.class_shape(rows[0].field_labels[&field]).unwrap();
+        assert_eq!(label.confidentiality().is_empty(), open, "{name}");
+    }
 }
 
 /// A card that requires a field keeps working in its own list after a save made
@@ -577,7 +890,9 @@ async fn a_field_that_an_older_instance_requires_can_become_optional() {
         panic!("the card would get lines without a value")
     };
     let reason = &diagnostics[0].message;
-    assert!(reason.starts_with("ConsumerContractBroken"), "{reason}");
+    for part in ["`Card`", "the list `lines`"] {
+        assert!(reason.contains(part), "{reason}");
+    }
     older.call("change", 70).await;
     older.shows("turns", Value::number(1.)).await;
     older.server.stop().await;

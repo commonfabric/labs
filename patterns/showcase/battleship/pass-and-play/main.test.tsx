@@ -332,6 +332,7 @@ export const guards =
       owner.presses(button("I'm Player 2 - Ready!")),
       reader.lacks(button("Pass to Player 2")),
       reader.sends(game.fireShot, { row: 0, col: 0 }).refused("role"),
+      owner.sees(button("A1").all["data-pending-text"], ["Target: A1"]),
       owner.presses(button("A1")),
       owner.presses(button("Pass to Player 1")),
       owner.presses(button("I'm Player 1 - Ready!")),

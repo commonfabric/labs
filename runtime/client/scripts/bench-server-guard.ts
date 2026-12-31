@@ -8,6 +8,10 @@ import { join } from "@std/path";
 import { z } from "zod";
 
 import {
+  labelCounts,
+  timingName as labelTimingName,
+} from "../../../tasks/add-label-check-benchmarks.ts";
+import {
   chartedFigures,
   chartNames,
 } from "../../../tasks/add-topics-engine-benchmarks.ts";
@@ -30,8 +34,9 @@ const usage =
 Compares this checkout with the commit in server-timing-baseline.json. Each
 version's programs are built once. Both versions run each program at the same
 moment, four times, and the middle of the four ratios is compared.
---limit is the slowdown, in percent, that fails the run. With --report-only a
-slowdown is printed and the run passes.
+--limit is the slowdown, in percent, that fails the run, for every operation.
+Without it, the limits are those in server-timing-baseline.json. With
+--report-only a slowdown is printed and the run passes.
 Otherwise a failed comparison is repeated once. With --finding, the operations
 that fail again are written to FILE, with the commits that can hold the cause.
 The search builds and times versions between the baseline and this checkout,
@@ -84,6 +89,11 @@ const gateA: Record<string, Operation[]> = {
       size: 100,
     })),
   ],
+  labels: labelCounts.map((size) => ({
+    name: labelTimingName(size),
+    operation: "commit",
+    size,
+  })),
 };
 
 /** The parts of a printed figure that say what was timed, and its time. */
@@ -174,7 +184,10 @@ export function builtPrograms(messages: string) {
 }
 
 /** The comparison of the server's operations. */
-export function serverBenchmark(limitPercent: number): Benchmark {
+export function serverBenchmark(
+  limitPercent: number,
+  actionLimits?: Record<string, number>,
+): Benchmark {
   const programs = new Map<string, ReturnType<typeof builtPrograms>>();
   const core = (root: string) => join(root, "runtime/core");
   const built = (root: string) => {
@@ -185,7 +198,9 @@ export function serverBenchmark(limitPercent: number): Benchmark {
   return {
     name: "Server",
     actions,
-    measures: { ms: { name: "time", unit: "ms", limitPercent } },
+    measures: {
+      ms: { name: "time", unit: "ms", limitPercent, actionLimits },
+    },
     order: { rounds: 4 },
     paths: ["runtime/core"],
     versionMinutes: 40,
@@ -224,7 +239,10 @@ async function main() {
   const options = readOptions(flags, baseline.commit);
   const limit = Number(flags.limit ?? baseline.limitPercent);
   if (!options || !(limit > 0 && limit < Infinity)) throw new Error(usage);
-  await guard(serverBenchmark(limit), options);
+  const actionLimits = flags.limit === undefined
+    ? baseline.actionLimitPercent
+    : undefined;
+  await guard(serverBenchmark(limit, actionLimits), options);
 }
 
 if (import.meta.main) await main();

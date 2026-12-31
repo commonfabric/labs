@@ -9,16 +9,16 @@ use std::{path::Path, sync::Arc, time::Duration};
 
 use harness_records::{
     Call, ConnectParams, ConnectionSecret, EventFrame, EventsFollowParams, EventsFollowResult,
-    Message, ProfileChoice, PromptPart, PromptRole, ProtocolError, Request, RequestId, RunId,
-    SentEvent, SentEventBody, SentReport, SentRunOutcome, SessionId, SessionOpenParams,
-    SessionParams, SessionResult, SessionState, TurnResult, TurnStartParams,
+    Message, ProfileChoice, ProtocolError, Request, RequestId, RunId, SentEvent, SentEventBody,
+    SentReport, SentRunOutcome, SessionId, SessionOpenParams, SessionParams, SessionResult,
+    SessionState, TurnResult, TurnStartParams,
 };
 use serde::{Serialize, de::DeserializeOwned};
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader, Lines};
 use tokio::signal::unix::{Signal, SignalKind, signal};
 
 use crate::{
-    configuration::{CommandLine, Configuration},
+    configuration::Configuration,
     connection::{self, Access, Admission},
     home::Home,
     service::{Grant, Injected, Service, child_session},
@@ -253,8 +253,7 @@ pub(crate) async fn run(
         .map_err(|error| format!("The interrupt cannot be listened for: {error}."))?;
     let connected = connected(home, configuration, &options);
     let (mut client, service) = unless_interrupted(&mut interrupts, connected).await?;
-    let line = configuration.command_line.as_ref();
-    let turn = one_turn(&mut client, &options, line, &mut interrupts);
+    let turn = one_turn(&mut client, &options, &mut interrupts);
     let Some(service) = service else {
         return turn.await;
     };
@@ -278,7 +277,6 @@ pub(crate) async fn run(
 async fn one_turn(
     client: &mut Client,
     options: &Options,
-    line: Option<&CommandLine>,
     interrupts: &mut Signal,
 ) -> Result<Ended, Stopped> {
     let closes = options.session.is_none() && !options.keep_open;
@@ -314,7 +312,7 @@ async fn one_turn(
             return Err(Stopped::Interrupted);
         }
     };
-    let turn = turn(client, &state, options, line, interrupts).await;
+    let turn = turn(client, &state, options, interrupts).await;
     let closed = if closes {
         close(client, state.session).await
     } else {
@@ -383,7 +381,6 @@ async fn turn(
     client: &mut Client,
     state: &SessionState,
     options: &Options,
-    line: Option<&CommandLine>,
     interrupts: &mut Signal,
 ) -> Result<SentReport, Stopped> {
     let session = state.session.clone();
@@ -403,18 +400,7 @@ async fn turn(
         // state (RUN-25).
         (Some(run), None) => run,
         (_, Some(prompt)) => {
-            let part = match line {
-                Some(stated) => surfaces::command(stated, prompt)?,
-                // The configuration names nobody whose command the prompt
-                // is, so it authorizes nothing (RUN-26).
-                None => PromptPart {
-                    role: PromptRole::Context,
-                    content: prompt.into(),
-                    label: None,
-                    evidence: None,
-                    data: None,
-                },
-            };
+            let part = surfaces::command(prompt)?;
             let prompt_confidentiality = match (&options.declaration, &options.profile) {
                 (None, Some(ProfileChoice::Inline(profile))) => {
                     profile.prompt_confidentiality.clone()
@@ -511,6 +497,7 @@ mod tests {
         temp::TempDir,
         wire::WireFormat,
     };
+    use harness_records::{PromptPart, PromptRole};
     use serde_json::json;
 
     use super::*;
@@ -622,7 +609,7 @@ mod tests {
         next.block_on(async {
             let (mut client, service) = connected(home, configuration, &options).await.unwrap();
             let mut interrupts = signal(SignalKind::interrupt()).unwrap();
-            let ended = one_turn(&mut client, &options, None, &mut interrupts)
+            let ended = one_turn(&mut client, &options, &mut interrupts)
                 .await
                 .unwrap();
             assert_eq!(ended.report.run, started);
