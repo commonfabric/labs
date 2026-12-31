@@ -412,9 +412,12 @@ not sent and go with it.
 
 **R4.3.** The order at the start: read who the person is, open the file, load the
 plan and the ranges of the page into memory, draw, connect. The server's first
-message replaces the rows. The core compares the new page with the drawn one and
-changes only the differences, as it does for a new version of a pattern
-(`Earlier` in `client/mod.rs`). A press before the connection is a press without a
+message says for each range whether it has the whole range or only the changes
+since the position that the browser named (R4.4). A whole range replaces the saved
+rows of that range. Changes are applied to them, and a row that the message does
+not name stays. The core compares the new page with the drawn one and changes only
+the differences, as it does for a new version of a pattern (`Earlier` in
+`client/mod.rs`). A press before the connection is a press without a
 connection (R9), so it works.
 
 **R4.4.** `resume` refuses a subscription with input holds today and sends
@@ -429,8 +432,12 @@ the measured cost for a long list.
 lost with the page. The demo page has the queue on disk already
 (`PendingEventsStore`, in IndexedDB) and knows how to ask for the outcome of an
 event that may have run. The shell takes over that logic with the file as its
-storage. After a start the core runs each saved event again on
-the saved rows, so the page shows its result (REPLICA-35).
+storage. After a start the core runs each saved event on the saved rows, so that
+the page shows its result before there is a connection. When the first message of
+the server has arrived, the core runs the events that still wait again, on the new
+rows, and only then sends them (REPLICA-35). A result that no longer follows from
+the rows goes away at that moment, as after every message of the server
+(CLIENT-45).
 
 ### R5. Other instances
 
@@ -461,7 +468,7 @@ rows after it.
 | R6.0 | The specs pull request for a row that waits | The specification says what a waiting row in a list may reveal |
 | R6.1 | The server sends a range of an index with its ends | The window of Topics comes as rows, and its first message is not larger than today |
 | R6.2 | The browser inserts, moves and removes a row inside a range | A tick, an edit, a new row and a removed row show at once in the window |
-| R6.3 | Counts and sums over a list that the browser does not have whole | "120 open" becomes "119 open" at once |
+| R6.3 | Counts and exact sums over a list that the browser does not have whole | "120 open" becomes "119 open" at once |
 | R6.4 | Rows before and after the window (REPLICA-23) | Scrolling by one page sends no request that the person waits for |
 
 **R6.0.** The server sends a row of a range only if the person and the display may
@@ -484,9 +491,10 @@ no more rows, the list is shorter until the answer.
 
 **R6.3.** The server sends the count as a finished value. For a waiting press the
 browser knows the old and the new version of each changed row, so it can add the
-difference (CLIENT-49). This works for a count and a sum. For a smallest or
-largest value it works unless the changed row had that value. Then the value
-waits.
+difference (CLIENT-49). This works for a count and for a sum of bounded integers
+or decimals. A sum of `number` values depends on the order of the additions, so it
+has no incremental form (VIEW-25) and waits. For a smallest or largest value the
+difference works unless the changed row had that value. Then the value waits too.
 
 ### R7. Values of one tab are rows
 
