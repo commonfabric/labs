@@ -2993,8 +2993,9 @@ separate.
 
 In a list, put the literal `data-pending-scope="item"` on the output and
 each control to reuse a group name in every item. Only controls and outputs
-in the same innermost list item can then match. Without this attribute, group
-names must be unique across the pattern instance.
+in the same innermost list item can then match. Matching stops at a pattern
+slot, so a nested pattern cannot use the list item that contains it. Without
+this attribute, group names must be unique across the pattern instance.
 
 ## Show a destination
 
