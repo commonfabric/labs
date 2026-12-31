@@ -414,6 +414,9 @@ impl Live {
             let (mut store, resume) = self.core.pause_rows()?;
             store.write(|w| {
                 enqueue_internal(w, &event, batch)?;
+                if let Some(limits) = &scan.writer.limits {
+                    w.record_scan_limits(event.ingress(), &limits.name, &limits.bytes)?;
+                }
                 w.keep_scan(event.ingress(), &bytes)
             })?;
             self.core = resume(store)?;

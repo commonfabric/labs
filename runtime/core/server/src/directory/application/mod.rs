@@ -284,6 +284,8 @@ struct Sequencing {
     /// The plans of the instances that the space could not hold. The log
     /// names each once.
     misfits: std::collections::BTreeSet<PlanHash>,
+    /// The scans that the next commit asks for, with their limits.
+    scan_limits: Vec<(u64, std::sync::Arc<crate::lifecycle::chain::SessionLimits>)>,
 }
 
 /// The instances that a projection has read so far. If it fails, they count for
