@@ -137,7 +137,8 @@ servers. If a format has no place for the label, add the place.
 - *Computing* joins the limits of everything that the result depends on. This
   includes which rows a list has, how many and in which order (CFC §8.9.2,
   §8.17.6). The result keeps only the evidence that every input has, as CFC
-  defines. It does not gain the name of somebody who did not act.
+  defines. It does not gain the name of somebody who did not act. Removing white
+  space at the ends of a text is the exception: the text still names who wrote it.
 - *What decides whether or where something is written* has to be readable by
   everybody who may read that place. Otherwise the engine refuses the write, and
   does so on every branch alike, because it knows this from the plan. A label
@@ -477,18 +478,21 @@ choice between mechanisms.
 8. **If infrastructure is missing, build it.** Until it is built, return "not
    supported yet" and name the item in the plan that builds it. Changing only
    the reason of a refusal does not repair it. If the act works in one of the
-   four places of step 10, the gap in the other places is a bug, and no reason
+   five places of step 10, the gap in the other places is a bug, and no reason
    to add a rule here or in a specification.
 
 ### Tests and the pull request
 
 9. **Test that the useful act works, and that the wrong person still sees
    nothing.** One test without the other proves little.
-10. **Run the same test in four places**: within one instance, between two
-    instances in one space, between two spaces, and between two servers. Write
-    it once, with `places` in `runtime/core/server/tests/support/places.rs`. The
-    result is the same, except that a part that cannot be reached reads
-    "unavailable". Add a run in which an agent acts for the person.
+10. **Run the same test in five places**: within one instance, between two
+    instances in one space, between two spaces on one node, between two nodes
+    of one deployment, and between two servers. Write it once, with `places` in
+    `runtime/core/server/tests/support/places.rs`. Expect the same result
+    everywhere, except that a part that cannot be reached reads "unavailable".
+    Record each temporary difference with the change that will remove it,
+    as in [the list of failures](../plans/runtime-layers/09-other-spaces.md#today).
+    Add a run in which an agent acts for the person.
 11. **Say in the description** which layer owns the question, which refusals the
     change adds and removes, and what a person notices.
 

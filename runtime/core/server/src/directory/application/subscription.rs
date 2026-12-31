@@ -364,7 +364,7 @@ impl Subscription {
         delta: bool,
         dependencies: &std::collections::BTreeSet<[u8; 32]>,
     ) -> bool {
-        self.deferred = delta && !dependencies.is_disjoint(&live.application.busy_sources.borrow());
+        self.deferred = delta && !dependencies.is_disjoint(&live.notes.busy_sources.borrow());
         if self.deferred {
             self.dependencies.extend(dependencies);
         }
@@ -476,8 +476,8 @@ impl Subscription {
         mut fanout: Option<&mut Fanout>,
         background: Option<&std::sync::Arc<Peer>>,
     ) -> Option<Released> {
-        let _display = live.application.display(peer);
-        let _read = super::compose::ViewRead::new(&live.application);
+        let _display = live.notes.display(peer);
+        let _read = super::compose::ViewRead::new(&live.notes);
         self.limit = None;
         self.unread.take();
         self.missing_requests.clear();
@@ -503,21 +503,14 @@ impl Subscription {
             self.serves(live, &installed, crate::lifecycle::now() as i64)?;
         }
         let plan = &installed.plan;
-        if self.browser.is_some()
-            || installed.branch.is_none()
-                && live
-                    .core
-                    .store()
-                    .installation(plan.header.lineage)
-                    .ok()?
-                    .is_some()
+        let store = live.core.store();
+        if self.browser.is_some() {
+            installed.ui = Some(super::Ui::load(store, plan, installed.hash, self.instance)?);
+        } else if installed.branch.is_none()
+            && let Some(ui) =
+                super::Ui::installed(store, plan, installed.hash, self.instance).ok()?
         {
-            installed.ui = Some(super::Ui::load(
-                live.core.store(),
-                plan,
-                installed.hash,
-                self.instance,
-            )?);
+            installed.ui = Some(ui);
         }
         let assets = if !plan.sub_plans.is_empty() {
             Some(
@@ -559,7 +552,7 @@ impl Subscription {
         let compute = |named| {
             let mut failure = None;
             let mut dependencies = BTreeSet::new();
-            let failed = &live.application.failed_reads;
+            let failed = &live.notes.failed_reads;
             let outer = failed.replace(Some(BTreeSet::new()));
             let mut scan = None;
             let mut evaluate = |named, scan: &mut Option<super::TextRead>| {
@@ -577,6 +570,7 @@ impl Subscription {
                     named,
                     &windows,
                     Some(super::Capture::Window(publication.take())),
+                    peer.limit(live).as_ref(),
                     true,
                     None,
                 )?;
@@ -587,7 +581,7 @@ impl Subscription {
                     *current.borrow_mut() = Some(projection.policy.clone());
                 }
                 dependencies = std::mem::take(&mut projection.dependencies);
-                if delta && !dependencies.is_disjoint(&live.application.busy_sources.borrow()) {
+                if delta && !dependencies.is_disjoint(&live.notes.busy_sources.borrow()) {
                     return None;
                 }
                 self.project(
@@ -630,11 +624,11 @@ impl Subscription {
                 // A tab can close during a refresh. A later read of an
                 // instance then lacks the session of the first read.
                 let comparable =
-                    |asked: &BTreeSet<_>| live.application.comparable(asked) && peer.registered();
+                    |asked: &BTreeSet<_>| live.notes.comparable(asked) && peer.registered();
                 if !check_loads() || names.is_none() {
                     return self.window.evaluate(plan, names, compute, comparable);
                 }
-                let sources = super::compose::CheckedSources::new(&live.application);
+                let sources = super::compose::CheckedSources::new(&live.notes);
                 self.window.evaluate(
                     plan,
                     names,
@@ -670,7 +664,7 @@ impl Subscription {
                 // dependencies do not name each such source: another space
                 // does not say what an instance that failed there has read.
                 if let Some(image) = &result.0
-                    && live.application.busy_sources.borrow().is_empty()
+                    && live.notes.busy_sources.borrow().is_empty()
                 {
                     cache.images.insert(key, (image.clone(), result.2.clone()));
                 }
@@ -721,9 +715,7 @@ impl Subscription {
         // A provider may have no subscribers of its own. Keep its upstream
         // cuts on this demand so a leaf commit reaches the final reader.
         self.upstream.clear();
-        for (&(recipient, space, instance, ..), provider) in
-            live.application.foreign.borrow().iter()
-        {
+        for (&(recipient, space, instance, ..), provider) in live.notes.foreign.borrow().iter() {
             let handle =
                 commonfabric_core_store::instances::ExternalInstance { space, instance }.handle();
             if recipient == peer.id && dependencies.contains(handle.as_bytes()) {
@@ -732,7 +724,7 @@ impl Subscription {
         }
         use crate::exec_core::Target;
         let mut targets = BTreeSet::new();
-        if !dependencies.is_disjoint(&live.application.remote_dependencies.borrow()) {
+        if !dependencies.is_disjoint(&live.notes.remote_dependencies.borrow()) {
             targets.extend(dependencies.iter().copied().map(Target::Handle));
         }
         for wish in installed
@@ -899,26 +891,6 @@ impl Subscription {
     }
 }
 
-pub(super) fn admits_image(peer: &Peer, image: &views::Image) -> bool {
-    if !peer.verified.list_reason && views::has_reason(image) {
-        return false;
-    }
-    for packed in image.values() {
-        if !peer.verified.admits_label(&packed.existence)
-            || packed.rows.iter().chain(packed.support.values()).any(|r| {
-                !peer.verified.admits_label(&r.label)
-                    || r.fields
-                        .values()
-                        .flat_map(|f| &f.labels)
-                        .any(|l| !peer.verified.admits_label(l))
-            })
-        {
-            return false;
-        }
-    }
-    true
-}
-
 pub(super) struct PreviewRows {
     entries: Vec<client::ConfirmedRow>,
     reservation: tokio::sync::OwnedSemaphorePermit,
@@ -1068,7 +1040,7 @@ impl Preview {
             },
             super::outside_url,
         );
-        if needs_address || !admits_image(peer, &image) {
+        if needs_address || (!peer.verified.list_reason && views::has_reason(&image)) {
             return None;
         }
         // Speculative setters require per-space state and no policy bindings.
@@ -1117,12 +1089,9 @@ pub(super) fn visible_pins(
 }
 
 /// The classes of the rows that a page of hits comes from, which are not
-/// loaded. It keeps each label that the search asked for. A label beyond the
-/// limit of a delegated reader refuses the search, as it does when the rows
-/// are loaded.
+/// loaded. It keeps each label that the search asked for.
 struct StoredClasses<'a> {
     store: &'a LabelStore,
-    peer: &'a Peer,
     found: RefCell<BTreeMap<u32, TimedLabel>>,
 }
 
@@ -1133,11 +1102,7 @@ impl Classes for StoredClasses<'_> {
             return Some(label.clone());
         }
         let shape = super::cursor::resolved_class(self.store, class)?;
-        let label = super::bindings::portable(shape)?;
-        if !self.peer.verified.admits_label(&label) {
-            return None;
-        }
-        let label = labels.intern(label).ok()?;
+        let label = labels.intern(super::bindings::portable(shape)?).ok()?;
         found.insert(class, label.clone());
         Some(label)
     }
@@ -1150,7 +1115,6 @@ impl Projection {
     pub(super) fn prepare_search(
         &mut self,
         live: &Live,
-        peer: &Peer,
         request: &mut client::BrowserSubscription,
         installed: &InstancePlan,
         verified: &super::VerifiedPlan,
@@ -1236,7 +1200,6 @@ impl Projection {
         );
         let classes = StoredClasses {
             store: &self.classes,
-            peer,
             found: Default::default(),
         };
         let result = live
@@ -1297,9 +1260,6 @@ impl Projection {
                         &self.classes,
                         id,
                     )?)?;
-                    if !peer.verified.admits_label(&label) {
-                        return None;
-                    }
                     slot.insert(labels.intern(label).ok()?);
                 }
             }

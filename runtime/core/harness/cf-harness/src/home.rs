@@ -87,10 +87,7 @@ impl Home {
 
     /// The configuration. A home with none has an empty one.
     pub fn configuration(&self) -> Result<Configuration, String> {
-        // The file says whose commands have authority, and holds no secret.
-        let configuration: Configuration = read(&self.configuration_file(), Exposure::Read)?;
-        configuration.check()?;
-        Ok(configuration)
+        read(&self.configuration_file(), Exposure::Read)
     }
 
     /// The named profiles. A home with no file of them has none.
@@ -150,7 +147,7 @@ mod tests {
         let mut profile =
             serde_json::to_value(harness_kit::scenario::kit_base_profile().unwrap()).unwrap();
         profile["providers"] = serde_json::json!([{ "name": "bakery", "source": {
-            "tool_endpoint": { "connect": { "loopback": "127.0.0.1:1" },
+            "tool_endpoint": { "recipient":"deployment", "connect": { "loopback": "127.0.0.1:1" },
                                "secret": "a-secret-in-the-wrong-place" } } }]);
         let set = serde_json::json!({ "profiles": { "main": profile } });
         private::write(&home.profiles_file(), set.to_string().as_bytes()).unwrap();

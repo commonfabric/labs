@@ -108,9 +108,8 @@ pub enum Access { Allowed, Refused(Denied), Unknown([u8; 32]) }
 `can_access`, and the case `Unknown` in `Access` (`kernel/src/denied.rs`), which
 `check_read` and `may_send` (plan 6) return. With the memberships, `can_write`
 lets `Space(T)` into a field declared for Ana if Ana reads T. Encode the atom in
-`store/src/labels/codec.rs`, `protocol/src/payload/evidence.rs` and
-`exec/src/remote/wire.rs` (not in the last one if change 10 of plan 9 has
-landed). _Tests:_ kernel vectors for one clause, alternatives with a user, two
+`store/src/labels/codec.rs` and `protocol/src/payload/evidence.rs`.
+_Tests:_ kernel vectors for one clause, alternatives with a user, two
 spaces, a missing answer. +350 −60. _Person:_ nothing, as in 2 and 3a.
 
 **2. Data of a space carries the clause in memory.** `resolve` and `my_role` use
@@ -131,7 +130,7 @@ role cannot read the space. Until
 change 4, the callers of `members_label` replace `Space(here)` by the list of
 people, also inside a clause with alternatives: `User(Ana) or Space(here)`
 becomes Ana or one of the list. This change also removes the condition of
-EFFECT-2 that an `everyone` service takes requests only from a space that
+LABEL-8 that an `everyone` service takes requests only from a space that
 everybody may read (`SinkSpec::serves`). `may_send` still compares the label of
 the value with everyone.
 
@@ -183,11 +182,8 @@ and labs#11075.
 
 **3a. Membership of any space on the same server.** `Live` answers `Unknown`
 from the member table of that space, and a change of members evaluates the views
-that asked. [Plan 16](16-groups.md) adds groups to the same lookup. Remove the
-role leases, which nothing uses: only `bind_remote_membership` adds one, and
-nothing calls it. That is `RoleLease`, `RoleCache`, `RoleCheck`, `Fence`,
-`bind_remote_membership`, and their test in `d51_cross_server.rs`. Between
-servers all stays as today: the list of people, and 15 seconds for exports
+that asked. [Plan 16](16-groups.md) adds groups to the same lookup. Between
+servers the list of people and 15 seconds for exports stay in effect
 (`LEASE`, `consumer/images.rs`). _Tests:_ `server/tests/live_multi_space.rs`:
 joining, leaving. +250 −650. Depends on 2.
 
@@ -273,7 +269,7 @@ reports a private condition (D18), and says nothing about a text that is built
 from a private value, although the server refuses both beside a public write.
 With this change it reports both, because the length of the text sets an amount.
 
-_Tests:_ `exec/tests/execution/handler_admission.rs`, then the four places. Ana
+_Tests:_ `exec/tests/execution/handler_admission.rs`, then the five places. Ana
 pushes a private price and a public name; Ben reads the name, and can sort and
 remove. Ben receives the same for both values of a secret: the [example](#today)
 from a button, a query and a stored field; a shared write under a private
@@ -302,9 +298,9 @@ besides the owner can, a press that changes a row from before change 1 of plan
 way to give those rows the name of whoever they belong to.
 
 _Person:_ the private price. +500 −250. Depends on 2,
-3a, 5b, change 5 of plan 1 and change 1 of plan 4. Merge on the same day as
-plan 3, change 5: until then a button stores a private value that it passes on
-without its limits. Change 3 of plan 4 follows.
+3a, 5b and change 5 of plan 1. Merge on the same day as plan 3, change 5:
+until then a button stores a private value that it passes on without its limits.
+Change 3 of plan 4 follows.
 
 **6. An author can name the readers of another space.** `MembersOf<"orders">`
 stands in `Confidential` for "whoever may read the space of `orders`", an input
@@ -315,7 +311,7 @@ way out, `AllowListingSkip`. [Plan 16](16-groups.md#open) uses the same form
 with a role, `MembersOf<"family", "writer">`. _Where:_
 `compiler/src/types/annotations.rs`, which gives the atom `Space(S)` of the
 input, `compiler/src/types/exchange.rs`, and the check of rules in the verifier.
-The refusal of the rule names both declarations. _Tests,_ in the four places:
+The refusal of the rule names both declarations. _Tests,_ in the five places:
 the example with Carl, once without a declaration and once with each of the
 three. _Person:_ an item for each order, in a list that more people read. +450
 −40. Depends on 4 and 5.

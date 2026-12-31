@@ -49,6 +49,7 @@ fn clearance(now: u64) -> Clearance {
         &make_principal(now / 1000, &[secret()]),
         &[],
         Default::default(),
+        None,
     )
 }
 

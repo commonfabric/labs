@@ -16,8 +16,8 @@ import { coverageTools } from "./coverage.ts";
 /**
  * Cargo, with the toolchain each of `directories` (repository-relative)
  * resolves to and that toolchain's `llvm-tools` component, which measuring
- * Rust coverage needs. A directory holding no `rust-toolchain.toml`, such as
- * `.`, resolves to the toolchain the machine uses by default.
+ * Rust coverage needs. A directory that no `rust-toolchain.toml` covers
+ * resolves to the toolchain the machine uses by default.
  *
  * Opening it installs in each directory the toolchain the directory resolves
  * to, where the machine lacks it, which `rustup toolchain install` does from

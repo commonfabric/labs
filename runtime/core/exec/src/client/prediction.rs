@@ -20,13 +20,74 @@ pub enum Target {
     Field(RowKey, FieldId),
 }
 
+/// What the page shows where a gesture took place.
+pub(super) struct Place<'a> {
+    pub template: TemplateId,
+    pub row: Option<&'a OutputRow>,
+
+    /// The row that a person dropped, from any part of the page (CLIENT-143).
+    pub dropped: &'a PlanTable<Text, Datum>,
+}
+
+impl Evaluator<'_> {
+    /// Computes an argument from the row at the time of the gesture.
+    pub fn event_capture(
+        &self,
+        function: FunctionId,
+        template: TemplateId,
+        row: Option<&OutputRow>,
+        labels: &mut LabelDictionary,
+        observed: &mut Observations,
+    ) -> Result<Datum, Refusal> {
+        let plan = self.plan().executable();
+        let mut args = vec![];
+        if !plan.functions[function.0 as usize]
+            .body
+            .parameters
+            .is_empty()
+        {
+            let row = row.ok_or(Refusal::Missing)?;
+            let view = plan.templates[&template].view;
+            // Display columns can hold a released address or no address in
+            // place of the declared type. The verifier forbids reading them
+            // from a capture. Keep their labels and mark them unavailable in
+            // the argument only, so all other columns still get type checked.
+            let fields = row.fields()?;
+            let mut converted = None;
+            for (&id, value) in fields {
+                if matches!(*value.value, Value::Opaque(_) | Value::Undefined)
+                    && views::display_column(plan, view, id)
+                {
+                    let record = converted.get_or_insert_with(|| fields.clone());
+                    record.insert(
+                        id,
+                        Datum::new(Value::Reason(UnavailableReason::Error), value.label.clone()),
+                    );
+                }
+            }
+            args.push(match converted {
+                Some(record) => Datum::new(Value::Record(record), row.record.label.clone()),
+                None => row.record.clone(),
+            });
+        }
+        let run = self.capture_function(function, args, labels, BUDGET)?;
+        crate::cfc::event_admitted(&run, self.session.clearance(), labels)?;
+        observed.extend_reads(run.observations);
+        run.result.map_err(|_| Refusal::Refused)
+    }
+}
+
 /// Resolves one event record in binding order, preserving capture reads.
 #[cfg_attr(target_arch = "wasm32", inline(never))]
 pub(super) fn arguments(
     browser: &BrowserSession,
     gesture: &Gesture,
     binding: &EventBinding,
-    row: Option<&OutputRow>,
+    Place {
+        row,
+        dropped,
+        template,
+    }: Place,
     evaluator: &Evaluator,
     labels: &mut LabelDictionary,
     observed: &mut Observations,
@@ -92,18 +153,26 @@ pub(super) fn arguments(
             }
             EventArgument::Handle { name } => {
                 let reference = gesture.handles.get(name).ok_or(Refusal::Refused)?;
-                let mounted = row.ok_or(Refusal::Refused)?;
                 let value = Value::Reference(reference.clone());
-                if matches!(reference, Reference::Row(key) if Some(key) == owner) {
-                    Datum::new(value, mounted.record.label.clone())
-                } else {
-                    mounted
-                        .fields()?
-                        .values()
-                        .find(|field| *field.value == value)
-                        .ok_or(Refusal::Refused)?
-                        .clone()
+                let value = match row {
+                    _ if gesture.event_type.index_key() == b"cf-drop" => dropped.get(name).cloned(),
+                    Some(mounted) if matches!(reference, Reference::Row(key) if Some(key) == owner) => {
+                        Some(Datum::new(value, mounted.record.label.clone()))
+                    }
+                    Some(mounted) => {
+                        let mut fields = mounted.fields()?.values();
+                        fields.find(|field| *field.value == value).cloned()
+                    }
+                    None => None,
+                };
+                let value = value.ok_or(Refusal::Refused)?;
+                if !crate::cfc::readable(&value, evaluator.session.clearance(), labels)
+                    .map_err(|_| Refusal::Refused)?
+                {
+                    return Err(Refusal::Refused);
                 }
+                let label = value.label.clone();
+                in_detail(plan, input, value, label)
             }
             EventArgument::Payload { name }
                 if name.index_key() == b"detail"
@@ -138,7 +207,6 @@ pub(super) fn arguments(
                             .collect(),
                     )),
                 };
-                // A single-field record carries the scalar from a component event.
                 if matches!(plan.types[input.ty.0 as usize], TypeDef::Principal) {
                     let Value::Text(did) = &*datum.value else {
                         return Err(Refusal::Refused);
@@ -147,32 +215,12 @@ pub(super) fn arguments(
                     commonfabric_core_identity::parse_mldsa65_did(&text)
                         .map_err(|_| Refusal::Refused)?;
                     wrap(Value::Principal(did.clone()))
-                } else if let TypeDef::Record { fields } = &plan.types[input.ty.0 as usize]
-                    && fields.len() == 1
-                    && !matches!(*datum.value, Value::Record(_))
-                {
-                    wrap(Value::Record(PlanTable::from([(
-                        *fields.keys().next().unwrap(),
-                        datum,
-                    )])))
                 } else {
-                    datum
+                    in_detail(plan, input, datum, supplied)
                 }
             }
             EventArgument::Compute { function } => {
-                let args = if evaluator.plan().executable().functions[function.0 as usize]
-                    .body
-                    .parameters
-                    .is_empty()
-                {
-                    Vec::new()
-                } else {
-                    vec![row.ok_or(Refusal::Missing)?.record.clone()]
-                };
-                let run = evaluator.capture_function(*function, args, labels, BUDGET)?;
-                crate::cfc::event_admitted(&run, evaluator.session.clearance(), labels)?;
-                observed.extend_reads(run.observations);
-                run.result.map_err(|_| Refusal::Refused)?
+                evaluator.event_capture(*function, template, row, labels, observed)?
             }
         };
         // The verifier admits an optional expression for a sparse field.
@@ -198,6 +246,19 @@ pub(super) fn arguments(
         fields.insert(field.0, value);
     }
     Ok(fields)
+}
+
+/// A record with one field carries the value of a component event in `detail`.
+fn in_detail(plan: &ExecutablePlan, input: &FieldType, value: Datum, label: TimedLabel) -> Datum {
+    match &plan.types[input.ty.0 as usize] {
+        TypeDef::Record { fields }
+            if fields.len() == 1 && !matches!(*value.value, Value::Record(_)) =>
+        {
+            let field = *fields.keys().next().unwrap();
+            Datum::new(Value::Record(PlanTable::from([(field, value)])), label)
+        }
+        _ => value,
+    }
 }
 
 /// The browser sends the four values of a selection. A handler that takes the
@@ -472,17 +533,17 @@ pub(super) fn dependencies(
 /// A tombstone records a known removal. A window can otherwise show
 /// the handle of a row without supplying the row to this recipient.
 pub(super) fn missing(run: &crate::runtime::Run, world: &World) -> bool {
-    run.observations.rows.iter().any(|key| {
-        !world.rows.contains_key(key)
-            && !world.tombstones.contains_key(key)
-            && !run.observations.allocations.contains_key(&key.id)
-    })
+    run.observations.missing_list
+        || run.observations.rows.iter().any(|key| {
+            !world.rows.contains_key(key)
+                && !world.tombstones.contains_key(key)
+                && !run.observations.allocations.contains_key(&key.id)
+        })
 }
 
 /// A shifted loop can no longer supply a provisional row to the next press.
 pub(super) enum Replayed {
-    /// Whether this prediction determines the tab values for the next press.
-    Applied(crate::runtime::Run, bool),
+    Applied(crate::runtime::Run),
     Shifted(crate::runtime::Run),
 }
 
@@ -514,6 +575,7 @@ impl Pending {
             &authority,
         );
         evaluator.origin = EventOrigin::Session;
+        evaluator.from_view = true;
         // Replay the session inputs the server received, even after another edit.
         // The lists are in `stated`.
         evaluator.session_inputs = Some(&self.session_values);
@@ -538,9 +600,6 @@ impl Pending {
             failed.insert(self.id.clone());
             return Some(Replayed::Shifted(run));
         }
-        let known = run.result.is_ok()
-            && !run.observations.time
-            && !tab_lists::reads_space(replay.plan.executable(), &run, &stated);
         // A later entry can already have made an event. Its stored changes
         // still count for prediction, but the press preceded its tab edits.
         if self.ordinal > replay.through {
@@ -573,16 +632,15 @@ impl Pending {
                 *after = world.rows.get(key).cloned();
             }
         }
-        Some(Replayed::Applied(run, known))
+        Some(Replayed::Applied(run))
     }
 
     pub(super) fn record(&mut self, plan: &ExecutablePlan, replay: Option<Replayed>) {
         if self.withdrawn {
             return;
         }
-        self.known = matches!(replay, Some(Replayed::Applied(_, true)));
         let run = match replay {
-            Some(Replayed::Applied(run, _)) => Some(run),
+            Some(Replayed::Applied(run)) => Some(run),
             Some(Replayed::Shifted(run)) => {
                 self.varied
                     .get_or_insert_with(PlanSet::new)
@@ -764,17 +822,17 @@ pub(super) fn visible_edits(
 fn unconfirmed(change: &mut RowChange, labels: &mut LabelDictionary) -> Result<(), Refusal> {
     let strip = |value: &mut Datum, labels: &mut LabelDictionary| {
         visit_value(value, &mut |part| {
-            part.label = labels
-                .without_authorship(&part.label)
-                .map_err(|_| Refusal::Refused)?;
+            let inputs = labels.observed(&part.label).map_err(|_| Refusal::Refused)?;
+            part.label = labels.computed(&inputs);
             Ok(())
         })
     };
     match change {
         RowChange::Create(_, row) => {
-            row.existence = labels
-                .without_authorship(&row.existence)
+            let inputs = labels
+                .observed(&row.existence)
                 .map_err(|_| Refusal::Refused)?;
+            row.existence = labels.computed(&inputs);
             for value in row.fields.values_mut() {
                 strip(value, labels)?;
             }

@@ -18,6 +18,11 @@ T-VIEW-31
 # server/src/directory/routing.rs.
 T-VIEW-32
 
+# Queries, views, and rules: a view outside the turn. Run by
+# server/src/directory/outside/tests.rs, and by the server comparing
+# eligible reads with copies under CF_CHECK_LOADS.
+T-VIEW-33
+
 # Client and rendering: native host, web views that only draw, and widgets.
 T-CLIENT-33
 T-CLIENT-34
@@ -156,3 +161,11 @@ T-STORE-36
 # harness/loop/tests/turn.rs, harness/records/tests/schemas.rs,
 # harness/skills/src/lib.rs and harness/cf-harness/tests/fabric.rs.
 T-TOOL-18
+
+# Who has a value that somebody stored in a private place.
+T-LABEL-46
+
+# Connection and compatibility: connecting again, and answers the client does
+# not know (CONN-27, CONN-28).
+T-CONN-18
+T-CONN-19

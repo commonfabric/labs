@@ -20,6 +20,14 @@ const utf8 = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
 /** A complete frame or slice of an owned frame. */
 export type Bytes = Uint8Array<ArrayBuffer>;
 
+/** Orders byte strings of one length as their bytes compare. */
+export function compareBytes(a: Bytes, b: Bytes) {
+  for (let i = 0; i < a.length; i++) {
+    if (a[i] !== b[i]) return a[i] - b[i];
+  }
+  return 0;
+}
+
 /** Connection-local address shared by a message and all its nested deltas. */
 export interface Session {
   /** Assigned by the welcome. Absence denotes session zero. */
@@ -344,10 +352,20 @@ export function deliveryFragment(
   bytes: Bytes,
   mode: number,
   ordinal: bigint,
+  recovered?: readonly boolean[],
 ): Bytes {
   const { kind, body } = readEnvelope(bytes);
   if (kind < 4 || kind > 7 || body.length < 8) {
     throw new TypeError("Expected a view delivery");
+  }
+  if (recovered) {
+    const writer = new FrameWriter();
+    writer.u8(kind | mode);
+    writer.u32(body.length + 4 + recovered.length);
+    writer.u64(ordinal);
+    writer.list(recovered, (answer) => writer.u8(Number(answer)));
+    writer.bytes(body.subarray(8));
+    return writer.finish();
   }
   const fragment = new Uint8Array(bytes);
   const discard = kind === 4 && baselineMode.get(bytes) === "discard";

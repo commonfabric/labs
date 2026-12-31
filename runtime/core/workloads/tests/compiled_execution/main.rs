@@ -62,7 +62,7 @@ fn counter_writes_render_and_confidential_events_cannot_write_public_state() {
     let session = Session::authenticated(
         "reader".into(),
         public.clone(),
-        Clearance::new(&make_principal(0, &[]), &[], MemoPosition::default()),
+        Clearance::new(&make_principal(0, &[]), &[], MemoPosition::default(), None),
         vec![],
         vec![],
         0,
@@ -373,6 +373,7 @@ impl Survey {
                         &make_principal(0, &[Atom::User("alice".into())]),
                         &required,
                         MemoPosition::default(),
+                        None,
                     ),
                 );
             }
@@ -466,6 +467,7 @@ impl Survey {
                 &make_principal(0, &[Atom::User(self.viewer.into())]),
                 &[],
                 MemoPosition::default(),
+                None,
             ),
             vec![1],
             vec![],
@@ -1215,6 +1217,7 @@ fn fabrichat_routes_thread_input_and_keeps_both_drafts_private() {
         &make_principal(0, &[Atom::User("bob".into())]),
         &[],
         MemoPosition::default(),
+        None,
     );
     for draft in [room, thread] {
         assert!(
@@ -1328,7 +1331,7 @@ fn mixed_list_requires_certified_titles_and_filters_edited_rows_in_order() {
         rendered(&page, number(7.));
         let failed = page.iter().filter(|c| {
             matches!(c, render::Command::Minimum { text: Some(shown), .. }
-                if *shown.value == text("This item is not available."))
+                if *shown.value == text("This page does not exist, or you cannot open it."))
         });
         assert_eq!(failed.count(), 1);
     };
@@ -2194,6 +2197,7 @@ fn only_reviewed_writers_can_post_edit_and_obliterate_the_same_body() {
                 &make_principal(0, &[Atom::User(actor.into())]),
                 &[],
                 MemoPosition::default(),
+                None,
             ),
             vec![1],
             vec![],
@@ -4655,7 +4659,7 @@ fn t_lang_24_browser_switches_the_slot_and_restores_only_its_own_session_flag() 
             assert!(mounts.is_empty());
             // Both views show the text. The title is a value, and one that is
             // not available shows nothing.
-            let failed = text("This item is not available.");
+            let failed = text("This page does not exist, or you cannot open it.");
             let texts = batch.children.iter().filter_map(|c| match c {
                 Command::Minimum { text, .. } => text.as_ref(),
                 _ => None,

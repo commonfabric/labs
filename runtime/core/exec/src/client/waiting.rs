@@ -56,7 +56,7 @@ pub(super) struct Waiting {
     /// The earlier press that this one repeats.
     pub repeats: Option<Vec<u8>>,
 
-    /// Whether the press that it repeats was refused.
+    /// Whether the press has lost its target or an answer that it needs.
     pub over: bool,
 }
 
@@ -79,8 +79,8 @@ pub struct Wait {
 
 impl Waiting {
     /// Takes over what an answer says about other presses and about rows.
-    pub fn settle(&mut self, rejected: &PlanSet<Vec<u8>>, rekeys: &PlanMap<Id, Id>) {
-        self.over |= (self.repeats.as_ref()).is_some_and(|id| rejected.contains(id));
+    pub fn settle(&mut self, rejected: &PlanMap<Vec<u8>, Reason>, rekeys: &PlanMap<Id, Id>) {
+        self.over |= (self.repeats.as_ref()).is_some_and(|id| rejected.contains_key(id));
         for overlay in &mut self.lists.edits {
             rekey_edits(&mut overlay.edits, rekeys);
         }

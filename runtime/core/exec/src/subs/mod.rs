@@ -665,7 +665,7 @@ fn refresh(
                 delivery
                     .render
                     .changes
-                    .push(Change::Refused { event: None });
+                    .push(Change::ViewRefused { subscription: id });
             }
             entry.refused = true;
         }

@@ -104,7 +104,7 @@ pub struct ComposedBatch {
 
 /// Stands at the position of a child that cannot be drawn (CLIENT-41). The
 /// text is the same for every reason.
-pub(crate) const UNAVAILABLE: &str = "This item is not available.";
+pub(crate) const UNAVAILABLE: &str = "This page does not exist, or you cannot open it.";
 
 #[derive(Clone)]
 struct Child {
@@ -497,7 +497,16 @@ impl<'a> Frame<'a> {
                         let bound = evaluator.plan().sub_plans.get(use_id);
                         let bound = bound.ok_or(Refusal::Missing)?;
                         target = bound.target.clone();
-                        inputs = bindings.clone();
+                        let SubPlanTarget::Plan { hash } = target else {
+                            return Err(Refusal::Missing);
+                        };
+                        // A reference numbers its inputs by the contract.
+                        for (field, value) in bindings {
+                            let field = ExportFieldId(field.0);
+                            let input = self.snapshot.slot_input(hash, field);
+                            let input = input.ok_or(Refusal::Missing)?;
+                            inputs.insert(input, value.clone());
+                        }
                     }
                 }
                 for (input, binding) in &sub.bindings {
@@ -934,7 +943,7 @@ impl Evaluator<'_> {
                     return Err(Refusal::InvalidInput);
                 }
                 let values = record.get_or_insert_with(|| columns.clone());
-                let label = cfc::join(labels, &value.label, &inner.label)?;
+                let label = cfc::observe(labels, &inner.label, &value.label)?;
                 let mut payload = inner.clone();
                 payload.label = label;
                 values.insert(id, payload);

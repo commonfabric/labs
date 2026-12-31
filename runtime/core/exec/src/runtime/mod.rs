@@ -40,14 +40,14 @@ mod withheld;
 mod world;
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) use machine::Projection;
+#[cfg(not(target_arch = "wasm32"))]
+pub use machine::{CallCounts, RepeatedCalls};
 
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) struct DisplayReads {
     pub slots: Vec<bool>,
     pub display: commonfabric_core_kernel::Clearance,
 }
-#[cfg(any(feature = "server", not(target_arch = "wasm32")))]
-pub(crate) use commonfabric_core_kernel::links::DIRECT_EVENT;
 pub use commonfabric_core_kernel::links::direct_event;
 pub(crate) use commonfabric_core_kernel::links::is_direct_event;
 pub(crate) use machine::{ExecutionOrigin, Handed, KnownWrites, Positions, QueryInputs, execute};
@@ -89,6 +89,8 @@ pub struct Observations {
     pub people: bool,
     /// Whether the handler read the event clock on the path it took.
     pub time: bool,
+    /// A prediction reached a scan or seek without its complete input.
+    pub missing_list: bool,
     /// Whether the run read anything else that its own space stores. Every
     /// read counts, except those that the machine knows to be something else.
     pub stored: bool,
@@ -134,6 +136,7 @@ impl Observations {
         self.instances.extend(other.instances);
         self.people |= other.people;
         self.time |= other.time;
+        self.missing_list |= other.missing_list;
         self.stored |= other.stored;
         other.allocations
     }

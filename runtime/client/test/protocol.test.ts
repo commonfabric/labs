@@ -146,8 +146,32 @@ describe("protocol", () => {
       clientEventId: "62",
       kind: "refused",
       generation: 1n,
-      reason: { class: "unavailable" },
+      reason: { class: "unknown" },
     }]);
+  });
+
+  it("reads an outcome of an unknown kind, and the outcome after it (CONN-28)", () => {
+    const frame = messages.find((m) => m.kind === "frame")!;
+    const outcomes = [
+      { clientEventId: "62", kind: "unknown" as const },
+      { clientEventId: "63", kind: "fault" as const, generation: 1n },
+    ];
+    const result = decodeServerMessage(encodeMessage({ ...frame, outcomes }));
+    if (result.kind !== "frame") throw new Error("Missing event frame");
+    expect(result.outcomes).toEqual(outcomes);
+  });
+
+  it("reads a refusal with an unknown reason as a refusal of that request (CONN-28)", () => {
+    const refusal = {
+      kind: "refusal" as const,
+      seq: 3n,
+      subId: 1,
+      requestId: 12,
+      reason: "refused" as const,
+    };
+    const unknown = { ...refusal, code: "unknown" as const };
+    expect(decodeServerMessage(encodeMessage(unknown))).toEqual(unknown);
+    expect(decodeServerMessage(encodeMessage(refusal))).toEqual(refusal);
   });
 
   it("reads that a committed event lost a value, and skips an unknown tag", () => {
@@ -228,7 +252,7 @@ describe("protocol", () => {
     }
   });
 
-  it("keeps the class of a reason whose case it does not know", () => {
+  it("keeps a future session or unsupported case but needs a known role", () => {
     const frame = messages.find((m) => m.kind === "frame")!;
     const encode = (reason: Reason) =>
       encodeMessage({
@@ -251,6 +275,22 @@ describe("protocol", () => {
     if (outcome.kind !== "refused") throw new Error("Missing refusal");
     expect(outcome.reason).toEqual({ class: "session" });
     expect(encode(outcome.reason)).toEqual(encoded);
+    for (
+      const reason of [
+        { class: "role", case: "owner" },
+        { class: "unsupported", case: "branch" },
+      ] as const
+    ) {
+      const frame = encode(reason);
+      frame[offset] = 255;
+      const decoded = decodeServerMessage(frame);
+      if (decoded.kind !== "frame") throw new Error("Missing frame");
+      const [refused] = decoded.outcomes;
+      if (refused.kind !== "refused") throw new Error("Missing refusal");
+      expect(refused.reason).toEqual({
+        class: reason.class === "role" ? "unavailable" : "unsupported",
+      });
+    }
   });
 
   it("round-trips every CALL-29 bound with its value", () => {
@@ -265,6 +305,7 @@ describe("protocol", () => {
       "call-depth",
       "value-depth",
       "daily-calls",
+      "delegation-lifetime-ms",
     ]);
     for (const limit of limits) {
       const message = {
@@ -280,10 +321,28 @@ describe("protocol", () => {
     }
   });
 
+  it("round trips the label of a refusal without a detail", () => {
+    const reply = {
+      kind: "refused",
+      generation: 1n,
+      reason: { class: "budget" },
+      dispositionLabel: { id: 1, label: "0000000000000000" },
+    } as const;
+    const w = new FrameWriter("payload");
+    writeResponse(w, reply);
+    expect(readResponse(new FrameReader(w.finish(), "payload"))).toEqual(reply);
+    expect(() =>
+      writeResponse(new FrameWriter("payload"), {
+        ...reply,
+        kind: "undisclosed",
+      })
+    ).toThrow();
+  });
+
   it("validates observations even when it skips a future bound", async () => {
     const path = new URL("../../core/server/tests/limits.hex", import.meta.url);
     const vectors = (await Deno.readTextFile(path)).trim().split("\n");
-    expect(vectors.length).toBe(limits.length + 4);
+    expect(vectors.length).toBe(limits.length + 6);
     for (const [index, vector] of vectors.entries()) {
       const w = new FrameWriter("payload");
       w.blob(Uint8Array.fromHex(vector));
@@ -317,7 +376,7 @@ describe("protocol", () => {
     }
   });
 
-  it("reads a label with every kind of integrity claim", async () => {
+  it("reads a caveat and every kind of integrity claim", async () => {
     const path = new URL(
       "../../core/protocol/tests/label.hex",
       import.meta.url,
@@ -859,18 +918,29 @@ describe("browserCoreCodec.decodeChanges", () => {
   it("distinguishes lost text from a refusal of one view", () => {
     const write = new FrameWriter("payload");
     write.u32(0);
-    write.u32(2);
+    write.u32(5);
     write.u8(15);
     write.u8(16);
     write.u32(7);
+    write.u8(17);
+    write.u32(8);
+    write.u8(18);
+    write.identifier("020703");
+    write.u8(8);
+    write.bool(true);
+    write.identifier("ab");
+    write.u8(12);
+    write.blob(Uint8Array.of(0));
     const { changes } = abi.browserCoreCodec.decodeChanges(write.finish());
     expect(changes).toEqual([
       { kind: "Refused", event: undefined, reason: textLost },
+      { kind: "ViewRefused", subId: 7 },
+      { kind: "Ended", subId: 8 },
+      { kind: "Unreturned", event: "020703" },
       {
         kind: "Refused",
-        subId: 7,
-        event: undefined,
-        reason: { class: "policy" },
+        event: "ab",
+        reason: { class: "session", case: "ended" },
       },
     ]);
   });

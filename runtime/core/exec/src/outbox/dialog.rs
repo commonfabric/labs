@@ -802,7 +802,7 @@ impl Turn<'_, '_> {
         Ok(dest.expires_at_ms > now
             && (!external || !sink.repeatable)
             && !sink.integrity.iter().any(IntegrityAtom::is_of_one_value)
-            && senders.admits(self.dialog.principal, false)
+            && senders.admits(self.dialog.principal, Role::Writer)
             && senders.may_send(sink, self.dialog.principal, &value, now))
     }
 
@@ -813,8 +813,11 @@ impl Turn<'_, '_> {
             site: dest.site,
             ordinal: 0,
             payload_bytes: payload,
+            replay_key: Vec::new(),
             request_label: class,
             expires_at_ms: dest.expires_at_ms,
+            response_role: None,
+            response_plan: None,
             response_target: EventTarget {
                 instance: self.dialog.instance,
                 handler: dest.receiver,

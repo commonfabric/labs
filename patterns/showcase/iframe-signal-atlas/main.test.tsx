@@ -20,7 +20,7 @@ export const scene =
     return [
       a.sends(p.start, undefined),
       b.sends(p.start, undefined),
-      r.sends(p.start, undefined).refused("role"),
+      r.sends(p.start, undefined),
       a.sends(p.setTime, { value: 25 }),
       b.sees(p.cursor, 72),
       a.sends(p.bookmark, {

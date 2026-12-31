@@ -72,12 +72,29 @@ export const Sign = pattern((
         {!s.open && (
           <div style="display:grid;gap:14px;margin-top:10px">
             <div role="group" aria-label="Its pot">
-              <h3 style={H3}>Its pot</h3>
+              <div style={ROW}>
+                <h3 style={H3}>Its pot</h3>
+                <span data-pending-output="pot" style={NOTE}>
+                  {s.myPot === 0
+                    ? "Clay pot"
+                    : s.myPot === 1
+                    ? "Jam jar"
+                    : s.myPot === 2
+                    ? "Mug"
+                    : s.myPot === 3
+                    ? "Tea tin"
+                    : "Blue pot"}
+                </span>
+              </div>
               <div style="display:flex;flex-wrap:wrap;gap:8px;margin-top:6px">
                 <button
                   type="button"
                   aria-label="Clay pot"
                   aria-pressed={s.myPot === 0}
+                  data-pending-group="pot"
+                  data-pending-pressed="true"
+                  data-pending-rest="false"
+                  data-pending-text="Clay pot"
                   onClick={() => s.choosePot({ pot: 0 })}
                   style={potButton(s.myPot === 0)}
                 >
@@ -89,6 +106,10 @@ export const Sign = pattern((
                   type="button"
                   aria-label="Jam jar"
                   aria-pressed={s.myPot === 1}
+                  data-pending-group="pot"
+                  data-pending-pressed="true"
+                  data-pending-rest="false"
+                  data-pending-text="Jam jar"
                   onClick={() => s.choosePot({ pot: 1 })}
                   style={potButton(s.myPot === 1)}
                 >
@@ -100,6 +121,10 @@ export const Sign = pattern((
                   type="button"
                   aria-label="Mug"
                   aria-pressed={s.myPot === 2}
+                  data-pending-group="pot"
+                  data-pending-pressed="true"
+                  data-pending-rest="false"
+                  data-pending-text="Mug"
                   onClick={() => s.choosePot({ pot: 2 })}
                   style={potButton(s.myPot === 2)}
                 >
@@ -111,6 +136,10 @@ export const Sign = pattern((
                   type="button"
                   aria-label="Tea tin"
                   aria-pressed={s.myPot === 3}
+                  data-pending-group="pot"
+                  data-pending-pressed="true"
+                  data-pending-rest="false"
+                  data-pending-text="Tea tin"
                   onClick={() => s.choosePot({ pot: 3 })}
                   style={potButton(s.myPot === 3)}
                 >
@@ -122,6 +151,10 @@ export const Sign = pattern((
                   type="button"
                   aria-label="Blue pot"
                   aria-pressed={s.myPot === 4}
+                  data-pending-group="pot"
+                  data-pending-pressed="true"
+                  data-pending-rest="false"
+                  data-pending-text="Blue pot"
                   onClick={() => s.choosePot({ pot: 4 })}
                   style={potButton(s.myPot === 4)}
                 >

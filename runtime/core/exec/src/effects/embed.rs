@@ -7,6 +7,23 @@ use crate::Refusal;
 #[cfg(not(target_arch = "wasm32"))]
 pub use index::*;
 
+/// Encodes one finite vector for storage as the answer of a service (SEARCH-6).
+#[cfg(not(target_arch = "wasm32"))]
+pub fn encode_embedding_components(
+    dimension: usize,
+    components: &[f32],
+) -> Result<Vec<u8>, Refusal> {
+    if dimension == 0 || components.len() != dimension || !components.iter().all(|v| v.is_finite())
+    {
+        return Err(Refusal::InvalidInput);
+    }
+    Ok(components
+        .iter()
+        .copied()
+        .flat_map(f32::to_be_bytes)
+        .collect())
+}
+
 /// A frame contains exactly one big-endian binary32 per bound dimension.
 /// The binding supplies all metadata, including the length (SEARCH-6).
 pub fn decode_embedding_components(

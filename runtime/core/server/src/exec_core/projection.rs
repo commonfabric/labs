@@ -132,6 +132,27 @@ fn a_departure_invalidates_both_loads_of_a_refresh() {
 }
 
 impl Read<'_> {
+    fn released_page(&self, k: RelationKey, owner: &[u8; 32]) -> Option<&world::ReleasedPage> {
+        self.host
+            .released_page
+            .as_ref()
+            .filter(|page| page.at(self.root, k, owner))
+    }
+
+    pub(super) fn collection_len(
+        &self,
+        snapshot: &binding::Snapshot,
+        k: RelationKey,
+        owner: &[u8; 32],
+    ) -> binding::Result<usize> {
+        if !binding::is_unwanted()
+            && let Some(page) = self.released_page(k, owner)
+        {
+            return Ok(page.count());
+        }
+        snapshot.collection_len_in(self.root, k, owner)
+    }
+
     /// Whether the viewer's page can show why a list has no rows.
     pub(super) fn list_reasons(&self) -> bool {
         let session = self.roots.sessions.get(&self.actor.id);
@@ -208,9 +229,14 @@ impl Read<'_> {
         let mut rows = Vec::new();
         let mut references = BTreeMap::new();
         let mut targets = BTreeSet::new();
+        let k = key(plan, source);
+        let shared = scope
+            .selection
+            .directory
+            .as_ref()
+            .and_then(|d| self.released_page(k, &d.collection_instance(source)));
         for id in ids {
-            let Some(row) = pages.get(self.root, snapshot, key(plan, source), id.as_bytes())?
-            else {
+            let Some(row) = pages.read_page(self.root, snapshot, shared, k, id.as_bytes())? else {
                 return Ok(None);
             };
             if target.is_some() {
@@ -492,9 +518,17 @@ impl Read<'_> {
             session: _,
             identity: _,
         } = self;
+        // A public address in a stored row follows the position of that
+        // row. A private opening reads its audience through targets_read.
+        let addresses_only = *opens_parts
+            && plan.inputs.values().all(|input| input.wish.is_none())
+            && self
+                .assets
+                .entries
+                .get(&demand.subscription.plan)
+                .is_some_and(|asset| asset.addresses_only());
         let elsewhere = *join_responses
-            || *project_children
-            || *opens_parts
+            || (*project_children || *opens_parts) && !addresses_only
             || !missing_requests.is_empty()
             || !applied.is_empty()
             || !member_interfaces.is_empty()
@@ -676,11 +710,11 @@ impl Read<'_> {
             columns::Source::Store(self.store),
         );
         if demand.join_responses {
-            viewer.reader.answers = Some(AnswerReaders {
-                instance: self.policy.instance,
-                actor: self.actor.principal,
-                delegated: self.roots.reader(self.actor),
-            });
+            viewer.reader.answers = Some(AnswerReaders::for_page(
+                self.policy.instance,
+                self.actor,
+                self.roots,
+            ));
         }
         let mut projection = worlds.project_without(
             &demand.optional,
@@ -692,7 +726,9 @@ impl Read<'_> {
             None,
         )?;
         demand.begin(self.policy.time);
-        if self.host.has_instances(self.policy.instance) {
+        if self.host.has_instances(self.policy.instance)
+            || super::composition::lists_absent(verified)
+        {
             let read = demand.shows_exports.then_some(self);
             demand.cache.park();
             self.host.compose_inputs(
@@ -859,6 +895,7 @@ impl Read<'_> {
                 ))
             });
             if let Some(requests) = &requests {
+                self.host.effects.bind_embeddings(plan, world, dictionary);
                 demand.expiry.include(requests.expiry());
             }
             world.requests = requests
@@ -870,22 +907,37 @@ impl Read<'_> {
             // that its own views look up.
             let has_editor = plan.shared_editors().next().is_some();
             let wishes = demand.wishes.clone();
-            let externals = self.resolve_handles(
-                verified,
-                &supplied,
-                world,
-                &session,
-                dictionary,
-                worlds,
-                demand,
-                &|wish| has_editor || wishes.contains(&wish),
-                (&Trail::new(self.policy.instance), false),
-            )?;
-            if !externals.is_empty() || demand.targets_read.len() > before_handles {
-                demand.cache.park();
+            let addresses_only = demand.opens_parts
+                && wishes.is_empty()
+                && self
+                    .assets
+                    .entries
+                    .get(&verified.hash())
+                    .is_some_and(|asset| asset.addresses_only());
+            if !addresses_only {
+                let externals = self.resolve_handles(
+                    verified,
+                    &supplied,
+                    world,
+                    &session,
+                    dictionary,
+                    worlds,
+                    demand,
+                    &|wish| has_editor || wishes.contains(&wish),
+                    (&Trail::new(self.policy.instance), false),
+                )?;
+                if !externals.is_empty() || demand.targets_read.len() > before_handles {
+                    demand.cache.park();
+                }
+            }
+            if super::composition::lists_absent(plan) {
+                let clearance = session.clearance();
+                super::composition::named_lists(verified, clearance, dictionary, world)?;
             }
             let bindings = BTreeMap::new();
             let authority = BTreeMap::new();
+            // The mounted instances are parts of the same page.
+            let calls = Default::default();
             let request = &demand.subscription.clone();
             let params = request
                 .params
@@ -988,6 +1040,7 @@ impl Read<'_> {
                 evaluator.world = scoped.as_ref().unwrap_or(evaluator.world);
                 evaluator.query_bindings = Some(&provider);
                 evaluator.postings = postings.as_ref();
+                evaluator.repeated_calls = Some(&calls);
                 // The template walk returns only evaluator refusals. Carry a
                 // storage failure back to the enclosing snapshot unchanged.
                 let mut page_error = None;
@@ -1263,10 +1316,7 @@ impl Read<'_> {
                 walk,
                 Err(Refusal::Refused | Refusal::InvalidInput | Refusal::Missing)
             ) && ((self.host.has_instances(self.policy.instance) || demand.reads_members)
-                && world
-                    .member_unavailable
-                    .values()
-                    .any(|v| !matches!(*v.value, commonfabric_core_exec::Value::Bool(false)))
+                && world.lacks_member()
                 || provider::hides_instance_input(plan, world, session.clearance(), dictionary)?)
             {
                 // A page with an instance input that this reader may not read
@@ -1300,7 +1350,7 @@ impl Read<'_> {
                     && world.visible(&display, dictionary);
                 return Err(Box::new(failure.reached(bound, visible)));
             }
-            let evaluator = Evaluator::new(
+            let mut evaluator = Evaluator::new(
                 verified,
                 world,
                 &session,
@@ -1308,6 +1358,7 @@ impl Read<'_> {
                 &bindings,
                 &authority,
             );
+            evaluator.repeated_calls = Some(&calls);
             let mut parts = Default::default();
             let mounts = if demand.project_children || demand.opens_parts {
                 // A mounted reader shares one authorized snapshot per projection.
@@ -1340,37 +1391,55 @@ impl Read<'_> {
                     self.host.publication.role_revision,
                 );
                 let draws = demand.project_children;
-                let mut children = mounts::Windows {
-                    owners: Some(owners),
-                    previous,
-                    read: self,
-                    demand,
-                    worlds,
-                    applied: &mut applied,
-                    places: mounts::Places::naming_parts(
-                        self.roots
-                            .sessions
-                            .get(&self.actor.id)
-                            .is_none_or(|verified| verified.failed_parts),
-                    ),
+                let opens = demand.opens_parts;
+                let collect = |part_targets: Option<&binding::Snapshot<'_>>| {
+                    let mut children = mounts::Windows {
+                        part_targets,
+                        has_external_instances: None,
+                        owners: Some(owners),
+                        previous,
+                        read: self,
+                        demand,
+                        worlds,
+                        applied: &mut applied,
+                        places: mounts::Places::naming_parts(
+                            self.roots
+                                .sessions
+                                .get(&self.actor.id)
+                                .is_none_or(|verified| verified.failed_parts),
+                        ),
+                    };
+                    let parts = mounts::collect(
+                        &mut children,
+                        &evaluator,
+                        request,
+                        &display,
+                        &result,
+                        dictionary,
+                        &mounts::Roster::new(&with_members),
+                    )?;
+                    Some((parts, draws.then_some(children.places)))
                 };
-                parts = mounts::collect(
-                    &mut children,
-                    &evaluator,
-                    request,
-                    &display,
-                    &result,
-                    dictionary,
-                    &mounts::Roster::new(&with_members),
-                )
+                // Look up every part on the same snapshot, including the
+                // decision that this space holds no external references.
+                let (addresses, places) = if opens {
+                    self.store.read(|snapshot| Ok(collect(Some(snapshot))))?
+                } else {
+                    collect(None)
+                }
                 .ok_or("Child projection unavailable")?;
-                draws.then_some(children.places)
+                parts = addresses;
+                places
             } else {
                 views::check(evaluator, request, display, &result, dictionary)
                     .map_err(|e| Failure::new("check_sinks", e).at("projection", request.view))?;
                 None
             };
             views::release_parts(&mut result, &parts);
+            // `prediction_rows` compares stored rows with these columns.
+            if demand.project_children && demand.prediction.is_empty() {
+                views::empty_captures(plan, &mut result, dictionary);
+            }
             self.release_links(
                 plan,
                 &mut result,
@@ -1666,6 +1735,7 @@ impl ExecSpaceCore {
             read.labels,
             actor,
             policy_time(read.sequencer)?,
+            host.roots.limit(actor).as_ref(),
         )?;
         let installation = &host.installations[&policy.instance];
         let mut demand = Demand::new(
@@ -1926,11 +1996,12 @@ impl ExecSpaceCore {
                 projections,
             )
         }))?;
-        let bytes = commonfabric_core_abi::encode_frame_for(
-            &delivery,
-            &BrowserBindings::delivery_labels(&host.roots, &host.assets, peer, reader)?,
-        )
-        .ok_or("Invalid resume frame")?;
+        let bytes = view_encoding(&host.roots, peer)
+            .frame(
+                &delivery,
+                &BrowserBindings::delivery_labels(&host.roots, &host.assets, peer, reader)?,
+            )
+            .ok_or("Invalid resume frame")?;
         let ServerMessage::Frame(frame) = ServerMessage::decode(&bytes)? else {
             return Err("Expected resume frame".into());
         };

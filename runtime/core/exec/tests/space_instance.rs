@@ -5,10 +5,9 @@
 use std::{fs, path::PathBuf};
 
 use commonfabric_core_exec::space_instance::{
-    ChangeCause, Genesis, Me, Member, PrincipalId, Review, ReviewError, ReviewEvidence,
-    ReviewSurface,
+    ChangeCause, Genesis, Me, Member, PrincipalId, Review, ReviewError, ReviewSurface,
     Role::*,
-    Session, SpaceInstance, SpaceMessageKind,
+    Session, SignedReview, SpaceInstance, SpaceMessageKind,
     SpaceVerb::{self, *},
     SpaceVerbId,
     Subject::{Everyone, Principal},
@@ -101,8 +100,8 @@ fn session(principal: PrincipalId) -> Session {
     }
 }
 
-fn signed(review: Review, actor: PrincipalId) -> ReviewEvidence {
-    ReviewEvidence {
+fn signed(review: Review, actor: PrincipalId) -> SignedReview {
+    SignedReview {
         review,
         key: vec![],
         signature: signature(
@@ -139,7 +138,7 @@ fn call(
     actor: PrincipalId,
     event: u8,
     verb: SpaceVerb,
-    evidence: Option<&ReviewEvidence>,
+    evidence: Option<&SignedReview>,
 ) -> Outcome {
     space
         .invoke(&Crypto, session(actor), &[event; 16], verb, evidence, 110)
@@ -393,13 +392,31 @@ fn t_space_7_binds_review_to_the_arguments_and_retries_to_the_actor_and_target()
         (None, Some(Reader), Some(ReviewSurface::Terminal))
     );
     let mut bytes = space_review_signing_bytes(&evidence.review);
-    bytes.extend(evidence.signature);
+    bytes.extend(&evidence.signature);
     assert_eq!(record.evidence_digest, Some(content_hash(&bytes)));
     committed(reviewed(&mut s, A, 8, grant));
     assert_eq!(s.changes(A).unwrap().len(), 2);
-    // B reads the space, so deleting it needs evidence (SPACE-26).
     refused(call(&mut s, A, 9, Delete(ID), None), Evidence);
     assert!(s.space(A).is_ok());
+    committed(reviewed(&mut s, A, 10, Revoke(Principal(B))));
+    refused(call(&mut s, A, 11, grant, Some(&evidence)), Evidence);
+    assert_eq!(s.role(B), None);
+    refused(call(&mut s, A, 12, Delete(ID), None), Evidence);
+    refused(
+        call(
+            &mut s,
+            A,
+            13,
+            DeleteWithGuard {
+                space: ID,
+                only_if_unshared: true,
+            },
+            None,
+        ),
+        Evidence,
+    );
+    assert_eq!(call(&mut s, A, 5, grant, Some(&evidence)), original);
+    assert_eq!(s.role(B), None);
 }
 
 #[test]
@@ -509,7 +526,6 @@ fn reject_invalid_reviews(surface_kind: ReviewSurface) {
         SpaceVerbId::Revoke,
         SpaceVerbId::Delete,
         SpaceVerbId::Invite,
-        SpaceVerbId::Recover,
     ] {
         assert!(
             matches!(s.reviews().issue_nonce(ID, verb, A, true, 100, 20),
@@ -790,4 +806,55 @@ fn t_space_7_a_refused_guard_preserves_the_review_for_a_distinct_event() {
     committed(call(&mut s, A, 3, revoke, Some(&proof)));
     assert_eq!(s.role(A), None);
     assert_eq!(s.members(B).unwrap().len(), 1);
+}
+
+#[test]
+fn a_forwarded_grant_cannot_be_used_again_after_revocation() {
+    use commonfabric_core_exec::space_instance::ActEvidence;
+    use commonfabric_core_kernel::trusted::interaction::{Act, SignedAct};
+    let dir = Fixture::new();
+    let mut s = dir.create(ID, false);
+    let grant = Grant(Principal(B), Reader);
+    let forward = |s: &mut SpaceInstance, event: u8, space, verb| {
+        let proof = ActEvidence::Interaction {
+            signed: SignedAct {
+                act: Act {
+                    space,
+                    verb: grant.id() as u32,
+                    terms: grant.arguments(),
+                },
+                surface: ReviewSurface::Shell as u8,
+                until_ms: 200,
+            },
+            nonce: [75; 32],
+            digest: [76; 32],
+        };
+        s.invoke_in(
+            &Crypto,
+            session(A),
+            &[event; 16],
+            verb,
+            Some(proof),
+            110,
+            None,
+        )
+        .unwrap()
+    };
+    refused(forward(&mut s, 1, [8; 32], grant), Evidence);
+    refused(
+        forward(&mut s, 2, ID, Grant(Principal(C), Reader)),
+        Evidence,
+    );
+    refused(
+        forward(&mut s, 3, ID, Grant(Principal(B), Writer)),
+        Evidence,
+    );
+    committed(forward(&mut s, 4, ID, grant));
+    committed(reviewed(&mut s, A, 5, Revoke(Principal(B))));
+    drop(s);
+    let mut s = dir.open();
+    // A retry returns the existing receipt. A fresh event cannot spend it again.
+    committed(forward(&mut s, 4, ID, grant));
+    refused(forward(&mut s, 6, ID, grant), Evidence);
+    assert_eq!(s.role(B), None);
 }

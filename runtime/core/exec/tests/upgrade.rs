@@ -2297,13 +2297,31 @@ fn retained_binding_blocks_followed_release_without_row_work() {
     store.write(|w| create_reader(w, a.hash())).unwrap();
     let input = check(&a, &b, &locks, &locks);
     assert!(matches!(
-        follow::Migration::begin(&mut store, &|_| false, &input),
+        follow::Migration::begin(&mut store, &|_| false, &input, false),
         Err(Error::Rejected(UpgradeRejection::ConsumerContractBroken(
             LINEAGE
         )))
     ));
+    // The journal records acceptance with the bindings in effect at the time.
+    assert!(matches!(
+        follow::Migration::begin(&mut store, &|_| false, &input, true),
+        Ok(None)
+    ));
     // The binding of an instance that the space has removed holds nothing back.
-    assert!(follow::Migration::begin(&mut store, &|_| true, &input).is_ok());
+    assert!(follow::Migration::begin(&mut store, &|_| true, &input, false).is_ok());
+}
+
+#[test]
+fn a_removed_instance_does_not_block_a_followed_release() {
+    let fixture = Fixture::new();
+    let (a, b) = (retained_input(), plan());
+    let (a, b) = (verify_plan(&a).unwrap(), verify_plan(&b).unwrap());
+    let locks = lock(&[]);
+    let mut store = fixture.populate(&a, 1);
+    store.write(|w| create_reader(w, a.hash())).unwrap();
+    let input = check(&a, &b, &locks, &locks);
+    let removed = |instance| instance == Id::from_bytes(id(90));
+    assert!(follow::Migration::begin(&mut store, &removed, &input, false).is_ok());
 }
 
 #[test]

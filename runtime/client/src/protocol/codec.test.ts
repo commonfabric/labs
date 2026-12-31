@@ -230,6 +230,11 @@ describe("codec", () => {
     const offset = new TextEncoder().encode("cf-space-review/v2\0").length +
       32 + 4;
     expect(signed.subarray(offset, offset + 32).toHex()).toBe(v.inviteDigest);
+    const owner = spaceReviewSigningBytes({
+      ...review,
+      arguments: inviteArguments({ ...invite, role: 3 }),
+    });
+    expect(owner).not.toEqual(signed);
     const signedNames = spaceReviewSigningBytes({
       ...review,
       arguments: named,
@@ -432,7 +437,11 @@ describe("codec", () => {
 
     it("agrees with Rust on every query and settlement byte", () => {
       for (
-        const v of [...corpus.outcomes.accepted, ...corpus.outcomes.skipped]
+        const v of [
+          ...corpus.outcomes.accepted,
+          ...corpus.outcomes.skipped,
+          ...corpus.outcomes.unknown,
+        ]
       ) {
         const bytes = Uint8Array.fromHex(v.hex);
         const m = bytes[5] === 24

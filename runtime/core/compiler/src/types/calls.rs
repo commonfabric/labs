@@ -260,7 +260,15 @@ impl<'a> Checker<'a, '_> {
                 (self.file.clone(), s.start, s.end),
                 (call, (**target).clone(), vec![]),
             );
-            return Ok(self.method(obj, n, call, &args, s, expected)?.optional());
+            let result = self.method(obj, n, call, &args, s, expected)?;
+            if n == "map" && !result.placed_list() {
+                return Err(self.error(
+                    s,
+                    "`?.` before a list can only make elements of a page. Write \
+                     `(s.topic?.items ?? []).map(…)` for other values",
+                ));
+            }
+            return Ok(result.optional());
         }
         if let T::Generic(k) = callee {
             callee = self.generic(k, &ts, &args, s)?
@@ -713,21 +721,28 @@ impl<'a> Checker<'a, '_> {
         self.source().error(&self.file, span, "EFFECT-21", message)
     }
 
-    /// The type of `get` in `response?.headers.get(name)` and of `at` in
-    /// `text.match(regexp)?.at(1)`. No other method can be called in an optional
-    /// chain.
+    /// The type of `get` in `response?.headers.get(name)`, of `at` in
+    /// `text.match(regexp)?.at(1)`, and of `map` in `s.topic?.items.map(item)`,
+    /// where `topic` is an instance. No other method can be called in an
+    /// optional chain.
     fn optional_method(&mut self, call: &'a CallExpression<'a>) -> Result<Option<Ty>> {
         let Some(m) = call.callee.as_member_expression() else {
             return Ok(None);
         };
-        let named = matches!(m.static_property_name(), Some("get" | "at"));
-        if !named || !crate::frontend::chain_links(m)[0].optional() {
+        let name = m.static_property_name();
+        let first = crate::frontend::chain_links(m)[0];
+        if !matches!(name, Some("get" | "at" | "map")) || !first.optional() {
+            return Ok(None);
+        }
+        let lists = name == Some("map");
+        if lists && !self.expr(first.object(), None)?.shows_instance() {
             return Ok(None);
         }
         let callee = self.chain(m)?;
         let known = matches!(&callee, T::Optional(method)
-            if matches!(&**method, T::Method(owner, _)
-                if matches!(**owner, T::Headers(_) | T::Match(_))));
+        if matches!(&**method, T::Method(owner, _)
+            if lists && matches!(**owner, T::Array(..))
+                || !lists && matches!(**owner, T::Headers(_) | T::Match(_))));
         if !known {
             return Ok(None);
         }
@@ -869,9 +884,9 @@ impl<'a> Checker<'a, '_> {
                 ),
                 _ => self.error(
                     site,
-                    "A view or derived value cannot call a function that uses htmlToMarkdown, \
-                     which runs only on the server. Move the call to a handler, and store the \
-                     result.",
+                    "A view or derived value cannot call a function that uses htmlToMarkdown or \
+                     parseMail, which run only on the server. Move the call to a handler, and \
+                     store the result.",
                 ),
             };
         }
@@ -1110,6 +1125,7 @@ impl<'a> Checker<'a, '_> {
                 }
                 T::Array(row.into(), Mode::Readonly)
             }
+            ("space", [], []) => T::Builtin("space".into()),
             ("myRole" | "members", [], [] | [_]) => {
                 if let [reference] = args
                     && !matches!(
@@ -1176,6 +1192,11 @@ impl<'a> Checker<'a, '_> {
                 self.checked(x, &T::String)?;
                 self.change(Effect::SERVER, s);
                 T::String
+            }
+            ("parseMail", [], [x]) => {
+                self.checked(x, &T::Bytes)?;
+                self.change(Effect::SERVER, s);
+                self.named(Origin::Author("Mail".into()), &[], s)?
             }
             ("toVector", [], [x]) => {
                 self.checked(x, &T::Array(T::Number.into(), Mode::Readonly))?;
@@ -1265,6 +1286,17 @@ impl<'a> Checker<'a, '_> {
                         .optional(),
                     ),
                     ("result", result.clone().optional()),
+                    (
+                        "stopClass",
+                        self.union(
+                            commonfabric_core_ir::agent::AgentFailure::ALL
+                                .into_iter()
+                                .map(|c| T::Literal(c.name().into()))
+                                .collect(),
+                            s,
+                        )?
+                        .optional(),
+                    ),
                 ])
             }
             ("generateObject" | "fetchJson", [_], [x])
@@ -1475,6 +1507,32 @@ impl<'a> Checker<'a, '_> {
         s: Span,
         expected: Option<&Ty>,
     ) -> Result<Ty> {
+        if matches!(obj, T::Builtin(name) if name == "space") {
+            match (n, args) {
+                ("take", [subject]) | ("give", [subject, _]) => {
+                    if !matches!(subject.get_inner_expression(), Expression::StringLiteral(l) if l.value == "everyone")
+                    {
+                        self.checked(subject, &T::Principal)?;
+                    }
+                    if let [_, role] = args
+                        && matches!(subject.get_inner_expression(), Expression::StringLiteral(l) if l.value == "everyone")
+                        && matches!(role.get_inner_expression(), Expression::StringLiteral(l) if l.value == "owner")
+                    {
+                        return Err(self.error(s, "everyone cannot be an owner"));
+                    }
+                    if let [_, role] = args
+                        && !matches!(role.get_inner_expression(), Expression::StringLiteral(l) if matches!(l.value.as_str(), "reader" | "writer" | "owner"))
+                    {
+                        return Err(self.error(s, "give expects a literal role"));
+                    }
+                }
+                ("delete" | "leave", []) => {}
+                _ => return Err(self.error(s, "expected give, take, delete or leave on the space")),
+            }
+            self.facts.writes.insert((self.file.clone(), s.start));
+            self.write(s);
+            return Ok(T::Void);
+        }
         let owner = match obj {
             T::Array(_, Mode::Collection) if self.table.members["Collection"].contains_key(n) => {
                 "Collection"

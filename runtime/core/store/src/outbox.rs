@@ -235,6 +235,16 @@ pub struct Binding {
     /// itself gets the label of the request.
     pub response_label: Label,
 
+    /// The role for a handler's answer. Without one, a page needs a reader
+    /// and other requests need a writer.
+    #[serde(default)]
+    pub response_role: Option<crate::schema::Role>,
+
+    /// The plan that `handler` belongs to, if another instance than the event's
+    /// target made the request. Otherwise the event states it.
+    #[serde(default)]
+    pub plan: Option<[u8; 32]>,
+
     pub instance: [u8; 32],
     pub handler: u32,
     pub owning_row: Option<[u8; 32]>,
@@ -249,6 +259,10 @@ struct StoredBinding {
     grant: [u8; 32],
     idempotent: bool,
     response_label: Label,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    response_role: Option<crate::schema::Role>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    plan: Option<[u8; 32]>,
     instance: [u8; 32],
     handler: u32,
     owning_row: Option<[u8; 32]>,
@@ -260,6 +274,8 @@ impl From<Binding> for StoredBinding {
             grant: [0; 32],
             idempotent: binding.idempotent,
             response_label: binding.response_label,
+            response_role: binding.response_role,
+            plan: binding.plan,
             instance: binding.instance,
             handler: binding.handler,
             owning_row: binding.owning_row,
@@ -646,8 +662,17 @@ impl Outbox {
 
     /// Reads a request during a writer turn without opening a second dispatcher.
     pub fn lookup(store: &Store, id: RequestId) -> Result<Option<Request>> {
+        Self::read_request(&store.db(), id)
+    }
+
+    /// Reads the request at the same position as its lease and labels.
+    pub fn at(snapshot: &Snapshot<'_>, id: RequestId) -> Result<Option<Request>> {
+        Self::read_request(&snapshot.db().read_only(), id)
+    }
+
+    fn read_request(db: &ReadOnlyDb<'_>, id: RequestId) -> Result<Option<Request>> {
         let mut result = None;
-        store.db().scan(
+        db.scan(
             "SELECT sink_id,payload_bytes,digest,request_label,principal,binding,
             enqueued_at_ms,expires_at_ms,repeatable,canceled,state,attempt,batch FROM outbox
             WHERE idempotency_key=? AND binding IS NOT NULL",
@@ -1001,6 +1026,8 @@ fn an_older_server_reads_a_stored_binding() -> Result<()> {
 
     let binding = Binding {
         idempotent: true,
+        response_role: None,
+        plan: None,
         response_label: Label::default(),
         instance: [1; 32],
         handler: 2,
@@ -1045,6 +1072,8 @@ fn the_restore_journal_gives_a_request_its_attempts_again() -> Result<()> {
     let id: RequestId = [4; 32];
     let binding = Binding {
         idempotent: true,
+        response_role: None,
+        plan: None,
         response_label: Default::default(),
         instance: [8; 32],
         handler: 1,

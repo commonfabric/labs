@@ -349,7 +349,7 @@ fn compounds(
     (vector, u)
 }
 
-fn boundaries(body: &mut Body, integer: ValueId, vector: ValueId) -> [Operation; 10] {
+fn boundaries(body: &mut Body, integer: ValueId, vector: ValueId) -> [Operation; 11] {
     use Operation::*;
     let event = v(0);
     let row = v(2);
@@ -605,6 +605,10 @@ fn boundaries(body: &mut Body, integer: ValueId, vector: ValueId) -> [Operation;
         Send {
             handler: RECEIVE,
             event,
+        },
+        Space {
+            action: SpaceAction::Leave,
+            subject: None,
         },
         SendMember {
             member: v(7),
@@ -1255,6 +1259,9 @@ fn install(fixture: &mut Fixture) -> (ExecutablePlan, HandlerId, Vec<Datum>, Exe
         creates_instances: BTreeSet::from([SubPlanUseId(0), REFERENCED]),
         removes: BTreeSet::from([RELATION, OCCURRENCES]),
         sends: BTreeSet::from([
+            EventTarget::Space {
+                action: SpaceAction::Leave,
+            },
             EventTarget::Handler { handler: RECEIVE },
             EventTarget::Member {
                 interface: CONTRACT,
@@ -1285,6 +1292,7 @@ fn install(fixture: &mut Fixture) -> (ExecutablePlan, HandlerId, Vec<Datum>, Exe
         Destination::Field(RELATION, FieldId(2)),
         Destination::Instance(SubPlanUseId(0)),
         Destination::Instance(REFERENCED),
+        Destination::Space,
         Destination::Member(InterfaceId(0), VerbId(0)),
         Destination::Verb(handle),
     ] {
@@ -1378,7 +1386,7 @@ fn t_verify_3_generator_covers_the_full_ir_instruction_and_exit_inventory() {
     assert_eq!(exits, inventory("Exit"));
     let run = fixture.run(&plan, handler, args, 100_000);
     assert_eq!(*run.result.unwrap().value, Value::Int(17));
-    assert_eq!(run.changes.len(), 15);
+    assert_eq!(run.changes.len(), 16);
 }
 
 #[test]

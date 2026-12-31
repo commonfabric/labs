@@ -1,6 +1,8 @@
 import { parseDid } from "@commonfabric/identity/peer";
 import { takeActivation } from "@commonfabric/ui-handles";
 
+import { accessActs } from "./access.ts";
+import type { Act } from "../trusted/interaction.ts";
 import { eventPlace } from "./place.ts";
 import {
   ownsActivationPath,
@@ -213,7 +215,7 @@ interface Mounted {
   owner?: Mounted;
   slot?: Slot | Region;
   list?: List;
-  item?: { key: ListKey };
+  item?: { key: ListKey; readonly inserted: number };
 }
 
 interface HoleWriter {
@@ -269,6 +271,20 @@ function ownsClick(element: DomElement, event: Event) {
   if (boundClicks.has(event)) return false;
   boundClicks.add(event);
   return ownsActivationPath(element, event);
+}
+
+function controlName(element: DomElement) {
+  const text = (nodes: DomElement["labels"]) =>
+    Array.from(nodes ?? [], (node) => node.textContent?.trim()).filter(Boolean)
+      .join(" ");
+  const controlName = text(element.ariaLabelledByElements) ||
+    element.getAttribute("aria-label")?.trim() || text(element.labels) ||
+    element.getAttribute("label")?.trim() ||
+    element.getAttribute("placeholder")?.trim() ||
+    (element.localName === "button" || element.localName === "cf-button"
+      ? element.textContent?.trim()
+      : undefined);
+  return controlName ? { controlName } : {};
 }
 
 /** Returns a local mount check only for an original browser activation. */
@@ -344,6 +360,9 @@ export interface ReviewTarget {
   /** Key of the owning row. The server's answer can replace one made here. */
   readonly owningRow: string | undefined;
 
+  /** Membership changes drawn by this control. */
+  readonly acts?: Act[];
+
   /** What the page showed for each hole when it made this target. */
   disclosed: Record<string, string>;
 
@@ -417,6 +436,9 @@ export interface RendererOptions {
    * `current`, which says whether the element that made it is still shown.
    */
   readonly onEvent?: (event: RenderEvent, current?: () => boolean) => void;
+
+  /** Reports a view that cannot be drawn until a fresh delivery. */
+  readonly onWithheld?: (subId: number) => void;
 
   readonly onRefused?: (refusal: Extract<Change, { kind: "Refused" }>) => void;
   /** Receives rejected writes that waited for a composition, a report or an answer. */
@@ -499,7 +521,10 @@ export class Renderer {
   readonly #startComposition: EventListener;
   readonly #endComposition: EventListener;
   readonly #afterComposition: EventListener;
+  readonly #leaveComposition: EventListener;
+  readonly #resumeComposition: EventListener;
   #composing: DomNode | null = null;
+  #insertions = 0;
   #applying = false;
   #disposed = false;
 
@@ -538,6 +563,32 @@ export class Renderer {
     // The control reports the composed text between these two listeners, so
     // the value that waited cannot replace it first.
     this.#afterComposition = () => this.#writeDeferred();
+    // A field can report its last change or lose focus without the input
+    // method ending the composition. Finish it before the report runs.
+    this.#leaveComposition = (event) => {
+      const field = this.#composing;
+      if (!field || !Object.is(event.target, field)) return;
+      // A window switch keeps the field active. A component can also send
+      // `cf-change` for each letter while the person is still composing.
+      const root = field.getRootNode?.() ?? this.#document;
+      if (event.type !== "change" && root.activeElement === field) return;
+      event.composedPath()[0]?.dispatchEvent(
+        new Event("compositionend", { bubbles: true, composed: true }),
+      );
+    };
+    this.#resumeComposition = (event) => {
+      // Some input methods keep composing after a native `change`.
+      const root = this.#root.getRootNode?.() ?? this.#document;
+      if (!this.#composing && Object.is(root.activeElement, event.target)) {
+        event.composedPath()[0]?.dispatchEvent(
+          new Event("compositionstart", { bubbles: true, composed: true }),
+        );
+      }
+    };
+    root.addEventListener("compositionupdate", this.#resumeComposition, true);
+    root.addEventListener("cf-change", this.#leaveComposition, true);
+    root.addEventListener("change", this.#leaveComposition, true);
+    root.addEventListener("blur", this.#leaveComposition, true);
     root.addEventListener("compositionstart", this.#startComposition, true);
     root.addEventListener("compositionend", this.#endComposition, true);
     root.addEventListener("compositionend", this.#afterComposition);
@@ -649,6 +700,14 @@ export class Renderer {
       true,
     );
     this.#root.removeEventListener("compositionend", this.#afterComposition);
+    this.#root.removeEventListener(
+      "compositionupdate",
+      this.#resumeComposition,
+      true,
+    );
+    this.#root.removeEventListener("cf-change", this.#leaveComposition, true);
+    this.#root.removeEventListener("change", this.#leaveComposition, true);
+    this.#root.removeEventListener("blur", this.#leaveComposition, true);
     this.#templates.clear();
   }
 
@@ -678,14 +737,18 @@ export class Renderer {
         }
         return;
       }
+      case "ViewRefused":
+        if (!this.#options.parts?.withheld(change.subId)) {
+          this.#options.onWithheld?.(change.subId);
+        }
+        return;
+      case "Ended":
+        return;
       case "Refused":
-        if (
-          change.subId !== undefined &&
-          this.#options.parts?.withheld(change.subId)
-        ) return;
         this.#options.onRefused?.(change);
         return;
       case "Baseline":
+      case "Unreturned":
         return;
       case "Unmount":
       case "SetHole":
@@ -727,9 +790,57 @@ export class Renderer {
     }
   }
 
+  /** The number of list items inserted so far, including those since removed. */
+  get insertions(): number {
+    return this.#insertions;
+  }
+
+  /** When the enclosing list item appeared, also for a control inside a part. */
+  insertedAt(ref: InstanceRef): number | undefined {
+    let at = this.#instance(ref);
+    while (at && !at.item) at = at.owner;
+    return at?.item?.inserted;
+  }
+
   #instance(ref: InstanceRef): Mounted | undefined {
     if (typeof ref === "number") return this.#instances.get(ref);
     return this.#instance(ref.instance)?.regions[ref.region]?.child;
+  }
+
+  /**
+   * Names the template of an instance and the rows that this template and the
+   * ones around it show. Returns nothing if the page does not show the instance
+   * or if it is in an embedded view, whose row the page does not know.
+   */
+  place(ref: InstanceRef): string | undefined {
+    let mounted = this.#instance(ref);
+    if (!mounted) return;
+    let place = String(mounted.subId);
+    for (; mounted; mounted = mounted.owner) {
+      const { templateKey: key, owner, slot, list, item } = mounted;
+      if (slot?.kind === "slot") return;
+      const part = slot
+        ? owner!.regions.indexOf(slot)
+        : list && owner!.lists.indexOf(list);
+      // A row key can be a bigint. Its type distinguishes it from a text
+      // or number with the same digits.
+      const row = item && [typeof item.key, String(item.key)];
+      place += JSON.stringify([key.planHash, key.templateId, part, row]);
+    }
+    return place;
+  }
+
+  /** Returns the instance at a place if there is exactly one. */
+  find(place: string | undefined): InstanceRef | undefined {
+    const found: InstanceRef[] = [];
+    const visit = (all: Iterable<Mounted>) => {
+      for (const { instance, children } of all) {
+        if (this.place(instance) === place) found.push(instance);
+        visit(children);
+      }
+    };
+    if (place) visit(this.#roots);
+    return found.length === 1 ? found[0] : undefined;
   }
 
   #list(ref: ListRef): List | undefined {
@@ -984,6 +1095,9 @@ export class Renderer {
         hole,
         targets.map(({ path, name, sink, component, shape }) => {
           const node = atPath(fragment, path);
+          if ((node as DomElement).localName === "cf-access") {
+            Reflect.set(node, "accessHere", this.#options.guestSpace?.(subId));
+          }
           const { write, dispose, refused }: ReturnType<typeof makeWriter> =
             (sink.kind === "InsideLink" || sink.kind === "OutsideLink") &&
               name === "href"
@@ -1112,6 +1226,7 @@ export class Renderer {
         cleanups.push(bindPicker(element, files, (files) => {
           if (this.#disposed || !this.#root.contains(element)) return;
           const gesture: RenderEvent = {
+            ...controlName(element),
             subId,
             instance,
             bindingIndex,
@@ -1154,6 +1269,18 @@ export class Renderer {
           get owningRow() {
             return owner?.item?.key.toString() ?? mounted.path.at(-1)?.row;
           },
+          acts: typeof Element !== "undefined" && element instanceof Element
+            ? accessActs(
+              element,
+              new Set(
+                review.discloses.flatMap((id) =>
+                  (holes.get(id) ?? []).flatMap(({ node }) =>
+                    node instanceof Element ? [node] : []
+                  )
+                ),
+              ),
+            )
+            : [],
           disclosed,
           view,
           columns,
@@ -1298,14 +1425,19 @@ export class Renderer {
 
     for (const { path, output, attributes } of blueprint.displays) {
       const element = atPath(fragment, path) as DomElement;
+      const boundary = attributes.get("data-pending-scope");
+      const perItem = boundary?.kind === "Constant" &&
+        constants.get(boundary.value) === "item";
       cleanups.push(this.#pendingDisplays.bind(
         element,
         () => {
           let scope = mounted;
           while (scope.owner && scope.slot?.kind !== "slot") {
+            if (perItem && scope.list) return scope;
             scope = scope.owner;
           }
-          return scope;
+          // A scoped control without its list item cannot match an output.
+          return boundary ? element : scope;
         },
         output,
         (name) => {
@@ -1647,7 +1779,7 @@ export class Renderer {
         return;
       }
       list.items.set(change.key, item);
-      item.item = { key: change.key };
+      item.item = { key: change.key, inserted: ++this.#insertions };
       return;
     }
     const item = list.items.get(change.key);
@@ -1756,7 +1888,10 @@ export class Renderer {
     const names = event.type === "cf-selection-change"
       ? payloadNames.flatMap((name) => name === "detail" ? SELECTION : name)
       : payloadNames;
-    const place = !element.localName.includes("-") &&
+    const drop = event.type === "cf-drop" &&
+      element.localName === "cf-drop-zone" &&
+      Object.is(event.target, element) && event instanceof CustomEvent;
+    const place = (drop || !element.localName.includes("-")) &&
         names.some((name) => name === "fractionX" || name === "fractionY")
       ? eventPlace(element, event)
       : undefined;
@@ -1797,6 +1932,7 @@ export class Renderer {
     const origin = this.#instance(instance);
     if (!origin) return;
     const gesture: RenderEvent = {
+      ...controlName(element),
       subId: origin.subId,
       instance,
       bindingIndex,

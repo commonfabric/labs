@@ -5,7 +5,9 @@ import {
   type DeviceIdentity,
   didFromDigest,
   lookupSettled,
+  refusalMessage,
   spaceDigest,
+  unknownOutcomeMessage,
 } from "@commonfabric/lib-shell/row";
 import {
   type Bytes,
@@ -16,14 +18,16 @@ import {
   invitationKey,
   invitationParameters,
   inviteArguments,
+  type Outcome,
   type ResultValue,
   type ReviewedVerb,
   type RowEdit,
+  type SaveResult,
   spaceArguments,
   spaceVerbs,
 } from "@commonfabric/client/protocol";
 
-import { pagedRows } from "../../../client/src/driver/mod.ts";
+import { pagedRows, refusedView } from "../../../client/src/driver/mod.ts";
 import { action, element } from "./controls.ts";
 import type { PersonalDirectory } from "./directory.ts";
 import { invitationClaims } from "./join-link.ts";
@@ -62,7 +66,8 @@ export async function previewInvitation(
     route,
     invitationParameters(Uint8Array.fromHex(id), secret),
   );
-  if (first.kind !== "first") throw new Error("Invitation unavailable");
+  if (first.kind === "refusal") throw refusedView(first);
+  if (first.kind !== "first") throw new Error("Missing invitation preview");
   const ids = new FrameReader(first.identifiers, "payload");
   if (ids.u32() !== first.subId) throw new Error("Wrong preview");
   const instance = ids.bytes(32).toHex();
@@ -112,7 +117,7 @@ export async function previewInvitation(
     root = fields.get(5)?.value;
   if (
     note?.kind !== "bytes" || role?.kind !== "enum" ||
-    ![1, 2].includes(role.value) || expires?.kind !== "int" ||
+    ![1, 2, 3].includes(role.value) || expires?.kind !== "int" ||
     issuer?.kind !== "bytes"
   ) throw new Error("Invalid preview");
   return {
@@ -128,10 +133,56 @@ export async function previewInvitation(
 }
 
 /** Refuses to update the display until the server acknowledges the change. */
-export function committed(outcome: EventOutcome) {
-  if (outcome.kind !== "committed") {
-    throw new Error("Space action " + outcome.kind);
+export function committed(outcome: EventOutcome | Outcome) {
+  if (outcome.kind === "committed") return;
+  if ("reason" in outcome) throw new Error(refusalMessage(outcome.reason));
+  if (outcome.kind === "undisclosed") {
+    throw new Error(
+      "The server did not disclose whether the action took effect.",
+    );
   }
+  if (outcome.kind === "unknown") throw new Error(unknownOutcomeMessage);
+  if (outcome.kind === "fault") {
+    throw new Error("Something went wrong on this server.");
+  }
+  throw new Error(
+    refusalMessage({
+      class: outcome.kind === "busy"
+        ? "unavailable"
+        : outcome.kind === "plan-changed"
+        ? "guard"
+        : "not-found",
+    }),
+  );
+}
+
+/** Requires a successful installation before changing the displayed pattern. */
+export function installed(result: SaveResult) {
+  switch (result.kind) {
+    case "accepted":
+      return committed(result.outcome);
+    case "fault":
+      throw new Error("Something went wrong on this server.");
+    case "rejected":
+      throw new Error("The pattern could not be compiled.");
+    case "mismatch":
+      throw new Error(
+        "The compiled pattern differs from the expected version.",
+      );
+    case "refused":
+      throw new Error("The server declined this pattern update.");
+    case "busy":
+      throw new Error(refusalMessage({ class: "unavailable" }));
+  }
+}
+
+/** Reports the creation reply, which has no further detail for a refusal. */
+export function creationError(kind: "busy" | "refused") {
+  return new Error(
+    kind === "busy"
+      ? refusalMessage({ class: "unavailable" })
+      : "The server declined to create this space.",
+  );
 }
 
 /** Reads every page in view order for a membership review. */
@@ -327,6 +378,7 @@ export async function membersPanel(
   role.setAttribute("aria-label", "Role");
   role.add(new Option("Reader", "1"));
   role.add(new Option("Writer", "2"));
+  role.add(new Option("Owner", "3"));
   const grant = element("div");
   grant.className = "grant";
   grant.append(person, role);
@@ -449,7 +501,10 @@ export async function membersPanel(
       throw new Error("Enter a positive invitation lifetime in minutes.");
     }
     const expiresAtMs = BigInt(Date.now()) + BigInt(ms);
-    const value = role.value === "2" ? 2 : 1;
+    const value = Number(role.value);
+    if (value !== 1 && value !== 2 && value !== 3) {
+      throw new Error("Invalid invitation role");
+    }
     const text = note.value;
     const claims = {
       spaceName: spaceName.value || undefined,

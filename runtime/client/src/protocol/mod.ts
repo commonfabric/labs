@@ -59,7 +59,7 @@ export type {
   ViewWindow,
   WindowMessage,
 } from "./messages.ts";
-export { viewRefusalMessage } from "./limits.ts";
+export { viewRefusalMessage, withheldViewMessage } from "./limits.ts";
 export type {
   Bound,
   Disposition,
@@ -96,6 +96,7 @@ export {
   decodeControl,
   encodeControl,
   type EndSession,
+  invitesBack,
   type Open,
   openKeys,
   type Welcome,

@@ -202,6 +202,26 @@ fn a_press_whose_argument_changed_sends_nothing() {
 }
 
 #[test]
+fn a_lost_tab_result_cannot_send_the_same_title_twice() {
+    let mut page = Page::open();
+    let first = page.press(FILE, 0).event.unwrap();
+    let wait = page.press(FILE, 0).wait.unwrap();
+    let frame = settled(page.sequence + 1, first.id.clone(), Outcome::Committed);
+    page.core
+        .frame_from_host(frame, vec![], Default::default(), Some(&[true]))
+        .unwrap();
+    let paint = page.core.tick(page.now).unwrap();
+    assert!(
+        paint
+            .changes
+            .contains(&Change::Unreturned { event: first.id })
+    );
+    let again = page.press(FILE, wait.number);
+    assert!(again.event.is_none() && again.wait.is_none());
+    assert_eq!(again.render.changes, [Change::Outdated]);
+}
+
+#[test]
 fn a_waiting_press_cannot_reach_another_button_in_the_same_region() {
     let page = TOPICS.replace(
         "</div>",

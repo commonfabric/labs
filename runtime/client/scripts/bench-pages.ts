@@ -12,6 +12,7 @@ import { maxOf } from "@commonfabric/collections/math";
 
 import {
   chrome,
+  type ConsoleMessage,
   packagedAssets,
   type Page,
   withServer,
@@ -137,9 +138,11 @@ const workSchema = z.object({
   request: z.string(),
   micros: z.number(),
   rows_read: z.number(),
+  read_steps: z.number(),
   pages_read: z.number(),
   writer: z.object({
     rows_read: z.number(),
+    read_steps: z.number(),
     pages_read: z.number(),
     syncs: z.number(),
     transactions: z.number(),
@@ -150,6 +153,7 @@ const workSchema = z.object({
 interface Work {
   serverMs: number;
   rows: number;
+  readSteps: number;
   storePages: number;
   syncs: number;
   transactions: number;
@@ -189,6 +193,7 @@ export function sumWork(lines: string[]): Work {
   const sum = {
     serverMs: 0,
     rows: 0,
+    readSteps: 0,
     storePages: 0,
     syncs: 0,
     transactions: 0,
@@ -197,6 +202,7 @@ export function sumWork(lines: string[]): Work {
     const work = workSchema.parse(JSON.parse(line));
     sum.serverMs += work.micros / 1000;
     sum.rows += work.rows_read + work.writer.rows_read;
+    sum.readSteps += work.read_steps + work.writer.read_steps;
     sum.storePages += work.pages_read + work.writer.pages_read;
     sum.syncs += work.writer.syncs;
     sum.transactions += work.writer.transactions;
@@ -278,11 +284,19 @@ async function fill(page: Page, name: string, text: string) {
 
 /** Opens a page and returns when its parts appeared. */
 async function open(page: Page, url: string): Promise<Load> {
+  let redrawn = false;
+  const listen = (message: ConsoleMessage) => {
+    redrawn ||= message.text().includes("was drawn again");
+  };
+  page.on("console", listen);
   await page.goto("about:blank");
   await page.goto(url);
   // The shell can show a notice before the pattern's first view has arrived.
   await page.waitForFunction(() => document.querySelector("main *"));
   await quiet(page);
+  page.off("console", listen);
+  // Both come from one build here, so their first screens must be equal.
+  if (redrawn) throw new Error("The browser core drew another first screen");
   return summarizeLoad(await observed(page));
 }
 
@@ -343,6 +357,7 @@ function medians<T extends object>(samples: T[]): Record<string, number> {
 const costSchema = z.strictObject({
   bytes: z.number(),
   rows: z.number(),
+  readSteps: z.number().optional(),
   syncs: z.number(),
   transactions: z.number(),
 });
@@ -356,6 +371,8 @@ const acceptedSchema = z.record(
       costSchema.extend({
         /** Whether the page shows the effect before the server answers. */
         local: z.boolean(),
+        /** Rows read on the first press, before later presses can reuse them. */
+        firstRows: z.number().optional(),
       }),
     ),
   }),
@@ -365,8 +382,16 @@ const acceptedSchema = z.record(
 export type Accepted = z.infer<typeof acceptedSchema>;
 
 function cost(samples: Timed<{ bytes: number }>[]) {
-  const { rows, syncs, transactions } = medians(samples.map((s) => s.work));
-  return { bytes: medians(samples).bytes, rows, syncs, transactions };
+  const { rows, readSteps, syncs, transactions } = medians(
+    samples.map((s) => s.work),
+  );
+  return {
+    bytes: medians(samples).bytes,
+    rows,
+    readSteps,
+    syncs,
+    transactions,
+  };
 }
 
 /** Returns the work of the pages, without the times. */
@@ -377,6 +402,7 @@ export function workOf(pages: Record<string, Samples>): Accepted {
       presses: Object.fromEntries(
         Object.entries(presses).map(([key, samples]) => [key, {
           local: samples.every((s) => s.local),
+          firstRows: samples[0].work.rows,
           ...cost(samples),
         }]),
       ),
@@ -384,7 +410,7 @@ export function workOf(pages: Record<string, Samples>): Accepted {
   );
 }
 
-/** The growth of bytes and rows, in percent, that `--check` allows. */
+/** Allowed percentage growth in bytes, rows and SQLite read steps. */
 const limitPercent = 10;
 
 /** Describes each page and press that needs more work than was accepted. */
@@ -395,12 +421,25 @@ export function regressions(accepted: Accepted, measured: Accepted): string[] {
     before: z.infer<typeof costSchema>,
     after: z.infer<typeof costSchema>,
   ) => {
-    for (const key of ["bytes", "rows", "syncs", "transactions"] as const) {
-      const limit = key === "bytes" || key === "rows" ? limitPercent : 0;
-      if (after[key] > before[key] * (1 + limit / 100)) {
-        found.push(
-          `${label}: ${key} grew from ${before[key]} to ${after[key]}`,
-        );
+    for (
+      const key of [
+        "bytes",
+        "rows",
+        "readSteps",
+        "syncs",
+        "transactions",
+      ] as const
+    ) {
+      const previous = before[key];
+      if (previous === undefined) continue;
+      const current = after[key];
+      const limit = key === "syncs" || key === "transactions"
+        ? 0
+        : limitPercent;
+      if (current === undefined) {
+        found.push(`${label}: missing ${key}`);
+      } else if (current > previous * (1 + limit / 100)) {
+        found.push(`${label}: ${key} grew from ${previous} to ${current}`);
       }
     }
   };
@@ -421,6 +460,15 @@ export function regressions(accepted: Accepted, measured: Accepted): string[] {
         continue;
       }
       compare(label, old, press);
+      if (old.firstRows !== undefined) {
+        if (press.firstRows === undefined) {
+          found.push(label + ": missing row count for the first press");
+        } else if (press.firstRows > old.firstRows * (1 + limitPercent / 100)) {
+          found.push(
+            `${label}: first press grew from ${old.firstRows} to ${press.firstRows} rows`,
+          );
+        }
+      }
       if (old.local && !press.local) {
         found.push(label + ": the page now waits for the server");
       }
@@ -472,6 +520,7 @@ export function table(pages: Record<string, Samples>): string {
     "bytes",
     "syncs",
     "rows",
+    "read steps",
   ]];
   for (const [name, { first, loads, presses }] of Object.entries(pages)) {
     const openings: [string, Timed<Load>[]][] = [
@@ -491,6 +540,7 @@ export function table(pages: Record<string, Samples>): string {
         kb(l.bytes),
         String(w.syncs),
         String(w.rows),
+        String(w.readSteps),
       ]);
     }
     for (const [key, samples] of Object.entries(presses)) {
@@ -506,6 +556,7 @@ export function table(pages: Record<string, Samples>): string {
         kb(p.bytes),
         String(w.syncs),
         String(w.rows),
+        String(w.readSteps),
       ]);
     }
   }
@@ -600,12 +651,16 @@ interface Installed {
   instance: string;
 }
 
-/** Makes an instance of a pattern in a new space and returns its address. */
+/**
+ * Makes an instance of a pattern in a new space and returns its address. The
+ * compiler's lock, which holds the ID of each declaration, goes to `lock`.
+ */
 export async function instantiate(
   cf: Cf,
   me: string,
   root: string,
   listed: z.input<typeof instanceSchema>,
+  lock?: string,
 ): Promise<string> {
   const { address: space } = parsed(
     z.object({ address: z.string() }),
@@ -616,6 +671,7 @@ export async function instantiate(
     z.object({ lineage: z.string() }),
     await cf(
       ...["save", space, join(root, listed.entry), "--root", base, "--first"],
+      ...lock ? ["--lock", lock] : [],
     ),
   );
   const bindings = JSON.stringify(listed.bindings ?? {}).replaceAll(
@@ -774,8 +830,19 @@ async function main() {
       const urlOf = (local: string, name: string) =>
         `http://${local}/` +
         encodeURIComponent("cf://" + local + installed[name].path);
+      const devtools = await page.context().newCDPSession(page);
       const signIn = async (local: string) => {
-        await page.goto("http://" + local);
+        const origin = "http://" + local;
+        // A server can get the port of an earlier one, for which Chrome still
+        // holds a sign-in and files. The page of that server is closed first,
+        // because it could store them again.
+        await page.goto("about:blank");
+        await devtools.send("Storage.clearDataForOrigin", {
+          origin,
+          storageTypes: "all",
+        });
+        await devtools.send("Network.clearBrowserCache");
+        await page.goto(origin);
         const file = page.getByLabel("Identity key file");
         await file.setInputFiles(person.file);
         await file.waitFor({ state: "detached" });

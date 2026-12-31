@@ -242,11 +242,16 @@ impl Snapshot<'_> {
 
     /// Stops after one decoder range when deciding whether to share a scan.
     pub fn multiple_ranges(&self, relation: RelationKey) -> Result<bool> {
+        self.longer_than(relation, RANGE)
+    }
+
+    /// Whether a collection holds more than `rows` rows. It counts no further.
+    pub fn longer_than(&self, relation: RelationKey, rows: usize) -> Result<bool> {
         let table = self.catalog.schema(relation)?.table(relation);
         Ok(!self
             .db
             .query(
-                &format!("SELECT 1 FROM {table} LIMIT 1 OFFSET {RANGE}"),
+                &format!("SELECT 1 FROM {table} LIMIT 1 OFFSET {rows}"),
                 [],
                 |_| Ok(()),
             )?
@@ -278,6 +283,15 @@ impl Snapshot<'_> {
         previous_row(self.db, &table, id, schema)?
             .map(|raw| raw.decode(self.db, self.catalog, &table, schema))
             .transpose()
+    }
+
+    /// Whether a row from the history still has the form of its table. A table
+    /// can change the type of a field while it is empty.
+    pub(crate) fn accepts_row(&self, relation: RelationKey, row: &Row) -> Result<bool> {
+        let schema = self.catalog.schema(relation)?;
+        let mut fields = std::borrow::Cow::Borrowed(&row.fields);
+        let fits = schema.normalize_values(&mut fields, &row.field_labels);
+        Ok(fits.is_ok())
     }
 
     /// Checks whether a new text site can start with no postings.
@@ -2143,20 +2157,34 @@ impl Snapshot<'_> {
         let table = schema.table(relation);
         let mut checked = BTreeSet::new();
         for (column, condition) in schema.projection_labels(reads) {
-            let sql = format!(
-                "SELECT {column} FROM {table} WHERE owner=? AND {condition}
-                 AND {column}>? ORDER BY {column} LIMIT 1"
+            let select = format!(
+                "SELECT {column} FROM {table} INDEXED BY {table}_admit_{column}
+                 WHERE owner=? AND {condition}"
             );
-            let mut previous = -1i64;
-            while let Some(class) = self
+            let order = format!("ORDER BY {column} LIMIT 1");
+            let mut found = self
                 .db
-                .query(&sql, params![owner, previous], |r| r.get::<_, u32>(0))?
-                .pop()
-            {
+                .query(&format!("{select} {order}"), [owner], |r| {
+                    r.get::<_, u32>(0)
+                })?
+                .pop();
+            // Every owned row in partition zero has an existence class.
+            // The other indexes cover subsets of those same rows.
+            if found.is_none() {
+                if column == "exist" {
+                    return Ok(true);
+                }
+                continue;
+            }
+            let next = format!("{select} AND {column}>? {order}");
+            while let Some(class) = found {
                 if checked.insert(class) && !admits(class) {
                     return Ok(false);
                 }
-                previous = class.into();
+                found = self
+                    .db
+                    .query(&next, params![owner, class], |r| r.get::<_, u32>(0))?
+                    .pop();
             }
         }
         Ok(true)

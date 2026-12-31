@@ -271,7 +271,7 @@ async fn a_press_says_that_its_button_is_gone() {
 import { type Default, handler, pattern, type PatternState, type PerSession, UI } from "@commonfabric/pattern-language";
 interface State {
   places: Default<{ name: string }[], []>;
-  taken: Default<{ name: string }[], []>;
+  taken: Default<{ name: string; ticket: number }[], []>;
   held: PerSession<Default<string, "">>;
 }
 const lay = handler<void, State>((_, s) => {
@@ -279,9 +279,10 @@ const lay = handler<void, State>((_, s) => {
   s.places.push({ name: "b" });
 });
 const hold = handler<void, State>((_, s) => { s.held = "x"; });
-const take = handler<{ name: string }, State>(({ name }, s) => {
+// Only the server can draw the ticket, so both buttons stay until its answer.
+const take = handler<{ name: string }, State>(({ name }, s, ctx) => {
   if (s.held === "" || s.places.length === 0) throw new Error("Nothing to place.");
-  s.taken.push({ name });
+  s.taken.push({ name, ticket: ctx.random() });
   s.held = "";
 });
 export default pattern((s: PatternState<State>) => {
@@ -296,8 +297,12 @@ export default pattern((s: PatternState<State>) => {
     let mut app = Harness::install(compile(source), &[1]).await;
     committed(&app.fire(0, click("Lay")).await);
     app.fire(0, click("Hold")).await;
-    let [first, second] = both(&mut app, click("a"), click("b")).await;
-    committed(&first);
+    let first = app.submit(0, click("a"));
+    let second = app.submit(0, click("b"));
+    assert!(second.event.is_none());
+    assert!(!second.predicted.refused);
+    committed(&app.settle(first).await);
+    let second = app.settle(second).await;
     assert!(second.outcome.is_none(), "{:?}", second.outcome);
     assert!(app.view(0).refused);
     assert_eq!(texts(app.view(0), "p"), ["a"]);

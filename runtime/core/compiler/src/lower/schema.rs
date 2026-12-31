@@ -634,12 +634,41 @@ pub(super) fn inventory(
 
 fn atom(t: &Ty, inputs: &Map<String, InputId>) -> Option<PolicyAtom> {
     let fields = t.policy_fields()?;
-    if fields.len() != 2 {
-        return None;
-    }
     let Ty::Literal(name) = &fields.get("type")?.ty else {
         return None;
     };
+    if name.index_key() == b"https://commonfabric.org/cfc/atom/Caveat" && fields.len() == 3 {
+        let Ty::Literal(kind) = &fields.get("kind")?.ty else {
+            return None;
+        };
+        let Ty::Literal(source) = &fields.get("source")?.ty else {
+            return None;
+        };
+        let source: commonfabric_core_ir::identity::Id =
+            std::str::from_utf8(source.index_key()).ok()?.parse().ok()?;
+        use commonfabric_core_kernel::Atom;
+        let Atom::Caveat { kind, source } = Atom::caveat(
+            std::str::from_utf8(kind.index_key()).ok()?,
+            *source.as_bytes(),
+        )?
+        else {
+            return None;
+        };
+        return Some(PolicyAtom {
+            kind: atom_kind::CAVEAT,
+            parameters: vec![
+                AtomParameter::Text {
+                    value: kind.as_str().into(),
+                },
+                AtomParameter::Digest { bytes: source },
+            ],
+            guards: Default::default(),
+            evidence: Default::default(),
+        });
+    }
+    if fields.len() != 2 {
+        return None;
+    }
     let kind = match std::str::from_utf8(name.index_key())
         .ok()?
         .strip_prefix("https://commonfabric.org/cfc/atom/")?
@@ -699,6 +728,11 @@ fn policy_clauses(
             let Some(resolved) = resolve(term)? else {
                 return Ok(None);
             };
+            if resolved.kind == atom_kind::CAVEAT && matches!(item, Ty::AnyOf(_)) {
+                return Err(policy_error(
+                    "a caveat needs its own confidentiality clause",
+                ));
+            }
             alternatives.insert(resolved);
         }
         clauses.insert(PolicyClause { alternatives });
@@ -716,10 +750,10 @@ fn fixed_atom(
     let (Ty::Record(fields) | Ty::Row(_, fields)) = term else {
         return Ok(None);
     };
-    if fields.len() != 2 {
+    if !matches!(fields.len(), 2 | 3) {
         return Ok(None);
     }
-    budget.charge(entry, 128)?;
+    budget.charge(entry, 64 * fields.len())?;
     for field in fields.values() {
         let Ty::Literal(text) = &field.ty else {
             return Ok(None);
@@ -998,6 +1032,68 @@ impl Lower<'_, '_> {
         Ok(id)
     }
 
+    /// Records the fields among `columns` in which a press gives a command, if
+    /// `f` declares this. A stored field has one label (LABEL-90), so only a
+    /// field that is a text can keep the claim about it.
+    fn declare_commands(
+        &mut self,
+        path: &str,
+        f: &Field,
+        columns: impl IntoIterator<Item = (FieldUse, TypeId)>,
+    ) -> Result<()> {
+        let writers = match attribute(f, "WriteAuthorizedBy") {
+            Some(Ty::Tuple(items)) => items.as_slice(),
+            Some(writer) => std::slice::from_ref(writer),
+            None => return Ok(()),
+        };
+        let mut controls = Vec::new();
+        for writer in writers {
+            let (key, contract) = match writer {
+                Ty::Writer(key) => (
+                    key,
+                    attribute(f, "pairedContract").or(attribute(f, "uiContract")),
+                ),
+                Ty::ReviewedWriter(key, contract) => (key, Some(contract.as_ref())),
+                _ => continue,
+            };
+            let Some(contract) = contract.filter(|contract| contract.gives_command()) else {
+                continue;
+            };
+            let action = write_condition("uiContract", contract);
+            if let Some(contract) = action.and_then(|action| action.ui_contract())
+                && let Some(handler) = self.writer_handler(key)
+            {
+                controls.push(CommandControl::new(handler, &contract));
+            }
+        }
+        if controls.is_empty() {
+            return Ok(());
+        }
+        let columns: Set<_> = columns
+            .into_iter()
+            .filter(|&(_, ty)| self.plan.is_text(ty))
+            .map(|(column, _)| column)
+            .collect();
+        if columns.is_empty() {
+            return Err(policy_error(&format!(
+                "`CommandByAction` on {path} needs a text, or a list whose rows have a text field"
+            )));
+        }
+        for control in controls {
+            let declared = self.plan.interface.commands.entry(control).or_default();
+            declared.extend(columns.iter().cloned());
+        }
+        Ok(())
+    }
+
+    fn writer_handler(&self, key: &Key) -> Option<HandlerId> {
+        let Some(Expression::CallExpression(call)) = self.graph.initializer(key) else {
+            return None;
+        };
+        let handler = self.handlers.get(&(key.0.clone(), call.span.start));
+        handler.copied()
+    }
+
     /// Resolves each writer by lexical binding into one clause of alternatives.
     ///
     /// The rows of another pattern can name a handler that this plan does not have. A
@@ -1029,7 +1125,7 @@ impl Lower<'_, '_> {
                 return Err(fail());
             };
             let handler = match self.handlers.get(&(key.0.clone(), call.span.start)) {
-                Some(handler) => handler,
+                Some(handler) => *handler,
                 None if lent => continue,
                 None => return Err(fail()),
             };
@@ -1040,7 +1136,7 @@ impl Lower<'_, '_> {
                 let action = write_condition("uiContract", contract)
                     .ok_or_else(|| policy_error(&format!("invalid UI contract on {path}")))?;
                 parameters.extend(action.parameters);
-                self.plan.interface.reviewed_writers.insert(*handler);
+                self.plan.interface.reviewed_writers.insert(handler);
                 atom_kind::REVIEWED_HANDLER
             } else {
                 atom_kind::HANDLER
@@ -1594,6 +1690,7 @@ impl Lower<'_, '_> {
                         lent,
                     )?
                     .or(write_ceiling);
+                self.declare_commands(&path, f, [(FieldUse { relation, field }, ty)])?;
                 let floor = self.claims(&path, f, floor);
                 let requirement = self.requirement(&path, f)?;
                 fields.insert(
@@ -1619,7 +1716,17 @@ impl Lower<'_, '_> {
                 self.plan.types[id.0 as usize] = definition;
                 id
             } else {
-                self.ty(definition)
+                let id = self.ty(definition);
+                // A stored row parameter names a relation, including in a
+                // search key. Keep anonymous lists with equal fields distinct
+                // just as the slots reserved for named rows above do.
+                if self.plan.relations.values().any(|r| r.row_type == id) {
+                    let distinct = TypeId(self.plan.types.len() as u32);
+                    self.plan.types.push(self.plan.types[id.0 as usize].clone());
+                    distinct
+                } else {
+                    id
+                }
             };
             let allow_skip = row
                 .collection
@@ -1637,6 +1744,10 @@ impl Lower<'_, '_> {
                 policies.declared_floor = self.policy(&path, &f, "Confidential")?;
                 policies.existence = policies.declared_floor;
                 policies.authorized_writers = self.write_conditions(&row.path, &f, None, lent)?;
+                let columns = fields.iter();
+                let columns =
+                    columns.map(|(&field, def)| (FieldUse { relation, field }, def.ty.ty));
+                self.declare_commands(&row.path, &f, columns)?;
                 policies.write_ceiling = self
                     .policy(&row.path, &f, "MaxConfidentiality")?
                     .or(policies.declared_floor);

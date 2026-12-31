@@ -20,6 +20,15 @@ use commonfabric_core_reference::plan_exec::{
     self as oracle, Environment, LibraryOp, interpret, interpret_query,
 };
 
+fn ended_session() -> commonfabric_core_store::schema::outcome::Reason {
+    use commonfabric_core_store::schema::outcome::{Reason, ReasonClass};
+    Reason::new(ReasonClass::ENDED)
+}
+
+fn refusal_outcome() -> Outcome {
+    Outcome::Refused(ended_session())
+}
+
 fn oracle_world(world: &World) -> oracle::World {
     let public = LabelDictionary::new().public();
     let time = oracle::Datum::new(oracle::Value::Time(0), public);
@@ -79,7 +88,12 @@ fn session(labels: &LabelDictionary, name: &str, partition: u8) -> Session {
     Session::authenticated(
         name.into(),
         labels.public(),
-        Clearance::new(&make_principal(0, &facts), &[], MemoPosition::default()),
+        Clearance::new(
+            &make_principal(0, &facts),
+            &[],
+            MemoPosition::default(),
+            None,
+        ),
         vec![partition],
         Vec::new(),
         0,
@@ -305,6 +319,20 @@ fn session_admission_distinguishes_handler_ids_from_verb_ids() {
 }
 
 #[test]
+fn only_a_refused_subscription_ends_the_view_and_neither_reply_refuses_an_action() {
+    let mut core = BrowserCore::default();
+    core.first(baseline(&fixture())).unwrap();
+    core.tick(1.).unwrap();
+    core.refusal(2, 1, 2, false, true).unwrap();
+    assert!(core.tick(2.).unwrap().changes.is_empty());
+    core.refusal(3, 1, 3, false, false).unwrap();
+    let changes = core.tick(3.).unwrap().changes;
+    assert!(changes.contains(&Change::Ended { subscription: 1 }));
+    assert!(changes.iter().any(|c| matches!(c, Change::Unmount { .. })));
+    assert!(!changes.iter().any(|c| matches!(c, Change::Refused { .. })));
+}
+
+#[test]
 fn browser_predicts_commits_and_rolls_back_refused_events() {
     let plan = fixture();
     let hash = executable_hash(&plan).unwrap();
@@ -378,7 +406,7 @@ fn browser_predicts_commits_and_rolls_back_refused_events() {
         deltas: vec![],
         settlements: vec![Settlement {
             id: event.id.clone(),
-            outcome: Outcome::Refused,
+            outcome: refusal_outcome(),
             allocations: vec![],
         }],
     })
@@ -386,7 +414,8 @@ fn browser_predicts_commits_and_rolls_back_refused_events() {
     let rollback = core.tick(1800.0).unwrap();
     assert_eq!(hole(&rollback, 2), instance);
     assert!(rollback.changes.contains(&Change::Refused {
-        event: Some(event.id)
+        event: Some(event.id),
+        reason: ended_session(),
     }));
     assert_eq!(
         core.unsubscribe(7).changes,
@@ -1225,17 +1254,18 @@ fn a_late_row_error_rolls_back_earlier_subscriptions_and_preserves_pending_event
         .row
         .reference_labels
         .insert(KEY.0, Default::default());
-    let mut frame = settled(3, event.id.clone(), Outcome::Refused);
+    let mut frame = settled(3, event.id.clone(), refusal_outcome());
     frame.deltas = vec![delta(1, confirmed(2, 2)), delta(2, invalid)];
     assert_eq!(core.frame(frame), Err(Refusal::InvalidInput));
     assert!(core.tick(1200.).unwrap().changes.is_empty());
 
-    core.frame(settled(3, event.id.clone(), Outcome::Refused))
+    core.frame(settled(3, event.id.clone(), refusal_outcome()))
         .unwrap();
     let rollback = core.tick(1300.).unwrap();
     assert_eq!(hole(&rollback, 1), instance);
     assert!(rollback.changes.contains(&Change::Refused {
-        event: Some(event.id)
+        event: Some(event.id),
+        reason: ended_session(),
     }));
 }
 
@@ -1400,7 +1430,9 @@ fn independent_mounts_in_one_session_cannot_settle_each_others_gestures() {
 
     // A receipt for an identical gesture in the other mount cannot roll back
     // this prediction. Its own receipt still works after session replacement.
-    inline.frame(settled(2, main.id, Outcome::Refused)).unwrap();
+    inline
+        .frame(settled(2, main.id, refusal_outcome()))
+        .unwrap();
     assert!(inline.tick(2.).unwrap().changes.is_empty());
     inline.reconnect();
     first.session.id = vec![8; 32];
@@ -1409,7 +1441,7 @@ fn independent_mounts_in_one_session_cannot_settle_each_others_gestures() {
     first.request_id = 2;
     inline.first(first).unwrap();
     inline.tick(3.).unwrap();
-    inline.frame(settled(4, own.id, Outcome::Refused)).unwrap();
+    inline.frame(settled(4, own.id, refusal_outcome())).unwrap();
     assert_eq!(hole(&inline.tick(4.).unwrap(), 1), instance);
 }
 
@@ -1773,7 +1805,7 @@ fn independent_creates_update_counts_with_either_legacy_mask() {
             plans: vec![],
             settlements: vec![Settlement {
                 id: one.event.unwrap().id,
-                outcome: Outcome::Refused,
+                outcome: refusal_outcome(),
                 allocations: vec![],
             }],
             deltas: vec![],
@@ -2182,7 +2214,7 @@ fn the_rows_of_an_event_follow_those_of_an_earlier_second() {
         let viewer = Session::authenticated(
             "reader".into(),
             labels.public(),
-            Clearance::new(&make_principal(0, &[]), &[], MemoPosition::default()),
+            Clearance::new(&make_principal(0, &[]), &[], MemoPosition::default(), None),
             vec![0],
             vec![],
             time,
@@ -2594,6 +2626,138 @@ fn every_delta_and_paint_reconstructs_three_fresh_reads() {
                     .collect::<Vec<_>>()
             );
         }
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_reader_pays_for_each_reference_and_its_fields() {
+    use commonfabric_core_exec::{
+        Reference,
+        eval::member::{Rows, carry},
+    };
+
+    let plan = fixture();
+    let verified = verify_plan(&plan).unwrap();
+    let identity = SpaceIdentity::new(&[55; 32]);
+    let mut labels = LabelDictionary::new();
+    let viewer = session(&labels, "a", 0);
+    let mut world = world(&labels);
+    let private = labels
+        .intern(Label {
+            confidentiality: vec![vec![Atom::User("a".into())]],
+            ..Default::default()
+        })
+        .unwrap();
+    world.field_labels.insert((REL, KEY), private.clone());
+    let mut entries = vec![];
+    for n in 1..=2 {
+        let target = key(&identity, n);
+        world.rows.insert(
+            target.clone(),
+            Row {
+                existence: labels.public(),
+                fields: [(KEY, Datum::new(Value::Int(7), labels.public()))].into(),
+            },
+        );
+        entries.push(Datum::new(
+            Value::Reference(Reference::Row(target)),
+            labels.public(),
+        ));
+    }
+    let list = Datum::new(Value::Array(entries.clone()), labels.public());
+    let (bindings, writers) = Default::default();
+    let source = Evaluator::new(&verified, &world, &viewer, &identity, &bindings, &writers);
+    for (mut fuel, expected, count) in [
+        (1, Err(Refusal::Limit), 0),
+        (3, Err(Refusal::Limit), 1),
+        (4, Ok(()), 2),
+    ] {
+        let mut rows = Rows::new();
+        let status = carry(&source, &list, &mut rows, |_| false, &mut labels, &mut fuel);
+        if count == 1 {
+            // The first row's field was projected before the second row reached the limit.
+            assert_eq!(
+                status.as_ref().unwrap_err().label,
+                Ok(Some(private.clone()))
+            );
+        }
+        assert_eq!(status.map_err(|failed| failed.refusal), expected);
+        assert_eq!(rows.len(), count);
+        for row in rows.values() {
+            assert_eq!(*row.fields[&KEY].value, Value::Int(7));
+        }
+    }
+
+    // The stack visits the last element first. Only the label of the reference
+    // that reached the limit contributes to the failure here.
+    entries[0].label = private.clone();
+    for expected in [labels.public(), private] {
+        let list = Datum::new(Value::Array(entries.clone()), labels.public());
+        let failed = carry(
+            &source,
+            &list,
+            &mut Rows::new(),
+            |_| false,
+            &mut labels,
+            &mut 1,
+        )
+        .unwrap_err();
+        assert_eq!(failed.refusal, Refusal::Limit);
+        assert_eq!(failed.label, Ok(Some(expected)));
+        entries.reverse();
+    }
+}
+
+#[test]
+fn a_point_read_reports_syncing_only_to_the_reader_of_the_reference() {
+    use commonfabric_core_exec::{
+        Reference,
+        availability::{Reason, Unavailable},
+        runtime::ReferenceRead,
+    };
+    let mut plan = fixture();
+    let query = QueryId(1);
+    plan.queries.insert(query, point_query());
+    let verified = verify_plan(&plan).unwrap();
+    let identity = SpaceIdentity::new(&[55; 32]);
+    let mut labels = LabelDictionary::new();
+    let private = labels
+        .intern(Label {
+            confidentiality: vec![vec![Atom::User("a".into())]],
+            ..Default::default()
+        })
+        .unwrap();
+    let viewer = session(&labels, "a", 0);
+    let mut world = world(&labels);
+    let target = key(&identity, 1);
+    let args = [Datum::new(
+        Value::Reference(Reference::Row(target.clone())),
+        labels.public(),
+    )];
+    let pending = Value::Reason(UnavailableReason::Syncing);
+    for (reader, reason, value, label) in [
+        ("a", Reason::Syncing, pending, private.clone()),
+        ("a", Reason::Refused, Value::Undefined, labels.public()),
+        ("b", Reason::Syncing, Value::Undefined, labels.public()),
+    ] {
+        let fault = Unavailable {
+            reason,
+            label: private.clone(),
+        };
+        let read = ReferenceRead::new(reader.into(), Err(fault));
+        world.references.insert(target.clone(), read);
+        let output = Evaluator::new(
+            &verified,
+            &world,
+            &viewer,
+            &identity,
+            &Default::default(),
+            &Default::default(),
+        )
+        .query(query, &args, &mut labels, 65536, &mut Default::default())
+        .unwrap();
+        assert_eq!(output.rows[0].record, Datum::new(value, label));
     }
 }
 
@@ -3406,7 +3570,7 @@ fn predicted_owner_uses_site_and_ordinal_and_only_its_own_answer_refuses_an_even
         // no row with the predicted ordinal.
         let refused = Settlement {
             id: follow.id.clone(),
-            outcome: Outcome::Refused,
+            outcome: refusal_outcome(),
             allocations: vec![],
         };
         for (sequence, settlement) in (2..).zip([created.clone(), created, refused]) {
@@ -3420,7 +3584,7 @@ fn predicted_owner_uses_site_and_ordinal_and_only_its_own_answer_refuses_an_even
             let batch = core.tick(3.).unwrap();
             assert_eq!(
                 batch.changes.iter().any(
-                    |change| matches!(change,Change::Refused{event:Some(id)} if id==&follow.id)
+                    |change| matches!(change,Change::Refused{event:Some(id), ..} if id==&follow.id)
                 ),
                 sequence == 4
             );
@@ -3509,7 +3673,7 @@ fn mixed_scope_commits_finalize_session_rows_and_refusals_discard_them() {
     plan.interface.verbs.get_mut(&VerbId(0)).unwrap().effects = handler.effects.clone();
     scan_template(&mut plan, local, ROW);
     verify_plan(&plan).unwrap();
-    for outcome in [Outcome::Refused, Outcome::Committed] {
+    for outcome in [refusal_outcome(), Outcome::Committed] {
         let mut core = BrowserCore::default();
         core.first(baseline(&plan)).unwrap();
         let [Change::Mount { instance, .. }] = core.tick(0.).unwrap().changes[..] else {
@@ -3523,13 +3687,13 @@ fn mixed_scope_commits_finalize_session_rows_and_refusals_discard_them() {
             deltas: vec![],
             settlements: vec![Settlement {
                 id: result.event.unwrap().id,
-                outcome,
+                outcome: outcome.clone(),
                 allocations: vec![],
             }],
         })
         .unwrap();
         let batch = core.tick(2.).unwrap();
-        assert_eq!(batch.changes.iter().any(|change|matches!(change,Change::SetHole{value,..} if *value.value==Value::Undefined)),outcome==Outcome::Refused);
+        assert_eq!(batch.changes.iter().any(|change|matches!(change,Change::SetHole{value,..} if *value.value==Value::Undefined)),outcome==refusal_outcome());
         let mut sibling = baseline(&plan);
         sibling.subscription.id = 2;
         sibling.sequence = 3;
@@ -4737,7 +4901,7 @@ fn a_press_ends_with_the_refused_one_that_could_change_its_row() {
     assert!(second.event.is_none());
     let wait = second.wait.unwrap();
     assert_eq!(wait.earlier, std::slice::from_ref(&first.id));
-    core.frame(settled(2, first.id, Outcome::Refused)).unwrap();
+    core.frame(settled(2, first.id, refusal_outcome())).unwrap();
     core.tick(3.).unwrap();
     let mode = GestureMode::Commit {
         behind: 0,
@@ -4978,14 +5142,14 @@ fn a_new_allocation_on_replay_can_be_named_then_settled() {
             .iter()
             .any(|c| matches!(c, Change::Refused { .. }))
     );
-    core.frame(settled(4, follow.id.clone(), Outcome::Refused))
+    core.frame(settled(4, follow.id.clone(), refusal_outcome()))
         .unwrap();
     assert!(
         core.tick(5.)
             .unwrap()
             .changes
             .iter()
-            .any(|c| matches!(c,Change::Refused{event:Some(id)} if *id==follow.id))
+            .any(|c| matches!(c,Change::Refused{event:Some(id), ..} if *id==follow.id))
     );
 }
 
@@ -5996,7 +6160,12 @@ fn apply_projects_guarded_paths_and_computes_arguments_after_source_arrays() {
     }];
     world.integrity.insert(
         floor,
-        Clearance::new(&make_principal(0, &[]), &required, MemoPosition::default()),
+        Clearance::new(
+            &make_principal(0, &[]),
+            &required,
+            MemoPosition::default(),
+            None,
+        ),
     );
     world.existence.insert(
         REL,
@@ -7295,10 +7464,25 @@ fn t_call_17_hides_only_the_confidential_return_and_classifies_exhaustion() {
         };
         assert_eq!(result, shown);
     }
-    let exhausted = evaluator
-        .invoke(HANDLER, vec![event], 1, &mut labels, 0, author.clearance())
-        .err()
-        .unwrap();
+    // The event itself carries the private value. A viewer who cannot
+    // read it must not learn even the class of a refusal.
+    let (hidden, observation) = evaluator.invoke_labeled(
+        HANDLER,
+        vec![event.clone()],
+        1,
+        &mut labels,
+        0,
+        viewer.clearance(),
+    );
+    assert!(matches!(hidden, Err(Disposition::Undisclosed)));
+    assert!(observation.is_none());
+    let (exhausted, observation) =
+        evaluator.invoke_labeled(HANDLER, vec![event], 1, &mut labels, 0, author.clearance());
+    assert_eq!(
+        observation.unwrap().label.confidentiality,
+        vec![vec![Atom::User("author".into())]]
+    );
+    let exhausted = exhausted.err().unwrap();
     assert_eq!(
         exhausted,
         Disposition::Refused {
@@ -7481,7 +7665,12 @@ fn a_public_handle_preserves_evidence_only_on_the_certified_member() {
     }];
     world.integrity.insert(
         requirement,
-        Clearance::new(&make_principal(0, &[]), &required, MemoPosition::default()),
+        Clearance::new(
+            &make_principal(0, &[]),
+            &required,
+            MemoPosition::default(),
+            None,
+        ),
     );
     let bindings = BTreeMap::new();
     let writers = BTreeMap::new();
@@ -7693,6 +7882,7 @@ fn exchange_read_and_sink_require_the_same_authenticated_space_and_principal() {
             ),
             &[],
             MemoPosition::default(),
+            None,
         )
     };
     let alice = clearance(reference.space, "alice");
@@ -8210,6 +8400,7 @@ fn overwrite_checks_only_the_declared_integrity_floor() {
             message_id: None,
         }],
         MemoPosition::default(),
+        None,
     ));
     assert_eq!(replace(&data, &mut labels), Err(Refusal::Refused));
 }
@@ -8884,8 +9075,14 @@ fn json_conversions_match_the_reference_in_value_label_fault_and_fuel() {
 #[path = "execution/failures.rs"]
 mod failures;
 #[cfg(not(target_arch = "wasm32"))]
+#[path = "execution/repeated_calls.rs"]
+mod repeated_calls;
+#[cfg(not(target_arch = "wasm32"))]
 #[path = "execution/row_events.rs"]
 mod row_events;
 #[cfg(not(target_arch = "wasm32"))]
 #[path = "execution/row_labels.rs"]
 mod row_labels;
+#[cfg(not(target_arch = "wasm32"))]
+#[path = "execution/stored_readers.rs"]
+mod stored_readers;

@@ -1,5 +1,6 @@
 /** Adapts the browser CRAB payloads to the client host and renderer. */
 
+import { readReason } from "../../client/src/protocol/outcome.ts";
 import { readBlobRef, UploadedFile } from "../../client/src/protocol/blob.ts";
 import { deliveryFragment } from "../../client/src/protocol/binary.ts";
 import {
@@ -288,7 +289,7 @@ function change(read: FrameReader): Change {
       return {
         kind: "Refused",
         event: optional(read, () => read.identifier()),
-        reason: { class: "policy" },
+        reason: readReason(read).reason,
       };
     case 9:
       return {
@@ -327,12 +328,11 @@ function change(read: FrameReader): Change {
     case 15:
       return { kind: "Refused", event: undefined, reason: textLost };
     case 16:
-      return {
-        kind: "Refused",
-        subId: read.u32(),
-        event: undefined,
-        reason: { class: "policy" },
-      };
+      return { kind: "ViewRefused", subId: read.u32() };
+    case 17:
+      return { kind: "Ended", subId: read.u32() };
+    case 18:
+      return { kind: "Unreturned", event: read.identifier() };
     default:
       throw new TypeError("Invalid render command tag");
   }
@@ -769,17 +769,20 @@ export const browserCoreCodec: HostCoreCodec = {
     return publications({ ...render, deadlineMs }, deadline.rest());
   },
 
-  encodeDelivery(bytes, ordinal, mode) {
+  encodeDelivery(bytes, ordinal, mode, recovered) {
     return deliveryFragment(
       bytes,
       ({
         live: 0,
+        answer: 0x60,
+        answerWithMounts: 0x70,
         mountReuse: 0x50,
         replacement: 0x10,
         replay: 0x20,
         windowRefusal: 0x30,
       })[mode],
       ordinal,
+      recovered,
     );
   },
 

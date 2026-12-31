@@ -46,33 +46,45 @@ enum ArgumentValue<'a> {
 }
 
 impl<'a> Lower<'a, '_> {
-    // An inactive arm has no reference to pass to the child or handler.
-    // Store None there and unwrap only at the active binding's use site.
+    /// Builds the capture functions once the projection has a row type.
     pub(super) fn resolve_captures(
         &mut self,
         file: &str,
         view: ViewId,
         row_type: TypeId,
-        deferred: Map<FieldId, TypeId>,
+        deferred: Map<FieldId, Deferred>,
     ) -> Result<()> {
         if deferred.is_empty() {
             return Ok(());
         }
         let mut functions = Map::new();
-        for (field, ty) in deferred {
+        for (field, capture) in deferred {
             let mut f = self.frame(file, true);
             let row = f.param(row_type);
-            let optional = self.optional(ty);
-            let value = f.push(
-                optional,
-                Operation::RowGet { row: row.id, field },
-                Trace::new(),
-            );
-            let value = self.present(&mut f, value)?;
+            let read = Operation::RowGet { row: row.id, field };
+            let value = match capture {
+                Deferred::Present(ty) => {
+                    // An inactive arm has no reference to pass. Unwrap
+                    // only where the active binding uses it.
+                    let column = f.push(self.optional(ty), read, Trace::new());
+                    self.present(&mut f, column)?
+                }
+                Deferred::Concat { literal, prefix } => {
+                    let ty = self.ty(TypeDef::String);
+                    let text = f.push(ty, read, Trace::new());
+                    let fixed = f.push(ty, Operation::Constant { constant: literal }, Trace::new());
+                    let parts = if prefix {
+                        vec![fixed, text]
+                    } else {
+                        vec![text, fixed]
+                    };
+                    self.library(&mut f, Op::StringConcat, TypeDef::String, parts)
+                }
+            };
             f.block.exit = Exit::Return {
                 value: Some(value.id),
             };
-            functions.insert(field, self.finish(f, ty, false)?);
+            functions.insert(field, self.finish(f, value.ty, false)?);
         }
         for template in self.plan.templates.values_mut().filter(|t| t.view == view) {
             resolve_node(&mut template.root, &functions);
@@ -610,11 +622,17 @@ impl<'a> Lower<'a, '_> {
                     .get_mut(&handler)
                     .ok_or_else(|| f.fail("missing child handler"))?;
                 h.bound = true;
+                let (parameters, result) = (vec![h.argument_row_type], h.result);
                 let state = h
                     .state
                     .iter()
                     .map(|(&id, &input)| (id, Capture::Input { input }))
                     .collect();
+                // The verb can ask for less than the child gives it.
+                let signature = self.ty(TypeDef::Signature { parameters, result });
+                self.ty(TypeDef::Reference {
+                    kind: RefKind::Verb { signature },
+                });
                 bindings.insert(input, Capture::Verb { handler, state });
                 let local = self.entry
                     && commonfabric_core_verify::predictable(&self.plan, handler, |_| true);
@@ -817,9 +835,9 @@ impl<'a> Lower<'a, '_> {
         Ok(TemplateNode::Application { sub_plan, bindings })
     }
 
-    /// The fields of a drawn pattern that its handlers cannot use yet (DATA-36):
-    /// all but a `PerSession` field that the page does not pass. An instance
-    /// stores its own fields.
+    /// The fields of a drawn pattern that its handlers cannot use yet (DATA-36).
+    /// An omitted scalar belongs to the application site. A list still
+    /// needs its own relation, including when its default is empty.
     fn stored_fields(
         &self,
         f: &Frame,
@@ -828,13 +846,21 @@ impl<'a> Lower<'a, '_> {
     ) -> Vec<StoredField> {
         let exports = &self.lock.exports.active;
         let mut found = vec![];
+        let keeps_session = app.inputs.iter().any(|(name, field)| {
+            schema::scope(field) == Ok(Scope::PerSession)
+                && !args.iter().any(|(arg, _)| arg == name)
+        });
         for name in &app.handler_fields {
             let Some(field) = app.inputs.get(name) else {
                 continue;
             };
             let passed = args.iter().find(|(arg, _)| arg == name);
             if matches!(field.ty.present(), Ty::Instance(_))
-                || passed.is_none() && schema::scope(field) == Ok(Scope::PerSession)
+                || passed.is_none()
+                    && (schema::scope(field) == Ok(Scope::PerSession)
+                        || !matches!(field.ty.present(), Ty::Array(..))
+                            && (schema::attribute(field, "Default").is_some()
+                                || matches!(field.ty, Ty::Optional(_))))
             {
                 continue;
             }
@@ -844,6 +870,14 @@ impl<'a> Lower<'a, '_> {
                 Some((_, ArgumentValue::Expression(e))) => match self.binding(f, e) {
                     Some(Binding::Field(source)) if self.state[&source].field.is_none() => {
                         Some(self.state[&source].relation)
+                    }
+                    Some(Binding::Field(_))
+                        if self.entry
+                            && !keeps_session
+                            && schema::scope(field) != Ok(Scope::PerSession)
+                            && !matches!(field.ty.present(), Ty::Verb(_)) =>
+                    {
+                        continue;
                     }
                     _ => None,
                 },

@@ -32,17 +32,48 @@ export function describeControl(
   read: () => readonly Value[],
 ) {
   let note: HTMLElement | undefined;
+  const added = new Set<string>();
+  const generated = new Map<Element, string>();
   return () => {
-    const values = read();
-    const others = (element.getAttribute("aria-describedby") ?? "")
-      .split(/\s+/).filter((id) => id && id !== note?.id);
+    const all = read();
+    const previous = element.getAttribute("aria-describedby");
+    const others = (previous ?? "")
+      .split(/\s+/).filter((id) => id && id !== note?.id && !added.has(id));
+    added.clear();
+    // Refer to the display itself so a host lookup or rename updates what
+    // a person hears. Each act has several holes, but only one description.
+    const values = all.filter(({ nodes }) => {
+      const act = nodes.find((node): node is Element =>
+        node instanceof Element && node.localName === "cf-access"
+      );
+      if (!act) return true;
+      if (
+        element.hasAttribute("aria-labelledby") ||
+        element.hasAttribute("aria-label") || !isSpoken(act)
+      ) {
+        if (!act.id) {
+          act.id = `cf-act-${crypto.randomUUID()}`;
+          generated.set(act, act.id);
+        }
+        if (!others.includes(act.id)) {
+          added.add(act.id);
+          others.push(act.id);
+        }
+      }
+      return false;
+    });
+    for (const [act, id] of generated) {
+      if (act.id === id && added.has(id)) continue;
+      if (act.id === id) act.removeAttribute("id");
+      generated.delete(act);
+    }
     if (!values.length || isNamedByContent(element, values)) {
-      if (!note) return;
-      note.remove();
+      note?.remove();
       note = undefined;
-      if (others.length) {
+      if (!others.length) element.removeAttribute("aria-describedby");
+      else if (previous !== others.join(" ")) {
         element.setAttribute("aria-describedby", others.join(" "));
-      } else element.removeAttribute("aria-describedby");
+      }
       return;
     }
     if (!note) {

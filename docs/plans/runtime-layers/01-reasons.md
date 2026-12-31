@@ -40,7 +40,7 @@ decision.
 | --- | --- |
 | A verb that runs in another pattern of the same event (`event.rs`, after `verb_access`) | `.map_err(\|_\| Policy)` discards the inner result, so "Enter a title" is lost |
 | A call into another space (`Answer` in `event/calls.rs`, XSPACE-69) | The text is discarded by design, the class stays |
-| The browser core (`exec/src/client/mod.rs`, `Change::Refused { event }`) | It has no reason. `abi/browser-codec.ts` writes `policy` for tag 8. A refused view uses `ViewRefused` (tag 16) with the subscription number, so its place can show the refusal |
+| The browser core (`exec/src/client/mod.rs`, `Change::Refused { event, reason }`) | Tag 8 carries the reason of an action. Tag 17 ends a subscription. A refused view uses `ViewRefused` (tag 16) with the subscription number, so its place can show the refusal |
 | `refusalMessage` in `runtime/lib-shell/src/row/mount.ts` | Nothing. It shows a handler's text, and one sentence for each other class |
 | Command line (`cf/src/main.rs`), files (`runtime/fuse/row-mount/vfs.ts`), agent harness (`harness/fabric/src/events.rs`) | Nothing. Each has a list of the classes: exit statuses, error numbers; the model gets class and detail. There is no MCP code |
 
@@ -50,8 +50,8 @@ decision.
 | --- | --- | --- |
 | A readable row with one private field | `pack_output` in `exec/src/client/views.rs` | The page. Only links and titles are withheld alone, by `withheld()` |
 | A strict list with a row whose existence is private, or a lookup or total over it | `Read::scan`, `observe` and `query` in `exec/src/eval/query.rs` | The list, then the page, because `views::walk` and `Builder::visit` pass the error on with `?` |
-| An embedded pattern | `exec_core/mounts.rs` | An instance that is shown by a reference: only its place, which says "This item is not available." and no reason. A lookup or input that only a part declares: that part stays empty. Every other failure of a sub-pattern: only its place, with the same text. A limit that the parts reach together in the browser: the page |
-| A page that opens, or an open page | `Demand::release_with`, `Peer::refuse_bound`; `Reset` in `server/src/exec_core.rs` | The page, or its rows. The answer is `NotFound`; `runtime/client/src/driver/engine.ts` ignores the code and says "Pattern subscription refused" |
+| An embedded pattern | `exec_core/mounts.rs` | An instance that is shown by a reference: only its place, which says "This page does not exist, or you cannot open it." and no reason. A lookup or input that only a part declares: that part stays empty. Every other failure of a sub-pattern: only its place, with the same text. A limit that the parts reach together in the browser: the page |
+| A page that opens, or an open page | `Demand::release_with`, `Peer::refuse_bound`; `Reset` in `server/src/exec_core.rs` | A missing or inaccessible page gives `NotFound`. The driver says "This page does not exist, or you cannot open it." A server limit gives `Budget` with the limit and its value when the viewer may know them. |
 | An event | `Evaluator::invoke` in `exec/src/runtime/invocation.rs` | The event, also when the unreadable input is never used. Plan 5 changes that |
 
 In `skip` mode the page leaves the row out, also if the person knows of it and
@@ -113,42 +113,18 @@ that declares other readers refuses it.
 
 ## Changes
 
-**1b. The log states the reasons `role`, `session` and `unsupported`.** The
-answer to an event has these classes. The log keeps `policy` in their place
-(`ReasonClass::recorded` in `store/src/schema/outcome.rs`), because a server
-that does not know a class in the log does not open the space. If a new release
-does not start, the release before it runs again on the same data. So this
-change waits until a release that reads the three classes has run on every
-deployment, Watershed too. It changes what these records state: the
-verdict of an event in the table `events` and in the batch log, an event on a
-branch, the verdict of a merged event, a rule's event in `rule_queue`, and the
-receipt of a call into another space that is not settled. Old records keep
-`policy`. A delegation that the Home refuses because it would last too long gets
-the reason `budget` with a limit of its own. That limit is a new word in the log
-as well. *Removed:* `ReasonClass::recorded`, `EventOutcome::recorded`, and the
-guess about lifetimes in `cf/src/space.rs`. *Tests:* `store/tests/sequencer.rs`
-and `history.rs` (the log has the class of the answer),
-`server/tests/space_admin_wire.rs` (an event that is sent again after a restart
-gets the same reason), `server/tests/delegations.rs`. *A person notices:* the
-same reason when a device repeats an event. +90 −110. Depends on the release.
-
-**2. A page says why it did not open, and an action why it failed.** In the
-browser core, `Change::Refused` carries a reason and is used for events only;
-`Change::Ended` is for a refused subscription. The driver passes `not-found` on:
-"This page does not exist, or you cannot open it." An embedded place shows the
-same words. *Removed:* the literal `policy` in `abi/browser-codec.ts` and
-`abi/src/browser/server.rs`, and the text "Pattern subscription refused".
-*Tests:* `runtime/client/test/host.test.ts` (a refused window shows no message
-about an action), `runtime/shell/test/row-shell.test.ts`,
-`runtime/client/src/driver/driver.test.ts`. +270 −120. Depends on nothing.
+**1c. Keep the delegation lifetime limit in the receipt.** The first reply
+names `delegation-lifetime-ms` and its value. A repeated event returns the
+recorded class `budget` alone. Once every server and its rollback build can
+read the limit, store the detail with the class. Check that the same event
+after a restart states the original cap even if the setting changes.
 
 **3. Only the kernel can say `label`.** Split `Refusal::Refused`, change the
 return types, and convert the last two groups. A stored `PatternRef` that can no
 longer be used becomes `not-found` if its pattern or a bound instance is gone,
 and `invalid` if an input or a contract does not fit (`capture` in
-`compose.rs`). If the server could not read its store for it, that is a fault. A
-verb that runs in another pattern of the same event returns its `Disposition` as
-it is, because it was made for the same person. The test of the declared writers
+`compose.rs`). If the server could not read its store for it, that is a fault.
+The test of the declared writers
 (`writer_allowed` in `exec/src/runtime/machine/state.rs`) becomes a fourth check
 of the kernel, so that it gives a `Denied` too. Two results of a handler
 (`exec/src/runtime/invocation.rs`) change as well. A computation that fails in
@@ -234,8 +210,9 @@ opens them and takes their events. A value whose declared label names the
 current person can be undone and shown on a branch. The undo leaves its readers
 as they were. On a branch, a value that is declared for somebody else withholds
 only itself, as on the main line. Not built: labels that name the people of an
-input, and an event on a branch that creates an instance, which is refused as
-`policy`.
+input, and an event on a branch that creates an instance, sends to another
+instance or stores a new reference to a pattern. No label asks for these three
+refusals, so their reason is `unsupported`.
 
 **8. Later: a version that cannot be read takes only its own pattern from a
 branch.** Opening a branch replays its events in order. If one of them saved a
@@ -291,25 +268,13 @@ attribute that nobody sees, such as a class, stays at its default. _Tests:_
 withheld one. _A person notices:_ that a field is not empty. +250 −20. Depends
 on 5.
 
-**11. Files and the shell say what happened.** _Files_ (`runtime/fuse/`): one
-refused view closes the whole space until the mount connects again (`#deny` in
-`row-mount/vfs.ts`), and `row-mount/peer.ts` ignores the reason. Only the
-directory of that view gives an error, the one that belongs to the reason, and
-it opens when the view does. The test in `row-mount.test.ts` that expects the
-closed space changes. _Shell_ (`runtime/shell/src/row/`): "History unavailable",
-"Upgrade refused", "Creation refused" and "Invitation unavailable" stand for
-every cause (`history-scrubber.ts`, `panels.ts`, `join-link.ts`). They use the
-sentences of `refusalMessage`. The dialog for an update names patterns and
-fields, and not identifiers (`update-controller.ts`). _A person notices:_ the
-other files of a space stay. +250 −150. Depends on 2.
-
 Plan 2 needs 5 before it stores a private field in a shared row.
 
 ## Stored data and running clients
 
 - The log, the receipts and `error` of a rule's call store the class by name.
-  Read `policy` in the log as `label` without detail. From before 1b it can also
-  stand for `role`, `session` or `unsupported`. 46 assertions in 5 files
+  A stored `policy` has no information from which to recover a more specific
+  reason. 46 assertions in 5 files
   of `patterns/` expect `.refused("policy")`. They change in 3.
 - An open page reads an unknown class as `unavailable`. 6 changes the encoding
   of a view, so the server requires a new name in `Features`
