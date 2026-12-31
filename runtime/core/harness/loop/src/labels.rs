@@ -109,6 +109,12 @@ pub(crate) fn role(label: &Label, stated: PromptRole, accepted: bool) -> PromptR
     }
 }
 
+/// An input without a label leaves the provenance of the write incomplete.
+pub(crate) fn incomplete(input: &mut harness_records::WriteLabel) {
+    input.complete = Some(false);
+    input.label.0.integrity.clear();
+}
+
 /// The inputs sent to a labeled endpoint or inherited by a child.
 /// A complete report includes the provenance of every verified slot.
 pub(crate) fn inputs(

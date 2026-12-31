@@ -364,14 +364,17 @@ and this section is built on its proposal.
   - **AUD-1.** The snapshot, its profile and each terminal report state
     one model, one set of providers, one enforcement mode and one list of
     reduced assurances.
-  - **AUD-2.** No decision is recorded under the disabled mode. Only a
-    gate states a reason or a warning, and only one the session's mode
-    gives.
-  - **AUD-3.** Each effect has its gate, a gate has its call, and an
-    outcome has the provider or the child it came from. The effect class
-    is the one the tool's descriptor states, and that of a `delegate` call
-    is no narrower than the widest of the child's provider tools. The
-    reason and labels of a write are recomputed. A file under `outputs/`
+  - **AUD-2.** No decision is recorded under the disabled mode. Decisions
+    carry neither a reason nor a warning. A refusal or gap names its class.
+  - **AUD-3.** An outgoing call has one transfer decision, each gate has its
+    call, and an outcome has the provider or the child it came from. The
+    descriptor states the effect class. The class of `delegate` is no
+    narrower than the widest of the child's provider tools. The audit uses
+    the decision's own revision. It rechecks the recipient, labeled inputs,
+    release and command evidence against the call. An input with no label
+    leaves the transfer incomplete. Its record still covers every known
+    input, including the prompt, conversation and applicable mounts.
+    A file under `outputs/`
     that no event and no handle names is counted in the audit's result and
     is no failure, since a process can end between storing a file and
     recording its event.
@@ -437,11 +440,9 @@ and this section is built on its proposal.
   the request's decision is recorded only where the request was refused or
   is a gap, and the snapshot lists native tools without their recipients.
 
-  _Open question._ A direct command passes the gate on its authority alone
-  (AGENT-30), whatever labels the call's input has, and AUD-21 then shows
-  only that a mediator bounded the change. Whether the record of such a
-  call should also state the labels the mediator compared, so that an
-  export can show the comparison, needs a ruling.
+  _Open question._ The audit checks the transfer at the harness boundary.
+  Whether the record should also state the labels a mediator compared
+  when applying a change inside the fabric needs a ruling.
 - **RUN-20.** A closed session's records are removed after the age the
   configuration states, with their files, and are exported first where the
   configuration says so. Removing one is an event of the store. The skills

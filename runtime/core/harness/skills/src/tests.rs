@@ -671,12 +671,7 @@ async fn an_acquisition_is_made_once_and_respects_the_stores_count() {
     let provider = Acquisition::new(&entry, &home, &home).unwrap();
     let asked = || registry.asked.lock().unwrap().len();
     let public = Label::default();
-    let private: Label =
-        serde_json::from_value(json!({"confidentiality":[[{"user":"ada"}]],"integrity":[]}))
-            .unwrap();
-    // A release at the gate authorizes the transfer. The provider sees
-    // the original label even after that release.
-    let first = acquire_as(&provider, "0", &private).await.unwrap();
+    let first = acquire_as(&provider, "0", &public).await.unwrap();
     let after = asked();
     assert_eq!(acquire_as(&provider, "0", &public).await.unwrap(), first);
     assert_eq!(asked(), after);

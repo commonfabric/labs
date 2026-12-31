@@ -461,11 +461,7 @@ impl Run {
         let (draft, class, inline) = match &stored {
             Some(stored) => {
                 let snapshot = &stored.snapshot;
-                let offered = snapshot
-                    .providers
-                    .iter()
-                    .flat_map(|provider| &provider.tools)
-                    .filter(|tool| snapshot.tools.contains(&tool.name));
+                let offered = snapshot.offered_by_providers();
                 let inline = snapshot
                     .profile_name
                     .is_none()

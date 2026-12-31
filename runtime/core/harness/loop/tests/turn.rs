@@ -5282,6 +5282,67 @@ async fn tool_4_an_entry_that_lists_no_tool_allows_none() {
 }
 
 #[tokio::test]
+async fn a_restore_keeps_a_tool_with_the_provider_allowed_to_offer_it() {
+    let mut p = profile();
+    p.providers[0].tools = vec![harness_records::ToolName::new("look").unwrap()];
+    p.providers.push(entry("other", TrustKind::Mediator));
+    let other = Arc::new(Kit::default());
+    *other.tools.lock().unwrap() = vec![tool("peek", ToolEffect::Read, "allowed")];
+    let mut world = World::with(
+        p,
+        vec![
+            tool("look", ToolEffect::Read, "look"),
+            tool("peek", ToolEffect::Read, "excluded"),
+        ],
+        |config| {
+            config.kits.insert("other".into(), other.clone());
+        },
+    );
+    let session = world.open("one").await;
+    world.restart(None);
+    world.harness.restore(&session, None).await.unwrap();
+    world
+        .script
+        .push([calls(&[("peek", json!({}))]), says("done")]);
+    world
+        .turn(&session, vec![part(PromptRole::Context, "look")])
+        .await;
+    assert!(world.kit.invoked_of("peek").is_empty());
+    assert_eq!(other.invoked_of("peek").len(), 1);
+}
+
+#[tokio::test]
+async fn a_release_fits_the_preview_of_an_empty_closed_object() {
+    let mut peek = tool("peek", ToolEffect::Read, "seen");
+    peek.descriptor.input_schema =
+        json!({"type":"object","additionalProperties":false,"maxProperties":0});
+    let world = World::new(profile(), vec![peek]);
+    let offer = world.harness.offer(world.request("one")).await.unwrap();
+    let peek = offer
+        .tools
+        .iter()
+        .find(|t| t.name.as_str() == "peek")
+        .unwrap();
+    assert_eq!(peek.input_schema["maxProperties"], 1);
+    assert_eq!(
+        peek.input_schema["properties"]["cf_release"]["type"],
+        "object"
+    );
+    let session = world.open("one").await;
+    world.script.push([
+        calls(&[(
+            "peek",
+            json!({"cf_release":{"command":1,"reason":"Send this note"}}),
+        )]),
+        says("done"),
+    ]);
+    world
+        .turn(&session, vec![part(PromptRole::Context, "public")])
+        .await;
+    assert_eq!(world.kit.invoked_of("peek")[0].input, json!({}));
+}
+
+#[tokio::test]
 async fn run_2_an_offer_names_the_tools_of_a_session_and_stores_nothing() {
     let world = World::new(profile(), vec![tool("peek", ToolEffect::Read, "seen")]);
 

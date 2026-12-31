@@ -159,12 +159,14 @@ impl ToolDescriptor {
         let schema = &self.input_schema;
         schema["type"] == "object"
             && schema["additionalProperties"] == false
-            && schema["properties"]
-                .as_object()
-                .is_some_and(|p| !p.contains_key("cf_release"))
+            && schema.get("properties").is_none_or(|properties| {
+                properties
+                    .as_object()
+                    .is_some_and(|p| !p.contains_key("cf_release"))
+            })
     }
 
-    /// The one-based direct command selected by the model for this call.
+    /// The zero-based index of the direct command selected by the one-based argument.
     pub fn release(&self, input: &Value) -> Option<usize> {
         self.offers_release().then_some(())?;
         let release = input.get("cf_release")?.as_object()?;

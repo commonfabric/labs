@@ -328,33 +328,51 @@ impl Snapshot {
         true
     }
 
+    /// The tools of providers the model was offered when the session opened.
+    pub fn offered_by_providers(&self) -> impl Iterator<Item = &ToolDescriptor> {
+        self.tools
+            .iter()
+            .filter_map(|name| self.command(name.as_str()).map(|(tool, _)| tool))
+    }
+
     /// A child may change an outside destination only with a tool that
     /// could make that change when the parent started the child. A new
     /// description cannot expand the grant (AGENT-55).
     pub fn grants_change(&self, name: &str, target: crate::Leaving) -> bool {
-        let Some((tool, _)) = self.command(name) else {
+        let Some((provider, entry)) = self.provider_for(name) else {
             return false;
         };
-        self.tools.contains(&tool.name)
-            && self.profile.providers.iter().any(|entry| {
-                entry.tools.contains(&tool.name)
-                    && entry.leaving(tool.effect.widest(), tool.runs_in, &self.profile.network)
-                        == Some(target)
+        provider.tools.iter().any(|tool| {
+            tool.name.as_str() == name
+                && self.tools.contains(&tool.name)
+                && entry.leaving(tool.effect.widest(), tool.runs_in, &self.profile.network)
+                    == Some(target)
+        })
+    }
+
+    /// The provider and profile entry that together allow the named tool.
+    pub fn provider_for(
+        &self,
+        name: &str,
+    ) -> Option<(
+        &ProviderSnapshot,
+        &crate::profile::ProviderEntry<crate::profile::SecretDigest>,
+    )> {
+        self.providers
+            .iter()
+            .zip(&self.profile.providers)
+            .find(|(provider, entry)| {
+                entry.name == provider.name
+                    && entry.tools.iter().any(|t| t.as_str() == name)
+                    && provider.tools.iter().any(|t| t.name.as_str() == name)
             })
     }
 
     /// The catalog row from the provider whose entry lists this name.
     pub fn command(&self, name: &str) -> Option<(&ToolDescriptor, Option<&crate::Sink>)> {
-        self.providers
-            .iter()
-            .zip(&self.profile.providers)
-            .find_map(|(provider, entry)| {
-                if entry.name != provider.name || !entry.tools.iter().any(|t| t.as_str() == name) {
-                    return None;
-                }
-                let tool = provider.tools.iter().find(|t| t.name.as_str() == name)?;
-                Some((tool, provider.sinks.get(tool.name.as_str())))
-            })
+        let (provider, _) = self.provider_for(name)?;
+        let tool = provider.tools.iter().find(|t| t.name.as_str() == name)?;
+        Some((tool, provider.sinks.get(name)))
     }
 }
 
@@ -401,6 +419,23 @@ mod tests {
             entry.recipient().map(KernelRecipient::from),
             Some(KernelRecipient::Service)
         );
+    }
+
+    #[test]
+    fn only_the_provider_that_offered_a_tool_grants_its_outside_change() {
+        let mut session: Snapshot = serde_json::from_str(SESSION).unwrap();
+        let outside = crate::Leaving {
+            to: Recipient::Everyone,
+            changes: true,
+        };
+        session.profile.providers[1].destination = None;
+        let mut other = session.profile.providers[1].clone();
+        other.name = "other".into();
+        other.destination = Some(Destination::OpenInternet {});
+        session.profile.providers.push(other);
+        assert!(!session.grants_change("save_note", outside));
+        session.profile.providers[1].destination = Some(Destination::OpenInternet {});
+        assert!(session.grants_change("save_note", outside));
     }
 
     #[test]

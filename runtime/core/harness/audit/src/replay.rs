@@ -155,7 +155,7 @@ impl Records {
         }
         let mut seen = BTreeSet::new();
         let mut captures = BTreeMap::new();
-        let mut disclosed = BTreeSet::new();
+        let mut disclosed = crate::outcomes::Disclosed::default();
         let mut pending = VecDeque::new();
         // The event after which the calls that can share a batch begin.
         let mut batch = 0;
@@ -361,6 +361,7 @@ impl Records {
                         "AUD-6: unmatched model message",
                     )?;
                     batch = event.position;
+                    disclosed.advance();
                     let raw = m.raw.as_ref().ok_or("AUD-9: missing message inputs")?;
                     if let Some(v) = &raw.native_evidence {
                         self.value(v)?;
@@ -393,7 +394,7 @@ impl Records {
                         d.subject,
                         Subject::Prompt | Subject::PromptPart(_) | Subject::ModelRequest(_)
                     ) {
-                        decisions.push(d);
+                        decisions.push((d, event.schema.revision));
                     }
                 }
                 EventBody::ToolCallOutcome(out) => {
@@ -445,6 +446,7 @@ impl Records {
                     let (beside, tool) = self.described_call(out, event, input, batch, closed)?;
                     if !beside {
                         batch = event.position;
+                        disclosed.advance();
                     }
                     self.outcome(
                         out,
@@ -452,13 +454,16 @@ impl Records {
                         &decisions,
                         conversation,
                         (input, tool),
-                        &disclosed,
+                        &mut disclosed,
                     )?;
                     if let Some(returned) = out.raw.as_ref().and_then(|r| r.outcome.as_ref()) {
                         resources.extend(returned.resources.iter().map(|r| (&record.call, r)));
                     }
                     sources.add(out, event.labels.as_ref().and_then(|l| l.event.as_ref()));
-                    disclosed.insert(&record.call);
+                    disclosed.calls.insert(record.call.clone());
+                    if !beside {
+                        disclosed.advance();
+                    }
                     decisions.clear();
                     if let Some(child) = children.get(&record.call)
                         && let Some(label) = child
@@ -612,6 +617,13 @@ impl Records {
             "AGENT-56: inconsistent recipient",
         )?;
         let roles: &[LabelRole] = match d.check {
+            Check::Gate | Check::Destination
+                if revision >= 8
+                    && matches!(d.subject, Subject::Call(_))
+                    && compared(d, LabelRole::Conversation).is_none() =>
+            {
+                &[LabelRole::Value]
+            }
             Check::Gate => &[LabelRole::Conversation],
             Check::Destination if revision <= 7 => {
                 &[LabelRole::Conversation, LabelRole::Destination]
@@ -859,12 +871,18 @@ mod tests {
     }
 
     fn replay_read(records: &Records, decisions: &[Decision]) -> Result<()> {
+        replay_read_at(records, decisions, records.events[0].schema.revision)
+    }
+
+    fn replay_read_at(records: &Records, decisions: &[Decision], revision: u32) -> Result<()> {
         let event = &records.events[0];
         let EventBody::ToolCallOutcome(call) = &event.body else {
             unreachable!()
         };
         for d in decisions {
-            records.decision(d, event.schema.revision, None)?;
+            if d.check == Check::Ceiling {
+                records.decision(d, event.schema.revision, None)?;
+            }
         }
         let input = Content::Inline(json!({}));
         let (beside, tool) = records.described_call(call, event, &input, 0, true)?;
@@ -872,10 +890,10 @@ mod tests {
         records.outcome(
             call,
             event,
-            &decisions.iter().collect::<Vec<_>>(),
+            &decisions.iter().map(|d| (d, revision)).collect::<Vec<_>>(),
             &Label::default(),
             (&input, tool),
-            &BTreeSet::new(),
+            &mut crate::outcomes::Disclosed::default(),
         )?;
         records.handles(None, &BTreeSet::new())
     }
@@ -941,6 +959,33 @@ mod tests {
                 Err("AUD-22: caveated prompt outside a quote")
             );
         }
+    }
+
+    #[test]
+    fn a_providerless_call_uses_the_allowed_description() {
+        let (mut records, checks) = read();
+        let mut other = records.snapshot.command("list_flavors").unwrap().0.clone();
+        other.effect = harness_records::ToolEffect::External;
+        records.snapshot.providers[0].tools.push(other);
+        replay_read(&records, &checks).unwrap();
+    }
+
+    #[test]
+    fn a_destination_decision_keeps_its_revision_across_a_resume() {
+        let (mut records, mut checks) = read();
+        records.snapshot.schema.revision = 8;
+        records.events[0].schema.revision = 9;
+        let sent = checks[0].raw.as_mut().unwrap();
+        sent.recipient = None;
+        sent.labels.push(ComparedLabel {
+            role: LabelRole::Destination,
+            label: Label::default(),
+        });
+        replay_read_at(&records, &checks, 7).unwrap();
+        assert_eq!(
+            replay_read_at(&records, &checks, 9),
+            Err("AGENT-56: inconsistent recipient")
+        );
     }
 
     #[test]

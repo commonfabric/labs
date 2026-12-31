@@ -497,8 +497,9 @@ model never sees an address.
   empty model context and a named profile (AH-DEL-1, AH-DEL-2). Its tool
   providers are opened for it from its own snapshot, and it shares no provider
   instance, no engine session, and no terminal with its parent. Its tools are
-  the profile's, and may include tools its parent does not have: the class of
-  the `delegate` call bounds what they may do (AGENT-55). The network those
+  the profile's and may include tools its parent does not have. The loop
+  checks each outside change with the parent's evidence. The class of
+  `delegate` governs scheduling and recovery (AGENT-55). The network those
   tools need may be wider than its parent's too, and each call that leaves the
   deployment is tested under AGENT-56. Its limits, its mounts, and its
   enforcement mode are the profile's and never wider than its parent's: a

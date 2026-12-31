@@ -61,7 +61,7 @@ struct Session {
     prompt: Option<harness_records::Confidentiality>,
 }
 
-/// A role's private page. The site can receive only public input.
+/// A role's private page. The loop checks transfers to the site.
 pub struct Browsing {
     policy: Policy,
     session: OnceLock<Session>,

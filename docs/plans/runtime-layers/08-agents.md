@@ -76,8 +76,9 @@ the session as the subject. A standalone session names `local`. With several
 distinct issuers the text supplies context and carries no command evidence.
 A socket entry supplies context.
 
-**The gate.** The loop asks `Recipient::may_leave` before it sends a model
-request or calls a tool with a destination. A fetch and a navigation send
+**The gate.** Unless checks are disabled, the loop asks
+`Recipient::may_leave` before a model request or an outgoing tool call.
+Selecting part of a held observation sends nothing to the site. A fetch and a navigation send
 information to a site. A click also needs a command. An internal change such
 as "Archive" goes to the server with the limits of the conversation and of
 the handles passed to the call. The server checks those limits in every mode.

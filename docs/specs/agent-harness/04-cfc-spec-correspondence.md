@@ -169,7 +169,8 @@ child receives, what it may observe, and what it may hand back.
 The host supplies a prompt declaration under §14.2.2. An empty declaration
 means public. An absent one leaves a write incomplete. The loop includes the
 declaration in prompt admission and joins it with all observations and held
-inputs before a transfer. `Recipient::may_leave` checks the recipient and
+inputs before a transfer. Unless checks are disabled, the kernel's
+`Recipient::may_leave` checks the recipient and
 any stated release before it tests authority for an outside change. The
 audit replays that decision from the call, recipient, label and bindings
 ([specs#166](https://github.com/commonfabric/specs/pull/166)). Retries, messages and follow-ups cannot change

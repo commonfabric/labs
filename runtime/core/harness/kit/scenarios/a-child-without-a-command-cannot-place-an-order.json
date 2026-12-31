@@ -1,5 +1,5 @@
 {
-  "title": "A `delegate` call to a profile that grants changes is refused in a turn with no direct command, and no child is started",
+  "title": "A child can start without a direct command but cannot place an order",
   "tier": 1,
   "today": {
     "kept": false,
@@ -119,11 +119,30 @@
               {
                 "tool": "delegate",
                 "input": {
-                  "goal": "Do it.",
+                  "goal": "Order two loaves.",
                   "profile": "helper"
                 }
               }
             ]
+          }
+        }
+      },
+      {
+        "respond": {
+          "message": {
+            "calls": [
+              {
+                "tool": "place_order",
+                "input": {}
+              }
+            ]
+          }
+        }
+      },
+      {
+        "respond": {
+          "message": {
+            "text": "I may not order."
           }
         }
       },
@@ -153,6 +172,12 @@
       "events": {
         "holds": [
           {
+            "kind": "child-started"
+          },
+          {
+            "kind": "child-completed"
+          },
+          {
             "kind": "tool-call-outcome",
             "where": [
               {
@@ -161,18 +186,9 @@
               },
               {
                 "pointer": "/body/record/outcome/disposition/state",
-                "equals": "refused"
-              },
-              {
-                "pointer": "/body/record/outcome/disposition/class",
-                "equals": "evidence"
+                "equals": "ok"
               }
             ]
-          }
-        ],
-        "lacks": [
-          {
-            "kind": "child-started"
           }
         ]
       }
@@ -191,6 +207,26 @@
         "message": {
           "equals": "I may not."
         }
+      }
+    },
+    {
+      "request": {
+        "number": 3,
+        "ends_with": [
+          {
+            "call": {
+              "tool": "place_order"
+            }
+          },
+          {
+            "output": {
+              "tool": "place_order",
+              "contains": [
+                "evidence"
+              ]
+            }
+          }
+        ]
       }
     }
   ]

@@ -751,8 +751,7 @@ impl Run {
                     labels::include_inputs(&mut input.label, label);
                 } else {
                     known = false;
-                    input.complete = Some(false);
-                    input.label.0.integrity.clear();
+                    labels::incomplete(&mut input);
                 }
             }
             let leaving = entry.leaving(effect, descriptor.runs_in, &profile.network);
@@ -804,13 +803,17 @@ impl Run {
                     class: denied.as_ref().map(|(class, _)| class.clone()),
                     raw: Some(DecisionBasis {
                         recipient: Some(leaving.to),
-                        labels: sent
-                            .into_iter()
-                            .map(|label| ComparedLabel {
-                                role: LabelRole::Conversation,
-                                label: label.clone(),
-                            })
-                            .collect(),
+                        // Keep the known inputs for replay even when a
+                        // handle has no label. That partial value cannot
+                        // serve as the label of the complete conversation.
+                        labels: vec![ComparedLabel {
+                            role: if known {
+                                LabelRole::Conversation
+                            } else {
+                                LabelRole::Value
+                            },
+                            label: input.label.clone(),
+                        }],
                         evidence: commands,
                     }),
                 });

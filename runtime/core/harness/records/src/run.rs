@@ -134,8 +134,8 @@ pub struct Failure {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "kebab-case")]
 pub enum Check {
-    /// The gate: whether a call that is not a read has the authority of a
-    /// direct command (AGENT-30).
+    /// Whether the recipient may receive the inputs and a direct command
+    /// authorizes the outside change (AGENT-30, AGENT-56).
     Gate,
     /// Whether a label is within a ceiling (AGENT-27, AGENT-39, AGENT-40,
     /// AGENT-50).
@@ -520,8 +520,7 @@ pub struct ToolCallRecord {
     /// The decisions of the gate and of the check of the outcome's label.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub decisions: Vec<Decision>,
-    /// The `delegate` call of the parent's run that started this run, for a
-    /// call of a child that is not a read (AGENT-55).
+    /// The parent's `delegate` call that started this child run (AGENT-55).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub delegate: Option<CallId>,
     /// The receipts the call supplied, by name. A run resumed from the log

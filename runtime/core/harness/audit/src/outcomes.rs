@@ -7,7 +7,45 @@ use crate::{
 };
 use commonfabric_core_kernel as kernel;
 use harness_records::*;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
+
+/// A handle can acquire more readers' restrictions later in the run.
+/// Calls prepared together use the labels from before their batch. The
+/// final table is checked separately against all the recorded returns.
+#[derive(Default)]
+pub(super) struct Disclosed {
+    pub(super) calls: BTreeSet<CallId>,
+    known: BTreeMap<String, Label>,
+    pending: BTreeMap<String, Label>,
+}
+
+impl Disclosed {
+    pub(super) fn advance(&mut self) {
+        for (id, label) in std::mem::take(&mut self.pending) {
+            self.known
+                .entry(id)
+                .and_modify(|prior| *prior = prior.join(&label))
+                .or_insert(label);
+        }
+    }
+
+    fn remember(&mut self, identity: &str, label: Label) {
+        self.pending
+            .entry(identity.to_owned())
+            .and_modify(|prior| *prior = prior.join(&label))
+            .or_insert(label);
+    }
+
+    fn input<'a>(&'a self, entry: &'a HandleEntry) -> Option<&'a Label> {
+        if let Some(held) = &entry.held {
+            return Some(&held.label);
+        }
+        match entry.source {
+            HandleSource::Outcome(_) => self.known.get(&entry.referent.identity),
+            HandleSource::Request(_) | HandleSource::Parent(_) => entry.referent.label.as_ref(),
+        }
+    }
+}
 
 /// The provider starts no process for a malformed command or a path
 /// outside the recorded table. A valid shell can read every mount.
@@ -108,6 +146,10 @@ impl Records {
         record: &'a ToolCallRecord,
         event: &Event,
     ) -> impl Iterator<Item = (u64, &'a ToolDescribed)> {
+        let source = self
+            .snapshot
+            .provider_for(&record.tool)
+            .map(|(provider, _)| &provider.name);
         self.events[..event.position as usize]
             .iter()
             .rev()
@@ -119,7 +161,8 @@ impl Records {
             })
             .filter_map(move |e| match &e.body {
                 EventBody::ToolDescribed(tool)
-                    if record.provider.as_ref().is_none_or(|p| p == &tool.provider)
+                    if source == Some(&tool.provider)
+                        && record.provider.as_ref().is_none_or(|p| p == &tool.provider)
                         && tool.descriptor.name.as_str() == record.tool =>
                 {
                     Some((e.position, &**tool))
@@ -160,11 +203,9 @@ impl Records {
             .count();
         let initial = self
             .snapshot
-            .providers
-            .iter()
-            .filter(|p| record.provider.as_ref().is_none_or(|name| name == &p.name))
-            .flat_map(|p| &p.tools)
-            .find(|t| t.name.as_str() == record.tool);
+            .provider_for(&record.tool)
+            .filter(|(p, _)| record.provider.as_ref().is_none_or(|name| name == &p.name))
+            .and_then(|(p, _)| p.tools.iter().find(|t| t.name.as_str() == record.tool));
         // The newest, and those this call's batch can have begun with.
         let descriptors: Vec<_> = described
             .iter()
@@ -222,10 +263,10 @@ impl Records {
         &self,
         out: &ToolCallOutcome,
         event: &Event,
-        decisions: &[&Decision],
+        recorded: &[(&Decision, u32)],
         conversation: &Label,
         (input, descriptor): (&Content, Option<&ToolDescriptor>),
-        disclosed: &BTreeSet<&CallId>,
+        disclosed: &mut Disclosed,
     ) -> Result<()> {
         let record = &out.record;
         let event_label = event
@@ -236,12 +277,14 @@ impl Records {
         let mut written = self.value(input)?;
         let sent = self.value(&raw.input)?;
         let release = descriptor.and_then(|tool| tool.release(&written));
-        for d in decisions
-            .iter()
-            .filter(|d| matches!(d.check, Check::Gate | Check::Destination))
-        {
-            self.decision(d, event.schema.revision, release)?;
+        let mut transfer_revision = None;
+        for &(d, revision) in recorded {
+            if matches!(d.check, Check::Gate | Check::Destination) {
+                self.decision(d, revision, release)?;
+                transfer_revision = Some(revision);
+            }
         }
+        let decisions: Vec<_> = recorded.iter().map(|&(d, _)| d).collect();
         if sent.get("cf_release").is_none() && release.is_some() {
             written.as_object_mut().unwrap().remove("cf_release");
         }
@@ -250,7 +293,7 @@ impl Records {
         for entry in &passed {
             if let HandleSource::Outcome(call) = &entry.source {
                 require(
-                    disclosed.contains(call),
+                    disclosed.calls.contains(call),
                     "AUD-5: handle used before disclosure",
                 )?;
             }
@@ -278,12 +321,10 @@ impl Records {
         };
         let outgoing = find(Check::Gate).or_else(|| find(Check::Destination));
         let profile = &self.snapshot.profile;
-        let entry = descriptor.and_then(|tool| {
-            profile.providers.iter().find(|p| {
-                record.provider.as_ref().is_none_or(|name| name == &p.name)
-                    && p.tools.contains(&tool.name)
-            })
-        });
+        let entry = self
+            .snapshot
+            .provider_for(&record.tool)
+            .map(|(_, entry)| entry);
         let leaving =
             entry.and_then(|e| e.leaving(record.effect?, descriptor?.runs_in, &profile.network));
         let selection = entry.is_some_and(
@@ -327,44 +368,37 @@ impl Records {
                 )?;
             }
             require(
-                (event.schema.revision <= 7 && self.snapshot.schema.revision <= 8)
+                (transfer_revision.is_some_and(|r| r <= 7) && self.snapshot.schema.revision <= 8)
                     || leaving.is_some_and(|target| {
                         target.changes == (d.check == Check::Gate)
                             && d.raw.as_ref().and_then(|b| b.recipient) == Some(target.to)
                     }),
                 "AGENT-56: substituted recipient",
             )?;
-            let inputs = passed.iter().map(|e| {
-                e.held
-                    .as_ref()
-                    .map(|v| &v.label)
-                    .or(e.referent.label.as_ref())
-            });
-            let label = compared(d, LabelRole::Conversation);
+            let inputs = passed.iter().map(|e| disclosed.input(e));
+            let complete = compared(d, LabelRole::Conversation);
+            let sent = complete
+                .or_else(|| compared(d, LabelRole::Value))
+                .ok_or("AGENT-56: outgoing label")?;
+            let covered = |label: &Label| kernel::within_ceiling(&label.0, &sent.0);
+            let mounts = if descriptor.is_some_and(|tool| tool.runs_in == RunsIn::Sandbox) {
+                sandbox_mounts(
+                    profile,
+                    &written,
+                    record.effect == Some(EffectClass::Change),
+                )
+            } else {
+                &[]
+            };
             require(
-                if let Some(sent) = label {
-                    let covered = |label: &Label| kernel::within_ceiling(&label.0, &sent.0);
-                    let mounts = if descriptor.is_some_and(|tool| tool.runs_in == RunsIn::Sandbox) {
-                        sandbox_mounts(
-                            profile,
-                            &written,
-                            record.effect == Some(EffectClass::Change),
-                        )
-                    } else {
-                        &[]
-                    };
-                    covered(conversation)
-                        && profile
-                            .prompt_confidentiality
-                            .as_ref()
-                            .is_none_or(|prompt| covered(&prompt.label()))
-                        && mounts.iter().filter_map(|m| m.label.as_ref()).all(covered)
-                        && inputs
-                            .into_iter()
-                            .all(|l| l.is_some_and(|l| kernel::within_ceiling(&l.0, &sent.0)))
-                } else {
-                    inputs.into_iter().any(|l| l.is_none())
-                },
+                covered(conversation)
+                    && profile
+                        .prompt_confidentiality
+                        .as_ref()
+                        .is_none_or(|prompt| covered(&prompt.label()))
+                    && mounts.iter().filter_map(|m| m.label.as_ref()).all(covered)
+                    && inputs.clone().all(|label| label.is_some()) == complete.is_some()
+                    && inputs.flatten().all(covered),
                 "AGENT-56: outgoing label",
             )?;
         }
@@ -645,6 +679,15 @@ impl Records {
                     .iter()
                     .find(|entry| entry.referent.identity == referent.identity)
                     .ok_or("AUD-5: missing handle")?;
+                if let Some(label) = referent.label.as_ref().or(raw.label.as_ref()) {
+                    let mut returned = label.clone();
+                    for part in &parts {
+                        if part.at.names(visible, i) {
+                            returned = returned.join(&part.label);
+                        }
+                    }
+                    disclosed.remember(&referent.identity, returned);
+                }
                 if !parts.is_empty() {
                     let held = entry.referent.label.as_ref();
                     if let Some(minimum) = referent.label.as_ref().or(raw.label.as_ref()) {
@@ -782,10 +825,7 @@ impl Records {
     /// widest among the tools of its providers it was opened with.
     pub(super) fn granted(&self) -> EffectClass {
         self.snapshot
-            .providers
-            .iter()
-            .flat_map(|provider| &provider.tools)
-            .filter(|tool| self.snapshot.tools.contains(&tool.name))
+            .offered_by_providers()
             .map(|tool| tool.effect.widest())
             .max()
             .unwrap_or(EffectClass::Read)
@@ -824,5 +864,33 @@ impl Records {
             keeps_labels(entry, &parent.events[..started.unwrap_or(position)]),
             "AUD-24: inherited handle label",
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_later_private_return_does_not_change_a_transfer_already_prepared() {
+        let mut table: HandleTable = serde_json::from_str(include_str!(
+            "../../records/examples/HandleTable.session.json"
+        ))
+        .unwrap();
+        let entry = &mut table.entries[0];
+        entry.held = None;
+        entry.source = HandleSource::Outcome("read".into());
+        let private = Label(kernel::Label {
+            confidentiality: vec![vec![kernel::Atom::User("ada".into())]],
+            ..Default::default()
+        });
+        entry.referent.label = Some(private.clone());
+        let mut disclosed = Disclosed::default();
+        disclosed.remember(&entry.referent.identity, Label::default());
+        disclosed.advance();
+        disclosed.remember(&entry.referent.identity, private);
+        assert!(disclosed.input(entry).unwrap().is_public());
+        disclosed.advance();
+        assert_eq!(disclosed.input(entry), entry.referent.label.as_ref());
     }
 }

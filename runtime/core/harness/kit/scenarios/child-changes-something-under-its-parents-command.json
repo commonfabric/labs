@@ -262,19 +262,6 @@
             ]
           },
           {
-            "kind": "decision",
-            "where": [
-              {
-                "pointer": "/body/check",
-                "equals": "gate"
-              },
-              {
-                "pointer": "/body/verdict",
-                "equals": "allowed"
-              }
-            ]
-          },
-          {
             "kind": "tool-call-outcome",
             "where": [
               {
@@ -284,6 +271,17 @@
               {
                 "pointer": "/body/record/outcome/disposition/state",
                 "equals": "ok"
+              }
+            ]
+          }
+        ],
+        "lacks": [
+          {
+            "kind": "decision",
+            "where": [
+              {
+                "pointer": "/body/check",
+                "equals": "gate"
               }
             ]
           }

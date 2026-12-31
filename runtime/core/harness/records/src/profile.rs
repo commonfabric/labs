@@ -52,7 +52,7 @@ pub enum EnforcementMode {
     Observe,
     /// A label is required where the selected policy calls for one.
     EnforceExplicit,
-    /// Every observation and every change requires its evidence.
+    /// Enforces the checks and refuses unvouched providers.
     EnforceStrict,
 }
 
