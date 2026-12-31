@@ -954,10 +954,49 @@ pub fn is_plain_scalar(types: &[TypeDef], ty: TypeId) -> bool {
 }
 
 impl ExecutablePlan {
-    /// The declarations of readers that a value keeps when it is stored in a
-    /// field, or a row when it is created if `field` is absent. They name the
-    /// acting person, so only the write tells who that is (LABEL-130). A place
-    /// that each person has for themselves keeps none.
+    /// Whether different people can write the same place.
+    pub fn shared_place(&self, relation: RelationId, field: Option<FieldId>) -> bool {
+        self.relations.get(&relation).is_some_and(|definition| {
+            definition.scope == Scope::PerSpace
+                && field.is_none_or(|field| {
+                    let column = FieldUse { relation, field };
+                    let scope = self.interface.field_scopes.get(&column);
+                    scope.is_none_or(|scope| *scope == Scope::PerSpace)
+                })
+        })
+    }
+
+    /// Whether a write can depend on the value that it replaces.
+    ///
+    /// An edit of a collaborative text tells something of the text before it.
+    /// A shared declaration can bind its readers to the person who stored
+    /// the value. When `replaces_unseen` holds, admission checks whether
+    /// the decision to write fits the readers of the row (LABEL-131).
+    /// A list's write ceiling also bounds membership (LABEL-80). If it names
+    /// the acting person, the bound at this write can differ from the one
+    /// at the previous write. A field's own ceiling does not bound membership.
+    pub fn observes_replaced(&self, relation: RelationId, field: FieldId) -> bool {
+        let definition = self.relations.get(&relation);
+        let written = definition.and_then(|d| Some((d, d.fields.get(&field)?)));
+        let Some((definition, column)) = written else {
+            return true;
+        };
+        let bounds = [
+            definition.policies.existence,
+            definition.policies.declared_floor,
+            definition.policies.write_ceiling,
+            column.floor,
+        ];
+        column.storage == StorageClass::CollaborativeText
+            || self.shared_place(relation, Some(field))
+                && bounds.into_iter().flatten().any(|id| {
+                    let policy = self.policies.get(&id);
+                    policy.is_none_or(|policy| policy.confidentiality.names_actor())
+                })
+    }
+
+    /// The readers of a shared field or row that bind to the acting person
+    /// at the write (LABEL-130). A personal field uses its resolved label.
     pub fn stored_readers(
         &self,
         relation: RelationId,
@@ -974,15 +1013,10 @@ impl ExecutablePlan {
         field: Option<FieldId>,
         bind_collection: bool,
     ) -> impl Iterator<Item = PolicyId> + '_ {
-        let shared = |field| {
-            let column = FieldUse { relation, field };
-            let scope = self.interface.field_scopes.get(&column);
-            scope.is_none_or(|scope| *scope == Scope::PerSpace)
-        };
         let declared = self
             .relations
             .get(&relation)
-            .filter(|definition| definition.scope == Scope::PerSpace && field.is_none_or(shared))
+            .filter(|_| self.shared_place(relation, field))
             .map(|definition| match field {
                 Some(field) => [
                     definition.policies.declared_floor.filter(|floor| {
