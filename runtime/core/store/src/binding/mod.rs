@@ -3433,12 +3433,29 @@ impl Snapshot<'_> {
             .pop())
     }
 
+    // Older spaces can lack these tables. Look up their names in the
+    // snapshot instead of walking the schema for every search site.
     fn has_directory_text_sites(&self) -> Result<bool> {
-        Ok(self.db.query(
-            "SELECT count(*) FROM sqlite_schema WHERE name IN ('directory_text_sites','search_formats')",
-            [],
-            |r| r.get::<_, usize>(0),
-        )? == [2])
+        Ok(!self
+            .db
+            .query(
+                "SELECT 1 FROM temp.pragma_table_info('directory_text_sites', 'main')
+             CROSS JOIN temp.pragma_table_info('search_formats', 'main') LIMIT 1",
+                [],
+                |_| Ok(()),
+            )?
+            .is_empty())
+    }
+
+    fn has_text_publications(&self) -> Result<bool> {
+        Ok(!self
+            .db
+            .query(
+                "SELECT 1 FROM temp.pragma_table_info('text_sites', 'main') LIMIT 1",
+                [],
+                |_| Ok(()),
+            )?
+            .is_empty())
     }
 
     /// Finds interrupted builds and retirements even when the current plan
@@ -3461,15 +3478,7 @@ impl Snapshot<'_> {
         &self,
         lineage: &[u8; 32],
     ) -> Result<std::collections::BTreeMap<Vec<u8>, u32>> {
-        if self
-            .db
-            .query(
-                "SELECT 1 FROM sqlite_schema WHERE name='text_sites'",
-                [],
-                |_| Ok(()),
-            )?
-            .is_empty()
-        {
+        if !self.has_text_publications()? {
             return Ok(Default::default());
         }
         Ok(self
@@ -3486,15 +3495,7 @@ impl Snapshot<'_> {
 
     /// Resolves a published site inside the same snapshot as its postings.
     pub fn text_site(&self, definition: &[u8]) -> Result<Option<u32>> {
-        if self
-            .db
-            .query(
-                "SELECT 1 FROM sqlite_schema WHERE name='text_sites'",
-                [],
-                |_| Ok(()),
-            )?
-            .is_empty()
-        {
+        if !self.has_text_publications()? {
             return Ok(None);
         }
         Ok(self

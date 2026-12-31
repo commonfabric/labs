@@ -281,8 +281,11 @@ number of the person who presses. The server skips the other visitors' pages
 when only that person's rows change. Compare this with "Mark 1.3", which
 changes a shared row and refreshes each visitor's window.
 
-"Server" and "rows" come from the server's `CF_WORK_LOG`. The line of an event
-covers the time and the store reads from the start of the request until the
+"Server", "rows" and "read steps" come from the server's `CF_WORK_LOG`.
+Read steps count SQLite virtual machine instructions in read statements on
+both the reader and writer connections. An index seek that finds no rows
+still takes steps. The line of an event covers the time and the store reads
+from the start of the request until the
 server has computed and queued the change for every subscriber of that space,
 not only for the person who pressed. It leaves out the wait for the space's
 turn, the sending over the network, the work in other spaces, and calls to
@@ -296,13 +299,14 @@ the page's own view. Rows count only what is read from the store, so a page that
 is computed again from rows in memory adds to the time and not to the rows.
 
 `--output` also writes counts that are the same on a slow or busy machine: the
-bytes on the socket, the rows that the server read, its transactions and syncs,
+bytes on the socket, rows read, SQLite read steps, transactions and syncs,
 and whether the page showed the effect of a press before the answer. Only the
 bytes of an opening differ between runs, by about 0.1%, in the message with the
 page's first view.
 `runtime/client/bench/pages.work.json` holds the accepted counts. `--check` fails
-when bytes or rows grow by more than 10%, when a page or press needs another
-transaction or sync, or when a press that did not wait for the server now does.
+when bytes, rows or recorded `readSteps` grow by more than 10%, when a page or
+press needs another transaction or sync, or when a press that did not wait for
+the server now does.
 For each press, `rows` is the median over all rounds. When `firstRows` is
 present, the same 10% limit also applies separately to the row count from
 the first round alone. Later presses can reuse rows in memory.
