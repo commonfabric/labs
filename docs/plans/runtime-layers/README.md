@@ -130,7 +130,6 @@ then 8.9. `views.rs`: 1.6, then 14.3.
 | 13.3 | One word leaves rows out | 1.6 | A, E |  |
 | 13.8 | The compiler says what it can see | 13.2, 1.5, 1.6 |  | Read the notes of all patterns before it lands |
 | 7.2 | The harness asks | 3.4, 2.2 | specs#158 | Delegations that name `propose` need `ask` and `withdraw` |
-| 8.7 | One gate in the harness |  | specs#166 | Its last test changes with 2.5, with 8.9 and again with 6.6 |
 | 11.8 | Revisions have a label | 2.1, 8.2 | D | A save that would close a pattern for somebody who can open it is refused with `label` until 11.9 |
 | 14.4 | A private map draws no background | 14.3 | specs#172 | No pattern in the repository uses `cf-map` |
 
@@ -171,8 +170,8 @@ One after the other, because they edit the same file: `calls.rs`: 3.6, 9.3b,
 | 7.4 | Remove the rest of the recognition | 7.3 | specs#158 |  |
 | 11.6b | Remove `Surface` and the endorsements | 7.3 | specs#158 |  |
 | 8.4 | A browser that belongs to an agent | 8.2, 3.5, [labs#10917](https://github.com/commonfabric/labs/pull/10917) |  |  |
-| 8.8 | Standing instructions | 8.7, 7.2 | specs#169 |  |
-| 8.10 | `agent()` checks that the words ask for the act | 8.7, 8.9, 7.2 | F | Measure how often it asks without need |
+| 8.8 | Standing instructions | 7.2 | specs#169 |  |
+| 8.10 | `agent()` checks that the words ask for the act | 8.9, 7.2 | F | Measure how often it asks without need |
 | 3.9 | No lookup of a host name in WebKit | 3.7 |  | Try to get around it from a guest before it lands |
 | 11.10 | Publishing and following, and a release beside an invitation | 11.9 | D, B |  |
 | 10.4 | The sidebar shows Home | 9.2 | B | Deploy it when no Home records an unfinished join or leave |
@@ -229,7 +228,7 @@ it follows. Nobody has decided these. The plans assume the first answer.
 | The order of an own write and a call to another space | The own write commits first. A refusal over there does not take it back | They wait for each other | 9 |
 | Something is computed from a certified text of a stored row | The result is not certified, because the existence of the row has no certificate | Existence adds readers only, and the result stays certified if all its values are | 4 |
 | Deleting a row that has a field for a trusted action (`TrustedActionWrite`) | It needs the press that the field declares, as today, and the compiler says so (13.2) | Deleting is an ordinary write | 13 |
-| The browser session of an agent (`runtime/agent-browsing/`) has rules of its own for labels and consent, from a design that the owner accepted on 2026-12-21, before the guide | They stay until 8.7 and 8.8 have landed | They go with 8.7, and the kernel and standing instructions decide | 8 |
+| The browser session of an agent (`runtime/agent-browsing/`) has rules of its own for labels and consent, from a design that the owner accepted on 2026-12-21, before the guide | They stay until 8.8 has landed | The kernel and standing instructions decide | 8 |
 | A link shows in a private page which of many it is | Following it may tell the site | The page asks first | 14 |
 
 ## Check these when building

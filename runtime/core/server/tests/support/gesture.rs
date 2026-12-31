@@ -244,7 +244,8 @@ impl Drop for Renderer {
     }
 }
 
-struct Viewer {
+/// The page of one person in one tab.
+pub struct Viewer {
     signer: u8,
     /// Delegations with which the signer acts for another person.
     chain: Vec<Vec<u8>>,
@@ -398,7 +399,7 @@ impl Viewer {
     async fn frame(&mut self) -> FrameMessage {
         let message = timeout(LIMIT, receive(&mut self.socket))
             .await
-            .expect("Missing server frame");
+            .unwrap_or_else(|_| panic!("Missing server frame. The page: {:?}", self.view));
         self.deliver(&message, 0);
         let ServerMessage::Frame(frame) = message else {
             panic!("Expected a frame, got {message:?}")
@@ -507,6 +508,49 @@ impl Harness {
     /// Stops the server, then serves the same data to these signers in order.
     pub async fn restart(self, plan: CompiledPlan, signers: &[u8]) -> Self {
         let dir = self.stop().await;
+        Self::start(dir, plan, signers).await
+    }
+
+    /// Stops the server, lets `change` edit each stored state of a call, and
+    /// serves the data again. `change` gets a label class that only the first of
+    /// `signers` may read.
+    #[allow(dead_code)]
+    pub async fn change_states(
+        self,
+        plan: CompiledPlan,
+        signers: &[u8],
+        change: impl Fn(&mut commonfabric_core_store::binding::Row, u32),
+    ) -> Self {
+        use commonfabric_core_ir::plan::{RelationId, decode_executable};
+        use commonfabric_core_kernel::{Atom, Label};
+        use commonfabric_core_store::{labels::LabelStore, schema::RelationKey};
+        let dir = self.stop().await;
+        let executable = decode_executable(&plan.plan_bytes).unwrap();
+        let mut store = Store::open(installed::path(dir.path(), SPACE)).unwrap();
+        let private = Label {
+            confidentiality: vec![vec![Atom::User(key(signers[0]).did().to_string())]],
+            ..Default::default()
+        };
+        let private = LabelStore::open(&store)
+            .unwrap()
+            .write(&mut store, |tx| tx.intern_class(private))
+            .unwrap();
+        for rule in executable.rules.keys() {
+            let relation = RelationKey {
+                lineage: executable.header.lineage,
+                relation: RelationId(rule.0),
+            };
+            for mut row in store.read(|s| s.scan_relation(relation)).unwrap() {
+                let existence = row.labels.existence;
+                change(&mut row, private);
+                if row.labels.existence != existence {
+                    let private = row.labels.existence;
+                    row.visibility.values_mut().for_each(|v| *v = private);
+                }
+                store.write(|w| w.upsert(relation, &row)).unwrap();
+            }
+        }
+        drop(store);
         Self::start(dir, plan, signers).await
     }
 
@@ -708,6 +752,18 @@ impl Harness {
                 .unwrap();
         }
         drop(store);
+        // A handler of the reader can make an instance of a linked pattern, which
+        // needs the plan as it was compiled.
+        for link in &plan.links {
+            let made = (reader.sub_plans.values()).any(
+                |sub| matches!(sub.target, SubPlanTarget::Plan { hash } if hash.0 == link.plan_hash),
+            );
+            if made {
+                let file = path.join(format!("{}.plan", hex(&link.plan_hash)));
+                fs::write(&file, &link.plan_bytes).unwrap();
+                paths.push(file);
+            }
+        }
         installed::seed(
             path,
             SPACE,
@@ -972,6 +1028,27 @@ impl Harness {
     pub(super) async fn wait(&mut self, index: usize, done: impl Fn(&View) -> bool) {
         while !done(&self.viewers[index].view) {
             self.viewers[index].frame().await;
+        }
+    }
+
+    /// Waits for the state of a call outside a list. Until an agent answers,
+    /// the page looks the same before and after the request is stored.
+    #[allow(dead_code)]
+    pub(super) async fn wait_for_call(
+        &mut self,
+        index: usize,
+        rule: commonfabric_core_ir::plan::RuleId,
+    ) {
+        let viewer = &mut self.viewers[index];
+        let instance = commonfabric_core_ir::identity::Id::from_bytes(viewer.socket.instance);
+        let id = commonfabric_core_exec::issues::held(rule, instance);
+        let bytes = id.as_bytes();
+        while !viewer
+            .received
+            .windows(bytes.len())
+            .any(|part| part == bytes)
+        {
+            viewer.frame().await;
         }
     }
 
@@ -1434,6 +1511,17 @@ impl Harness {
         message
     }
 
+    /// Continues the page of a viewer that has left. Returns whether the server
+    /// sent only what the page had missed.
+    #[allow(dead_code)]
+    pub async fn returns(&mut self, viewer: Viewer) -> bool {
+        self.viewers.push(viewer);
+        let index = self.viewers.len() - 1;
+        let plans = vec![self.hash.0];
+        let answer = self.reconnect_holding(index, plans).await;
+        matches!(answer, ServerMessage::Frame(_))
+    }
+
     /// Returns whether the page sends `text` to a new session of `signer`.
     pub async fn receives(&self, signer: u8, text: &str) -> bool {
         carries(&ServerMessage::First(self.first(signer).await), text)
@@ -1462,6 +1550,42 @@ impl Harness {
     #[allow(dead_code)]
     pub fn commands_hold(&mut self, index: usize, text: &str) -> bool {
         holds(&std::mem::take(&mut self.viewers[index].commands), text)
+    }
+
+    /// Opens the page in a session of `signer` that reads for the first person,
+    /// with a bound that names the second person. It admits the shared space
+    /// and excludes the first person's private results. The server holds the
+    /// Home of the first person, which says what is revoked.
+    pub async fn read_for_the_first(&mut self, signer: u8) -> usize {
+        use commonfabric_core_identity::{Covered, ReadDelegation, ReadsFor, Role, Scope};
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
+        let now = now.as_millis() as u64;
+        let scope = Scope {
+            spaces: Covered::All,
+            role: Role::Reader,
+            further: false,
+            verbs: Covered::Only(vec![]),
+            reads: Some(vec![key(self.viewers[1].signer).did().clone()]),
+        };
+        let grant = ReadDelegation::issue(
+            &key(self.viewers[0].signer),
+            key(signer).did().clone(),
+            Some(key(99).did().clone()),
+            ReadsFor,
+            scope,
+            now - 1000,
+            Some(now + 600_000),
+        )
+        .unwrap()
+        .encode()
+        .unwrap();
+        let url = format!("ws://{}/ws", self.addr);
+        let (socket, _) = open_with_reader(url, signer, browser(), Some(&grant)).await;
+        let instance = self.viewers[0].socket.instance.to_vec();
+        let space = installed::id(SPACE).to_vec();
+        let (socket, first) = subscription(socket, space, instance, false, self.root).await;
+        self.viewers.push(Viewer::start(socket, first, signer));
+        self.viewers.len() - 1
     }
 
     /// Waits until the server ends a page's connection. Before that, the page
@@ -1498,10 +1622,11 @@ impl Harness {
         self.reconnect(self.viewers.len() - 1).await;
     }
 
-    /// Closes the last viewer's connection.
-    pub async fn leave(&mut self) {
+    /// Closes the last viewer's connection. Its page stays open.
+    pub async fn leave(&mut self) -> Viewer {
         let mut viewer = self.viewers.pop().unwrap();
         viewer.socket.close(None).await.unwrap();
+        viewer
     }
 
     /// Why the server refuses the page to a new session of this signer, if it does.
