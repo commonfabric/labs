@@ -28,6 +28,8 @@ use tokio_tungstenite::{
     tungstenite::{Message, client::IntoClientRequest},
 };
 
+pub use commonfabric_core_protocol::protocol::Outcome;
+
 pub type Result<T> = std::result::Result<T, String>;
 type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
 
@@ -132,7 +134,7 @@ fn timed(mut frame: Vec<u8>) -> Vec<u8> {
     frame
 }
 
-async fn open_session(addr: SocketAddr, key: &SigningKey) -> Result<Socket> {
+async fn open_session(addr: SocketAddr, key: &SigningKey, kind: ClientKind) -> Result<Socket> {
     let mut request = format!("ws://{addr}/ws")
         .into_client_request()
         .map_err(debug)?;
@@ -149,10 +151,7 @@ async fn open_session(addr: SocketAddr, key: &SigningKey) -> Result<Socket> {
         return Err("expected a challenge".into());
     };
     let open = Control::Open(Open {
-        kind: ClientKind::Engine(CoreSupport {
-            formats: vec![1],
-            profiles: vec![commonfabric_core_verify::BOOTSTRAP_EXECUTION_PROFILE.0],
-        }),
+        kind,
         understands: ["base", "list-reason", TAB_LIST_CHANGES]
             .map(String::from)
             .into(),
@@ -188,6 +187,46 @@ async fn read(socket: &mut Socket) -> Result<Vec<u8>> {
     }
 }
 
+/// A session of a program that has no page.
+pub struct Caller(Socket);
+
+impl Caller {
+    pub async fn open(addr: SocketAddr, key: &SigningKey) -> Result<Self> {
+        open_session(addr, key, ClientKind::Row).await.map(Self)
+    }
+
+    /// Calls a verb and returns the outcome.
+    pub async fn call(&mut self, event: Vec<u8>) -> Result<Outcome> {
+        let id = event_id(&event)?;
+        let message = Message::Binary(event.into());
+        self.0.send(message).await.map_err(debug)?;
+        loop {
+            let message = decode(&read(&mut self.0).await?)?;
+            let ServerMessage::Frame(frame) = message else {
+                return Err(format!("unexpected {message:?}"));
+            };
+            let mut outcomes = frame.outcomes.into_iter();
+            if let Some(own) = outcomes.find(|it| it.client_event_id == id) {
+                return Ok(own.kind);
+            }
+        }
+    }
+}
+
+fn event_id(event: &[u8]) -> Result<Vec<u8>> {
+    match ClientMessage::decode(event).map_err(debug)? {
+        ClientMessage::Event(event) => Ok(event.client_event_id),
+        _ => Err("expected an event".into()),
+    }
+}
+
+fn decode(bytes: &[u8]) -> Result<ServerMessage> {
+    ServerMessage::decode(bytes).map_err(|e| match Control::decode(bytes) {
+        Some(control) => format!("unexpected {control:?}"),
+        None => debug(e),
+    })
+}
+
 impl Page {
     pub async fn open(
         addr: SocketAddr,
@@ -195,8 +234,12 @@ impl Page {
         space: [u8; 32],
         (instance, view): ([u8; 32], u32),
     ) -> Result<Self> {
+        let engine = ClientKind::Engine(CoreSupport {
+            formats: vec![1],
+            profiles: vec![commonfabric_core_verify::BOOTSTRAP_EXECUTION_PROFILE.0],
+        });
         let mut page = Self {
-            socket: open_session(addr, key).await?,
+            socket: open_session(addr, key, engine).await?,
             core: Core::default(),
             renderer: Renderer::new()?,
             view: View::default(),
@@ -233,22 +276,17 @@ impl Page {
         Err("the server stays busy".into())
     }
 
-    pub async fn send(&mut self, message: &ClientMessage) -> Result<()> {
-        let bytes = message.encode().map_err(debug)?;
-        self.send_bytes(bytes).await
+    async fn send(&mut self, message: &ClientMessage) -> Result<()> {
+        self.send_bytes(message.encode().map_err(debug)?).await
     }
 
-    pub async fn send_bytes(&mut self, bytes: Vec<u8>) -> Result<()> {
+    async fn send_bytes(&mut self, bytes: Vec<u8>) -> Result<()> {
         let message = Message::Binary(bytes.into());
         self.socket.send(message).await.map_err(debug)
     }
 
     async fn message(&mut self) -> Result<ServerMessage> {
-        let bytes = read(&mut self.socket).await?;
-        ServerMessage::decode(&bytes).map_err(|e| match Control::decode(&bytes) {
-            Some(control) => format!("unexpected {control:?}"),
-            None => debug(e),
-        })
+        decode(&read(&mut self.socket).await?)
     }
 
     fn paint(&mut self, op: u8, reply: &[u8]) -> Result<Option<Vec<u8>>> {
@@ -298,9 +336,7 @@ impl Page {
 
     /// Sends an event and delivers everything up to its answer.
     pub async fn settle(&mut self, event: Vec<u8>) -> Result<Answer> {
-        let ClientMessage::Event(sent) = ClientMessage::decode(&event).map_err(debug)? else {
-            return Err("expected an event".into());
-        };
+        let id = event_id(&event)?;
         self.send_bytes(event).await?;
         loop {
             let message = self.message().await?;
@@ -309,7 +345,7 @@ impl Page {
             };
             self.deliver(&message)?;
             let mut outcomes = frame.outcomes.iter();
-            if let Some(own) = outcomes.find(|it| it.client_event_id == sent.client_event_id) {
+            if let Some(own) = outcomes.find(|it| it.client_event_id == id) {
                 return Ok(Answer {
                     outcome: own.kind.clone(),
                     settled: self.view.clone(),

@@ -35,7 +35,7 @@ mod rules;
 mod setup;
 mod value;
 
-pub use fixture::{Fixture, create_spaces};
+pub use fixture::{Fixture, create_spaces, role_of};
 
 const START: i64 = 1_700_000_000_000;
 /// The budget of a query. A handler has the server's, `HANDLER_BASE_FUEL`.

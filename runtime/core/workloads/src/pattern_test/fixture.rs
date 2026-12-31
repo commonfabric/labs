@@ -7,6 +7,12 @@ use commonfabric_core_identity::{SigningKey, derive_child_seed};
 use commonfabric_core_server::directory::{CreationPolicy, Directory, sharded_path};
 use commonfabric_core_store::events::PrincipalId;
 
+/// The role of an element that states none. `interactive` says whether a chip
+/// can be pressed.
+pub fn role_of(tag: &str, interactive: bool) -> &'static str {
+    controls::default_role(tag, interactive)
+}
+
 /// The key of a test's space.
 fn space_key(seed: &[u8; 32]) -> SigningKey {
     SigningKey::from_seed(&derive_child_seed(seed, "space"))
@@ -128,6 +134,23 @@ impl<'a> Fixture<'a> {
     }
 
     /// Encodes the message with which a session calls a verb.
+    fn verb(&self, target: &Export) -> Result<(VerbId, &ExportVerb)> {
+        let plan = self.0.instances[target.instance].plan.verified();
+        let mut verbs = plan.executable().interface.verbs.iter();
+        let (number, verb) = verbs
+            .find(|(_, verb)| text(&verb.name.current) == target.name)
+            .ok_or("missing verb")?;
+        Ok((*number, verb))
+    }
+
+    /// Whether the number of a verb is also that of a handler.
+    pub fn is_handler(&self, target: &Export) -> Result<bool> {
+        let (number, _) = self.verb(target)?;
+        let plan = self.0.instances[target.instance].plan.verified();
+        Ok(plan.handlers.contains_key(&HandlerId(number.0)))
+    }
+
+    /// Encodes the call of a verb as the message of a session.
     pub fn call(
         &mut self,
         session: usize,
@@ -139,9 +162,9 @@ impl<'a> Fixture<'a> {
         let instance = &self.0.instances[target.instance];
         let plan = instance.plan.clone();
         let (instance, plan) = (instance.id, plan.verified());
-        let mut verbs = plan.interface.verbs.values();
-        let verb = verbs
-            .find(|verb| text(&verb.name.current) == target.name)
+        let mut verbs = plan.interface.verbs.iter();
+        let (number, verb) = verbs
+            .find(|(_, verb)| text(&verb.name.current) == target.name)
             .ok_or("missing verb")?;
         let arguments = self
             .0
@@ -155,7 +178,8 @@ impl<'a> Fixture<'a> {
             space: self.0.space_id.to_vec(),
             instance: instance.to_vec(),
             plan: plan.hash(),
-            handler: verb.handler,
+            // A call names the verb in the place of a handler.
+            handler: HandlerId(number.0),
             target: None,
             causes: Default::default(),
             session_values: Default::default(),

@@ -14,9 +14,9 @@ use commonfabric_core_server::{
     compile::{CompileConfig, CompileMode},
     http::serve_directory,
 };
-use commonfabric_core_workloads::pattern_test::{Fixture, create_spaces};
+use commonfabric_core_workloads::pattern_test::{Fixture, create_spaces, role_of};
 use compare::{Class, compare};
-use page::{Element, Page, Result, debug, now_ms};
+use page::{Caller, Element, Page, Result, debug, now_ms};
 use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, HashMap},
@@ -75,13 +75,8 @@ fn role(element: &Element) -> &str {
     if let Some(role) = element.attributes.get("role") {
         return role;
     }
-    match element.tag.as_str() {
-        "input" | "textarea" | "cf-principal-input" | "cf-message-input" | "cf-input"
-        | "cf-textarea" | "cf-submit-input" => "textbox",
-        "button" | "cf-button" | "cf-list-item" | "cf-chip" => "button",
-        "a" => "link",
-        _ => "",
-    }
+    let interactive = element.properties.get("interactive") == Some(&json!(true));
+    role_of(&element.tag, interactive)
 }
 
 fn name(element: &Element) -> String {
@@ -100,7 +95,10 @@ fn find(page: &Page, wanted_role: &str, wanted: &str) -> Result<usize> {
             || wanted.is_empty() && element.tag == wanted_role
     });
     let Some((index, _)) = found.next() else {
-        return Err("control not found".into());
+        let shown = page.view.elements.iter();
+        let shown = shown.filter(|element| !element.events.is_empty());
+        let shown: Vec<_> = shown.map(|e| format!("{} {}", role(e), name(e))).collect();
+        return Err(format!("control not found among {shown:?}"));
     };
     match found.next() {
         Some(_) => Err("ambiguous control".into()),
@@ -112,6 +110,7 @@ struct Run<'a> {
     fixture: Fixture<'a>,
     addr: SocketAddr,
     pages: BTreeMap<(usize, usize), Page>,
+    callers: BTreeMap<usize, Caller>,
     typed: HashMap<(usize, usize, String), Value>,
 }
 
@@ -141,6 +140,14 @@ impl Run<'_> {
             self.pages.insert((session, instance), page);
         }
         Ok(self.pages.get_mut(&(session, instance)).expect("a page"))
+    }
+
+    async fn caller(&mut self, session: usize) -> Result<&mut Caller> {
+        if !self.callers.contains_key(&session) {
+            let caller = Caller::open(self.addr, self.fixture.signer(session)).await?;
+            self.callers.insert(session, caller);
+        }
+        Ok(self.callers.get_mut(&session).expect("a connection"))
     }
 
     /// Lets every open page see what the last step changed.
@@ -227,6 +234,10 @@ impl Run<'_> {
         };
         let unpredicted = page.unpredicted().cloned();
         let answer = page.settle(message).await?;
+        // The test would have failed at a refusal that it does not expect.
+        if let page::Outcome::Refused { reason, .. } = &answer.outcome {
+            return Err(format!("the server refused the press: {reason:?}"));
+        }
         let outcome = debug(&answer.outcome);
         let outcome = outcome.split([' ', '{', '(']).next().unwrap_or_default();
         let (class, detail) = compare(
@@ -257,7 +268,7 @@ impl Run<'_> {
                 };
                 self.press(*session, control, value, at).await
             }
-            Action::Send(session, target, event, _, review) => {
+            Action::Send(session, target, event, expected, review) => {
                 if review.is_some() {
                     return Err("a reviewed action".into());
                 }
@@ -268,9 +279,20 @@ impl Run<'_> {
                 let bytes = self
                     .fixture
                     .call(*session, target, event, id.to_vec(), now_ms())?;
-                let page = self.page(*session, target.instance).await?;
-                page.settle(bytes).await?;
-                Ok(Step::Silent)
+                // Values of the session belong to the page. Without a view, or
+                // for a person who may only call, there is no page. A page
+                // reads the number of a verb as that of a handler if both exist.
+                let shared = self.fixture.is_handler(target)?;
+                let answer = match self.page(*session, target.instance).await {
+                    Ok(page) if !shared => page.settle(bytes).await?.outcome,
+                    _ => self.caller(*session).await?.call(bytes).await?,
+                };
+                let committed = matches!(answer, page::Outcome::Committed { .. });
+                if committed == matches!(expected, Outcome::Commit) {
+                    Ok(Step::Silent)
+                } else {
+                    Err(format!("the server answered a call with {answer:?}"))
+                }
             }
         }
     }
@@ -320,6 +342,7 @@ impl<'a> Job<'a> {
             fixture,
             addr,
             pages: BTreeMap::new(),
+            callers: BTreeMap::new(),
             typed: HashMap::new(),
         };
         let mut records = vec![];
