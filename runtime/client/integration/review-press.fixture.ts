@@ -11,7 +11,8 @@ import {
 } from "../src/render/mod.ts";
 import { activation, type ReviewTarget } from "../src/render/renderer.ts";
 import { registerComponents } from "../src/boot/components.ts";
-import { componentBindings } from "../src/bindings/mod.ts";
+import { didFromDigest } from "@commonfabric/identity/peer";
+import { componentBindings, providePeople } from "../src/bindings/mod.ts";
 import { binding, element, key, listNode, template } from "../test/fixtures.ts";
 
 registerComponents();
@@ -245,12 +246,121 @@ renderer.registerTemplate(
   constants,
 );
 
+const access = ["accessAct", "accessSubject", "accessRole", "accessSpace"];
+renderer.registerTemplate(
+  key(9),
+  template(
+    element(
+      "button",
+      [
+        { kind: "Text", value: "Mallory" },
+        {
+          kind: "Component",
+          component: "cf-access",
+          properties: new Map(
+            access.map((name, hole) => [name, { kind: "Hole", hole }]),
+          ),
+          events: new Map(),
+          children: [],
+        },
+      ],
+      [...surface, ["aria-label", { kind: "Constant", value: 1 }]],
+      [reviewed(1, [0, 1, 2, 3])],
+    ),
+    access.map((property) => ({ kind: "ComponentProperty", property })),
+  ),
+  constants,
+);
+
+// A stored Access chooses a case at run time. Each varying column carries
+// its scalar or false, together with the case tag that the renderer unwraps.
+const fields = [
+  ["accessAct", ""],
+  ["accessSpace", ""],
+  ["accessSubject", "principal"],
+  ["accessRole", "string"],
+  ["accessLimit", "number"],
+  ["accessUntil", "number"],
+  ["accessMembers", "number"],
+];
+renderer.registerTemplate(
+  key(10),
+  template(
+    element(
+      "button",
+      [{
+        kind: "Component",
+        component: "cf-access",
+        properties: new Map<string, Attribute>(
+          fields.map(([name, type], hole) => [name, {
+            kind: "Hole",
+            hole,
+            shape: type
+              ? {
+                kind: "union",
+                name: "",
+                fields: [type, "boolean"].map((kind) => ({
+                  kind,
+                  name: "",
+                  fields: [],
+                })),
+              }
+              : undefined,
+          }]),
+        ),
+        events: new Map(),
+        children: [],
+      }],
+      [...surface],
+      [reviewed(1, fields.map((_, hole) => hole))],
+    ),
+    fields.map(([property]) => ({ kind: "ComponentProperty", property })),
+  ),
+  constants,
+);
+
+let name = "Ben";
+let refresh: (() => void) | undefined;
 const api = {
+  rename(next: string) {
+    name = next;
+    refresh?.();
+  },
+  /** The viewer's name for one person and one space. */
+  people() {
+    const did = (byte: number) => didFromDigest(new Uint8Array(32).fill(byte));
+    providePeople(root, {
+      subscribe(_, onChange) {
+        refresh = onChange;
+        return () => {
+          refresh = undefined;
+        };
+      },
+      resolve(references) {
+        return Promise.resolve(
+          references.map((ref) =>
+            "principal" in ref && ref.principal === did(1)
+              ? { state: "yours", name }
+              : "principal" in ref && ref.principal === did(4)
+              ? { state: "proved", principal: did(4), name: "Ana" }
+              : "principal" in ref && ref.principal === did(5)
+              ? { state: "proved", principal: did(1), name: "False name" }
+              : { state: "unknown" }
+          ),
+        );
+      },
+      space(id) {
+        return Promise.resolve(id === did(2) ? "Family" : undefined);
+      },
+    });
+    return [did(1), did(2), did(3), did(4), did(5)];
+  },
   /** Shows that a control waits for the server, at the palest moment. */
   async wait(selector: string) {
     const control = document.querySelector(selector)!;
     const gesture = {
       instance: 0,
+      subId: 1,
       bindingIndex: 0,
       eventType: "click",
       handles: {},

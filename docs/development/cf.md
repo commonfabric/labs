@@ -29,8 +29,8 @@ Fabric provider to `~/.cf/agent-provider.json` and prints that path. Copy the
 JSON object into the `providers` list of a
 [harness profile](../../runtime/core/harness/cf-harness/README.md#a-fabric-provider).
 The home is private to you, so the provider opens there only when the profile's
-`ceiling` names you, and the gateway's `service` label has to admit that ceiling.
-`cf-harness config person` sets both, and `cf-harness config init --fabric FILE`
+`ceiling` names you.
+`cf-harness config person` sets that ceiling, and `cf-harness config init --fabric FILE`
 does so in new files. What the agent reads of your data then goes to the
 gateway's model provider, unless its label excludes the provider.
 The object names the agent's key and link by path. Keep the personal key out
@@ -56,17 +56,20 @@ export CF_KEY_FILE="$HOME/.cf/dev.key"
 cf home setup patterns/system/home/main.tsx --lock home.lock
 ```
 
-`home setup [ENTRY] [--lock FILE]` compiles locally to identify the root,
-creates the personal space, saves the source and installs the root with its
-owner binding and initial state. It installs the bundled proposals pattern as
+`home setup [ENTRY] [--lock FILE]` creates the personal space and installs
+its root. Without an entry, setup follows the Home publication from the
+signed deployment description. The server binds the creator and constants
+by name in the installed lock. When the deployment gives only lineages,
+the CLI uses its bundled source and supplies explicit bindings. For a
+custom entry, setup compiles locally, saves the source and installs the
+root with its owner binding and initial state. It installs the bundled proposals pattern as
 a separate instance and returns its address in `proposals`. Repeating setup
 reuses both instances. In the personal space the shell shows pending agent
 proposals and asks for a signed decision on the selected proposal.
 A home can have one collection of instances (`Members`) in each state that its
 space shares. Setup refuses an entry with a second one in the same state, or
 with one per person or session, and names the field before it makes the space.
-`cf home create` is an alias for `cf home setup`. Omit `ENTRY` to use the Home
-source bundled with the CLI.
+`cf home create` is an alias for `cf home setup`.
 
 When the signed deployment advertises system patterns, setup with the bundled
 Home source and lineage follows its Home and Proposals releases automatically.
@@ -86,7 +89,12 @@ deployment closed the session, for the `reason` the result names, and gives
 deployment carried the request to an answer: it was refused, reset or timed
 out. When a call ends with either status, whether its event committed is
 unknown, and `cf outcome ID` finds out. `error` covers failures without a status of their
-own.
+own. A committed call has `not_kept` in its result if the instance runs an
+earlier version of its pattern and wrote a value for a field that the installed
+version no longer has. That value is lost, and the rest is saved. A value that
+the caller may not read, or that equals the field's default, is not reported.
+The result names the field when the caller can read the source of the
+instance's version and its lock gives the name. No open page is needed.
 
 ### Configure services
 
@@ -107,6 +115,12 @@ A request whose service has no entry is not sent, and the page reads an error.
       "credential_file": "private/model.json",
       "models": ["small"]
     },
+    "encoder": {
+      "kind": "embed",
+      "address": "http://127.0.0.1:8401/v1/embeddings",
+      "model": "small",
+      "dimension": 768
+    },
     "http": {
       "kind": "http",
       "address": "https://api.example.org/",
@@ -118,35 +132,71 @@ A request whose service has no entry is not sent, and the page reads an error.
 
 | Field | Meaning |
 | --- | --- |
-| `kind` | `model` for chat completions, `http` for the paths of one origin, or `post` for one address, such as a webhook, that gets the body of a `POST` |
-| `address` | The complete address for `model` and `post`, and an origin for `http`. It uses `https`, or `http` with an address of this machine such as `127.0.0.1` |
+| `kind` | `model` for chat completions, `embed` for embeddings, `http` for the paths of one origin, or `post` for one address, such as a webhook, that gets the body of a `POST` |
+| `address` | The complete address for `model`, `embed` and `post`, and an origin for `http`. It uses `https`, or `http` with an address of this machine such as `127.0.0.1` |
 | `credential_file` | A file with the origin of the address and a token |
 | `headers` | Headers that each request has, such as `{"x-caller": "bakery"}` for a gateway that wants to know who calls. A secret does not belong here |
-| `recipient` | Who learns what the service receives: `deployment` or `everyone`. Required, except for `model`, where it is `deployment` |
+| `recipient` | Who learns what the service receives: `deployment` or `everyone`. Required, except for `model` and `embed`, where it defaults to `deployment` |
+| `model` | For `embed`, the name of the model that encodes every text |
+| `dimension` | For `embed`, the number of components of each vector |
 | `models` | For `model`: the names of the models that a pattern may ask for. A request that names none uses the first |
 | `model_header` | For `model`: a header that repeats the name of the model, for a gateway that routes by it |
 | `methods` | For `http`: the methods that a pattern may use. The default is `GET` alone. A page can cause a request only if `GET` is one of them |
 | `response_headers` | For `http`: the headers of a response that a pattern may read |
 | `idempotency_header` | The header with the key of a request. The default is `idempotency-key` |
 | `idempotent` | For `http` and `post`: whether the service performs a request only once when it arrives twice with the same key |
-| `limits` | `attempt_ms` (60,000), `request_ms` (3,600,000), `max_response_bytes` (262,144) and `max_retries` (0) |
+| `paid` | Requests to `model` and `embed` always count against the daily limits. For other services this defaults to `false`. Set it to `true` for a paid service |
+| `limits` | `attempt_ms` (60,000), `request_ms` (3,600,000), `max_response_bytes` (262,144), `max_retries` (0) and `max_requests` (64) |
 
 To choose the `recipient`, ask two questions. Can anybody else see what
 arrives? Can a later request read back what an earlier one sent? If either
 answer is yes, write `everyone`. Such a service takes requests only from a
-space that everybody may read. A `deployment` service takes them from every
-space. A value whose label names its readers is sent to neither. A model at a
-provider that keeps no text for others, a map and a weather service are
-examples of `deployment`.
+space that everybody may read, and a value whose label names its readers is not
+sent to it. A `deployment` service takes requests from every space, and it
+receives what the person who asks may read, private notes too. Only the readers
+of a request read its answer. A model at a provider that keeps no text for
+others, a map and a weather service are examples of `deployment`.
+
+For `embed({ sink: "encoder", text })`, the server sends a `POST` with the text
+in `input`, the model name in `model` and the length in `dimensions`. The
+answer must have one item in `data`. Its `embedding` is an array of that many
+finite numbers. Set `max_response_bytes` high enough for the entire JSON
+answer, including the numbers as text and any metadata. At startup the server
+checks that an answer with every component written as `0.0` would fit.
+The server stores the vector with the answer. Changing the model or the
+length makes the server ask again.
 
 A pattern sends to a `post` service with the path `/`, as in
 `fetch({ sink: "board", method: "POST", url: "/", body })`. Only the entry holds
 the address. The service gets the `body` and the headers of the call.
 
 Everybody who can open a page can cause its requests, and a service can cost
-money. The viewers of one call share its limit, which is 64 requests a second
-unless its option `maxRequests` states another number. This limits the number of
-requests and not their price.
+money. A request counts for the person whose page or event caused it. A rule
+such as `once` reads and asks with the access of the creator, but its requests
+count for the person whose event started it, or for the creator if nobody's did.
+Each person can send up to `max_requests` requests per second to the service.
+Each request site in a pattern instance also has a limit per person for the
+interval the plan states. The default is 64 requests. The option `maxRequests`
+sets that limit. Visitors outside the member list of a space share these limits
+there. The limits count requests regardless of their price.
+
+Each space also has two numbers for a day, which starts at midnight UTC. They
+count all requests to `model` and `embed`, requests to other services with
+`paid: true`, and the runs of agents.
+
+```json
+{ "daily_limits": { "people": 5000, "unattended": 1000 } }
+```
+
+`people` covers the requests that people cause, all of them together. A page or
+a press over it gets an error that states the number. `unattended` covers chains
+that nobody started. These wait for the next day, as does everything that a rule
+sends. The numbers above are the defaults. They are starting values that rest on
+examples and not on measured use. Zero allows no such request.
+
+The server saves the daily counts after committing the requests and reads them
+on restart. If it stops between the commit and the save, the last batch can be
+missing from the count and the space can exceed its limit by that many requests.
 
 A stored answer belongs to the name, the kind and the `response_headers` of its
 service. With a new address the server keeps the answers and repeats no paid
@@ -215,9 +265,10 @@ that. Use a service of the kind `post` for such a webhook, or keep the whole
 address in a field of the pattern and send to that field, as in `url: s.hook`.
 The lock then shows only the field's name.
 
-No server can run an agent for a pattern yet. A call of `agent` fails at once
-with the error `unsupported`, and no entry changes that. The name `harness` is
-reserved for these calls.
+The built-in service `harness` needs no entry. An `agent` call puts a request
+in the outbox of the space that asked. The person's harness claims the request
+there and sends progress and an answer. If no harness answers within a day,
+the page shows why the request ended. See [Agent requests](#agent-requests).
 
 If a handler names a missing service, the server logs the reason without the
 name. A page reads `MissingService` for a missing entry. For a configured
@@ -381,8 +432,9 @@ cf read "$app/count"
   scans or searches a collection. A `PLAN-104` notice says which values and
   grants a guest receives. A `stored-rows` notice names a field or list that
   now has `CurrentPrincipal` among its readers. On a read, that is the person
-  who reads, so the rule alone closes neither the rows that are already stored
-  nor a new row. A replay can return the recorded installation
+  who reads. A new write also stores the readers bound to the writer
+  (LABEL-130). Changing the declaration leaves earlier rows with their
+  stored labels. A replay can return the recorded installation
   without compiling again or repeating the notices.
 - Both commands write JSON to stdout. A revision mismatch returns class
   `guard` (exit 26) with the installed `revision` when present. An unknown
@@ -442,10 +494,10 @@ cf read "$app/count"
   the present lock and `--update-lock`. The save takes the next revision and
   keeps every row. It is checked like any other update. Rows keep their
   present values. Use `undo` or `recover` to change them back. Take the
-  modules from version control, because `cf source` serves only the present
-  bundle. Reverse a `--rename` with another one. A name that only the later
-  version had is retired, and declaring it again gives it a new identifier
-  and no earlier values.
+  modules from version control. An earlier plan is available from `cf source`
+  only while a visible instance runs it. Reverse a `--rename` with another
+  one. A name that only the later version had is retired, and declaring it
+  again gives it a new identifier and no earlier values.
 - When an update removes and adds names in the same section, `PLAN-11`
   lists the missing and added names. Use the exact section and names
   printed, including any prefixes. Sections are `relations`,
@@ -459,9 +511,8 @@ cf read "$app/count"
   A decision about a request in `relations` also applies to its site,
   handlers, view, export and policy. A decision about an `interface:` name in
   `exports`, which stands for the type of an `InstanceRef` or another contract,
-  also applies to the contract's verbs and policies. An update that changes only
-  one of these names needs no decision about it. They count apart from the other
-  names in `exports`, because neither can continue the other.
+  also applies to the contract's verbs and policies. An update never asks for
+  such a decision.
 
   For example, if `principal` replaces `profile` with a different meaning,
   preview and commit the retirement with the same flags. Substitute the
@@ -501,10 +552,13 @@ cf read "$app/count"
     --retire 'templates:entry#FabriChat.[UI]/region/27/0' \
     --retire 'templates:entry#FabriChat.[UI]/region/27/1'
   ```
-- `source SPACE PLAN_HASH` fetches an owner's saved entry, module texts,
-  lock and compiler information directly, with the lineage's `revision`. It
-  needs no running instance or subscription. A plan without source returns
-  `no-source`.
+- `source SPACE PLAN_HASH` fetches the entry, modules, lock, compiler
+  version, lineage revision and debug section (`debug`, in hexadecimal when
+  present). Readers and writers in their own unrestricted sessions can fetch
+  a pattern with an instance they can see. An owner can also fetch an unused
+  pattern. No subscription is needed. An agent acting for a member or a
+  session with a read bound cannot read source. A readable plan without
+  source returns `no-source`.
 - `lineages SPACE` and `instances SPACE` read the two catalogs.
   `instantiate SPACE LINEAGE [--bindings JSON] [--root]` creates an instance
   with optional input bindings keyed by decimal input ID or by input name.
@@ -537,6 +591,17 @@ cf read "$app/count"
   [number and text encodings](#read-and-call) for negative zero, NaN,
   infinities or unpaired surrogates. `remove SPACE INSTANCE` removes an instance.
   `forget SPACE LINEAGE` forgets an unused lineage.
+- `runtime-updates SPACE LINEAGE never-relax` states, as an owner, that no
+  update of the runtime loosens a pattern, for example a label or who may
+  write. A save is then refused if it keeps something that only a newer
+  compiler loosened. Where the server cannot compare the installed source,
+  it checks only the labels of stored rows and reports that limit in the save.
+  If a compile needed for the verdict times out, retry the save.
+  The statement does not hold back a release that a follow
+  installs, because that is the publisher's update. `allow` withdraws the
+  statement. It leaves a statement in the pattern's source as it is. `lineages`
+  shows the statement in the column `neverRelax`. Readers can see the active
+  statements in `~space/runtimeUpdateStatements`.
 - `delete SPACE` requests reviewed deletion of the space.
 
 ## Releases and following
@@ -618,6 +683,32 @@ which principal reads it.
   the command returns. Run the command again to wake the followers that it
   did not reach and to learn how the others ended. The wake itself grants
   no upgrade authority. Each space uses its own follow.
+
+### When a release changes a created pattern
+
+A handler can create instances of another pattern in the same source, for
+example the cards of a board. A release installs the new board. It does not move
+the cards that the board has already created. If the release added a field to the
+card's pattern or changed the type of one, the board can create no other card in
+that space. The event is refused with `unsupported`. Existing cards keep their
+version and their data.
+
+An owner repairs this with a save. A followed lineage refuses a save, so stop
+following first with `unfollow`. `cf source` prints the lock, the revision and
+the released modules if the release offers its source and the follow has
+`--keep-source`. Save one of these with that lock, `--update-lock` and
+`--revision`:
+
+- The released source as it is, if the existing cards can take it, for example
+  because the new field has a default. The save moves them.
+- The modules from before the release, if the cards cannot take it, for example
+  because a field has another type. `cf source` serves only the present bundle,
+  so take them from the publisher or from version control.
+- The released source with another name for the card's pattern. Retire the old
+  names with `--retire`. Existing cards keep their version, and the board creates
+  new ones from the renamed pattern.
+
+The space takes no later release until an owner follows again.
 
 ## Share through the pattern index
 
@@ -817,8 +908,10 @@ can be sent back unchanged. The Rust client returns such text as
   - `cf session --relay-review` adds `call_reviewed`, for an action that needs a
     person's decision, such as granting access to a space. It takes the fields of
     `call` and a `surface`, `native` or `terminal`. The session writes a
-    `question` whose `terms` are the exact action. Show them to the person,
-    outside any pattern's web view, and answer with their decision. The server
+    `question` whose `terms` are the exact action. Show them to the person
+    outside any pattern's web view and answer by `confirm_by_ms`. If confirmed,
+    the signed act expires at `expires_at_ms`, one day after `created_at_ms`.
+    All three times are Unix milliseconds. The server
     cannot check that a person decided. The evidence it receives states that they
     did, so use this flag only in a program that you trust with the key. One
     review is open at a time, and `call` still declines.
@@ -853,28 +946,55 @@ can be sent back unchanged. The Rust client returns such text as
 
 ## Agent requests
 
-A pattern can ask the caller's agent harness for a run. Each such request is a
-row in the queue of the space where it was made, and the caller's home lists it
-with the queue's address. These commands show only the caller's own requests.
-No server has such a queue yet, so a call of `agent` fails and the list stays
-empty.
+A pattern can ask your harness for a run. The space that asked holds the
+prompt, progress and result in its outbox. The request waits up to a day for
+your harness. A failed run records its reason.
 
-- `cf agent ls` prints every request the home lists as `id`, `queue` and
-  `status`. The status is `pending`, `claimed`, `completed` or `canceled`.
+- `cf agent ls` lists your requests in the spaces of this server that your
+  session covers. Each has an `id`, a `queue` (the address of the space
+  instance) and a `status` of `pending`, `claimed`, `completed` or `canceled`.
+  An expired request counts as canceled. A label can hide the status.
 - `cf agent show ID` adds the prompt, claimant, lease, progress and result.
-- `cf agent cancel ID` stops a pending or claimed request for good. A worker
-  that runs it stops when it reads the change. The pattern that asked receives
-  a `canceled` error. A request that has already ended is rejected (exit 24).
-- `cf agent remove ID` deletes a completed or canceled request with its prompt,
-  progress and result. Cancel an active request first.
+- `cf agent cancel ID` stops a waiting or running request. A worker stops
+  when it reads the change. Of a cancellation and an answer, the first to
+  commit stands. An ended request refuses cancellation (exit 26).
+- `cf agent remove ID` deletes the prompt, progress and result once the pattern
+  has received its answer. Cancel an active request first.
 
-Pass `--queue INSTANCE` to any of them to use a queue directly, for example when
-there is no home. `cancel` and `remove` print the receipt of the call with a
-`request` object that gives the status afterwards, `removed` once the row is
-gone. An ID the caller has no request for returns `not-found` (exit 11). Only the
-requester can cancel or remove: another member and an owner of the space are
-refused. The person's own devices can use these commands. A session with an
-acts-for delegation cannot use any of them (exit 2).
+Pass `--queue SPACE` to any of them to use a single space, for example when
+your session does not cover your home. Both `cancel` and `remove` print the
+receipt with a `request` object that gives the status afterwards, `removed`
+once the row is gone. An unknown request returns `not-found` (exit 11).
+
+A session acting for you has your requests within the spaces and read bound
+of its delegation. It can cancel or remove one if the delegation names
+`cancel-request` or `remove-request` respectively. The server gives the same
+refusal for a missing verb as for a missing request. Another member, even an
+owner of the space, has only their own requests.
+
+## Complete commands in a shell
+
+`cf completion SHELL` prints a script that completes cf's commands and flags,
+values from a fixed list such as roles, and file paths. `SHELL` is `bash`,
+`zsh`, `fish`, `elvish` or `powershell`. The command needs no key or server.
+For zsh, add this line to `~/.zshrc` after the line that runs `compinit`:
+
+```sh
+eval "$(cf completion zsh)"
+```
+
+For bash, add `eval "$(cf completion bash)"` to `~/.bashrc`. For fish, add
+`cf completion fish | source` to `~/.config/fish/config.fish`.
+
+The script lists the commands of the `cf` that printed it. Start a new shell
+to pick up later changes. The script does not look up values that a
+deployment holds, such as spaces, instances and lineages.
+
+The `bin/cf` wrapper never builds for this command, so that a new shell does
+not wait for Cargo. It uses the binary that is already built in the nearest
+checkout, even a stale one. If there is none, the installed wrapper uses the
+one in its default checkout. If neither checkout has a binary, the command
+prints a message to stderr and exits with status 1.
 
 ## Recover a lost reply
 
@@ -884,7 +1004,11 @@ target, verb, arguments, timestamp and exact request under `--journal-dir DIR`,
 `CF_JOURNAL` or `$HOME/.cf/journal`. Protect this directory. It can
 contain source, results, invitation secrets and signed evidence in plaintext.
 A receipt is stored separately. On a transport error the client can reconnect
-and retry once within the server's retry window.
+and retry once within the server's retry window. It does so too when the server
+announces a restart and states a time to wait, when the session expires, and
+when the server refuses the new connection as `unavailable`. It then waits at
+least as long as the server asks. It returns the error at once if that wait
+would end more than 30 seconds after the write began.
 
 - `journal [--pending]` lists local events and any receipts. Network commands
   warn about entries without receipts.
@@ -906,7 +1030,7 @@ and retry once within the server's retry window.
 `branch SPACE POSITION` creates one at a numeric history position and
 returns its `branch` number. `merge SPACE N` merges it and `discard SPACE N`
 drops it. `undo SPACE EVENT_ID [--sender DID]` targets an event.
-`recover SPACE POSITION` requests reviewed recovery at a history position.
+`recover SPACE POSITION` lets an owner restore state at a history position without a review prompt.
 Searches match the restored rows after either command. After `recover`, the
 server rebuilds a pattern's search indexes when someone next opens or writes
 to it, which takes longer for a large collection.
@@ -923,50 +1047,26 @@ the server to confirm the view before accepting a new activation. A fresh
 press then works directly. A separate shell decision, such as granting
 space access, still requires its own confirmation.
 
-The [temporary default](EXPERIMENTAL_OPTIONS.md#trusted-action-endorsement)
-allows any pattern to declare these controls in its own verified templates,
-even if `endorsed_plans` has entries. It grants no space permissions or authority to release private data.
+The verified template declares the control and binds its inputs. A signed
+gesture gives no space permissions or authority to release private data.
 
 For example, a reviewer can approve a private order for the same team.
 Copying it to a public field also requires authority to widen its audience.
 See [Review a saved copy](../common/patterns/compiled.md#review-a-saved-copy)
 for the authoring limits and the checks to run.
 
-For independent approval, set `require_plan_endorsement` to `true` in
-`creation.json` and restart the server. List each approved plan's lowercase
-hex hash in `endorsed_plans` or approve individual bindings below. A server
-with this flag set and neither kind of approval refuses the action.
+Calling an exported verb with `cf call` cannot supply a mounted control's
+gesture. Calls from other instances and rules that run when a member joins
+also carry no gesture. The installed plan must admit the caller and the
+handler for that event. The runtime checks each write against the field's
+policy. A call can take a branch that leaves a protected field alone, but it
+cannot supply the press needed to write that field. If a rule for new members
+fails, the person still joins and the space records the refused event.
 
-A server with `require_plan_endorsement` or `reviewed_actions` never compiles an
-installed pattern again by itself, because the new plan has another hash. A plan
-that this server refuses stays unavailable until an owner saves the pattern
-again. The settings then have to list the new plan's hash.
-
-To endorse a single binding, add a `reviewed_actions` entry with
-`"kind": "template"`. Set `verb` to the handler ID and name the exact plan
-hash, template hash, and action node. An omitted `kind` or `"kind": "verb"`
-selects an exported verb by ID and requires review even when the browser
-addresses its handler directly. Its `action` is the text that the review
-shows as its title and that the gesture signs. An explicit template
-binding takes precedence in both modes. If its inputs differ from the
-mounted control's inputs, the directory refuses the action. Calling the
-exported verb with `cf call` cannot supply a mounted control's gesture. When
-another instance calls a listed verb, in the same space or from another one, the
-directory refuses the call, because a call does not carry the evidence of a
-press yet. No press causes the run of a rule either, so a rule cannot run a
-listed verb or write a reviewed field. A `once` call returns the error. If the
-rule is for new members, the person joins, the space records the refused event,
-and the server logs it. A rule that has to run without a review needs a handler
-that is not a listed verb and writes no reviewed field.
-
-Each plan can have one entry per exported verb ID and one per distinct
-combination of handler ID, template hash, and action node. The directory
-rejects duplicate entries at startup. It has a rule of its own for the
-decisions of the `Proposals` pattern. It rejects an entry for one of them if
-the entry names the plan that this server compiles. An entry for a decision of
-an earlier release that it published has no effect. A handler and an exported
-verb can share a number. A review nonce is valid only for the kind that issued
-it.
+The shell asks for a signed decision on a proposal in Home. The server
+recognizes those decisions in each supplied release of the `Proposals`
+pattern. A handler and an exported verb can share a number. A review nonce
+is valid only for the kind that issued it.
 
 ### Surveying trust decisions
 
@@ -974,7 +1074,7 @@ Start with the controls under `patterns/` that implement a protected
 write. Each row below describes a question for an independent reviewer.
 The names are author-chosen and can recur in unrelated plans. Review the
 plan hash, template hash, action node, handler and disclosure bindings
-together before endorsing a particular use.
+together when checking a particular use.
 
 | Controls | Actions | What would an independent verifier need to establish? |
 | --- | --- | --- |
@@ -990,14 +1090,14 @@ For a new survey, follow each `data-ui-action` to its writer contract.
 A name on its own can also be ordinary metadata. Home's `SetDefaultProfile`
 uses an owner check and has no trusted-action write. Conversely, Authorized
 Save's host shortcut binds the protected handler without a declaration.
-It cannot supply evidence. Neither control belongs in the endorsement set.
+It cannot supply evidence.
 
 ## Membership and sharing
 
-For reviewed actions the client requests a nonce, displays the principal,
-target, exact action terms and expiry, and signs terminal evidence after
-you type `yes`. The server supplies the nonce and expiry. The client derives
-the displayed terms from the same canonical arguments it signs. Standard
+For a reviewed membership action the client displays the principal, target,
+exact terms and confirmation deadline. It uses the session's render validity
+interval for that deadline. After you type `yes`, the client signs the act
+with the same terms, valid for one day from that moment. Standard
 input must be a terminal. Use `--confirm-stdin` to confirm there when
 standard error is redirected. Piped input, a declined review or an expired
 confirmation prevents submission.
@@ -1010,7 +1110,7 @@ confirmation prevents submission.
   [--inviter-name TEXT] [--addressee DID] [--secret HEX]` requests a reviewed
   invitation. The optional names are your claims, each limited to 200 Unicode
   scalar values. Check both in the review. Use an absolute Unix time
-  in milliseconds and a reader or writer role. The default is one use.
+  in milliseconds and a reader, writer, or owner role. The default is one use.
   Prefer an addressee where possible. Command-line secrets can appear in
   shell history. `withdraw SPACE ID` withdraws the invitation.
 - `preview SPACE_INSTANCE ID [--secret HEX] [--text | --json]` reads an
@@ -1082,34 +1182,35 @@ revoke it at the profile's home on every server that has one. Release
 statements that the delegate signed before the revocation stay valid.
 
 The command signs no link if the home space does not exist. If the home
-space refuses to record the link, the command removes the file. The server
-does not say why it refuses for policy. For a link that expires, the message
-then states the link's lifetime and the server setting that limits it, as one
-possible reason. If the command ends without an answer, for example because
-the connection closed, the file stays. It can still authorize a session, so
-treat it as an active delegation.
+space refuses to record the link, the command removes the file. If the link
+would last too long, the first reply gives `budget` and the maximum lifetime
+for that kind of delegation in milliseconds. A retry of the same event returns
+`budget` without the limit. Set `--expires` to an earlier time.
+
+If the command ends without an answer, for example because the connection
+closed, the file stays. It can still authorize a session, so treat it as an
+active delegation.
 
 ## Retiring an identity
 
 `identity retire --confirm DID`, also written `id retire`, deletes the
 spaces the home space lists that the principal owns and nobody else can
-read, then the home space, with nobody present. `DID` must be the
+read, then the home space. `DID` must be the
 principal's DID, which guards against retiring the wrong identity by
 mistake. The command refuses `--scope` and `--delegation`: it runs only on
-a session of the principal's own key. Use it only where the person agreed
-to this deletion in advance, such as on a host made for them that is being
-removed.
+a session of the principal's own key. The terminal asks you to type `yes` for
+each deletion, including that of the home space. Without a terminal the
+command cannot confirm a deletion.
 
 The command reads the home space's `spaces` and `profiles` lists, and the
-principal's role in each space they name. It sends `delete` with no
-evidence of a gesture for each space the principal owns. The server
-admits that only for a space in which no other subject has an entry of
-any role, which has no publication, and to which no invitation is active
-(SPACE-26). In the home space a `sender` entry does not count, since a
+principal's role in each space they name. For each space the principal
+owns, the signed `delete` includes `onlyIfUnshared`. At commit the server
+checks that no other subject has an entry of any role, that the space has
+no publication, and that no invitation is active (SPACE-18). In the home space a `sender` entry does not count, since a
 sender there only delivers to the person. The command keeps every other listed space: one shared with
 another person, a public profile, a space with a publication, one the
 principal does not own, and one on another server. It does not touch a
-space the home space does not list. It needs no terminal.
+space the home space does not list.
 
 The reply lists the deleted addresses, the home space last, names each
 kept space with its reason, `read-by-others`, `not-owner` or `elsewhere`,

@@ -32,6 +32,9 @@ export interface SubscribeMessage extends Session {
   readonly requestId: number;
   readonly space: string;
   readonly instance?: string;
+  /** Asks the server to choose the presentation at view zero (CLIENT-41). */
+  readonly page?: "public" | "private";
+
   readonly view: number;
   readonly parameters: Bytes;
   readonly window: ViewWindow;
@@ -154,8 +157,13 @@ export type RefusalMessage =
   & (
     | {
       readonly reason: "refused";
-      /** An unavailable instance exists, and the server cannot run its plan. */
-      readonly code?: "not-found" | "unavailable";
+      /** Distinguishes a missing instance, a plan that cannot run, an unsupported request, a page without a view and a reason that this client does not know. */
+      readonly code?:
+        | "not-found"
+        | "unavailable"
+        | "not-supported"
+        | "no-view"
+        | "unknown";
     }
     | {
       readonly reason: "refused";
@@ -392,6 +400,8 @@ export type SettledState =
     readonly outcome: Outcome & { readonly clientEventId: string };
   }
   | { readonly kind: "admitted" }
+  /** An answer that this client does not know (CONN-28). */
+  | { readonly kind: "unknown" }
   | {
     readonly kind: "not-recorded";
     readonly trimmedBeforeMs: bigint;

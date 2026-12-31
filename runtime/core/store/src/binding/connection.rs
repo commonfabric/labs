@@ -21,6 +21,17 @@ use rusqlite::{
 
 use super::{Result, probe};
 
+impl super::Snapshot<'_> {
+    /// Identifies a file-backed reader and its SQLite data version within
+    /// one open store. Pair this with the stable epoch to detect both
+    /// external commits and local transactions across read marks.
+    pub fn reader_version(&self) -> Option<(u64, i64)> {
+        let (_, _, reader) = self.combined?;
+        let (data, _) = self.db.label_version()?;
+        Some((reader, data))
+    }
+}
+
 /// Work independently observed on a binding connection since it was opened
 /// or its counters were taken.
 #[derive(Clone, Copy, Debug, Default)]
@@ -74,7 +85,13 @@ impl std::ops::AddAssign for Work {
     }
 }
 
+/// How long a statement waits for a lock of another connection.
+pub(super) const BUSY_TIMEOUT: Duration = Duration::from_secs(30);
+
 pub(crate) struct Database {
+    reader_version: Cell<Option<(i64, u64)>>,
+    pub(crate) instances: std::cell::RefCell<crate::instances::StoredInstances>,
+    pub(super) saved_lock: std::cell::RefCell<Option<super::source::SavedLock>>,
     pub(super) declarations: std::cell::RefCell<Option<super::DeclarationCache>>,
     pub(crate) labels: std::cell::RefCell<crate::labels::LabelCache>,
     pub(super) changed_groups: std::cell::RefCell<super::aggregate::Changes>,
@@ -84,6 +101,8 @@ pub(crate) struct Database {
     // File-backed images can outlive the scan connection that installed them.
     pub(crate) blob_work: Arc<std::sync::Mutex<Work>>,
     authorizing_read: Arc<AtomicBool>,
+    /// Whether the statements belong to reads that can end early.
+    can_end: Cell<bool>,
 }
 
 /// Query access to the store connection, with writes denied by SQLite.
@@ -153,7 +172,7 @@ impl Database {
         // A bulk transition alternates row, history, blob and FTS statements.
         // Keep their prepared forms together for the next row.
         db.set_prepared_statement_cache_capacity(64);
-        db.busy_timeout(Duration::from_secs(30))?;
+        db.busy_timeout(BUSY_TIMEOUT)?;
         let pages_read = probe::take_page_reads(&db)?;
         let bytes_read = probe::io_counts()[0].wrapping_sub(before);
         let authorizing_read = Arc::new(AtomicBool::new(false));
@@ -171,10 +190,14 @@ impl Database {
         }));
         Ok(Self {
             changed_groups: Default::default(),
+            reader_version: Default::default(),
+            instances: Default::default(),
+            saved_lock: Default::default(),
             declarations: Default::default(),
             labels: Default::default(),
             db,
             memory: flags.contains(OpenFlags::SQLITE_OPEN_MEMORY),
+            can_end: Cell::new(false),
             blob_work: Default::default(),
             work: Cell::new(Work {
                 pages_read,
@@ -183,6 +206,34 @@ impl Database {
             }),
             authorizing_read,
         })
+    }
+
+    /// Whether the statement that is being prepared belongs to a [`ReadOnlyDb`].
+    pub(super) fn authorizing_read(&self) -> Arc<AtomicBool> {
+        self.authorizing_read.clone()
+    }
+
+    /// Keeps only metadata from the same read-only connection at the
+    /// same SQLite version. A shared memory pager can share its counters
+    /// with the writer, so reuse there ends at the transaction boundary.
+    pub(super) fn same_snapshot(&self, data: i64, epoch: u64) -> bool {
+        !self.memory && epoch.is_multiple_of(2) && self.reader_version.get() == Some((data, epoch))
+    }
+
+    pub(super) fn start_snapshot(&self, data: i64, epoch: u64) {
+        self.reader_version.set(Some((data, epoch)));
+        self.instances.take();
+    }
+
+    /// A connection-local version that a label load can use again.
+    pub(crate) fn label_version(&self) -> Option<(i64, u64)> {
+        self.reader_version
+            .get()
+            .filter(|&(_, epoch)| !self.memory && epoch.is_multiple_of(2))
+    }
+
+    pub(crate) fn reader_snapshot(&self) -> bool {
+        self.reader_version.get().is_some()
     }
 
     pub(super) fn configure(&self) -> Result<()> {
@@ -199,6 +250,13 @@ impl Database {
             }
             Ok(())
         })
+    }
+
+    /// Makes the statements ask whether the read of their thread has to end,
+    /// before they start and while they run.
+    pub(super) fn let_reads_end(&self) {
+        self.can_end.set(true);
+        super::unwanted::watch(&self.db);
     }
 
     pub(super) fn keep_wal_on_close(&self) -> Result<()> {
@@ -345,6 +403,9 @@ impl Database {
         params: impl Params,
         mut visit: impl FnMut(&Row<'_>) -> Result<bool>,
     ) -> Result<()> {
+        if self.can_end.get() {
+            super::unwanted::check()?;
+        }
         statement.reset_status(StatementStatus::VmStep);
         statement.reset_status(StatementStatus::Sort);
         let result = (|| {

@@ -150,41 +150,6 @@ pub fn fields(plan: &ExecutablePlan, policy: &BrowserPolicy, root: ViewId) -> Pl
     result
 }
 
-pub(super) fn preview(
-    world: &World,
-    plan: &ExecutablePlan,
-    request: &BrowserSubscription,
-    pending: &[Pending],
-    local: &[SessionOverlay],
-    partition: &[u8],
-) -> Option<World> {
-    let mut preview = None;
-    for event in pending.iter().filter(|event| same_target(request, event)) {
-        for edit in &event.edits {
-            let RowChange::Set(key, field, _) = &edit.change else {
-                continue;
-            };
-            if plan.relations[&key.relation].fields[field].storage != StorageClass::Presence
-                || local.iter().any(|state| {
-                    state.ordinal > event.ordinal
-                        && state.space == event.space
-                        && state.plan == event.plan
-                        && state.instance == event.instance
-                        && state.replaces(edit)
-                })
-            {
-                continue;
-            }
-            crate::runtime::apply_rows(
-                preview.get_or_insert_with(|| world.clone()),
-                std::slice::from_ref(edit),
-                partition,
-            );
-        }
-    }
-    preview
-}
-
 /// Only committed overlays can produce transmissions. Pending edits remain
 /// visible to the renderer until the event outcome settles them.
 pub struct Publication {

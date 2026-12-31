@@ -1,8 +1,6 @@
 //! Which rows of a relation a read of one instance gets. The relation has the
 //! rows of every instance of a pattern in the space.
-use commonfabric_core_ir::plan::{
-    ExecutablePlan, RelationId, RuleId, RulePrincipal, RuleTrigger, Scope,
-};
+use commonfabric_core_ir::plan::{ExecutablePlan, RelationId, RuleId, RulePrincipal, Scope};
 use commonfabric_core_store::{image::Row, schema::Value};
 
 /// Reads a single field of a stored row.
@@ -35,8 +33,7 @@ pub(super) fn try_wanted<E>(
 /// The instance and the person that a read is for.
 pub(super) struct Selected<'a> {
     pub plan: &'a ExecutablePlan,
-    pub instance: [u8; 32],
-    pub principal: [u8; 32],
+    pub answers: crate::exec_core::AnswerReaders,
     /// The partition of the person's own rows.
     pub partition: u32,
 }
@@ -53,15 +50,8 @@ impl Selected<'_> {
     ) -> bool {
         let scope = self.plan.relations[&relation].scope;
         let rule = self.plan.rules.get(&RuleId(relation.0));
-        // A private demand row has the instance owner and the full
-        // issuer identity in addition to its short partition number.
-        if row.partition != 0
-            && commonfabric_core_verify::upgrade::fixed_response(self.plan, relation)
-            && rule.is_some_and(|r| matches!(r.trigger, RuleTrigger::Demand { .. }))
-        {
-            return row.owner == self.instance
-                && row.partition == self.partition
-                && row.issuer == Some(self.principal);
+        if let Some(visible) = self.answers.includes(self.plan, relation, row) {
+            return visible;
         }
         let expected = match scope {
             Scope::PerSpace => 0,
@@ -73,7 +63,8 @@ impl Selected<'_> {
         // The state of a call can belong to the row that the call is for.
         if rule.is_some_and(|r| matches!(r.principal, RulePrincipal::Writer { .. })) {
             let is = |id, value: &[u8; 32]| field(id) == Some(Value::Bytes(value.to_vec()));
-            return is(0, &self.instance) && (scope == Scope::PerSpace || is(7, &self.principal));
+            return is(0, &self.answers.instance)
+                && (scope == Scope::PerSpace || is(7, &self.answers.actor.0));
         }
         owns(relation, row.owner)
     }
@@ -86,6 +77,8 @@ mod tests {
     use commonfabric_core_compiler::{
         CompileRequest, CompileResponse, LockMode, compile_in_process,
     };
+    use commonfabric_core_ir::plan::RuleTrigger;
+    use commonfabric_core_store::events::PrincipalId;
 
     #[test]
     fn a_missing_ownership_field_differs_from_a_failed_read() {
@@ -155,8 +148,12 @@ export const Tasks=pattern((s:PatternState<State>)=>{
 
         // The two people share the short number of their partition.
         let instances = [[1; 32], [2; 32]];
-        let people = [[3; 32], [4; 32]];
         const PARTITION: u32 = 7;
+        let people = [3, 4].map(|n| {
+            let mut id = [n; 32];
+            id[..4].copy_from_slice(&PARTITION.to_le_bytes());
+            id
+        });
         let row = |owner, partition| Row {
             owner,
             partition,
@@ -170,8 +167,11 @@ export const Tasks=pattern((s:PatternState<State>)=>{
         let gets = |instance, principal, relation, row: &Row| {
             let read = Selected {
                 plan: &plan,
-                instance,
-                principal,
+                answers: crate::exec_core::AnswerReaders {
+                    instance,
+                    actor: PrincipalId(principal),
+                    delegated: None,
+                },
                 partition: PARTITION,
             };
             let owns =

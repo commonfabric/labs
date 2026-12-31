@@ -25,6 +25,24 @@ impl Store {
 }
 
 impl Snapshot<'_> {
+    /// Reads the collection size from the projection's complete relation
+    /// when available. The caller supplies the root for this snapshot.
+    pub fn collection_len_in(
+        &self,
+        root: &super::Root,
+        relation: RelationKey,
+        owner: &RowId,
+    ) -> binding::Result<usize> {
+        if let Some(count) = root
+            .relation(relation)
+            .and_then(|rows| rows.collection_len(owner))
+        {
+            binding::check_wanted()?;
+            return Ok(count);
+        }
+        self.collection_len(relation, owner)
+    }
+
     /// Returns the durable owner of a user partition visible in this snapshot.
     pub fn partition_principal(&self, part: u32) -> binding::Result<Option<[u8; 32]>> {
         Ok(self.db().query(PRINCIPAL, [part], |row| row.get(0))?.pop())
@@ -33,12 +51,16 @@ impl Snapshot<'_> {
     /// Reads the full durable position visible to this read transaction.
     pub fn image_positions(&self) -> binding::Result<Positions> {
         let db = self.db();
-        let read_counter = |key| {
-            let values = db.query("SELECT v FROM meta WHERE k = ?", [key], |row| {
-                row.get::<_, [u8; 8]>(0)
-            })?;
-            Ok::<_, binding::Error>(values.first().copied().map_or(0, u64::from_le_bytes))
-        };
+        let sql = "SELECT (SELECT v FROM meta WHERE k='generation'),
+                          (SELECT v FROM meta WHERE k='batch'),
+                          (SELECT v FROM meta WHERE k='space_position')";
+        let (generation, batch, space_position) = db.query(sql, [], |row| {
+            Ok((
+                binding::counter(row, 0)?,
+                binding::counter(row, 1)?,
+                binding::counter(row, 2)?,
+            ))
+        })?[0];
         let partitions = db.query("SELECT part, position FROM partitions", [], |row| {
             Ok((row.get::<_, u32>(0)?, row.get::<_, u64>(1)?))
         })?;
@@ -48,9 +70,9 @@ impl Snapshot<'_> {
             ));
         }
         Ok(Positions {
-            generation: read_counter("generation")?,
-            batch: read_counter("batch")?,
-            space_position: read_counter("space_position")?,
+            generation,
+            batch,
+            space_position,
             partitions: partitions.into_iter().collect(),
         })
     }

@@ -37,6 +37,9 @@ pub struct Inputs {
     /// The inputs whose values the instance was created with, or gets from
     /// another instance.
     pub bound: BTreeSet<InputId>,
+    /// The session's fields that a verb wrote which another instance called, and
+    /// which made a call itself.
+    pub given: BTreeSet<FieldUse>,
 }
 
 impl Inputs {
@@ -585,6 +588,7 @@ impl<'a> Analysis<'a> {
     fn stored_session(&self, called: &BTreeSet<InputId>) -> BTreeSet<FieldUse> {
         // Other tabs write the fields of a room.
         let mut stored = self.session_fields(|_, relation| relation.presence());
+        stored.extend(self.inputs.given.iter().cloned());
         for input in &self.inputs.bound {
             let session = |def: &InputDef| def.scope == Some(Scope::PerSession);
             match self.inputs.places.get(input) {
@@ -728,9 +732,10 @@ impl<'a> Analysis<'a> {
     /// and what the call's target exports if `called` names it.
     ///
     /// Another instance in the tab can call an exported verb. Its argument, and
-    /// what decided that it runs, then count as stored data. The host refuses
-    /// such a run if it makes a call itself, so this does not concern a write
-    /// that only happens together with a call.
+    /// what decided that it runs, then count as stored data. Such a run can make a
+    /// call only inside the space, and [`Inputs::given`] has the fields that it
+    /// then wrote. So this does not concern a write that only happens together with
+    /// a call.
     fn stores(
         &self,
         def: &HandlerDef,

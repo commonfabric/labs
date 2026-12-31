@@ -30,15 +30,148 @@ pub struct TabValues {
     /// The fields that the tab has once.
     pub fields: SessionFields,
     pub lists: TabLists,
+    /// The lists of other instances, which a handler of the event can call.
+    pub called: PlanTable<[u8; 32], CalledLists>,
 }
 
+impl TabValues {
+    /// The rows in the lists of other instances.
+    pub fn called_rows(&self) -> impl Iterator<Item = &TabRow> {
+        let lists = self.called.values().flat_map(PlanTable::values);
+        lists.flatten().flatten()
+    }
+
+    /// The values of other instances as if a handler had read them, or nothing if
+    /// there are none.
+    pub(super) fn named(&self) -> Option<Observations> {
+        let mut read = Observations {
+            fields: self.fields.clone(),
+            ..Default::default()
+        };
+        for lists in self.called.values() {
+            for (&relation, rows) in lists {
+                for row in rows.iter().flatten() {
+                    let key = RowKey {
+                        relation,
+                        id: row.id,
+                    };
+                    for (&field, value) in &row.fields {
+                        read.fields.insert((key.clone(), field), value.clone());
+                    }
+                }
+            }
+        }
+        (!read.fields.is_empty()).then_some(read)
+    }
+}
+
+/// The lists of an instance that the tab has changed. The browser names a list
+/// without its rows if it may not send them.
+pub type CalledLists = PlanTable<RelationId, Option<Vec<TabRow>>>;
+
 /// Whether `relation` is a list of the tab, and not the row of its own fields.
-fn is_list(plan: &ExecutablePlan, policy: &BrowserPolicy, relation: RelationId) -> bool {
+pub(super) fn is_list(plan: &ExecutablePlan, policy: &BrowserPolicy, relation: RelationId) -> bool {
     plan.relations.get(&relation).is_some_and(|def| {
         def.scope == Scope::PerSession
             && !def.presence()
             && !policy.inputs.values().any(|own| own.relation == relation)
     })
+}
+
+/// Whether the query reads a list of the tab.
+pub(super) fn reads_list(plan: &ExecutablePlan, policy: &BrowserPolicy, query: &QueryDef) -> bool {
+    query.inputs.iter().any(|input| {
+        matches!(input, ViewInput::Relation { relation } if is_list(plan, policy, *relation))
+    })
+}
+
+/// Puts the expressions that read a list of the tab over the server's result,
+/// which was computed without the rows. An expression that also needs a stored
+/// value which the page does not hold keeps the server's result.
+#[cfg_attr(target_arch = "wasm32", inline(never))]
+pub(super) fn show(
+    evaluator: &Evaluator,
+    policy: &BrowserPolicy,
+    parameters: &[Datum],
+    outputs: &mut views::Delivered,
+    labels: &mut LabelDictionary,
+) {
+    let plan = evaluator.plan().executable();
+    let mut worlds: Option<[World; 2]> = None;
+    for ((id, window), output) in outputs.iter_mut() {
+        let query = &plan.queries[id];
+        // A result that failed on the server stays as it is.
+        let Ok(output) = output else { continue };
+        let [shown] = &mut output.rows[..] else {
+            continue;
+        };
+        if *window != 0 || !reads_list(plan, policy, query) {
+            continue;
+        }
+        // What fails in the second world, and not in the first, needs a list.
+        let worlds = worlds.get_or_insert_with(|| {
+            [true, false].map(|lists| {
+                let mut world = evaluator.world.clone();
+                let held = |relation: RelationId| {
+                    lists && is_list(plan, policy, relation)
+                        || policy.inputs.values().any(|own| own.relation == relation)
+                };
+                world.existence.retain(|&relation, _| held(relation));
+                world.field_labels.retain(|key, _| held(key.0));
+                world
+            })
+        });
+        let arguments = if query.takes_arguments() {
+            parameters
+        } else {
+            &[]
+        };
+        let run = |world, labels: &mut LabelDictionary| {
+            Evaluator {
+                partial: true,
+                ..Evaluator::new(
+                    evaluator.plan(),
+                    world,
+                    evaluator.session,
+                    evaluator.identity,
+                    evaluator.bindings,
+                    evaluator.writer_authority,
+                )
+            }
+            .as_view()
+            .query(*id, arguments, labels, BUDGET, &mut Default::default())
+            .ok()
+            .filter(|output| output.rows.len() == 1)
+        };
+        let [with, without] = &*worlds;
+        let Some(with) = run(with, labels) else {
+            continue;
+        };
+        let without = run(without, labels);
+        let own = &with.rows[0].record;
+        let (Value::Record(fields), Value::Record(own_fields)) =
+            (&*shown.record.value, &*own.value)
+        else {
+            continue;
+        };
+        // What the query read outside a field restricts its readers too.
+        let Ok(around) = labels.join_ids(&with.existence, &own.label) else {
+            continue;
+        };
+        let mut fields = fields.clone();
+        for (field, value) in own_fields {
+            let lacks = without.as_ref().is_none_or(|output| {
+                (output.rows[0].field(FieldId(*field))).map_or(true, Datum::has_failure)
+            });
+            if lacks
+                && !value.has_failure()
+                && let Ok(label) = labels.join_ids(&value.label, &around)
+            {
+                fields.insert(*field, Datum::new((*value.value).clone(), label));
+            }
+        }
+        shown.record = Datum::new(Value::Record(fields), shown.record.label.clone());
+    }
 }
 
 /// Adds the relations of the rows that `value` names.
@@ -52,16 +185,17 @@ fn relations(value: &Datum, named: &mut Vec<RelationId>) {
 }
 
 /// Collects the lists that a handler can read, and the lists of the rows that
-/// the tab's fields in `observed` name. The fields of their rows leave
-/// `declared`, and the reads of them join `observed`.
+/// its `arguments` or the tab's fields in `observed` name. The fields of their
+/// rows leave `declared`, and the reads of them join `observed`.
 ///
 /// The message has no labels. A list with a value that is not public therefore
 /// stays in the browser, and the server refuses a handler that reads it.
 #[cfg_attr(target_arch = "wasm32", inline(never))]
-pub(super) fn collect(
+pub(super) fn collect<'a>(
     evaluator: &Evaluator,
     policy: &BrowserPolicy,
     handler: Option<HandlerId>,
+    arguments: impl Iterator<Item = &'a Datum>,
     declared: &mut PlanKeys<FieldUse>,
     observed: &mut Observations,
     labels: &mut LabelDictionary,
@@ -79,6 +213,7 @@ pub(super) fn collect(
     if let Some(def) = handler.and_then(|id| plan.handlers.get(&id)) {
         pending.extend(&def.effects.reads.relations);
     }
+    arguments.for_each(|value| relations(value, &mut pending));
     for value in observed.fields.values() {
         relations(value, &mut pending);
     }
@@ -104,6 +239,79 @@ pub(super) fn collect(
         lists.insert(relation, stated);
     }
     lists
+}
+
+/// The rows that `changes` of this tab left in the lists of an instance, for the
+/// verbs that can read them. A list starts empty in each tab. A list with a value
+/// that is not public has no rows here, as in `collect`.
+pub(super) fn of_called(
+    plan: &ExecutablePlan,
+    changes: &[crate::runtime::Staged],
+    labels: &mut LabelDictionary,
+) -> Result<CalledLists, Refusal> {
+    let mut lists = CalledLists::new();
+    let mut world = World::default();
+    crate::runtime::apply_rows(&mut world, changes, &[]);
+    let mut verbs = Vec::new();
+    for verb in plan.interface.verbs.values() {
+        verbs.push(&plan.handlers[&verb.handler].effects.reads);
+    }
+    let mut public = PlanTable::new();
+    for entry in changes {
+        let (RowChange::Set(key, ..)
+        | RowChange::Create(key, _)
+        | RowChange::MoveAfter(key, _)
+        | RowChange::Remove(key)) = &entry.change
+        else {
+            continue;
+        };
+        *public.entry(key.relation).or_insert(true) &= labels.is_public(&entry.label);
+    }
+    for (relation, public) in public {
+        let Some(def) = plan.relations.get(&relation) else {
+            continue;
+        };
+        if def.scope != Scope::PerSession || def.presence() {
+            continue;
+        }
+        let read = |field| session::verbs_read(plan, &FieldUse { relation, field });
+        let fields: Vec<_> = def.fields.keys().copied().filter(|&id| read(id)).collect();
+        if fields.is_empty()
+            && !verbs
+                .iter()
+                .any(|reads| reads.relations.contains(&relation))
+        {
+            continue;
+        }
+        let mut rows = public.then(Vec::new);
+        for key in world.ordered_keys(relation) {
+            let Some(known) = &mut rows else { break };
+            let row = &world.rows[&key];
+            let mut stated = PlanTable::new();
+            let mut fits = labels.is_public(&row.existence);
+            for &id in &fields {
+                // An optional field can be absent.
+                let Some(value) = row.fields.get(&id) else {
+                    continue;
+                };
+                let mut value = value.clone();
+                fits &= !value.has_failure()
+                    && views::joined(&value, labels)?.confidentiality.is_empty();
+                field_payload(plan, &def.fields[&id].ty, &mut value, labels)?;
+                stated.insert(id, value);
+            }
+            if !fits {
+                rows = None;
+                break;
+            }
+            known.push(TabRow {
+                id: key.id,
+                fields: stated,
+            });
+        }
+        lists.insert(relation, rows);
+    }
+    Ok(lists)
 }
 
 /// As `session_payload`, for the fields of rows.
@@ -186,6 +394,24 @@ pub fn valid_lists(
     })
 }
 
+/// Whether the lists that an event brings for a called instance are lists of a tab
+/// there, with values that their fields can have.
+pub fn valid_called(plan: &ExecutablePlan, policy: &BrowserPolicy, lists: &CalledLists) -> bool {
+    lists.iter().all(|(&relation, rows)| {
+        let mut ids = PlanSet::new();
+        is_list(plan, policy, relation)
+            && rows.iter().flatten().all(|row| {
+                let fields = &plan.relations[&relation].fields;
+                let mut stated = row.fields.iter();
+                ids.insert(row.id)
+                    && stated.all(|(field, value)| {
+                        let def = fields.get(field);
+                        def.is_some_and(|def| valid_input(plan, &def.ty, value))
+                    })
+            })
+    })
+}
+
 /// Whether the person may name every row that the stated rows refer to. The
 /// stated rows themselves have to be in the evaluator's world.
 #[cfg(not(target_arch = "wasm32"))]
@@ -231,6 +457,24 @@ pub fn leaves_row(plan: &ExecutablePlan, run: &Run) -> bool {
         RowChange::Create(_, row) => row.fields.values().any(names_row),
         change => change.clone().payloads().any(|value| names_row(value)),
     })
+}
+
+/// The browser can keep the result of its run when the server's answer was
+/// lost (CLIENT-144) only if it knew the inputs. The server uses its own clock
+/// and the identity of the space for random draws and new instances.
+pub(super) fn knows_result(
+    plan: &ExecutablePlan,
+    handler: HandlerId,
+    run: &Run,
+    world: &World,
+) -> bool {
+    let effects = &plan.handlers[&handler].effects;
+    run.result.is_ok()
+        && !run.observations.time
+        && effects.creates_instances.is_empty()
+        && !effects.context.contains(&ContextValue::Random)
+        && !effects.context.contains(&ContextValue::SessionKey)
+        && !reads_space(plan, run, world)
 }
 
 /// Whether a run in the browser read something that the space stores. `world`

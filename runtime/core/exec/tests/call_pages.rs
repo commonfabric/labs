@@ -495,8 +495,8 @@ fn a_draft_that_another_instance_can_fill_is_not_supplied() {
     for (more, exports, stored) in [
         ("", "", false),
         ("", "edit:edit(s),", true),
-        // A verb that another instance calls cannot make a call itself, so only
-        // the page can clear the draft with this one.
+        // The host knows when another instance has called this one, which then
+        // makes a call itself. Otherwise the page cleared the draft.
         ("", "send:send(s),", false),
         ("", "edit:edit(s),send:send(s),", true),
         (clear, "send:send(s),clear:clear(s),", true),
@@ -505,6 +505,9 @@ fn a_draft_that_another_instance_can_fill_is_not_supplied() {
         let session = view.page().session;
         assert_eq!(session.contains(&view.field("draft")), stored, "{exports}");
     }
+    let mut view = View::exporting(&format!("{EDIT}{SEND}"), "", "send:send(s),", DRAFT);
+    view.inputs.given = [view.field("draft")].into();
+    assert!(view.page().session.contains(&view.field("draft")));
     // The event can name the called instance.
     let give = r#"const give = handler<{to:Board},State>(({to},s)=>{
         to.post({text:s.draft}); s.draft="";

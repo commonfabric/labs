@@ -267,6 +267,49 @@ pub(super) fn wish(f: &Field) -> Option<WishSpec> {
     })
 }
 
+/// Another instance offers the list that a wish finds. Its records are values,
+/// also in a pattern that stores rows of the same `interface`. What a field of
+/// that `interface` says about its storage is for those rows: a value that is
+/// offered brings its own label.
+fn offered_list(f: &Field) -> std::result::Result<Field, String> {
+    let mut field = f.clone();
+    let list = match &f.ty {
+        Ty::Optional(t) => t.as_ref(),
+        t => t,
+    };
+    if wish(f).is_some()
+        && matches!(list, Ty::Array(element, _) if !matches!(**element, Ty::Instance(_)))
+    {
+        let requires = |f: &Field| {
+            f.attributes
+                .iter()
+                .any(|(name, _)| name == "RequiresIntegrity")
+        };
+        let mut required = false;
+        field.ty = crate::types::plain(&f.ty, &mut |f| {
+            required |= requires(f);
+            f.attributes.clear();
+        });
+        // Each field of an offered record has a label of its own. A check of
+        // the record would not see them.
+        if required || requires(f) && list.item().is_some_and(|item| item.fields().is_some()) {
+            return Err("a wished list of records cannot require integrity".into());
+        }
+    }
+    Ok(field)
+}
+
+/// Whether the input wishes for a list of records.
+fn wishes_records(f: &Field) -> bool {
+    let list = match &f.ty {
+        Ty::Optional(t) => t.as_ref(),
+        t => t,
+    };
+    wish(f).is_some()
+        && matches!(list, Ty::Array(element, _)
+            if !matches!(**element, Ty::Instance(_)) && element.fields().is_some())
+}
+
 fn attribute_present(f: &Field) -> bool {
     f.attributes.iter().any(|(name, _)| name == "Presence")
 }
@@ -297,7 +340,7 @@ fn writable_input(ty: &Ty) -> Option<&Ty> {
     }
 }
 
-fn scope(f: &Field) -> std::result::Result<Scope, String> {
+pub(super) fn scope(f: &Field) -> std::result::Result<Scope, String> {
     let mut scope = None;
     for (n, _) in &f.attributes {
         let s = match n.as_str() {
@@ -384,6 +427,7 @@ pub(super) fn inventory(
             }
         }
         if let Ty::Array(element, _) = &f.ty
+            && wish(f).is_none()
             && !matches!(element.as_ref(), Ty::Instance(_))
             && let Some(fields) = element.fields()
         {
@@ -471,7 +515,7 @@ pub(super) fn inventory(
                     key: None,
                 })
                 .fields
-                .insert(name.clone(), f.clone());
+                .insert(name.clone(), offered_list(f)?);
         }
     }
     // The host seeds a singleton for each bound relation. A provider with
@@ -590,12 +634,41 @@ pub(super) fn inventory(
 
 fn atom(t: &Ty, inputs: &Map<String, InputId>) -> Option<PolicyAtom> {
     let fields = t.policy_fields()?;
-    if fields.len() != 2 {
-        return None;
-    }
     let Ty::Literal(name) = &fields.get("type")?.ty else {
         return None;
     };
+    if name.index_key() == b"https://commonfabric.org/cfc/atom/Caveat" && fields.len() == 3 {
+        let Ty::Literal(kind) = &fields.get("kind")?.ty else {
+            return None;
+        };
+        let Ty::Literal(source) = &fields.get("source")?.ty else {
+            return None;
+        };
+        let source: commonfabric_core_ir::identity::Id =
+            std::str::from_utf8(source.index_key()).ok()?.parse().ok()?;
+        use commonfabric_core_kernel::Atom;
+        let Atom::Caveat { kind, source } = Atom::caveat(
+            std::str::from_utf8(kind.index_key()).ok()?,
+            *source.as_bytes(),
+        )?
+        else {
+            return None;
+        };
+        return Some(PolicyAtom {
+            kind: atom_kind::CAVEAT,
+            parameters: vec![
+                AtomParameter::Text {
+                    value: kind.as_str().into(),
+                },
+                AtomParameter::Digest { bytes: source },
+            ],
+            guards: Default::default(),
+            evidence: Default::default(),
+        });
+    }
+    if fields.len() != 2 {
+        return None;
+    }
     let kind = match std::str::from_utf8(name.index_key())
         .ok()?
         .strip_prefix("https://commonfabric.org/cfc/atom/")?
@@ -655,6 +728,11 @@ fn policy_clauses(
             let Some(resolved) = resolve(term)? else {
                 return Ok(None);
             };
+            if resolved.kind == atom_kind::CAVEAT && matches!(item, Ty::AnyOf(_)) {
+                return Err(policy_error(
+                    "a caveat needs its own confidentiality clause",
+                ));
+            }
             alternatives.insert(resolved);
         }
         clauses.insert(PolicyClause { alternatives });
@@ -672,10 +750,10 @@ fn fixed_atom(
     let (Ty::Record(fields) | Ty::Row(_, fields)) = term else {
         return Ok(None);
     };
-    if fields.len() != 2 {
+    if !matches!(fields.len(), 2 | 3) {
         return Ok(None);
     }
-    budget.charge(entry, 128)?;
+    budget.charge(entry, 64 * fields.len())?;
     for field in fields.values() {
         let Ty::Literal(text) = &field.ty else {
             return Ok(None);
@@ -954,6 +1032,68 @@ impl Lower<'_, '_> {
         Ok(id)
     }
 
+    /// Records the fields among `columns` in which a press gives a command, if
+    /// `f` declares this. A stored field has one label (LABEL-90), so only a
+    /// field that is a text can keep the claim about it.
+    fn declare_commands(
+        &mut self,
+        path: &str,
+        f: &Field,
+        columns: impl IntoIterator<Item = (FieldUse, TypeId)>,
+    ) -> Result<()> {
+        let writers = match attribute(f, "WriteAuthorizedBy") {
+            Some(Ty::Tuple(items)) => items.as_slice(),
+            Some(writer) => std::slice::from_ref(writer),
+            None => return Ok(()),
+        };
+        let mut controls = Vec::new();
+        for writer in writers {
+            let (key, contract) = match writer {
+                Ty::Writer(key) => (
+                    key,
+                    attribute(f, "pairedContract").or(attribute(f, "uiContract")),
+                ),
+                Ty::ReviewedWriter(key, contract) => (key, Some(contract.as_ref())),
+                _ => continue,
+            };
+            let Some(contract) = contract.filter(|contract| contract.gives_command()) else {
+                continue;
+            };
+            let action = write_condition("uiContract", contract);
+            if let Some(contract) = action.and_then(|action| action.ui_contract())
+                && let Some(handler) = self.writer_handler(key)
+            {
+                controls.push(CommandControl::new(handler, &contract));
+            }
+        }
+        if controls.is_empty() {
+            return Ok(());
+        }
+        let columns: Set<_> = columns
+            .into_iter()
+            .filter(|&(_, ty)| self.plan.is_text(ty))
+            .map(|(column, _)| column)
+            .collect();
+        if columns.is_empty() {
+            return Err(policy_error(&format!(
+                "`CommandByAction` on {path} needs a text, or a list whose rows have a text field"
+            )));
+        }
+        for control in controls {
+            let declared = self.plan.interface.commands.entry(control).or_default();
+            declared.extend(columns.iter().cloned());
+        }
+        Ok(())
+    }
+
+    fn writer_handler(&self, key: &Key) -> Option<HandlerId> {
+        let Some(Expression::CallExpression(call)) = self.graph.initializer(key) else {
+            return None;
+        };
+        let handler = self.handlers.get(&(key.0.clone(), call.span.start));
+        handler.copied()
+    }
+
     /// Resolves each writer by lexical binding into one clause of alternatives.
     ///
     /// The rows of another pattern can name a handler that this plan does not have. A
@@ -985,7 +1125,7 @@ impl Lower<'_, '_> {
                 return Err(fail());
             };
             let handler = match self.handlers.get(&(key.0.clone(), call.span.start)) {
-                Some(handler) => handler,
+                Some(handler) => *handler,
                 None if lent => continue,
                 None => return Err(fail()),
             };
@@ -996,7 +1136,7 @@ impl Lower<'_, '_> {
                 let action = write_condition("uiContract", contract)
                     .ok_or_else(|| policy_error(&format!("invalid UI contract on {path}")))?;
                 parameters.extend(action.parameters);
-                self.plan.interface.reviewed_writers.insert(*handler);
+                self.plan.interface.reviewed_writers.insert(handler);
                 atom_kind::REVIEWED_HANDLER
             } else {
                 atom_kind::HANDLER
@@ -1500,7 +1640,10 @@ impl Lower<'_, '_> {
                 // DATA-43 and VIEW-77 keep Members in the interface relation.
                 // A singleton that also holds ordinary fields has no stored
                 // scalar in the member collection's slot.
+                // A wish finds its list elsewhere, so a row that is older than the
+                // input needs no value for it.
                 let optional = matches!(f.ty, Ty::Optional(_))
+                    || row.collection.is_none() && wishes_records(f)
                     || (row.collection.is_none()
                         && matches!(&f.ty, Ty::Array(element, _) if matches!(&**element,Ty::Instance(_))));
                 let storage = if attribute_present(f) {
@@ -1547,6 +1690,7 @@ impl Lower<'_, '_> {
                         lent,
                     )?
                     .or(write_ceiling);
+                self.declare_commands(&path, f, [(FieldUse { relation, field }, ty)])?;
                 let floor = self.claims(&path, f, floor);
                 let requirement = self.requirement(&path, f)?;
                 fields.insert(
@@ -1572,7 +1716,17 @@ impl Lower<'_, '_> {
                 self.plan.types[id.0 as usize] = definition;
                 id
             } else {
-                self.ty(definition)
+                let id = self.ty(definition);
+                // A stored row parameter names a relation, including in a
+                // search key. Keep anonymous lists with equal fields distinct
+                // just as the slots reserved for named rows above do.
+                if self.plan.relations.values().any(|r| r.row_type == id) {
+                    let distinct = TypeId(self.plan.types.len() as u32);
+                    self.plan.types.push(self.plan.types[id.0 as usize].clone());
+                    distinct
+                } else {
+                    id
+                }
             };
             let allow_skip = row
                 .collection
@@ -1590,6 +1744,10 @@ impl Lower<'_, '_> {
                 policies.declared_floor = self.policy(&path, &f, "Confidential")?;
                 policies.existence = policies.declared_floor;
                 policies.authorized_writers = self.write_conditions(&row.path, &f, None, lent)?;
+                let columns = fields.iter();
+                let columns =
+                    columns.map(|(&field, def)| (FieldUse { relation, field }, def.ty.ty));
+                self.declare_commands(&row.path, &f, columns)?;
                 policies.write_ceiling = self
                     .policy(&row.path, &f, "MaxConfidentiality")?
                     .or(policies.declared_floor);
@@ -1649,13 +1807,7 @@ impl Lower<'_, '_> {
                             .collection_defaults
                             .insert(relation, CollectionDefault { input, rows });
                     }
-                    let (ty, kind, default) = if wish(&f).is_some() {
-                        (
-                            self.ty(TypeDef::Array { element: row_type }),
-                            InputKind::Value,
-                            None,
-                        )
-                    } else if let Some(Ty::Tuple(_)) = default {
+                    let (ty, kind, default) = if let Some(Ty::Tuple(_)) = default {
                         let element = self.ty(TypeDef::Reference {
                             kind: RefKind::RowRef { row_type },
                         });
@@ -1685,8 +1837,8 @@ impl Lower<'_, '_> {
                     self.plan.inputs.insert(
                         input,
                         InputDef {
-                            wish: wish(&f),
-                            scope: wish(&f).map(|_| row.scope),
+                            wish: None,
+                            scope: None,
                             ty,
                             kind,
                             default,
@@ -1740,6 +1892,11 @@ impl Lower<'_, '_> {
                         TypeDef::Reference {
                             kind: RefKind::Members { .. },
                         } => def.ty.ty,
+                        _ if wishes_records(&row.fields[name])
+                            && !matches!(row.fields[name].ty, Ty::Optional(_)) =>
+                        {
+                            def.ty.ty
+                        }
                         _ => self.read_type(&def.ty),
                     };
                     // The entry reads a stored handle through its owning

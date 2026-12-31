@@ -4,8 +4,8 @@
 #[path = "../../core/tests/browser/fixture.rs"]
 mod fixture;
 use commonfabric_core_exec::space_instance::{
-    Genesis, InvitationSettings, Invite, PrincipalId, Review, ReviewEvidence, ReviewSurface, Role,
-    Session, SpaceInstance, SpaceVerb, space_review_signing_bytes,
+    Genesis, InvitationSettings, Invite, PrincipalId, Review, ReviewSurface, Role, Session,
+    SignedReview, SpaceInstance, SpaceVerb, space_review_signing_bytes,
 };
 use commonfabric_core_ir::{bundle::content_hash, plan::executable_hash};
 use commonfabric_core_kernel::{
@@ -219,7 +219,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // A review's signature covers the `Sig_structure` of its signing bytes.
     let covered =
         commonfabric_core_identity::cose::to_be_signed(&space_review_signing_bytes(&review));
-    let evidence = ReviewEvidence {
+    let evidence = SignedReview {
         review,
         key: vec![],
         signature: content_hash(&[owner.0.to_vec(), covered].concat()).to_vec(),
@@ -343,8 +343,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         rusqlite::params![lineage.0, link.row, rmp_serde::to_vec(&link)?],
     )?;
     let binding = outbox::Binding {
-        grant: [5; 32],
         idempotent: true,
+        response_role: None,
+        plan: None,
         response_label: Label::default(),
         instance: *id.as_bytes(),
         handler: 0,

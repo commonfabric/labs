@@ -14,8 +14,11 @@ impl Machine<'_, '_, '_> {
     /// also if the collection is not there in this run.
     #[cfg_attr(target_arch = "wasm32", inline(never))]
     pub(super) fn isolate(&mut self, stack: &mut Vec<Frame<'_>>, failure: Failure) -> Step<()> {
-        let Some(reason) = failure.reason() else {
-            return Err(failure);
+        let missing = self.environment.partial && !failure.is_limit();
+        let reason = match failure.reason() {
+            Some(reason) => reason,
+            None if missing => UnavailableReason::Error,
+            None => return Err(failure),
         };
         // What follows in this function depends on where the work stopped.
         self.branch_on()?;
@@ -101,6 +104,9 @@ impl Machine<'_, '_, '_> {
 
     /// Finds out what the statements of a view's function can do.
     fn writes(&mut self, view: FunctionId) -> Step<Rc<Writes>> {
+        // The first row of a query pays for the answer.
+        #[cfg(not(target_arch = "wasm32"))]
+        self.varies();
         if let Some(writes) = self.writes.borrow().get(&view) {
             return Ok(writes.clone());
         }
@@ -113,8 +119,13 @@ impl Machine<'_, '_, '_> {
 
     /// Reports whether a function asks if this parameter is available
     /// (VIEW-81). It then runs without the value, and fails where it needs it.
+    /// In a partial view the browser cannot tell whether an omitted input is
+    /// available, so even a guard leaves the server's result in place.
     #[cfg_attr(target_arch = "wasm32", inline(never))]
     pub(super) fn guards(&mut self, function: FunctionId, parameter: usize) -> Step<bool> {
+        if self.environment.partial {
+            return Ok(false);
+        }
         let mut held = vec![false; parameter];
         held.push(true);
         let mut guards = Guards {

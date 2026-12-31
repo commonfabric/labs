@@ -15,11 +15,12 @@ use commonfabric_core_exec::{
 use commonfabric_core_ir::collaborative::{
     Change as Replacement, Edit as Mapping, Error as Invalid,
 };
-use commonfabric_core_kernel::LabelDictionary;
-use std::collections::VecDeque;
+use commonfabric_core_kernel::{LabelDictionary, TimedLabel};
+use std::{cell::RefCell, collections::VecDeque};
 
 pub(super) struct Edit<'a> {
     pub input: InputId,
+    pub part: bool,
     pub base: u64,
     pub changes: Vec<Replacement>,
     pub history: &'a collaborative::History,
@@ -37,6 +38,7 @@ pub(super) fn edit_text(
 ) -> HostResult<Result<u64, Invalid>> {
     let Edit {
         input,
+        part,
         base,
         changes,
         history,
@@ -46,7 +48,13 @@ pub(super) fn edit_text(
         return Ok(Err(Invalid::Invalid));
     };
     let field = collaborative::field(plan, address);
-    let version = match overlay.edit_text(result, field, Some(base), changes.clone())? {
+    let version = match overlay.edit_text_of(
+        result,
+        field,
+        Some(base),
+        changes.clone(),
+        part.then_some(plan),
+    )? {
         Ok(version) => version,
         Err(e) => return Ok(Err(e)),
     };
@@ -105,6 +113,19 @@ pub(super) struct Edits {
     requests: bool,
     text: Vec<Staged>,
 }
+
+/// Labels of an event's writes that the space does not store yet and may add.
+/// The batch adds them and runs the event again.
+#[derive(Debug)]
+pub(super) struct NewClasses(pub Vec<FactoredLabel>);
+
+impl std::fmt::Display for NewClasses {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("New label classes")
+    }
+}
+
+impl std::error::Error for NewClasses {}
 
 impl Edits {
     /// Stages a defaulted singleton on its first edit. The history writer
@@ -245,6 +266,23 @@ impl Edits {
         let partition = partition(actor.principal);
         let dictionary = &projection.dictionary;
         let world = &projection.world;
+        // A row that refers to a new class is never committed, so any number
+        // stands for it until the loop has found the others.
+        let new = RefCell::new(Vec::<FactoredLabel>::new());
+        let incomplete = std::cell::Cell::new(false);
+        let find = |shape: &FactoredLabel| {
+            labels.find_class(shape).or_else(|| {
+                let mut new = new.borrow_mut();
+                if !new.contains(shape) {
+                    new.push(shape.clone());
+                }
+                incomplete.set(true);
+                Some(0)
+            })
+        };
+        let resolve = |label: &TimedLabel| -> HostResult<u32> {
+            find(dictionary.resolve(label)?).ok_or_else(|| "Uninstalled write class".into())
+        };
         let mut initial = BTreeMap::new();
         let mut edits = BTreeSet::new();
         for entry in &self.text {
@@ -296,11 +334,12 @@ impl Edits {
             }
             let Some(data) = world.rows.get(&row_key) else {
                 if before.is_some() {
-                    if plan
-                        .interface
-                        .field_scopes
-                        .iter()
-                        .any(|(column, scope)| column.relation == r && *scope == Scope::PerUser)
+                    if !plan.sub_plans.is_empty()
+                        || plan
+                            .interface
+                            .field_scopes
+                            .iter()
+                            .any(|(column, scope)| column.relation == r && *scope == Scope::PerUser)
                     {
                         result.remove_owned.push(row_key.id);
                     }
@@ -324,11 +363,7 @@ impl Edits {
             {
                 row.issuer = Some(actor.principal.0);
             }
-            let resolve = |l: &commonfabric_core_kernel::TimedLabel| -> HostResult<u32> {
-                labels
-                    .find_class(dictionary.resolve(l)?)
-                    .ok_or_else(|| "Uninstalled write class".into())
-            };
+            incomplete.set(false);
             row.labels.existence = resolve(&data.existence)?;
             row.occurrence = world
                 .row_order
@@ -454,7 +489,10 @@ impl Edits {
                         || state.external(r, field)
                 });
             }
-            index_classes(&mut row, &plan.relations[&r], labels)?;
+            // The label of an index follows from the classes of the fields.
+            if !incomplete.get() {
+                index_classes(&mut row, def, labels, find)?;
+            }
             result.upserts.push((k, row));
         }
         for entry in self.text {
@@ -472,17 +510,14 @@ impl Edits {
                 result,
                 &entry,
                 |address| Ok(collaborative::field(plan, address)),
-                |label| {
-                    dictionary
-                        .resolve(label)
-                        .ok()
-                        .and_then(|shape| labels.find_class(shape))
-                        .ok_or(binding::Error::Format("Missing text class"))
-                },
+                |label| resolve(label).map_err(|_| binding::Error::Format("Missing text class")),
             )?;
             projection.history.stage(plan, entry);
         }
-        Ok(())
+        match new.into_inner() {
+            new if new.is_empty() => Ok(()),
+            new => Err(NewClasses(new).into()),
+        }
     }
 }
 
@@ -571,6 +606,7 @@ pub(super) struct Transaction<'a, 'store> {
 pub(super) struct Participant {
     pub projection: world::Projection,
     pub edits: Edits,
+    pub tab: columns::Tab,
 }
 
 fn sends(
@@ -585,29 +621,23 @@ fn sends(
 
 impl Transaction<'_, '_> {
     /// Runs the member calls of `run`, and those that they cause. Returns the
-    /// session fields that they wrote, or the disposition of an event that it
-    /// refuses because a called verb needs an owner or a reviewed press, or for a
-    /// file of another space.
+    /// tab's values that they left, or the disposition of an event that it
+    /// refuses.
     ///
-    /// A call runs in the session of its caller. It reads the session fields
-    /// that the server holds for the member, under those in `carried`, which
-    /// the browser holds. `supplied` names the fields that the instance of the
-    /// event already has, and `own` holds those that its handler wrote. What a
-    /// call writes to such a field belongs to the tab. The result has it for each
-    /// instance, and no row of the store does (CLIENT-54).
-    #[allow(clippy::too_many_arguments)]
+    /// A called verb runs in the tab of its caller. It reads the session fields
+    /// that the server holds for the member, under those in `carried`, which the
+    /// browser holds. No row of the store has what it changes there (CLIENT-54).
+    /// The evaluator checks each write without a gesture (T-LABEL-38).
     pub fn deliver(
         &self,
         worlds: &mut Worlds,
         root: PlanHash,
         parent: Participant,
         run: Run,
-        own: Result<Controls, commonfabric_core_exec::Refusal>,
-        mut supplied: columns::Supplied,
-        carried: &columns::Carried,
+        carried: Option<&columns::Carried>,
         budget: u64,
         result: &mut EventOverlay,
-    ) -> HostResult<Result<Vec<SessionFields>, Disposition>> {
+    ) -> HostResult<Result<Vec<Left>, Disposition>> {
         let host = self.host;
         let actor = self.request.session;
         let root = (self.request.target.instance, root);
@@ -616,8 +646,6 @@ impl Transaction<'_, '_> {
             .checked_sub(run.fuel_used)
             .ok_or("Member fuel exhausted")?;
         let mut pending = VecDeque::from_iter(sends(root, run));
-        let mut own = Some(own);
-        let mut written = BTreeMap::<_, Controls>::new();
         while let Some((hash, entry)) = pending.pop_front() {
             let reader = host.assets.entries[&hash.1].installed.verified();
             let Change::SendMember(target, interface, _, _) = &entry.change else {
@@ -646,6 +674,7 @@ impl Transaction<'_, '_> {
                 self.labels,
                 actor,
                 self.request.admitted_at_ms(),
+                None,
             )?;
             if !participants.contains_key(&destination) {
                 let projection = &mut *worlds.project(
@@ -661,29 +690,41 @@ impl Transaction<'_, '_> {
                     Some(self.overlay),
                 )?;
                 let mut projection = std::mem::take(projection);
-                host.show_fields(
-                    actor.id,
-                    &provider,
-                    &policy,
-                    Some(self.overlay),
-                    &mut projection.world,
-                    &mut projection.dictionary,
-                )?;
-                let source = &participants[&root].projection.dictionary;
-                let Some(brought) = columns::carry(
-                    carried,
-                    Some(source),
-                    definition,
-                    &policy,
-                    &mut projection.world,
-                    &mut projection.dictionary,
-                ) else {
-                    return Ok(Err(refused(ReasonClass::Invalid)));
-                };
-                supplied.extend(brought);
+                let mut tab = columns::Tab::default();
+                if let Some(carried) = carried {
+                    let dictionary = &mut projection.dictionary;
+                    let world = &mut projection.world;
+                    host.show_fields(
+                        actor.id,
+                        &provider,
+                        &policy,
+                        Some(self.overlay),
+                        world,
+                        dictionary,
+                    )?;
+                    let supplied = client::supplied_label(subject(actor.principal));
+                    let supplied = dictionary.intern(supplied)?;
+                    let (session, _) =
+                        checked(policy.session(&host.browser(actor), 0, dictionary))?;
+                    let source = &participants[&root].projection.dictionary;
+                    let brought = tab.carry(
+                        carried,
+                        Some(source),
+                        definition,
+                        &policy,
+                        world,
+                        &session,
+                        &supplied,
+                        dictionary,
+                    );
+                    if brought.is_none() {
+                        return Ok(Err(refused(ReasonClass::Invalid)));
+                    }
+                }
                 let participant = Participant {
                     projection,
                     edits: Edits::default(),
+                    tab,
                 };
                 participants.insert(destination, participant);
             }
@@ -696,10 +737,6 @@ impl Transaction<'_, '_> {
             {
                 let class = ReasonClass::missing_role(person, Role::Owner);
                 return Ok(Err(refused(class)));
-            }
-            let verb = definition.handlers[&handler].exported_verb;
-            if verb.is_some_and(|verb| host.reviewed.contains(&(plan, verb))) {
-                return Ok(Err(refused(ReasonClass::Evidence)));
             }
             let mut target = participants.remove(&destination).unwrap();
             let projection = &mut target.projection;
@@ -734,12 +771,15 @@ impl Transaction<'_, '_> {
             );
             evaluator.origin = EventOrigin::Engine;
             evaluator.allocations = Some(self.allocations);
+            if !target.tab.may_name(&evaluator, dictionary) {
+                return Ok(Err(refused(ReasonClass::NotFound)));
+            }
             let handler_def = &definition.handlers[&handler];
             let mut args = vec![argument];
             for &id in handler_def.state.values() {
                 args.push(checked(evaluator.input(id, dictionary))?);
             }
-            let next = checked(evaluator.run_handler(
+            let mut next = checked(evaluator.run_handler(
                 handler,
                 args,
                 self.request.ingress(),
@@ -749,81 +789,120 @@ impl Transaction<'_, '_> {
             fuel = fuel
                 .checked_sub(next.fuel_used.max(1))
                 .ok_or("Member fuel exhausted")?;
-            // An event names each field that the tab has changed, unless the
-            // browser is of an earlier build.
+            // An event names each value that the tab has changed, unless the browser
+            // is of an earlier build.
             let sessions = &host.roots.sessions;
             let named = sessions.get(&actor.id).is_some_and(|s| s.called_values);
             let held = host.browser_holds(actor.id, destination.0, plan);
-            if supplied.lacks(definition, &next, held, named) {
+            let owner = (destination.0, policy.partition);
+            if carried.is_some() && target.tab.lacks(definition, owner, &next, held, named) {
                 return Ok(Err(refused(ReasonClass::Unavailable)));
             }
             if client::tab_lists::leaves_row(definition, &next) {
                 return Ok(Err(refused(ReasonClass::Invalid)));
             }
-            let written_fields = next.changes.iter().filter_map(|entry| match &entry.change {
-                Change::Set(key, field, _) => Some((key.clone(), *field)),
-                _ => None,
-            });
-            supplied.fields.extend(written_fields);
             let space = &host.roots.space;
             if let Some(disposition) =
                 next.refuse_foreign_files(space, definition, &display, dictionary)
             {
                 return Ok(Err(disposition));
             }
-            // The values of an instance are those that all its runs left. For
-            // the caller they start with what its own handler wrote.
-            let earlier = match own.take_if(|_| destination == root) {
-                Some(own) => checked(own)?,
-                None => written.remove(&destination).unwrap_or_default(),
-            };
-            let fields = checked(client::called_writes(
-                definition,
-                &next,
-                destination.0,
-                policy.partition,
-                dictionary,
-                earlier,
-            ))?;
-            written.insert(destination, fields);
+            let left = target.tab.record(definition, handler, &mut next, |_| false);
+            let partition = policy.partition.to_le_bytes();
+            commonfabric_core_exec::runtime::apply_rows(world, left, &partition);
             target.edits.apply(world, policy.partition, &next, None)?;
             participants.insert(destination, target);
             pending.extend(sends(destination, next));
         }
-        let fields = written
-            .into_iter()
-            .map(|((instance, plan), fields)| {
-                let projection = &participants[&(instance, plan)].projection;
-                let returned = client::returned_fields(
-                    &projection.world,
-                    fields.clone(),
-                    &projection.dictionary,
-                );
-                SessionFields {
-                    instance,
-                    plan,
-                    fields,
-                    returned,
-                }
-            })
-            .collect();
+        let mut left = Vec::new();
+        for (&(instance, hash), participant) in &mut participants {
+            let plan = host.assets.entries[&hash].installed.verified();
+            let Participant {
+                projection, tab, ..
+            } = participant;
+            let world = &projection.world;
+            let labels = &mut projection.dictionary;
+            match host.left_in_tab(actor, instance, &plan, tab, world, labels)? {
+                Ok(of_instance) => left.push(of_instance),
+                Err(class) if carried.is_some() => return Ok(Err(refused(class))),
+                Err(_) => {}
+            }
+        }
+        let mut new = Vec::new();
         for ((_, hash), participant) in participants {
             let plan = host.assets.entries[&hash].installed.verified();
-            participant
-                .edits
-                .persist(self, plan.executable(), &participant.projection, result)?;
+            let Participant {
+                projection, edits, ..
+            } = participant;
+            match edits.persist(self, plan.executable(), &projection, result) {
+                Ok(()) => {}
+                Err(error) => new.extend(error.downcast::<NewClasses>()?.0),
+            }
         }
-        Ok(Ok(fields))
+        if !new.is_empty() {
+            return Err(NewClasses(new).into());
+        }
+        Ok(Ok(left))
     }
 }
 
-/// The session fields that one event wrote for one instance.
-pub(super) struct SessionFields {
+/// The tab's values that one event left for one instance.
+pub(super) struct Left {
     pub instance: [u8; 32],
     pub plan: PlanHash,
+    /// The fields that the server keeps for the session.
     pub fields: Controls,
-    /// What a browser that draws the instance may hold.
-    pub returned: Option<Vec<(FieldUse, views::Field)>>,
+    /// The fields that the page of the event shows now.
+    pub edits: Controls,
+    pub given: BTreeSet<FieldUse>,
+    /// What the browser learns.
+    pub changes: Option<client::TabChanges>,
+}
+
+impl BrowserBindings {
+    /// Collects what the runs of an event left for one instance.
+    pub(super) fn left_in_tab(
+        &self,
+        actor: ActingSession,
+        instance: [u8; 32],
+        plan: &VerifiedPlan,
+        tab: &columns::Tab,
+        world: &commonfabric_core_exec::World,
+        labels: &mut commonfabric_core_kernel::LabelDictionary,
+    ) -> HostResult<Result<Left, ReasonClass>> {
+        let hash = plan.hash();
+        let owner = (instance, super::partition(actor.principal));
+        let own = tab.of_event;
+        let told = match self.roots.sessions.get(&actor.id) {
+            // An older browser cannot read what a call left.
+            Some(session) if own || session.called_values => session.told(),
+            _ => client::Told::Nothing,
+        };
+        let changes = match tab.left(plan.executable(), world, owner, told, labels) {
+            Ok(changes) => changes,
+            Err(class) => return Ok(Err(class)),
+        };
+        // The browser keeps the values of the page that sent the event.
+        let kept = !own || tab.called() || !self.browser_holds(actor.id, instance, hash);
+        let fields = if kept {
+            checked(tab.kept(plan.executable(), owner, labels))?
+        } else {
+            Controls::new()
+        };
+        let edits = if own {
+            checked(tab.edits(plan.executable(), owner, labels))?
+        } else {
+            Controls::new()
+        };
+        Ok(Ok(Left {
+            instance,
+            plan: hash,
+            fields,
+            edits,
+            given: tab.given.clone(),
+            changes: changes.filter(|changes| own || !changes.is_empty()),
+        }))
+    }
 }
 
 #[cfg(test)]
@@ -969,6 +1048,7 @@ export default pattern((s:PatternState<Note>)=>({body:s.body,[UI]:<cf-code-edito
                             &labels,
                             actor,
                             0,
+                            None,
                         )
                         .unwrap();
                     let before = commonfabric_core_store::binding::thread_io();
@@ -1036,6 +1116,7 @@ export default pattern((s:PatternState<Note>)=>({body:s.body,[UI]:<cf-code-edito
                     } else {
                         let edit = Edit {
                             input,
+                            part: false,
                             base: 0,
                             history: &projection.history,
                             changes: vec![Replacement {
@@ -1089,6 +1170,7 @@ export default pattern((s:PatternState<Note>)=>({body:s.body,[UI]:<cf-code-edito
                 &labels,
                 actor,
                 0,
+                None,
             )
             .unwrap();
         let mut reopened = world::load(&store).unwrap();

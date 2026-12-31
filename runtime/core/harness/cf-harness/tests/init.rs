@@ -160,7 +160,7 @@ fn t_run_16_an_empty_home_reaches_a_first_turn_with_a_stored_key() {
         assert!(said.contains("cf-harness run --profile main "), "{said}");
         assert_eq!(
             user.done(&["config", "check"]),
-            "1 gateways, 0 surfaces, and 1 profiles can be used.\n"
+            "1 gateways and 1 profiles can be used.\n"
         );
 
         user.store_key("main");
@@ -417,7 +417,7 @@ fn run_21_the_starter_profile_is_bounded_and_names_the_person_of_a_fabric_entry(
 
     refused("There is no file");
     let mut endpoint = entry.clone();
-    endpoint["source"] = json!({ "tool_endpoint": {
+    endpoint["source"] = json!({ "tool_endpoint": { "recipient":"deployment",
         "connect": { "loopback": "127.0.0.1:1" }, "secret": { "value": "a-made-up-secret" } } });
     write(&endpoint);
     refused("no entry of the built-in provider `fabric`");
@@ -459,7 +459,7 @@ fn run_21_the_starter_profile_is_bounded_and_names_the_person_of_a_fabric_entry(
         file["gateways"]["main"]["service"].clone()
     };
     assert_eq!(json!(profile.ceiling), readable(&[1]));
-    assert_eq!(service(), readable(&[1]));
+    assert!(service().is_null());
     assert_eq!(
         serde_json::to_value(profile.enforcement).unwrap(),
         "enforce-strict"
@@ -478,7 +478,6 @@ fn run_21_the_starter_profile_is_bounded_and_names_the_person_of_a_fabric_entry(
         std::fs::write(user.home().join(name), json.to_string()).unwrap();
         json
     };
-    let earlier = set("configuration.json", "/gateways/main/service");
     let public = user.file("configuration.json");
     set("profiles.json", "/profiles/main/ceiling");
     let said = user.done(&["config", "person"]);
@@ -487,19 +486,9 @@ fn run_21_the_starter_profile_is_bounded_and_names_the_person_of_a_fabric_entry(
         "{said}"
     );
     assert_eq!(user.profile("main"), profile);
-    assert_eq!(service(), readable(&[1]));
-    let mut now: Value = serde_json::from_str(&user.file("configuration.json")).unwrap();
-    now["gateways"]["main"]["service"] = earlier["gateways"]["main"]["service"].clone();
-    assert_eq!(now, earlier);
+    assert!(service().is_null());
+    assert_eq!(user.file("configuration.json"), public);
     user.done(&["config", "check"]);
-    assert!(user.done(&["config", "person"]).contains("already name"));
-
-    // A gateway that serves another person keeps them and admits this one.
-    let mut shared: Value = serde_json::from_str(&public).unwrap();
-    shared["gateways"]["main"]["service"] = readable(&[3]);
-    std::fs::write(user.home().join("configuration.json"), shared.to_string()).unwrap();
-    user.done(&["config", "person"]);
-    assert_eq!(service(), readable(&[3, 1]));
     assert!(user.done(&["config", "person"]).contains("already name"));
     for arguments in [
         &["config", "person", "--profile", "other"][..],

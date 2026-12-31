@@ -410,6 +410,19 @@ impl ReadAdmission {
         )
     }
 
+    /// Assigns the next reserved identity to an internal event.
+    pub fn reserve_internal(
+        &mut self,
+        principal: PrincipalId,
+        target: EventTarget,
+    ) -> Option<InternalEvent> {
+        Some(InternalEvent {
+            ingress: self.ingress.allocate()?,
+            principal,
+            target,
+        })
+    }
+
     /// Counts the consecutive IDs available without another reservation.
     pub fn remaining_ingress(&self) -> IngressId {
         self.ingress.remaining()

@@ -10,6 +10,19 @@ T-VIEW-29
 # server/src/directory/routing.rs and by workloads/tests/pattern_test.rs.
 T-VIEW-30
 
+# Queries, views, and rules: a reader that leaves. Run by the read tests in
+# server/src/directory/routing.rs and server/src/session/first_view.rs.
+T-VIEW-31
+
+# Queries, views, and rules: rounds of events. Run by
+# server/src/directory/routing.rs.
+T-VIEW-32
+
+# Queries, views, and rules: a view outside the turn. Run by
+# server/src/directory/outside/tests.rs, and by the server comparing
+# eligible reads with copies under CF_CHECK_LOADS.
+T-VIEW-33
+
 # Client and rendering: native host, web views that only draw, and widgets.
 T-CLIENT-33
 T-CLIENT-34
@@ -55,6 +68,14 @@ T-REPLICA-11
 T-REPLICA-12
 T-REPLICA-13
 T-REPLICA-14
+
+# Client replica: the plans that a browser keeps. Run by
+# runtime/client/test/host/kept-plans.test.ts and runtime/lib-shell/test/held-plans.test.ts.
+T-REPLICA-15
+
+# Connection and compatibility: the plans that an `open` names. Run by
+# runtime/core/server/tests/describe_read.rs and runtime/core/server/src/session/held_plans.rs.
+T-CONN-17
 T-SERVER-19
 
 # Identity and delegation: a device linked by the holder of a root key.
@@ -108,6 +129,10 @@ T-LIFE-30
 # server/tests/support/recompiled_plans.rs.
 T-LIFE-31
 
+# An update that may not loosen a pattern (LIFE-91). Run by
+# server/tests/space_admin_wire.rs, exec/tests/space_admin.rs and verify/tests/compare.rs.
+T-LIFE-32
+
 # Which slots of a page stay without a view, and what stands there.
 T-CLIENT-40
 T-CLIENT-42
@@ -124,7 +149,19 @@ T-STORE-34
 # The entries of the change index. Run by `cargo test -p commonfabric-core-store`.
 T-STORE-35
 
+# A long read beside saves (STORE-96). Run by the tests in
+# store/src/binding/mod.rs and by server/src/directory/remote/tests.rs.
+T-STORE-36
+
 # Tool providers: the sources that a run read (TOOL-6). Run by
 # harness/loop/tests/turn.rs, harness/records/tests/schemas.rs,
 # harness/skills/src/lib.rs and harness/cf-harness/tests/fabric.rs.
 T-TOOL-18
+
+# Who has a value that somebody stored in a private place.
+T-LABEL-46
+
+# Connection and compatibility: connecting again, and answers the client does
+# not know (CONN-27, CONN-28).
+T-CONN-18
+T-CONN-19

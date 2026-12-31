@@ -3,9 +3,10 @@
 use super::*;
 use crate::{
     InstalledPlan, Reference, World, cfc,
+    client::Step,
     eval::{EvalCounters, Evaluator, QueryBindings},
     runtime::Limit,
-    subs::{Subscription, compose},
+    subs::{Subscription, compose_slot},
 };
 use commonfabric_core_kernel::LabelDictionary;
 
@@ -36,16 +37,24 @@ pub struct ChildSnapshot<'a> {
     pub installed: &'a InstalledPlan,
     pub instance: Vec<u8>,
     pub world: &'a World,
+    /// Present when the browser supplies a drawing with pending child edits.
+    pub confirmed: Option<&'a World>,
     pub provider: Option<&'a dyn QueryBindings>,
     pub view: ViewId,
 }
 
 /// Resolves instance identities and the reader's declared minimum text.
 pub trait Snapshot {
+    /// Whether the snapshot supplies the instance behind a member view.
+    fn has_member(&self, _instance: Id) -> bool {
+        true
+    }
+
     fn child(
         &self,
         key: &ChildKey,
         inputs: &PlanTable<InputId, Datum>,
+        labels: &mut commonfabric_core_kernel::LabelDictionary,
     ) -> Result<ChildSnapshot<'_>, Refusal>;
     /// Resolve a contract input using the installed provider's local table.
     fn slot_input(&self, _hash: PlanHash, field: ExportFieldId) -> Option<InputId> {
@@ -56,6 +65,7 @@ pub trait Snapshot {
         &self,
         _parent: &Subscription,
         _row: Option<&OutputRow>,
+        _input: InputId,
         _binding: &Binding,
     ) -> Result<Datum, Refusal> {
         Err(Refusal::Missing)
@@ -78,6 +88,7 @@ pub enum Command {
         template: TemplateId,
         parent: SlotRef,
         key: ChildKey,
+        step: Option<crate::client::Step>,
     },
     Minimum {
         parent: SlotRef,
@@ -93,12 +104,13 @@ pub struct ComposedBatch {
 
 /// Stands at the position of a child that cannot be drawn (CLIENT-41). The
 /// text is the same for every reason.
-pub(crate) const UNAVAILABLE: &str = "This item is not available.";
+pub(crate) const UNAVAILABLE: &str = "This page does not exist, or you cannot open it.";
 
 #[derive(Clone)]
 struct Child {
     /// A child that cannot be drawn has none.
     key: Option<ChildKey>,
+    path: Vec<Step>,
     root: Option<Rc<Mounted>>,
     minimum: Option<Datum>,
 }
@@ -172,6 +184,8 @@ impl Composition {
             evaluator,
             request,
             inputs: &PlanTable::new(),
+            confirmed: None,
+            path: &[],
         };
         let root = if let Some(mounted) = mounted {
             frame.renderer.reserve_below(mounted.first_child);
@@ -204,14 +218,17 @@ impl Composition {
         &self,
         painted: &InstanceRef,
     ) -> Option<(&ChildKey, PlanHash, TemplateId, Option<&OutputRow>)> {
+        let (key, _, node) = self.mounted_path(painted)?;
+        Some((key, node.plan, node.template, node.row.as_ref()))
+    }
+
+    pub(crate) fn mounted_path(
+        &self,
+        painted: &InstanceRef,
+    ) -> Option<(&ChildKey, &[Step], &Mounted)> {
         self.children.values().find_map(|child| {
             let node = child.root.as_ref()?.find(painted)?;
-            Some((
-                child.key.as_ref()?,
-                node.plan,
-                node.template,
-                node.row.as_ref(),
-            ))
+            Some((child.key.as_ref()?, child.path.as_slice(), node))
         })
     }
 }
@@ -220,8 +237,10 @@ impl Composition {
 #[derive(Clone, Copy)]
 struct Source<'a> {
     evaluator: &'a Evaluator<'a>,
+    confirmed: Option<&'a Evaluator<'a>>,
     request: &'a Subscription,
     inputs: &'a PlanTable<InputId, Datum>,
+    path: &'a [Step],
 }
 
 struct Frame<'a> {
@@ -253,12 +272,34 @@ impl<'a> Frame<'a> {
             return Err(Refusal::Limit);
         }
         let start = self.counters.fuel_used;
-        let scene = compose(evaluator, request, self.labels, self.counters, self.fuel);
+        let missing = matches!(parent, Some((_, ChildKey::Member { instance, .. }))
+            if !self.snapshot.has_member(*instance));
+        let scene = compose_slot(
+            evaluator,
+            request,
+            self.labels,
+            self.counters,
+            self.fuel,
+            missing,
+        );
         // The page goes on after a child that fails, so its fuel counts too.
         self.charge(self.counters.fuel_used - start)?;
-        let scene = scene?;
+        let mut scene = scene?;
+        if let Some(confirmed) = source.confirmed {
+            let start = self.counters.fuel_used;
+            let prior = compose_slot(
+                confirmed,
+                request,
+                self.labels,
+                self.counters,
+                self.fuel,
+                missing,
+            );
+            self.charge(self.counters.fuel_used - start)?;
+            scene.restore(prior?);
+        }
         let mut batch = RenderBatch::default();
-        let root = self.renderer.render(previous, scene, &mut batch)?;
+        let root = self.renderer.render(0, previous, scene, &mut batch)?;
         self.output.templates.append(&mut batch.templates);
         for change in batch.changes {
             self.remember_region(&change);
@@ -269,13 +310,14 @@ impl<'a> Frame<'a> {
                         instance,
                         plan,
                         template,
-                        parent: Parent::Root,
+                        parent: Parent::Root(_),
                     },
                 ) => Command::MountSlot {
                     instance,
                     plan,
                     template,
                     parent: slot.clone(),
+                    step: source.path.last().copied(),
                     key: key.clone(),
                 },
                 (_, change) => Command::Render(change),
@@ -314,7 +356,7 @@ impl<'a> Frame<'a> {
                 instance: owner.instance.clone(),
                 slot,
             };
-            self.slot(source, address, node, owner.row.as_ref(), depth + 1)
+            self.slot(source, address, node, owner, depth + 1)
         })
     }
 
@@ -326,11 +368,11 @@ impl<'a> Frame<'a> {
         source: Source<'_>,
         address: SlotRef,
         slot: &Slot,
-        row: Option<&OutputRow>,
+        owner: &Mounted,
         depth: usize,
     ) -> Result<(), Refusal> {
         let (commands, children) = (self.output.commands.len(), self.children.len());
-        match self.draw(source, address.clone(), slot, row, depth) {
+        match self.draw(source, address.clone(), slot, owner, depth) {
             Err(Refusal::Missing | Refusal::Refused | Refusal::InvalidInput) => {}
             result => return result,
         }
@@ -356,6 +398,7 @@ impl<'a> Frame<'a> {
         }
         let failed = Child {
             key: None,
+            path: Vec::new(),
             root: None,
             minimum: Some(text),
         };
@@ -376,13 +419,15 @@ impl<'a> Frame<'a> {
         source: Source<'_>,
         address: SlotRef,
         slot: &Slot,
-        row: Option<&OutputRow>,
+        owner: &Mounted,
         depth: usize,
     ) -> Result<(), Refusal> {
         let Source {
             evaluator, request, ..
         } = source;
         self.charge(1)?;
+        let row = owner.row.as_ref();
+        let mut path = Vec::new();
         let old = self.old(&address);
         let mut inputs = PlanTable::new();
         let key = match slot {
@@ -452,39 +497,50 @@ impl<'a> Frame<'a> {
                         let bound = evaluator.plan().sub_plans.get(use_id);
                         let bound = bound.ok_or(Refusal::Missing)?;
                         target = bound.target.clone();
-                        inputs = bindings.clone();
+                        let SubPlanTarget::Plan { hash } = target else {
+                            return Err(Refusal::Missing);
+                        };
+                        // A reference numbers its inputs by the contract.
+                        for (field, value) in bindings {
+                            let field = ExportFieldId(field.0);
+                            let input = self.snapshot.slot_input(hash, field);
+                            let input = input.ok_or(Refusal::Missing)?;
+                            inputs.insert(input, value.clone());
+                        }
                     }
                 }
                 for (input, binding) in &sub.bindings {
                     if !bindings.contains_key(input) {
-                        inputs.insert(*input, self.capture(source, row, binding)?);
+                        inputs.insert(*input, self.capture(source, row, *input, binding)?);
                     }
                 }
                 for (input, binding) in bindings.iter() {
-                    let mut value = self.capture(source, row, binding)?;
                     let mut input = *input;
-                    if evaluator.plan().interface.ref_sites.contains_key(id) {
+                    let reference = evaluator.plan().interface.ref_sites.contains_key(id);
+                    if reference {
                         let SubPlanTarget::Plan { hash } = target else {
                             return Err(Refusal::Missing);
                         };
                         let mapped = self.snapshot.slot_input(hash, ExportFieldId(input.0));
                         let mapped = mapped.ok_or(Refusal::Missing)?;
-                        if let Value::Reference(Reference::Field { row, field, .. }) = &*value.value
-                        {
-                            let mut datum = evaluator
-                                .world
-                                .rows
-                                .get(row)
-                                .and_then(|r| r.fields.get(field))
-                                .ok_or(Refusal::Missing)?
-                                .clone();
-                            datum.label = cfc::observe(self.labels, &datum.label, &value.label)?;
-                            value = datum;
-                        }
                         input = mapped;
                         if inputs.contains_key(&input) {
                             return Err(Refusal::InvalidInput);
                         }
+                    }
+                    let mut value = self.capture(source, row, input, binding)?;
+                    if reference
+                        && let Value::Reference(Reference::Field { row, field, .. }) = &*value.value
+                    {
+                        let mut datum = evaluator
+                            .world
+                            .rows
+                            .get(row)
+                            .and_then(|r| r.fields.get(field))
+                            .ok_or(Refusal::Missing)?
+                            .clone();
+                        datum.label = cfc::observe(self.labels, &datum.label, &value.label)?;
+                        value = datum;
                     }
                     inputs.insert(input, value);
                 }
@@ -501,7 +557,7 @@ impl<'a> Frame<'a> {
             self.clear(&address, old);
             return Ok(());
         }
-        let child = self.snapshot.child(&key, &inputs)?;
+        let child = self.snapshot.child(&key, &inputs, self.labels)?;
         let verified = child.installed.verified();
         let plan = verified.executable();
         // A value below what the child requires is a failed input (LABEL-92).
@@ -553,7 +609,19 @@ impl<'a> Frame<'a> {
                 }
             }
         };
-        let same = old.filter(|old| old.key.as_ref() == Some(&key));
+        // Static views can have no row. There is then no row to
+        // address, but the view still draws its local controls.
+        if matches!(key, ChildKey::Application { .. })
+            && let Some(row) = row
+        {
+            path.extend_from_slice(source.path);
+            path.push(Step {
+                template: owner.template,
+                row: row.id,
+                slot: address.slot,
+            });
+        }
+        let same = old.filter(|old| old.key.as_ref() == Some(&key) && old.path == path);
         let (mut root, mut minimum) = (None, None);
         if let ChildKey::Member {
             interface,
@@ -682,9 +750,34 @@ impl<'a> Frame<'a> {
                 });
                 minimum = Some(text);
             } else {
+                // Bind the same mount inputs to the confirmed rows. A child
+                // paints after its parent, outside the parent's restoration.
+                let confirmed = child
+                    .confirmed
+                    .filter(|_| protected(plan, sub.view))
+                    .map(|base| {
+                        let mut base = base.clone();
+                        base.inputs.clone_from(&world.inputs);
+                        base.query_parameters.clone_from(&world.query_parameters);
+                        base
+                    });
+                let prior = confirmed.as_ref().map(|base| {
+                    let mut prior = Evaluator::new(
+                        &verified,
+                        base,
+                        evaluator.session,
+                        evaluator.identity,
+                        &bindings,
+                        &authority,
+                    );
+                    prior.query_bindings = child.provider;
+                    prior
+                });
                 root = self.paint(
                     Source {
+                        path: &path,
                         evaluator: &eval,
+                        confirmed: prior.as_ref(),
                         request: &sub,
                         inputs: &inputs,
                     },
@@ -695,7 +788,15 @@ impl<'a> Frame<'a> {
             }
         }
         let key = Some(key);
-        self.children.push((address, Child { key, root, minimum }));
+        self.children.push((
+            address,
+            Child {
+                key,
+                root,
+                minimum,
+                path,
+            },
+        ));
         Ok(())
     }
 
@@ -719,6 +820,7 @@ impl<'a> Frame<'a> {
         &mut self,
         source: Source<'_>,
         row: Option<&OutputRow>,
+        input: InputId,
         binding: &Binding,
     ) -> Result<Datum, Refusal> {
         let Source {
@@ -758,7 +860,7 @@ impl<'a> Frame<'a> {
                     _ => return Err(Refusal::InvalidInput),
                 }
             }
-            _ => self.snapshot.reference(request, row, binding)?,
+            _ => self.snapshot.reference(request, row, input, binding)?,
         };
         if !cfc::readable(&value, evaluator.session.clearance(), self.labels)
             .map_err(|_| Refusal::Refused)?
@@ -841,7 +943,7 @@ impl Evaluator<'_> {
                     return Err(Refusal::InvalidInput);
                 }
                 let values = record.get_or_insert_with(|| columns.clone());
-                let label = cfc::join(labels, &value.label, &inner.label)?;
+                let label = cfc::observe(labels, &inner.label, &value.label)?;
                 let mut payload = inner.clone();
                 payload.label = label;
                 values.insert(id, payload);

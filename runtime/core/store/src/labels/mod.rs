@@ -18,8 +18,8 @@ use commonfabric_core_ir::plan::{
     AtomParameter, CodecError, IntegrityExpr, LineageId, PolicyDef, PolicyId, atom_kind,
 };
 use commonfabric_core_kernel::{
-    Atom, FactoredLabel, KernelFault, Label, LabelDictionary, LabelId, MemoPosition, TimedLabel,
-    decisions::can_update_store_label,
+    Atom, Clearance, FactoredLabel, KernelFault, Label, LabelDictionary, LabelId, MemoPosition,
+    Recipient, TimedLabel, decisions::can_update_store_label,
 };
 use rusqlite::{params, types::ValueRef};
 
@@ -167,6 +167,10 @@ fn policy_label(policy: &PolicyDef) -> Result<Label> {
                 return Err(Error::Write("Unresolved policy constraints"));
             }
             atoms.push(match (atom.kind, atom.parameters.as_slice()) {
+                (atom_kind::CAVEAT, _) if clause.alternatives.len() == 1 => atom
+                    .caveat()
+                    .and_then(|(kind, source)| Atom::caveat(kind, source))
+                    .ok_or(Error::Write("Invalid caveat"))?,
                 (atom_kind::EXPIRES, [AtomParameter::Time { ticks }])
                     if clause.alternatives.len() == 1 =>
                 {
@@ -291,6 +295,7 @@ impl LabelPosition {
 /// Provisional classes stay in the [`LabelStore`] that staged them.
 #[derive(Default)]
 pub(crate) struct LabelCache {
+    version: Option<(i64, u64)>,
     identity: Option<DatabaseIdentity>,
     atoms: Vec<StoredAtom>,
     atom_ids: Arc<BTreeMap<StoredAtom, u32>>,
@@ -303,9 +308,21 @@ pub(crate) struct LabelCache {
 
 impl LabelCache {
     /// Whether the tables still hold every record of this prefix.
-    fn precedes(&self, db: &binding::ReadOnlyDb<'_>, identity: DatabaseIdentity) -> Result<bool> {
+    fn precedes(
+        &self,
+        db: &binding::ReadOnlyDb<'_>,
+        identity: DatabaseIdentity,
+        version: Option<(i64, u64)>,
+    ) -> Result<bool> {
         if self.identity != Some(identity) {
             return Ok(false);
+        }
+        // Within one writer epoch a different SQLite version means another
+        // connection wrote the file. It may have replaced a record in place.
+        if let (Some((old, before)), Some((data, epoch))) = (self.version, version)
+            && before == epoch
+        {
+            return Ok(old == data);
         }
         let heads: Vec<[u64; 4]> = db.query(
             "SELECT (SELECT coalesce(max(id)+1,0) FROM label_atoms),
@@ -367,7 +384,7 @@ impl LabelStore {
 
     /// Rebuilds a read-only label state from the same snapshot as its rows.
     pub fn load(snapshot: &Snapshot<'_>) -> Result<Self> {
-        Self::load_cached(&snapshot.db().read_only(), Some(&snapshot.db().labels))
+        Self::load_cached(&snapshot.db().read_only(), Some(snapshot.db()))
     }
 
     pub(crate) fn load_for_writer(store: &Store) -> Result<Self> {
@@ -380,14 +397,13 @@ impl LabelStore {
         Self::load_cached(db, None)
     }
 
-    fn load_cached(
-        db: &binding::ReadOnlyDb<'_>,
-        cache: Option<&std::cell::RefCell<LabelCache>>,
-    ) -> Result<Self> {
+    fn load_cached(db: &binding::ReadOnlyDb<'_>, reader: Option<&Database>) -> Result<Self> {
         let identity = db.identity()?;
+        let version = reader.and_then(Database::label_version);
+        let cache = reader.map(|db| &db.labels);
         // A load that fails leaves nothing behind.
         let mut kept = cache.map(|cache| cache.take()).unwrap_or_default();
-        if !kept.precedes(db, identity)? {
+        if !kept.precedes(db, identity, version)? {
             kept = LabelCache::default();
         }
         let mut labels = Self {
@@ -471,6 +487,7 @@ impl LabelStore {
         }
         if let Some(cache) = cache {
             cache.replace(LabelCache {
+                version,
                 identity: Some(identity),
                 shapes: labels.shapes.clone(),
                 atom_ids: labels.atoms.clone(),
@@ -668,9 +685,27 @@ impl LabelStore {
         Ok(self.dictionary.join_ids(left, right)?)
     }
 
+    /// The label of a stored value reached through a link or row.
+    pub fn passed_on(&mut self, value: &TimedLabel, through: &TimedLabel) -> Result<TimedLabel> {
+        let by = self.dictionary.observed(through)?;
+        Ok(self
+            .dictionary
+            .passed_on(&[value], commonfabric_core_kernel::LedBy::Data(&by))?)
+    }
+
     /// Checks writer-fit with the store's kernel dictionary and memo position.
     pub fn can_write(&mut self, source: &TimedLabel, destination: &TimedLabel) -> Result<bool> {
         Ok(self.dictionary.can_write_ids(source, destination)?)
+    }
+
+    /// Checks whether a request of this person may carry the value to a service.
+    pub fn may_send(
+        &mut self,
+        asking: &Clearance,
+        value: &TimedLabel,
+        to: Recipient,
+    ) -> commonfabric_core_kernel::Checked {
+        self.dictionary.may_send(asking, value, to)
     }
 
     /// Returns the currently declared policies.

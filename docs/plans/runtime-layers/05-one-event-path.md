@@ -13,7 +13,7 @@ statements 3, 8 and 12 and check 3 of the guide.
   `writer`, one line of `needed_role` changes.
 - A pattern that is called, and that the tab does not show, starts with the
   defaults of its `PerSession` values. If the call should fail instead, change
-  4a refuses it.
+  4b refuses it.
 - A person who can only read does not start a run or a request that costs the
   creator money, until plan 6 has a limit for each person. If they may, the
   sentence about requests in change 1 goes.
@@ -44,18 +44,16 @@ rules and the commit.
 | Stored write by a writer, `PerSpace` or `PerUser` | yes | yes | yes |
 | `PerUser` or `PerSession` write by a reader | no | exported verb with `AdmitsSender` | handler with `AdmitsSender` |
 | An agent, a sender, a restricted session | no | exported verbs | senders only |
-| Evidence, effects, new instances | no | yes; one new instance for each event | yes |
+| Evidence, effects, new instances | no | yes | yes |
 | Paired edits, branches, a system verb | no | yes | no |
-| A call to another instance as the only change | yes | yes, not for branches or receivers with effects | "unsupported" |
-| Several calls, a call and a write | yes | `unsupported` | "unsupported" |
-| A call from a called handler | yes | `unsupported`, except for one call from a verb that is called from another space | "unsupported" |
+| Calls to instances of the space, also with writes and from a called handler | yes | yes, not on a branch, from a response or to an instance that the event creates | "unsupported" |
 | A called handler that uses a `PerSession` value | "Unbound provider session" | `unsupported` | "unsupported" |
 | An instance on another server, a call into another space | no | yes | no |
 | An event of a rule (`once`, `agent`), as creator or as the person | no | yes, needs a writer | yes, needs a writer |
-| A row made by an unsettled event (`dependencies`) | yes | `invalid` | not needed |
-| Edits of collaborative text (`EDIT`) | yes | no | own code |
+| A row made by an unsettled event (`dependencies`) | yes | a press on a page outside a branch, excluding control refreshes | not needed |
+| Edits of collaborative text (`EDIT`) | yes | yes | own code |
 | A handler whose result opens an instance (`opened_handlers`) | no | yes | no code for it |
-| A refresh of a control (`is_refresh`) | its pages | its pages | no |
+| A refresh of a control (`is_refresh`) | its pages | every mounted page | no |
 | An event formed under an earlier plan (`upgraded_plan`, which finds each argument by its name where both plans state names) | yes | yes | no |
 
 **Roles.** `page_role` asks for `writer` before it runs a handler that is not an
@@ -78,9 +76,9 @@ stored reference that cannot be read is marked unavailable. One in the argument
 of an event still refuses the event.
 
 **The front page.** `cf instantiate --root` stores a descriptor (`Installation`
-in `exec_core/install.rs`). A row that an event adds to a shared list belongs to
-the person who added it, shared state to the instance, a `PerUser` row to its
-person, and a state row has the ID from `state_id`. In every other instance,
+in `exec_core/install.rs`). A new shared row belongs to the instance,
+a `PerUser` row to its person, and a state row has the ID from `state_id`.
+In every other instance,
 rows belong to `application::owner(instance, person, scope)`, and a state row
 has the ID from `session_key`. Code in more than ten files asks `configured`.
 
@@ -110,11 +108,11 @@ enum RowOwner { Instance, Author }
 ## Changes
 
 Tests are in `runtime/core/server/tests/`. Sizes are estimates. Pages keep the
-present choice until 7, so each change leaves `main` working. 1 needs nothing, 2
-to 4b are in order, 5 needs 2, 6 needs 4a and 5, 7 needs all of 2 to 6, 7 to 9
-are in order, and 10 and 11 come later: 10 at the end, because no person notices
-it, and 11 after a trial. Open pull requests that come first: labs#10959 before
-2, labs#10985 before 4a, labs#11056 before 8.
+present choice until 7, so each change leaves `main` working. 1, 4c, 4e and 6 need
+nothing, 4d needs a ruling in `commonfabric/specs`, 4b needs 2, 7 needs 2, 4b and
+6, 11 comes directly after 7 if its trial succeeds, 8 and 9 follow in order, and
+10 comes at the end, because no person notices it. Open pull requests that come
+first: labs#10959 before 2, labs#11056 before 8.
 
 **1. A role belongs to a write.** (+650/-250) `describe::verb_role` returns
 `Option<Role>`, the declared role. `authorize_mount` and `verb_access` ask for
@@ -132,13 +130,15 @@ so that the answer does not depend on a hidden value. An event that changes no
 row and sends nothing commits nothing.
 
 Each write of a rule's event gets the same check, and rules also run after a
-reader's act. A request that a reader's act causes is not sent until plan 6 has
-its limit for each person. Cost is a limit, with the reason `budget`, and no
-role. After that, the role follows from where the answer is written. The
-reader's own write is stored either way. The `PerUser` rows of somebody who may
-not write in the space get a limit of 1 MiB in each instance. It protects the
-store of a space from people whom nobody can remove as writers. Above it the
-write is refused with `limit`.
+reader's act. For a press or a call, a request needs both the role for the
+act and the role for the possible writes of the handler that receives the
+answer, including its declared role. A rule has its own allowance. The
+limits of plan 6 apply separately. A request over its limit is refused with
+`budget`. The reader's own write is stored either way.
+
+The `PerUser` rows of somebody who may not write in the space get a limit of
+1 MiB in each instance. It protects the store of a space from people whom
+nobody can remove as writers. Above it the write is refused with `limit`.
 
 Two faults of people who may only send are repaired here. An instance that a
 sender's event creates has a creator who may not write. Today none of its `once`
@@ -181,29 +181,7 @@ Remove `AdmitsSender` from the handlers of `m1-tracker`, and from `hide` and
 
 **2. Compare the implementations.** (+500) A test-only setting forces the
 directory. `event_paths.rs` sends one case for each row of the first table
-through both, and compares rows, receipt and frames. 3 to 5 repair what fails.
-
-**3. Events that depend on earlier events.** (+250/-60) `invoke_application`
-accepts `dependencies` and finds their rows in the receipts of the same session.
-`is_refresh` works for every mounted page. Otherwise "Add" and "Rename" pressed
-quickly would fail after 7.
-
-**4a. Calls, on the server.** (+650/-450) Replace the branch for a single
-`SendMember` in `prepare` by a loop over `Participant`s that share one amount of
-fuel, as `Transaction::deliver` does. It accepts several calls, calls with
-writes, calls from a called handler, branches, and receivers with effects or new
-instances. An argument keeps its label, which the branch cannot pass on: it
-refuses every argument that is not public. What a session states has the limit
-of what it may read, if it has one (IDENT-26), and so is refused too. The label
-of what chose the receiver goes with the call, whether that is the sender's own
-reference or the private input of an instance that passes the verb on. Each
-write of each receiver gets the check of 1, against the receiver's own readers.
-This replaces the two checks in `prepare` that refuse a call with such a
-receiver before it runs. *Tests,* `event_paths.rs`, `member_delivery.rs`: two
-calls and a write commit together, also for an agent; a number that an agent
-states arrives with its label; if the caller may not read one receiver, nothing
-is committed; a call through a private reference commits if only its readers may
-read what the receiver writes.
+through both, and compares rows, receipt and frames. 4 repairs what fails.
 
 **4b. Calls and values of the tab.** (+150/-50) A verb that a handler calls in
 the same space reads and writes the `PerSession` values of the calling tab, and
@@ -220,9 +198,32 @@ in no other. The branch `claude/child-session-state-66b773` keeps the `PerSessio
 state of a sub-pattern, and sends the values of the page along when a button of
 the sub-pattern calls a handler of the page around it, in one instance.
 
-**5. Collaborative text.** (+300/-100) `EDIT` becomes an `Input` of the
-directory and uses `collaborative::durable::stage`. `collaborative_text.rs`
-passes with the setting of 2.
+**4c. Calls on a branch.** (+250/-100) A merge sends the events of the branch
+again. `merge_branch_event` lends only the store to each of them, and a call needs
+the live space to find and to run its receiver. So the merge becomes a loop over
+steps, and `Live` runs each step as it runs an event of a page. Then `deliver`
+accepts a call on a branch, with the versions that the branch has. The queue never
+took an event of a branch, so 7 does not wait for this. *Tests:* an event on a
+branch calls two instances and writes a row, the space shows none of it before the
+merge and all of it after; if a receiver refuses in the merge, the merge names the
+event and keeps nothing of it.
+
+**4d. What a failed call shows.** (+250/-30) If a called verb fails, nothing of
+the event is stored. So everybody who may read a row that the caller writes in the
+same event learns that the call failed, even if it failed because of data that
+they may not read. Inside one handler this cannot happen: `Machine::commit` checks
+each write against everything that the handler read. Between the handlers of one
+event nothing checks it, on the queue and on the directory. Check each write,
+request and new instance of the event against what its other handlers read too.
+This decides something about labels, so a pull request in `commonfabric/specs`
+comes first. *Tests:* a page changes a public count and calls a verb that throws
+if a private number is large; the event is refused for each number, and it commits
+if only the readers of the number may read the count.
+
+**4e. Calls to a new instance.** (+200/-20) An event can create an instance but
+cannot call it, because the store has it only after the commit. Load such an
+instance from its staged creation, so that `const slip = Slip({}); slip.note({
+text })` works in one handler.
 
 **6. Cost.** (+350/-150) Open `LabelStore` once for each event. Record the
 figures under [Cost](#cost) in the pull request. If one is missed, the same
@@ -274,8 +275,9 @@ and deletes the descriptor, in one batch. No row is rewritten. Delete
 the change shows its author and a member the same rows of every scope; both add
 and change a row; another instance of the same pattern shows none of them.
 
-**11. Later: `cf test` uses the server's implementation.** (+700/-4,500) First a
-trial: can `Live` open the store of a test? Nobody has tried it. Until this
+**11. `cf test` uses the server's implementation.** (+700/-4,500) It moves as a
+whole, once there is one implementation on the server. First a trial: can `Live`
+open the store of a test? Nobody has tried it. Until this
 change lands, each change that alters what a write or a role decides (1 here, 5
 of plan 2) also changes `execution.rs`. `Runner` opens a `Live` on a temporary
 store and sends events and subscriptions to it. What remains in `pattern_test/`
@@ -305,7 +307,9 @@ another instance.
   (`CF_WORK_LOG`) and the processor time of a press, with 100 and 10,000 rows, 1
   and 20 open pages. The rows decoded must not grow with the list. 7 waits until
   both times are within 10% of the queue's.
-- 11 waits until `cf test patterns/` takes at most 20% longer.
+- 11 records the time of `cf test patterns/` before and after. If the tests get
+  slower, the pull request says which part of the server's path costs it, because
+  each press on a page pays the same.
 
 ## Risks
 

@@ -117,9 +117,14 @@ impl Core {
                     Refusal::Refused | Refusal::Missing => {
                         let mut output = Writer::success();
                         let mut batch = commonfabric_core_exec::render::RenderBatch::default();
-                        batch
-                            .changes
-                            .push(commonfabric_core_exec::render::Change::Refused { event: None });
+                        batch.changes.push(Change::Refused {
+                            event: None,
+                            reason: outcome::Reason::new(if error == Refusal::Missing {
+                                outcome::ReasonClass::NotFound
+                            } else {
+                                outcome::ReasonClass::Policy
+                            }),
+                        });
                         render::plain(&mut output, &batch)?;
                         output.byte(0)?;
                         Ok(output)
@@ -237,9 +242,16 @@ impl Core {
             return Ok(Writer::success());
         }
         if fragment == 0x47 {
+            // A number names one view, whose session goes on.
+            let ended = read.remaining().is_empty();
+            let resumed = if ended {
+                self.browser.resume_session()
+            } else {
+                Vec::from_iter(self.browser.resume_view(read.u32()?))
+            };
             read.finish()?;
             let mut edits = Vec::new();
-            for (sub, values) in self.browser.resume_session() {
+            for (sub, values) in resumed {
                 let values = resumed_values(values)?;
                 let fields = self.browser.stated_fields(&values);
                 let provenance = statement::Provenance {
@@ -249,7 +261,9 @@ impl Core {
                 let values = session_values(&values, &Default::default())?;
                 edits.push((sub, values, provenance.encode()?));
             }
-            self.browser.reconnect();
+            if ended {
+                self.browser.reconnect();
+            }
             let mut output = Writer::success();
             if !edits.is_empty() {
                 count(&mut output, edits.len())?;
@@ -262,7 +276,7 @@ impl Core {
             return Ok(output);
         }
         let tag = match fragment {
-            4..=7 | 0x14 | 0x25 | 0x36 | 0x44 | 0x55 => fragment & 15,
+            4..=7 | 0x14 | 0x25 | 0x36 | 0x44 | 0x55 | 0x65 | 0x75 => fragment & 15,
             0..=3 | 8..=12 => return Err(Error::Encoding),
             // An opaque kind consumes neither a delivery ordinal nor an acknowledgment.
             _ => return Ok(Writer::success()),
@@ -359,6 +373,11 @@ impl Core {
                 }
             }
             5 => {
+                let recovered = if matches!(fragment, 0x65 | 0x75) {
+                    Some(list(&mut read, boolean)?)
+                } else {
+                    None
+                };
                 let plans = plans(blob(&mut read)?)?;
                 let mut identifiers = Reader::payload(blob(&mut read)?);
                 let bindings = if identifiers.remaining().starts_with(&MIXED_FRAME) {
@@ -400,7 +419,11 @@ impl Core {
                                     continue;
                                 }
                                 tag @ (4 | 5) => {
-                                    session.push(views::read_session(read, tag == 5)?);
+                                    session.push(views::read_session(tag, read)?);
+                                    continue;
+                                }
+                                views::CALLED => {
+                                    session.push(views::read_called(read)?);
                                     continue;
                                 }
                                 0 => RowEdit::Put(Box::new(row(read)?)),
@@ -454,7 +477,9 @@ impl Core {
                         Response::decode(Some(id.clone()), blob(read)?).ok_or(Error::Encoding)?;
                     let outcome = match response {
                         Response::Busy { .. } => Outcome::Busy,
-                        Response::Rejected { .. } => Outcome::Refused,
+                        Response::Rejected { reason } => Outcome::Refused(reason),
+                        // The event may have taken effect, so it refuses no other.
+                        Response::Unknown => Outcome::Undisclosed,
                         Response::Settled(receipt) => match receipt.disposition {
                             Disposition::Committed { minted, .. } => {
                                 allocations = minted
@@ -467,7 +492,7 @@ impl Core {
                                     .collect();
                                 Outcome::Committed
                             }
-                            Disposition::Refused { .. } => Outcome::Refused,
+                            Disposition::Refused { reason } => Outcome::Refused(reason),
                             Disposition::Fault => Outcome::Fault,
                             Disposition::PlanChanged => Outcome::PlanChanged,
                             Disposition::Undisclosed => Outcome::Undisclosed,
@@ -481,7 +506,7 @@ impl Core {
                 })?;
                 read.finish_message()?;
                 self.browser
-                    .frame_with_views(
+                    .frame_from_host(
                         Frame {
                             sequence,
                             plans,
@@ -490,6 +515,7 @@ impl Core {
                         },
                         labels(label_bytes)?,
                         projected,
+                        recovered.as_deref(),
                     )
                     .map_err(refusal)?;
             }
@@ -498,10 +524,16 @@ impl Core {
                 let reason = read.byte()?;
                 // Not-found has distinct codes for directory and subscription requests.
                 let busy = reason == 1;
-                if busy {
-                    read.u32()?;
-                } else if reason != 0 && reason != 2 + u8::from(sub != 0) {
-                    return Err(Error::Encoding);
+                match reason {
+                    1 => {
+                        read.u32()?;
+                    }
+                    2 | 3 if reason != 2 + u8::from(sub != 0) => return Err(Error::Encoding),
+                    // A bound and its value.
+                    4 => {
+                        read.take(9)?;
+                    }
+                    _ => {}
                 }
                 read.finish_message()?;
                 self.browser
@@ -594,7 +626,7 @@ use evidence::decode as decode_binary;
 // Only the trusted host marks a negotiated live frame. Match both tables
 // before allowing a reference to allocate a copy of a confirmed window.
 fn reusable_subscription(fragment: u8, table: &[u8], deltas: &[u8]) -> Option<u32> {
-    if fragment != 0x55
+    if !matches!(fragment, 0x55 | 0x75)
         || !table.starts_with(&1u32.to_le_bytes())
         || deltas.get(..8)? != table.get(..8)?
         || deltas.get(8..12)? != [0; 4]
@@ -608,7 +640,8 @@ fn reusable_subscription(fragment: u8, table: &[u8], deltas: &[u8]) -> Option<u3
 fn compact_windows_require_one_matching_negotiated_live_delta() {
     let table = [1u32, 7, 0].map(u32::to_le_bytes).concat();
     assert_eq!(reusable_subscription(0x55, &table, &table), Some(7));
-    for tag in [5, 0x25] {
+    assert_eq!(reusable_subscription(0x75, &table, &table), Some(7));
+    for tag in [5, 0x25, 0x65] {
         assert_eq!(reusable_subscription(tag, &table, &table), None);
     }
     for header in [[2u32, 7, 0], [1, 8, 0], [1, 7, 2]] {
@@ -715,6 +748,7 @@ fn read_policy(
     } else {
         None
     };
+    use commonfabric_core_exec::runtime::MemberSubject;
     let space_members = if read.remaining().starts_with(&(u32::MAX - 2).to_le_bytes()) {
         read.u32()?;
         list(read, |r| {
@@ -722,8 +756,9 @@ fn read_policy(
                 id: id_from_bytes(&r.fixed()?),
                 role: read_role(r)?,
                 subject: match r.byte()? {
-                    0 => None,
-                    1 => Some(r.fixed()?),
+                    0 => MemberSubject::Everyone,
+                    1 => MemberSubject::Principal(r.fixed()?),
+                    2 => MemberSubject::Group(read_text(r)?),
                     _ => return Err(Error::Encoding),
                 },
             })
@@ -809,8 +844,10 @@ fn guest_write(bytes: &[u8]) -> Result<Writer> {
 
     fn label(read: &mut Reader) -> Result<Label> {
         let label: Label = decode_binary(read)?;
+        commonfabric_core_kernel::validate_clauses(&label.confidentiality)
+            .map_err(|_| Error::Encoding)?;
         for clause in &label.confidentiality {
-            if !matches!(clause.as_slice(), [Atom::Expires(_)])
+            if !matches!(clause.as_slice(), [Atom::Expires(_) | Atom::Caveat { .. }])
                 && (clause.is_empty()
                     || !clause
                         .iter()
@@ -830,6 +867,33 @@ fn guest_write(bytes: &[u8]) -> Result<Writer> {
     let mut out = Writer::success();
     out.byte(Guest::can_write(&observed, &destination, requires_integrity).into())?;
     Ok(out)
+}
+
+#[test]
+fn a_guest_write_checks_caveat_encoding_on_both_sides() {
+    use commonfabric_core_kernel::{Atom, Label, PROMPT_RISK};
+    let request = |source: &str, target: &str| {
+        let mut bytes = Writer::payload();
+        bytes.bytes(wire::HEADER).unwrap();
+        for kind in [source, target] {
+            let label = Label {
+                confidentiality: vec![vec![Atom::Caveat {
+                    kind: kind.into(),
+                    source: [42; 32],
+                }]],
+                ..Default::default()
+            };
+            evidence::encode(&mut bytes, &label).unwrap();
+        }
+        bytes.byte(0).unwrap();
+        guest_write(&bytes.finish())
+    };
+    assert!(request(PROMPT_RISK, PROMPT_RISK).is_ok());
+    assert!(matches!(request("", PROMPT_RISK), Err(Error::Encoding)));
+    assert!(matches!(
+        request(PROMPT_RISK, "short"),
+        Err(Error::Encoding)
+    ));
 }
 
 fn labels(bytes: &[u8]) -> Result<Vec<(u32, commonfabric_core_kernel::Label)>> {
@@ -1008,16 +1072,21 @@ fn row_target(
     }
 }
 
-/// Encodes the tab's values for an event. It names all of those in
+/// Encodes the tab's values for an event. It names all the fields and lists in
 /// `spare_values`, and has as many of their values as fit. The handler's own
 /// values come first.
 fn event_values(event: &Event, fields: &mut [commonfabric_core_kernel::Stated]) -> Result<Vec<u8>> {
     let mut kept = event.session_values.clone();
+    let spare = &event.spare_values;
+    for (instance, lists) in &spare.called {
+        let named = lists.keys().map(|&id| (id, None)).collect();
+        kept.called.insert(*instance, named);
+    }
     let mut used = tab_values(&kept, &event.causes)?
         .len()
         .max(size_of::<u32>());
     for named in [true, false] {
-        for (slot, value) in &event.spare_values {
+        for (slot, value) in &spare.fields {
             if event.session_values.fields.contains_key(slot) {
                 continue;
             }
@@ -1033,6 +1102,16 @@ fn event_values(event: &Event, fields: &mut [commonfabric_core_kernel::Stated]) 
                 &event.causes,
                 named,
             )?;
+        }
+    }
+    for (instance, lists) in &spare.called {
+        for (id, rows) in lists.iter().filter(|(_, rows)| rows.is_some()) {
+            let lists = kept.called.get_mut(instance).expect("a named instance");
+            let added = list_rows(rows, &event.causes)?.len() - 1;
+            if used + added <= MAX_SESSION_VALUES {
+                used += added;
+                lists.insert(*id, rows.clone());
+            }
         }
     }
     // A refusal still carries the limits of the field, but nobody typed
@@ -1179,7 +1258,7 @@ fn fit(
     Ok(())
 }
 
-/// Selects the values that a new session gets. One that the message cannot hold
+/// Selects the values that a subscription gets. One that the message cannot hold
 /// stays in this tab alone.
 fn resumed_values(values: SessionFields) -> Result<SessionFields> {
     let causes = Causes::new();
@@ -1193,10 +1272,10 @@ fn resumed_values(values: SessionFields) -> Result<SessionFields> {
 }
 
 /// Encodes the values of a tab that an event carries. The lists follow the
-/// fields.
+/// fields, and those of other instances follow the lists.
 fn tab_values(values: &TabValues, causes: &Causes) -> Result<Vec<u8>> {
     let fields = session_values(&values.fields, causes)?;
-    if values.lists.is_empty() {
+    if values.lists.is_empty() && values.called.is_empty() {
         return Ok(fields);
     }
     let mut output = Writer::payload();
@@ -1207,15 +1286,42 @@ fn tab_values(values: &TabValues, causes: &Causes) -> Result<Vec<u8>> {
     count(&mut output, values.lists.len())?;
     for (relation, rows) in &values.lists {
         output.u32(relation.0)?;
-        count(&mut output, rows.len())?;
-        for row in rows {
-            output.bytes(row.id.as_bytes())?;
-            count(&mut output, row.fields.len())?;
-            for (field, value) in &row.fields {
-                output.u32(field.0)?;
-                encode_value(&mut output, &value.value, 0, causes, true)?;
+        tab_rows(&mut output, rows, causes)?;
+    }
+    if !values.called.is_empty() {
+        count(&mut output, values.called.len())?;
+        for (instance, lists) in &values.called {
+            output.bytes(instance)?;
+            count(&mut output, lists.len())?;
+            for (relation, rows) in lists {
+                output.u32(relation.0)?;
+                output.bytes(&list_rows(rows, causes)?)?;
             }
         }
+    }
+    Ok(output.finish())
+}
+
+fn tab_rows(output: &mut Writer, rows: &[TabRow], causes: &Causes) -> Result<()> {
+    count(output, rows.len())?;
+    for row in rows {
+        output.bytes(row.id.as_bytes())?;
+        count(output, row.fields.len())?;
+        for (field, value) in &row.fields {
+            output.u32(field.0)?;
+            encode_value(output, &value.value, 0, causes, true)?;
+        }
+    }
+    Ok(())
+}
+
+/// Encodes the rows of a list of another instance, or a zero byte if the event
+/// only names the list.
+fn list_rows(rows: &Option<Vec<TabRow>>, causes: &Causes) -> Result<Vec<u8>> {
+    let mut output = Writer::payload();
+    output.byte(u8::from(rows.is_some()))?;
+    if let Some(rows) = rows {
+        tab_rows(&mut output, rows, causes)?;
     }
     Ok(output.finish())
 }
@@ -1612,20 +1718,35 @@ impl Inputs<'_> {
                 return Err(Error::Encoding);
             }
         }
+        let rows = |read: &mut Reader| {
+            entries(read, 36, |read| {
+                Ok(TabRow {
+                    id: id_from_bytes(&read.fixed()?),
+                    fields: table(read, 5, |read| datum(read, false))?,
+                })
+            })
+        };
         let mut lists = TabLists::new();
         if !read.remaining().is_empty() {
-            lists = table(read, 8, |read| {
-                let relation = RelationId(read.u32()?);
-                let rows = entries(read, 36, |read| {
-                    Ok(TabRow {
-                        id: id_from_bytes(&read.fixed()?),
-                        fields: table(read, 5, |read| datum(read, false))?,
-                    })
+            lists = table(read, 8, |read| Ok((RelationId(read.u32()?), rows(read)?)))?;
+        }
+        let mut called = PlanTable::new();
+        if !read.remaining().is_empty() {
+            called = table(read, 36, |read| {
+                let instance = read.fixed()?;
+                let lists = table(read, 5, |read| {
+                    let relation = RelationId(read.u32()?);
+                    let known = boolean(read)?;
+                    Ok((relation, known.then(|| rows(read)).transpose()?))
                 })?;
-                Ok((relation, rows))
+                Ok((instance, lists))
             })?;
         }
-        Ok(TabValues { fields, lists })
+        Ok(TabValues {
+            fields,
+            lists,
+            called,
+        })
     }
 }
 
@@ -1702,6 +1823,25 @@ impl Core {
         Some(write.finish())
     }
 
+    /// Replaces predicted row names with stored IDs before the host checks
+    /// references and logs the arguments and tab values for replay.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn resolve_rows(
+        arguments: &[u8],
+        session: &[u8],
+        created: &NewRows,
+    ) -> Option<(Vec<u8>, Vec<u8>)> {
+        let label = commonfabric_core_kernel::LabelDictionary::new().public();
+        let argument = Self::decode_arguments(arguments, &label, created, true)?;
+        let Value::Record(fields) = &*argument.value else {
+            return None;
+        };
+        let values = Self::tab_values(session, &label, created)?;
+        let mut writer = Writer::payload();
+        output_record(&mut writer, fields, &Causes::new()).ok()?;
+        Some((writer.finish(), tab_values(&values, &Causes::new()).ok()?))
+    }
+
     /// Decodes the tab's fields and lists that an event carries, with the
     /// host-supplied label. Each field and each list occurs once.
     pub fn tab_values(
@@ -1727,7 +1867,7 @@ impl Core {
         created: &NewRows,
     ) -> Option<SessionFields> {
         let values = Self::tab_values(bytes, label, created)?;
-        values.lists.is_empty().then_some(values.fields)
+        (values.lists.is_empty() && values.called.is_empty()).then_some(values.fields)
     }
 }
 
@@ -1851,11 +1991,11 @@ mod tests {
 
     /// Returns a page that has just refused more plans than it can hold.
     fn overfull() -> Core {
-        let plan = |i: u8| PlanBytes {
-            hash: PlanHash([i; 32]),
+        let plan = |i: u16| PlanBytes {
+            hash: PlanHash(i.to_le_bytes().repeat(16).try_into().unwrap()),
             bytes: vec![],
         };
-        let (core, refused) = opened(PlanHash([0; 32]), (0..33).map(plan).collect());
+        let (core, refused) = opened(PlanHash([0; 32]), (0..257).map(plan).collect());
         assert_eq!(refused, Some(Refusal::Limit));
         core
     }
@@ -1891,7 +2031,7 @@ mod tests {
         let mut core = overfull();
         assert_eq!(
             core.page_reply(Err(Error::Limit)),
-            Writer::error("limit_exceeded", "plans 32")
+            Writer::error("limit_exceeded", "plans 256")
         );
         assert_eq!(core.page_reply(Err(Error::Limit)), Error::Limit.reply());
     }
@@ -1964,7 +2104,10 @@ mod tests {
                 ..Default::default()
             },
             provenance: Default::default(),
-            spare_values: spare_values.collect(),
+            spare_values: TabValues {
+                fields: spare_values.collect(),
+                ..Default::default()
+            },
             created_at: 0.0,
             owning_row: None,
             arguments: PlanTable::new(),
@@ -1974,7 +2117,7 @@ mod tests {
             typed: true,
             ..Default::default()
         };
-        let mut origins = vec![typed; event.spare_values.len()];
+        let mut origins = vec![typed; event.spare_values.fields.len()];
         let bytes = event_values(&event, &mut origins).unwrap();
         assert!(bytes.len() <= MAX_SESSION_VALUES);
         let sent = Core::session_inputs(&bytes, &label, &Default::default()).unwrap();
@@ -1982,7 +2125,7 @@ mod tests {
         assert!((25..50).contains(&whole), "{whole}");
         let refused = Value::Reason(UnavailableReason::Refused);
         assert_eq!(*sent[&own.0].value, Value::Bool(true));
-        for (n, slot) in event.spare_values.keys().enumerate().take(99) {
+        for (n, slot) in event.spare_values.fields.keys().enumerate().take(99) {
             let expected = if n < whole { &text } else { &refused };
             assert_eq!(*sent[slot].value, *expected, "{n}");
             assert_eq!(origins[n].typed, n < whole);
@@ -1993,7 +2136,7 @@ mod tests {
         let second = (own.0.0.clone(), FieldId(3));
         for extra in [0, 1] {
             let value = Value::Bytes(Bytes(vec![0; MAX_SESSION_VALUES - 93 + extra]));
-            event.spare_values =
+            event.spare_values.fields =
                 SessionFields::from([(second.clone(), Datum::new(value.clone(), label.clone()))]);
             let bytes = event_values(&event, &mut []).unwrap();
             let sent = Core::session_inputs(&bytes, &label, &Default::default()).unwrap();
@@ -2008,6 +2151,26 @@ mod tests {
                 assert_eq!(*sent[&second].value, refused);
             }
         }
+
+        // The event names a list whose rows do not fit.
+        let list = |bytes| {
+            let value = Datum::new(Value::Bytes(Bytes(vec![0; bytes])), label.clone());
+            Some(vec![TabRow {
+                id: id_from_bytes(&[5; 32]),
+                fields: [(FieldId(1), value)].into(),
+            }])
+        };
+        let (fits, long) = (
+            (RelationId(6), list(9)),
+            (RelationId(7), list(MAX_SESSION_VALUES)),
+        );
+        event.spare_values = TabValues {
+            called: [([4; 32], [fits.clone(), long].into())].into(),
+            ..Default::default()
+        };
+        let bytes = event_values(&event, &mut []).unwrap();
+        let sent = Core::tab_values(&bytes, &label, &Default::default()).unwrap();
+        assert_eq!(sent.called[&[4; 32]], [fits, (RelationId(7), None)].into());
     }
 
     #[test]
@@ -2164,6 +2327,76 @@ mod tests {
         assert!(resolved.is_none());
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_predicted_row_resolves_in_arguments_and_tab_values_together() {
+        use commonfabric_core_exec::{Reference, RowKey, client::Creation};
+        let label = commonfabric_core_kernel::LabelDictionary::new().public();
+        let row = |id| RowKey {
+            relation: RelationId(3),
+            id: id_from_bytes(&[id; 32]),
+        };
+        let place = Some(Place::new([4; 32]));
+        let cause = AllocationCause {
+            event: vec![1],
+            creation: Creation {
+                site: SiteId([5; 32]),
+                ordinal: 0,
+                place,
+            },
+        };
+        let causes = Causes::from([(row(6).id, cause)]);
+        let encode = |owner: RowKey| {
+            let field = Datum::new(
+                Value::Reference(Reference::Field {
+                    row: owner.clone(),
+                    field: FieldId(2),
+                    writable: true,
+                }),
+                label.clone(),
+            );
+            let mut arguments = Writer::payload();
+            output_record(&mut arguments, &[(0, field.clone())].into(), &causes).unwrap();
+            let rows = vec![TabRow {
+                id: row(9).id,
+                fields: [(FieldId(1), field.clone())].into(),
+            }];
+            let values = TabValues {
+                fields: [((owner, FieldId(7)), field)].into(),
+                lists: [(RelationId(8), rows.clone())].into(),
+                called: [([7; 32], [(RelationId(8), Some(rows))].into())].into(),
+            };
+            (arguments.finish(), values)
+        };
+        let (arguments, mut values) = encode(row(6));
+        let tab = tab_values(&values, &causes).unwrap();
+        let mut rows = NewRows::default();
+        assert_eq!(Core::resolve_rows(&arguments, &tab, &rows), None);
+        rows.insert(
+            &[1],
+            vec![outcome::Minted {
+                site: [5; 32],
+                ordinal: 1,
+                place,
+                id: [10; 32],
+            }],
+        );
+        let (stored, expected) = encode(row(10));
+        let resolved = Core::resolve_rows(&arguments, &tab, &rows).unwrap();
+        assert_eq!(resolved.0, stored);
+        assert_eq!(
+            Core::tab_values(&resolved.1, &label, &NewRows::default()),
+            Some(expected)
+        );
+
+        // The two names now denote the same field. Neither value may win.
+        values
+            .fields
+            .insert((row(10), FieldId(7)), Datum::new(Value::Null, label));
+        let duplicate = tab_values(&values, &causes).unwrap();
+        assert_eq!(Core::resolve_rows(&arguments, &duplicate, &rows), None);
+    }
+
     #[test]
     fn outbound_provisional_owner_and_nested_reference_use_the_same_cause() {
         use commonfabric_core_exec::{Reference, RowKey, client::Creation};
@@ -2250,22 +2483,33 @@ mod tests {
         for fields in [SessionFields::new(), fields] {
             let without = TabValues {
                 fields: fields.clone(),
-                lists: TabLists::new(),
+                ..Default::default()
             };
             let bytes = tab_values(&without, &Causes::new()).unwrap();
             assert_eq!(bytes, session_values(&fields, &Causes::new()).unwrap());
             assert_eq!(decode(&bytes), Some(without));
 
-            let values = TabValues {
-                fields,
-                lists: lists.clone(),
-            };
-            let bytes = tab_values(&values, &Causes::new()).unwrap();
-            assert_eq!(decode(&bytes), Some(values));
-            assert_eq!(decode(&bytes[..bytes.len() - 1]), None);
-            // A message that can have no list refuses one.
-            let session = Core::session_inputs(&bytes, &label, &NewRows::default());
-            assert_eq!(session, None);
+            // The last list has a name and no rows.
+            let named = lists.iter().map(|(&id, rows)| (id, Some(rows.clone())));
+            let named = named.chain([(RelationId(6), None)]).collect();
+            let of_others = PlanTable::from([([7; 32], named)]);
+            for (lists, called) in [
+                (lists.clone(), PlanTable::new()),
+                (TabLists::new(), of_others.clone()),
+                (lists.clone(), of_others),
+            ] {
+                let values = TabValues {
+                    fields: fields.clone(),
+                    lists,
+                    called,
+                };
+                let bytes = tab_values(&values, &Causes::new()).unwrap();
+                assert_eq!(decode(&bytes), Some(values));
+                assert_eq!(decode(&bytes[..bytes.len() - 1]), None);
+                // A message that can have no list refuses one.
+                let session = Core::session_inputs(&bytes, &label, &NewRows::default());
+                assert_eq!(session, None);
+            }
         }
     }
 
@@ -2297,8 +2541,63 @@ mod tests {
         );
     }
 
+    fn refused_request(sub: u32, reason: u8, detail: &[u8]) -> Vec<u8> {
+        let mut request = b"CRAB\x01\x06".to_vec();
+        request.extend((21 + detail.len() as u32).to_le_bytes());
+        request.extend(1u64.to_le_bytes());
+        request.extend(sub.to_le_bytes());
+        request.extend(1u32.to_le_bytes());
+        request.push(reason);
+        request.extend(detail);
+        request.extend([0; 4]);
+        request
+    }
+
+    /// A mounted view can be refused at a limit, or for a plan that the server
+    /// cannot run. The host says which.
     #[test]
-    fn accepts_a_row_client_refusal_and_releases_once() {
+    fn accepts_each_refusal_reason() {
+        let limit = [1, 0, 0, 0, 1, 0, 0, 0, 0];
+        let retry = 250u32.to_le_bytes();
+        for (sub, reason, detail) in [
+            (7, 0, &[][..]),
+            (7, 1, &retry),
+            (0, 2, &[]),
+            (7, 3, &[]),
+            (7, 4, &limit),
+            (7, 5, &[]),
+            (7, 6, &[]),
+            (7, 7, &[]),
+        ] {
+            let reply = Core::default().deliver(&refused_request(sub, reason, detail));
+            assert_eq!(reply, b"CRAB\x01\0\x01\0\0\0\0\0\0\0\0\0\0\0");
+        }
+    }
+
+    #[test]
+    fn a_malformed_refusal_leaves_the_delivery_number_free() {
+        let mut core = Core::default();
+        // A busy reply carries its delay. A limit carries its kind and value.
+        // The two missing-target codes belong to different requests.
+        for (sub, code, detail) in [
+            (7, 1, &[0; 3][..]),
+            (7, 2, &[]),
+            (0, 3, &[]),
+            (7, 4, &[0; 8]),
+        ] {
+            let reply = core.deliver(&refused_request(sub, code, detail));
+            assert_eq!(reply[5], 1, "subscription {sub}, reason {code}");
+        }
+        let mut missing = refused_request(7, 5, &[]);
+        missing[22..26].fill(0);
+        assert_eq!(core.deliver(&missing)[5], 1);
+        assert_eq!(core.deliver(&refused_request(7, 5, &[]))[5], 0);
+        // A reason that this build does not know is whole without a detail.
+        assert_eq!(Core::default().deliver(&refused_request(7, 8, &[]))[5], 0);
+    }
+
+    #[test]
+    fn a_refused_subscription_ends_once_with_its_id() {
         let mut core = Core::default();
         let request = [
             0x43, 0x52, 0x41, 0x42, 1, 6, 21, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 7, 0, 0, 0, 1, 0, 0,
@@ -2311,12 +2610,31 @@ mod tests {
         let tick = b"CRAB\x01\0\0\0\0\0\0\0\0";
         assert_eq!(
             core.tick(tick),
-            b"CRAB\x01\0\0\0\0\0\x01\0\0\0\x08\0\xff\xff\xff\xff\xff\xff\xff\xff\0\0\0\0"
+            b"CRAB\x01\0\0\0\0\0\x01\0\0\0\x11\x07\0\0\0\xff\xff\xff\xff\xff\xff\xff\xff\0\0\0\0"
         );
         assert_eq!(core.deliver(&request)[5], 1);
         assert_eq!(
             core.tick(tick),
             b"CRAB\x01\0\0\0\0\0\0\0\0\0\xff\xff\xff\xff\xff\xff\xff\xff\0\0\0\0"
         );
+    }
+
+    #[test]
+    fn t_conn_19_an_unknown_reason_refuses_only_its_subscription() {
+        let refuse = |reason| {
+            let mut core = Core::default();
+            let mut request =
+                *b"CRAB\x01\x06\x15\0\0\0\x01\0\0\0\0\0\0\0\x07\0\0\0\x01\0\0\0\0\0\0\0\0";
+            request[26] = reason;
+            let delivered = core.deliver(&request);
+            (delivered, core.tick(b"CRAB\x01\0\0\0\0\0\0\0\0"))
+        };
+        let refused = refuse(0);
+        assert_eq!(refused.0[5], 0);
+        for unknown in [8, 200, 255] {
+            assert_eq!(refuse(unknown), refused);
+        }
+        // This reason is for a request that names no subscription.
+        assert_eq!(refuse(2).0[5], 1);
     }
 }

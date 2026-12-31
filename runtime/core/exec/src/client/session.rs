@@ -6,74 +6,250 @@
 
 use super::*;
 use crate::{
-    Reference, RowKey,
+    Reference, Row, RowKey,
     runtime::{Destination, Run},
 };
+use commonfabric_core_ir::identity::Id;
+use commonfabric_core_kernel::Label;
 
 /// Every session value that the committed run of one event wrote.
 #[derive(Clone, Debug, PartialEq)]
 pub struct SessionResult {
     pub event: Vec<u8>,
-    /// The instance that holds the fields, if the handler called its verb.
-    /// Otherwise the fields are those of the instance that got the event.
+    /// The instance that the changes belong to, if a handler called its verb.
+    /// Otherwise they are those of the instance that got the event.
     pub called: Option<[u8; 32]>,
     /// The plan that declares the fields.
     pub plan: PlanHash,
-    pub values: Vec<(FieldUse, views::Field)>,
+    pub changes: TabChanges,
 }
 
-/// Collects what `run` wrote to the session fields of `instance`. Returns
-/// nothing if the handler cannot write a session field, or if a value cannot
-/// leave the server and come back. The browser may have predicted the handler,
-/// but the server does not know with which rows.
-pub fn session_values(
+/// What a run changed in the tab of its event. A part is absent if the tab does
+/// not learn it. The browser then keeps what its own run did.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct TabChanges {
+    /// The fields that the tab has once.
+    pub fields: Option<Vec<(FieldUse, views::Field)>>,
+    /// Fields that the run wrote too, and whose values cannot go to the tab. The
+    /// browser keeps its own ones. As for a list, only a session that may know
+    /// the label learns of them, and the label is not sent.
+    pub kept: Vec<(FieldUse, Label)>,
+    pub lists: Option<ListChanges>,
+}
+
+/// The changes of each list that the handler can write, also of one that this
+/// run left as it was.
+pub type ListChanges = Vec<(RelationId, ListChange)>;
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ListChange {
+    /// Who may know which rows the list has.
+    pub label: Label,
+    /// The changes in their order.
+    pub steps: Vec<ListStep>,
+    /// The tab may not learn what changed. There are no steps then, and the
+    /// browser keeps what its own run did. The label is that of what decided the
+    /// change. Only a session that may know it learns of the change at all, and
+    /// the label itself stays on the server.
+    pub withheld: Option<Label>,
+}
+
+/// One change of a list.
+#[derive(Clone, Debug, PartialEq)]
+pub enum ListStep {
+    Put {
+        id: [u8; 32],
+        place: ListPlace,
+        /// The values that change. A new row has all of its values here.
+        fields: Vec<(FieldId, ListValue)>,
+    },
+    Remove {
+        id: [u8; 32],
+    },
+}
+
+/// What a step says of a value.
+#[derive(Clone, Debug, PartialEq)]
+pub enum ListValue {
+    Stated(views::Field),
+    /// The row has a value here that a later event could not restore the label
+    /// of. The browser keeps its own one. As for a list, only a session that may
+    /// know the label learns that there is a value, and the label is not sent.
+    Withheld(Label),
+}
+
+/// Where a step puts its row.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum ListPlace {
+    /// The row stays where it is.
+    Kept,
+    /// The row is new and becomes the last one. A browser that ran the same
+    /// handler finds its own row by the way in which the run created it.
+    New(Creation),
+    /// The row goes behind this one.
+    After([u8; 32]),
+}
+
+/// What a session learns of the lists of its tab.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Told {
+    /// The page does not understand changes of its lists.
+    Nothing,
+    Rows,
+    /// Also the place in which the run created each row. It tells on what the
+    /// handler branched, so a session with limits does not get it.
+    Places,
+}
+
+/// What the handlers of one event did in one instance.
+pub struct Ran<'a> {
+    pub handlers: &'a [HandlerId],
+    /// Their changes in the order of the runs.
+    pub changes: &'a [Staged],
+    /// The rows that the runs created.
+    pub allocations: &'a PlanTable<Id, Creation>,
+}
+
+impl<'a> Ran<'a> {
+    pub fn once(handler: &'a HandlerId, run: &'a Run) -> Self {
+        Self {
+            handlers: std::slice::from_ref(handler),
+            changes: &run.changes,
+            allocations: &run.observations.allocations,
+        }
+    }
+
+    fn declared(&self, plan: &'a ExecutablePlan) -> Vec<&'a HandlerDef> {
+        let handlers = self.handlers.iter();
+        handlers.filter_map(|id| plan.handlers.get(id)).collect()
+    }
+}
+
+/// How a page receives changes of its lists.
+pub struct ListDelivery {
+    pub told: Told,
+    /// Counts the packed changes and the evidence that stays on the server.
+    pub bytes: fn(&ListChanges) -> Option<usize>,
+}
+
+/// Bound the work of collecting steps and the size of the packed result
+/// separately. The browser keeps what its own run did above either limit.
+const MAX_LIST_BYTES: usize = 262_144;
+
+/// Collects what `ran` changed in the tab of its event. `owner` names the
+/// instance and the partition of the tab. Returns nothing if no
+/// handler can write there. A value that cannot leave the server and come
+/// back stays out. The browser may have predicted the handler, but the server
+/// does not know with which rows.
+pub fn tab_changes(
     plan: &ExecutablePlan,
-    handler: HandlerId,
+    ran: &Ran,
     world: &World,
-    run: &Run,
-    instance: [u8; 32],
-    partition: u32,
+    owner: ([u8; 32], u32),
+    labels: &mut LabelDictionary,
+    delivery: ListDelivery,
+) -> Option<TabChanges> {
+    let told = delivery.told;
+    let mut lists = (told != Told::Nothing)
+        .then(|| list_changes(plan, world, ran, labels, told))
+        .flatten();
+    let mut rows: PlanSet<_> = lists
+        .iter()
+        .flatten()
+        .filter_map(|(id, list)| list.withheld.is_none().then_some(*id))
+        .collect();
+    // A later step can withhold a whole list. Only now do we know which
+    // row identifiers the browser can restore in other lists and fields.
+    for (_, list) in lists.iter_mut().flatten() {
+        for step in &mut list.steps {
+            if let ListStep::Put { fields, .. } = step {
+                for (_, field) in fields {
+                    if let ListValue::Stated(value) = field
+                        && !references_fit(plan, value, &rows)
+                    {
+                        let label = value.labels.iter().fold(Label::default(), |all, part| {
+                            commonfabric_core_kernel::join_labels(&all, part)
+                        });
+                        *field = ListValue::Withheld(label);
+                    }
+                }
+            }
+        }
+    }
+    // Measure the values that remain after withholding references. Fields
+    // cannot name rows of a list that the answer leaves out.
+    if let Some(changes) = &lists
+        && (delivery.bytes)(changes).is_none_or(|n| n > MAX_LIST_BYTES)
+    {
+        lists = None;
+        rows.clear();
+    }
+    let values = session_values(plan, world, ran, owner, labels, &rows)
+        // An older page would take back what its own run did to the other fields.
+        .filter(|(_, kept)| kept.is_empty() || told != Told::Nothing);
+    let (fields, kept) = values.unzip();
+    (fields.is_some() || lists.is_some()).then_some(TabChanges {
+        fields,
+        kept: kept.unwrap_or_default(),
+        lists,
+    })
+}
+
+/// The values of fields, and the fields whose values stay on the server.
+type Fields = (Vec<(FieldUse, views::Field)>, Vec<(FieldUse, Label)>);
+
+/// Whether the browser gets the identities of all the tab rows in a value.
+fn references_fit(plan: &ExecutablePlan, value: &views::Field, rows: &PlanSet<RelationId>) -> bool {
+    value
+        .references
+        .values()
+        .all(|id| plan.relations[id].scope != Scope::PerSession || rows.contains(id))
+}
+
+/// Collects what `ran` wrote to the session fields of `instance`. `rows` names
+/// the lists that the browser can restore.
+fn session_values(
+    plan: &ExecutablePlan,
+    world: &World,
+    ran: &Ran,
+    (instance, partition): ([u8; 32], u32),
     labels: &LabelDictionary,
-) -> Option<Vec<(FieldUse, views::Field)>> {
-    let def = plan.handlers.get(&handler)?;
-    if !writes_session(plan, def, world) {
+    rows: &PlanSet<RelationId>,
+) -> Option<Fields> {
+    let declared = ran.declared(plan);
+    if !declared.iter().any(|def| writes_session(plan, def, world)) {
         return None;
     }
     let mut values = PlanTable::new();
-    for (slot, value) in written(plan, run, instance, partition) {
-        values.insert(slot.clone(), pack(plan, &slot, value, labels).ok()??);
-    }
-    returned_fields(world, values, labels)
-}
-
-/// Adds the session fields of `instance` that `run` wrote to those that earlier
-/// runs of the same event left in `fields`, for a server that keeps them for the
-/// session. It leaves out a value that cannot be kept.
-pub fn called_writes(
-    plan: &ExecutablePlan,
-    run: &Run,
-    instance: [u8; 32],
-    partition: u32,
-    labels: &LabelDictionary,
-    mut fields: PlanTable<FieldUse, views::Field>,
-) -> Result<PlanTable<FieldUse, views::Field>, Refusal> {
-    for (slot, value) in written(plan, run, instance, partition) {
-        match pack(plan, &slot, value, labels)? {
-            Some(value) => fields.insert(slot, value),
-            None => fields.remove(&slot),
+    for (slot, value) in written(plan, ran.changes, instance, partition) {
+        // Without the lists, the browser's own run creates the rows of a tab
+        // list, with other identities than this run.
+        let packed = returnable(plan, world, (slot.relation, slot.field), value, labels)
+            .filter(|packed| references_fit(plan, packed, rows));
+        let left = match packed {
+            Some(packed) => Ok(packed),
+            None => Err(whole(value, labels)?),
         };
+        values.insert(slot, left);
     }
-    Ok(fields)
+    let mut fields = Fields::default();
+    for (slot, left) in values {
+        match left {
+            Ok(value) => fields.0.push((slot, value)),
+            Err(label) => fields.1.push((slot, label)),
+        }
+    }
+    Some(fields)
 }
 
-/// The writes of `run` to the session fields of `instance`, in their order.
+/// The writes of `changes` to the session fields of `instance`, in their order.
 fn written<'a>(
     plan: &'a ExecutablePlan,
-    run: &'a Run,
+    changes: &'a [Staged],
     instance: [u8; 32],
     partition: u32,
 ) -> impl Iterator<Item = (FieldUse, &'a Datum)> {
-    run.changes.iter().filter_map(move |entry| {
+    changes.iter().filter_map(move |entry| {
         let RowChange::Set(key, field, value) = &entry.change else {
             return None;
         };
@@ -91,54 +267,270 @@ fn written<'a>(
     })
 }
 
-/// Returns nothing for a value whose packed form is not the whole value.
-fn pack(
+/// The session fields of `instance` that `changes` set, for a server that keeps
+/// them for the session. It leaves out a value that cannot be kept.
+pub fn called_writes(
     plan: &ExecutablePlan,
-    slot: &FieldUse,
-    value: &Datum,
+    changes: &[Staged],
+    instance: [u8; 32],
+    partition: u32,
     labels: &LabelDictionary,
-) -> Result<Option<views::Field>, Refusal> {
+) -> Result<PlanTable<FieldUse, views::Field>, Refusal> {
+    let mut fields = PlanTable::new();
+    for (slot, value) in written(plan, changes, instance, partition) {
+        if whole_form(value) {
+            let ty = &plan.relations[&slot.relation].fields[&slot.field].ty;
+            let value = views::Field::pack(plan, ty, value, labels)?;
+            fields.insert(slot, value);
+        } else {
+            fields.remove(&slot);
+        }
+    }
+    Ok(fields)
+}
+
+/// Whether a packed value keeps all of `value`. The packed form of a pattern
+/// reference has no bound inputs.
+fn whole_form(value: &Datum) -> bool {
     let inner = match &*value.value {
         Value::Some(inner) => inner,
         _ => value,
     };
-    // The packed form of a pattern reference has no bound inputs.
-    if matches!(*inner.value, Value::Reference(Reference::Pattern { .. })) {
-        return Ok(None);
-    }
-    let ty = &plan.relations[&slot.relation].fields[&slot.field].ty;
-    let packed = views::Field::pack(plan, ty, value, labels)?;
-    // A browser's own run creates the rows of a tab list, with other
-    // identities than this run. The server keeps no such row.
-    let of_tab = |id| plan.relations[id].scope == Scope::PerSession;
-    let local = packed.references.values().any(of_tab);
-    Ok((!local).then_some(packed))
+    !matches!(*inner.value, Value::Reference(Reference::Pattern { .. }))
 }
 
-/// The form of `fields` that a browser may hold. Returns nothing if the browser
-/// could not restore the confidentiality of one of them.
-pub fn returned_fields(
-    world: &World,
-    fields: PlanTable<FieldUse, views::Field>,
-    labels: &LabelDictionary,
-) -> Option<Vec<(FieldUse, views::Field)>> {
-    let mut returned = Vec::with_capacity(fields.len());
-    for (slot, mut packed) in fields {
-        // The browser holds the value from now on, and cannot vouch for it. A
-        // later event carries it without its label, so a value is returned only
-        // if every read of the field adds the same confidentiality again.
-        let declared = world.field_labels.get(&(slot.relation, slot.field))?;
-        let declared = labels.resolve(declared).ok()?;
-        for label in &mut packed.labels {
-            label.integrity.clear();
-            let mut clauses = label.confidentiality.iter();
-            if !clauses.all(|clause| declared.confidentiality().contains(clause)) {
-                return None;
-            }
+/// Whether the browser would not learn what `changes` did to a list, given what
+/// it gets in `left`. This is for a handler that the browser does not run itself.
+pub fn hides_list(
+    plan: &ExecutablePlan,
+    changes: &[Staged],
+    (instance, partition): ([u8; 32], u32),
+    left: Option<&TabChanges>,
+) -> bool {
+    let lists = || left.iter().flat_map(|left| left.lists.iter().flatten());
+    let states = |step: &ListStep| match step {
+        ListStep::Put { fields, .. } => {
+            let mut values = fields.iter();
+            values.all(|(_, value)| matches!(value, ListValue::Stated(_)))
         }
-        returned.push((slot, packed));
+        ListStep::Remove { .. } => true,
+    };
+    changes.iter().any(|entry| {
+        let key = match &entry.change {
+            RowChange::Create(key, _)
+            | RowChange::Set(key, ..)
+            | RowChange::MoveAfter(key, _)
+            | RowChange::Remove(key) => key,
+            _ => return false,
+        };
+        let relation = &plan.relations[&key.relation];
+        let list = lists().find(|(id, _)| *id == key.relation);
+        relation.scope == Scope::PerSession
+            && !relation.presence()
+            && list
+                .is_none_or(|(_, list)| list.withheld.is_some() || !list.steps.iter().all(states))
+            && *key != session_key(instance, key.relation, partition)
+    })
+}
+
+/// Whether `left` lacks the value of a field that `changes` set. The browser then
+/// keeps the value of its own run.
+pub fn hides_field(
+    plan: &ExecutablePlan,
+    changes: &[Staged],
+    (instance, partition): ([u8; 32], u32),
+    left: Option<&TabChanges>,
+) -> bool {
+    let known = left.and_then(|left| left.fields.as_deref()).unwrap_or(&[]);
+    written(plan, changes, instance, partition)
+        .any(|(slot, _)| !known.iter().any(|(field, _)| *field == slot))
+}
+
+/// The confidentiality of everything in a value.
+fn whole(value: &Datum, labels: &LabelDictionary) -> Option<Label> {
+    Some(Label {
+        integrity: vec![],
+        ..views::joined(value, labels).ok()?
+    })
+}
+
+/// Packs a value that the browser holds from now on. The browser cannot vouch
+/// for it, and a later event carries it without its label. A value is therefore
+/// returned only if every read of its field adds the same confidentiality again.
+fn returnable(
+    plan: &ExecutablePlan,
+    world: &World,
+    (relation, field): (RelationId, FieldId),
+    value: &Datum,
+    labels: &LabelDictionary,
+) -> Option<views::Field> {
+    let ty = &plan.relations[&relation].fields[&field].ty;
+    if !whole_form(value) {
+        return None;
     }
-    Some(returned)
+    let mut packed = views::Field::pack(plan, ty, value, labels).ok()?;
+    let declared = world.field_labels.get(&(relation, field))?;
+    for label in &mut packed.labels {
+        label.integrity.clear();
+        if !adds_again(label, declared, labels) {
+            return None;
+        }
+    }
+    Some(packed)
+}
+
+/// Whether what `declared` restricts is restricted at least as `label` says.
+fn adds_again(label: &Label, declared: &TimedLabel, labels: &LabelDictionary) -> bool {
+    let Ok(declared) = labels.resolve(declared) else {
+        return false;
+    };
+    let mut clauses = label.confidentiality.iter();
+    clauses.all(|clause| declared.confidentiality().contains(clause))
+}
+
+/// Collects what `ran` changed in the lists of the tab.
+fn list_changes(
+    plan: &ExecutablePlan,
+    world: &World,
+    ran: &Ran,
+    labels: &mut LabelDictionary,
+    told: Told,
+) -> Option<ListChanges> {
+    let is_list = |id: RelationId| {
+        (plan.relations.get(&id)).is_some_and(|of| of.scope == Scope::PerSession && !of.presence())
+            && !world.inputs.values().any(|(own, _)| own.relation == id)
+    };
+    let written = ran.declared(plan).into_iter().flat_map(|def| {
+        let effects = &def.effects;
+        let set = session_writes(plan, def);
+        let set: Vec<_> = set.iter().map(|used| used.relation).collect();
+        (effects.creates.iter().chain(&effects.removes).copied()).chain(set)
+    });
+    let mut lists: PlanTable<_, _> = (written.filter(|&id| is_list(id)))
+        .map(|id| (id, ListChange::default()))
+        .collect();
+    // Where the run created rows of each list.
+    let mut sites = PlanSet::new();
+    let mut bytes = 0;
+    for entry in ran.changes {
+        let key = match &entry.change {
+            RowChange::Create(key, _)
+            | RowChange::Set(key, ..)
+            | RowChange::MoveAfter(key, _)
+            | RowChange::Remove(key) => key,
+            _ => continue,
+        };
+        if !is_list(key.relation) {
+            continue;
+        }
+        bytes += 36 + size(&entry.change);
+        if bytes > MAX_LIST_BYTES {
+            return None;
+        }
+        let made = match &entry.change {
+            RowChange::Create(..) => Some(*ran.allocations.get(&key.id)?),
+            _ => None,
+        };
+        sites.extend(made.map(|made| (made.site, key.relation)));
+        let list = lists.entry(key.relation).or_default();
+        // The number of its rows, and which ones they are, says what the run
+        // read before it changed them.
+        let declared = crate::cfc::membership(world, key.relation, labels).ok()?;
+        let decided = decided(entry, labels)?;
+        if !adds_again(&decided, &declared, labels) {
+            let known = list.withheld.take().unwrap_or_default();
+            list.withheld = Some(commonfabric_core_kernel::join_labels(&known, &decided));
+        }
+        if list.withheld.is_some() {
+            continue;
+        }
+        list.label = confidential(&declared, labels)?;
+        let say = |field, value| {
+            let slot = (key.relation, field);
+            Some(match returnable(plan, world, slot, value, labels) {
+                Some(value) => ListValue::Stated(value),
+                None => ListValue::Withheld(whole(value, labels)?),
+            })
+        };
+        let id = *key.id.as_bytes();
+        let step = match (&entry.change, made) {
+            (RowChange::Create(_, row), Some(mut made)) => {
+                made.place = made.place.filter(|_| told == Told::Places);
+                let mut fields = vec![];
+                for (&field, value) in &row.fields {
+                    fields.push((field, say(field, value)?));
+                }
+                ListStep::Put {
+                    id,
+                    place: ListPlace::New(made),
+                    fields,
+                }
+            }
+            (RowChange::Set(_, field, value), _) => ListStep::Put {
+                id,
+                place: ListPlace::Kept,
+                fields: vec![(*field, say(*field, value)?)],
+            },
+            (RowChange::MoveAfter(_, previous), _) => ListStep::Put {
+                id,
+                place: ListPlace::After(*previous.id.as_bytes()),
+                fields: vec![],
+            },
+            _ => ListStep::Remove { id },
+        };
+        list.steps.push(step);
+    }
+    // One place in a handler can create rows of two lists. The ordinals of the
+    // one list then count the rows of the other one too.
+    loop {
+        let spread = sites.iter().find_map(|(site, id)| {
+            let cause = lists[id].withheld.clone()?;
+            let other = sites
+                .iter()
+                .find(|(other, id)| other == site && lists[id].withheld.is_none())?;
+            Some((other.1, cause))
+        });
+        let Some((id, cause)) = spread else { break };
+        lists.entry(id).or_default().withheld = Some(cause);
+    }
+    for list in lists.values_mut().filter(|list| list.withheld.is_some()) {
+        list.label = Label::default();
+        list.steps.clear();
+    }
+    (!lists.is_empty()).then(|| lists.into_iter().collect())
+}
+
+/// The confidentiality of whatever decided that `entry` changes a list. The one
+/// of a value stands beside the value, with that of what decided to set it.
+fn decided(entry: &Staged, labels: &LabelDictionary) -> Option<Label> {
+    match &entry.change {
+        RowChange::Set(..) => Some(Label::default()),
+        RowChange::Create(_, row) => Some(commonfabric_core_kernel::join_labels(
+            &confidential(&entry.label, labels)?,
+            &confidential(&row.existence, labels)?,
+        )),
+        _ => confidential(&entry.label, labels),
+    }
+}
+
+fn confidential(label: &TimedLabel, labels: &LabelDictionary) -> Option<Label> {
+    let label = views::portable(labels, label).ok()?;
+    Some(Label {
+        integrity: vec![],
+        ..label
+    })
+}
+
+/// The memory that the values of a change take.
+fn size(change: &RowChange) -> usize {
+    fn of(value: &Datum) -> usize {
+        value.value.allocation_bytes() + value.children().map(of).sum::<usize>()
+    }
+    match change {
+        RowChange::Create(_, row) => row.fields.values().map(of).sum(),
+        RowChange::Set(_, _, value) => of(value),
+        _ => 0,
+    }
 }
 
 /// Values that the server's run of a called verb left in an instance. They wait
@@ -154,8 +546,8 @@ pub(super) struct Unshown {
 }
 
 impl BrowserCore {
-    /// Takes the values that the server's run left in the session fields of an
-    /// instance whose verb the handler of a pending event called.
+    /// Takes what the server's run left in the tab for an instance whose verb a
+    /// handler of a pending event called.
     pub(super) fn called_session(&mut self, index: usize, left: SessionResult) {
         let event = &self.pending[index];
         // Outcomes arrive in the order of their events.
@@ -163,11 +555,13 @@ impl BrowserCore {
             let held = &mut earlier.left;
             if earlier.space == event.space && held.called == left.called && held.plan == left.plan
             {
-                held.values
-                    .retain(|(held, _)| left.values.iter().all(|(slot, _)| slot != held));
+                held.changes.forget(&left.changes);
             }
-            !held.values.is_empty()
+            !held.changes.is_empty()
         });
+        if left.changes.is_empty() {
+            return;
+        }
         self.unshown.push(Unshown {
             ordinal: event.ordinal,
             space: event.space.clone(),
@@ -186,36 +580,49 @@ impl BrowserCore {
                 continue;
             };
             let plan = plan.verified();
-            if let Some(instance) = left.called
-                && let Ok(edits) =
-                    left.restore(&plan, instance, unshown.partition, &mut self.labels)
-            {
-                self.finalize(SessionOverlay {
-                    ordinal: unshown.ordinal,
-                    space: unshown.space,
-                    instance: instance.to_vec(),
-                    plan: left.plan,
-                    edits,
-                    returned: true,
-                    uncertain: Default::default(),
-                });
+            let Some(instance) = left.called else {
+                continue;
+            };
+            // This browser made none of the rows itself.
+            let own = (instance, unshown.partition);
+            let edits = left.restore(&plan, own, &Default::default(), &[], &mut self.labels);
+            let Ok(mut edits) = edits else { continue };
+            // The browser has no run of its own whose value it could keep.
+            for (slot, _) in &left.changes.kept {
+                let value = Value::Reason(UnavailableReason::Refused);
+                let value = Datum::new(value, self.labels.public());
+                let key = session_key(instance, slot.relation, unshown.partition);
+                let destination = Destination::Field(slot.relation, slot.field);
+                let change = RowChange::Set(key, slot.field, value);
+                edits.push(restored(&self.labels.public(), destination, change));
             }
+            self.finalize(SessionOverlay {
+                ordinal: unshown.ordinal,
+                space: unshown.space,
+                instance: instance.to_vec(),
+                plan: left.plan,
+                lineage: plan.header.lineage,
+                edits,
+                returned: true,
+                typed: false,
+                uncertain: Default::default(),
+            });
         }
     }
 
-    /// The session fields that this tab has changed and that a verb of their
-    /// instance can read. The server runs the verbs that a handler calls, and the
-    /// event names these fields (CLIENT-53). `run` is this browser's run of the
-    /// handler, if it could make one. A field has its value if the server may have
-    /// it and the run called the instance. All have theirs if this browser cannot
-    /// know the called instances: without a run, after one that read stored values,
-    /// or if a called instance can pass the call on.
-    pub(super) fn called_fields(
+    /// What this tab has changed in other instances and one of their verbs can
+    /// read. The server runs the verbs that a handler calls, and the event names
+    /// these fields and lists (CLIENT-53). `run` is this browser's run of the
+    /// handler, if it could make one. A field or list has its value if the server
+    /// may have it and the run called the instance. All have theirs if this browser
+    /// cannot know the called instances: without a run, after one that read stored
+    /// values, or if a called instance can pass the call on.
+    pub(super) fn called_values(
         &mut self,
         space: &[u8],
         policy: &BrowserPolicy,
         run: Option<Run>,
-    ) -> Result<SessionFields, Refusal> {
+    ) -> Result<TabValues, Refusal> {
         let mut called = vec![];
         let mut known = false;
         if let Some(run) = run
@@ -241,19 +648,33 @@ impl BrowserCore {
                 }
             }
         }
+        let sends = |instance: &[u8; 32]| !known || called.contains(instance);
         let mut edits = vec![];
+        // The changes of the lists of each instance, and its plan.
+        let mut rows = PlanTable::<[u8; 32], (PlanHash, Vec<(u64, Staged)>)>::new();
         let mut collect =
             |ordinal, of: &[u8], instance: &[u8], plan, entries: &[Staged], returned| {
-                if of == space
-                    && let Ok(instance) = <[u8; 32]>::try_from(instance)
-                {
-                    for entry in entries {
-                        if let RowChange::Set(row, field, value) = &entry.change
-                            && *row == session_key(instance, row.relation, policy.partition)
-                        {
-                            let slot = (row.clone(), *field);
-                            edits.push((ordinal, instance, plan, slot, value.clone(), returned));
-                        }
+                if of != space {
+                    return;
+                }
+                let Ok(instance) = <[u8; 32]>::try_from(instance) else {
+                    return;
+                };
+                for entry in entries {
+                    let (RowChange::Set(row, ..)
+                    | RowChange::Create(row, _)
+                    | RowChange::MoveAfter(row, _)
+                    | RowChange::Remove(row)) = &entry.change
+                    else {
+                        continue;
+                    };
+                    if *row != session_key(instance, row.relation, policy.partition) {
+                        let (latest, rows) = rows.entry(instance).or_insert((plan, vec![]));
+                        *latest = plan;
+                        rows.push((ordinal, entry.clone()));
+                    } else if let RowChange::Set(_, field, value) = &entry.change {
+                        let slot = (row.clone(), *field);
+                        edits.push((ordinal, instance, plan, slot, value.clone(), returned));
                     }
                 }
             };
@@ -284,7 +705,7 @@ impl BrowserCore {
             Value::Reason(UnavailableReason::Refused),
             self.labels.public(),
         );
-        let mut fields = SessionFields::new();
+        let mut values = TabValues::default();
         // An earlier event can still be pending after the person types
         // again. Keep writes of the same run in their original order.
         edits.sort_by_key(|edit| edit.0);
@@ -294,18 +715,11 @@ impl BrowserCore {
             };
             let plan = plan.verified();
             let (relation, field) = (slot.0.relation, slot.1);
-            let mut verbs = plan.interface.verbs.values();
-            if !verbs.any(|verb| {
-                let reads = &plan.handlers[&verb.handler].effects.reads;
-                let mut columns = reads.through_parameters.values();
-                // This browser can lack the inputs of the instance, so a parameter
-                // could stand for any relation.
-                reads.fields.contains(&FieldUse { relation, field })
-                    || columns.any(|fields| fields.contains(&field))
-            }) {
+            if !verbs_read(&plan, &FieldUse { relation, field }) {
                 continue;
             }
-            if (!known || called.contains(&instance))
+            if sends(&instance)
+                && !value.has_failure()
                 && (returned || self.redeclared(space, instance, hash, &slot, &value)?)
             {
                 let ty = &plan.relations[&relation].fields[&field].ty;
@@ -313,7 +727,22 @@ impl BrowserCore {
             } else {
                 value = lacking.clone();
             }
-            fields.insert(slot, value);
+            values.fields.insert(slot, value);
+        }
+        for (instance, (hash, mut changes)) in rows {
+            let Some(plan) = self.plans.get(&hash).cloned() else {
+                continue;
+            };
+            changes.sort_by_key(|(ordinal, _)| *ordinal);
+            let changes: Vec<_> = changes.into_iter().map(|(_, entry)| entry).collect();
+            let lists = tab_lists::of_called(&plan.verified(), &changes, &mut self.labels)?;
+            let lists = lists
+                .into_iter()
+                .map(|(id, rows)| (id, rows.filter(|_| sends(&instance))));
+            let lists: PlanTable<_, _> = lists.collect();
+            if !lists.is_empty() {
+                values.called.insert(instance, lists);
+            }
         }
         for unshown in &self.unshown {
             let left = &unshown.left;
@@ -321,13 +750,23 @@ impl BrowserCore {
                 && unshown.space == space
                 && let Some(instance) = left.called
             {
-                for (slot, _) in &left.values {
+                let fields = left.changes.fields.iter().flatten().map(|(slot, _)| slot);
+                for slot in fields.chain(left.changes.kept.iter().map(|(slot, _)| slot)) {
                     let key = session_key(instance, slot.relation, unshown.partition);
-                    fields.insert((key, slot.field), lacking.clone());
+                    values.fields.insert((key, slot.field), lacking.clone());
+                }
+            }
+            // The server holds no list at all.
+            if unshown.space == space
+                && let Some(instance) = left.called
+            {
+                for (id, _) in left.changes.lists.iter().flatten() {
+                    let lists = values.called.entry(instance).or_default();
+                    lists.insert(*id, None);
                 }
             }
         }
-        Ok(fields)
+        Ok(values)
     }
 
     /// Whether a read of a field on the server adds the confidentiality of
@@ -369,59 +808,346 @@ impl BrowserCore {
     }
 }
 
+/// A change that the server's run made, as if a handler had staged it here.
+fn restored(label: &TimedLabel, destination: Destination, change: RowChange) -> Staged {
+    Staged {
+        bound_verbs: Default::default(),
+        text: None,
+        label: label.clone(),
+        destination,
+        site: InstructionSite {
+            function: FunctionId(0),
+            block_path: vec![],
+            instruction: 0,
+        },
+        change,
+    }
+}
+
+/// Whether a verb of the plan can read a field. A browser can lack the inputs of
+/// an instance, so a parameter could stand for any relation.
+pub(super) fn verbs_read(plan: &ExecutablePlan, field: &FieldUse) -> bool {
+    plan.interface.verbs.values().any(|verb| {
+        let reads = &plan.handlers[&verb.handler].effects.reads;
+        let mut columns = reads.through_parameters.values();
+        reads.fields.contains(field) || columns.any(|fields| fields.contains(&field.field))
+    })
+}
+
 /// Whether the handler can call the verb of an instance that a reference names.
 pub(super) fn calls_member(plan: &ExecutablePlan, handler: HandlerId) -> bool {
     let mut targets = plan.handlers[&handler].effects.sends.iter();
     targets.any(|target| matches!(target, EventTarget::Member { .. }))
 }
 
+impl TabChanges {
+    /// Says that every value here also has these clauses.
+    pub fn add_confidentiality(&mut self, clauses: &[Vec<commonfabric_core_kernel::Atom>]) {
+        let add = |label: &mut Label| {
+            for clause in clauses {
+                if !label.confidentiality.contains(clause) {
+                    label.confidentiality.push(clause.clone());
+                }
+            }
+        };
+        let fields = self.fields.iter_mut().flatten();
+        fields.for_each(|(_, field)| field.labels.iter_mut().for_each(add));
+        self.kept.iter_mut().for_each(|(_, label)| add(label));
+        for (_, list) in self.lists.iter_mut().flatten() {
+            add(&mut list.label);
+            list.withheld.iter_mut().for_each(add);
+            for step in &mut list.steps {
+                let ListStep::Put { fields, .. } = step else {
+                    continue;
+                };
+                for (_, value) in fields {
+                    match value {
+                        ListValue::Stated(field) => field.labels.iter_mut().for_each(add),
+                        ListValue::Withheld(label) => add(label),
+                    }
+                }
+            }
+        }
+    }
+
+    /// Whether the tab stays as it was.
+    pub fn is_empty(&self) -> bool {
+        self.kept.is_empty()
+            && self.fields.iter().all(Vec::is_empty)
+            && (self.lists.iter().flatten())
+                .all(|(_, list)| list.steps.is_empty() && list.withheld.is_none())
+    }
+
+    /// Removes the fields that `later` sets too. The steps of a list all count.
+    fn forget(&mut self, later: &Self) {
+        let sets = |slot: &FieldUse| {
+            let known = later.fields.iter().flatten().map(|(of, _)| of);
+            known
+                .chain(later.kept.iter().map(|(of, _)| of))
+                .any(|of| of == slot)
+        };
+        if let Some(fields) = &mut self.fields {
+            fields.retain(|(slot, _)| !sets(slot));
+        }
+        self.kept.retain(|(slot, _)| !sets(slot));
+    }
+
+    /// Adds the part that `other` has.
+    pub(super) fn join(&mut self, other: Self) -> Result<(), Refusal> {
+        if self.fields.is_some() && other.fields.is_some()
+            || self.lists.is_some() && other.lists.is_some()
+            || !self.kept.is_empty() && !other.kept.is_empty()
+        {
+            return Err(Refusal::InvalidInput);
+        }
+        self.fields = self.fields.take().or(other.fields);
+        self.lists = self.lists.take().or(other.lists);
+        self.kept.extend(other.kept);
+        Ok(())
+    }
+
+    /// The label of every value and every list, also of one that is withheld.
+    pub(super) fn labels(&self) -> impl Iterator<Item = &Label> {
+        let fields = self
+            .fields
+            .iter()
+            .flatten()
+            .flat_map(|(_, value)| &value.labels)
+            .chain(self.kept.iter().map(|(_, label)| label));
+        let lists = || self.lists.iter().flatten().map(|(_, list)| list);
+        let steps = lists().flat_map(|list| &list.steps);
+        let rows = steps.flat_map(|step| match step {
+            ListStep::Put { fields, .. } => fields.as_slice(),
+            ListStep::Remove { .. } => &[],
+        });
+        let rows = rows.flat_map(|(_, value)| match value {
+            ListValue::Stated(value) => value.labels.as_slice(),
+            ListValue::Withheld(label) => std::slice::from_ref(label),
+        });
+        let of_lists = lists().flat_map(|list| list.withheld.iter().chain([&list.label]));
+        fields.chain(rows).chain(of_lists)
+    }
+}
+
 impl SessionResult {
-    /// Restores the writes under the keys that this browser uses for them.
+    /// The rows that this browser's own run created too, by the identifiers that
+    /// the server gave them. The place says that both are the same row. Without
+    /// one, as in a loop, the values have to be equal. If one of them is
+    /// withheld, both runs also have to agree on the number of rows. `edits` is
+    /// what the own run did.
+    fn own_rows(
+        &self,
+        plan: &ExecutablePlan,
+        allocations: &PlanTable<Id, Creation>,
+        edits: &[Staged],
+        labels: &mut LabelDictionary,
+    ) -> Vec<(Id, Id)> {
+        let agree = |relation, site, list: &ListChange| {
+            let new = |step: &&ListStep| matches!(step, ListStep::Put { place: ListPlace::New(made), .. } if made.site == site);
+            let own = |edit: &&Staged| {
+                matches!(&edit.change, RowChange::Create(key, _) if key.relation == relation
+                    && allocations.get(&key.id).is_some_and(|made| made.site == site))
+            };
+            list.steps.iter().filter(new).count() == edits.iter().filter(own).count()
+        };
+        let mut found = Vec::new();
+        for (relation, list) in self.changes.lists.iter().flatten() {
+            for step in &list.steps {
+                let ListStep::Put {
+                    id,
+                    place: ListPlace::New(made),
+                    fields,
+                } = step
+                else {
+                    continue;
+                };
+                let mut same = |own: &Row| {
+                    own.fields.len() == fields.len()
+                        && fields.iter().all(|(field, value)| {
+                            let ListValue::Stated(value) = value else {
+                                return agree(*relation, made.site, list);
+                            };
+                            let ty = plan
+                                .relations
+                                .get(relation)
+                                .and_then(|r| r.fields.get(field));
+                            let value = ty.and_then(|ty| value.restore(plan, &ty.ty, labels).ok());
+                            value.is_some_and(|value| {
+                                (own.fields.get(field))
+                                    .is_some_and(|own| matching::same(own, &value))
+                            })
+                        })
+                };
+                let own = edits.iter().find_map(|edit| match &edit.change {
+                    RowChange::Create(key, row)
+                        if key.relation == *relation
+                            && (allocations.get(&key.id)).is_some_and(|own| {
+                                own.site == made.site
+                                    && match made.place {
+                                        Some(_) => own.place == made.place,
+                                        None => own.ordinal == made.ordinal && same(row),
+                                    }
+                            }) =>
+                    {
+                        Some(key.id)
+                    }
+                    _ => None,
+                });
+                if let Some(own) = own {
+                    found.push((image::parse_id(id), own));
+                }
+            }
+        }
+        // Nothing tells two rows of one place apart.
+        let counted = found.clone();
+        found.retain(|(_, own)| counted.iter().filter(|(_, other)| other == own).count() == 1);
+        found
+    }
+
+    /// Restores the writes under the keys that this browser uses for them. Its
+    /// own run made `edits` and created the rows in `allocations`.
     pub(super) fn restore(
         &self,
         plan: &ExecutablePlan,
-        owner: [u8; 32],
-        partition: u32,
+        (owner, partition): ([u8; 32], u32),
+        allocations: &PlanTable<Id, Creation>,
+        edits: &[Staged],
         labels: &mut LabelDictionary,
     ) -> Result<Vec<Staged>, Refusal> {
-        let mut edits = Vec::with_capacity(self.values.len());
-        for (slot, value) in &self.values {
-            let field = plan
-                .relations
-                .get(&slot.relation)
+        let own = self.own_rows(plan, allocations, edits, labels);
+        // What the own run left in a field of a row.
+        let left = |row: &RowKey, field: FieldId| {
+            edits.iter().rev().find_map(|edit| match &edit.change {
+                RowChange::Set(key, of, value) if key == row && *of == field => Some(value.clone()),
+                RowChange::Create(key, made) if key == row => made.fields.get(&field).cloned(),
+                _ => None,
+            })
+        };
+        let session = |id: &RelationId| {
+            (plan.relations.get(id))
                 .filter(|def| def.scope == Scope::PerSession && !def.presence())
-                .and_then(|def| def.fields.get(&slot.field))
-                .ok_or(Refusal::InvalidInput)?;
-            let value = value.restore(plan, &field.ty, labels)?;
-            let key = session_key(owner, slot.relation, partition);
-            edits.push(Staged {
-                bound_verbs: Default::default(),
-                text: None,
-                label: labels.public(),
-                destination: Destination::Field(slot.relation, slot.field),
-                site: InstructionSite {
-                    function: FunctionId(0),
-                    block_path: vec![],
-                    instruction: 0,
-                },
-                change: RowChange::Set(key, slot.field, value),
-            });
+                .ok_or(Refusal::InvalidInput)
+        };
+        let public = labels.public();
+        let mut classes = PlanTable::new();
+        for (relation, list) in self.changes.lists.iter().flatten() {
+            let label = labels.intern(list.label.clone());
+            classes.insert(*relation, label.map_err(|_| Refusal::Refused)?);
         }
-        Ok(edits)
+        let mut read = |relation: RelationId, field: FieldId, value: &views::Field| {
+            let field = (session(&relation)?.fields.get(&field)).ok_or(Refusal::InvalidInput)?;
+            let mut value = value.restore(plan, &field.ty, labels)?;
+            for &(id, own) in &own {
+                rewrite_reference(&mut value, id, own);
+            }
+            Ok::<_, Refusal>(value)
+        };
+        let mut changes = Vec::new();
+        for (slot, value) in self.changes.fields.iter().flatten() {
+            let value = read(slot.relation, slot.field, value)?;
+            let key = session_key(owner, slot.relation, partition);
+            changes.push(restored(
+                &public,
+                Destination::Field(slot.relation, slot.field),
+                RowChange::Set(key, slot.field, value),
+            ));
+        }
+        for (relation, list) in self.changes.lists.iter().flatten() {
+            let relation = *relation;
+            session(&relation)?;
+            let label = &classes[&relation];
+            let row = |id: &[u8; 32]| {
+                let id = image::parse_id(id);
+                let known = own.iter().find(|(of_server, _)| *of_server == id);
+                RowKey {
+                    relation,
+                    id: known.map_or(id, |(_, own)| *own),
+                }
+            };
+            let of_list = Destination::Membership(relation);
+            let new = |id: &[u8; 32]| {
+                list.steps.iter().any(|step| {
+                    matches!(step, ListStep::Put { id: of, place: ListPlace::New(_), .. } if of == id)
+                })
+            };
+            for step in &list.steps {
+                let (id, place, fields) = match step {
+                    ListStep::Put { id, place, fields } => (id, place, fields),
+                    ListStep::Remove { id } => {
+                        changes.push(restored(label, of_list.clone(), RowChange::Remove(row(id))));
+                        continue;
+                    }
+                };
+                let key = row(id);
+                let mut values = PlanTable::new();
+                for (field, value) in fields {
+                    let value = match (value, left(&key, *field)) {
+                        (ListValue::Stated(value), _) => read(relation, *field, value)?,
+                        (ListValue::Withheld(_), Some(own)) => own,
+                        (ListValue::Withheld(_), None) if new(id) => {
+                            Datum::new(Value::Reason(UnavailableReason::Error), public.clone())
+                        }
+                        // The page keeps what the row already has.
+                        (ListValue::Withheld(_), None) => continue,
+                    };
+                    values.insert(*field, value);
+                }
+                if let ListPlace::New(_) = place {
+                    let made = Row {
+                        existence: label.clone(),
+                        fields: values,
+                    };
+                    changes.push(restored(
+                        label,
+                        of_list.clone(),
+                        RowChange::Create(key, made),
+                    ));
+                    continue;
+                }
+                if let ListPlace::After(previous) = place {
+                    let moved = RowChange::MoveAfter(key.clone(), row(previous));
+                    changes.push(restored(label, of_list.clone(), moved));
+                }
+                for (field, value) in values {
+                    changes.push(restored(
+                        &public,
+                        Destination::Field(relation, field),
+                        RowChange::Set(key.clone(), field, value),
+                    ));
+                }
+            }
+        }
+        Ok(changes)
     }
 
-    /// Whether `edit` writes a field that the server's run decides.
+    /// Whether the server's run decides what `edit` writes.
     pub(super) fn replaces(
+        &self,
         plan: &ExecutablePlan,
         edit: &Staged,
         owner: [u8; 32],
         partition: u32,
     ) -> bool {
-        matches!(&edit.change, RowChange::Set(key, ..) if {
-            let relation = &plan.relations[&key.relation];
-            relation.scope == Scope::PerSession
-                && !relation.presence()
-                && *key == session_key(owner, key.relation, partition)
-        })
+        let key = match &edit.change {
+            RowChange::Set(key, ..)
+            | RowChange::Create(key, _)
+            | RowChange::MoveAfter(key, _)
+            | RowChange::Remove(key) => key,
+            _ => return false,
+        };
+        let relation = &plan.relations[&key.relation];
+        if relation.scope != Scope::PerSession || relation.presence() {
+            return false;
+        }
+        if *key == session_key(owner, key.relation, partition) {
+            let kept = |of: FieldId| {
+                (self.changes.kept.iter())
+                    .any(|(slot, _)| slot.relation == key.relation && slot.field == of)
+            };
+            return self.changes.fields.is_some()
+                && !matches!(&edit.change, RowChange::Set(_, field, _) if kept(*field));
+        }
+        let mut lists = self.changes.lists.iter().flatten();
+        lists.any(|(id, list)| *id == key.relation && list.withheld.is_none())
     }
 }
