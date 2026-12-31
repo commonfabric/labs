@@ -694,13 +694,14 @@ async fn an_event_stores_nothing_if_one_call_fails() {
     shelves.server.stop().await;
     let path = instance_bindings::database(shelves.dir.path(), shelves.space.0);
     let store = commonfabric_core_store::binding::Store::open(path).unwrap();
-    let owners = store
+    let others = store
         .read(|s| {
             let board = s.instance(Id::from_bytes(shelves.board.1))?.unwrap();
-            s.instance_owners(board.lineage)
+            assert_eq!(board.owner, None);
+            s.other_instance_owners(board.lineage, shelves.board.1)
         })
         .unwrap();
-    assert_eq!(owners, vec![shelves.board.1]);
+    assert!(others.is_empty());
 }
 
 /// A person who may not know of one receiver gets the answer for an instance that

@@ -24,6 +24,91 @@ use commonfabric_core_kernel::{Label, LedBy, ReadLimit};
 use std::sync::Weak;
 
 type Space = [u8; 32];
+
+/// A publication often follows the same handles that acquired the leases.
+/// Use their addresses together only when one version check covers them all.
+fn leased_addresses(
+    store: &Store,
+    leases: &BTreeMap<crate::exec_core::Target, Lease>,
+    ids: &[Id],
+) -> Option<BTreeMap<Id, commonfabric_core_store::instances::ExternalInstance>> {
+    use crate::exec_core::Target;
+    use commonfabric_core_store::instances::ExternalInstance;
+    if ids.len() < 2 || ids.len() > leases.len() {
+        return None;
+    }
+    let mut version = None;
+    let mut found = BTreeMap::new();
+    for &id in ids {
+        let lease = leases.get(&Target::Handle(*id.as_bytes()))?;
+        let (instance, at) = lease.address?;
+        if *version.get_or_insert(at) != at {
+            return None;
+        }
+        found.insert(
+            id,
+            ExternalInstance {
+                space: lease.space,
+                instance,
+            },
+        );
+    }
+    (Lease::version(store)? == version?).then_some(found)
+}
+
+#[test]
+fn leased_addresses_survive_a_row_commit_but_not_a_change_by_another_writer() -> HostResult<()> {
+    use crate::exec_core::Target;
+    use commonfabric_core_store::instances::ExternalInstance;
+    let dir = tempfile::tempdir()?;
+    let mut store = Store::open(dir.path().join("space.sqlite"))?;
+    store.prepare_instances()?;
+    let targets = [2, 3].map(|n| ExternalInstance {
+        space: [n; 32],
+        instance: Id::from_bytes([1; 32]),
+    });
+    store.write(|w| {
+        for at in targets {
+            w.bind_external_instance(at)?;
+        }
+        Ok(())
+    })?;
+    let ids = targets.map(|at| at.handle());
+    let version = Lease::version(&store).unwrap();
+    let leases = targets
+        .into_iter()
+        .map(|at| {
+            (
+                Target::Handle(*at.handle().as_bytes()),
+                Lease {
+                    space: at.space,
+                    address: Some((at.instance, version)),
+                },
+            )
+        })
+        .collect();
+    store.write(|w| {
+        w.bind_external_instance(ExternalInstance {
+            space: [4; 32],
+            ..targets[0]
+        })
+    })?;
+    let expected = store.read(|s| s.external_instances(&ids))?;
+    assert_eq!(leased_addresses(&store, &leases, &ids), Some(expected));
+    let mut partial = ids;
+    partial[1] = Id::from_bytes([4; 32]);
+    assert!(leased_addresses(&store, &leases, &partial).is_none());
+    let mut mixed = leases.clone();
+    let second = mixed.get_mut(&Target::Handle(*ids[1].as_bytes())).unwrap();
+    second.address = Some((targets[1].instance, (version.0, version.1 + 1)));
+    assert!(leased_addresses(&store, &mixed, &ids).is_none());
+    let other = rusqlite::Connection::open(store.path())?;
+    other.execute("DELETE FROM external_instances", [])?;
+    assert!(leased_addresses(&store, &leases, &ids).is_none());
+    assert!(store.read(|s| s.external_instances(&ids))?.is_empty());
+    Ok(())
+}
+
 pub(in crate::directory) type ForeignReads =
     BTreeMap<(Space, Space, Id, PlanHash, InterfaceId), Foreign>;
 
@@ -3364,11 +3449,14 @@ impl Live {
         )?;
         current.provider_expiry.include(expiry);
         let ids: Vec<_> = targets.keys().copied().collect();
-        let addresses = self
-            .reader
-            .borrow_mut()
-            .read(|s| s.external_instances(&ids))
-            .ok()?;
+        let addresses = match leased_addresses(self.core.store(), &self.application.leases, &ids) {
+            Some(addresses) => addresses,
+            None => self
+                .reader
+                .borrow_mut()
+                .read(|s| s.external_instances(&ids))
+                .ok()?,
+        };
         let mut reads = BTreeMap::new();
         for (id, edges) in &targets {
             let Some(address) = addresses
@@ -8198,7 +8286,9 @@ export const Label=pattern((s:PatternState<{piece:InstanceRef<{title:string}>}>)
                 let mut turn = shared.turn(consumer).await.unwrap();
                 let live = turn.slot.live.as_mut().unwrap();
                 let leases = live.application.leases.clone();
-                live.application.leases.retain(|_, source| *source != shelf);
+                live.application
+                    .leases
+                    .retain(|_, lease| lease.space != shelf);
                 leases
             };
             refresh(&providers[..1]).await?;
