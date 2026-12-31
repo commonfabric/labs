@@ -35,8 +35,10 @@ Paths under `server/`, `exec/`, `kernel/`, `abi/` and `verify/` are in
 Facts that decide the design:
 
 - **A sub-pattern keeps state at the place that applies it** (ways 1 and 2).
-  The owner is the instance or, in a list, the source row. A projection,
-  sort or filter keeps that identity. Where a value chooses the pattern,
+  The owner is the instance or the list element identified by DATA-41.
+  A map, sort or filter keeps the source row's identity. A join uses the
+  pair of rows, a group its key, and a distinct element its value. Several
+  elements from one row have sub-keys. Where a value chooses the pattern,
   each choice keeps its own state. The first write stores a field with its
   declared label joined with the label of the owner's existence and the
   choice. Removing the owner removes the state of every choice. A field

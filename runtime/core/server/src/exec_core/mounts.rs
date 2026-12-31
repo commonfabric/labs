@@ -784,9 +784,7 @@ fn mount(
                 )?);
             }
             if let Some(here) = &place
-                && part_state::keeps(&assets, &child, choice.is_some(), |id| {
-                    captures.contains_key(id)
-                })
+                && part_state::keeps(&assets, &child, true, |id| captures.contains_key(id))
             {
                 let fields = match parts.fields.entry(hash) {
                     Entry::Occupied(entry) => entry.into_mut(),

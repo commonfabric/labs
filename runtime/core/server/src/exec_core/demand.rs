@@ -174,6 +174,8 @@ pub(crate) fn passes_storage<'a>(
     plans: impl IntoIterator<Item = &'a ExecutablePlan>,
 ) -> bool {
     let mut passes = false;
+    let mut local = false;
+    let mut chosen = false;
     for plan in plans {
         for template in plan.templates.values() {
             for node in client::projected::sites(&template.root) {
@@ -215,12 +217,10 @@ pub(crate) fn passes_storage<'a>(
                     let bound =
                         |id: &InputId| site.bindings.contains_key(id) || bindings.contains_key(id);
                     let child = child.installed.verified();
-                    if lookups::keeps_field(&child, bound) {
-                        return false;
-                    }
+                    local |= lookups::keeps_field(&child, bound);
                     passes |= part_state::keeps(assets, &child, false, bound);
-                } else if !passes && plan.interface.ref_sites.contains_key(sub_plan) {
-                    passes = choices(plan, &lookups::made(plan)).any(|hash| {
+                } else if !chosen && plan.interface.ref_sites.contains_key(sub_plan) {
+                    chosen = choices(plan, &lookups::made(plan)).any(|hash| {
                         assets.entries.get(&hash).is_some_and(|child| {
                             part_state::keeps(assets, &child.installed.verified(), true, |_| false)
                         })
@@ -229,7 +229,9 @@ pub(crate) fn passes_storage<'a>(
             }
         }
     }
-    passes
+    // The server resolves a choice and its state together. In that case
+    // the same walk has to bind the session fields of the other parts too.
+    chosen || (passes && !local)
 }
 
 /// Why the server computes every view of a page, so that the browser gets

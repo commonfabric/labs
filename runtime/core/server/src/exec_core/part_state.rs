@@ -353,12 +353,12 @@ pub(super) fn refresh_positions(
 /// A page supplies storage for its parts' controls and shared editors.
 /// A separately installed child uses its own instance. A handler that is
 /// only exported has no control here that could write the field.
-/// A value-chosen declaration uses the tab columns of the session that
-/// resolved it. The browser keeps a static part's own session fields.
+/// The browser can keep session fields when it composes a part. A server
+/// mount binds those fields to the tab columns of this connection.
 pub(crate) fn keeps(
     assets: &PlanAssets,
     part: &commonfabric_core_exec::VerifiedPlan<'_>,
-    chosen: bool,
+    include_session: bool,
     bound: impl Fn(&InputId) -> bool,
 ) -> bool {
     if assets.installed_plan(part.hash()).is_some() {
@@ -377,7 +377,7 @@ pub(crate) fn keeps(
             };
             !bound(id)
                 && part.relations.values().any(|r| {
-                    (chosen || r.scope != Scope::PerSession)
+                    (include_session || r.scope != Scope::PerSession)
                         && r.row_type == row_type
                         && r.fields.contains_key(&field)
                 })

@@ -3551,10 +3551,13 @@ impl Execution<'_> {
             // Copy the rows only after each reference has the label of the
             // instance's existence (LABEL-32).
             client::tab_lists::state_lists(&mut world, &values.lists, &caller, &label);
-            // The server read these tab columns when it mounted the part.
-            // Include just those bound fields in the inputs of this run.
+            // The path also names state rows of ancestor parts. Only rows
+            // bound in this world to a tab relation supply session inputs.
             for key in state.keys() {
-                if plan.relations[&key.relation].scope == Scope::PerSession
+                if plan
+                    .relations
+                    .get(&key.relation)
+                    .is_some_and(|relation| relation.scope == Scope::PerSession)
                     && let Some(row) = world.rows.get(key)
                 {
                     for (&field, value) in &row.fields {

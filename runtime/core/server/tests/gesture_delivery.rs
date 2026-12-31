@@ -538,6 +538,50 @@ export default pattern((s: PatternState<State>) => ({
 }
 
 #[tokio::test]
+async fn a_chosen_part_and_its_page_keep_separate_session_counters() {
+    let source = r#"
+import {pattern, handler, UI, type JSX, type PatternRef, type PatternState, type Default, type PerSpace, type PerSession} from "@commonfabric/pattern-language";
+type Choice = PatternRef<{}, {[UI]: JSX.Element}>;
+interface Count { count: PerSession<Default<number, 0>> }
+const bump = handler<void, Count>((_, s) => { s.count += 1; });
+const Counter = pattern((s: PatternState<Count & {name:string}>) => ({
+  [UI]: <div><span>{s.name}:{s.count}</span><button onClick={bump(s)}>{s.name}</button></div>
+}));
+interface Card { value: PerSpace<Default<number, 0>> }
+const more = handler<void, Card>((_, s) => { s.value += 1; });
+const First = pattern((s: PatternState<Card>) => ({
+  [UI]: <div><b>{s.value}</b><button onClick={more(s)}>More</button><Counter name="Inside"/></div>
+}));
+interface Page { cards: Default<{kind:Choice}[], []> }
+const add = handler<void, Page>((_, s) => { s.cards.push({kind: First.bind({})}); });
+export default pattern((s: PatternState<Page>) => ({
+  [UI]: <div><Counter name="Outside"/><button onClick={add(s)}>Add</button>
+    {s.cards.map(card => <card.kind/>)}
+  </div>
+}));"#;
+    let compiled = compile(source);
+    let dir = tempfile::tempdir().unwrap();
+    install_source(dir.path(), source, &compiled);
+    installed::writer(dir.path(), 7, 2);
+    let mut app = Harness::start(dir, compiled, &[1, 2]).await;
+    app.fire(0, click("Add")).await;
+    for (person, button) in [(0, "Outside"), (0, "Inside"), (0, "Inside"), (0, "More")] {
+        let press = app.fire(person, click(button)).await;
+        assert!(
+            matches!(press.outcome, Some(Outcome::Committed { .. })),
+            "{button} {:?}",
+            press.outcome
+        );
+    }
+    assert_eq!(texts(app.view(0), "b"), ["1"]);
+    assert_eq!(texts(app.view(0), "span"), ["Outside:1", "Inside:2"]);
+    assert_eq!(texts(app.view(1), "span"), ["Outside:0", "Inside:0"]);
+    app.reload(0).await;
+    assert_eq!(texts(app.view(0), "span"), ["Outside:0", "Inside:0"]);
+    app.shutdown().await;
+}
+
+#[tokio::test]
 async fn a_child_writes_a_passed_field_in_the_pages_scope() {
     let source = r#"
 import {pattern, handler, UI, type PatternState, type Default, type PerSpace, type PerUser} from "@commonfabric/pattern-language";
