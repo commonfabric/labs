@@ -128,7 +128,7 @@
   "fabrichat, 100 messages: send a message": {
     "rowsRead": 143,
     "rowsDecoded": 0,
-    "steps": 14702,
+    "steps": 12956,
     "transactions": 5,
     "syncs": 6,
     "messages": 3,
@@ -155,7 +155,7 @@
   "fabrichat, 1000 messages: send a message": {
     "rowsRead": 143,
     "rowsDecoded": 0,
-    "steps": 14702,
+    "steps": 12956,
     "transactions": 5,
     "syncs": 6,
     "messages": 3,

@@ -970,7 +970,7 @@ fn mount(
                 &child,
                 row.id,
                 captured,
-                passed,
+                (own_program, passed),
                 labels,
             );
             let Some(mut world) = world else {
@@ -1354,7 +1354,7 @@ fn application(
     row: Id,
     (mut values, mut relations): Captured,
     // Whether the page passes an input, also as a list that has no value here.
-    passed: impl Fn(&InputId) -> bool,
+    (named, passed): (bool, impl Fn(&InputId) -> bool),
     labels: &mut LabelDictionary,
 ) -> Option<World> {
     use commonfabric_core_exec::{
@@ -1414,7 +1414,7 @@ fn application(
         }
         values.entry(id).or_insert(value);
     }
-    let left_out = left_out(child, |id| passed(id) || values.contains_key(id))
+    let left_out = left_out(child, named, |id| passed(id) || values.contains_key(id))
         .map(|id| (id, row))
         .collect();
     let mut parameters = BTreeMap::new();

@@ -24,6 +24,9 @@ pub enum ChildKey {
         instance: Vec<u8>,
         site: SiteId,
         owner: Option<Id>,
+        /// Whether the site names the plan directly. A pattern reference also
+        /// resolves to a plan by the time the snapshot supplies the inputs.
+        named: bool,
         target: SubPlanTarget,
     },
     Member {
@@ -547,6 +550,7 @@ impl<'a> Frame<'a> {
                 ChildKey::Application {
                     instance: request.instance.clone(),
                     site: sub.site,
+                    named: matches!(sub.target, SubPlanTarget::Plan { .. }),
                     owner,
                     target,
                 }
