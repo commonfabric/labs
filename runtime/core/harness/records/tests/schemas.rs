@@ -2233,6 +2233,19 @@ fn the_loops_classes_are_the_alternatives_of_their_schema() {
 }
 
 #[test]
+fn a_tool_refusal_keeps_missing_evidence_distinct_from_a_label_that_prevents_sending() {
+    for (class, name) in [(Class::evidence(), "evidence"), (Class::label(), "label")] {
+        let refusal = Disposition::Refused { class };
+        let record = json!({"state":"refused", "class":name});
+        assert_eq!(serde_json::to_value(&refusal).unwrap(), record);
+        assert_eq!(
+            serde_json::from_value::<Disposition>(record).unwrap(),
+            refusal
+        );
+    }
+}
+
+#[test]
 fn a_digest_is_the_sha_256_of_its_bytes_in_hexadecimal() {
     let digest = Digest::of(b"abc");
     assert_eq!(

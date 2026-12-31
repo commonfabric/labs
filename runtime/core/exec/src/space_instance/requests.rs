@@ -2,6 +2,7 @@
 //! shows them to that person and to a session that acts for them. The host
 //! checks the session's delegation, the limits and the labels before a step.
 
+use commonfabric_core_ir::agent::AgentFailure;
 use commonfabric_core_kernel::Label;
 use commonfabric_core_store::{
     LabelClassId,
@@ -50,7 +51,11 @@ pub const VERBS: &[(&str, RequestVerb, Columns)] = &[
     (
         "settle-request",
         RequestVerb::Settle,
-        &[("requestId", "bytes"), ("result", "text")],
+        &[
+            ("requestId", "bytes"),
+            ("result", "text"),
+            ("stopClass?", "text"),
+        ],
     ),
     ("cancel-request", RequestVerb::Cancel, REQUEST),
     ("remove-request", RequestVerb::Remove, REQUEST),
@@ -100,6 +105,25 @@ pub enum Command {
     Remove,
 }
 
+/// The lease and the outbox store a single byte string under one label.
+/// No UTF-8 worker text starts with 0xff, even if it names a class.
+fn failed(class: AgentFailure, message: &str) -> Vec<u8> {
+    [
+        b"\xff".as_slice(),
+        class.name().as_bytes(),
+        b"\n",
+        message.as_bytes(),
+    ]
+    .concat()
+}
+
+/// Only a settlement with a separate class can write this representation.
+pub fn failure(bytes: &[u8]) -> Option<(AgentFailure, &str)> {
+    let text = std::str::from_utf8(bytes.strip_prefix(&[0xff])?).ok()?;
+    let (name, message) = text.split_once('\n')?;
+    Some((AgentFailure::named(name)?, message))
+}
+
 impl Command {
     /// Reads the declared arguments. Anything else is invalid.
     pub fn parse(
@@ -111,7 +135,10 @@ impl Command {
         };
         let id = id.as_slice().try_into().ok()?;
         let argument = args.get(&2);
-        if args.len() != 1 + usize::from(argument.is_some()) {
+        let class = args.get(&3);
+        if args.len() != 1 + usize::from(argument.is_some()) + usize::from(class.is_some())
+            || (class.is_some() && verb != RequestVerb::Settle)
+        {
             return None;
         }
         let lease = || match argument {
@@ -127,7 +154,15 @@ impl Command {
             }
             // A stored text can hold unpaired surrogates, which no JSON has.
             (RequestVerb::Settle, Some(Value::Text(text))) => {
-                Self::Settle(String::from_utf8(text.clone()).ok()?.into_bytes())
+                let message = std::str::from_utf8(text).ok()?;
+                Self::Settle(match class {
+                    None => text.clone(),
+                    Some(Value::Text(name)) => failed(
+                        AgentFailure::named(std::str::from_utf8(name).ok()?)?,
+                        message,
+                    ),
+                    _ => return None,
+                })
             }
             (RequestVerb::Cancel, None) => Self::Cancel,
             (RequestVerb::Remove, None) => Self::Remove,
@@ -370,6 +405,22 @@ mod tests {
         assert_eq!(report, Some(Command::Report("half".into())));
         let settle = parse(Settle, Some(text("{}")));
         assert_eq!(settle, Some(Command::Settle(b"{}".to_vec())));
+        let message = "!limit\nNo model.";
+        let mut args = std::collections::BTreeMap::from([
+            (1, id.clone()),
+            (2, text(message)),
+            (3, text("gateway")),
+        ]);
+        let Some((_, Command::Settle(result))) = Command::parse(Settle, &args) else {
+            panic!("missing settlement")
+        };
+        assert_eq!(failure(&result), Some((AgentFailure::Gateway, message)));
+        assert_eq!(failure(message.as_bytes()), None);
+        assert_eq!(Command::parse(Report, &args), None);
+        args.insert(3, text("unknown"));
+        assert_eq!(Command::parse(Settle, &args), None);
+        args.insert(3, Value::Int(1));
+        assert_eq!(Command::parse(Settle, &args), None);
         for (verb, second) in [
             (Report, None),
             (Settle, Some(Value::Int(1))),

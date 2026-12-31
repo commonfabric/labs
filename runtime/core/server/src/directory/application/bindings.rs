@@ -225,12 +225,10 @@ impl Waiting {
     }
 }
 
-/// The session values that a mount shows, and those that its next delivery
-/// returns to the browser.
+/// The session values shared by the views of a mount.
 #[derive(Default)]
 pub(super) struct Mounted {
     pub(super) controls: Controls,
-    pub(super) returned: Vec<client::SessionResult>,
     pub(super) waiting: Waiting,
 }
 
@@ -849,10 +847,52 @@ pub(super) fn restore_controls(
 }
 
 /// A live subscription owns the only strong reference to its controls.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(super) struct Mounts(BTreeMap<Key, Weak<Mutex<Mounted>>>);
 
 impl Live {
+    /// Only the main branch can recover an answer after a reconnect.
+    pub(in crate::directory) fn return_again(
+        &self,
+        peer: &Peer,
+        kept: &crate::exec_core::answers::Kept,
+    ) -> bool {
+        self.give_back(peer, kept, None)
+    }
+
+    /// Returns the answer through the subscription that sent the event. Two
+    /// views can share a mount but have separate pending events. A live answer
+    /// also needs the same mount.
+    pub(super) fn give_back(
+        &self,
+        peer: &Peer,
+        kept: &crate::exec_core::answers::Kept,
+        mount: Option<&State>,
+    ) -> bool {
+        let Some(subscriber) = self.subscribers.get(&peer.id) else {
+            return false;
+        };
+        for (&id, demand) in &subscriber.demands {
+            if (mount.is_none() && demand.branch.unwrap_or(0) != 0)
+                || kept.subscription.is_some_and(|sub| sub != id)
+            {
+                continue;
+            }
+            // A save can have replaced the plan while the page was away. The
+            // pending event still names the plan that produced its answer.
+            if let Some(app) = &demand.application
+                && let Some(browser) = &app.browser
+                && (app.instance() == kept.instance
+                    || browser.providers.contains_key(&kept.instance))
+                && mount.is_none_or(|state| browser.mounts().any(|m| Arc::ptr_eq(state, m)))
+            {
+                *browser.returned.lock().expect("event answer") = Some(kept.result.clone());
+                return true;
+            }
+        }
+        false
+    }
+
     /// Returns the controls for an active mount in this exact signing session.
     pub(super) fn mounted_controls(
         &self,
@@ -1219,6 +1259,7 @@ pub(super) struct Browser {
     controls: State,
     // The values of the subscription's message, until the first projection.
     resumed: Mutex<Vec<u8>>,
+    returned: Mutex<Option<client::SessionResult>>,
     detached: bool,
     rows: BTreeMap<[u8; 32], RelationId>,
     window: Option<commonfabric_core_exec::subs::ViewWindow>,
@@ -1259,6 +1300,7 @@ impl Browser {
             held: request.held_plan_hashes.clone(),
             controls: Default::default(),
             resumed: Mutex::new(request.session_values.clone()),
+            returned: Mutex::default(),
             detached,
             rows: Default::default(),
             window: None,
@@ -1359,17 +1401,24 @@ impl Subscription {
             let token = self.window.token.clone();
             let labels = std::mem::take(labels);
             let (policy, session, request) = (policy.clone(), session.clone(), request.clone());
-            live.projection_worker()
-                .ok()?
-                .run(move |worlds| {
-                    Ok(worlds.project_window(
-                        token, installed, identity, labels, inputs, policy, session, request,
-                        browser, project,
-                    ))
-                })
-                .ok()??
-                .map_err(|error| *failure = Some(error))
-                .ok()?
+            let draw = move |worlds: &mut crate::exec_core::Worlds| {
+                worlds.project_window(
+                    token, installed, identity, labels, inputs, policy, session, request, browser,
+                    project,
+                )
+            };
+            // A one-time read has its own worker and snapshot. Sharing the
+            // live projection cache would put saves behind this read again.
+            if live.application.directory.copied.is_some() {
+                draw(&mut crate::exec_core::Worlds::default())
+            } else {
+                live.projection_worker()
+                    .ok()?
+                    .run(move |worlds| Ok(draw(worlds)))
+                    .ok()?
+            }?
+            .map_err(|error| *failure = Some(error))
+            .ok()?
         } else {
             let (caller, display) = policy.session(session, 0, labels).ok()?;
             let bindings = BTreeMap::new();
@@ -1642,6 +1691,10 @@ impl Subscription {
             drop(admission);
             read.finish(projection.classes);
         }
+        // The choice of the confirmed rows above compares the full columns.
+        if windows.draws_parts {
+            views::empty_captures(plan, &mut image, labels);
+        }
         let mut expiry = projection.provider_expiry;
         expiry.include(windows.expiry);
         expiry.include(ProviderExpiry::shown(plan, request.view, policy.time));
@@ -1669,19 +1722,19 @@ impl Browser {
 
     /// Whether an event left values that no frame has brought to the tab.
     pub(super) fn has_results(&self) -> bool {
-        self.mounts()
-            .any(|mount| mount.lock().is_ok_and(|mount| !mount.returned.is_empty()))
+        self.returned.lock().is_ok_and(|result| result.is_some())
     }
 
     /// Takes the results that the session may hold. Each settles one event of
     /// this connection. A browser without a result replays the handler.
     fn take_results(&self, release: &Release<'_>) -> Option<Vec<client::SessionResult>> {
-        let mut results = vec![];
-        for mount in self.mounts() {
-            results.append(&mut mount.lock().ok()?.returned);
-        }
-        results.retain(|result| release.may_hold(result).is_ok());
-        Some(results)
+        let result = self.returned.lock().ok()?.take();
+        Some(
+            result
+                .into_iter()
+                .filter(|result| release.may_hold(result).is_ok())
+                .collect(),
+        )
     }
 
     /// Releases the results alone, for a page whose rows wait for another

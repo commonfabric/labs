@@ -1326,56 +1326,27 @@ fn a_review_signs_only_the_selected_enabled_button_for_the_acting_principal() {
 }
 
 #[test]
-fn projected_authorship_rejects_literal_and_unsigned_descendants() {
-    let app = r#"import {pattern,handler,type PatternState,type Principal,type AuthoredByCurrentUser,type WriteAuthorizedBy,type Default,UI} from "@commonfabric/pattern-language";
-    type State={alice:Principal;body:AuthoredByCurrentUser<WriteAuthorizedBy<Default<string,"">,typeof sign>>;copy:Default<string,"hello">};
-    const sign=handler<void,State>((_,s)=>{s.body="hello";});
-    export default pattern((s:PatternState<State>)=>({sign:sign(s),[UI]:
-      <cf-cfc-authorship $value={s.body} author={s.alice} verifyTextIntegrity allowLiteralText={false}
-        requiredTextIntegrity={{kind:"authored-by", subject:s.alice}}><span>{s.body}</span></cf-cfc-authorship>}));"#;
-    let test = r#"import {test,control} from "@commonfabric/pattern-language/test";
-    import Chat from "./main.tsx";
-    export const claims=test("a name cannot certify text",t=>{
-        const alice=t.owner("Alice");const chat=Chat({alice});
-        return [
-          alice.sees(control("cf-cfc-authorship","").authorshipState,"unknown"),
-          alice.sends(chat.sign,undefined),
-          alice.sees(control("cf-cfc-authorship","").authorshipState,"verified")
-        ];
-    });"#;
-    for (child, state) in [
-        ("{s.body}", "verified"),
-        ("hello", "unverified"),
-        ("{s.copy}", "unverified"),
-    ] {
-        let dir = scenario(
-            &app.replace(">{s.body}<", &format!(">{child}<")),
-            &test.replace("verified", state),
-        );
-        run(dir.path(), &["main.test.ts"], 0);
-    }
-    for (options, state) in [
-        ("verifyTextIntegrity", "verified"),
-        ("", "verified"),
-        ("verifyTextIntegrity allowLiteralText", "verified"),
-    ] {
-        let source = app.replace("verifyTextIntegrity allowLiteralText={false}", options);
-        let source = if options.contains("allowLiteralText") {
-            source.replace(">{s.body}<", ">hello<")
-        } else {
-            source
-        };
-        let dir = scenario(&source, &test.replace("verified", state));
-        run(dir.path(), &["main.test.ts"], 0);
-    }
-    let claim = r#"requiredTextIntegrity={{kind:"authored-by", subject:s.alice}}"#;
-    for (options, state) in [("verifyTextIntegrity", "unverified"), ("", "verified")] {
-        let source = app
-            .replace("verifyTextIntegrity allowLiteralText={false}", options)
-            .replace(claim, "");
-        let dir = scenario(&source, &test.replace("verified", state));
-        run(dir.path(), &["main.test.ts"], 0);
-    }
+fn projected_authorship_uses_the_label_even_for_identical_text() {
+    let dir = scenario(
+        r#"import {pattern,handler,type PatternState,type AuthoredByCurrentUser,type WriteAuthorizedBy,type Default,UI} from "@commonfabric/pattern-language";
+        type State={body:AuthoredByCurrentUser<WriteAuthorizedBy<Default<string,"">,typeof sign>>;copy:Default<string,"hello">};
+        const sign=handler<void,State>((_,s)=>{s.body="hello";});
+        export default pattern((s:PatternState<State>)=>({sign:sign(s),[UI]: <div>
+          <cf-author role="note" aria-label="signed" $value={s.body}/>
+          <cf-author role="note" aria-label="copy" $value={s.copy}/>
+        </div>}));"#,
+        r#"import {test,control} from "@commonfabric/pattern-language/test";
+        import Chat from "./main.tsx";
+        export const claims=test("a name cannot certify text",t=>{
+            const alice=t.owner("Alice");const chat=Chat({});
+            return [
+              alice.sends(chat.sign,undefined),
+              alice.sees(control("note","signed").textContent,"You"),
+              alice.sees(control("note","copy").textContent,"Unknown author")
+            ];
+        });"#,
+    );
+    run(dir.path(), &["main.test.ts"], 0);
 }
 
 #[test]

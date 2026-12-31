@@ -46,8 +46,6 @@ pub(crate) struct DisplayReads {
     pub slots: Vec<bool>,
     pub display: commonfabric_core_kernel::Clearance,
 }
-#[cfg(any(feature = "server", not(target_arch = "wasm32")))]
-pub(crate) use commonfabric_core_kernel::links::DIRECT_EVENT;
 pub use commonfabric_core_kernel::links::direct_event;
 pub(crate) use commonfabric_core_kernel::links::is_direct_event;
 pub(crate) use machine::{ExecutionOrigin, Handed, KnownWrites, Positions, QueryInputs, execute};

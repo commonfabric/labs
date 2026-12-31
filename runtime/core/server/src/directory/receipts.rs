@@ -888,14 +888,6 @@ impl Live {
                     None if m.evidence.is_some() => Some(self.signed_space(peer, m, time)?),
                     None => None,
                 };
-                // A `delete` with no evidence comes only from a session of the
-                // principal's own key (SPACE-26).
-                if verb.id() == SpaceVerbId::Delete
-                    && evidence.is_none()
-                    && (m.evidence.is_some() || !peer.direct())
-                {
-                    return Err(ReasonClass::Evidence.into());
-                }
                 let writer = if verb.id() == SpaceVerbId::Leave {
                     self.application
                         .writer_turn(self.core.store(), self.engine.as_mut())?
@@ -921,9 +913,6 @@ impl Live {
                 if !peer.active() {
                     return Err(ReasonClass::ENDED.into());
                 }
-                if session.acts_for {
-                    return Err(ReasonClass::SCOPE.into());
-                }
                 if actor.0 != self.core.space_id() {
                     return Err(invalid.into());
                 }
@@ -946,7 +935,15 @@ impl Live {
                     )?)
                 } else {
                     let proof = Revocation::decode(bytes).map_err(|_| invalid)?;
-                    let chain = peer.verified.chain();
+                    // The issuer can sign a revocation for another session to
+                    // deliver. A device signature needs its representing chain.
+                    let chain = if commonfabric_core_identity::did_from_public_key(&proof.key)
+                        == proof.issuer
+                    {
+                        &[][..]
+                    } else {
+                        peer.verified.chain()
+                    };
                     if proof.issuer.digest() != actor.0
                         || proof.verify(chain, time as u64, |_| false).is_err()
                     {

@@ -112,6 +112,35 @@ async fn a_text_that_was_saved_before_the_update_does_not_come_back() {
     }
 }
 
+/// The answer belongs to the press of the old version. The same field in
+/// the new version shows the value computed before the stored text changed.
+#[tokio::test]
+async fn an_answer_lost_before_an_update_reaches_the_same_page() {
+    for source in draft_pages() {
+        let source = with(
+            &source,
+            "s.saved = s.draft ?? \"No draft\";",
+            "const previous = s.saved; s.saved = s.draft ?? \"No draft\";",
+        );
+        let source = with(
+            &source,
+            "s.draft = undefined;",
+            "s.draft = previous + \"!\";",
+        );
+        let (mut app, lock, revision) = open_saved(&source, &[1]).await;
+        app.fire(0, edit("Bread")).await;
+        let save = app.submit(0, click("Save draft"));
+        app.miss_reply(&save).await;
+        let next = with(&source, "<section>", r#"<section title="Next">"#);
+        app.update(&next, lock, revision, false).await;
+        assert!(app.ask(&save).await);
+        assert_eq!(app.view(0).one("p").text, "Bread");
+        shows(&app, "!");
+        assert!(!app.view(0).unreturned);
+        app.shutdown().await;
+    }
+}
+
 /// The page of the author keeps a draft that only the author may read. It
 /// reaches neither the server nor another person.
 #[tokio::test]

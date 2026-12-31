@@ -11,7 +11,7 @@ pub(super) mod request_queue;
 use commonfabric_core_client::{Address, Client, Credentials, Entity, Journal, Read};
 
 use commonfabric_core_identity::{Delegation, Kind, Role, Scope};
-use commonfabric_core_ir::plan::*;
+use commonfabric_core_ir::{agent::AgentFailure, plan::*};
 use commonfabric_core_kernel::IntegrityAtom;
 use commonfabric_core_kernel::{Atom, Label};
 use commonfabric_core_server::{
@@ -205,11 +205,23 @@ enum Scenario {
     Delegated,
     /// The agent writes the text and the owner starts the run later.
     Recorded,
+    Limit,
+    Gateway,
     Canceled,
     /// The profile admits only what everyone can read.
     PublicProfile,
     /// The topic decides which profile the request names.
     Profiles,
+}
+
+#[tokio::test]
+async fn the_pattern_shows_the_request_limit() {
+    run_stock(Scenario::Limit).await;
+}
+
+#[tokio::test]
+async fn only_the_reader_of_the_conversation_sees_the_gateway_failure() {
+    run_stock(Scenario::Gateway).await;
 }
 
 /// The held step can only be awaited while another thread serves the space.
@@ -531,7 +543,7 @@ export const Work=pattern((s:PatternState<State>)=>{
                 Scenario::Profiles => {
                     r#",profile:s.topic==="read"?"reader":s.topic==="cook"?"cook":"",key:s.topic==="read"?1:s.topic==="cook"?2:0,ceiling:[]"#
                 }
-                Scenario::Private | Scenario::Unbounded => "",
+                Scenario::Private | Scenario::Unbounded | Scenario::Gateway => "",
                 Scenario::PrivateKey => r#",key:s.notes.at(0)?.text??"""#,
                 _ => ",ceiling:[]",
             };
@@ -566,6 +578,17 @@ export const Work=pattern((s:PatternState<State>)=>{
         source
     };
     let source = source.replace("REQUEST", &request);
+    let source = if matches!(
+        scenario,
+        Scenario::Limit | Scenario::Gateway | Scenario::Canceled
+    ) {
+        source.replace(
+            "run,follow",
+            r#"run,shown:run.stopClass!==undefined?String(run.stopClass):"waiting",follow"#,
+        )
+    } else {
+        source
+    };
     let (plan, lineage) = install_work(dir, &source);
     installed::writer(dir, 10, 4);
     home(dir);
@@ -802,6 +825,12 @@ export const Work=pattern((s:PatternState<State>)=>{
             confidentiality: vec![vec![Atom::User(key(1).did().to_string())]], ..Default::default()
         }})
     };
+    if scenario == Scenario::Gateway {
+        steps = vec![
+            calls("notes", json!({})),
+            json!({"respond":{"status":{"code":503}}}),
+        ];
+    }
     let mut world = if composed {
         World::with_changed_bakery(steps, accepts)
     } else {
@@ -836,6 +865,12 @@ export const Work=pattern((s:PatternState<State>)=>{
             &["main"]
         },
     );
+    if scenario == Scenario::Limit {
+        world.profile.limits.model_requests = 1;
+    }
+    if scenario == Scenario::Gateway {
+        world.profile.limits.model_attempts = std::num::NonZeroU32::MIN;
+    }
     world.profile.providers.extend(endpoint);
     world.write_profiles();
     let mut reader = world.profile.clone();
@@ -860,6 +895,52 @@ export const Work=pattern((s:PatternState<State>)=>{
     let mut stream = owner.follow_handle(&run, Read::default()).await.unwrap();
     let serving = world.serve_command(command);
     use commonfabric_core_client::{TypedEdit, TypedValue as V};
+    if matches!(scenario, Scenario::Limit | Scenario::Gateway) {
+        let class = if scenario == Scenario::Limit {
+            AgentFailure::Limit
+        } else {
+            AgentFailure::Gateway
+        };
+        timeout(LIMIT, async {
+            loop {
+                let delivery = stream.next().await.unwrap();
+                for edit in delivery.changes.into_values().flatten() {
+                    if let TypedEdit::Update(row) = edit {
+                        for field in row.fields {
+                            if let Some(V::Record(run)) = field.value && run.get(&1) == Some(&V::Bool(false)) {
+                                assert_eq!(run.get(&4), Some(&V::Enum(class as u32)), "{run:?}");
+                                assert!(matches!(run.get(&0), Some(V::Text(error)) if error.starts_with("The agent failed.")));
+                                assert!(!run.contains_key(&3));
+                                return;
+                            }
+                        }
+                    }
+                }
+            }
+        }).await.unwrap();
+        let shown = owner.read(&view("shown"), Read::default()).await.unwrap();
+        assert!(shown.to_string().contains(class.name()), "{shown}");
+        let sent = world.gateway.recorded();
+        assert_eq!(sent.len(), if scenario == Scenario::Limit { 1 } else { 2 });
+        if scenario == Scenario::Gateway {
+            assert!(String::from_utf8_lossy(&sent[1].body).contains("private pepper"));
+            let mut other = connect(dir, addr, 4, 4, &[]).await;
+            for output in [&run, &view("shown")] {
+                let denied = other.read(output, Read::default()).await.unwrap_err();
+                assert_eq!(
+                    denied
+                        .downcast_ref::<commonfabric_core_client::Failure>()
+                        .unwrap()
+                        .0["class"],
+                    "not-found"
+                );
+            }
+        }
+        drop((stream, serving, worker, owner));
+        stop.send(()).unwrap();
+        task.await.unwrap().unwrap();
+        return;
+    }
     let reason = match scenario {
         Scenario::MissingTool => {
             Some("Your agent did not run. Its profile lacks a tool that this asks for.")
@@ -889,7 +970,6 @@ export const Work=pattern((s:PatternState<State>)=>{
         return;
     }
     if scenario == Scenario::Profiles {
-        // The fields of the run are error, pending, progress and result.
         let mut settled = async |expected: Option<&str>| {
             timeout(LIMIT, async {
                 loop {
@@ -908,6 +988,10 @@ export const Work=pattern((s:PatternState<State>)=>{
                             };
                             if run.get(&1) == Some(&V::Bool(false))
                                 && run.contains_key(&0) == expected.is_none()
+                                && run.get(&4).cloned()
+                                    == expected
+                                        .is_none()
+                                        .then_some(V::Enum(AgentFailure::Configuration as u32))
                                 && answer == expected.map(|text| V::Text(text.into()))
                             {
                                 return;
@@ -1012,6 +1096,9 @@ export const Work=pattern((s:PatternState<State>)=>{
         let settled = owner.read(&run, Read::default()).await.unwrap();
         assert!(fields(&settled)["0"].is_string(), "{settled}");
         assert_eq!(fields(&settled)["1"], false, "{settled}");
+        assert!(fields(&settled).contains_key("4"));
+        let shown = owner.read(&view("shown"), Read::default()).await.unwrap();
+        assert!(shown.to_string().contains("canceled"), "{shown}");
         drop((listed, stream, serving, worker, owner));
         stop.send(()).unwrap();
         task.await.unwrap().unwrap();
@@ -1033,7 +1120,7 @@ export const Work=pattern((s:PatternState<State>)=>{
                         let Some(V::Record(run)) = field.value else {
                             continue;
                         };
-                        assert!(!run.contains_key(&0), "{run:?}");
+                        assert!(!run.contains_key(&0) && !run.contains_key(&4), "{run:?}");
                         let Some(V::Record(progress)) = run.get(&2) else {
                             continue;
                         };

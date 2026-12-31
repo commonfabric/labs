@@ -268,7 +268,7 @@ impl Core {
             return Ok(output);
         }
         let tag = match fragment {
-            4..=7 | 0x14 | 0x25 | 0x36 | 0x44 | 0x55 => fragment & 15,
+            4..=7 | 0x14 | 0x25 | 0x36 | 0x44 | 0x55 | 0x65 | 0x75 => fragment & 15,
             0..=3 | 8..=12 => return Err(Error::Encoding),
             // An opaque kind consumes neither a delivery ordinal nor an acknowledgment.
             _ => return Ok(Writer::success()),
@@ -365,6 +365,11 @@ impl Core {
                 }
             }
             5 => {
+                let recovered = if matches!(fragment, 0x65 | 0x75) {
+                    Some(list(&mut read, boolean)?)
+                } else {
+                    None
+                };
                 let plans = plans(blob(&mut read)?)?;
                 let mut identifiers = Reader::payload(blob(&mut read)?);
                 let bindings = if identifiers.remaining().starts_with(&MIXED_FRAME) {
@@ -489,7 +494,7 @@ impl Core {
                 })?;
                 read.finish_message()?;
                 self.browser
-                    .frame_with_views(
+                    .frame_from_host(
                         Frame {
                             sequence,
                             plans,
@@ -498,6 +503,7 @@ impl Core {
                         },
                         labels(label_bytes)?,
                         projected,
+                        recovered.as_deref(),
                     )
                     .map_err(refusal)?;
             }
@@ -617,7 +623,7 @@ use evidence::decode as decode_binary;
 // Only the trusted host marks a negotiated live frame. Match both tables
 // before allowing a reference to allocate a copy of a confirmed window.
 fn reusable_subscription(fragment: u8, table: &[u8], deltas: &[u8]) -> Option<u32> {
-    if fragment != 0x55
+    if !matches!(fragment, 0x55 | 0x75)
         || !table.starts_with(&1u32.to_le_bytes())
         || deltas.get(..8)? != table.get(..8)?
         || deltas.get(8..12)? != [0; 4]
@@ -631,7 +637,8 @@ fn reusable_subscription(fragment: u8, table: &[u8], deltas: &[u8]) -> Option<u3
 fn compact_windows_require_one_matching_negotiated_live_delta() {
     let table = [1u32, 7, 0].map(u32::to_le_bytes).concat();
     assert_eq!(reusable_subscription(0x55, &table, &table), Some(7));
-    for tag in [5, 0x25] {
+    assert_eq!(reusable_subscription(0x75, &table, &table), Some(7));
+    for tag in [5, 0x25, 0x65] {
         assert_eq!(reusable_subscription(tag, &table, &table), None);
     }
     for header in [[2u32, 7, 0], [1, 8, 0], [1, 7, 2]] {
@@ -1657,6 +1664,25 @@ impl Core {
         Some(write.finish())
     }
 
+    /// Replaces predicted row names with stored IDs before the host checks
+    /// references and logs the arguments and tab values for replay.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn resolve_rows(
+        arguments: &[u8],
+        session: &[u8],
+        created: &NewRows,
+    ) -> Option<(Vec<u8>, Vec<u8>)> {
+        let label = commonfabric_core_kernel::LabelDictionary::new().public();
+        let argument = Self::decode_arguments(arguments, &label, created, true)?;
+        let Value::Record(fields) = &*argument.value else {
+            return None;
+        };
+        let values = Self::tab_values(session, &label, created)?;
+        let mut writer = Writer::payload();
+        output_record(&mut writer, fields, &Causes::new()).ok()?;
+        Some((writer.finish(), tab_values(&values, &Causes::new()).ok()?))
+    }
+
     /// Decodes the tab's fields and lists that an event carries, with the
     /// host-supplied label. Each field and each list occurs once.
     pub fn tab_values(
@@ -2011,6 +2037,78 @@ mod tests {
         // The handler gets the row only once the other event has run.
         let resolved = Core::resolved_arguments(&sent, &label, &NewRows::default());
         assert!(resolved.is_none());
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_predicted_row_resolves_in_arguments_and_tab_values_together() {
+        use commonfabric_core_exec::{Reference, RowKey, client::Creation};
+        let label = commonfabric_core_kernel::LabelDictionary::new().public();
+        let row = |id| RowKey {
+            relation: RelationId(3),
+            id: id_from_bytes(&[id; 32]),
+        };
+        let place = Some(Place::new([4; 32]));
+        let cause = AllocationCause {
+            event: vec![1],
+            creation: Creation {
+                site: SiteId([5; 32]),
+                ordinal: 0,
+                place,
+            },
+        };
+        let causes = Causes::from([(row(6).id, cause)]);
+        let encode = |owner: RowKey| {
+            let field = Datum::new(
+                Value::Reference(Reference::Field {
+                    row: owner.clone(),
+                    field: FieldId(2),
+                    writable: true,
+                }),
+                label.clone(),
+            );
+            let mut arguments = Writer::payload();
+            output_record(&mut arguments, &[(0, field.clone())].into(), &causes).unwrap();
+            let values = TabValues {
+                fields: [((owner, FieldId(7)), field.clone())].into(),
+                lists: [(
+                    RelationId(8),
+                    vec![TabRow {
+                        id: row(9).id,
+                        fields: [(FieldId(1), field)].into(),
+                    }],
+                )]
+                .into(),
+            };
+            (arguments.finish(), values)
+        };
+        let (arguments, mut values) = encode(row(6));
+        let tab = tab_values(&values, &causes).unwrap();
+        let mut rows = NewRows::default();
+        assert_eq!(Core::resolve_rows(&arguments, &tab, &rows), None);
+        rows.insert(
+            &[1],
+            vec![outcome::Minted {
+                site: [5; 32],
+                ordinal: 1,
+                place,
+                id: [10; 32],
+            }],
+        );
+        let (stored, expected) = encode(row(10));
+        let resolved = Core::resolve_rows(&arguments, &tab, &rows).unwrap();
+        assert_eq!(resolved.0, stored);
+        assert_eq!(
+            Core::tab_values(&resolved.1, &label, &NewRows::default()),
+            Some(expected)
+        );
+
+        // The two names now denote the same field. Neither value may win.
+        values
+            .fields
+            .insert((row(10), FieldId(7)), Datum::new(Value::Null, label));
+        let duplicate = tab_values(&values, &causes).unwrap();
+        assert_eq!(Core::resolve_rows(&arguments, &duplicate, &rows), None);
     }
 
     #[test]

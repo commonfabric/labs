@@ -5,6 +5,7 @@ use crate::{
     outbox::native,
     runtime::{Datum, Run, Value},
 };
+use commonfabric_core_ir::agent::AgentFailure;
 use commonfabric_core_ir::plan::{
     ExecutablePlan, FieldId, RelationId, RuleBudget, RuleId, RulePrincipal, Scope, Text, TypeDef,
     TypeId,
@@ -14,6 +15,7 @@ use commonfabric_core_kernel::{
 };
 use commonfabric_core_store::{
     binding::{Row, RowLabels},
+    outbox::{Failure, OutboxResponse},
     schema::{Index, RelationKey, Value as Stored, outcome::ReasonClass},
 };
 use std::{
@@ -316,19 +318,44 @@ pub struct Marker {
 }
 
 impl Marker {
-    pub fn row(self, indexes: impl IntoIterator<Item = Index>) -> Row {
+    pub fn row(
+        self,
+        plan: &ExecutablePlan,
+        rule: RuleId,
+        indexes: impl IntoIterator<Item = Index>,
+    ) -> Row {
         let class = self.class;
         let pending = matches!(self.outcome, Outcome::Pending);
         let mut output = BTreeMap::from([(1, Stored::Bool(pending))]);
         let mut result_class = class;
+        let failed = |output: &mut BTreeMap<_, _>, message: &str, class| {
+            if let RulePrincipal::Writer {
+                agent: true,
+                output: ty,
+                ..
+            } = plan.rules[&rule].principal
+            {
+                failure(plan, ty, output, class, message);
+            } else {
+                output.insert(0, Stored::text(&message.into()));
+            }
+        };
         match self.outcome {
             Outcome::Pending => {}
             Outcome::Failed(reason, label) => {
-                output.insert(0, Stored::text(&reason.name().into()));
+                let class = match reason {
+                    ReasonClass::Budget => AgentFailure::Limit,
+                    ReasonClass::Label
+                    | ReasonClass::Role(_)
+                    | ReasonClass::Guard
+                    | ReasonClass::Evidence => AgentFailure::Refused,
+                    _ => AgentFailure::Other,
+                };
+                failed(&mut output, reason.name(), class);
                 result_class = label;
             }
             Outcome::Stopped(label) => {
-                output.insert(0, Stored::text(&CREATOR_LOST_ACCESS.into()));
+                failed(&mut output, CREATOR_LOST_ACCESS, AgentFailure::Refused);
                 result_class = label;
             }
             Outcome::Returned(value, label) => {
@@ -436,13 +463,26 @@ pub fn returned(
     Ok(Some((result, label)))
 }
 
-/// Completes the marker row of an agent run. `answer` is the text that the
-/// harness returned, and `schema` is the one that the request stated.
+/// The message and class share the label of the whole output record.
+fn failure(
+    plan: &ExecutablePlan,
+    output: TypeId,
+    value: &mut BTreeMap<u32, Stored>,
+    class: AgentFailure,
+    message: &str,
+) {
+    value.insert(0, Stored::text(&message.into()));
+    if member(plan, output, 4).is_ok() {
+        value.insert(4, Stored::Enum(class as u32));
+    }
+}
+
+/// Completes a run against the result schema the request stated.
 pub fn answer(
     plan: &ExecutablePlan,
     output: TypeId,
     schema: &serde_json::Value,
-    answer: Option<&[u8]>,
+    response: &OutboxResponse,
     row: &mut Row,
 ) -> Result<(), Refusal> {
     let ty = member(plan, output, 3)?;
@@ -450,28 +490,49 @@ pub fn answer(
         return Err(Refusal::InvalidInput);
     };
     let label = LabelDictionary::new().public();
-    let answer = answer.and_then(|bytes| {
-        let text = Text::from_index_key(bytes).ok()?;
-        String::from_utf16(&text.to_utf16()).ok()
-    });
+    let answer = match response {
+        OutboxResponse::Ok(bytes) => Text::from_index_key(bytes)
+            .ok()
+            .and_then(|text| String::from_utf16(&text.to_utf16()).ok()),
+        _ => None,
+    };
     let json = answer
         .as_deref()
         .and_then(|text| serde_json::from_str::<serde_json::Value>(text).ok());
-    // A result is JSON. A harness that ends a request without one sends the
-    // reason as plain text.
-    let reason = answer
-        .as_deref()
-        .filter(|text| json.is_none() && !text.trim().is_empty())
-        .unwrap_or("Agent request failed");
     let decoded = json.as_ref().and_then(|json| {
         let result = native::decode(schema, json, &label)?;
         crate::client::encode_field(plan, ty, &Datum::new(result, label.clone())).ok()
     });
     value.insert(1, Stored::Bool(false));
-    match decoded {
-        Some(result) => value.insert(3, result),
-        None => value.insert(0, Stored::text(&reason.into())),
-    };
+    if let Some(result) = decoded {
+        value.insert(3, result);
+    } else {
+        let (class, reason) = match response {
+            OutboxResponse::Error(Failure::Expired) => (
+                AgentFailure::Other,
+                "No agent answered this request within a day.",
+            ),
+            OutboxResponse::Error(Failure::Canceled) => {
+                (AgentFailure::Canceled, "The agent request was canceled.")
+            }
+            OutboxResponse::Error(Failure::Denied) => {
+                (AgentFailure::Refused, "The agent request was refused.")
+            }
+            OutboxResponse::Error(Failure::Timeout | Failure::Closed | Failure::Connector) => {
+                (AgentFailure::Gateway, "Agent request failed")
+            }
+            OutboxResponse::Ok(bytes) => crate::space_instance::requests::failure(bytes)
+                .or_else(|| {
+                    answer
+                        .as_deref()
+                        .filter(|text| json.is_none() && !text.trim().is_empty())
+                        .map(|text| (AgentFailure::Other, text))
+                })
+                .unwrap_or((AgentFailure::Other, "Agent request failed")),
+            _ => (AgentFailure::Other, "Agent request failed"),
+        };
+        failure(plan, output, value, class, reason);
+    }
     row.fields.insert(8, Stored::Int(1));
     Ok(())
 }

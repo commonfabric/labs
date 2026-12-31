@@ -650,6 +650,7 @@ fn rule_events<F: FnOnce(&mut commonfabric_core_exec::wish::Sources, [u8; 32])>(
             &viewer,
             &identity,
             rule,
+            Default::default(),
             &mut labels,
         )
         .map(|sent| {

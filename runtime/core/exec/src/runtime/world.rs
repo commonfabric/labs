@@ -679,6 +679,7 @@ pub enum Destination {
     Membership(RelationId),
     Handler(HandlerId),
     Effect(EffectId),
+    Space,
     Member(InterfaceId, VerbId),
     Verb(commonfabric_core_ir::identity::Id),
     Collection(commonfabric_core_ir::identity::Id),
@@ -694,6 +695,7 @@ pub enum Change {
     MoveAfter(RowKey, RowKey),
     Send(HandlerId, Datum),
     Enqueue(EffectId, Datum),
+    Space(SpaceAction, Option<Datum>),
     SendMember(Datum, InterfaceId, VerbId, Datum),
     SendVerb(Datum, Datum),
     Collection(CollectionEdit),
@@ -726,6 +728,7 @@ impl Change {
             Self::Set(_, _, value) | Self::Send(_, value) | Self::Enqueue(_, value) => {
                 [Some(value), None, None, None]
             }
+            Self::Space(_, subject) => [subject.as_mut(), None, None, None],
             Self::SendMember(target, _, _, value)
             | Self::SendVerb(target, value)
             | Self::CreateInstance {

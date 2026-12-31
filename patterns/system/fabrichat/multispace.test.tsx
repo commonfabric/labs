@@ -4,7 +4,7 @@ import { ProfileFixture as Profile } from "./profile.fixture.tsx";
 import { FabriChat } from "./main.tsx";
 
 export const moderation =
-  test("only an owner can record a grant or a revocation", (t) => {
+  test("the owner sees a removal for a participant and the room deletion", (t) => {
     const ada = t.owner("Ada");
     const bea = t.writer("Bea");
     const room = FabriChat({
@@ -14,36 +14,8 @@ export const moderation =
     return [
       ada.sees(room.role, "owner"),
       bea.sees(room.role, "writer"),
-      bea.sends(
-        room.granted,
-        ({ read }) => ({
-          role: "writer",
-          subject: read(room.participants)[0].actor,
-        }),
-      ).refused("role"),
-      ada.sends(
-        room.granted,
-        ({ read }) => ({
-          role: "writer",
-          subject: read(room.participants)[0].actor,
-        }),
-      ),
-      ada.sees(room.invitations, 1),
-      bea.sends(
-        room.revoked,
-        ({ read }) => ({
-          role: "writer",
-          subject: read(room.participants)[0].actor,
-        }),
-      ).refused("role"),
-      ada.sends(
-        room.revoked,
-        ({ read }) => ({
-          role: "writer",
-          subject: read(room.participants)[0].actor,
-        }),
-      ),
-      ada.sees(room.invitations, 0),
+      ada.sees(control("cf-access", "", room).count, 2),
+      bea.lacks(control("cf-access", "", room)),
       bea.sends(room.obliterate, { confirm: true }).refused("role"),
     ];
   });

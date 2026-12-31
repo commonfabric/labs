@@ -278,6 +278,16 @@ impl Server {
     }
 
     fn run_with_stderr(&self, n: u8, args: &[&str], code: i32) -> (Value, String) {
+        self.run_with_confirmations(n, args, code, 1)
+    }
+
+    fn run_with_confirmations(
+        &self,
+        n: u8,
+        args: &[&str],
+        code: i32,
+        confirmations: usize,
+    ) -> (Value, String) {
         let mut child = self
             .command(n, args)
             .stdin(Stdio::piped())
@@ -286,7 +296,12 @@ impl Server {
             .spawn()
             .unwrap();
         if args.contains(&"--confirm-stdin") {
-            child.stdin.take().unwrap().write_all(b"yes\n").unwrap();
+            child
+                .stdin
+                .take()
+                .unwrap()
+                .write_all(&b"yes\n".repeat(confirmations))
+                .unwrap();
         }
         let result = child.wait_with_output().unwrap();
         let stdout = String::from_utf8(result.stdout).unwrap();
@@ -1550,6 +1565,17 @@ export const Bound = pattern((s:PatternState<{title:string}>)=>({heading:s.title
 }
 
 #[test]
+fn deleting_an_empty_space_needs_confirmation() {
+    let s = Server::start();
+    let created = s.ok(&["create"]);
+    let space = created["address"].as_str().unwrap();
+    s.run(1, &["delete", space], 27);
+    s.ok(&["members", space]);
+    let (_, prompt) = s.run_with_stderr(1, &["delete", space, "--confirm-stdin"], 0);
+    assert!(prompt.contains("Type yes"));
+}
+
+#[test]
 fn piped_follow_discloses_the_terms_before_a_remote_refusal_without_prompting() {
     let server = Server::start();
     let created = server.ok(&["create"]);
@@ -2356,8 +2382,8 @@ fn t_ident_15_delegated_owner_may_follow_apply_and_unfollow() {
         "--out",
         "link",
     ]);
-    // Send the raw calls so the client-side prohibition on signing as
-    // an agent cannot stand in for the server's decision.
+    // The agent can deliver the publisher's statement. It cannot repeat
+    // a release or use that statement for a different verb.
     let statement = field(&s.ok(&["releases", &source, lineage]), "1");
     for verb in ["publish", "retract", "deprecate", "hand-over"] {
         let refusal = s.run(
@@ -2369,9 +2395,9 @@ fn t_ident_15_delegated_owner_may_follow_apply_and_unfollow() {
                 "--delegation",
                 "link",
             ],
-            4,
+            26,
         );
-        assert_eq!(refusal["class"], "session");
+        assert_eq!(refusal["class"], "guard");
     }
     s.run(
         2,
@@ -4827,7 +4853,15 @@ fn an_isolated_compile_runs_the_program_of_the_server_after_its_file_was_replace
 fn a_compile_past_its_deadline_is_logged_and_the_next_setup_completes() {
     let (dir, deployment) = unified_deployment();
     let s = serve_unified(dir, deployment, &[("CF_COMPILE_TIMEOUT_MS", "1")]);
-    let setup = ["home", "setup"];
+    // Use an owner-managed Home to isolate the save. A followed release
+    // also asks the server to compare its source in the background.
+    let mut lock = commonfabric_core_server::directory::system::HOME_ROOT
+        .compiled
+        .updated_lock
+        .clone();
+    lock.lineage = hex::encode([42; 32]);
+    fs::write(s.dir.path().join("custom.lock"), lock.to_json().unwrap()).unwrap();
+    let setup = ["home", "setup", "--lock", "custom.lock"];
     assert_eq!(s.run(1, &setup, 9)["status"], "fault");
     let Server {
         _process: process,
@@ -4855,6 +4889,22 @@ fn a_compile_past_its_deadline_is_logged_and_the_next_setup_completes() {
     assert_eq!(again["proposals"], home["proposals"]);
     drop(s._process);
     assert!(!s.log.iter().any(|l| l.contains("compile failed")));
+}
+
+#[test]
+fn bundled_home_resumes_after_the_proposals_save_times_out() {
+    let (dir, deployment) = unified_deployment();
+    let s = serve_unified(dir, deployment, &[("CF_COMPILE_TIMEOUT_MS", "1")]);
+    let setup = ["home", "setup"];
+    assert_eq!(s.run(1, &setup, 9)["status"], "fault");
+    drop(s._process);
+    let s = serve_unified(s.dir, s.deployment, &[]);
+    let home = s.ok(&setup);
+    assert_eq!(home["status"], "found");
+    assert!(home["proposals"].is_string());
+    let again = s.ok(&setup);
+    assert_eq!(again["instance"], home["instance"]);
+    assert_eq!(again["proposals"], home["proposals"]);
 }
 
 #[test]
@@ -5278,6 +5328,55 @@ fn read_ui_releases_only_the_requested_view_for_nested_templates() {
 }
 
 #[test]
+fn the_signed_profile_root_uses_the_installed_release() {
+    use commonfabric_core_server::directory::system::PROFILE_ROOT;
+    let s = Server::start();
+    let lock = &PROFILE_ROOT.compiled.updated_lock;
+    fs::write(s.dir.path().join("profile.lock"), lock.to_json().unwrap()).unwrap();
+    let space = s.ok(&["create", "--root", &lock.lineage]);
+    let space = space["address"].as_str().unwrap();
+    let entry =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../patterns/system/profile/main.tsx");
+    s.ok(&[
+        "save",
+        space,
+        entry.to_str().unwrap(),
+        "--first",
+        "--lock",
+        "profile.lock",
+    ]);
+    let instance = s.ok(&["instantiate", space, &lock.lineage, "--root"]);
+    let root = s.ok(&["resolve", &format!("{space}/~root")]);
+    assert_eq!(root["target"]["lineage"], lock.lineage);
+    assert_eq!(root["address"], instance["instance"]);
+    assert_eq!(
+        s.ok(&["read", &format!("{space}/~root/mine")])["status"],
+        "first"
+    );
+}
+
+#[test]
+fn bundled_home_checks_an_installed_plan_before_resuming() {
+    use commonfabric_core_server::directory::system::HOME_ROOT;
+    let s = Server::start();
+    let lock = &HOME_ROOT.compiled.updated_lock;
+    let space = s.ok(&["create", "--home", "--root", &lock.lineage]);
+    let base = space["address"].as_str().unwrap();
+    write_home_update(s.dir.path());
+    fs::write(s.dir.path().join("home.lock"), lock.to_json().unwrap()).unwrap();
+    let saved = s.ok(&["save", base, "main.tsx", "--first", "--lock", "home.lock"]);
+    assert_ne!(saved["plan_hash"], hex::encode(HOME_ROOT.hash().0));
+    let failure = s.run(1, &["home", "create"], 1);
+    assert!(
+        failure
+            .to_string()
+            .contains("Installed root differs from the advertised publication"),
+        "{failure}"
+    );
+    assert_eq!(s.ok(&["follows", base])["edits"], json!([]));
+}
+
+#[test]
 fn bundled_home_follows_the_deployment_and_keeps_owner_choices() {
     use commonfabric_core_server::directory::system::{HOME_ROOT, PROPOSALS};
     let s = Server::configured(9, json!({"operators":[did(1)]}));
@@ -5313,6 +5412,12 @@ fn bundled_home_follows_the_deployment_and_keeps_owner_choices() {
         .filter(|e| e["op"] == "update")
         .map(|e| &e["fields"])
         .collect();
+    // The review follow that installed the first release remains in history.
+    assert_eq!(rows.len(), 3);
+    let retired = rows.iter().find(|r| r["3"] == false).unwrap();
+    assert_eq!(retired["4"], HOME_ROOT.compiled.updated_lock.lineage);
+    assert_eq!(retired["8"], 1);
+    let rows: Vec<_> = rows.into_iter().filter(|r| r["3"] == true).collect();
     assert_eq!(rows.len(), 2);
     for pattern in [&*HOME_ROOT, &*PROPOSALS] {
         let row = rows
@@ -6266,8 +6371,21 @@ fn t_space_9_retirement_deletes_only_what_nobody_else_reads() {
     s.ok(&["members", &private]);
     s.ok(&["members", &home]);
 
-    // Standard input is a pipe, so no person confirms anything.
-    let retired = s.ok(&["identity", "retire", "--confirm", &did(1)]);
+    s.run(1, &["identity", "retire", "--confirm", &did(1)], 27);
+    s.ok(&["members", &private]);
+    let (retired, stderr) = s.run_with_confirmations(
+        1,
+        &[
+            "identity",
+            "retire",
+            "--confirm",
+            &did(1),
+            "--confirm-stdin",
+        ],
+        0,
+        3,
+    );
+    assert_eq!(stderr.matches("Type yes").count(), 3);
     assert_eq!(
         retired,
         json!({

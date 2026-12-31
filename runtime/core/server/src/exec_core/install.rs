@@ -36,10 +36,21 @@ pub(crate) fn imports(bytes: &[u8]) -> HostResult<Vec<Vec<u8>>> {
 #[derive(Clone, Default)]
 pub(super) struct Selection {
     pub directory: Option<DirectoryInputs>,
+    pub installed_part_lock: Option<Arc<PlanLock>>,
     pub excluded: BTreeSet<[u8; 32]>,
 }
 
 impl Selection {
+    /// A configured page and its saved parts share one lock, including
+    /// when the page itself has no column bindings.
+    pub fn part_lock(&self) -> Option<PlanLock> {
+        if let Some(lock) = &self.installed_part_lock {
+            return Some((**lock).clone());
+        }
+        let bytes = self.directory.as_ref()?.lock.as_deref()?;
+        PlanLock::parse(std::str::from_utf8(bytes).ok()?).ok()
+    }
+
     pub fn scoped(&self) -> bool {
         self.directory.is_some() || !self.excluded.is_empty()
     }
@@ -207,6 +218,7 @@ impl DirectoryInputs {
         labels: &LabelStore,
         time: u64,
         root_read: bool,
+        keeps_readers: impl Fn(&InputId) -> bool,
     ) -> bool {
         let (Some(bindings), Some(references)) = (&self.bindings, &self.references) else {
             return false;
@@ -215,7 +227,7 @@ impl DirectoryInputs {
             Source::Reference(_) => references
                 .get(id)
                 .is_some_and(|r| root_read || r.readable(reader, &admits, time)),
-            _ => inputs::readable(b, labels, &admits).is_some(),
+            _ => inputs::readable(b, labels, &admits, || keeps_readers(id)).is_some(),
         })
     }
 
@@ -923,6 +935,13 @@ impl BrowserBindings {
                     owner,
                     inputs,
                     selection: Arc::new(Selection {
+                        installed_part_lock: if directory.lock.is_none()
+                            && !plan.sub_plans.is_empty()
+                        {
+                            installed_lock(store, instance.plan)?.map(Arc::new)
+                        } else {
+                            None
+                        },
                         directory: Some(directory),
                         ..Default::default()
                     }),
@@ -1394,6 +1413,11 @@ impl BrowserBindings {
                         members: current.members.clone(),
                         selection: Arc::new(Selection {
                             directory: None,
+                            installed_part_lock: if plan.sub_plans.is_empty() {
+                                None
+                            } else {
+                                installed_lock(store, *hash)?.map(Arc::new)
+                            },
                             excluded,
                         }),
                         owner,
@@ -1637,9 +1661,6 @@ pub(crate) fn initial_state(
         let Source::Value(value) = &binding.source else {
             return Err("Expected scalar input".into());
         };
-        if value.label != 0 {
-            return Err("Expected public root binding".into());
-        }
         let ty = &plan.types[plan.inputs[id].ty.0 as usize];
         let (is_principal, encoded) = match ty {
             TypeDef::Principal => {
@@ -1676,6 +1697,7 @@ pub(crate) fn initial_state(
         .map(serde_json::from_slice)
         .transpose()?
         .unwrap_or_default();
+    let mut collections = BTreeMap::new();
     for (relation, field, value) in text {
         let def = plan
             .relations
@@ -1688,6 +1710,7 @@ pub(crate) fn initial_state(
         {
             return Err("Expected a space collection".into());
         }
+        collections.insert(RelationId(relation), FieldId(field));
         seed.rows.push(SeedRow {
             relation,
             subject: None,
@@ -1699,7 +1722,7 @@ pub(crate) fn initial_state(
     let mut host = BrowserBindings::new(assets.clone(), vec![actor], seed);
     host.installations = host.prepare(store)?;
     host.identity = Some(identity);
-    let labels = host.prepare_labels(store)?;
+    let mut labels = host.prepare_labels(store)?;
     let mut state = std::mem::take(&mut host.installations)
         .into_values()
         .find(|s| s.lineage == instance.lineage)
@@ -1711,7 +1734,51 @@ pub(crate) fn initial_state(
         let key = key(plan, relation);
         host.indexes.insert(key, store.indexes(key)?);
     }
-    let rows = host.initial_rows(plan, &state, &labels)?;
+    let mut rows = host.initial_rows(plan, &state, &labels)?;
+    for (id, binding) in bindings {
+        let (Some(place), Source::Value(value)) = (policy.inputs.get(id), &binding.source) else {
+            continue;
+        };
+        let mut rows = rows.iter_mut();
+        if value.label != 0
+            && let Some((_, row)) = rows.find(|((key, _), _)| key.relation == place.relation)
+        {
+            row.field_labels.insert(place.field.0, value.label);
+            index_classes(row, &plan.relations[&place.relation], &labels, |shape| {
+                labels.find_class(shape)
+            })?;
+        }
+    }
+    // The actor also stores the text rows. Only the key of the space may give
+    // some, so it names the space here.
+    let mut stored = |labels: &mut LabelStore, relation, field| -> HostResult<Option<u32>> {
+        let roles = || Ok(inputs::roles(plan, bindings, Some(&*labels)));
+        let readers = inputs::stored_readers(plan, Some(actor.0), relation, field, actor, roles)
+            .map_err(|_| "Unbound readers of a text row")?;
+        if readers.confidentiality.is_empty() {
+            return Ok(None);
+        }
+        Ok(Some(labels.write(store, |tx| tx.intern_class(readers))?))
+    };
+    for ((key, _), row) in &mut rows {
+        // seed_rows accepts one text row per relation. The installer gives
+        // one field. A default beside it has only the readers of the row.
+        let Some(&given) = collections.get(&key.relation) else {
+            continue;
+        };
+        if let Some(class) = stored(&mut labels, key.relation, None)? {
+            row.labels.existence = class;
+            for &field in row.fields.keys() {
+                row.field_labels.insert(field, class);
+            }
+        }
+        if let Some(class) = stored(&mut labels, key.relation, Some(given))? {
+            row.field_labels.insert(given.0, class);
+        }
+        index_classes(row, &plan.relations[&key.relation], &labels, |shape| {
+            labels.find_class(shape)
+        })?;
+    }
     Ok(commonfabric_core_exec::space_instance::InitialState {
         external: Vec::new(),
         members: descriptor.members.keys().copied().map(InputId).collect(),

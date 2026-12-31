@@ -772,6 +772,70 @@ async fn an_own_reference_equals_its_stored_copy() {
     assert_eq!(room.page(&["one", "two", "again"]).await, [1, 0, 1]);
 }
 
+/// Holds one reference, or none. An event can bring a new one or leave it out.
+const ONE: &str = r#"
+type State = {to?:InstanceRef<{use:Verb<{kind?:Kind}>}>;team:InstanceRef<Team>;list:Default<{kind:Kind}[],[]>;note:Default<string,"no note">;latest?:Kind};
+const Banner = pattern((s:PatternState<{team:InstanceRef<Team>}>)=>({title:s.team.name,[UI]:<b>{s.team}</b>}));
+const use = handler<{kind?:Kind},State>(({kind},s)=>{s.latest = kind;});
+const add = handler<{name:string},State>(({name},s)=>{
+    if (name==="bind") s.list.push({kind:Banner.bind({team:s.team})});
+    if (name==="copy") s.latest = s.list.at(-1)?.kind;
+    if (name==="clear") s.latest = undefined;
+    s.note = name;
+});
+const send = handler<{name:string},State>((_,{to,latest})=>{
+    if (to===undefined) throw new Error("Missing receiver.");
+    to.use({kind:latest});
+});
+export const Page = pattern((s:PatternState<State>)=>({
+    use:use(s), add:add(s), send:send(s),
+    [UI]:<div><p>{s.note}</p>{s.latest===undefined ? <i>nothing</i> : <s.latest/>}</div>
+}));
+"#;
+
+/// An optional field stores a reference that the pattern bound itself and one that
+/// an event brings, in an optional argument.
+#[tokio::test]
+async fn an_optional_field_stores_a_reference() {
+    let mut room = Room::new().await;
+    let n = room.next();
+    let lock = pattern(&mut room.owner, room.space, &format!("{TYPES}{ONE}"), n).await;
+    let [reds, blues] = room.teams;
+    let n = room.next();
+    let team = [("team", Value::Ref(blues.1))];
+    let to = instance(&mut room.owner, room.space, &lock, n, &team).await;
+    let n = room.next();
+    let bindings = [("team", Value::Ref(reds.1)), ("to", Value::Ref(to.1))];
+    let from = instance(&mut room.owner, room.space, &lock, n, &bindings).await;
+    let (stored, empty) = ([1, 0], [0, 1]);
+    let texts = ["Reds", "nothing"];
+
+    room.chat = (from, lock.clone());
+    room.name(from, "add", "bind").await;
+    assert_eq!(room.page(&texts).await, empty);
+    room.name(from, "add", "copy").await;
+    assert_eq!(room.page(&texts).await, stored);
+    // An event that writes another field keeps the reference.
+    room.name(from, "add", "other").await;
+    assert_eq!(room.page(&["other", "Reds"]).await, [1, 1]);
+
+    // The same event a second time changes nothing.
+    let n = room.next();
+    for _ in 0..2 {
+        let name = vec![("name", Argument::Text("again".into()))];
+        call(&mut room.owner, from, "send", n, name).await;
+    }
+    room.chat = (to, lock.clone());
+    let mut room = room.restart().await;
+    assert_eq!(room.page(&texts).await, stored);
+    // The receiver gets no reference if the sender has none, and then one again.
+    for (name, shown) in [("clear", empty), ("copy", stored)] {
+        room.name(from, "add", name).await;
+        room.name(from, "send", name).await;
+        assert_eq!(room.page(&texts).await, shown, "{name}");
+    }
+}
+
 /// An instance cannot store a reference that it reads from another instance. The
 /// number of that reference must not give it a pattern of its own.
 #[tokio::test]

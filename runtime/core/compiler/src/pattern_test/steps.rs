@@ -540,18 +540,6 @@ impl Context<'_> {
             }
         };
         let shape = match property.as_str() {
-            "authorshipState" => Shape::Union(vec![
-                Shape::Literal("verified".into()),
-                Shape::Literal("unverified".into()),
-                Shape::Literal("unknown".into()),
-            ]),
-            "requiredTextIntegrity" => Shape::Record(Map::from([
-                ("kind".into(), Shape::Literal("authored-by".into())),
-                (
-                    "subject".into(),
-                    Shape::Union(vec![Shape::String, Shape::Principal]),
-                ),
-            ])),
             "maxConfidentiality" => Shape::Array(Box::new(Shape::Opaque)),
             "count" if !all => Shape::Number,
             "count" => return Err(self.module.error(e.span(), "use .count on the selector")),

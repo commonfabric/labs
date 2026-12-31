@@ -94,6 +94,10 @@ const sessions = {
   scope: "The access that this session was given does not cover this action.",
 };
 
+/** Says why the page does not show what an action did to it. */
+const UNRETURNED = "Your action was saved. The connection ended before this " +
+  "page learned what the action changed here. You do not need to repeat it.";
+
 /** Why the server refused a view, where it says so. */
 type RefusalCode = Extract<RefusalMessage, { reason: "refused" }>["code"];
 
@@ -262,10 +266,13 @@ export async function mountPattern(
     unsaved?: ReturnType<typeof unsavedNotices>;
   } = {},
 ) {
+  // A replacement connection routes each outstanding answer to its original view.
+  const issued = new Set<string>();
   let host: RowClientHost | undefined;
   // An outcome can arrive on a connection just before the view leaves it.
   const settleDetached = (outcome: EventOutcome) => {
     if (outcome.kind !== "busy") {
+      issued.delete(outcome.clientEventId);
       host?.settle(outcome);
     }
     session.settle(outcome).catch(report);
@@ -401,6 +408,7 @@ export async function mountPattern(
         },
       },
       transport: {
+        requiresStoredOwner: live.requiresStoredOwner,
         listen: live.listen.bind(live),
         close: live.close.bind(live),
         deliverySequence: live.deliverySequence.bind(live),
@@ -419,6 +427,7 @@ export async function mountPattern(
             if (session.paused) return false;
             // The core supplies the binding. This mount owns its branch.
             view.track(message.clientEventId);
+            issued.add(message.clientEventId);
             callbacks.onSubmit?.();
             session.submit(
               sub.branch === undefined || message.space !== sub.space
@@ -432,18 +441,20 @@ export async function mountPattern(
           return true;
         },
       },
-      recoverEvents(recovered, newSession) {
+      recoverEvents(recovered, newSession, subscribed) {
         settleRecovered = recovered;
         const { socket } = current;
         recovery = session.reconnected(
           forwardRecovered,
           newSession ? socket : undefined,
+          subscribed,
         );
         return recovery.catch((error) => {
           // The next connection checks the actions again.
           if (socket.readyState === WebSocket.OPEN) throw error;
         });
       },
+      awaitingOutcome: (id) => session.awaitingOutcome(id),
       hasPendingReplay: (wake) => session.hasPendingReplay(wake),
       onInvocation(id, time, controlName) {
         notice.made(id, time);
@@ -452,10 +463,12 @@ export async function mountPattern(
         ).join(" · ");
         if (name) names.set(id, name);
       },
+      onUnreturned: () => notice.show(UNRETURNED),
       onOutcome(outcome) {
         if (closed) return;
         names.delete(outcome.clientEventId);
         view.acknowledge(outcome.clientEventId, outcome.kind);
+        if (outcome.kind !== "busy") issued.delete(outcome.clientEventId);
         notice.settle(
           outcome,
           root.isConnected && !session.discarded(outcome.clientEventId),
@@ -503,7 +516,10 @@ export async function mountPattern(
       drawing.unmount(sub.subId);
       callbacks.onWithdrawn?.(code);
     };
-    const detach = session.attach((outcome) => drawing.settle(outcome));
+    const detach = session.attach((outcome) => {
+      issued.delete(outcome.clientEventId);
+      drawing.settle(outcome);
+    });
     drawing.subscribe(sub);
     unsaved.replaceView(provider);
     return {
@@ -541,7 +557,7 @@ export async function mountPattern(
           throw new Error("Row session closed");
         }
         next.engine.continueAfter(current.engine);
-        view = next.engine.mount(sub.subId, settleDetached);
+        view = next.engine.mount(sub.subId, settleDetached, issued);
         guests.retire();
         current = next;
         live.connect(next.socket, view);

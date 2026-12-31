@@ -135,7 +135,6 @@ impl SpaceTransaction<'_, '_> {
         signed: &SignedStatement,
         material: Material<'_>,
     ) -> Result<()> {
-        self.direct()?;
         let actor = self.owner()?;
         let Statement::Publication(p) = &signed.statement else {
             return Err(Error::Format("Expected publication statement"));

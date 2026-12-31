@@ -29,6 +29,37 @@ pub fn read_batch(
     read_batch_from(snapshot.db(), batch, |_| true).map(|r| r.map(|(record, _)| record))
 }
 
+/// Row and plane changes in a retained batch, without its replay inputs.
+pub struct BatchChanges {
+    pub prior_rows: Vec<PriorRowChange>,
+    pub plane_records: Vec<PlaneRecord>,
+}
+
+/// Reads the changes only if the stored record fits the caller's byte budget.
+/// A missing or larger record gives no shortcut over a full evaluation.
+pub fn batch_changes(
+    snapshot: &Snapshot<'_>,
+    generation: u64,
+    batch: u64,
+    max_bytes: usize,
+) -> Result<Option<BatchChanges>> {
+    let db = snapshot.db();
+    check_generation(db, generation)?;
+    let records = db.query(
+        "SELECT record FROM batch_log WHERE batch = ? AND length(record) <= ?",
+        params![sql_position(batch)?, max_bytes],
+        |row| row.get::<_, Vec<u8>>(0),
+    )?;
+    let Some(bytes) = records.first() else {
+        return Ok(None);
+    };
+    let (record, _) = decode_at(batch, bytes)?;
+    Ok(Some(BatchChanges {
+        prior_rows: record.prior_rows,
+        plane_records: record.plane_records,
+    }))
+}
+
 /// Checks catalog references and embedded plans before upgrading a store (STORE-71).
 /// Only source installs need their external evidence to recover plan bytes.
 pub(crate) fn check_replay_plans(
@@ -401,6 +432,9 @@ pub fn rebuild_render(
     let mut boundary = None;
     let rows = rewind(snapshot, head, batch, relations, None, |record| {
         for plane in &record.plane_records {
+            if let super::PlaneRecord::Membership { previous } = plane {
+                boundary = Some(previous.saturating_add(1));
+            }
             if let super::PlaneRecord::Space { record, .. } = plane
                 && let Some(position) = crate::space::replay::Changes::first_member_change(record)?
             {

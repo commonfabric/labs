@@ -19,6 +19,7 @@ use std::{cell::RefCell, collections::VecDeque};
 
 pub(super) struct Edit<'a> {
     pub input: InputId,
+    pub part: bool,
     pub base: u64,
     pub changes: Vec<Replacement>,
     pub history: &'a collaborative::History,
@@ -36,6 +37,7 @@ pub(super) fn edit_text(
 ) -> HostResult<Result<u64, Invalid>> {
     let Edit {
         input,
+        part,
         base,
         changes,
         history,
@@ -45,7 +47,13 @@ pub(super) fn edit_text(
         return Ok(Err(Invalid::Invalid));
     };
     let field = collaborative::field(plan, address);
-    let version = match overlay.edit_text(result, field, Some(base), changes.clone())? {
+    let version = match overlay.edit_text_of(
+        result,
+        field,
+        Some(base),
+        changes.clone(),
+        part.then_some(plan),
+    )? {
         Ok(version) => version,
         Err(e) => return Ok(Err(e)),
     };
@@ -325,11 +333,12 @@ impl Edits {
             }
             let Some(data) = world.rows.get(&row_key) else {
                 if before.is_some() {
-                    if plan
-                        .interface
-                        .field_scopes
-                        .iter()
-                        .any(|(column, scope)| column.relation == r && *scope == Scope::PerUser)
+                    if !plan.sub_plans.is_empty()
+                        || plan
+                            .interface
+                            .field_scopes
+                            .iter()
+                            .any(|(column, scope)| column.relation == r && *scope == Scope::PerUser)
                     {
                         result.remove_owned.push(row_key.id);
                     }
@@ -1041,6 +1050,7 @@ export default pattern((s:PatternState<Note>)=>({body:s.body,[UI]:<cf-code-edito
                     } else {
                         let edit = Edit {
                             input,
+                            part: false,
                             base: 0,
                             history: &projection.history,
                             changes: vec![Replacement {

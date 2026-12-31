@@ -87,10 +87,7 @@ impl Home {
 
     /// The configuration. A home with none has an empty one.
     pub fn configuration(&self) -> Result<Configuration, String> {
-        // The file says whose commands have authority, and holds no secret.
-        let configuration: Configuration = read(&self.configuration_file(), Exposure::Read)?;
-        configuration.check()?;
-        Ok(configuration)
+        read(&self.configuration_file(), Exposure::Read)
     }
 
     /// The named profiles. A home with no file of them has none.

@@ -8,6 +8,7 @@ import { changedReview, type UnseenReview } from "@commonfabric/client";
 import {
   filesForView,
   holderLocation,
+  mountPattern,
   refusalMessage,
 } from "../src/row/mount.ts";
 import { binaryRecords } from "@commonfabric/client/host";
@@ -29,6 +30,7 @@ import {
   type EventMessage,
   type EventOutcome,
   type FirstMessage,
+  FrameWriter,
   joseToBeSigned,
   jws,
   readCoseSign1,
@@ -874,6 +876,80 @@ describe("Compiled-row shell", () => {
     socket.close();
   });
 
+  for (const removed of [true, false]) {
+    const name = removed
+      ? "unsubscribes a view that left before its first screen arrived"
+      : "unsubscribes a view whose first screen names another instance";
+    it(name, async () => {
+      const { server, device, socket, listening, welcome } = await handshake();
+      const pending = connectDevice(
+        server,
+        device,
+        device.principal,
+        () => Promise.resolve(),
+      );
+      await listening;
+      welcome();
+      const connection = await pending;
+      const { original } = run(disk());
+      try {
+        using sent = stub(socket, "send", () => {});
+        const root = { isConnected: true };
+        const opening = mountPattern(
+          root as HTMLElement,
+          {
+            space: "aa".repeat(32),
+            instance: "bb".repeat(32),
+            view: 1,
+            subId: 1,
+            includeChanges: false,
+            parameters: new Uint8Array(),
+            window: { cursor: new Uint8Array(), count: 10 },
+          },
+          { worker: "/worker.js", wasm: "/core.wasm" },
+          server,
+          device,
+          original,
+          connection,
+          reportError,
+        );
+        const request = decodeClientMessage(sent.calls[0].args[0]);
+        if (request.kind !== "subscribe" || !request.instance) {
+          throw new Error("Expected a view of an instance");
+        }
+        root.isConnected = !removed;
+        const ids = new FrameWriter("payload");
+        ids.identifier("cc");
+        ids.text(device.principal);
+        ids.identifier(request.space);
+        ids.identifier(removed ? request.instance : "dd".repeat(32));
+        const screen = {
+          ...first(1n, request.subId),
+          requestId: request.requestId,
+          identifiers: ids.finish(),
+        };
+        connection.engine.receive(screen, encodeMessage(screen));
+
+        if (removed) {
+          expect(await opening).toBeUndefined();
+        } else {
+          await expect(opening).rejects.toThrow(
+            "Unexpected pattern subscription target",
+          );
+        }
+        expect(sent.calls).toHaveLength(2);
+        expect(decodeClientMessage(sent.calls[1].args[0])).toEqual({
+          kind: "unsubscribe",
+          subId: request.subId,
+        });
+        expect(socket.readyState).toBe(WebSocket.OPEN);
+      } finally {
+        original.close();
+        socket.close();
+      }
+    });
+  }
+
   it("rejects a mount that cannot open, and does not call that a lost connection", async () => {
     const { server, device, socket, listening } = await handshake();
     const connections: boolean[] = [];
@@ -1617,24 +1693,6 @@ describe("Compiled-row shell", () => {
     }
   });
 
-  it("keeps one waiter per action and releases it when the session closes", async () => {
-    const { original, events } = run(disk());
-    await original.boot();
-    expect(original.paused).toBe(false);
-    const seen: number[] = [];
-    const detach = original.watch(() => seen.push(original.pending.length));
-    const pending = original.invoke(events[0], "Edit");
-    await expect(original.invoke(events[0], "Edit")).rejects.toThrow(
-      "Duplicate submission",
-    );
-    detach();
-    original.submit(events[1], "Next edit");
-    expect(seen).toEqual([1]);
-    original.close();
-    await expect(pending).rejects.toThrow("Session closed");
-    expect(original.paused).toBe(true);
-  });
-
   it("sends waiting events before the tab closes its connection", async () => {
     const { original, events, sent } = run(disk());
     await original.boot();
@@ -1863,6 +1921,233 @@ describe("Compiled-row shell", () => {
       original.submit(events[1], "Edit");
       await original.reconnected(second);
       expect(recovered.slice(2)).toEqual(["second e2"]);
+    } finally {
+      original.close();
+    }
+  });
+
+  for (const close of [false, true]) {
+    const what = close
+      ? "stops looking up actions if the session closes while a view joins"
+      : "gives a view that joins during recovery the earlier receipts too";
+    it(what, async () => {
+      const { original, peer, events } = run(disk());
+      const second = Promise.withResolvers<void>();
+      const reply = Promise.withResolvers<void>();
+      const subscribed = Promise.withResolvers<void>();
+      const settled = Promise.withResolvers<void>();
+      let ready = false;
+      const asked: string[] = [];
+      peer.queryOutcome = async ({ clientEventId }) => {
+        if (clientEventId === "e3") expect(ready).toBe(true);
+        asked.push(clientEventId);
+        if (clientEventId === "e2") {
+          second.resolve();
+          await reply.promise;
+        }
+        return {
+          kind: "found",
+          outcome: { kind: "undisclosed", generation: 1n, clientEventId },
+        };
+      };
+      try {
+        await original.boot();
+        original.submit(events[0], "Edit");
+        original.submit(events[1], "Edit", ["e1"]);
+        original.submit(events[2], "Edit", ["e1", "e2"]);
+        const detach = original.watch(() => {
+          if (original.pending.length === 1) settled.resolve();
+        });
+        const early: string[] = [];
+        const late: string[] = [];
+        const moving = original.reconnected(
+          (answer) => {
+            early.push(answer.clientEventId);
+          },
+          undefined,
+          Promise.resolve(),
+        );
+        await second.promise;
+        expect(original.awaitingOutcome("e1")).toBe(false);
+        expect(original.awaitingOutcome("e2")).toBe(true);
+        const joined = original.reconnected(
+          (answer) => {
+            late.push(answer.clientEventId);
+          },
+          undefined,
+          subscribed.promise,
+        );
+        expect(joined).toBe(moving);
+        reply.resolve();
+        await settled.promise;
+        detach();
+        expect(asked).toEqual(["e1", "e2"]);
+        expect(late).toEqual([]);
+        if (close) {
+          original.close();
+        } else {
+          ready = true;
+          subscribed.resolve();
+        }
+        await joined;
+        expect(asked).toEqual(close ? ["e1", "e2"] : ["e1", "e2", "e3"]);
+        expect(early).toEqual(asked);
+        expect(late).toEqual(asked);
+        expect(original.awaitingOutcome("e2")).toBe(false);
+      } finally {
+        reply.resolve();
+        subscribed.resolve();
+        original.close();
+      }
+    });
+  }
+
+  it("can flush after a failed reload interrupts the last subscription", async () => {
+    const { original, peer, events, commits } = run(disk(), true);
+    const waiting = Promise.withResolvers<void>();
+    const joining = Promise.withResolvers<void>();
+    peer.queryOutcome = ({ clientEventId }) => {
+      original.reconnected(() => {}, undefined, waiting.promise);
+      return Promise.resolve({
+        kind: "found",
+        outcome: { kind: "undisclosed", generation: 1n, clientEventId },
+      });
+    };
+    try {
+      await original.boot();
+      original.submit(events[0], "Edit");
+      const detach = original.watch(() => {
+        if (!original.pending.length) joining.resolve();
+      });
+      const moved = original.reconnected();
+      await joining.promise;
+      detach();
+      await expect(original.reload()).rejects.toThrow("digest mismatch");
+      await moved;
+      original.submit(events[2], "Edit", ["e1"]);
+      expect(commits).toEqual(["e1", "e3"]);
+    } finally {
+      waiting.resolve();
+      original.close();
+    }
+  });
+
+  it("keeps one waiter per action and releases it when the session closes", async () => {
+    const { original, events } = run(disk());
+    await original.boot();
+    expect(original.paused).toBe(false);
+    const seen: number[] = [];
+    const detach = original.watch(() => seen.push(original.pending.length));
+    const pending = original.invoke(events[0], "Edit");
+    await expect(original.invoke(events[0], "Edit")).rejects.toThrow(
+      "Duplicate submission",
+    );
+    detach();
+    original.submit(events[1], "Next edit");
+    expect(seen).toEqual([1]);
+    original.close();
+    await expect(pending).rejects.toThrow("Session closed");
+    expect(original.paused).toBe(true);
+  });
+
+  it("does not restart recovery after the last view closes", async () => {
+    const { original, peer, events } = run(disk());
+    let asked = 0;
+    peer.queryOutcome = ({ clientEventId }) => {
+      asked++;
+      return Promise.resolve({
+        kind: "found",
+        outcome: { kind: "undisclosed", generation: 1n, clientEventId },
+      });
+    };
+    await original.boot();
+    original.submit(events[0], "Edit");
+    const view = Promise.withResolvers<void>();
+    const moved = original.reconnected(() => {}, undefined, view.promise);
+    original.close();
+    view.resolve();
+    await moved;
+    expect(asked).toBe(0);
+  });
+
+  it("releases a subscription that arrives after close", async () => {
+    const { original, events } = run(disk());
+    await original.boot();
+    original.submit(events[0], "Edit");
+    original.close();
+    const view = Promise.withResolvers<void>();
+    try {
+      await original.reconnected(() => {}, undefined, view.promise);
+      expect(original.pending).toHaveLength(1);
+    } finally {
+      view.resolve();
+    }
+  });
+
+  it("gives an existing view the receipt recovered during boot", async () => {
+    const { original, peer, events } = run(disk());
+    peer.queryOutcome = ({ clientEventId }) =>
+      Promise.resolve({
+        kind: "found",
+        outcome: { kind: "undisclosed", generation: 1n, clientEventId },
+      });
+    try {
+      await original.boot();
+      const receipts: string[] = [];
+      await original.reconnected((outcome) => {
+        receipts.push(outcome.clientEventId);
+      });
+      original.submit(events[0], "Edit");
+      await original.boot();
+      expect(receipts).toEqual(["e1"]);
+      expect(original.pending).toEqual([]);
+    } finally {
+      original.close();
+    }
+  });
+
+  it("reconnects before the view is ready when no action needs an answer", async () => {
+    const { original, events, commits } = run(disk());
+    const view = Promise.withResolvers<void>();
+    try {
+      await original.boot();
+      original.disconnected();
+      await original.reconnected(undefined, undefined, view.promise);
+      view.resolve();
+      original.submit(events[0], "Edit");
+      expect(commits).toEqual(["e1"]);
+    } finally {
+      view.resolve();
+      original.close();
+    }
+  });
+
+  it("asks for outcomes only after every view that moves has subscribed", async () => {
+    const { original, peer, events } = run(disk());
+    let asked = 0;
+    peer.queryOutcome = ({ clientEventId }) => {
+      asked++;
+      return Promise.resolve({
+        kind: "found",
+        outcome: { kind: "undisclosed", generation: 1n, clientEventId },
+      });
+    };
+    const views = [0, 1].map(() => Promise.withResolvers<void>());
+    try {
+      await original.boot();
+      original.submit(events[0], "Edit");
+      const moved = Promise.all(
+        views.map((view) =>
+          original.reconnected(() => {}, undefined, view.promise)
+        ),
+      );
+      views[0].resolve();
+      await Promise.all([views[0].promise]);
+      expect(asked).toBe(0);
+      views[1].resolve();
+      await moved;
+      expect(asked).toBe(1);
+      expect(original.pending).toEqual([]);
     } finally {
       original.close();
     }

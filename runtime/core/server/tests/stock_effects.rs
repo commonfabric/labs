@@ -29,6 +29,7 @@ use std::{
 
 use commonfabric_core_exec::outbox::State;
 use commonfabric_core_ir::plan::*;
+use commonfabric_core_protocol::payload::{Edit, decode_projection};
 use commonfabric_core_server::{
     connectors::{
         OutboxDispatcher,
@@ -1652,10 +1653,22 @@ async fn answer_after(trim: impl FnOnce(Store) -> Store, applied: usize) {
         Sink::reply(sink.accept().await).await;
     }
     assert_eq!((sink.attempts.len(), sink.keys.len()), (4, 2));
-    // Another member sees each answer that runs and can still act.
-    for _ in 0..applied {
-        settled(&mut neighbor).await;
+    // Several answers can reach the neighbor in one publication (EFFECT-83).
+    let mut seen = BTreeSet::new();
+    while seen.len() < applied {
+        let delta = settled(&mut neighbor).await;
+        let changes = decode_projection(&delta, true).unwrap();
+        for edit in changes.values().flatten() {
+            if let Edit::Update { id, fields, .. } = edit {
+                assert_eq!(
+                    fields[&fixture::KEY.0].as_ref().unwrap().value,
+                    Some(Stored::Int(0))
+                );
+                assert!(seen.insert(*id));
+            }
+        }
     }
+    assert_eq!(seen.len(), applied);
     send_event(&mut neighbor, 10, hash, &[9; 32]).await;
     let sent = outcome(&mut neighbor, &[9; 32]).await;
     assert!(matches!(sent, Outcome::Committed { .. }), "{sent:?}");

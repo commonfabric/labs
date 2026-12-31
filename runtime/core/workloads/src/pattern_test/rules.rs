@@ -9,7 +9,6 @@ use commonfabric_core_exec::{
     demand::Consumer,
     firing::{self, Allowance, CREATOR_LOST_ACCESS, HOP_LIMIT, Marker, Outcome, Passes, Used},
     issues::{self, Event, Failure, Sent},
-    outbox::OutboxResponse,
     requests::Host,
 };
 use commonfabric_core_ir::identity::Id as RowId;
@@ -293,11 +292,7 @@ pub(super) fn receive(
         });
     let mut overlay = EventOverlay::new(EventOutcome::Accepted(vec![]));
     if let Some(mut row) = row {
-        let bytes = match &response.response {
-            OutboxResponse::Ok(bytes) => Some(bytes.as_slice()),
-            _ => None,
-        };
-        firing::answer(plan, output, &task.schema, bytes, &mut row).map_err(debug)?;
+        firing::answer(plan, output, &task.schema, &response.response, &mut row).map_err(debug)?;
         let mut class = response.label;
         if task.unbounded {
             let mut classes = LabelStore::open(out.store()).map_err(debug)?;
@@ -440,8 +435,8 @@ impl Runner<'_> {
             .filter(|&session| self.role(session).is_some())
     }
 
-    /// Evaluates the query of `rule` and sends the requests that it reads, as
-    /// the `runner` of its events.
+    /// Evaluates the query of `rule` for all rows and sends the requests that it
+    /// reads, as the `runner` of its events.
     fn rule_events(
         &mut self,
         cause: Causing,
@@ -456,14 +451,27 @@ impl Runner<'_> {
             snap.world.requests = host.clone().map(|host| host as Rc<dyn Host>);
             let plan = self.instances[index].plan.verified();
             let due = Allowance::at(&plan.rules[&rule].budget, self.time).renews_at();
-            let sent = issues::trigger(
-                &plan,
-                &mut snap.world,
-                &snap.session,
-                &snap.identity,
-                rule,
-                &mut self.labels,
-            );
+            let mut evaluate = |turn| {
+                issues::trigger(
+                    &plan,
+                    &mut snap.world,
+                    &snap.session,
+                    &snap.identity,
+                    rule,
+                    turn,
+                    &mut self.labels,
+                )
+            };
+            // A server lets other events run between the turns of a long list.
+            let mut sent = evaluate(Default::default());
+            while let Ok(rows) = &mut sent
+                && !rows.left.is_over()
+            {
+                match evaluate(std::mem::take(&mut rows.left)) {
+                    Ok(next) => rows.append(next),
+                    Err(failure) => sent = Err(failure),
+                }
+            }
             // The chain waits for these also where the query as a whole waits.
             for request in host.iter().flat_map(|host| host.pending.take()) {
                 self.rules.wait(request, cause.0);
@@ -512,7 +520,9 @@ impl Runner<'_> {
         let definition = &plan.rules[&rule];
         let handler = definition.handler;
         let name = call(&plan, rule);
-        let Sent { mut events, failed } = match sent {
+        let Sent {
+            mut events, failed, ..
+        } = match sent {
             Ok(sent) => sent,
             Err(Failure::Waiting) => return Ok(()),
             // Another member's commit can still send this event.
@@ -697,7 +707,11 @@ impl Runner<'_> {
             class,
             (None, outcome(error)),
         );
-        let row = marker.row(self.store.indexes(relation).map_err(debug)?);
+        let row = marker.row(
+            &plan,
+            firing.rule,
+            self.store.indexes(relation).map_err(debug)?,
+        );
         let target = EventTarget {
             instance: instance.id,
             handler: plan.rules[&firing.rule].handler.0,

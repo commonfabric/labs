@@ -226,6 +226,25 @@ impl Creation<'_> {
     }
 }
 
+/// Two paths to the same inner application name different state.
+pub fn part_site(parent: Option<SiteId>, site: SiteId) -> SiteId {
+    let Some(parent) = parent else { return site };
+    let mut path = b"CF/part/site/1".to_vec();
+    path.extend(parent.0);
+    path.extend(site.0);
+    SiteId(commonfabric_core_ir::bundle::content_hash(&path))
+}
+
+/// The stable column of a sparse state relation. A save looks for the
+/// same key that the writer used, including after a change to the markup.
+pub fn state_column(site: SiteId, relation: RelationId, field: FieldId) -> SiteId {
+    let mut bytes = b"CF/part/column/1".to_vec();
+    bytes.extend(site.0);
+    bytes.extend(relation.0.to_be_bytes());
+    bytes.extend(field.0.to_be_bytes());
+    SiteId(commonfabric_core_ir::bundle::content_hash(&bytes))
+}
+
 /// Shared state declaration for one per-row application.
 pub struct State {
     pub lineage: LineageId,

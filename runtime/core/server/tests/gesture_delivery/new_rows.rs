@@ -75,6 +75,49 @@ async fn press_twice(scope: &str, add: &str, list: List) -> (Harness, Delivery) 
     (app, answer)
 }
 
+#[tokio::test]
+async fn the_directory_resolves_a_new_row_only_for_the_tab_that_added_it() {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+    let plan = compile(&lines("PerSpace", &format!(r#"put("mine"); {CHOOSE}"#)));
+    let signers = [1, 1];
+    let dir = Harness::seed(&plan, &signers);
+    let count = Arc::new(AtomicUsize::new(0));
+    let policy = commonfabric_core_server::directory::CreationPolicy {
+        force_directory: Some(count.clone()),
+        ..Default::default()
+    };
+    let mut app = Harness::start_with_policy(dir, plan, &signers, Some(policy)).await;
+    let added = app.submit(0, click("Add"));
+    let pressed = app.submit(0, click("Strike"));
+    let dependencies = pressed.event.as_ref().unwrap().dependencies.clone();
+    assert_eq!(
+        dependencies,
+        [added.event.as_ref().unwrap().client_event_id.clone()]
+    );
+    assert!(matches!(
+        app.settle(added).await.outcome,
+        Some(Outcome::Committed { .. })
+    ));
+    let answer = app.settle(pressed).await;
+    assert!(
+        matches!(answer.outcome, Some(Outcome::Committed { .. })),
+        "{:?}",
+        answer.outcome
+    );
+    assert_eq!(texts(app.view(0), "p"), ["mine:struck"]);
+    let mut other = app.submit(1, click("Close"));
+    other.event.as_mut().unwrap().dependencies = dependencies;
+    let result = app.settle(other).await;
+    assert!(
+        matches!(result.outcome, Some(Outcome::Rejected { reason } | Outcome::Refused { reason }) if reason.class() == ReasonClass::Dependency)
+    );
+    assert_eq!(count.load(Ordering::Relaxed), 3);
+    app.shutdown().await;
+}
+
 /// The person is told that the press did not count, and it changed no row.
 fn refused(app: &Harness, answer: &Delivery, class: ReasonClass, name: &str) {
     let Some(Outcome::Refused { reason }) = &answer.outcome else {

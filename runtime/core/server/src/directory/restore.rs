@@ -1,7 +1,7 @@
 //! SERVER-48 recovery information survives replacing the database with an
 //! older backup. SQLite remains the authority during ordinary execution.
 use super::create::replace;
-use crate::HostResult;
+use crate::{HostResult, lifecycle::chain::SessionLimits};
 use commonfabric_core_exec::outbox::RequestId;
 use commonfabric_core_kernel::FactoredLabel;
 use commonfabric_core_store::{
@@ -16,6 +16,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
     path::{Path, PathBuf},
+    sync::Arc,
 };
 
 #[derive(Default, Serialize, Deserialize)]
@@ -1132,6 +1133,27 @@ pub(super) fn transfer_engine_intent(
     Ok(cut)
 }
 
+/// The limits of a scan caused by a change in another instance.
+#[derive(Clone, Serialize, Deserialize)]
+pub(super) struct Follow {
+    /// A read or a change in another space can start a chain without a
+    /// press in the local batch.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub presses: Vec<String>,
+    /// An immediate scan has no timer to restore.
+    pub immediate: bool,
+    /// A forwarded event changed the instance itself.
+    pub changed: bool,
+    /// A superseded cause can send only the creator's events.
+    pub personal: bool,
+    /// The depth of the next event, also when a retry keeps only some rules.
+    pub depth: u32,
+    /// Other changes that happened while this scan waited. Only a call
+    /// that reads such a change follows it in the chain (VIEW-70).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub inputs: BTreeMap<[u8; 32], u32>,
+}
+
 // The internal event retains the original batch and plan. Its ingress
 // identifies the exact candidates still eligible on a later projection.
 #[derive(Serialize, Deserialize)]
@@ -1157,7 +1179,18 @@ pub(super) struct DeferredScan {
     /// The rule firings that a scan follows which runs as a whole (VIEW-70).
     #[serde(default)]
     pub depth: u32,
+    /// The rules that have rows of their list left for a later turn, and where each
+    /// of them goes on.
+    #[serde(default)]
+    pub unfinished: Unfinished,
+    /// The change that queued this scan. Positional records must keep
+    /// the writer, deadline and targets first.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub follow: Option<Follow>,
 }
+
+/// For each rule, the last common row and the last other row that had a turn.
+pub(super) type Unfinished = BTreeMap<u32, [Option<[u8; 32]>; 2]>;
 
 // Only a still-pending local source identifies a withdrawn candidate.
 // Refused events consume the source and retain their writer pin.
@@ -1290,6 +1323,8 @@ impl IssueWriter {
             session: self.session,
             proof: self.proof.clone(),
             presses: vec![],
+            // Who refuses the event needs only their name.
+            limits: None,
         }
     }
 
@@ -1565,14 +1600,38 @@ pub(super) fn unpin_issue(database: &Path, cause: i64, target: EventTarget) -> H
     Ok(())
 }
 
+/// As the commit does for the scans that it asks for. Some answers are committed
+/// where no batch can record more. The record is then written before the commit.
+pub(super) fn record_scan_limits(
+    database: &Path,
+    scans: &[(u64, Arc<SessionLimits>)],
+) -> HostResult<()> {
+    let mut db = space_writer(database)?;
+    let tx = db.transaction()?;
+    // An earlier commit with such a record can have failed.
+    tx.execute(
+        "DELETE FROM scan_limits WHERE NOT EXISTS(
+           SELECT 1 FROM events e WHERE e.ingress=scan_limits.ingress)",
+        [],
+    )?;
+    for (ingress, limits) in scans {
+        let row = params![ingress, limits.name, limits.bytes];
+        tx.execute("INSERT OR REPLACE INTO scan_limits VALUES(?,?,?)", row)?;
+    }
+    tx.commit()?;
+    Ok(())
+}
+
 /// Records that a chain that `person` began waits for the answers to `requests`.
+/// `person` can be the name of `limits`, those of the session that began it. The
+/// limits are stored with the record.
 /// A request is named by its stored response, or by the random seed of the event
 /// that made it. The record is written before the commit that makes a request, so
 /// the answer always finds it. If that commit fails, the record has no request.
 pub(super) fn record_causes(
     store: &binding::Store,
     requests: &BTreeSet<[u8; 32]>,
-    person: PrincipalId,
+    (person, limits): (PrincipalId, Option<&SessionLimits>),
 ) -> HostResult<()> {
     let mut new = Vec::new();
     for request in requests {
@@ -1580,7 +1639,7 @@ pub(super) fn record_causes(
             new.push(request);
         }
     }
-    write_causes(store, &new, Some(person), false)
+    write_causes(store, &new, Some((person, limits)), false)
 }
 
 /// As `record_causes`, for `requests` that have no stored response and so have
@@ -1591,21 +1650,111 @@ pub(super) fn record_causes(
 pub(super) fn replace_causes(
     store: &binding::Store,
     requests: &BTreeSet<[u8; 32]>,
-    person: Option<PrincipalId>,
+    person: Option<(PrincipalId, Option<&SessionLimits>)>,
 ) -> HostResult<()> {
     let mut stale = Vec::new();
     for request in requests {
-        if store.request_causes(request)? != person.as_slice() {
+        if store.request_causes(request)? != person.map(|(person, _)| person).as_slice() {
             stale.push(request);
         }
     }
     write_causes(store, &stale, person, true)
 }
 
+/// Forgets who waited for the answer that `event` has brought: those who waited
+/// for the row `row`, and those of the act that made the request in `batch`, once
+/// that act waits for no other answer. Limits that nothing names go too.
+pub(super) fn forget_causes(
+    store: &binding::Store,
+    (row, act): (Option<[u8; 32]>, Option<[u8; 32]>),
+    batch: u64,
+) -> HostResult<()> {
+    let mut db = space_writer(store.path())?;
+    let tx = db.transaction()?;
+    let waits = "SELECT EXISTS(
+           SELECT 1 FROM outbox WHERE binding IS NOT NULL AND state IN (0,1,2) AND batch=?1)
+         OR EXISTS(
+           SELECT 1 FROM outbox o JOIN outbox_responses r ON r.request_id=o.idempotency_key
+           JOIN events e USING(ingress)
+           WHERE o.binding IS NOT NULL AND o.state IN (3,4,5,6) AND o.batch=?1
+           AND e.outcome IS NULL)";
+    let act = match act {
+        Some(act) if !tx.query_row(waits, [batch], |r| r.get::<_, bool>(0))? => Some(act),
+        _ => None,
+    };
+    delete_causes(&tx, row.into_iter().chain(act))?;
+    tx.commit()?;
+    Ok(())
+}
+
+/// As [`forget_causes`], when a space opens. A commit that failed, or a server that
+/// stopped after an answer, leaves records that no request needs.
+pub(crate) fn forget_unused_causes(outbox: &Outbox) -> HostResult<()> {
+    use commonfabric_core_store::{events::pending_internal, log::read_batch};
+    let store = outbox.store();
+    let mut requests = store.awaited_requests()?;
+    if requests.is_empty() {
+        return Ok(());
+    }
+    let mut waiting = outbox.ready()?;
+    let mut reader = store.reader()?;
+    for entry in reader.read(pending_internal)? {
+        let answer = outbox.response_for_ingress(entry.event.ingress())?;
+        waiting.extend(answer.map(|answer| answer.request_id));
+    }
+    let mut batches = BTreeSet::new();
+    for id in waiting {
+        let Some(request) = outbox.request(id)? else {
+            continue;
+        };
+        if let Some(row) = &request.binding.owning_row {
+            requests.remove(row);
+        }
+        if !batches.insert(request.batch) {
+            continue;
+        }
+        let batch = reader.read(|s| {
+            let generation = s.image_positions()?.generation;
+            read_batch(s, generation, request.batch)
+        })?;
+        for act in batch.into_iter().flat_map(|batch| batch.events) {
+            requests.remove(&act.random_seed);
+        }
+    }
+    if requests.is_empty() {
+        return Ok(());
+    }
+    let mut db = space_writer(store.path())?;
+    let tx = db.transaction()?;
+    delete_causes(&tx, requests)?;
+    tx.commit()?;
+    Ok(())
+}
+
+fn delete_causes(
+    tx: &rusqlite::Transaction<'_>,
+    requests: impl IntoIterator<Item = [u8; 32]>,
+) -> HostResult<()> {
+    let mut delete = tx.prepare("DELETE FROM request_causes WHERE request=? RETURNING person")?;
+    let mut limits = tx.prepare(
+        "DELETE FROM cause_limits WHERE name=?1
+         AND NOT EXISTS(SELECT 1 FROM request_causes WHERE person=?1)",
+    )?;
+    for request in requests {
+        let people = delete
+            .query_map([request], |r| r.get(0))?
+            .collect::<Result<Vec<[u8; 32]>, _>>()?;
+        for name in people {
+            limits.execute([name])?;
+        }
+    }
+    Ok(())
+}
+
 fn write_causes(
     store: &binding::Store,
     requests: &[&[u8; 32]],
-    person: Option<PrincipalId>,
+    person: Option<(PrincipalId, Option<&SessionLimits>)>,
     replace: bool,
 ) -> HostResult<()> {
     if requests.is_empty() {
@@ -1613,11 +1762,17 @@ fn write_causes(
     }
     let mut connection = space_writer(store.path())?;
     let tx = connection.transaction()?;
+    if replace {
+        delete_causes(&tx, requests.iter().map(|request| **request))?;
+    }
+    if let Some((_, Some(limits))) = person {
+        tx.execute(
+            "INSERT OR IGNORE INTO cause_limits VALUES(?,?)",
+            params![limits.name, limits.bytes],
+        )?;
+    }
     for request in requests {
-        if replace {
-            tx.execute("DELETE FROM request_causes WHERE request=?", [request])?;
-        }
-        if let Some(person) = person {
+        if let Some((person, _)) = person {
             tx.execute(
                 "INSERT OR IGNORE INTO request_causes VALUES(?,?)",
                 params![request, person.0],
@@ -2315,10 +2470,10 @@ mod tests {
         let [first, second, third] = [3, 1, 2].map(|n| PrincipalId([n; 32]));
         let request = [7; 32];
         let requests = BTreeSet::from([request]);
-        replace_causes(&store, &requests, Some(first))?;
-        replace_causes(&store, &requests, Some(second))?;
-        record_causes(&store, &requests, third)?;
-        record_causes(&store, &requests, second)?;
+        replace_causes(&store, &requests, Some((first, None)))?;
+        replace_causes(&store, &requests, Some((second, None)))?;
+        record_causes(&store, &requests, (third, None))?;
+        record_causes(&store, &requests, (second, None))?;
         assert_eq!(store.request_causes(&request)?, [second, third]);
         replace_causes(&store, &requests, None)?;
         assert!(store.request_causes(&request)?.is_empty());
@@ -2408,6 +2563,7 @@ mod tests {
         let scan: DeferredScan = rmp_serde::from_slice(&bytes)?;
         assert_eq!((scan.deadline, scan.targets), (3, targets));
         assert!(scan.failed.is_empty());
+        assert!(scan.follow.is_none());
         Ok(())
     }
 
@@ -2665,6 +2821,35 @@ fn legacy_history_covers_the_authority_checkpoint() -> HostResult<()> {
         params![record.position, rmp_serde::to_vec(&record)?],
     )?;
     assert!(covers(&log, &state)?);
+    Ok(())
+}
+
+#[test]
+fn a_membership_change_without_a_pattern_covers_its_checkpoint() -> HostResult<()> {
+    let dir = tempfile::tempdir()?;
+    let log = entries(&dir.path().join("log"))?;
+    // Positional history has eight fields for a change with no sending plan.
+    let mut change = (
+        1u64,
+        [0u8; 16],
+        None::<u8>,
+        "Everyone",
+        None::<u8>,
+        Some("Reader"),
+        "Projection",
+        None::<u8>,
+    );
+    let bytes = rmp_serde::to_vec(&([0u8; 32], 1u64, Some(change), None::<u8>))?;
+    let state = Restore {
+        authority: vec![rmp_serde::from_slice(&bytes)?],
+        ..Default::default()
+    };
+    log.execute("INSERT INTO history VALUES(1,?)", [bytes])?;
+    assert!(covers(&log, &state)?);
+    change.5 = Some("Writer");
+    let wrong = rmp_serde::to_vec(&([0u8; 32], 1u64, Some(change), None::<u8>))?;
+    log.execute("UPDATE history SET record=?", [wrong])?;
+    assert!(!covers(&log, &state)?);
     Ok(())
 }
 

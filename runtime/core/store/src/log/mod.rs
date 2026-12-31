@@ -5,6 +5,8 @@
 pub(crate) mod arguments;
 mod codec;
 mod history;
+mod rights;
+pub use rights::LaterRights;
 
 use std::collections::BTreeMap;
 
@@ -24,8 +26,9 @@ use crate::{
 pub use codec::CodecError;
 pub(crate) use history::rebuild_with_senders;
 pub use history::{
-    RebuiltState, RenderState, batch_header, batch_time, history_floor, last_time, read_batch,
-    rebuild_at_batch, rebuild_at_positions, rebuild_render, trim_batch_log,
+    BatchChanges, RebuiltState, RenderState, batch_changes, batch_header, batch_time,
+    history_floor, last_time, read_batch, rebuild_at_batch, rebuild_at_positions, rebuild_render,
+    trim_batch_log,
 };
 
 /// The identity and positions assigned to a committed batch.
@@ -499,6 +502,8 @@ pub enum PlaneRecord {
         #[serde(with = "serde_bytes")]
         instance: [u8; 32],
     },
+    /// Member position just before a handler wrote the member relation.
+    Membership { previous: u64 },
 }
 
 /// The sole history record for a commit (STORE-31).

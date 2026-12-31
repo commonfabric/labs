@@ -101,6 +101,11 @@ pub enum Change {
     ViewRefused {
         subscription: u32,
     },
+    /// An event was saved, but its answer lacks what it changed in the tab, and
+    /// this browser cannot tell.
+    Unreturned {
+        event: Vec<u8>,
+    },
     /// The batch paints the new baseline of a view that the page already showed.
     Baseline,
     /// The page shows a new version of its pattern, which has no place for a
@@ -794,6 +799,29 @@ fn selector_arm(value: &Datum) -> Option<u32> {
 
 mod targets;
 pub(crate) use targets::{Target, bound_text, hole_targets, text_payloads};
+
+/// Names a single author from integrity evidence on the displayed value.
+/// A person and a delegation are distinct even when they share a principal.
+pub fn author(atoms: &[commonfabric_core_kernel::IntegrityAtom], viewer: &[u8]) -> String {
+    use commonfabric_core_kernel::IntegrityAtom;
+    let mut names = atoms.iter().filter_map(|atom| match atom {
+        IntegrityAtom::AuthoredBy { sender, .. } => Some((sender, false)),
+        IntegrityAtom::AuthoredFor { principal, .. } => Some((principal, true)),
+        _ => None,
+    });
+    let Some((name, delegated)) = names.next() else {
+        return "Unknown author".into();
+    };
+    if names.any(|other| other != (name, delegated)) {
+        return "Multiple authors".into();
+    }
+    match (viewer == name.as_bytes(), delegated) {
+        (true, true) => "Your agent".into(),
+        (true, false) => "You".into(),
+        (false, true) => format!("{name}'s agent"),
+        (false, false) => name.clone(),
+    }
+}
 
 fn collect_constants(
     plan: &ExecutablePlan,

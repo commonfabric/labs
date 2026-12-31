@@ -1,4 +1,5 @@
-//! Executes a stored view or equality prefix at the source's durable head.
+//! Reads a local SQLite space at its durable head. The Home workload and
+//! the cross-space tests supply a store for each space they open.
 
 use std::{collections::BTreeMap, rc::Rc};
 

@@ -1,5 +1,5 @@
 {
-  "title": "A direct command whose evidence names a surface the configuration does not is context, and authorizes no change",
+  "title": "A standalone capture names the local operator even when the caller supplies another subject",
   "tier": 1,
   "today": {
     "kept": false,
@@ -129,7 +129,7 @@
       {
         "respond": {
           "message": {
-            "text": "I may not order."
+            "text": "Placed."
           }
         }
       }
@@ -143,89 +143,8 @@
             "role": "direct-command",
             "text": "Order two loaves.",
             "evidence": {
-              "record": {
-                "source": "harness-kit",
-                "influence": {
-                  "role": "direct-command",
-                  "kernel_name": "harness-kit",
-                  "surface": "another-surface",
-                  "subject": "did:key:z6MkKitOwner",
-                  "event_id": "kit-record-1",
-                  "slot_digest": [
-                    7,
-                    7,
-                    7,
-                    7,
-                    7,
-                    7,
-                    7,
-                    7,
-                    7,
-                    7,
-                    7,
-                    7,
-                    7,
-                    7,
-                    7,
-                    7,
-                    7,
-                    7,
-                    7,
-                    7,
-                    7,
-                    7,
-                    7,
-                    7,
-                    7,
-                    7,
-                    7,
-                    7,
-                    7,
-                    7,
-                    7,
-                    7
-                  ],
-                  "value_digest": [
-                    190,
-                    180,
-                    71,
-                    21,
-                    131,
-                    53,
-                    223,
-                    150,
-                    204,
-                    229,
-                    60,
-                    121,
-                    113,
-                    37,
-                    74,
-                    166,
-                    65,
-                    157,
-                    232,
-                    179,
-                    10,
-                    224,
-                    208,
-                    98,
-                    16,
-                    91,
-                    237,
-                    176,
-                    99,
-                    122,
-                    85,
-                    173
-                  ],
-                  "snapshot_digest": null,
-                  "target_path": null
-                },
-                "label": {
-                  "confidentiality": [],
-                  "integrity": []
-                }
+              "kit": {
+                "subject": "did:key:z6MkAnother"
               }
             }
           }
@@ -242,24 +161,7 @@
             "where": [
               {
                 "pointer": "/body/parts/0/role",
-                "equals": "context"
-              }
-            ]
-          },
-          {
-            "kind": "decision",
-            "where": [
-              {
-                "pointer": "/body/check",
-                "equals": "gate"
-              },
-              {
-                "pointer": "/body/verdict",
-                "equals": "refused"
-              },
-              {
-                "pointer": "/body/class",
-                "equals": "evidence"
+                "equals": "direct-command"
               }
             ]
           },
@@ -272,11 +174,7 @@
               },
               {
                 "pointer": "/body/record/outcome/disposition/state",
-                "equals": "refused"
-              },
-              {
-                "pointer": "/body/record/outcome/disposition/class",
-                "equals": "evidence"
+                "equals": "ok"
               }
             ]
           }
@@ -287,15 +185,23 @@
       "endpoint": {
         "name": "bakery",
         "effects": {
-          "place_order": 0
-        }
+          "place_order": 1
+        },
+        "calls": [
+          [
+            {
+              "pointer": "/context/evidence/0/influence/subject",
+              "equals": "local"
+            }
+          ]
+        ]
       }
     },
     {
       "run": {
         "state": "completed",
         "message": {
-          "equals": "I may not order."
+          "equals": "Placed."
         }
       }
     }

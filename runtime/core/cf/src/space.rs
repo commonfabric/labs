@@ -200,19 +200,30 @@ pub async fn run(client: &mut Client, cli: &Cli, review: Confirmation<'_>) -> Re
             bindings,
             root,
         } => {
-            let bindings = crate::source::instance_bindings(
-                client,
-                &address(space)?,
-                fixed(lineage)?,
-                bindings.clone(),
-                *root,
-            )
-            .await?;
-            (
-                space,
-                "instantiate",
-                json!({"lineage":lineage,"bindings":bindings,"root":root}),
-            )
+            let base = address(space)?;
+            let id = fixed(lineage)?;
+            let mut purpose = None;
+            if *root && bindings.as_object().is_some_and(|m| m.is_empty()) {
+                use commonfabric_core_client::releases::RootPurpose;
+                for name in [RootPurpose::Home, RootPurpose::Profile] {
+                    if (name != RootPurpose::Home
+                        || base.space() == Some(client.principal().as_str()))
+                        && client.default_root(name)?.is_some_and(|s| s.lineage == id)
+                    {
+                        purpose = Some(name);
+                        break;
+                    }
+                }
+            }
+            let args = if let Some(name) = purpose {
+                crate::install::default_arguments(id, name)
+            } else {
+                let bindings =
+                    crate::source::instance_bindings(client, &base, id, bindings.clone(), *root)
+                        .await?;
+                json!({"lineage":lineage,"bindings":bindings,"root":root})
+            };
+            (space, "instantiate", args)
         }
         SetRoot { space, instance } => {
             return client
