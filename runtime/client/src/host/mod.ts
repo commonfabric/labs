@@ -1,3 +1,9 @@
+export {
+  forgetPlans,
+  KeptPlans,
+  preparePlans,
+  updatePlanOwner,
+} from "./kept-plans.ts";
 export { binaryRecords, recordBytes } from "./records.ts";
 export type {
   HostCoreCodec,
@@ -19,6 +25,7 @@ export {
   type FrameScheduler,
 } from "./scheduler.ts";
 export {
+  holdsWrites,
   type RowTransport,
   type RowTransportListener,
   WebSocketRowTransport,

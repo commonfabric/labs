@@ -119,7 +119,14 @@ export const identityAccess =
         value: "ada",
         verifiedAt: "2026-12-01T12:00:00Z",
       }]),
-      cy.sees(control("ul", "").textContent, "github ada"),
+      cy.sees(control("ul", "").textContent, "github ada entered by "),
+      ada.sees(control("note", "Entered by").textContent, "You"),
+      cy.sees(
+        control("note", "Entered by").textContent,
+        (name) =>
+          name !== "Ada" && name !== "You" && name !== "Unknown author" &&
+          name !== "Multiple authors" && name !== "",
+      ),
       ada.sends(card.revokeVerifiedIdentity, { type: "github", value: "ada" }),
       cy.sees(card.verifiedIdentities, []),
       cy.lacks(control("ul", "")),

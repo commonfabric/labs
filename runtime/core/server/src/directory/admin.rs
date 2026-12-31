@@ -4,14 +4,14 @@
 use super::{Peer, application::inputs as arguments, create::Live};
 use crate::{
     lifecycle::now,
-    plans::ReviewCrypto,
     protocol::{EventMessage, ReasonClass, Unsupported},
 };
-use commonfabric_core_abi::space::{decode_evidence, read_arguments};
+use commonfabric_core_abi::space::read_arguments;
+use commonfabric_core_compiler::PlanLock;
 use commonfabric_core_exec::space_instance::{AdminError, MergeVerdict, PrincipalId, Replay, Role};
 use commonfabric_core_ir::{
     identity::Id,
-    plan::{InputId, LineageId},
+    plan::{ExecutablePlan, InputId, LineageId},
 };
 use commonfabric_core_store::{
     binding::Error,
@@ -84,6 +84,81 @@ impl Live {
         Ok(())
     }
 
+    /// Adds the readers that the place of a bound value declares through the
+    /// person who binds it (LABEL-130).
+    fn keep_readers(
+        &mut self,
+        plan: &ExecutablePlan,
+        lock: Option<&[u8]>,
+        bindings: &mut BTreeMap<InputId, Binding>,
+        input: InputId,
+        actor: PrincipalId,
+        owner: Option<Id>,
+    ) -> Result<()> {
+        let value = matches!(
+            bindings.get(&input).map(|binding| &binding.source),
+            Some(Source::Value(_) | Source::Reference(_) | Source::Instance(_))
+        );
+        let mut policies = plan.policies.values();
+        if !value || !policies.any(|policy| policy.confidentiality.names_actor()) {
+            return Ok(());
+        }
+        // The lock names the columns of a plan. Without one it has none.
+        let Some(lock) = lock else {
+            return Ok(());
+        };
+        let lock = std::str::from_utf8(lock).map_err(|_| invalid())?;
+        let lock = PlanLock::parse(lock).map_err(|_| invalid())?;
+        let columns = super::application::input_columns(plan, &lock, bindings);
+        let columns = columns.ok_or_else(invalid)?;
+        let Some(place) = columns.get(&input) else {
+            return Ok(());
+        };
+        let mut classes = commonfabric_core_store::labels::LabelStore::open(self.core.store())
+            .map_err(|_| invalid())?;
+        let space = Some(self.core.space_id());
+        let (relation, field) = (place.relation, Some(place.field));
+        let label = arguments::stored_readers(plan, space, relation, field, actor, || {
+            // A role can name the person that a field of another instance holds.
+            self.core.store().read(|snapshot| {
+                let present = if let Some(owner) = owner {
+                    let lenders = arguments::lenders(plan, bindings);
+                    arguments::Present::stored(
+                        snapshot,
+                        plan,
+                        Some(&lock),
+                        owner,
+                        bindings,
+                        &lenders,
+                    )?
+                } else {
+                    arguments::Present::default()
+                };
+                let declared = |hash| {
+                    let bytes = snapshot.plan_bytes(hash)?;
+                    let plans = &self.application.plans;
+                    Ok(bytes.and_then(|bytes| plans.declared_in_snapshot(hash, &bytes)))
+                };
+                let policies = plan.policies.values().collect::<Vec<_>>();
+                let roles = arguments::policy_roles(
+                    snapshot,
+                    &mut classes,
+                    &policies,
+                    bindings,
+                    &present,
+                    declared,
+                    |_| {},
+                )?;
+                Ok(Some(arguments::people(roles)))
+            })
+        })?;
+        if label.confidentiality.is_empty() {
+            return Ok(());
+        }
+        let binding = bindings.get_mut(&input).ok_or_else(invalid)?;
+        self.stamp_binding(binding, &label)
+    }
+
     /// Labeled inputs use a value and a label class. A row link also names
     /// the provider, relation, field and structural field mapping.
     fn binding(&self, peer: &Peer, v: &Value) -> Result<Binding> {
@@ -101,7 +176,12 @@ impl Live {
             if !classes.class_shape(label).is_some_and(|shape| {
                 shape.integrity().is_empty()
                     && shape.exchange_units().is_empty()
-                    && crate::describe::clearance(peer.session.principal, &classes).allows(shape)
+                    && crate::describe::clearance(
+                        peer.session.principal,
+                        &classes,
+                        peer.limit(self).as_ref(),
+                    )
+                    .allows(shape)
             }) {
                 return Err(ReasonClass::Policy.into());
             }
@@ -255,6 +335,7 @@ impl Live {
                 evidence: None,
                 admitted_at_ms: time,
                 random_seed: [0; 32],
+                provenance: None,
             };
             self.core.branch_event(
                 session,
@@ -263,6 +344,7 @@ impl Live {
                 EventOverlay::new(EventOutcome::Invocation {
                     applied: true,
                     receipt: Box::new(crate::protocol::call::Outcome {
+                        not_kept: vec![],
                         observation: None,
                         generation: self.generation,
                         event: Some(m.client_event_id.clone()),
@@ -293,10 +375,7 @@ impl Live {
         }
         match (m.handler, args.len()) {
             (6, 1) => {
-                let proof = m.evidence.as_deref().and_then(decode_evidence);
-                let report =
-                    self.core
-                        .recover(&ReviewCrypto, session, n()?, proof.as_ref(), time)?;
+                let report = self.core.recover(session, n()?, time)?;
                 return Ok(commonfabric_core_exec::space_instance::recovery_result(
                     &report,
                 ));
@@ -333,6 +412,22 @@ impl Live {
                     return Err(ReasonClass::Unavailable.into());
                 }
                 let lock = self.core.lineage_lock(lineage)?;
+                let defaults;
+                let inputs = if let Some(purpose) = args.get(&5) {
+                    if !*root || !inputs.is_empty() {
+                        return Err(invalid());
+                    }
+                    defaults = super::system::defaults::bindings(
+                        purpose,
+                        lineage,
+                        lock.as_deref().ok_or_else(invalid)?,
+                        actor,
+                    )
+                    .ok_or_else(invalid)?;
+                    &defaults
+                } else {
+                    inputs
+                };
                 let mut resolved = arguments::Inputs::new(&plan, lock.as_deref())?;
                 for (&id, value) in inputs {
                     let input = InputId(id);
@@ -350,6 +445,17 @@ impl Live {
                         .derived
                         .extend(resolved.empty_members.iter().copied());
                 }
+                let given = resolved.bindings.keys().copied().collect::<Vec<_>>();
+                for input in given {
+                    self.keep_readers(
+                        &plan,
+                        lock.as_deref(),
+                        &mut resolved.bindings,
+                        input,
+                        actor,
+                        None,
+                    )?;
+                }
                 // RULING-PENDING(IDENT-26) A non-root creation has no
                 // separate declared existence argument on this wire.
                 let existence = if let Some(floor) = &floor {
@@ -362,17 +468,19 @@ impl Live {
                     None
                 };
                 let bindings = &resolved.bindings;
-                let initial = if args.len() == 4 {
+                let initial = match args.get(&5) {
+                    Some(_) => (!inputs.is_empty()).then_some(b"[]".as_slice()),
+                    None if args.len() == 4 => Some(bytes(arg(4)?)?),
+                    None => None,
+                };
+                if initial.is_some() {
                     if !*root || actor.0 != self.core.space_id() {
                         return Err(invalid());
                     }
-                    if session.acts_for || !peer.verified.unrestricted() {
+                    if !peer.verified.permits_creation() {
                         return Err(ReasonClass::SCOPE.into());
                     }
-                    Some(bytes(arg(4)?)?)
-                } else {
-                    None
-                };
+                }
                 let request = commonfabric_core_exec::space_instance::Creation {
                     session,
                     lineage,
@@ -431,7 +539,7 @@ impl Live {
                     .instance_plan(peer, instance, None)
                     .ok_or(ReasonClass::NotFound)?;
                 let mut resolved = arguments::Inputs::default();
-                let mut binding = if resolved.instance(
+                let binding = if resolved.instance(
                     self,
                     peer,
                     &installed.plan,
@@ -443,6 +551,19 @@ impl Live {
                 } else {
                     self.binding(peer, arg(3)?)?
                 };
+                // The other inputs name the people of each role.
+                let owner = Id::from_bytes(instance);
+                let mut bindings = self.core.store().read(|s| s.bindings(owner))?;
+                bindings.insert(input, binding);
+                self.keep_readers(
+                    &installed.plan,
+                    installed.lock.as_deref(),
+                    &mut bindings,
+                    input,
+                    actor,
+                    Some(owner),
+                )?;
+                let mut binding = bindings.remove(&input).ok_or_else(invalid)?;
                 if let Some(floor) = &floor {
                     self.stamp_binding(&mut binding, floor)?;
                 }
@@ -472,6 +593,14 @@ impl Live {
                 .core
                 .remove(session, Id::from_bytes(fixed(first)?), time)?,
             (12, 1) => self.core.forget(session, LineageId(fixed(first)?), time)?,
+            (34, 2) => {
+                let Value::Bool(never_relax) = arg(2)? else {
+                    return Err(invalid());
+                };
+                let lineage = LineageId(fixed(first)?);
+                self.core
+                    .set_runtime_updates(session, lineage, *never_relax, time)?;
+            }
             (13, 1) => {
                 let image = super::branch::Image::fork(self, actor)?;
                 let id = self.core.fork(
@@ -485,7 +614,9 @@ impl Live {
             (14, 1) => {
                 let id = n()?;
                 let view = self.branch(peer, id).ok_or(ReasonClass::NotFound)?;
-                if compiled.branch_len != Some(view.event_count) {
+                if compiled.branch_len != Some(view.event_count)
+                    || compiled.needs_retry(self.core.runtime_update_statements(actor)?)
+                {
                     return Err(ReasonClass::Guard.into());
                 }
                 super::branch::Image::load(self, view)?;
@@ -514,7 +645,15 @@ impl Live {
                             super::source::replay(save, compiled, peer, &mut previous)
                         }
                         Replay::Event(store, e) => {
-                            self.application.replay(store, peer, e, id, self.generation)
+                            let policy = &directory.policy;
+                            self.application.replay(
+                                &self.notes,
+                                store,
+                                peer,
+                                e,
+                                (id, self.generation),
+                                policy,
+                            )
                         }
                     },
                 );

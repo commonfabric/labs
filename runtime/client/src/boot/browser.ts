@@ -4,7 +4,7 @@ import { browserCoreCodec } from "../../../core/abi/browser-codec.ts";
 import { RowClientHost, type RowTransportListener } from "../host/mod.ts";
 import { querySocketOutcome } from "../host/transport.ts";
 import { PendingEventsStore } from "../host/pending-events.ts";
-import { decodeControl } from "../protocol/mod.ts";
+import { decodeControl, viewRefusalMessage } from "../protocol/mod.ts";
 import type { RenderEvent } from "../render/mod.ts";
 import { openWorkerCore } from "../worker/mod.ts";
 import { adoptFirst, firstTransport } from "./mod.ts";
@@ -75,6 +75,9 @@ let submission: PromiseWithResolvers<void> | undefined;
 const actions: string[] = [];
 let toolbar: ReturnType<typeof mountHistory> | undefined;
 let subscription = first.sub.subId;
+const unsaved = new Map<HTMLElement, HTMLElement>();
+let closed = false;
+
 let branch: bigint | undefined;
 let baseline: PromiseWithResolvers<void> | undefined;
 let loaded = false;
@@ -100,6 +103,7 @@ async function settled() {
 function show(id?: bigint) {
   listener.connected(false);
   host.unmount(subscription);
+  for (const title of unsaved.values()) title.hidden = false;
   branch = id;
   baseline = Promise.withResolvers<void>();
   loaded = false;
@@ -115,7 +119,11 @@ function show(id?: bigint) {
 
 /** Captures labels before focus changes, including gestures queued behind a delivery. */
 class BrowserHost extends RowClientHost {
-  override submit(gesture: RenderEvent) {
+  override submit(
+    gesture: RenderEvent,
+    evidence?: Uint8Array<ArrayBuffer>,
+    current?: () => boolean,
+  ) {
     if (root.inert) return;
     const element = document.activeElement;
     actions.push(
@@ -124,7 +132,16 @@ class BrowserHost extends RowClientHost {
         gesture.eventType + " " + gesture.bindingIndex,
     );
     submission ??= Promise.withResolvers<void>();
-    super.submit(gesture);
+    super.submit(
+      gesture,
+      evidence,
+      current && (() => {
+        const shown = current();
+        // The host drops this gesture, so the worker gives no answer to it.
+        if (!shown) finishGesture();
+        return shown;
+      }),
+    );
   }
 }
 
@@ -155,6 +172,7 @@ function replay() {
 let listener: RowTransportListener;
 let socket: WebSocket | undefined;
 let ready = false;
+let mountReuse = config.mountReuse === true;
 const queue: Uint8Array<ArrayBuffer>[] = [];
 const counts = { deliver: 0, tick: 0, submit: 0, unsubscribe: 0 };
 const mounted = new MutationObserver(() => {
@@ -176,6 +194,9 @@ export const host = createHost({
   root,
   document: first.document,
   sessionId: config.session,
+  get mountReuse() {
+    return mountReuse;
+  },
   // A relay reset replaces the signing session while the browser socket stays open.
   recoverSaves: () => socket?.readyState === WebSocket.OPEN,
   codec: {
@@ -197,7 +218,12 @@ export const host = createHost({
         if (result.subId !== subscription) {
           throw new Error("Retired event binding");
         }
-        events.track(result.event, actions[0]);
+        events.track(
+          result.event,
+          actions[0],
+          undefined,
+          result.independentOf,
+        );
       }
       finishGesture();
       return result;
@@ -218,6 +244,23 @@ export const host = createHost({
     );
     if (outcome.kind === "busy") replay();
     checkDrained();
+  },
+  onUnsavedText(notice, subId) {
+    if (closed) return;
+    const alert = document.createElement("section");
+    alert.setAttribute("role", "alert");
+    const dismiss = document.createElement("button");
+    dismiss.textContent = "Dismiss";
+    dismiss.onclick = () => {
+      unsaved.delete(alert);
+      alert.remove();
+    };
+    const title = document.createElement("strong");
+    title.textContent = "Unsaved text from a previous view";
+    title.hidden = subId === subscription;
+    alert.append(title, notice, dismiss);
+    unsaved.set(alert, title);
+    root.before(alert);
   },
   renderer: { components: first.components },
   entryCounter: {
@@ -243,8 +286,8 @@ export const host = createHost({
   onLoadingChange(id, loading) {
     if (id === subscription) loaded = !loading;
   },
-  onSubscriptionRefused() {
-    baseline?.reject(new Error("View unavailable at this position"));
+  onSubscriptionRefused(_, _request, bound, code) {
+    baseline?.reject(new Error(viewRefusalMessage(bound, code)));
   },
   onTick(changes) {
     if (counts.tick !== 1) {
@@ -299,7 +342,12 @@ export const host = createHost({
     };
     live.onmessage = async (event) => {
       if (typeof event.data === "string") {
-        if (JSON.parse(event.data).reset) {
+        const control = JSON.parse(event.data);
+        // Both a reset and a history switch can replace the signed session.
+        if (typeof control.mountReuse === "boolean") {
+          mountReuse = control.mountReuse;
+        }
+        if (control.reset) {
           listener.connected(false);
           listener.connected(true);
         } else toolbar?.receive(event.data);
@@ -347,6 +395,9 @@ export const host = createHost({
     };
   },
   releaseCore() {
+    closed = true;
+    for (const notice of unsaved.keys()) notice.remove();
+    unsaved.clear();
     events.stopRecovery();
     clearTimeout(retry);
     mounted.disconnect();

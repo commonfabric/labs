@@ -36,7 +36,8 @@
               },
               "secret": {
                 "value": "placed-by-the-kit"
-              }
+              },
+              "recipient": "deployment"
             }
           },
           "trust": "mediator",
@@ -227,7 +228,7 @@
             },
             {
               "pointer": "/context/evidence/0/influence/subject",
-              "equals": "did:key:z6MkKitOwner"
+              "equals": "local"
             },
             {
               "pointer": "/input/loaves",

@@ -59,11 +59,11 @@
   "schemas": [
     {
       "name": "Message",
-      "revision": 9
+      "revision": 11
     },
     {
       "name": "Request",
-      "revision": 9
+      "revision": 10
     },
     {
       "name": "Response",
@@ -71,7 +71,7 @@
     },
     {
       "name": "EventFrame",
-      "revision": 5
+      "revision": 6
     },
     {
       "name": "NoticeFrame",
@@ -87,7 +87,7 @@
     },
     {
       "name": "DescribeParams",
-      "revision": 8
+      "revision": 9
     },
     {
       "name": "CapabilityDescription",
@@ -95,7 +95,7 @@
     },
     {
       "name": "SessionOpenParams",
-      "revision": 8
+      "revision": 9
     },
     {
       "name": "SessionParams",
@@ -131,7 +131,7 @@
     },
     {
       "name": "EventsReadResult",
-      "revision": 5
+      "revision": 6
     },
     {
       "name": "EventsFollowParams",
@@ -159,11 +159,11 @@
     },
     {
       "name": "Event",
-      "revision": 7
+      "revision": 9
     },
     {
       "name": "SentEvent",
-      "revision": 5
+      "revision": 6
     },
     {
       "name": "Notice",
@@ -171,7 +171,7 @@
     },
     {
       "name": "Snapshot",
-      "revision": 8
+      "revision": 9
     },
     {
       "name": "TerminalReport",
@@ -203,11 +203,11 @@
     },
     {
       "name": "Profile",
-      "revision": 7
+      "revision": 8
     },
     {
       "name": "ProfileSet",
-      "revision": 7
+      "revision": 8
     },
     {
       "name": "ToolDescriptor",
@@ -219,7 +219,7 @@
     },
     {
       "name": "ToolOutcome",
-      "revision": 6
+      "revision": 7
     },
     {
       "name": "Health",

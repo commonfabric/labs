@@ -62,6 +62,22 @@ fn a_change_of_an_array_shows_through_every_name_of_it() {
         ),
         ("while (a.length > 0) a.shift(); a.pop(); a[0] = 4;", "[4]"),
         (
+            "const m = new Map<string, number[]>([[\"x\", a]]); m.set(\"y\", a); a.push(4); const b = m.get(\"y\"); if (b) b.push(5);",
+            "[3,1,2,4,5]",
+        ),
+        (
+            "const m = new Map<string, number[]>([[\"x\", [...a]]]); a.push(4); const b = m.get(\"x\"); if (b) a.push(b.length);",
+            "[3,1,2,4,3]",
+        ),
+        (
+            "const m = new Map<string, number[]>([[\"x\", a]]); const g = [...m.values()]; m.set(\"x\", [0]); for (const l of g) l.push(6);",
+            "[3,1,2,6]",
+        ),
+        (
+            "const g = [[0], [0]]; g.fill(a, 1); g.splice(0, 1, a, a); for (const l of g) l.push(l.length);",
+            "[3,1,2,3,4,5]",
+        ),
+        (
             "const p: { w?: number }[] = [{}, { w: 44 }]; for (const x of p) { const q = { w: \"x\", ...x }; a.push(JSON.stringify(q).length); }",
             "[3,1,2,9,8]",
         ),
@@ -102,6 +118,64 @@ fn a_change_of_an_array_shows_through_every_name_of_it() {
     }
 }
 
+/// The verifier checks the same order of parameters. The compiler gives no plan
+/// with captures here, so the test adds one.
+#[test]
+fn the_comparison_of_a_sort_gets_two_elements_and_then_its_captures() {
+    let mut app =
+        app("const a = [-3, 1, 2]; a.sort((x, y) => x - y); s.written = JSON.stringify(a);");
+    app.change_plan(|plan| {
+        let sort = plan
+            .functions
+            .iter_mut()
+            .flat_map(|f| &mut f.body.instructions)
+            .scan(None, |first, instruction| {
+                if let Operation::ArrayNew { elements } = &instruction.operation {
+                    *first = elements.first().copied();
+                }
+                Some((*first, &mut instruction.operation))
+            })
+            .find_map(|(first, operation)| match operation {
+                Operation::ArraySort {
+                    compare, captures, ..
+                } => {
+                    captures.push(first?);
+                    Some(*compare)
+                }
+                _ => None,
+            });
+        let compare = sort.expect("a sort after its array");
+        let number = plan.functions[compare.0 as usize].body.parameters[0];
+        let signature = TypeId(plan.types.len() as u32);
+        plan.types.push(TypeDef::Signature {
+            parameters: vec![number; 3],
+            result: number,
+        });
+        let arithmetic = |op, left, right| Instruction {
+            operation: Operation::NumberArithmetic {
+                op,
+                left: ValueId(left),
+                right: ValueId(right),
+            },
+            result: Some(number),
+        };
+        let compare = &mut plan.functions[compare.0 as usize];
+        compare.signature = signature;
+        compare.result_label = LabelExpr::Dynamic;
+        compare.body.parameters = vec![number; 3];
+        // The captured `-3` turns the order around.
+        compare.body.instructions = vec![
+            arithmetic(Arithmetic::Subtract, 0, 1),
+            arithmetic(Arithmetic::Multiply, 3, 2),
+        ];
+        compare.body.exit = Exit::Return {
+            value: Some(ValueId(4)),
+        };
+    });
+    let run = app.load_as_reference("x", 100_000);
+    assert_eq!(app.written(&run, "written"), json::text("[2,1,-3]"));
+}
+
 #[test]
 fn a_position_outside_an_array_ends_the_event_when_it_is_assigned() {
     for position in ["4", "-1", "0.5"] {
@@ -134,5 +208,124 @@ fn a_queue_and_a_stack_cost_about_the_same_for_each_element() {
         };
         let (short, long) = (fuel(1000), fuel(4000));
         assert!(long < growth * short, "{take}: {short} {long}");
+    }
+}
+
+/// An assignment to the state stores what the array holds at that moment.
+#[test]
+fn an_array_can_change_after_it_was_stored() {
+    let mut app = App::new(
+        r#"
+import { handler, pattern, type Default, type PatternState } from "@commonfabric/pattern-language";
+type State = { written: Default<string, "">; kept: number[]; boxed: { list: number[] } };
+const load = handler<{ text: string }, State>((_, s) => {
+  const a = [3, 1, 2];
+  s.kept = a;
+  a.push(4);
+  a[0] = 5;
+  s.kept = [...a, ...s.kept];
+  s.boxed = { list: a };
+  a.pop();
+  s.written = `${JSON.stringify(s.kept)} ${JSON.stringify(s.boxed)} ${JSON.stringify(a)}`;
+});
+export default pattern((s: PatternState<State>) => ({
+  written: s.written, kept: s.kept, boxed: s.boxed, load: load(s),
+}));
+"#,
+    );
+    let (kept, boxed) = (app.field("kept"), app.field("boxed"));
+    let row = app.world.rows.get_mut(&app.row).unwrap();
+    let public = app.labels.public();
+    let empty = Datum::new(Value::Array(vec![]), public.clone());
+    row.fields.insert(kept, empty.clone());
+    let record = Value::Record([(0, empty)].into());
+    row.fields.insert(boxed, Datum::new(record, public));
+    let run = app.load_as_reference("", 1_000_000);
+    let expected = "[5,1,2,4,3,1,2] {\"list\":[5,1,2,4]} [5,1,2]";
+    assert_eq!(app.written(&run, "written"), json::text(expected));
+}
+
+/// The limit is the one of an array. The refusal names it.
+#[test]
+fn a_group_with_too_many_entries_ends_the_event_and_stores_nothing() {
+    let mut app = app("s.written = \"started\";
+        const m = new Map<string, number[]>();
+        const length = text.length;
+        for (let i = 0; i < length; i++) {
+          const g = m.get(\"a\") ?? [];
+          g.push(i);
+          m.set(\"a\", g);
+        }
+        s.written = \"done\";");
+    let run = app.load_as_reference(&"x".repeat(4_096), 1_000_000);
+    assert_eq!(app.written(&run, "written"), json::text("done"));
+    let run = app.load_as_reference(&"x".repeat(4_097), 1_000_000);
+    assert_eq!(run.result.unwrap_err().fault, RunFault::ResourceLimit);
+    let elements = commonfabric_core_exec::runtime::Limit::Elements;
+    assert_eq!(run.bound, Some((elements, 4_096)));
+    assert!(run.changes.is_empty());
+}
+
+/// A `Map`, a record and an array hold a list by reference, so a change of the
+/// list after it was stored copies nothing.
+#[test]
+fn grouping_costs_about_the_same_for_each_entry() {
+    let list = "const m = new Map<string, number[]>();";
+    let record = "const m = new Map<string, { n: number; list: number[] }>();";
+    for (groups, before, step, values, count) in [
+        (
+            1,
+            list,
+            "const g = m.get(k) ?? []; g.push(i); m.set(k, g);",
+            "m.values()",
+            "g.length",
+        ),
+        (
+            7,
+            list,
+            "const g = m.get(k) ?? []; g.push(i); m.set(k, g);",
+            "m.values()",
+            "g.length",
+        ),
+        (
+            1,
+            list,
+            "let g = m.get(k); if (g === undefined) { g = []; m.set(k, g); } g.push(i);",
+            "m.values()",
+            "g.length",
+        ),
+        (
+            7,
+            record,
+            "const g = m.get(k) ?? { n: 0, list: [] }; g.list.push(i); m.set(k, { ...g, n: g.n + 1 });",
+            "m.values()",
+            "(g.n === g.list.length ? g.n : 0)",
+        ),
+        (
+            1,
+            "const all: number[][] = [[]];",
+            "const g = all[0] ?? []; g.push(k.length > 0 ? i : 0); all[0] = g;",
+            "all",
+            "g.length",
+        ),
+    ] {
+        let mut app = app(&format!(
+            "{before}
+             const length = text.length;
+             for (let i = 0; i < length; i++) {{ const k = JSON.stringify(i % {groups}); {step} }}
+             let sum = 0;
+             for (const g of {values}) sum += {count};
+             s.written = JSON.stringify(sum);"
+        ));
+        let mut fuel = |length: usize| {
+            let run = app.load_as_reference(&"x".repeat(length), 1_000_000);
+            assert_eq!(
+                app.written(&run, "written"),
+                json::text(&length.to_string())
+            );
+            run.fuel_used as f64
+        };
+        let (short, long) = (fuel(400), fuel(4000));
+        assert!(long < 10.5 * short, "{step}: {short} {long}");
     }
 }

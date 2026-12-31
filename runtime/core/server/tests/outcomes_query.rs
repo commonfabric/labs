@@ -281,6 +281,7 @@ async fn wal_rollback_with_a_withheld_result_delivers_only_the_budget_class() {
                         generation: 0,
                         request: None,
                         event: Some(event.client_event_id.clone()),
+                        not_kept: vec![],
                         observation: None,
                         disposition: Disposition::Committed {
                             positions: Default::default(),
@@ -325,7 +326,10 @@ async fn wal_rollback_with_a_withheld_result_delivers_only_the_budget_class() {
             reason: call::Reason::new(ReasonClass::Budget)
         }
     );
-    assert_eq!(receipt.observation, None);
+    let mut receipt = receipt;
+    let label = receipt.observation.take().unwrap();
+    assert_ne!(label.id, 0);
+    assert_eq!(label.label, Label::default());
     assert_eq!(&receipt, stored.as_ref());
     assert_eq!(
         RefusalReason::CommitPages.disposition(),
@@ -477,7 +481,7 @@ async fn t_call_4_5_6_live_row_instance_and_membership() {
     };
     *result = Shown::Withheld;
     minted.clear();
-    expected.observation = None;
+    // The result is withheld but the disposition is still public.
     for private in [false, true] {
         if private {
             let mut store = Store::open(&db).unwrap();
@@ -490,6 +494,7 @@ async fn t_call_4_5_6_live_row_instance_and_membership() {
                 })
                 .unwrap();
             expected.disposition = Disposition::Undisclosed;
+            expected.observation = None;
         }
         let server = Server::start(dir.path()).await;
         let mut s = server.connect(2).await;
@@ -641,6 +646,7 @@ fn t_call_3_browser_gesture_and_provisional_owner_match_row_client() {
         session_values: vec![],
         dependencies: vec![vec![0x42]],
         evidence: None,
+        statement: vec![],
     };
     use commonfabric_core_ir::bundle::content_hash;
     assert_eq!(

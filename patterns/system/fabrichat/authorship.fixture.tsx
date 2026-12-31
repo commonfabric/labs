@@ -25,12 +25,17 @@ const write = handler<string, Pick<Chat, "draft">>((draft, s) => {
   s.draft = draft;
 });
 
+const revise = handler<string, Pick<Chat, "revision">>((text, s) => {
+  s.revision = text;
+});
+
 /** The handlers' own checks are all that protects a message here. */
 export const Open = pattern((s: PatternState<Chat>) => {
   const post = submit(s);
   const save = saveEdit(s);
   return {
     write: write(s),
+    revise: revise(s),
     select: select(s),
     messages: s.messages,
     // The policies on a room's rows name these writers.

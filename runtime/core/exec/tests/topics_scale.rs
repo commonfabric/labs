@@ -54,7 +54,7 @@ fn exercise(fixture: &serde_json::Value) {
     let field = |name: &str| FieldId(fixture["fields"][name].as_u64().unwrap() as u32);
     let mut labels = LabelDictionary::new();
     let public = labels.public();
-    let clearance = Clearance::new(&make_principal(0, &[]), &[], MemoPosition::default());
+    let clearance = Clearance::new(&make_principal(0, &[]), &[], MemoPosition::default(), None);
     let identity = SpaceIdentity::new(&[1; 32]);
     // The two interpreters have separate value types and snapshot owners.
     macro_rules! snapshot {
