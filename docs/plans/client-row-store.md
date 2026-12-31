@@ -93,10 +93,13 @@ same one, with the same operators. There are two reasons to wait: an input is no
 in the store, or the work is of the kind that only the server does. A shape of a
 view or a handler is never a reason.
 
-So every read of the evaluator has one of two results: the rows, or the name of
-the part of a list that is missing. A view with a missing input keeps what the
-server last sent for it. A handler with a missing input is not predicted, and its
-event is sent (CLIENT-50).
+The core decides in this order. The plan says whether a handler does work that only
+the server does. Such a handler is never predicted, also if all its rows are in the
+store. For every other handler and for each view, a read of the evaluator has one
+of two results: the rows, or the name of the part of a list that is missing. A view
+with a missing input keeps what the server last sent for it. A handler with a
+missing input is not predicted. In both cases without a prediction the event is
+sent (CLIENT-50).
 
 Only the server does these: a lookup in another space, a search, a model call, a
 random number, a new space, and the check of a reviewed control. For a view, the
@@ -260,9 +263,10 @@ This is the means for "stricter data" of ruling 1, so it comes first.
 `sqlite-wasm-rs`. It needs neither `wasm-bindgen` nor Emscripten. The server uses
 0.32.1 with SQLite 3.46.0. One version for both keeps one set of SQL. A pool of
 file handles in the browser needs SQLite 3.54 or later, because earlier ones have
-a locking error that can damage the file. `store/src/binding/probe.c` stops the
-build at any version but 3.46.0, because it reads the internal state of the write
-log. It has to be checked against the new version first. Read
+a locking error that can damage the file. On macOS and Linux,
+`store/src/binding/probe.c` stops the build at any version but 3.46.0, because it
+reads the start of an internal structure of SQLite. That structure has to be
+compared with the new version first. The browser does not use this file. Read
 [Dependencies](../development/DEPENDENCIES.md) for the procedure.
 
 **R1.4.** The count gets the table under
@@ -280,8 +284,8 @@ what the browser draws before the answer. The paired run gives each press to a
 1. the page that the core shows before the answer,
 2. the page after the answer.
 
-It reports each press as _equal_, _waited_ (with the missing input) or
-_different_. _Different_ fails the test unless the server's time, a random number
+It reports each press as _equal_, _waited_ (with the missing input, or with the
+work that only the server does) or _different_. _Different_ fails the test unless the server's time, a random number
 or another person's change explains it. This is T-REPLICA-4 for real pages, and
 it finds a wrong prediction that no written test expects.
 
