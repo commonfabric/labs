@@ -35,6 +35,60 @@ fn commanded() -> Label {
     }
 }
 
+#[test]
+fn an_image_keeps_the_mark_of_a_link_that_a_person_typed() {
+    let mut value = image();
+    let field = value.fields.get_mut("title").unwrap();
+    field.value = Some(Value::text(&"https://example.org".into()));
+    field.labels[0].integrity = vec![commonfabric_core_kernel::links::direct_event(
+        "did:ada".into(),
+    )];
+    round_trip(vec![Reply::Image(Box::new(value))]);
+}
+
+/// The consumer can follow a typed web address even when the text also carries ingest evidence.
+#[test]
+fn a_typed_text_keeps_its_mark_beside_ordinary_ingest_evidence() {
+    use commonfabric_core_kernel::{ExternalIngest, links};
+
+    let url = "https://example.org";
+    let channel = |name: &str, digest: &str| {
+        IntegrityAtom::ExternalIngest(ExternalIngest::Channel {
+            channel: name.into(),
+            audience: "did:alice".into(),
+            received_at: String::new(),
+            value_digest: digest.into(),
+        })
+    };
+    let typed = links::direct_event("did:alice".into());
+    let uploaded = channel("upload", "digest");
+    for atom in [
+        &uploaded,
+        &channel("upload", ""),
+        &channel(links::DIRECT_EVENT, "digest"),
+    ] {
+        assert!(!links::is_direct_event(atom));
+    }
+    for (integrity, follows) in [
+        (vec![uploaded.clone()], false),
+        (vec![uploaded, typed], true),
+    ] {
+        let mut source = image();
+        let field = source.fields.get_mut("title").unwrap();
+        field.value = Some(Value::text(&url.into()));
+        field.labels[0].integrity = integrity;
+        let reply = Reply::Image(Box::new(source));
+        let bytes = Framed::from(reply.clone()).encode().unwrap();
+        let received = Framed::<Reply>::decode(&bytes).unwrap();
+        assert_eq!(received.message, reply);
+        let Reply::Image(image) = received.message else {
+            panic!("Expected a peer image");
+        };
+        let labels = &image.fields["title"].labels;
+        assert_eq!(links::may_follow(url, labels, "alice", false), follows);
+    }
+}
+
 fn open(visited_path: Vec<[u8; 32]>) -> Request {
     Request::Open(Open {
         space: [9; 32],
@@ -137,6 +191,7 @@ fn requests() -> Vec<Request> {
             export_names: BTreeSet::from(["title".into(), "[UI]".into()]),
             last_cut: None,
             arguments: None,
+            open_levels: None,
         }),
         Request::Watch(Watch {
             watch_id: 0,
@@ -148,6 +203,7 @@ fn requests() -> Vec<Request> {
                 position: 3,
             }),
             arguments: Some(QueryArguments::new(vec![1, 2, 3])),
+            open_levels: Some(3),
         }),
         Request::Renew { seq: 9 },
         Request::Unwatch { watch_id: 9 },
@@ -293,6 +349,31 @@ fn t_xspace_18_unknown_fields_survive_or_fail() {
         extensions: BTreeMap::from([(2, vec![])]),
     };
     assert!(known.encode().is_err());
+}
+
+/// The open levels take one byte. A source that knows the field refuses any
+/// other length, and does not count from a part of it.
+#[test]
+fn t_xspace_59_a_watch_states_its_open_levels_in_one_byte() {
+    let watch = |levels: Vec<u8>| {
+        envelope(
+            97,
+            &[
+                (1, 7u64.to_le_bytes().to_vec()),
+                (2, vec![4; 32]),
+                (3, [&[1, 0, 0, 0, 1, 0, 0, 0][..], b"t"].concat()),
+                (FIRST_ADVISORY_TAG, levels),
+            ],
+        )
+    };
+    let read = Framed::<Request>::decode(&watch(vec![16])).unwrap();
+    let Request::Watch(open) = read.message else {
+        panic!("{read:?}")
+    };
+    assert_eq!(open.open_levels, Some(16));
+    for levels in [vec![], vec![16, 0]] {
+        assert!(Framed::<Request>::decode(&watch(levels)).is_err());
+    }
 }
 
 #[test]

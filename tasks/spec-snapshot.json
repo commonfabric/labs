@@ -1,5 +1,5 @@
 {
-  "specsCommit": "4ecdc674f757bdbca04ccc36b4083cab58273cf9",
+  "specsCommit": "1ff59ebb071a8ddef9c63242c665c6cf914189f7",
   "sections": [
     "1",
     "1.1",
@@ -35,6 +35,7 @@
     "3.6.3",
     "3.6.4",
     "3.6.5",
+    "3.6.6",
     "3.7",
     "3.7.1",
     "3.7.2",
@@ -124,6 +125,7 @@
     "5.3.2",
     "5.3.3",
     "5.3.4",
+    "5.3.5",
     "5.4",
     "5.4.1",
     "5.4.2",
@@ -610,6 +612,7 @@
     "14.3.10",
     "14.3.11",
     "14.3.12",
+    "14.3.13",
     "14.4",
     "14.4.1",
     "14.4.2",
@@ -723,6 +726,12 @@
       "sha256": "83343e87261fc50eae2f56a60aaa6a34a96b8395aac5175315b871dff7856d34"
     },
     {
+      "file": "03-core-concepts.md",
+      "section": "3.6.6",
+      "name": "generateGroupFacts",
+      "sha256": "919d2818c51d9e24467adb139530266458ece51589fad65ae802e3bee5b65138"
+    },
+    {
       "file": "04-label-representation.md",
       "section": "4.1.3",
       "name": "atomEquals",
@@ -785,14 +794,20 @@
     {
       "file": "04-label-representation.md",
       "section": "4.4.5",
+      "name": "releaseClauses",
+      "sha256": "e6fc3edc7d85138ec2f9629fdfb556f612b91b8eb45c969c10ff0d1a2171b516"
+    },
+    {
+      "file": "04-label-representation.md",
+      "section": "4.4.5",
       "name": "applyExchangeRule",
-      "sha256": "bd802d37b0ba26bfbcc77d3f1a439f0c103826b02f679d3fb7e47fda3217f462"
+      "sha256": "bc13625c84f2f0be1867c3da79653a8e5b4ac7b666aa649df5a2cd60f1ce1017"
     },
     {
       "file": "04-label-representation.md",
       "section": "4.4.5",
       "name": "evaluateExchangeRules",
-      "sha256": "bf9e01771ae03eaf9409398edab5fb2131f8c2b4e54caaef5e86c7483bcfd124"
+      "sha256": "2293d29f1911667e2793e444fb178d2c5e8c63b9b1904ee7032847e75873ff4a"
     },
     {
       "file": "04-label-representation.md",
@@ -1145,14 +1160,26 @@
     {
       "file": "08-09-runtime-label-propagation.md",
       "section": "8.9.2",
+      "name": "otherReads",
+      "sha256": "e6b2e1db928ff853925711196de0c06314af71987d56ebd87dfb250345d36b15"
+    },
+    {
+      "file": "08-09-runtime-label-propagation.md",
+      "section": "8.9.2",
       "name": "taintPc",
-      "sha256": "6708b1d0dcd814fda1c4b6b5c8190405788183f95164e6906424aaa90620499b"
+      "sha256": "e6b2e1db928ff853925711196de0c06314af71987d56ebd87dfb250345d36b15"
+    },
+    {
+      "file": "08-09-runtime-label-propagation.md",
+      "section": "8.9.2",
+      "name": "ownLabel",
+      "sha256": "e6b2e1db928ff853925711196de0c06314af71987d56ebd87dfb250345d36b15"
     },
     {
       "file": "08-09-runtime-label-propagation.md",
       "section": "8.9.2",
       "name": "propagateLabels",
-      "sha256": "6708b1d0dcd814fda1c4b6b5c8190405788183f95164e6906424aaa90620499b"
+      "sha256": "e6b2e1db928ff853925711196de0c06314af71987d56ebd87dfb250345d36b15"
     },
     {
       "file": "08-09-runtime-label-propagation.md",
@@ -1176,7 +1203,7 @@
       "file": "08-10-validation-at-boundaries.md",
       "section": "8.10.1",
       "name": "executeBoundaryInvocation",
-      "sha256": "dc992c83cf98224d24ae667c46229ec668ef5e918f7d38cc49f9e1a68a98022a"
+      "sha256": "3905ee9a5479d42bf3a35d19757b1ddd37de1f11d780105d25f953b84f3c8783"
     },
     {
       "file": "08-10-validation-at-boundaries.md",
@@ -1351,6 +1378,48 @@
       "section": "8.12.7",
       "name": "ownerReleaseAt",
       "sha256": "b201599470239d75b183402f5c3be0ac6973eab7b713462110415aa0912a9e90"
+    },
+    {
+      "file": "08-12-store-label-monotonicity.md",
+      "section": "8.12.7",
+      "name": "audienceOf",
+      "sha256": "6d7a5ea5fa0f0c2ac36dfdd07ef723b2afd07ea6413ab46b706baa29a9c37fa1"
+    },
+    {
+      "file": "08-12-store-label-monotonicity.md",
+      "section": "8.12.7",
+      "name": "holdsClause",
+      "sha256": "6d7a5ea5fa0f0c2ac36dfdd07ef723b2afd07ea6413ab46b706baa29a9c37fa1"
+    },
+    {
+      "file": "08-12-store-label-monotonicity.md",
+      "section": "8.12.7",
+      "name": "mayAlternate",
+      "sha256": "6d7a5ea5fa0f0c2ac36dfdd07ef723b2afd07ea6413ab46b706baa29a9c37fa1"
+    },
+    {
+      "file": "08-12-store-label-monotonicity.md",
+      "section": "8.12.7",
+      "name": "widenClause",
+      "sha256": "6d7a5ea5fa0f0c2ac36dfdd07ef723b2afd07ea6413ab46b706baa29a9c37fa1"
+    },
+    {
+      "file": "08-12-store-label-monotonicity.md",
+      "section": "8.12.7",
+      "name": "releaseByReview",
+      "sha256": "6d7a5ea5fa0f0c2ac36dfdd07ef723b2afd07ea6413ab46b706baa29a9c37fa1"
+    },
+    {
+      "file": "08-12-store-label-monotonicity.md",
+      "section": "8.12.7",
+      "name": "reviewedArgumentLabel",
+      "sha256": "6d7a5ea5fa0f0c2ac36dfdd07ef723b2afd07ea6413ab46b706baa29a9c37fa1"
+    },
+    {
+      "file": "08-12-store-label-monotonicity.md",
+      "section": "8.12.7",
+      "name": "reviewedCondition",
+      "sha256": "6d7a5ea5fa0f0c2ac36dfdd07ef723b2afd07ea6413ab46b706baa29a9c37fa1"
     },
     {
       "file": "08-12-store-label-monotonicity.md",

@@ -439,6 +439,7 @@ impl Session<'_> {
                 export_names: names,
                 last_cut: None,
                 arguments: None,
+                open_levels: Some(key.open_levels),
             }));
             self.watches.insert(
                 watch_id,
@@ -716,7 +717,7 @@ fn received(image: Image, plan: Arc<InstalledPlan>, wanted: &BTreeSet<String>) -
                 position: cut.position,
             })
             .collect(),
-        hops: image.height.into(),
+        levels: image.height.into(),
         plan,
     }
 }

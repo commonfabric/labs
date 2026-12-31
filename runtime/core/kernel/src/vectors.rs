@@ -253,6 +253,7 @@ fn clearance_matches_kernel_vectors() {
             &make_principal(case.now, &case.facts),
             &case.required,
             MemoPosition::default(),
+            None,
         );
         let label = &ids[&case.label];
         assert_eq!(
@@ -289,7 +290,7 @@ fn a_check_refuses_what_its_boolean_form_refuses() {
     for case in kernel_only_access {
         let label = &ids[&case.label];
         let principal = make_principal(case.now, &case.facts);
-        let clearance = Clearance::new(&principal, &case.required, MemoPosition::default());
+        let clearance = Clearance::new(&principal, &case.required, MemoPosition::default(), None);
         let access = dictionary.check_read(&clearance, label).unwrap();
         let expected = (!case.allowed).then(|| (label.clone(), None));
         assert_eq!(compared(access), expected, "{}", case.name);
@@ -298,7 +299,7 @@ fn a_check_refuses_what_its_boolean_form_refuses() {
     for case in integrity_floors {
         let label = &ids[&case.label];
         let everyone = make_principal(0, &[]);
-        let floor = Clearance::new(&everyone, &case.required, MemoPosition::default())
+        let floor = Clearance::new(&everyone, &case.required, MemoPosition::default(), None)
             .with_trust_closure(case.derivations.into());
         let allowed = dictionary.satisfies_integrity_id(&floor, label).unwrap();
         let access = dictionary.check_evidence(&floor, label).unwrap();
@@ -328,7 +329,7 @@ fn a_check_that_cannot_be_made_is_a_fault() {
         policy: 1,
         grants: 0,
     };
-    let clearance = Clearance::new(&make_principal(0, &[]), &[], later);
+    let clearance = Clearance::new(&make_principal(0, &[]), &[], later, None);
     let public = dictionary.public();
     for access in [
         dictionary.check_read(&clearance, &public),

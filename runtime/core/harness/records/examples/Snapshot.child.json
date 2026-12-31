@@ -1,7 +1,7 @@
 {
   "schema": {
     "name": "Snapshot",
-    "revision": 9
+    "revision": 10
   },
   "session": "ses_91c2",
   "opened": 1797238825800,
@@ -60,7 +60,8 @@
             },
             "secret": {
               "digest": "5555555555555555555555555555555555555555555555555555555555555555"
-            }
+            },
+            "recipient": "everyone"
           }
         },
         "trust": "unvouched",
@@ -86,7 +87,8 @@
             },
             "secret": {
               "digest": "6666666666666666666666666666666666666666666666666666666666666666"
-            }
+            },
+            "recipient": "deployment"
           }
         },
         "trust": "unvouched",
@@ -117,7 +119,8 @@
             },
             "secret": {
               "digest": "7777777777777777777777777777777777777777777777777777777777777777"
-            }
+            },
+            "recipient": "deployment"
           }
         },
         "trust": "unvouched",

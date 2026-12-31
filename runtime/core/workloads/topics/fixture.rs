@@ -216,6 +216,18 @@ impl Fixture {
         }
     }
 
+    /// Records the changes of the filing window by its key from now on, so that
+    /// a parked reader of the window can catch up. Each later write of a topic
+    /// then costs more.
+    pub fn follow_filing_window(&mut self) {
+        self.park();
+        let mut store = Store::open(&self.path).unwrap();
+        store
+            .name_index(self.engine.key(TOPICS), Index::Declared(FILING_INDEX.0))
+            .unwrap();
+        store.park().unwrap();
+    }
+
     fn compact_text_index(&mut self) {
         // FTS5's segment cap applies even when the database has free disk.
         // The store schedules bounded merges separately from event commits.
@@ -291,7 +303,7 @@ impl Engine {
         Session::authenticated(
             viewer.name.into(),
             self.classes[&0].clone(),
-            Clearance::new(&make_principal(time as u64, &facts), &[], position),
+            Clearance::new(&make_principal(time as u64, &facts), &[], position, None),
             vec![],
             vec![],
             time,

@@ -172,14 +172,18 @@ impl Binary for Atom {
             2 => Self::DisplayableToUser(String::read(input)?),
             3 => Self::Expires(input.u64()?),
             4 => Self::Ttl(input.u64()?),
+            7 => Self::Caveat {
+                kind: String::read(input)?,
+                source: input.fixed()?,
+            },
             6 => Self::Redacted {
                 digest: input.fixed()?,
             },
             5 => Self::Runtime {
                 environment: Binary::read(input)?,
             },
-            7 => Self::Space(input.fixed()?),
-            8 => {
+            8 => Self::Space(input.fixed()?),
+            9 => {
                 let name = Binary::read(input)?;
                 let atom = UnknownAtom::new(name, blob(input)?.to_vec());
                 Self::Unknown(Box::new(atom.ok_or(Error::Limit)?))
@@ -192,16 +196,21 @@ impl Binary for Atom {
             Self::ModulePolicy(_) | Self::CustodySeal | Self::SpaceReader { .. } => {
                 Err(Error::Encoding)
             }
+            Self::Caveat { kind, source } => {
+                out.byte(7)?;
+                kind.write(out)?;
+                out.bytes(source)
+            }
             Self::Redacted { digest } => {
                 out.byte(6)?;
                 out.bytes(digest)
             }
             Self::Space(space) => {
-                out.byte(7)?;
+                out.byte(8)?;
                 out.bytes(space)
             }
             Self::Unknown(atom) => {
-                out.byte(8)?;
+                out.byte(9)?;
                 atom.name().to_owned().write(out)?;
                 blob_out(out, atom.body())
             }
@@ -360,7 +369,13 @@ mod tests {
     #[test]
     fn every_claim_that_may_travel_has_the_bytes_that_the_client_reads() {
         let label = Label {
-            confidentiality: vec![vec![Atom::User("did:ada".into())]],
+            confidentiality: vec![
+                vec![Atom::User("did:ada".into())],
+                vec![Atom::Caveat {
+                    kind: commonfabric_core_kernel::PROMPT_RISK.into(),
+                    source: [42; 32],
+                }],
+            ],
             integrity: vec![
                 IntegrityAtom::PolicyCertified {
                     policy_id: "approved".into(),
@@ -423,6 +438,10 @@ mod tests {
                 vec![Atom::Unknown(Box::new(
                     UnknownAtom::new("later".into(), vec![0, 255]).unwrap(),
                 ))],
+                vec![Atom::Caveat {
+                    kind: commonfabric_core_kernel::PROMPT_RISK.into(),
+                    source: [42; 32],
+                }],
             ],
             integrity: vec![IntegrityAtom::ExternalIngest(ExternalIngest::Fetch {
                 kind: IngestKind::Fetch,

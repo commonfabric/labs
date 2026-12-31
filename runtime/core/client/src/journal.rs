@@ -21,13 +21,14 @@ use commonfabric_core_protocol::{
     wire::Reader,
 };
 use tempfile::NamedTempFile;
+use tokio::time::{error::Elapsed, timeout};
 
 use crate::retry::{BusyKind, Outage, busy_after, retry_after};
 use crate::session::Key;
 use crate::source::EarlierSave;
 use crate::{
-    Address, Client, ClientError, ClientResult, Entity, Id, Json, Label, Result, at, fixed, json,
-    now, parse_lenient, space, usage, values,
+    Address, Client, ClientError, ClientResult, Entity, Failure, Id, Json, Label, Result, at,
+    fixed, json, now, parse_lenient, space, usage, values,
 };
 
 /// A verb response with the label of the observation the server released.
@@ -57,7 +58,9 @@ impl LabeledOutcome {
         if let Some(entry) = &receipt.observation {
             match receipt.disposition {
                 Disposition::Committed { .. } => reply.result_label = Some(entry.label.clone()),
-                Disposition::Refused { .. } => reply.detail_label = Some(entry.label.clone()),
+                Disposition::Refused { .. } | Disposition::PlanChanged | Disposition::Fault => {
+                    reply.detail_label = Some(entry.label.clone())
+                }
                 _ => {}
             }
         }
@@ -561,15 +564,28 @@ pub(crate) fn uncertain_miss(result: &Json, generation: Option<u64>, created: f6
     )
 }
 
-/// Whether the connection ended, rather than the server or a deadline.
+/// Whether the connection ended without a reason, or could not be made.
 fn lost(error: &(dyn std::error::Error + Send + Sync + 'static)) -> bool {
     error
         .downcast_ref::<io::Error>()
         .is_some_and(|err| err.kind() != ErrorKind::TimedOut)
         || error.is::<tokio_tungstenite::tungstenite::Error>()
+        || error.is::<hyper::Error>()
         || error
             .downcast_ref::<ClientError>()
             .is_some_and(ClientError::is_unreachable)
+}
+
+/// The wait that the server asks for before a new connection, if `error` is an
+/// end or a refusal after which a client connects again by itself (CONN-11,
+/// CONN-17). A `restart` without a time answers a release and asks for none.
+fn asked_to_return(error: &(dyn std::error::Error + Send + Sync + 'static)) -> Option<u32> {
+    let reply = &error.downcast_ref::<Failure>()?.0;
+    match (reply["status"].as_str()?, reply["reason"].as_str()?) {
+        ("closing", "restart") if reply["retry_after_ms"].is_null() => None,
+        ("closing", "restart" | "expired") | ("refused", "unavailable") => Some(retry_after(reply)),
+        _ => None,
+    }
 }
 
 impl Client {
@@ -585,13 +601,17 @@ impl Client {
         reserved: bool,
     ) -> Result<LabeledOutcome> {
         let mut outage = self.outage(BusyKind::Write);
-        let first = Box::pin(self.submit_once(id, address, verb, args, bytes, reserved)).await;
+        let first =
+            Box::pin(self.submit_once(&outage, id, address, verb, args, bytes, reserved)).await;
         Box::pin(self.settle_busy(&mut outage, id, first)).await
     }
 
-    /// Journals and sends a write once.
+    /// Journals and sends a write once. `outage` limits the waits for a new
+    /// connection.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) async fn submit_once(
         &mut self,
+        outage: &Outage,
         id: Id,
         address: &Address,
         verb: &str,
@@ -626,7 +646,7 @@ impl Client {
             Ok(entry)
         })
         .await??;
-        Box::pin(self.transmit(entry, false)).await
+        Box::pin(self.transmit(outage, entry, false)).await
     }
 
     fn entry(&self, id: Id) -> Result<Entry> {
@@ -722,13 +742,19 @@ impl Client {
     /// Whether this event has a durable refusal, even after the replay
     /// window ends. An absent or ambiguous receipt cannot authorize a new ID.
     pub fn journaled_refusal(&self, id: Id) -> Result<bool> {
+        Ok(self.journaled_status(id)?.as_deref() == Some("refused"))
+    }
+
+    /// The status on a stored receipt, without its result or reason.
+    /// A missing receipt leaves the effect of the event uncertain.
+    pub fn journaled_status(&self, id: Id) -> Result<Option<String>> {
         let Some(entry) = self.optional_entry(id)? else {
-            return Ok(false);
+            return Ok(None);
         };
         Ok(self
             .journal
             .receipt(&entry)?
-            .is_some_and(|receipt| receipt["status"] == "refused"))
+            .and_then(|receipt| receipt["status"].as_str().map(str::to_owned)))
     }
 
     /// Checks for settlement before resending an uncertain invocation.
@@ -740,7 +766,7 @@ impl Client {
     /// Waits out `busy` replies as the busy retry policy allows.
     pub async fn replay_labeled(&mut self, id: Id) -> Result<LabeledOutcome> {
         let mut outage = self.outage(BusyKind::Write);
-        let first = Box::pin(self.replay_once(id)).await;
+        let first = Box::pin(self.replay_once(&outage, id)).await;
         Box::pin(self.settle_busy(&mut outage, id, first)).await
     }
 
@@ -781,11 +807,11 @@ impl Client {
                 self.busy.lock().unwrap().remove(&id);
                 return result;
             }
-            result = Box::pin(self.replay_once(id)).await;
+            result = Box::pin(self.replay_once(outage, id)).await;
         }
     }
 
-    async fn replay_once(&mut self, id: Id) -> Result<LabeledOutcome> {
+    async fn replay_once(&mut self, outage: &Outage, id: Id) -> Result<LabeledOutcome> {
         let entry = self.entry(id)?;
         if now().saturating_sub(entry.timestamp) >= self.retry_window_ms {
             return Err(usage("Retry window elapsed").into());
@@ -796,7 +822,7 @@ impl Client {
             return self.record(entry, result).await;
         }
         self.resolve_instances(&entry).await?;
-        Box::pin(self.transmit(entry, true)).await
+        Box::pin(self.transmit(outage, entry, true)).await
     }
 
     // CALL-10. A missing receipt only licenses replay within retained history.
@@ -1298,7 +1324,13 @@ impl Client {
                     arguments: m.arguments.clone(),
                     dependencies,
                     session_scope_values: m.session_values.clone(),
-                    authority: Authority::Ordinary,
+                    authority: Authority::Export,
+                    // An earlier server takes no signature over a statement.
+                    statement: if self.statements {
+                        m.statement.clone()
+                    } else {
+                        vec![]
+                    },
                 })),
             }),
             signature: vec![],
@@ -1321,11 +1353,58 @@ impl Client {
             && now().saturating_sub(entry.timestamp) < self.retry_window_ms
     }
 
-    async fn transmit(&mut self, entry: Entry, replay: bool) -> Result<LabeledOutcome> {
+    /// Opens a session in place of this one, which ended with `ended`. Connects
+    /// at once after a lost connection. Otherwise waits as the server asked, and
+    /// again while it is still away. Returns `None` if a client does not connect
+    /// again by itself after `ended`, or not within `outage`.
+    async fn reopened_after(
+        &self,
+        ended: &(dyn std::error::Error + Send + Sync + 'static),
+        outage: &Outage,
+    ) -> Result<Option<Self>> {
+        let mut asked = asked_to_return(ended);
+        if asked.is_none() && !lost(ended) {
+            return Ok(None);
+        }
+        let mut attempt = 0;
+        loop {
+            if let Some(retry_after_ms) = asked {
+                let Some(wait) = outage.plan_connection(retry_after_ms, attempt) else {
+                    return Ok(None);
+                };
+                tokio::time::sleep(wait).await;
+                attempt += 1;
+            }
+            // An attempt that stalls must not outlast the limit either.
+            let left = asked.map_or(Duration::MAX, |_| outage.left());
+            let error = match timeout(left, Box::pin(self.reopened())).await {
+                Ok(Ok(next)) => return Ok(Some(next)),
+                Ok(Err(error)) => error,
+                Err(elapsed) => elapsed.into(),
+            };
+            asked = match asked_to_return(&*error) {
+                // A server that announced its absence may not listen yet.
+                None if asked.is_some() && (lost(&*error) || error.is::<Elapsed>()) => Some(0),
+                None => return Err(error),
+                asked => asked,
+            };
+        }
+    }
+
+    /// Sends a journaled write. If the session ends, sends it again on a new
+    /// one, at most once and only if the server has no outcome for it.
+    async fn transmit(
+        &mut self,
+        outage: &Outage,
+        entry: Entry,
+        replay: bool,
+    ) -> Result<LabeledOutcome> {
         if let Some(writer) = self.writer.as_mut() {
-            let sent = match Box::pin(writer.transmit(entry.clone(), replay)).await {
-                Err(e) if self.auto_reconnect && lost(&*e) => {
-                    let mut next = Box::pin(self.reopened()).await?;
+            let sent = match Box::pin(writer.transmit(outage, entry.clone(), replay)).await {
+                Err(e) if self.auto_reconnect => {
+                    let Some(mut next) = self.reopened_after(&*e, outage).await? else {
+                        return Err(e);
+                    };
                     if (entry.verb == "save" && self.lock_edits && !next.lock_edits)
                         || !next.may_resend(self, &entry)
                     {
@@ -1336,7 +1415,7 @@ impl Client {
                         return self.record(entry, result).await;
                     }
                     let writer = next.writer.as_mut().ok_or("Missing writing session")?;
-                    let sent = Box::pin(writer.transmit(entry.clone(), true)).await?;
+                    let sent = Box::pin(writer.transmit(outage, entry.clone(), true)).await?;
                     *self = next;
                     sent
                 }
@@ -1432,8 +1511,10 @@ impl Client {
         let bytes = self.sign_event(event.as_ref(), &entry, bytes)?;
         let reply = match self.exchange(key, bytes).await {
             Ok(reply) => reply,
-            Err(e) if self.auto_reconnect && lost(&*e) => {
-                let mut next = Box::pin(self.reopened()).await?;
+            Err(e) if self.auto_reconnect => {
+                let Some(mut next) = self.reopened_after(&*e, outage).await? else {
+                    return Err(e);
+                };
                 if (needs_edits && !next.lock_edits) || !next.may_resend(self, &entry) {
                     return Err(e);
                 }

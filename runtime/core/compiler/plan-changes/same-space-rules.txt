@@ -1,0 +1,1 @@
+What an instance shows has the scope of the field that holds the instance.
