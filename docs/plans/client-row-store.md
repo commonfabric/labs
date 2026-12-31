@@ -37,11 +37,12 @@ with 886 controls. 120 of the 255 views on those 68 pages need nothing but rows.
 1,000 of the 1,051 controls change something that a view of their page reads. The
 table says for how many of them the browser could show everything that changes.
 Each line includes the ones above it. It assumes that the person may read the
-rows and that the lists are short.
+rows and that the lists are short. The count treats each entry as the first page
+of its space.
 
 | The browser can also compute | Controls, of 1,000 |
 | --- | ---: |
-| What it computes today, on pages that are not finished on the server | 178 |
+| Views that need nothing but rows, on every page (R2.1) | 178 |
 | Views with links, titles and images | 253 |
 | Views that read looked-up values or other instances | 607 |
 | Pages with embedded patterns | 823 |
@@ -88,17 +89,18 @@ module may rise for SQLite.
 ### The rule for a missing row
 
 The browser accepts every request that the server accepts. The evaluator is the
-same one, with the same operators. There is one reason to wait, which is that an
-input is not in the store. A shape of a view or a handler is never a reason.
+same one, with the same operators. There are two reasons to wait: an input is not
+in the store, or the work is of the kind that only the server does. A shape of a
+view or a handler is never a reason.
 
 So every read of the evaluator has one of two results: the rows, or the name of
 the part of a list that is missing. A view with a missing input keeps what the
 server last sent for it. A handler with a missing input is not predicted, and its
 event is sent (CLIENT-50).
 
-Work that needs the server stays there: a lookup in another space, a search, a
-model call, a random number, the clock of the server and a reviewed control. Its
-result is one more input (ruling 4).
+Only the server does these: a lookup in another space, a search, a model call, a
+random number, a new space, and the check of a reviewed control. For a view, the
+result of such work is one more input (ruling 4).
 
 ### Tables
 
@@ -109,7 +111,7 @@ tables:
 | --- | --- |
 | One table for each relation of a pattern in a space | The rows, with the columns and indexes that `store/src/schema/plan.rs` creates on the server. The table name includes a local number for the space, because two spaces can run different versions of a pattern |
 | `ranges` | What is complete: space, owner, partition, relation, index, the equal values of the index, first and last key, and the position up to which the rows are current. A whole list is a range without ends |
-| `range_rows` | Which rows a range accounts for. A row goes when the last range that has it goes |
+| `range_rows` | Which rows a range accounts for, and the place of each in the range. A row goes when the last range that has it goes |
 | `outputs` | Views that the server finished, with their rows in order |
 | `lookups` | Looked-up values, with their labels and the position of their inputs |
 | `labels`, `plans`, `meta` | As REPLICA-4 says |
@@ -117,9 +119,24 @@ tables:
 
 `ranges` and `range_rows` take the place of `holds` and `held_by` in REPLICA-4,
 `outputs` that of `held_output`, and rows with a tab partition that of
-`session_rows`. R3.2 changes REPLICA-4 with the code. A _hold_ stays what a
-subscription asks for. A _range_ is what the browser has. Several holds can use
-one range.
+`session_rows`. R3.3 changes REPLICA-4, 16, 40, 43 and 55 with the code. A _hold_
+stays what a subscription asks for. A _range_ is what the browser has. Several
+holds can use one range.
+
+A row has one form in its table, whichever subscription it came with:
+
+- It has all its fields. The server sends a row only if the person and the display
+  may read each of them (CLIENT-49). Where the server sends one field of a row
+  today, as for some editors, that field stays part of the finished view.
+- It has no version and no order key of the server, because both count writes that
+  the person may not know about (LABEL-81). It has the position of the message that
+  brought it, which the browser knows anyway. The later position wins, where
+  REPLICA-55 compares versions now.
+- Its place in a list without a sort order belongs to the range. A message says
+  which row comes before, and the browser makes the place from that.
+- Each index of the server starts with the visibility class of the row. The server
+  does not send it. The browser computes it from the labels with the function of
+  the server, also for a row that a press adds.
 
 The scope of a row is in the columns `part` and `owner`, as on the server. A row
 of the space has partition 0 and the instance as its owner. A row of a person has
@@ -136,13 +153,20 @@ presses. The store in memory holds exactly this state:
 3. When a frame arrives, the core rolls the savepoint back, applies the frame,
    commits, opens a new savepoint, and runs the presses that still wait again
    (CLIENT-45).
+4. A change that only the tab makes, such as typing in a draft, is committed at
+   once if no press waits. Otherwise it goes into the same queue and is run again
+   in its place. A person can press "Send", which empties the draft, and type the
+   next message before the answer. The new text then stays, whatever the answer is
+   (CLIENT-54).
 
 Every view and every handler then reads one set of tables with the ordinary
 indexes. No code merges an overlay into a window, a count or a seek.
 
 A view inside a trusted surface shows confirmed rows only (CLIENT-51). The core
-computes these views after the frame is committed and before it opens the new
-savepoint. It keeps the result until the next frame.
+computes these views after it has rolled the savepoint back, on the confirmed rows
+with only the tab's own changes, and keeps the result. It does so again when a
+value expires, a period ends or the tab changes a value that they read, because no
+frame announces these.
 
 The database on disk gets only confirmed rows (REPLICA-7).
 
@@ -159,8 +183,8 @@ The second worker keeps a slow write away from the core, because the file
 interface that SQLite needs is synchronous. Both workers load the same compiled
 module.
 
-For each applied message the core makes a _batch_ of the rows, ranges and labels
-that changed. A batch states labels by their content and not by the number that
+For each applied message the core makes a _change set_ of the rows, ranges and
+labels that changed. It states labels by their content and not by the number that
 the session gave them, so another tab can apply it, and applying it twice does no
 harm.
 
@@ -169,8 +193,9 @@ harm.
 A row in SQLite is encoded. The evaluator reads decoded rows. The server has the
 same problem and keeps small relations decoded in memory while it seeks in SQLite
 for large ones (`Source` in `exec/src/eval/indexed.rs`). The browser does the
-same with the same limit, 256 rows of a list. The decoded rows are a cache over
-the table and are dropped with the row's version.
+same, and keeps lists of up to 256 rows decoded. That is the number of rows that
+the server keeps for a page (`PageRows` in `server/src/exec_core/world.rs`). A
+decoded row is dropped when its row changes.
 
 ### What was measured
 
@@ -222,8 +247,12 @@ value with a lifetime cannot be read at all. The change:
   connection the value goes at its time.
 - The browser drops an expired row or value at its time, also while the page is
   open and also without a connection. `RowIndex::expire` in
-  `exec/src/client/image.rs` does it for rows today, on the next paint. The host
-  sets a timer for the earliest time.
+  `exec/src/client/image.rs` does it for whole rows today, on the next paint. A
+  single field that expires needs code of its own. The host sets a timer for the
+  earliest time.
+- The kernel refuses a label that offers an expiry as one alternative among others
+  (`InvalidExpiryClause` in `kernel/src/factored.rs`). The compiler reports a
+  lifetime in such a place as an error, with the line.
 
 This is the means for "stricter data" of ruling 1, so it comes first.
 
@@ -231,7 +260,9 @@ This is the means for "stricter data" of ruling 1, so it comes first.
 `sqlite-wasm-rs`. It needs neither `wasm-bindgen` nor Emscripten. The server uses
 0.32.1 with SQLite 3.46.0. One version for both keeps one set of SQL. A pool of
 file handles in the browser needs SQLite 3.54 or later, because earlier ones have
-a locking error that can damage the file. Read
+a locking error that can damage the file. `store/src/binding/probe.c` stops the
+build at any version but 3.46.0, because it reads the internal state of the write
+log. It has to be checked against the new version first. Read
 [Dependencies](../development/DEPENDENCIES.md) for the procedure.
 
 **R1.4.** The count gets the table under
@@ -263,25 +294,35 @@ These changes work on the present code, need no SQLite, and stay in use after R3
 | R2.1 | Decide for each view, not for the page | `server/src/exec_core/holds.rs`, `demand.rs` | The 120 views that need only rows are computed in the browser |
 | R2.2 | Links, titles and images in the browser | `holds.rs`, `links.rs`, `projection.rs`, `exec/src/client/{views,projected}.rs`, `abi/src/browser/` | A press on a page with links shows its result at once |
 | R2.3 | Looked-up values as inputs | `holds.rs` (`inputs`), `demand.rs`, `exec/src/client/views.rs`, `abi/src/browser/` | A list that mixes own rows with names from Home shows a press at once |
-| R2.4 | Longer lists | `holds.rs` | 1,000 rows and 512 KiB for a page. The first message stays below that of the finished page, or the list is not held |
+| R2.4 | Relative places, then longer lists | `holds.rs`, `exec_core.rs`, `abi/src/browser/`, `exec/src/client/` | Removing one row sends one row. 1,000 rows and 512 KiB for a page. The first message stays below that of the finished page, or the list is not held |
 | R2.5 | Keep the last pages open | `shell/src/row/{navigation,pattern-history,entry}.ts`, `client/src/host/row-client-host.ts` | Going back shows the page within one frame of the screen, with its scroll position |
 
-**R2.1.** `Holds::new` gives up for the whole page if one of twelve conditions
+**R2.1.** Two places decide for the whole page. `finished` in `demand.rs` says that
+a page starts from finished views, and `Holds::new` replaces some of these views
+with their rows. It gives up for the whole page if one of about a dozen conditions
 holds. Each condition belongs to a view, a part or a handler. The new rule is that
 a view is computed on the server only if this view needs something that the
-browser does not have.
+browser does not have. A page still starts from finished views, and the rule
+decides for each of them whether its rows go instead.
 
 | Condition today | Reaches after the change |
 | --- | --- |
 | A checked link, title, image or value | The view that has it, until R2.2 |
-| A reviewed control or a trusted surface | The views inside that surface |
+| A reviewed control or a trusted surface | The view that has it |
 | Embedded instances and member interfaces | The view that shows the instance. 12.5 removes most of this |
 | Answers to requests | The view that reads the answer |
 | Shared text and its editors | The view with the editor |
 | Rows from `prediction_rows` | Nothing. They are rows as all others |
-| References to other rows (`targets`) | Nothing if the target rows are sent too, otherwise the view |
+| References to other rows (`targets`) | The views that read the rows they lead to, until R3.2 sends a row once |
 | A reviewed writer | The handler |
 | Controls that the browser cannot assign to a view | The view that has them |
+
+**A refused link.** After this change a row can reach the browser through one view
+while another view on the page has a link that the server refused to make from the
+same row. That is allowed. The person and the display may read every field of the
+row, or it is not sent. What the server refused is to lead the person to the
+address, and the finished view has no link. CLIENT-110 says this with the change.
+A test has a refused link in one view and its row in another.
 
 The same holds for taking rows back: one missing list turns only the views that
 read it into finished views. Which views are sent as rows follows only from the
@@ -312,32 +353,41 @@ plan names these inputs. For example, a page that shows the names of the members
 from Home can add a member's message at once. A page whose search text just
 changed waits for the search.
 
-**R2.4.** Today a page gets at most 50 rows and 512 KiB. The time in the core
+**R2.4.** `Holds::deliver` numbers the rows of a list from zero, so removing the
+first row changes every other one, and each is sent again. With 1,000 rows that is
+too much. So first a message says for a new or moved row which row comes before
+it, as the messages for finished views do (`Edit::Place`).
+
+Today a page gets at most 50 rows and 512 KiB. The time in the core
 grows with the rows: a press takes 0.35 ms with 50 and between 3.59 and 5.44 ms
 with 1,000. That is below the 16 ms of one frame of the screen.
 
 **R2.5.** The shell ends the subscriptions of a page when the person leaves it.
-After the change it takes the page's elements out of the document, keeps up to
-five pages and ten minutes, and keeps their subscriptions open. The server must
-not count such a page as present. The message for this is the flag `held` of
-REPLICA-24, which a subscription can also get later. The server stops sending
-presence, streams and provisional output to it. When the server is short of
-memory it ends these subscriptions first, and the page then opens as today.
+After the change it hides the page's elements, keeps up to five pages and ten
+minutes, and keeps their subscriptions open. The elements stay in the document,
+because an iframe loses its state when it is taken out. The server must not count
+such a page as present. The message for this is the flag `held` of REPLICA-24. That
+rule sets the flag only when a subscription starts, and only for one that the
+client draws nothing for. This change lets a subscription get and lose the flag
+later, and lets the client keep the drawing. The server stops sending presence,
+streams and provisional output to it. A session can have 256 subscriptions. When a
+new page needs more, or the server is short of memory, the subscriptions of hidden
+pages end first, and such a page then opens as today.
 
 ### R3. One store in memory
 
 | Change | Content | Where | Done when |
 | --- | --- | --- | --- |
 | R3.1 | The store crate builds for the browser | `store/`, `wasm/`, `wasm-size-ceiling.txt` | A test in the module creates the tables of each pattern in `patterns/`, and the size and speed limits below hold |
-| R3.2 | Fill the store from the server's messages | `exec/src/client/store.rs` (new), `client/mod.rs`, `client/image.rs` | In every test the store and the present maps have equal rows after each message |
-| R3.3 | Read from the store | `exec/src/eval/indexed.rs`, `client/{mod,image,views,projected,prediction}.rs` | `Snapshot.confirmed`, `decoded`, `support` and `held_lists` are gone |
-| R3.4 | Waiting presses in a savepoint | `client/prediction.rs`, `client/matching.rs` | The overlay code for waiting presses is gone. The paired run has no new difference |
-| R3.5 | Send a row once for a session | `abi/src/browser/`, `server/src/exec_core/`, `server/src/directory/routing.rs` | A page with 20 cards that read one list gets the list once |
+| R3.2 | Send a row once for a session | `abi/src/browser/`, `server/src/exec_core/`, `server/src/directory/routing.rs` | A page with 20 cards that read one list gets the list once |
+| R3.3 | Fill the store from the server's messages | `exec/src/client/store.rs` (new), `client/mod.rs`, `client/image.rs` | In every test the store and the present maps have equal rows after each message |
+| R3.4 | Read from the store | `exec/src/eval/indexed.rs`, `client/{mod,image,views,projected,prediction}.rs`, and the parts of `server/src/exec_core/{world,projection}.rs` that load rows for the evaluator | `Snapshot.confirmed`, `decoded`, `support` and `held_lists` are gone |
+| R3.5 | Waiting presses in a savepoint | `client/prediction.rs`, `client/matching.rs`, `client/session.rs` | The overlay code for waiting presses is gone. The paired run has no new difference |
 
 **R3.1.** `store/src/binding` has about 17,000 lines, and all of it is built only
 for the server. The browser needs the part that reads and writes rows: `rows.rs`,
-`columns.rs`, `probe.rs`, `aggregate.rs`, `groups.rs` and the creation of tables
-from `schema/plan.rs`. This part moves to `store/src/tables/`, takes a connection,
+`aggregate.rs`, `groups.rs`, and the creation of tables from `schema/plan.rs`,
+which `mod.rs` calls. This part moves to `store/src/tables/`, takes a connection,
 and has no file, log, lease or thread. The server's `Snapshot` and the browser's
 store both use it. The feature `client` turns it on for WebAssembly.
 
@@ -354,23 +404,27 @@ Limits, measured in the real module in Chrome, Safari and Firefox:
 | Press with 1,000 rows | At most 5.5 ms (3.59 to 5.44 ms today) |
 | `deliver` and `tick` with 50, 200 and 1,000 rows | At most 1.5, 3 and 10 ms (1.21, 2.70 and 9.54 ms today) |
 
-If a press with 50 rows is slower than the limit, R3.3 keeps the decoded rows of
+If a press with 50 rows is slower than the limit, R3.4 keeps the decoded rows of
 all short lists in memory and uses SQLite only for long lists and for saving. The
 rest of the plan does not depend on which of the two it is.
 
-**R3.2 and R3.3** land one after the other, so that the comparison of both runs in
-CI for some days. A field that the server withheld is stored as withheld and not
-as absent. Where two subscriptions got different fields of one row, the table has
-the fields of both. The person may read each of them.
+**R3.2.** Two subscriptions can bring the same row in different forms today, because
+`Holds::deliver` numbers the rows of a list and `prediction_rows` keeps the stored
+values. So this change comes before the store. A message gets a section for ranges
+beside the ones for subscriptions. A range names its list, its ends and its
+changes, in the one form that [Tables](#tables) describes. A subscription names the
+ranges that it reads. The session needs the new feature `ranges` (CONN-7). To a
+session without it the server sends what it sends today, until no older build is
+in use.
 
-**R3.5.** A message gets a section for ranges beside the ones for subscriptions.
-A range names its list, its ends and its changes. A subscription names the ranges
-that it reads. The session needs the new feature `ranges` (CONN-7). To a session
-without it the server sends what it sends today, until no older build is in use.
-
-After R3.5 the server also sends the rows of views that no press changes, if they
+With ranges the server also sends the rows of views that no press changes, if they
 are smaller than the finished view. That is what makes a filter of the tab, a
 second page over the same list and a page without a connection work.
+
+**R3.3 and R3.4** land one after the other, so that the comparison of both runs in
+CI for some days. The seeks of the evaluator select rows from a `World` that the
+host fills. The code that fills it from tables is in the server today and moves to
+the shared part.
 
 ### R4. The same store on disk
 
@@ -379,14 +433,16 @@ second page over the same list and a page without a connection work.
 | R4.1 | The worker with the file | `client/src/worker/store-worker.ts` (new), `wasm/`, `exec/src/client/store.rs` | T-REPLICA-2 and the fault tests pass in Chrome, Safari and Firefox |
 | R4.2 | When saved rows go | the same, `shell/src/row/sign-in.ts` | T-REPLICA-10 passes |
 | R4.3 | Open a page from the saved rows | `client/src/boot/`, `client/src/host/row-client-host.ts`, `exec/src/client/` | A saved page is drawn before the socket opens, and its elements stay when the server's rows arrive |
-| R4.4 | Send only the changes since then | `server/src/exec_core/projection.rs` (`resume`), `store/src/binding/` | Opening a saved page without changes sends no row and reads none on the server |
+| R4.4 | Send only the changes since then | `server/src/exec_core/projection.rs` (`resume`), `store/src/binding/` | Opening a saved page whose lists are all ranges, without changes, sends no row and reads none on the server |
 | R4.5 | Several tabs | `store-worker.ts` | T-REPLICA-14 passes |
 | R4.6 | Events in the same file, sent and shown again after a reload | `client/src/host/{pending-events,records}.ts`, `shell/src/row/entry.ts`, `exec/src/client/` | A press without an answer is on the page after a reload |
 | R4.7 | The budget | `store-worker.ts` | T-REPLICA-11 passes |
 
 **R4.1.** The file layer is the one that keeps its file handles open
 (`opfs-sahpool`). It needs no isolation of the page, which the shell could not
-have, and it exists in the browsers released since March 2023. It allows one
+have, and it exists in the browsers released since March 2023. The file is named
+by the reader and what the delegation permits (REPLICA-1). A renewed delegation
+that permits the same opens the same file. It allows one
 connection, which is why one worker has the file. Where the browser has no such
 storage, as in some private windows, the store stays in memory and the app works
 as after R3. A file that cannot be opened is thrown away after its events were
@@ -400,10 +456,13 @@ This change and R4.2 land together. No build may write rows that it cannot remov
 | --- | --- |
 | The server removes a row, because it was deleted or the person may not read it any more | The row |
 | The label of a row expires | The row, before anything reads it |
-| The server refuses a view, except for a limit or because it is busy | The ranges that only this view uses, and their rows |
+| The server refuses a view because the person may not read it or it does not exist (`policy`, `not-found`) | The ranges that only this view uses, and their rows |
 | The server ends the session because its authority ended, or the delegation of the device expires | All rows of that person. Events that were not sent stay |
 | The person signs out, or another key is linked to the device | The file |
 | The space was restored from a backup (its generation changed) | The rows of the space |
+
+Any other reason, such as a limit, a fault, a busy space or a server that is away,
+removes nothing.
 
 The browser compares the end of the delegation with its own clock. It does not
 defend against a wrong clock (ruling 1). The shell has no control for signing out
@@ -416,17 +475,22 @@ message says for each range whether it has the whole range or only the changes
 since the position that the browser named (R4.4). A whole range replaces the saved
 rows of that range. Changes are applied to them, and a row that the message does
 not name stays. The core compares the new page with the drawn one and changes only
-the differences, as it does for a new version of a pattern (`Earlier` in
-`client/mod.rs`). A press before the connection is a press without a
+the differences. A trusted surface is not drawn from saved rows, and a view without
+any saved rows shows that it is loading (REPLICA-14). A press before the connection is a press without a
 connection (R9), so it works.
 
-**R4.4.** `resume` refuses a subscription with input holds today and sends
-everything. After the change a subscription states the position of each range. The
-server reads the changes since then from the batch log, checks each row against
-what the person may read, and sends the smaller of the changes and the whole
-range (REPLICA-17). It sends the whole range if the person's access to the space
-changed (REPLICA-21). Whether a change index has to replace the log is decided by
-the measured cost for a long list.
+**R4.4.** Today the server continues a page from a position only if the page is
+simple. `resume` sends everything again if the page has input holds, looked-up
+values, members, embedded parts, values of the tab, checks of a role, or text that
+several people edit. The reason is that the server cannot tell what changed in the
+output of such a page. For a range of rows it can. After the change a subscription
+states the position of each range. The server finds the changes since then in the
+change index (REPLICA-11), which has an entry for the owner of each written row. It
+checks each row against what the person may read, names a removed row only if the
+person could read it (REPLICA-52), and sends the smaller of the changes and the
+whole range (REPLICA-17). It sends the whole range if the person's access to the
+space changed (REPLICA-21). Finished views and looked-up values are sent again, as
+today.
 
 **R4.6.** The shell uses `PendingEvents` in memory, so a press without an answer is
 lost with the page. The demo page has the queue on disk already
@@ -481,8 +545,8 @@ an interval for the next. The server has these seeks for the lists that
 [Look up the rows of a filtered list](lookups-in-views.md) covers. Steps 1, 6 and
 7 of that plan decide which pages get ranges. The position of a row in a list
 without a sort order can reveal how many rows of other people lie between
-(LABEL-81). So a message says only which sent row comes before, and the browser
-makes its own position from that.
+(LABEL-81). So the places are relative to rows that were sent, as in every range
+(R3.2).
 
 **R6.2.** The browser knows the sort key of the edited row and both ends of the
 range. If the new key is inside, the row moves there. If it is outside, the row
@@ -518,8 +582,9 @@ these are.
 
 **On the server** the rows are in an SQLite database in memory, one for each tab.
 They are never in the file of a space, its log or its backups (DATA-24). The
-evaluator reads each relation from one place, so a session relation is read from
-the tab's database and every other one from the snapshot of the space. This gives
+evaluator reads a view from one snapshot today (`Mount::target`). It gets a second
+one, so that it reads a session relation from the tab's database and every other
+one from the space. This gives
 `PerSession` the indexes that
 [labs#11722](https://github.com/commonfabric/labs/pull/11722) gives to `PerUser`.
 
@@ -535,7 +600,9 @@ because the message has no labels.
 **An event with both.** A handler that writes stored rows and tab rows is one
 event. Its changes to the tab come back in the frame of the commit, as changes of
 rows. A refused event changes nothing. After a lost connection the browser asks
-for the outcome and gets the same changes, as long as the server has the copy.
+for the outcome and gets the same changes. The server keeps them until the browser
+has confirmed them (CLIENT-144), also if it drops its copy of the tab. Otherwise
+the older rows of the browser would replace them.
 
 **Limits.** 1 MiB for a tab and 256 MiB for a server process. At the limit the
 server drops the copy that was used last the longest time ago and asks for it
@@ -564,6 +631,11 @@ make the identifier, and it does not have the plan of the new instance.
 | R8.3 | Show the new instance from the store. It has no subscription until the server names the instance. Then the subscription opens and the elements stay | The new card shows its content at once |
 | R8.4 | A press in the new instance before the answer names it by the event and the place that created it, as CLIENT-46 does for rows | A person can type a title in a new card at once |
 | R8.5 | The shell opens a new instance as a page before it has an address, and sets the address when it arrives | "New chat" opens the chat at once |
+
+The identifiers of rows of a tab and of initial rows are made from the identifier
+of the instance. So when the server names the instance, the browser renames all of
+it in one step: the rows and their owner, the drafts, the subscription and the
+presses that wait.
 
 If the server refuses the creation, the card goes away, and every press that was
 made in it is refused with it. The page says why, and a typed text goes into the
@@ -621,17 +693,17 @@ not keep a space awake (REPLICA-28).
 ## Order
 
 ```text
-R1.1 ─ R1.2 ─────────────────────────────┐
-R1.3 ───────────── R3.1 ─ R3.2 ─ R3.3 ─ R3.4 ─ R3.5 ─ R4 ─┬─ R9
-R1.4 ─ R2.1 ─ R2.2 ─ R2.3 ─ R2.4                          ├─ R6 (after R6.0)
-R2.5                                                      ├─ R7
-12.5, 9.2 ────────────────────────────────── R5 ─ R8 ─────┘
+R1.4 ─ R2.1 ─ R2.2 ─ R2.3 ─ R2.4 ─┐
+R1.3 ─ R3.1 ──────────────────────┴─ R3.2 ─ R3.3 ─ R3.4 ─ R3.5 ─┬─ R4 ─ R9
+R1.1, R1.2 ─ before R4                                          ├─ R6 (after R6.0)
+R2.5 ─ at any time                                              ├─ R7
+12.5, 9.2 ─ before R5                                           └─ R5 ─ R8
 ```
 
-R1 to R4 come first and in this order, except that R2 and R3.1 to R3.2 can run at
-the same time. R4 follows directly after R3. R5, R6 and R7 touch different files
-for the most part and can run at the same time after R3.5. R8 needs R5. R9.1 needs
-R4.3.
+R1 to R4 come first and in this order. R2 and R3.1 can run at the same time. R3.2
+uses the relative places of R2.4. R4 needs R1.2 and follows directly after R3. R5,
+R6 and R7 touch different files for the most part and can run at the same time
+after R3. R8 needs R5. R9.1 needs R4.3.
 
 The three changes that give the most for their size are R2.1, R2.2 and R2.3. They
 do not wait for SQLite.
@@ -657,7 +729,7 @@ lands second takes the merge.
 | A second implementation of the server's rules grows in the browser | Both sides use one crate for tables, evaluator and kernel. A rule for the browser alone needs a reason in its pull request |
 | A saved row outlives the person's access | It goes with the next connection, with its expiry or with the delegation. The owner accepted the time in between |
 | Two tabs with different builds use one file | The file states its format. A build that does not know it uses memory only, and leaves the file alone until the older tab is closed |
-| The first page gets slower because more is sent | The server compares sizes (R2.4 and R3.5) and sends plans for later presses after the first message |
+| The first page gets slower because more is sent | The server compares sizes (R2.4 and R3.2) and sends plans for later presses after the first message |
 | The server holds more for tabs and pages in the background | Limits in R2.5 and R7.2, and these go first when memory is short |
 
 ## What this adds
@@ -674,7 +746,7 @@ needs another one names it in its pull request.
 | Limit | Five pages and ten minutes in the background | R2.5 |
 | Limit | 200 MB on disk for a person and a deployment. Above it, the pages that were used last the longest time ago go | R4.7 |
 | Limit | 1 MiB of rows of a tab on the server, 256 MiB in all | R7.2 |
-| Limit | 1,000 queued events, 10 MB and 30 days. At the limit a new press is refused with the reason | R9.3 |
+| Limit | 1,000 queued events, 10 MB and 30 days. At the limit a press that would send an event is refused with the reason. A change of the tab alone still works | R9.3 |
 | Refusal | None beside the last line. A file that cannot be used turns saving off and refuses nothing | R4, R9 |
 | Label | None. `Expires` is set where an author wrote a lifetime | R1.2 |
 | State | A view is `stored` or `current` (REPLICA-14). The shell reads it, a pattern cannot | R4.3 |

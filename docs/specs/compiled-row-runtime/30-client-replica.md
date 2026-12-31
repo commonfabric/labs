@@ -62,8 +62,10 @@ or replaces.
   session's principal together with a digest of what else decides the
   session's reads: its chain of delegations, its stated scope, and its
   `reads-for` delegation (CONN-8). Two sessions with the same principal and
-  different scopes have different replicas. Nothing in one replica is read
-  by a session of another reader. Every client instance of a reader on a
+  different scopes have different replicas. The digest covers whom the chain
+  names and what it permits, and not its signatures or its end. So a renewed
+  delegation that permits the same opens the same replica, with its unsettled
+  events. Nothing in one replica is read by a session of another reader. Every client instance of a reader on a
   device uses the reader's one replica (REPLICA-53).
 - **REPLICA-2.** The replica is SQLite on every platform (D10). A native
   client links the core's native build, which has the SQLite binding
@@ -353,7 +355,7 @@ replica.
   | --- | --- | --- |
   | A `frame` with the hold's changes, which may be none | The positions are within the history the store keeps, and REPLICA-21 allows it | Applies it in one transaction. The hold is `current` |
   | A `first` | The positions are below the history floor or the change floor (STORE-64, STORE-67), the generation differs (CONN-16), the plan changed in a way REPLICA-47 names, or REPLICA-21 requires it | Replaces the hold's rows with the `first` in one transaction, and runs its pending events again (CLIENT-45) |
-  | `refusal` | The reader may not read the view (LABEL-33), a bound was reached (READ-20), or the row that the window begins after is gone (READ-21) | For a bound, takes a smaller extent. For a window that begins after a row, asks for the first window. Otherwise removes the hold and its rows (REPLICA-40) |
+  | `refusal` | The reader may not read the view (LABEL-33), a bound was reached (READ-20), or the row that the window begins after is gone (READ-21) | For a bound, takes a smaller extent. For a window that begins after a row, asks for the first window. Otherwise does what REPLICA-40 says for the reason |
   | `busy` | The space is over its memory budget, or a space that the view reads is in use or cannot be read at the moment, or a view that was refused at a bound may be below it now (CLIENT-25) | Keeps the hold dormant and in the state `stored`, and asks again after the stated time |
 
 - **REPLICA-17.** The server does at most the smaller of two amounts of
@@ -557,11 +559,15 @@ client hold anything.
   | Cause | What is removed |
   | --- | --- |
   | A delta removes a row the reader may no longer read (REPLICA-22) | The row |
-  | A `refusal` for a hold other than for a bound (SPACE-15, LABEL-33) | The hold and its rows |
+  | A `refusal` for a hold with the reason `policy` or `not-found` (SPACE-15, LABEL-33) | The hold and its rows |
   | `closing` with the reason `authority` (IDENT-20) | The whole replica of that reader, apart from its unsettled events |
   | The principal is removed from the device, or the person signs out | The whole replica with its unsettled events, and its key where it has one |
   | The delegation of the device to the reader expired (IDENT-8) | The whole replica of that reader, apart from its unsettled events |
   | The space's generation changed (REPLICA-20) | Every hold of the space |
+
+  A refusal for another reason, such as a bound, a fault or an input that is
+  unavailable, says nothing about what the reader may read. The hold keeps
+  its rows and the state `stored`.
 
   The fifth row bounds how long a device that is never connected again
   shows rows after a revocation it could not be told of. The client compares
@@ -980,8 +986,9 @@ both.
   compiler can propose them from a view's shape.
 - **Search over an input hold.** A text index could be built in the
   client from held rows (D21). Embedding vectors would have to be sent.
-  Until this is decided a view that searches is an output hold
-  (REPLICA-10).
+  Until this is decided the server does the search, and a view that shows
+  its result is an output hold or gets it as a looked-up value
+  (REPLICA-60).
 - **Files.** A row holds a blob reference and not the bytes (EFFECT-57).
   Whether a client keeps blobs, under which budget, and how their labels
   are kept is not specified.
