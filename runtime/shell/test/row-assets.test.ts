@@ -3399,6 +3399,36 @@ it("waits for a list with a hidden review before deciding it is empty", () =>
     expect(await page.getByText("Hidden comment").count()).toBe(0);
   }));
 
+it("shows a price to its reader, and the rest of the row to everyone (VIEW-79)", () =>
+  withPatterns(async ({ page, cli, install, writer, open, secondDevice }) => {
+    const { did } = await cli("identity");
+    const address = await install(
+      "runtime/shell/test/private-price.fixture.tsx",
+      "root",
+      JSON.stringify({ keeper: did }),
+    );
+    const owner = await secondDevice(address);
+    await owner.getByRole("button", { name: "Add" }).click();
+    await owner.getByText("Pear 240 expensive For sale").waitFor();
+    await writer(address);
+    await open(address);
+    const withheld = page.getByRole("listitem");
+    const text = "Pear Not shown to you Not shown to you Ask the keeper";
+    await withheld.waitFor();
+    expect(await withheld.innerText()).toBe(text);
+
+    await owner.getByRole("button", { name: "Lower" }).click();
+    await owner.getByText("Pear 30 cheap For sale").waitFor();
+    await owner.getByRole("button", { name: "Add" }).click();
+    await withheld.nth(1).waitFor();
+    // The server sends the page again.
+    for (const again of [false, true]) {
+      if (again) await page.reload();
+      await withheld.nth(1).waitFor();
+      expect(await withheld.allInnerTexts()).toEqual([text, text]);
+    }
+  }));
+
 it("draws a parent handler passed into an embedded button before the reply", () =>
   withPatterns(async ({ page, install, writer, open }) => {
     const hold = await holdGestures(page);
