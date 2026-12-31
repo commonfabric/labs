@@ -151,6 +151,7 @@ are rough: change 2 touches the central state of the executor.
   needs the engine to know that a read is made only to be an argument.
 - **Large inputs.** A read of more than `MAX_ELEMENTS` rows fails the event,
   and the failure depends on a private count.
+
 ## Stored data and running clients
 
 Nothing changes in stored rows or on the wire. A value that an approved handler
