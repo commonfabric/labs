@@ -1680,11 +1680,12 @@ pub(super) fn replace_causes(
 }
 
 /// Forgets who waited for the answer that `event` has brought: those who waited
-/// for the row `row`, and those of the act that made the request in `batch`, once
-/// that act waits for no other answer. Limits that nothing names go too.
+/// for the row `row`, and those of the `acts` that can have made the request in
+/// `batch`, once the batch waits for no other answer. Limits that nothing names go
+/// too.
 pub(super) fn forget_causes(
     store: &binding::Store,
-    (row, act): (Option<[u8; 32]>, Option<[u8; 32]>),
+    (row, acts): (Option<[u8; 32]>, &[[u8; 32]]),
     batch: u64,
 ) -> HostResult<()> {
     let mut db = space_writer(store.path())?;
@@ -1696,11 +1697,9 @@ pub(super) fn forget_causes(
            JOIN events e USING(ingress)
            WHERE o.binding IS NOT NULL AND o.state IN (3,4,5,6) AND o.batch=?1
            AND e.outcome IS NULL)";
-    let act = match act {
-        Some(act) if !tx.query_row(waits, [batch], |r| r.get::<_, bool>(0))? => Some(act),
-        _ => None,
-    };
-    delete_causes(&tx, row.into_iter().chain(act))?;
+    let waiting = acts.is_empty() || tx.query_row(waits, [batch], |r| r.get::<_, bool>(0))?;
+    let acts = if waiting { &[] } else { acts };
+    delete_causes(&tx, row.into_iter().chain(acts.iter().copied()))?;
     tx.commit()?;
     Ok(())
 }
@@ -3020,6 +3019,7 @@ async fn independent_journal_writers_schedule_checkpoints() -> HostResult<()> {
                         binding: Binding {
                             idempotent: true,
                             response_role: None,
+                            plan: None,
                             response_label: Default::default(),
                             instance: [5; 32],
                             handler: 0,

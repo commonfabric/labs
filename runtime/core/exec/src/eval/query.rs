@@ -1668,6 +1668,9 @@ impl Read<'_, '_> {
                         match &*array.value {
                             Value::Some(value) => value,
                             Value::Undefined => return Ok(vec![]),
+                            // The list is required where the instance is
+                            // optional.
+                            Value::Array(_) if member => array,
                             _ => return Err(Refusal::InvalidInput),
                         }
                     } else {

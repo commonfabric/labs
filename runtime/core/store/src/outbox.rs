@@ -240,6 +240,11 @@ pub struct Binding {
     #[serde(default)]
     pub response_role: Option<crate::schema::Role>,
 
+    /// The plan that `handler` belongs to, if another instance than the event's
+    /// target made the request. Otherwise the event states it.
+    #[serde(default)]
+    pub plan: Option<[u8; 32]>,
+
     pub instance: [u8; 32],
     pub handler: u32,
     pub owning_row: Option<[u8; 32]>,
@@ -256,6 +261,8 @@ struct StoredBinding {
     response_label: Label,
     #[serde(skip_serializing_if = "Option::is_none")]
     response_role: Option<crate::schema::Role>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    plan: Option<[u8; 32]>,
     instance: [u8; 32],
     handler: u32,
     owning_row: Option<[u8; 32]>,
@@ -268,6 +275,7 @@ impl From<Binding> for StoredBinding {
             idempotent: binding.idempotent,
             response_label: binding.response_label,
             response_role: binding.response_role,
+            plan: binding.plan,
             instance: binding.instance,
             handler: binding.handler,
             owning_row: binding.owning_row,
@@ -1019,6 +1027,7 @@ fn an_older_server_reads_a_stored_binding() -> Result<()> {
     let binding = Binding {
         idempotent: true,
         response_role: None,
+        plan: None,
         response_label: Label::default(),
         instance: [1; 32],
         handler: 2,
@@ -1064,6 +1073,7 @@ fn the_restore_journal_gives_a_request_its_attempts_again() -> Result<()> {
     let binding = Binding {
         idempotent: true,
         response_role: None,
+        plan: None,
         response_label: Default::default(),
         instance: [8; 32],
         handler: 1,
