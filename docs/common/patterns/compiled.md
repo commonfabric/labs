@@ -2988,8 +2988,13 @@ The browser removes the preview if the worker returns no event, the action
 settles, or the session disconnects. Unmounting the view clears the preview
 even if the worker has yet to reply. If events overlap on one output, the
 browser shows confirmed values until the outstanding actions settle. Use a
-stable group name unique to the item, and keep any display that requires a
-confirmed result separate.
+stable group name and keep any display that requires a confirmed result
+separate.
+
+In a list, put the literal `data-pending-scope="item"` on the output and
+each control to reuse a group name in every item. Only controls and outputs
+in the same innermost list item can then match. Without this attribute, group
+names must be unique across the pattern instance.
 
 ## Show a destination
 

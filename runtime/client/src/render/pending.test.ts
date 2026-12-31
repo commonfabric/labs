@@ -7,12 +7,14 @@ import {
   binding,
   element,
   fixture,
+  insert,
   key,
+  listNode,
   mount,
   template,
 } from "../../test/fixtures.ts";
 import type { RenderEvent } from "./change.ts";
-import type { TemplateNode } from "./ir.ts";
+import type { Attribute, TemplateNode } from "./ir.ts";
 
 function recording() {
   const events: RenderEvent[] = [];
@@ -53,7 +55,102 @@ function setup(wrap: (node: TemplateNode) => TemplateNode = (node) => node) {
   };
 }
 
+const itemConstants = new Map([[0, "value"], [1, "item"], [2, "six"]]);
+
+function scopedPair(scope: Attribute = { kind: "Constant", value: 1 }) {
+  const group = { kind: "Constant", value: 0 } as const;
+  return template(
+    element("li", [
+      element("button", [], [
+        ["data-pending-group", group],
+        ["data-pending-scope", scope],
+        ["data-pending-text", { kind: "Constant", value: 2 }],
+      ], [["click", binding()]]),
+      element("span", [], [
+        ["data-pending-output", group],
+        ["data-pending-scope", scope],
+      ]),
+    ]),
+    scope.kind === "Hole" ? [{ kind: "Attribute" }] : [],
+  );
+}
+
 describe("pending", () => {
+  it("keeps repeated group names in the same list item across moves", () => {
+    const { root, renderer, events } = recording();
+    const list = { instance: 1, list: 0 };
+    renderer.registerTemplate(key(1), template(element("ul", [listNode])));
+    renderer.registerTemplate(key(2), scopedPair(), itemConstants);
+    expect(renderer.apply([
+      mount(1, 1),
+      ...insert(list, 2, "a"),
+      ...insert(list, 3, "b"),
+    ])).toEqual([]);
+    const values = () => root.descendants("span").map((s) => s.textContent);
+    root.descendants("button")[1].dispatch(new Event("click"));
+    expect(renderer.pendingDisplays.start(events[0], "one")).toBe(true);
+    expect(values()).toEqual(["", "six"]);
+    expect(renderer.apply([
+      { kind: "ListMove", list, key: "b", before: "a" },
+    ])).toEqual([]);
+    expect(values()).toEqual(["six", ""]);
+    renderer.pendingDisplays.clear();
+    expect(values()).toEqual(["", ""]);
+  });
+
+  it("cannot match a missing item or an unknown scope to a pattern", () => {
+    for (const value of ["item", "other"]) {
+      const { root, renderer, events } = recording();
+      renderer.registerTemplate(
+        key(1),
+        scopedPair(),
+        new Map(itemConstants).set(1, value),
+      );
+      expect(renderer.apply([mount(1, 1)])).toEqual([]);
+      root.descendants("button")[0].dispatch(new Event("click"));
+      expect(renderer.pendingDisplays.start(events[0], "one")).toBe(false);
+      expect(root.descendants("span")[0].textContent).toBe("");
+    }
+  });
+
+  it("cannot inherit a containing list item through a pattern slot", () => {
+    const { root, renderer, events } = recording();
+    const list = { instance: 1, list: 0 };
+    renderer.registerTemplate(key(1), template(element("ul", [listNode])));
+    renderer.registerTemplate(
+      key(2),
+      template({ kind: "Application", sub_plan: 1, bindings: new Map() }),
+    );
+    renderer.registerTemplate(key(3), scopedPair(), itemConstants);
+    expect(renderer.apply([
+      mount(1, 1),
+      ...insert(list, 2, "a"),
+      mount(3, 3, { kind: "slot", instance: 2, slot: 0 }),
+    ])).toEqual([]);
+    root.descendants("button")[0].dispatch(new Event("click"));
+    expect(renderer.pendingDisplays.start(events[0], "one")).toBe(false);
+    expect(root.descendants("span")[0].textContent).toBe("");
+  });
+
+  it("does not choose a scope from a hole in an item", () => {
+    const { root, renderer, events } = recording();
+    const list = { instance: 1, list: 0 };
+    renderer.registerTemplate(key(1), template(element("ul", [listNode])));
+    renderer.registerTemplate(
+      key(2),
+      scopedPair({ kind: "Hole", hole: 0 }),
+      itemConstants,
+    );
+    expect(renderer.apply([
+      mount(1, 1),
+      ...insert(list, 2, "a"),
+      { kind: "SetHole", instance: 2, hole: 0, value: "item" },
+    ])).toEqual([]);
+    root.descendants("button")[0].dispatch(new Event("click"));
+    expect(renderer.pendingDisplays.start(events[0], "one")).toBe(false);
+    expect(root.descendants("span")[0].textContent).toBe("");
+  });
+
   it("keeps the first preview until a second gesture gets an event ID", () => {
     const { target, pending, capture } = setup();
     const first = capture();

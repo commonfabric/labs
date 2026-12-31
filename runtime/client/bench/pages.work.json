@@ -220,7 +220,7 @@
       "Reset Game": {
         "local": true,
         "bytes": 14359,
-        "rows": 112,
+        "rows": 13,
         "syncs": 1,
         "transactions": 1
       },
@@ -256,14 +256,14 @@
         "transactions": 1
       },
       "Increment Counter 3": {
-        "local": false,
+        "local": true,
         "bytes": 6007,
         "rows": 36,
         "syncs": 1,
         "transactions": 1
       },
       "Decrement Counter 3": {
-        "local": false,
+        "local": true,
         "bytes": 6007,
         "rows": 39,
         "syncs": 1,
