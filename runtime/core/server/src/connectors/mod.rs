@@ -1,6 +1,7 @@
 //! Drives the durable outbox from host ticks and connector notifications.
 
 pub(crate) mod answers;
+pub(crate) mod embed;
 mod harness;
 pub use harness::{AgentPayload, agent_bytes};
 pub mod http;
@@ -14,6 +15,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+use commonfabric_core_exec::effects::embed::EmbeddingBinding;
 use commonfabric_core_exec::outbox::{
     Failure, OutboxCheck, OutboxResponse, RequestId, SinkId, SinkSpec, State, can_resume, recover,
 };
@@ -36,6 +38,10 @@ use crate::{HostResult, auth::did, queue::journal};
 /// sends requests for twice as long and records responses within the first half
 /// of that time, at least one of each (EFFECT-83).
 pub(crate) const RESPONSE_SHARE: Duration = Duration::from_millis(25);
+
+/// How long pages wait at most for the first of several commits that a turn
+/// makes for responses and the events of rules (EFFECT-83).
+pub(crate) const PUBLICATION_LIMIT: Duration = Duration::from_millis(50);
 
 /// Decides which turns of a space run the events of responses (EFFECT-83).
 #[derive(Default)]
@@ -142,6 +148,7 @@ pub struct Service<'a> {
 /// come from the space's own store.
 pub struct Registry {
     pub(crate) answers: answers::Answers,
+    pub(crate) embeddings: BTreeMap<SinkId, EmbeddingBinding>,
     migrated: BTreeSet<([u8; 32], SinkId)>,
     specs: BTreeMap<SinkId, SinkSpec>,
     connectors: BTreeMap<SinkId, Mutex<Box<dyn Connector + Send>>>,
@@ -163,10 +170,11 @@ impl Default for Registry {
             max_retries: 0,
             max_requests: 64,
             max_response_bytes: 256 * 1024,
-            recipient: commonfabric_core_kernel::Recipient::Service,
+            recipient: commonfabric_core_kernel::Recipient::LabeledService,
         };
         Self {
             answers: Default::default(),
+            embeddings: Default::default(),
             migrated: Default::default(),
             specs: [(id, spec)].into(),
             connectors: Default::default(),
@@ -519,6 +527,36 @@ impl Registry {
         self.specs.insert(id, spec);
         self.names.insert(name.into(), (id, lifetime));
         Ok(())
+    }
+
+    /// Gives a projection the model and recipient of its embedding sites.
+    /// Stored responses carry the service's evidence in their own label.
+    pub(crate) fn bind_embeddings(
+        &self,
+        plan: &commonfabric_core_ir::plan::ExecutablePlan,
+        world: &mut commonfabric_core_exec::World,
+        labels: &commonfabric_core_kernel::LabelDictionary,
+    ) {
+        for &rule in plan.rules.keys() {
+            let Some(name) = plan.embedding_sink(rule) else {
+                continue;
+            };
+            let Some((id, _)) = self.names.get(name) else {
+                continue;
+            };
+            let Some(binding) = self.embeddings.get(id) else {
+                continue;
+            };
+            world.embeddings.insert(
+                name.to_owned(),
+                commonfabric_core_exec::runtime::EmbeddingBinding {
+                    model: binding.model_id,
+                    dimension: binding.dimension,
+                    recipient: self.specs[id].recipient,
+                    response: labels.public(),
+                },
+            );
+        }
     }
 
     /// Finds the service that an effect names.

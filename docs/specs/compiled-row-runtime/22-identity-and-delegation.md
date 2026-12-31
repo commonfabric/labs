@@ -451,10 +451,11 @@ to enter on a device, and IDENT-10 alone would let them link none.
   ([SPACE-18](21-spaces-and-membership.md#the-space-instance)), issues no
   invitation that a gesture must review
   ([SHARE-5](23-sharing-and-invitations.md#an-invitation)), deletes no
-  space, and publishes no release
-  ([FOLLOW-4](25-releases-and-following.md#publishing)). It issues no
-  delegation for its issuer and records no revocation for it. Within its
-  scope it may do everything else, which with the `owner` role includes a
+  space. It may deliver a delegation or revocation that the issuer signed,
+  or a release that the publisher signed
+  ([FOLLOW-4](25-releases-and-following.md#publishing)). It cannot sign
+  those statements on their behalf. Within its scope it may take other
+  actions, which with the `owner` role includes a
   save ([LIFE-59](13-lifecycle-and-migration.md)) and a follow
   ([FOLLOW-10](25-releases-and-following.md#following)).
 - **IDENT-16.** Every event of a session with an `acts-for` link records,
@@ -544,11 +545,19 @@ to enter on a device, and IDENT-10 alone would let them link none.
   holds receives `closing`
   ([CONN-17](17-connection-and-compatibility.md#ending-a-session)) with
   the reason `authority`, and its events in the queue are refused with
-  class `session` and the case `ended`. This ends what the session sends, and
-  not what the server has accepted from it. Work that a committed event of a
-  person's own device left waiting, such as a run of an agent, belongs to the
-  person. It starts later with the access that the person has then, also if the
-  device was removed in between.
+  class `session` and the case `ended`. Work that a committed event left waiting,
+  such as a run of an agent, belongs to the person and needs no session. If
+  the event came from a person's own device, the work starts later with the
+  access that the person has then, also if the device was removed or its link
+  has expired in between. If it came from a delegate, the work also starts after
+  the session has ended, with the access that the person has then and within the
+  limits that the chain had (VIEW-90). It is refused once an `acts-for` link of
+  that chain has expired or was revoked, with class `session` and the case
+  `ended`. While the server cannot tell whether one was revoked, the work waits.
+  The server looks again after 30 seconds, then after 1, 2 and 4 minutes, and
+  then every 10 minutes. When the space of a person who delegated comes to the
+  server, it looks at once and starts again with the short pauses. A lookup
+  opens no space that waits and evaluates no rule.
 - **IDENT-21.** A server that does not hold the issuer's home space reads
   its revocations through a mirror under a lease
   ([XSPACE-17](12-across-spaces-and-servers.md)). A revocation takes
@@ -575,8 +584,8 @@ to enter on a device, and IDENT-10 alone would let them link none.
   it. A release statement is signed as a session's key signs evidence
   (IDENT-9): by the signing key, with a chain of `represents` links whose
   first issuer is the publisher. A session with an `acts-for` link
-  publishes no release (IDENT-15), and records a follow where its scope
-  holds the verb (FOLLOW-10).
+  may deliver that statement and record a follow where its scope holds
+  the corresponding verb and role (FOLLOW-4, FOLLOW-10).
 
 ### Which principal acts
 
@@ -669,7 +678,7 @@ social space, and a profile exists so that it does not.
   principal changes none of these results.
 - **T-IDENT-5. No reviewed action.** A session with an `acts-for` link and
   the widest scope sends an event with evidence copied from the person's
-  session, a `grant`, a `delete`, a `revoke-delegation`, and an invitation
+  session, a `grant`, a `delete`, and an invitation
   that needs review: each is refused. The same session saves a pattern in
   a space where its issuer is an owner, and the save commits.
 - **T-IDENT-6. Ending.** A device session holds a subscription and has an
@@ -740,8 +749,8 @@ social space, and a profile exists so that it does not.
   `open` as a link of a chain, and as a `reads-for` delegation: each is
   refused. The publisher's own key opens a session and names the
   following space: it has no role there. A session with an `acts-for`
-  link and the `owner` role in scope sends `publish`, which is refused,
-  while its `follow` and its `save` commit.
+  link and the `owner` role in scope publishes a statement signed by
+  the publisher. Its own signature fails. Its `follow` and `save` commit.
 - **T-IDENT-12. Races.** A revocation and an event from the revoked
   session are admitted to one batch in each order: the event commits only
   when it precedes the revocation in the batch, and the outcome is the

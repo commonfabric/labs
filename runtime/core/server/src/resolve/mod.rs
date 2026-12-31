@@ -47,6 +47,7 @@ pub(crate) struct PathReader<'a> {
     /// The DID that stands for the reader in a policy.
     name: String,
     admits: Admits<'a>,
+    grant: Option<(String, Admits<'a>)>,
     /// The plans that the server keeps for the space.
     plans: Option<&'a SpacePlans>,
     /// The step from each wrapper that a path has left through its input.
@@ -58,9 +59,16 @@ impl<'a> PathReader<'a> {
         Self {
             name,
             admits,
+            grant: None,
             plans: None,
             steps: Default::default(),
         }
+    }
+
+    /// A session with its own access can also read for another person.
+    pub(crate) fn with_grant(mut self, name: String, admits: Admits<'a>) -> Self {
+        self.grant = Some((name, admits));
+        self
     }
 
     /// Uses the plans that are already checked instead of decoding them.
@@ -80,24 +88,33 @@ impl<'a> PathReader<'a> {
         class: LabelClassId,
         labels: &LabelStore,
     ) -> Option<(Label, bool)> {
-        let mut declared = Label::default();
-        for policy in policies {
-            let audience = crate::exec_core::audience(policy, &self.name, roles).ok()?;
-            declared.confidentiality.extend(audience.confidentiality);
-        }
-        let admits =
-            |label: &Label| label.confidentiality.is_empty() || (self.admits)(label, labels);
         // A label that cannot leave its store does not go with the values.
         let stored = crate::exec_core::portable_class(labels, class).ok();
-        let joined = stored.map(|mut label| {
-            let clauses = declared.confidentiality.iter().cloned();
-            label.confidentiality.extend(clauses);
-            label
-        });
-        match joined.filter(&admits) {
-            Some(label) => Some((label, true)),
-            None => admits(&declared).then_some((declared, false)),
+        let mut hidden = None;
+        let own = std::iter::once((&self.name, &self.admits));
+        let grant = self.grant.as_ref().map(|(name, admits)| (name, admits));
+        // Bind CurrentPrincipal and check the whole input for the same reader.
+        // A reference hidden from the session may still be visible to its grant.
+        for (name, admits) in own.chain(grant) {
+            let mut declared = Label::default();
+            for policy in policies {
+                let audience = crate::exec_core::audience(policy, name, roles).ok()?;
+                declared.confidentiality.extend(audience.confidentiality);
+            }
+            let allows = |label: &Label| label.confidentiality.is_empty() || admits(label, labels);
+            if let Some(mut label) = stored.clone() {
+                label
+                    .confidentiality
+                    .extend(declared.confidentiality.iter().cloned());
+                if allows(&label) {
+                    return Some((label, true));
+                }
+            }
+            if hidden.is_none() && allows(&declared) {
+                hidden = Some((declared, false));
+            }
         }
+        hidden
     }
 }
 
@@ -162,6 +179,50 @@ impl<'a> ExportPath<'a> {
     /// the path finds from here on, also if the input is empty.
     pub(crate) fn enter(&mut self, label: Label) {
         self.label.confidentiality.extend(label.confidentiality);
+    }
+
+    /// Follows a wrapper that this event created. Its captured bindings
+    /// have already passed the checks on the provider and the interface.
+    pub(crate) fn created(
+        &mut self,
+        store: &Store,
+        id: Identifier,
+        hash: PlanHash,
+        plan: &ExecutablePlan,
+        bindings: &BTreeMap<InputId, Binding>,
+        staged: &[FactoredLabel],
+    ) -> HostResult<Option<Identifier>> {
+        let Some(input) = plan.interface.delegate else {
+            return Ok(None);
+        };
+        let Some(commonfabric_core_store::instances::Source::Instance(edge)) =
+            bindings.get(&input).map(|binding| &binding.source)
+        else {
+            return Ok(None);
+        };
+        if !self.visit(id)
+            || store
+                .read(|s| s.instance_label(Id::from_bytes(edge.instance)))?
+                .unwrap_or(0)
+                != 0
+        {
+            return Ok(None);
+        }
+        let Some((label, follows)) = self.reader.delegate_label(
+            store,
+            (id, hash),
+            plan,
+            input,
+            bindings,
+            (edge.label, staged),
+        )?
+        else {
+            self.hidden = true;
+            return Ok(None);
+        };
+        self.enter(label);
+        self.hidden = !follows;
+        Ok(follows.then_some(edge.instance))
     }
 
     /// Goes on to the instance that the wrapper `id` names in the input whose
@@ -240,7 +301,7 @@ impl PathReader<'_> {
             return Ok(None);
         };
         let class = edge.map_or(0, |(_, class, _)| class);
-        let label = self.delegate_label(store, (id, hash), plan, input, &bindings, class)?;
+        let label = self.delegate_label(store, (id, hash), plan, input, &bindings, (class, &[]))?;
         Ok(label.map(|(label, follows)| {
             let next = edge.filter(|(.., known)| *known && follows);
             (label, next.map(|(instance, ..)| instance), follows)
@@ -254,7 +315,7 @@ impl PathReader<'_> {
         plan: &ExecutablePlan,
         input: InputId,
         bindings: &BTreeMap<InputId, Binding>,
-        class: LabelClassId,
+        (class, staged): (LabelClassId, &[FactoredLabel]),
     ) -> HostResult<Option<(Label, bool)>> {
         use crate::{
             directory::application::{input_columns, inputs},
@@ -278,7 +339,10 @@ impl PathReader<'_> {
         if class == 0 && policies.is_empty() {
             return Ok(Some((Label::default(), true)));
         }
-        let mut labels = LabelStore::open(store)?;
+        let mut labels = store.read(|s| Ok(LabelStore::load(s)))??;
+        for label in staged {
+            labels.stage_class(label)?;
+        }
         let executable = plan;
         let roles = store.read(|s| {
             let plan = |hash| {

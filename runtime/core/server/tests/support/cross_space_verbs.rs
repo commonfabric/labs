@@ -182,6 +182,8 @@ struct Spaces {
     board_lock: PlanLock,
     view_lock: PlanLock,
     nonce: u8,
+    /// What a server that starts again has on record.
+    revoked: Vec<commonfabric_core_identity::Target>,
 }
 
 impl Spaces {
@@ -227,6 +229,7 @@ impl Spaces {
             board_lock,
             view_lock,
             nonce: 20,
+            revoked: vec![],
         };
         let receiver = spaces.receiver();
         let connected = spaces.verb("connect", [receiver]).await;
@@ -441,7 +444,8 @@ impl Spaces {
     async fn restart(&mut self, change: impl FnOnce(&Self)) {
         self.stop().await;
         change(self);
-        let server = Server::start(self.dir.path(), 99).await;
+        let (dir, revoked) = (self.dir.path(), self.revoked.clone());
+        let server = Server::revoked(dir, 99, Default::default(), revoked).await;
         self.owner = server.connect(1).await;
         self.tab = server.connect(2).await;
         self.server = Some(server);
@@ -1956,12 +1960,13 @@ async fn an_event_stores_a_value_whose_label_is_new_to_its_space() {
             let kept = spaces.verb(name, []).await;
             assert_eq!(refused(&kept), None, "{name}: {kept:?}");
         }
-        for reader in [&mut spaces.tab, &mut spaces.owner] {
-            let shown = read_rows(reader, spaces.view, field).await;
-            assert_value(&shown, Value::Number(1f64.to_bits()));
+        // Person 2 stored the value. Person 1 can read the board too, but
+        // the field names only the writer. Person 3 can read only the view.
+        let shown = read_rows(&mut spaces.tab, spaces.view, field).await;
+        assert_value(&shown, Value::Number(1f64.to_bits()));
+        for reader in [&mut spaces.owner, &mut other] {
+            assert_hidden(reader, spaces.view, field).await;
         }
-        let hidden = answered(&mut other, spaces.view, field).await;
-        assert!(matches!(hidden, ServerMessage::Refusal(_)), "{hidden:?}");
     }
     // `checked` and `signed` accept only a value with the certificate of `approved`,
     // and a copy keeps it. The space has stored that label, but not the one with
@@ -2620,28 +2625,46 @@ export const View = pattern((s:PatternState<State>)=>({
     spaces.stop().await;
 }
 
-/// The grant ends with the session, and the server does not store it.
+/// The session of the agent ends with the server. Its limits hold for the call,
+/// and nothing else that the person may do.
 #[tokio::test]
-async fn a_waiting_call_by_an_agent_is_refused_after_a_restart() {
-    let mut spaces = Spaces::new(VIEW).await;
-    let broken = |s: &Spaces| interrupt(&s.database(s.board), "INSERT ON events");
-    spaces.restart(broken).await;
-    let everything = || scope(&[10, 11], Covered::All, Ceiling::Writer);
-    spaces.tab = agent(&spaces, everything()).await;
-    let event = spaces.exported("addOne", []);
-    send(&mut spaces, &event).await;
-    assert_eq!(settled(&mut spaces, &event).await, SettledState::Admitted);
-    let repaired = |s: &Spaces| repair(&s.database(s.board));
-    spaces.restart(repaired).await;
-    let mut agent = agent(&spaces, everything()).await;
-    let called = reply(&mut agent, event).await;
-    assert_eq!(
-        refused(&called),
-        Some(ReasonClass::Unavailable),
-        "{called:?}"
-    );
-    spaces.count(0.0).await;
-    spaces.stop().await;
+async fn a_waiting_call_by_an_agent_keeps_its_limits_after_a_restart() {
+    let both = || scope(&[10, 11], Covered::All, Ceiling::Writer);
+    let view = scope(&[11], Covered::All, Ceiling::Writer);
+    for (scope, revoked, refusal) in [
+        (both(), false, None),
+        (view, false, Some(ReasonClass::NotFound)),
+        (both(), true, Some(ReasonClass::ENDED)),
+    ] {
+        let mut spaces = Spaces::new(VIEW).await;
+        // Create the queue, then hold the agent's call behind its first entry.
+        assert_eq!(refused(&spaces.verb("addOne", []).await), None);
+        spaces.restart(|s| stuck(s, 2, s.board.0, 1)).await;
+        spaces.tab = agent(&spaces, scope.clone()).await;
+        let event = spaces.exported("addOne", []);
+        send(&mut spaces, &event).await;
+        assert_eq!(settled(&mut spaces, &event).await, SettledState::Admitted);
+        if revoked {
+            let agent = key(4).did().clone();
+            spaces.revoked = vec![commonfabric_core_identity::Target::Delegate(agent)];
+        }
+        spaces
+            .restart(|s| {
+                let remove = "DELETE FROM outgoing_calls WHERE record=x''";
+                assert_eq!(s.database(s.view).execute(remove, []).unwrap(), 1);
+            })
+            .await;
+        // The person's own session asks where the agent has none any more.
+        if !revoked {
+            spaces.tab = agent(&spaces, scope.clone()).await;
+        }
+        let called = reply(&mut spaces.tab, event).await;
+        assert_eq!(refused(&called), refusal, "{scope:?} {called:?}");
+        spaces
+            .count(if refusal.is_none() { 2.0 } else { 1.0 })
+            .await;
+        spaces.stop().await;
+    }
 }
 
 #[tokio::test]
@@ -2726,8 +2749,15 @@ async fn settled(spaces: &mut Spaces, event: &EventMessage) -> SettledState {
         client_event_id: event.client_event_id.as_slice().try_into().unwrap(),
     };
     let query = query.encode().unwrap();
-    Settled::decode(&exchange(&mut spaces.tab, query).await)
-        .unwrap()
+    let response = exchange(&mut spaces.tab, query).await;
+    Settled::decode(&response)
+        .unwrap_or_else(|| {
+            panic!(
+                "event {} returned {:?}",
+                event.client_event_id[0],
+                ServerMessage::decode(&response)
+            )
+        })
         .state
 }
 
@@ -2739,6 +2769,54 @@ async fn send(spaces: &mut Spaces, event: &EventMessage) {
         .send(Message::Binary(bytes.into()))
         .await
         .unwrap();
+}
+
+/// A call can outlive its view and connection. An outcome query on a new
+/// connection can still recover the answer when the board commits (CLIENT-144).
+#[tokio::test]
+async fn a_call_returns_its_answer_after_the_original_view_closes() {
+    for source in both_pages(drafting()) {
+        let mut spaces = Spaces::new(&source).await;
+        spaces
+            .restart(|s| interrupt(&s.database(s.board), "INSERT ON events"))
+            .await;
+        let mut page = spaces.page(2).await;
+        let press = spaces.submit(&page, "send", 4.0);
+        let close = ClientMessage::Unsubscribe(UnsubscribeMessage { sub_id: 1 });
+        for message in [ClientMessage::Event(press.clone()), close] {
+            page.send(Message::Binary(message.encode().unwrap().into()))
+                .await
+                .unwrap();
+        }
+        // The next subscription on this connection follows the unsubscribe.
+        let rows = opened(&spaces, &mut page, 2).await;
+        assert!(!holds(&rows, "Sent"));
+        page.close(None).await.unwrap();
+        drop(page);
+        assert_eq!(settled(&mut spaces, &press).await, SettledState::Admitted);
+
+        repair(&spaces.database(spaces.board));
+        let called = reply(&mut spaces.tab, press.clone()).await;
+        assert_eq!(refused(&called), None, "{called:?}");
+        // Only a request for this event gets the values of the original tab.
+        let mut again = spaces.page(2).await;
+        let query = OutcomeQuery {
+            request_id: 9,
+            space_id: spaces.view.0,
+            target: press.outcome_target().unwrap(),
+            client_event_id: press.client_event_id.as_slice().try_into().unwrap(),
+        };
+        let bytes = exchange(&mut again, query.encode().unwrap()).await;
+        let ServerMessage::Frame(frame) = ServerMessage::decode(&bytes).unwrap() else {
+            panic!("Expected the values of the call before its receipt")
+        };
+        assert!(returns(&frame, &press.client_event_id));
+        assert!(shows(&frame, "Sent"));
+        let settled = Settled::decode(&receive(&mut again).await).unwrap();
+        assert!(matches!(settled.state, SettledState::Found(_)));
+        spaces.count(4.0).await;
+        spaces.stop().await;
+    }
 }
 
 /// Makes a table of a stopped space refuse a change, as a failing disk would.

@@ -164,7 +164,7 @@ pub(crate) fn window(
             return Err(FailedRead::after(Refusal::InvalidInput, label));
         }
     };
-    let mut membership = array.label.clone();
+    let mut membership = join(labels, &array.label, &array.label).map_err(FailedRead::unread)?;
     let mut failed = None;
     let mut values = Vec::with_capacity(window.count.min(items.len()));
     for item in items {
@@ -362,9 +362,14 @@ fn translate(
         }
         _ => return Err(Refusal::InvalidInput),
     };
-    let label = labels
-        .without_authorship(&value.label)
-        .map_err(|_| Refusal::Refused)?;
+    let label = if !selects(shape, &value.value) && data == *value.value {
+        value.label.clone()
+    } else {
+        let inputs = labels
+            .observed(&value.label)
+            .map_err(|_| Refusal::Refused)?;
+        labels.computed(&inputs)
+    };
     Ok(Datum::new(data, label))
 }
 
@@ -386,7 +391,10 @@ pub fn result(
 ) -> Result<(Datum, Rows), FailedRead> {
     let mut rows = Rows::new();
     let result = window_result(shape, output, floor, labels, remaining, None, &mut rows)?;
-    Ok((wrap(shape, result), rows))
+    Ok((
+        wrap(shape, result, labels).map_err(FailedRead::unread)?,
+        rows,
+    ))
 }
 
 /// Adds the rows of an instance that a value of its export names, as the
@@ -598,15 +606,19 @@ pub fn column(
         return Err(Refusal::InvalidInput);
     }
     let value = translate(value, &shape.value, labels, remaining)?;
-    Ok(wrap(shape, value))
+    wrap(shape, value, labels)
 }
 
-fn wrap(shape: &MemberResult, value: Datum) -> Datum {
+fn wrap(
+    shape: &MemberResult,
+    value: Datum,
+    labels: &mut LabelDictionary,
+) -> Result<Datum, Refusal> {
     if !shape.wrap || matches!(*value.value, Value::Reason(_)) {
-        return value;
+        return Ok(value);
     }
-    let label = value.label.clone();
-    Datum::new(Value::Some(value), label)
+    let label = join(labels, &value.label, &value.label)?;
+    Ok(Datum::new(Value::Some(value), label))
 }
 
 /// Makes a value from the rows of a query. A failure has the label of what
@@ -719,7 +731,10 @@ impl Selection<'_> {
                             Translation::Optional(_) | Translation::OptionalColumn(_)
                         ) =>
                     {
-                        missing = Datum::new(Value::Undefined, row.record.label.clone());
+                        let by = labels
+                            .observed(&row.record.label)
+                            .map_err(|_| Refusal::Refused)?;
+                        missing = Datum::new(Value::Undefined, labels.computed(&by));
                         &missing
                     }
                     Err(error) => return Err(error),
@@ -1064,8 +1079,7 @@ impl QuerySource {
         } else {
             let (mut value, bytes) = evaluate(argument, labels)
                 .map_err(|failed| failed.beside(labels, &self.audience))?;
-            value.label = labels
-                .observe(&value.label, &self.audience)
+            value.label = cfc::observe(labels, &value.label, &self.audience)
                 .map_err(|_| FailedRead::after(Refusal::Refused, Err(Refusal::Refused)))?;
             (value, bytes, false)
         };
@@ -1325,7 +1339,7 @@ mod tests {
     fn a_selected_record_keeps_absent_fields_and_the_label_of_each_value() {
         use commonfabric_core_kernel::{IntegrityAtom, Label};
         let mut labels = LabelDictionary::new();
-        let mut label = |reader: &str, authored: bool| {
+        let mut label = |reader: &str| {
             let represents = IntegrityAtom::RepresentsPrincipal {
                 subject: reader.into(),
             };
@@ -1333,8 +1347,7 @@ mod tests {
                 sender: reader.into(),
                 message_id: None,
             };
-            let mut integrity = vec![represents];
-            integrity.extend(authored.then_some(author));
+            let integrity = vec![represents, author];
             let confidentiality = vec![vec![Atom::User(reader.into())]];
             labels
                 .intern(Label {
@@ -1344,11 +1357,10 @@ mod tests {
                 .unwrap()
         };
         let [whole, presence, inner, load, dropped] =
-            ["whole", "presence", "inner", "load", "dropped"].map(|name| label(name, true));
-        let bare_whole = label("whole", false);
-        let joined = labels.join_ids(&inner, &presence).unwrap();
-        let bare_joined = labels.without_authorship(&joined).unwrap();
-        let bare_inner = labels.without_authorship(&inner).unwrap();
+            ["whole", "presence", "inner", "load", "dropped"].map(&mut label);
+        let bare_whole = labels.join_ids(&whole, &whole).unwrap();
+        let bare_joined = labels.join_ids(&inner, &presence).unwrap();
+        let bare_inner = labels.join_ids(&inner, &inner).unwrap();
         let record = |fields: Vec<(u32, Datum)>, label: &TimedLabel| {
             Datum::new(Value::Record(fields.into_iter().collect()), label.clone())
         };

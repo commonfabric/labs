@@ -146,17 +146,19 @@ dedicated worker.
   before submitting that gesture, because the
   reply contains both. When a view waits for a new baseline, that paint is not
   possible, and the text field values in the reply wait too. A composition
-  counts as an edit when it starts and when it ends. A value that waited for it
-  is applied after the field has reported the composed text, so the value cannot
-  replace that text first. Not every browser sends an event for the text that a
-  composition leaves in an element with `onInput`, so the client reports that
-  text itself. The binding of a text field is required to do three things, and
-  where a kept component does not, the component is changed. It neither submits
-  nor replaces text while an input-method composition is in progress. It shows a
-  value that arrives from the core, a reset to the empty string included, when
-  the component's property already holds that value and only the inner field
-  differs. It delivers one event for one gesture, for a component that today
-  sends both its own event and a native one.
+  counts as an edit when it starts and when it ends. A value that waited for
+  it is applied after the field has reported the composed text, so the value
+  cannot replace that text first. Not every browser sends an event for the
+  text that a composition leaves in an element with `onInput`, so the client
+  reports that text itself. When a person leaves the field and no event has
+  ended the composition, the client ends it, so that this text and what they
+  type in the next field are sent. The binding of a text field is required to do
+  three things, and where a kept component does not, the component is changed.
+  It neither submits nor replaces text while an input-method composition is in
+  progress. It shows a value that arrives from the core, a reset to the empty
+  string included, when the component's property already holds that value and
+  only the inner field differs. It delivers one event for one gesture, for a
+  component that today sends both its own event and a native one.
 - **CLIENT-12.** The first screen has a combined budget of 470,000 gzip
   bytes for WebAssembly and client JavaScript (CORE-17). Gzip each executable
   separately and sum the sizes. JavaScript includes the shell, browser host,
@@ -690,12 +692,23 @@ is rows, as [Data model](05-data-model.md) defines. On the screen it is one
 instance of the sub-pattern's template per item.
 
 - **CLIENT-37.** A mounted item is identified by the site that applies the
-  sub-pattern and the identity of its row. Its state is read from the state
-  relation by that identity and is never kept in the element.
+  sub-pattern and the identity of its row (DATA-41). Where a value chooses
+  the pattern, the identity also includes that pattern (DATA-77). Its state
+  is read from the state relation by that identity and is never kept in the
+  element. When the server draws a chosen pattern, it keeps that part's
+  session fields on the connection. A press that changes them goes to the
+  server, which uses the fields it read for this mount.
 - **CLIENT-38.** State follows the row through a reorder, through leaving and
   entering the window, and through a remount.
 - **CLIENT-39.** An event from an item names the verb and the owning row. Two
   items of one list that bind the same verb send events for different rows.
+  When the connection needs the stored row identifier, a gesture on an item
+  waits for unanswered events of the same instance that preceded the item's
+  appearance. One of them may have created the row, even if a filter first
+  showed it later. The browser applies their answers before entering the
+  gesture, and later gestures wait behind it. A connection that accepts the
+  creating event and allocation site can send the gesture with that
+  dependency (CLIENT-44).
 - **CLIENT-40.** A session draft of an item is a row in the session
   partition, keyed by the site and the owning row. A trusted action's
   bindings in an item belong to that item's row.
@@ -722,8 +735,12 @@ instance of the sub-pattern's template per item.
   share its session fields.
 
   An applied sub-pattern (LANG-54, LANG-89) that cannot be drawn for this
-  viewer says "This page does not exist, or you cannot open it." at its own place. A page cannot
-  draw a sub-pattern with a stored field of its own yet (DATA-36). A session
+  viewer says "This page does not exist, or you cannot open it." at its own place. The server
+  draws a sub-pattern with stored scalar fields of its own. Each application
+  reads the fields of its place and owning instance or row (DATA-36). Where
+  the server draws the sub-patterns of a page, a value that only they read
+  can arrive in the sub-pattern's own window alone. The page's column is then
+  empty and keeps its label. A session
   field can appear beside the instances the page shows. The server draws its
   declared initial value when the page supplies none. A browser that
   draws the parts itself also cannot draw one with a handler that writes a stored
@@ -905,11 +922,57 @@ the only source of confirmed state.
   supplies no evidence of authorship to `principalOf`, even where the
   handler copied a value from a confirmed row.
 
+### A press that needs the answer to an earlier one
+
+An event without an outcome can change a session-scope field in a way that the
+page does not show yet. A press that used the value on the page would then use
+an old one: a second press on "File" would file the same topic twice.
+
+- **CLIENT-141.** A press waits in the core and makes no event yet if an earlier
+  event of the page for the same instance has no outcome, and one of these holds
+  for a session-scope field that the earlier handler can write:
+  - The page computed an argument of the press, or the value that the control
+    shows and sends, from the field. The core follows the value back through
+    the query of the view, its functions and the rows of its lists. A field that
+    only decides which rows a list shows does not count for a control in one of
+    these rows, because the person saw the row. Where the core cannot follow the
+    value, it takes every session-scope field that the view reads.
+  - The handler of the press reads the field, and the client does not know what
+    the earlier handler did to it. It knows if its own run of the handler ended
+    without a refusal and read neither the clock nor anything the space stores.
+    The handler must also be unable to create instances, draw random numbers or
+    use the session key (CLIENT-144).
+
+  An edit between the two presses that gives the field a value ends the
+  dependency, because the event before the edit no longer decides the value. A
+  press on a reviewed control follows CLIENT-65 and not this rule. Typing never
+  waits.
+  - _Order._ A later press waits for one that waits if it would wait for its
+    event, if it can write a session-scope field which that one uses, or if one
+    handler can change a stored value that the other one uses. All other presses
+    go out at once.
+  - _The answer._ When every earlier press has its outcome, or has ended without
+    an event, and the page shows the result, the host makes the gesture again.
+    The core computes the arguments again from the row that the page shows now.
+    It compares those that depend on such a field, and the value that the
+    control shows. If they are unchanged, the event goes out with the arguments
+    that the person saw and with the session-scope fields as they were at the
+    press, changed only by the outcomes of earlier presses. If one of them
+    changed, if the control is gone, or if recovery could not restore a value
+    that the press needs (CLIENT-144), nothing is sent, and the page says that
+    it changed.
+  - _A repeated press._ A press on the same control with the same arguments as
+    the one that it waits for ends without a message if it is not sent. It also
+    ends if the earlier one was refused.
+  - The event has the number of the gesture, so a press that waits keeps its
+    identifier. A press that waits ends with its view, and with the page.
+
 ### The sign on a pressed control
 
 The host marks the control of a gesture that has no answer 150 ms after the
 person made it. That includes a gesture that waits in the page, for the answer
-to typed text (CLIENT-65) or behind another gesture, and has no event yet. The
+to typed text (CLIENT-65), for the answer to an earlier press (CLIENT-141), or
+behind another gesture, and has no event yet. The
 control pulses, or fades under the reduced motion preference, and gets
 `aria-busy`. A form's gesture marks the button or the field that submitted it.
 The control gets no mark if the core's reply to the gesture contained a change
@@ -929,7 +992,10 @@ An ordinary template can supply [pending display
 values](../../common/patterns/compiled.md#show-a-pending-action) for a
 submission that needs the server. The host selects only the strings already
 supplied by the template and its checked holes. The scope is the mounted
-pattern, excluding nested pattern slots. A preview can replace ordinary text
+pattern, excluding nested pattern slots. A literal `data-pending-scope="item"`
+on a control and output narrows the match to the same innermost list item.
+A scope that is computed, unknown or lacks its item matches nothing.
+A preview can replace ordinary text
 and the declared pressed states. It cannot affect a trusted surface, event
 arguments, editor contents, or the state used to run a subsequent handler.
 After any required confirmation the host may show the preview as soon as it
@@ -967,8 +1033,8 @@ prediction and dependency tracking still follow CLIENT-42 through CLIENT-51.
   - The text is not shown to this person, or it does not exist. The client
     cannot tell which.
   - The page has changed and does not have the editor any more.
-  - The editor is in a nested pattern, whose shared text the server cannot
-    serve yet, or on a page that shows a branch or an earlier state.
+  - The server cannot follow the path to the editor, or the page shows
+    a branch or an earlier state.
   - The session has 1,024 editors of the space open. The editor keeps the text that the
     server sent last, and says that it shows no later changes.
   - The server cannot open the text now.
@@ -1175,7 +1241,7 @@ server's durable store (DATA-24).
   - The handler belongs to a parent pattern and an embedded child calls it.
   - The event is on a branch.
   - The outcome reaches the client without the deltas of its frame, or from
-    the receipt of an earlier run.
+    the receipt of an earlier run. CLIENT-144 has an exception.
 
   A value of the client's own run can name a row that this run created. It
   becomes the server's row if two conditions hold. Every run of the event on
@@ -1221,6 +1287,30 @@ server's durable store (DATA-24).
   labels of withheld lists and values. For each atom that the server can
   redact it counts the larger of the stated and redacted sizes (CLIENT-89).
   If it cannot pack the changes, it states no lists.
+- **CLIENT-144.** A connection can end between the commit of an event and its
+  answer. The server therefore keeps in memory for a while what CLIENT-54
+  returns, with no copy in the store of the space (DATA-24). It gives this only
+  to a session with the signing key of the one that sent the event, when that
+  session asks for the outcome of the same event (CALL-18) and shows its
+  instance. The session must also learn as much of the lists of its tab as the
+  first one (CLIENT-143). The values then come in a frame together with the
+  outcome, before the answer to the question, and the client applies them as it
+  does with the first answer. The server checks what the session may read when it
+  sends the values. A right that the person lost meanwhile withholds them like
+  any other value of CLIENT-54. The server keeps the values for ten minutes at
+  most, up to 1 MiB for each signing key and 16 MiB in all. It counts the
+  packed changes, the labels kept on the server and the entry itself.
+  For a call into another space these limits apply from the time the call
+  starts. The values are available for recovery only after a visible commit.
+  A view that stays open gets its live answer even if the server has dropped
+  the recovery copy. The server drops the oldest entries first, and a restart
+  drops all of them. If a client had to ask for the outcome, gets it without
+  the values, and cannot tell itself what the event changed in the tab, it
+  keeps what the tab contains. This includes a press that read the clock or a handler that can
+  draw random numbers, since the server supplies those values. The client says
+  that the action was saved and that the page did not learn what it changed
+  there, so the person does not repeat it. A client
+  asks only after it subscribed again.
 - **CLIENT-55.** The last stage of a view, which reads session-scope rows, is
   evaluated by the core in the browser. A value that stage computes for a
   hole whose sink class is not plain display is checked by the kernel in the
@@ -1300,8 +1390,10 @@ require.
   screen, and evidence is signed only for values that the control showed
   and a delivery holds. If the list replaces the screen, a reviewed
   gesture is refused with the message that the page changed. Another
-  gesture is handled if the core still has its row and its control, as
-  after any update that arrives just before a press.
+  gesture, also an edit of a text field, goes to the element of the new
+  screen that has the same template in the same rows. It is refused with
+  that message if there is not exactly one, or if its element was in an
+  embedded view.
 
   A text editor on the applied list is read-only. It asks for its address
   and opens its text after the core's first change list. An editor that this
@@ -1424,6 +1516,13 @@ the server and in the browser.
   `src` holds text, and the renderer never writes one. A picture elsewhere
   is shown as an outside link, or stored first by the person who adds its
   address to a file control.
+- **CLIENT-145.** For a value the viewer may see, `cf-author` draws only
+  the authorship in the integrity label of its bound `$value`. The core
+  renders `AuthoredBy` as the sender and `AuthoredFor` as the principal's
+  agent ("You" and "Your agent" for the viewer). It renders "Unknown author"
+  without either claim and "Multiple authors" for conflicting claims. A
+  nickname supplied by the pattern can appear beside the component and has
+  no part in its byline.
 - **CLIENT-62.** Each value is checked against the sink class of its hole and
   the viewer's clearance on the server, once, before any byte of the response
   is produced. A value that fails is replaced by the refusal in every
@@ -1509,8 +1608,9 @@ collaboration were compared against the real-time targets:
   as the last part of the same digest.
   Within the signed target a handler has tag 0 without an owning row or
   tag 1 followed by its owning row. An explicit call to an exported verb
-  has tag 2. The wire event carries that choice as authority tag 4 with
-  no owning row or burst. The server looks up the verb by its export ID
+  has tag 2 without an owning row or tag 3 followed by its owning row.
+  Both forms carry authority tag 4 on the wire and neither follows nor
+  seals a burst. The server looks up the verb by its export ID
   even when the caller has mounted a handler with the same number.
   An installing `save` signs `"cf-save-v2\0"` over `session_anchor`,
   `space_digest` (and optional branch), `client_event_id`,
@@ -1946,7 +2046,15 @@ collaboration were compared against the real-time targets:
   CLIENT-65 applies to all its words. A change during the press, including
   a change of a name supplied by the host, cancels the press.
 
-  A pattern's view asks the person to make a space or to change one with
+  A reviewed control signs its displayed grants, removals and deletions in
+  display order, together with the template evidence. The host resolves
+  `"here"` to the subscription's space. The server reconstructs each act from
+  the disclosed holes of the corresponding `cf-access` and the authenticated
+  space. A handler calls `space().give`, `space().take` or `space().delete`
+  with these terms. The kernel checks each change under SPACE-18. A call to
+  `space().leave()` needs no review (SPACE-19).
+
+  A view can also ask the shell to make a space or to change one with
   `cf-space-act`. Its `act` is one of five:
 
   | Act | The view proposes | The shell sends |
@@ -2376,6 +2484,7 @@ presence.
 | A view builds an image address from row data, and the browser sends it to that host when the view opens | CLIENT-92 | T-CLIENT-26 | |
 | A pattern opens a popover, drives another element, or picks a window through an attribute nobody listed as harmful | CLIENT-134 | T-CLIENT-39 | |
 | One instance in a list is removed or refused, or one sub-pattern of a page cannot run, and the whole page stops arriving | CLIENT-41 | T-CLIENT-40, T-CLIENT-42 | |
+| A second press before the answer to the first one saves the same text twice, or acts on a choice that the first one has replaced | CLIENT-141 | T-CLIENT-43 | |
 | A color or a path computed from row data loads another resource, or shows a value to someone who may not read it | CLIENT-137, CLIENT-62 | T-CLIENT-41 | |
 
 ## Tests
@@ -2890,6 +2999,12 @@ run in a native application in place of a browser.
   Another person sees what the sub-pattern shows of the other fields. One that
   reads the field loses only its place. The row that this person gets stays the
   same for a new value of the field.
+- **T-CLIENT-43. Two presses before one answer.** A person presses a button that
+  saves the text of a field and empties it, twice, while the answers are held.
+  One row is stored, with one message to the server and no notice. With another
+  text typed between the presses, both are stored. A press that uses what the
+  press before it chose acts on the new choice. A press that uses no field of
+  the tab goes out at once.
 
 ## Interfaces to other modules
 

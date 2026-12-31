@@ -21,8 +21,8 @@ use std::{
 };
 
 use commonfabric_core_abi::session::{
-    ClientKind, Closing, Control, FIRST_DRAWING, Limits, Nonce, Open, PARTS, RELEASE_SESSION,
-    Refused, TAB_LIST_CHANGES,
+    COMPACT_VIEWS, ClientKind, Closing, Control, FIRST_DRAWING, Limits, Nonce, Open, PARTS,
+    RELEASE_SESSION, Refused, TAB_LIST_CHANGES,
 };
 
 use commonfabric_core_identity::{PublicKey, Revocation, SigningKey, verify_cose};
@@ -117,6 +117,7 @@ impl Requirements {
                     | "restore-gap"
                     | "mount-reuse"
                     | "failed-parts"
+                    | COMPACT_VIEWS
                     | FIRST_DRAWING
                     | "list-reason"
                     | PARTS
@@ -164,10 +165,26 @@ impl Sessions {
     pub(crate) fn detached(
         principal: PrincipalId,
     ) -> HostResult<(Self, chain::Verified, [u8; 32])> {
+        Self::of_server(|redaction| {
+            chain::direct(principal, None, now(), redaction)
+                .map_err(|_| "Invalid principal of a detached session".into())
+        })
+    }
+
+    /// As [`Self::detached`], with the limits that a session had.
+    pub(crate) fn limited(
+        limits: &std::sync::Arc<chain::SessionLimits>,
+        policy: Option<&chain::Policy>,
+    ) -> HostResult<(Self, chain::Verified, [u8; 32])> {
+        Self::of_server(|redaction| chain::limited(limits, policy, redaction))
+    }
+
+    fn of_server(
+        verified: impl FnOnce([u8; 32]) -> HostResult<chain::Verified>,
+    ) -> HostResult<(Self, chain::Verified, [u8; 32])> {
         let random = || random().map_err(|_| "No randomness for a session");
         let token = random()?;
-        let verified = chain::direct(principal, None, now(), random()?)
-            .map_err(|_| "Invalid principal of a detached session")?;
+        let verified = verified(random()?)?;
         let session = Active {
             verified: Arc::new(verified.clone()),
             expires: u64::MAX,
@@ -412,6 +429,7 @@ impl Deployment {
             body["system_patterns"] = json!({
                 "publisher":self.key.did().as_str(),
                 "space":self.key.did().as_str(),
+                "default_roots":crate::directory::system::defaults::description(self.key.did().as_str()),
                 "home_root":HOME_ROOT.compiled.updated_lock.lineage,
                 "profile_root":PROFILE_ROOT.compiled.updated_lock.lineage,
                 "proposals":PROPOSALS.compiled.updated_lock.lineage,
@@ -503,6 +521,7 @@ impl Deployment {
         let live_edits = supports("live-edits");
         let restore_gap = supports("restore-gap");
         let mount_reuse = supports("mount-reuse");
+        let compact_views = supports(COMPACT_VIEWS);
         let failed_parts = supports("failed-parts");
         let first_drawing = supports(FIRST_DRAWING);
         let list_reason = supports("list-reason");
@@ -606,6 +625,7 @@ impl Deployment {
             live_edits,
             restore_gap,
             mount_reuse,
+            compact_views,
             failed_parts,
             first_drawing,
             list_reason,
@@ -805,6 +825,7 @@ impl Deployment {
             live_edits: false,
             restore_gap: false,
             mount_reuse: false,
+            compact_views: false,
             failed_parts: false,
             first_drawing: false,
             list_reason: false,
@@ -838,6 +859,7 @@ pub(crate) struct Lease {
     pub live_edits: bool,
     pub restore_gap: bool,
     pub mount_reuse: bool,
+    pub compact_views: bool,
     pub failed_parts: bool,
     pub first_drawing: bool,
     /// The page can show why a list has no rows.

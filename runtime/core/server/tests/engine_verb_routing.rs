@@ -440,17 +440,36 @@ async fn a_history_fork_after_the_last_unsubscribe_keeps_the_directory_session()
 
 #[tokio::test]
 async fn signed_export_and_handler_with_the_same_number_on_one_mount() {
+    signed_calls(true).await;
+}
+
+#[tokio::test]
+async fn both_ordinary_and_explicit_calls_reach_an_unambiguous_verb() {
+    signed_calls(false).await;
+}
+
+async fn signed_calls(collide: bool) {
     use commonfabric_core_identity::sha256;
     use commonfabric_core_protocol::interaction as wire;
 
-    let (dir, hash, lock, _) = seed_export(true);
+    let (dir, hash, lock, _) = seed_export(collide);
     let (addr, stop, task) = installed::serve(dir.path()).await;
     let (mut browser, session) =
         socket::signed_view(addr, 7, hash, 1, lock.views.active["entry#Topics.[UI]"]).await;
-    for (id, authority, title) in [
-        (1, wire::Authority::Export, "Filed"),
-        (2, wire::Authority::Ordinary, "Closed"),
-    ] {
+    let close = lock.handlers.active["entry#close"];
+    let file = if collide {
+        close
+    } else {
+        lock.exports.active["verb:entry#Topics.file"]
+    };
+    let mut actions = vec![
+        (1, wire::Authority::Export, file, "Filed"),
+        (2, wire::Authority::Ordinary, close, "Closed"),
+    ];
+    if !collide {
+        actions.push((3, wire::Authority::Ordinary, file, "Filed"));
+    }
+    for (id, authority, handler, title) in actions {
         let mut signed = wire::Signed {
             request_id: id.into(),
             session_slot: session.session_slot,
@@ -466,7 +485,7 @@ async fn signed_export_and_handler_with_the_same_number_on_one_mount() {
                 action: wire::Action::Event(Box::new(wire::Event {
                     target: wire::Target {
                         instance: browser.instance,
-                        handler: lock.handlers.active["entry#close"],
+                        handler,
                         owning_row: None,
                     },
                     plan_hash: hash.0,
@@ -2106,14 +2125,14 @@ export const Note = pattern<Inputs, Shown>((s: PatternState<Inputs>) => ({
 
 #[tokio::test]
 async fn a_refused_creation_leaves_no_rows_behind() {
-    // An event creates at most one instance, so the second creation refuses
-    // the first one with its rows.
+    // The handler fails after it has created two instances with rows.
     let source = notes_with_lines(
         r#"  s.marks.push({ mark: "early" });
   for (const text of ["one", "two"]) {
     const piece: InstanceRef<Shown> = Note({ title: "New", lines: [{ text }] });
     s.topics.push({ name: "New", piece });
   }
+  throw new Error("No more notes.");
 "#,
     );
     let (dir, hash, lock) = seed_pattern(&source);
@@ -2243,6 +2262,61 @@ type Board = {
             );
         }
     }
+}
+
+// LABEL-130. The person whose event creates an instance stores the values that
+// the creation gives it.
+#[tokio::test]
+async fn a_created_instance_keeps_the_readers_of_a_value_that_it_gets() {
+    use commonfabric_core_kernel::Atom;
+    use commonfabric_core_store::{instances::Source, labels::LabelStore};
+    let source = notes_with(
+        r#"type Own = readonly [{ type: "https://commonfabric.org/cfc/atom/User"; subject: CurrentPrincipal }];
+type Inputs = { title: Default<string, "Note">; wish: Confidential<string, Own> };
+export const Note = pattern<Inputs, Shown>((s: PatternState<Inputs>) => ({
+  [UI]: <p>{s.title}{s.wish}</p>
+}));"#,
+        r#"  const piece: InstanceRef<Shown> = Note({ title: "New", wish: "Rye bread" });
+  s.topics.push({ name: "New", piece });
+"#,
+    )
+    .replace(
+        "  handler, once,",
+        "  handler, once, type Confidential, type CurrentPrincipal,",
+    );
+    let (dir, hash, lock) = seed_pattern(&source);
+    let (addr, stop, task) = installed::serve(dir.path()).await;
+    save(addr, &lock, 1, &source).await;
+    let view = lock.views.active["entry#Topics.[UI]"];
+    let (mut author, _) = socket::connect_view(addr, 7, hash, 1, false, view).await;
+    let make = click(&author, hash, &lock, "make", 1);
+    let made = settle(&mut author, &make).await;
+    assert!(matches!(made, Outcome::Committed { .. }), "{made:?}");
+    drop(author);
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+
+    let [commonfabric_core_store::schema::Value::Ref(piece)] =
+        stored(dir.path(), &lock, "piece")[..]
+    else {
+        panic!("The creation stored no reference");
+    };
+    let store = Store::open(installed::path(dir.path(), 7)).unwrap();
+    let labels = LabelStore::open(&store).unwrap();
+    let readers = |class| labels.class_shape(class).unwrap().confidentiality();
+    let piece = commonfabric_core_ir::identity::Id::from_bytes(piece);
+    let bindings = store.read(|s| s.bindings(piece)).unwrap();
+    let given = |name: &str| {
+        let input = lock.exports.active[&format!("input:entry#Note.{name}")];
+        let binding = &bindings[&commonfabric_core_ir::plan::InputId(input)];
+        let Source::Value(value) = &binding.source else {
+            panic!("{binding:?}");
+        };
+        readers(value.label)
+    };
+    let author = vec![vec![Atom::User(socket::key(1).did().as_str().into())]];
+    assert_eq!(given("wish"), author);
+    assert_eq!(given("title"), Vec::<Vec<Atom>>::new());
 }
 
 /// Replaces the pattern whose instances `make` creates.

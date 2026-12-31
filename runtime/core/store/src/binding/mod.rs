@@ -6,6 +6,8 @@ mod checkpoint;
 mod columns;
 pub(crate) use columns::LaterColumns;
 mod connection;
+mod copied;
+pub use copied::{Copied, Refused};
 pub(crate) mod files;
 mod origins;
 pub(crate) use origins::EFFECT_ORIGINS;
@@ -76,6 +78,7 @@ use crate::sequencer::SpacePositions;
 
 use self::{
     checkpoint::{BACKPRESSURE_PAGES, CHECKPOINT_PAGES, Checkpointer},
+    copied::Lent,
     read_gate::ReadGate,
 };
 
@@ -88,7 +91,9 @@ pub(crate) use rows::{
     BLOB_THRESHOLD, BlobCache, column_hash, column_key, external_hash, fetch_blob, load_column,
     release_blob, retain_blob, retain_existing,
 };
-pub use rows::{ReferenceLabels, Row, RowLabels, ScanBatch, ScanHeader, TextNumbers, Window};
+pub use rows::{
+    ReferenceLabels, Row, RowLabels, RowScope, ScanBatch, ScanHeader, TextNumbers, Window,
+};
 pub use source::{SourceBundleRecord, SourceFiles, SourcePlan, StoredSourceBundle};
 pub use source_event::{CreatedUpgrade, SourceInstall};
 
@@ -646,6 +651,9 @@ pub struct Store {
     pub(crate) retry_limits: crate::events::RetryLimits,
     lock: Option<lock::SpaceLock>,
     projection: bool,
+    /// Set if this is a copy. It is the last field, so that the copy counts as
+    /// a read until `db` has closed.
+    copied: Option<Copied>,
 }
 
 /// Numbers the openings of a store and the transactions that change rows
@@ -762,6 +770,7 @@ impl Store {
             reference_publisher: None,
             lock: None,
             projection: false,
+            copied: None,
         };
         store.take_work();
         Ok(store)
@@ -877,8 +886,10 @@ impl Store {
             reference_publisher: None,
             lock: Some(lock),
             projection: false,
+            copied: None,
         };
         if store.checkpointer.is_some() {
+            crate::invitations::records::widen_roles(&mut store)?;
             store.ensure_projection_indexes()?;
         }
         store.open_members()?;
@@ -890,32 +901,51 @@ impl Store {
         Ok((store, head))
     }
 
+    /// Runs one schema migration step with the same WAL headroom and
+    /// passive checkpoints as other bulk writes. A reader can keep its
+    /// snapshot while the log has room for the next step.
+    pub(crate) fn migration_batch(&mut self, sql: &str) -> Result<u64> {
+        self.transact_bounded(COMMIT_PAGES, |db, _| {
+            db.batch(sql)?;
+            db.run(|conn| Ok(conn.changes()))
+        })
+    }
+
     // Only mark the catalog ready once every index is durable. A restart
     // skips completed indexes. Each build gets its own bounded WAL turn.
     fn ensure_projection_indexes(&mut self) -> Result<()> {
-        if !self
-            .db
-            .query(
-                "SELECT 1 FROM meta WHERE k='projection_indexes'",
-                [],
-                |_| Ok(()),
-            )?
-            .is_empty()
-        {
+        if projection_indexes_ready(&self.db)? {
             return Ok(());
         }
+        let old = self
+            .db
+            .query(
+                "SELECT name, instr(sql, 'expiry') > 0 FROM sqlite_schema
+             WHERE type='index' AND sql LIKE '%WHERE part=0%'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )?
+            .into_iter()
+            .collect();
         let indexes = self
             .catalog
             .schemas
             .iter()
-            .flat_map(|(&key, schema)| rows::projection_indexes(key, schema))
+            .flat_map(|(&key, schema)| rows::projection_upgrade(key, schema, &old))
             .collect::<Vec<_>>();
-        for ddl in indexes {
-            self.transact_bounded(COMMIT_PAGES, |db, _| db.batch(&ddl))?;
+        for (ddl, fallback) in indexes {
+            match self.transact_bounded(COMMIT_PAGES, |db, _| db.batch(&ddl)) {
+                // The covering payload can exceed a WAL turn. The same
+                // ordered seek also works with a table fetch per result.
+                Err(Error::WalBudgetExceeded) if let Some(keys) = fallback => {
+                    self.transact_bounded(COMMIT_PAGES, |db, _| db.batch(&keys))?;
+                }
+                result => result?,
+            }
         }
         self.transact(|db, _| {
             db.execute(
-                "INSERT INTO meta (k,v) VALUES ('projection_indexes', X'01')",
+                "INSERT OR REPLACE INTO meta (k,v) VALUES ('projection_indexes', X'02')",
                 [],
             )?;
             Ok(())
@@ -1002,7 +1032,7 @@ impl Store {
             {
                 db.batch(crate::schema::PLAN_HEADER_INDEX)?;
                 db.execute(
-                    "INSERT OR IGNORE INTO meta (k, v) VALUES ('projection_indexes', X'01')",
+                    "INSERT OR IGNORE INTO meta (k, v) VALUES ('projection_indexes', X'02')",
                     [],
                 )?;
             }
@@ -1031,6 +1061,9 @@ impl Store {
     }
 
     fn ensure_writable_connection(&mut self) -> Result<()> {
+        if let Some(copied) = &self.copied {
+            return copied.refuse_write("a transaction");
+        }
         if self.lock.is_some() && self.checkpointer.is_none() {
             synced::prepare(&self.path)?;
             // SQLite shares the WAL index by inode. Release the lease before
@@ -1563,7 +1596,7 @@ impl Store {
             let writer = Writer {
                 db,
                 catalog,
-                installed: OnceCell::new(),
+                installed: RefCell::default(),
                 text_appends: RefCell::default(),
                 posting_budget: Cell::new(None),
                 text_merges: RefCell::default(),
@@ -1677,6 +1710,11 @@ impl Store {
         &self,
         query: impl FnOnce(&Snapshot<'_>) -> Result<T>,
     ) -> Result<(T, Work)> {
+        if let Some(copied) = &self.copied {
+            // One connection serves nested reads too, since all of them have
+            // the position of the copy.
+            return copied.read_counted(self, query);
+        }
         self.with_reader(|reader| reader.read(query))
     }
 
@@ -1704,6 +1742,9 @@ impl Store {
 
     /// Opens a separate read-only connection to the same space.
     pub fn reader(&self) -> Result<Reader> {
+        if let Some(reader) = self.copied_reader() {
+            return reader;
+        }
         let mut reader = Reader::open(
             &self.path,
             self.readers.clone(),
@@ -1717,6 +1758,9 @@ impl Store {
     /// Opens a read-only connection for a bulk load at a durable position.
     pub fn relation_reader(&self) -> Result<Reader> {
         let reader = self.reader()?;
+        if self.copied.is_some() {
+            return Ok(reader);
+        }
         reader.db.run(|db| {
             db.pragma_update(None, "mmap_size", 256 * 1024 * 1024)?;
             Ok(())
@@ -2102,6 +2146,7 @@ impl Store {
                 reference_publisher: None,
                 lock: None,
                 projection: true,
+                copied: None,
             },
         })
     }
@@ -2224,10 +2269,22 @@ fn plan_headers_ready(db: &Database) -> Result<bool> {
     Ok(!ready.is_empty())
 }
 
+/// A writer can add a partial index while leaving the marker intact.
+fn projection_indexes_ready(db: &Database) -> Result<bool> {
+    Ok(!db
+        .query(
+            "SELECT 1 FROM meta WHERE k='projection_indexes' AND v=X'02'
+             AND NOT EXISTS (SELECT 1 FROM sqlite_schema WHERE type='index' AND sql LIKE '%WHERE part=0%')",
+            [],
+            |_| Ok(()),
+        )?
+        .is_empty())
+}
+
 /// Legacy sparse heads can write a verified position during validation.
-/// A parked reader never interprets reference counts. Promotion to a
-/// writer checks their format under the writer lock.
-fn current_metadata(db: &Database, allow_narrow_counts: bool) -> Result<bool> {
+/// A parked snapshot can read older formats that require no writes.
+/// Promotion checks every format under the writer lock.
+fn current_metadata(db: &Database, parked_read: bool) -> Result<bool> {
     if db
         .query(
             "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='meta'",
@@ -2242,17 +2299,20 @@ fn current_metadata(db: &Database, allow_narrow_counts: bool) -> Result<bool> {
         "SELECT v FROM meta WHERE k='format'
          AND coalesce((SELECT v IS X'01' FROM meta WHERE k='wide_blob_counts'), ?1)
          AND EXISTS (SELECT 1 FROM meta WHERE k='store_instance_id')
-         AND EXISTS (SELECT 1 FROM meta WHERE k='projection_indexes')
+         AND EXISTS (SELECT 1 FROM meta WHERE k='projection_indexes'
+                     AND (v=X'02' OR (?1 AND v=X'01')))
+         AND NOT EXISTS (SELECT 1 FROM sqlite_schema WHERE name='narrow_invitations')
+         AND EXISTS (SELECT 1 FROM sqlite_schema WHERE name='invitations'
+                     AND (?1 OR sql NOT LIKE '%role IN (1,2)%'))
          AND EXISTS (SELECT 1 FROM pragma_table_info('invitations') WHERE name='space_name')
-         AND EXISTS (SELECT 1 FROM sqlite_schema WHERE name='sender_rows' AND type='table')
-         AND EXISTS (SELECT 1 FROM sqlite_schema WHERE name='file_refs' AND type='table')
-         AND EXISTS (SELECT 1 FROM sqlite_schema WHERE name='event_provenance' AND type='table')
          AND (SELECT COUNT(*) FROM sqlite_schema WHERE type='table' AND name IN
-              ('publications','release_statements','follows','standing_follows','upgrade_records','follow_log'))=6",
-        [allow_narrow_counts],
+              ('sender_rows','file_refs','event_provenance','publications','release_statements',
+               'follows','standing_follows','upgrade_records','follow_log'))=9",
+        [parked_read],
         |row| row.get::<_, Vec<u8>>(0),
     )?;
     Ok(ready.as_slice() == [FORMAT]
+        && (parked_read || projection_indexes_ready(db)?)
         && db.query("PRAGMA auto_vacuum", [], |row| row.get::<_, i32>(0))? == [2]
         && crate::log::meta(db, "batch")? == crate::log::meta(db, "complete_log_positions")?)
 }
@@ -2281,7 +2341,7 @@ pub struct Writer<'a> {
     db: &'a Database,
     catalog: &'a Catalog,
     // A schema change becomes visible only after its transaction commits.
-    installed: OnceCell<Catalog>,
+    installed: RefCell<Option<Catalog>>,
     text_resets: RefCell<BTreeMap<u32, Option<crate::search::Index>>>,
     text_work: Cell<TextWork>,
     text_merges: RefCell<BTreeMap<u32, crate::search::Index>>,
@@ -2336,27 +2396,28 @@ impl Writer<'_> {
 
     /// Adds storage for a verified linked plan on first instantiation. A linked
     /// declaration cannot migrate an existing relation or become the lineage root.
+    /// One batch can add several.
     pub fn install_child(&self, plan: &ExecutablePlan) -> Result<()> {
         if self.space_changes.borrow().is_some() {
             let bytes = commonfabric_core_ir::plan::encode_executable(plan)?;
             self.record_space_change(|| crate::space::replay::Mutation::Child(bytes));
         }
         self.write_op(|db| {
-            let mut catalog = self.catalog.clone();
+            let earlier = self.installed.take();
+            let before = earlier.as_ref().unwrap_or(self.catalog);
+            let mut catalog = before.clone();
             catalog.install(db, plan, false, &mut |_, _, _| {
                 Err(Error::Format("Child layout migration"))
             })?;
-            if self
-                .catalog
+            if before
                 .schemas
                 .iter()
                 .any(|(k, s)| catalog.schemas.get(k) != Some(s))
             {
                 return Err(Error::Format("Incompatible child layout"));
             }
-            self.installed
-                .set(catalog)
-                .map_err(|_| Error::Format("Multiple schema changes in one batch"))
+            self.installed.replace(Some(catalog));
+            Ok(())
         })
     }
 
@@ -2537,10 +2598,19 @@ impl Writer<'_> {
                 "INSERT OR IGNORE INTO meta VALUES ('plans_pending_checkpoint', x'01')",
                 [],
             )?;
-            self.installed
-                .set(catalog)
+            self.set_installed(catalog)
                 .map_err(|_| Error::Format("Multiple schema changes in one batch"))
         })
+    }
+
+    /// Keeps the only schema change of a batch.
+    fn set_installed(&self, catalog: Catalog) -> std::result::Result<(), Catalog> {
+        let mut installed = self.installed.borrow_mut();
+        if installed.is_some() {
+            return Err(catalog);
+        }
+        *installed = Some(catalog);
+        Ok(())
     }
 
     #[allow(dead_code)]
@@ -2583,7 +2653,7 @@ pub struct Reader {
     pinned: Option<Pinned>,
     // A request can hold several readers while it follows a binding
     // into another space. Keep the connection and its caches off its stack.
-    db: Box<Database>,
+    db: Box<Lent>,
     catalog: Option<(i64, Catalog)>,
     gate: Arc<ReadGate>,
     commits_can_end: bool,
@@ -2598,19 +2668,37 @@ impl Drop for Reader {
 impl Reader {
     fn open(path: &Path, gate: Arc<ReadGate>, memory: bool) -> Result<Self> {
         Ok(Self {
-            db: Box::new(if memory {
+            db: Box::new(Lent::own(if memory {
                 let db = Database::memory(path)?;
                 db.batch("PRAGMA query_only = ON")?;
                 db
             } else {
                 Database::open(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?
-            }),
+            })),
             catalog: None,
             reader_id: gate.combined.reader(),
             pinned: None,
             commits_can_end: false,
             gate,
         })
+    }
+
+    /// A reader whose connection already has the snapshot that it reads. Its gate
+    /// is its own, because the copy that it belongs to counts as one read.
+    fn at(db: Lent, time: u64) -> Self {
+        let gate = Arc::<ReadGate>::default();
+        Self {
+            db: Box::new(db),
+            catalog: None,
+            reader_id: gate.combined.reader(),
+            pinned: Some(Pinned {
+                time,
+                epoch: gate.combined.epoch(),
+                catalog_ready: false,
+            }),
+            commits_can_end: false,
+            gate,
+        }
     }
 
     /// Whether a commit ends a read of this connection that keeps the log from
@@ -2689,7 +2777,7 @@ impl Reader {
         let &[(data, schema)] = versions.as_slice() else {
             return Err(Error::Format("Missing SQLite snapshot versions"));
         };
-        if !db.same_snapshot(data, epoch) {
+        if catalog.is_none() || !db.same_snapshot(data, epoch) {
             if catalog
                 .as_ref()
                 .is_none_or(|(previous, _)| *previous != schema)
@@ -2896,6 +2984,18 @@ impl Snapshot<'_> {
     /// The executable of this lineage's latest committed installation.
     pub fn active_plan(&self, lineage: LineageId) -> Result<Option<PlanHash>> {
         active_plan(self.db, lineage)
+    }
+
+    /// Returns the indexes of a table that a creation will install in this batch.
+    pub fn creation_indexes(
+        plan: &ExecutablePlan,
+        relation: commonfabric_core_ir::plan::RelationId,
+    ) -> Result<Vec<Index>> {
+        let schemas = Schema::derive(plan).map_err(Error::Format)?;
+        let schema = schemas
+            .get(&relation)
+            .ok_or(Error::Format("Missing creation table"))?;
+        Ok(schema.indexes.keys().map(|name| index_id(name)).collect())
     }
 
     /// The physical indexes whose classes an event must supply.
@@ -3378,12 +3478,29 @@ impl Snapshot<'_> {
             .pop())
     }
 
+    // Older spaces can lack these tables. Look up their names in the
+    // snapshot instead of walking the schema for every search site.
     fn has_directory_text_sites(&self) -> Result<bool> {
-        Ok(self.db.query(
-            "SELECT count(*) FROM sqlite_schema WHERE name IN ('directory_text_sites','search_formats')",
-            [],
-            |r| r.get::<_, usize>(0),
-        )? == [2])
+        Ok(!self
+            .db
+            .query(
+                "SELECT 1 FROM temp.pragma_table_info('directory_text_sites', 'main')
+             CROSS JOIN temp.pragma_table_info('search_formats', 'main') LIMIT 1",
+                [],
+                |_| Ok(()),
+            )?
+            .is_empty())
+    }
+
+    fn has_text_publications(&self) -> Result<bool> {
+        Ok(!self
+            .db
+            .query(
+                "SELECT 1 FROM temp.pragma_table_info('text_sites', 'main') LIMIT 1",
+                [],
+                |_| Ok(()),
+            )?
+            .is_empty())
     }
 
     /// Finds interrupted builds and retirements even when the current plan
@@ -3406,15 +3523,7 @@ impl Snapshot<'_> {
         &self,
         lineage: &[u8; 32],
     ) -> Result<std::collections::BTreeMap<Vec<u8>, u32>> {
-        if self
-            .db
-            .query(
-                "SELECT 1 FROM sqlite_schema WHERE name='text_sites'",
-                [],
-                |_| Ok(()),
-            )?
-            .is_empty()
-        {
+        if !self.has_text_publications()? {
             return Ok(Default::default());
         }
         Ok(self
@@ -3431,15 +3540,7 @@ impl Snapshot<'_> {
 
     /// Resolves a published site inside the same snapshot as its postings.
     pub fn text_site(&self, definition: &[u8]) -> Result<Option<u32>> {
-        if self
-            .db
-            .query(
-                "SELECT 1 FROM sqlite_schema WHERE name='text_sites'",
-                [],
-                |_| Ok(()),
-            )?
-            .is_empty()
-        {
+        if !self.has_text_publications()? {
             return Ok(None);
         }
         Ok(self
@@ -3712,7 +3813,7 @@ mod tests {
             let mut reader = store.reader().unwrap();
             // Open another connection through exactly the same path as the worker.
             let checkpoint = Database::open(&path, OpenFlags::SQLITE_OPEN_READ_WRITE).unwrap();
-            for db in [&store.db, reader.db.as_ref(), &checkpoint] {
+            for db in [store.db.as_ref(), reader.db.as_ref(), &checkpoint] {
                 let mode = db
                     .query("PRAGMA journal_mode", [], |row| row.get::<_, String>(0))
                     .unwrap();

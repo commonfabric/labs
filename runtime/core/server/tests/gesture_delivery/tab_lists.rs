@@ -1,6 +1,7 @@
 //! Handlers that read a list of the tab and write stored values (CLIENT-53).
 
 use super::*;
+use commonfabric_core_identity::Scope;
 
 /// `HANDLERS` declares `act`. The first engine serves a page by itself, and the
 /// directory serves a page that shows an answer.
@@ -117,6 +118,49 @@ async fn a_handler_stores_what_it_reads_from_a_list_of_the_tab() {
             assert_eq!(texts(app.view(0), "p"), [none, empty], "{act}");
             app.shutdown().await;
         }
+    }
+}
+
+/// A later edit changes the list that the page shows. A press that waits for
+/// the value of the note still sees the list as it was at the press.
+#[tokio::test]
+async fn a_waiting_press_reads_the_list_before_later_edits() {
+    for page in pages(LIST, "s.saved = s.note; s.count = s.lines.length;") {
+        let page = page.replace(
+            "s.count = 1;\n  s.lines.push({ text: \"both\" });",
+            "s.note = s.count === 0 ? \"first\" : \"next\"; s.count = s.count + 1;",
+        );
+        let mut app = press(&page, &["Write"]).await;
+        let first = app.submit(0, click("Both"));
+        let saved = app.submit(0, click("Act"));
+        assert!(saved.event.is_none());
+        assert!(app.submit(0, click("Drop")).event.is_none());
+        committed(&app.settle(first).await);
+        committed(&app.settle(saved).await);
+        assert_eq!(texts(app.view(1), "p"), ["1", "first"]);
+        committed(&app.fire(0, click("Act")).await);
+        assert_eq!(texts(app.view(1), "p"), ["0", "first"]);
+        app.shutdown().await;
+
+        // Typing goes out at once. Its prediction is still pending when
+        // the first answer lets the press through.
+        let page = page.replace(
+            "if (detail.value",
+            "s.saved = detail.value; if (detail.value",
+        );
+        let mut app = press(&page, &["Write"]).await;
+        let first = app.submit(0, click("Both"));
+        let saved = app.submit(0, click("Act"));
+        assert!(saved.event.is_none());
+        let typed = app.submit(0, edit("later"));
+        assert!(typed.event.is_some());
+        committed(&app.settle(first).await);
+        committed(&app.settle(saved).await);
+        assert_eq!(texts(app.view(1), "p"), ["1", "first"]);
+        committed(&app.settle(typed).await);
+        committed(&app.fire(0, click("Act")).await);
+        assert_eq!(texts(app.view(1), "p"), ["2", "first"]);
+        app.shutdown().await;
     }
 }
 
@@ -309,22 +353,167 @@ async fn an_answer_without_the_lists_still_has_the_plain_values() {
     }
 }
 
-/// The server has only the outcome of a press whose answer was lost,
-/// and not the values that its run left in the tab. The page cannot run this
-/// handler, so it keeps what it had until the next press.
+/// A press that the page cannot run itself, since it reads a stored field.
+const SAVE: &str = "s.lines.push({ text: `${s.count}` }); \
+                    s.count = s.count + 1; s.note = `${s.count} saved`;";
+
 #[tokio::test]
-async fn a_tab_misses_the_values_of_a_lost_answer() {
-    for line in ["", "s.lines.push({ text: `${s.count}` });"] {
-        let act = format!("{line} s.count = s.count + 1; s.note = `${{s.count}} saved`;");
-        let [_, page] = pages(LIST, &act);
+async fn a_second_view_gets_its_own_answer() {
+    for page in pages(LIST, SAVE) {
+        let mut app = Harness::install(compile(&page), &[1]).await;
+        app.press_in_second_view(0, click("Act")).await;
+        assert_eq!(app.view(0).one("i").text, "1 saved");
+        app.shutdown().await;
+    }
+}
+
+/// The connection ends between the commit and its answer. The page asks for the
+/// outcome and gets the values too (CLIENT-144), also if this answer gets lost.
+#[tokio::test]
+async fn a_tab_gets_the_values_of_a_lost_answer() {
+    for page in pages(LIST, SAVE) {
+        let page = page.replace(
+            "<i>",
+            "<section>{s.lines.map((line) => <em>{line.text}</em>)}</section><i>",
+        );
         let mut app = Harness::install(compile(&page), &[1, 1]).await;
         let press = app.submit(0, click("Act"));
         app.lose_reply(&press).await;
-        committed(&app.settle(press).await);
-        assert_eq!(texts(app.view(0), "p"), ["1", ""], "{line}");
-        assert_eq!(app.view(0).one("i").text, "none", "{line}");
+        app.reconnect(0).await;
+        assert!(app.ask(&press).await);
+        assert!(!app.view(0).unreturned);
+        assert_eq!(texts(app.view(0), "p"), ["1", ""]);
+        assert_eq!(app.view(0).one("i").text, "1 saved");
+        assert_eq!(texts(app.view(0), "em"), ["0"]);
+        // The second answer changes nothing, and the values are not used twice.
+        assert!(app.ask(&press).await);
+        assert_eq!(texts(app.view(0), "em"), ["0"]);
         committed(&app.fire(0, click("Act")).await);
-        assert_eq!(app.view(0).one("i").text, "2 saved", "{line}");
+        assert_eq!(app.view(0).one("i").text, "2 saved");
+        assert_eq!(texts(app.view(0), "em"), ["0", "1"]);
+        assert_eq!(app.view(1).one("i").text, "none");
+        app.shutdown().await;
+    }
+}
+
+/// The press changes only a list of the tab, and the values are gone.
+#[tokio::test]
+async fn a_tab_learns_that_a_change_of_its_list_is_gone() {
+    for page in pages(
+        LIST,
+        "s.lines.push({ text: `${s.count}` }); s.count = s.count + 1;",
+    ) {
+        let mut app = Harness::install(compile(&page), &[2, 1]).await;
+        let press = app.submit(1, click("Act"));
+        app.miss_reply(&press).await;
+        let offline = app.go_offline().await;
+        let mut app = app.restart(compile(&page), &[2]).await;
+        app.come_back(offline).await;
+        assert!(!app.ask(&press).await);
+        assert!(app.view(1).unreturned);
+        app.shutdown().await;
+    }
+}
+
+/// Another device of the same person asks for the event, and gets the outcome
+/// only.
+#[tokio::test]
+async fn the_values_of_a_lost_answer_stay_with_their_session() {
+    for page in pages(LIST, SAVE) {
+        let mut app = Harness::with_home(compile(&page), &[1, 1]).await;
+        app.delegate(1, Scope::ALL);
+        app.reconnect(1).await;
+        let press = app.submit(0, click("Act"));
+        app.miss_reply(&press).await;
+        assert!(!app.ask_from(1, &press).await);
+        assert_eq!(app.view(1).one("i").text, "none");
+        assert!(app.ask(&press).await);
+        assert_eq!(app.view(0).one("i").text, "1 saved");
+        app.shutdown().await;
+    }
+}
+
+/// Recovery can keep the socket. A new image already contains the increment.
+#[tokio::test]
+async fn a_gap_does_not_count_a_press_again() {
+    // A directory view still has the controls of this same connection.
+    // The engine builds a fresh image from the stored rows.
+    for (page, note) in pages(LIST, SAVE).into_iter().zip(["none", "1 saved"]) {
+        for catch_up in [false, true] {
+            let mut app = Harness::install(compile(&page), &[1]).await;
+            let press = app.submit(0, click("Act"));
+            app.gap_before_receipt(&press, catch_up).await;
+            assert!(app.view(0).unreturned);
+            assert_eq!(texts(app.view(0), "p"), ["1", ""]);
+            assert_eq!(app.view(0).one("i").text, note);
+            app.shutdown().await;
+        }
+    }
+}
+
+/// A restarted server has only the outcome. The page keeps what it had and
+/// learns that the press was saved.
+#[tokio::test]
+async fn a_tab_learns_that_the_values_of_a_lost_answer_are_gone() {
+    for page in pages(LIST, SAVE) {
+        let mut app = Harness::install(compile(&page), &[2, 1]).await;
+        let press = app.submit(1, click("Act"));
+        app.miss_reply(&press).await;
+        let offline = app.go_offline().await;
+        let mut app = app.restart(compile(&page), &[2]).await;
+        app.come_back(offline).await;
+        assert!(!app.ask(&press).await);
+        assert!(app.view(1).unreturned);
+        assert_eq!(texts(app.view(1), "p"), ["1", ""]);
+        assert_eq!(app.view(1).one("i").text, "none");
+        // The next press runs once and brings its own values.
+        committed(&app.fire(1, click("Act")).await);
+        assert_eq!(texts(app.view(1), "p"), ["2", ""]);
+        assert_eq!(app.view(1).one("i").text, "2 saved");
+        app.shutdown().await;
+    }
+}
+
+/// The press reads no stored value, but only the server knows its time or draw.
+#[tokio::test]
+async fn a_tab_cannot_supply_the_server_clock_or_draw_of_a_lost_answer() {
+    for value in ["Date.now()", "ctx.random()"] {
+        let act = format!("s.count = 1; s.note = String({value});");
+        for page in pages(LIST, &act) {
+            let page = page.replace(
+                "const act = handler<void, State>((_, s)",
+                "const act = handler<void, State>((_, s, ctx)",
+            );
+            let mut app = Harness::install(compile(&page), &[2, 1]).await;
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_millis();
+            let press = app.submit_at(1, click("Act"), now as f64 - 3_000.);
+            app.miss_reply(&press).await;
+            let offline = app.go_offline().await;
+            let mut app = app.restart(compile(&page), &[2]).await;
+            app.come_back(offline).await;
+            assert!(!app.ask(&press).await);
+            assert!(app.view(1).unreturned);
+            assert_eq!(texts(app.view(1), "p"), ["1", ""]);
+            assert_eq!(app.view(1).one("i").text, "none");
+            app.shutdown().await;
+        }
+    }
+}
+
+/// The same page reconnects without the ability to read list changes.
+#[tokio::test]
+async fn the_values_of_a_lost_answer_need_the_right_to_its_list_changes() {
+    for page in pages(LIST, SAVE) {
+        let mut app = Harness::install(compile(&page), &[1]).await;
+        let press = app.submit(0, click("Act"));
+        app.miss_reply(&press).await;
+        app.reconnect_without_lists(0).await;
+        assert!(!app.ask(&press).await);
+        assert!(app.view(0).unreturned);
+        assert_eq!(app.view(0).one("i").text, "none");
         app.shutdown().await;
     }
 }

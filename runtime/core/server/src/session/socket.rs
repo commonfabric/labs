@@ -6,7 +6,10 @@ mod first_view;
 mod held_plans;
 
 use super::*;
-use crate::directory::{DeliveryQueue, Left, Peer, SessionEnded};
+use crate::directory::{
+    Admission, Compilations, DeliveryQueue, Left, Peer, SessionEnded, Turn,
+    outside::{Handoff, Outside},
+};
 use crate::interconnect::{
     ConnectedRouter, GateRefusal, HostMsg, InterconnectGate, REFUSED, StreamOpenHeader,
     WritePermit, read_frame, write_frame,
@@ -283,6 +286,7 @@ fn authenticate(
             (lease.live_edits, "live-edits"),
             (lease.restore_gap, "restore-gap"),
             (lease.mount_reuse, "mount-reuse"),
+            (lease.compact_views, session::COMPACT_VIEWS),
             (lease.failed_parts, "failed-parts"),
             (lease.first_drawing, session::FIRST_DRAWING),
             (lease.list_reason, "list-reason"),
@@ -596,6 +600,7 @@ impl Routing {
     /// Answers a request the gate refused: a routed stream ends with the
     /// refusal, while a session on the socket can reach other spaces.
     fn refuse(
+        state: &HttpState,
         peer: &Peer,
         scope: Option<&Scope>,
         request: &Request,
@@ -604,7 +609,18 @@ impl Routing {
         if scope.is_some() {
             return Err(refusal.into());
         }
-        peer.defer(request);
+        // A page can move to another server while a one-time read is
+        // outside its turn. The socket cannot open it there on either try.
+        if matches!(refusal, GateRefusal::GateClosed { current: None })
+            && matches!(request, Request::View(ClientMessage::Subscribe(_), options) if options.page.is_some())
+            && peer
+                .target(request)
+                .is_some_and(|space| state.directory.shared.elsewhere(space))
+        {
+            peer.refuse_with(request, Refusal::NotSupported);
+        } else {
+            peer.defer(request);
+        }
         Ok(())
     }
 
@@ -791,23 +807,19 @@ impl Routing {
         let mut request = request;
         let mut permit = match Self::admit(state, &peer, scope, &request) {
             Ok(permit) => permit,
-            Err(GateRefusal::GateClosed { current: None })
-                if scope.is_none()
-                    && matches!(&request, Request::View(ClientMessage::Subscribe(_), options) if options.page.is_some())
-                    && peer
-                        .target(&request)
-                        .is_some_and(|space| directory.elsewhere(space)) =>
-            {
-                peer.refuse_with(&request, Refusal::NotSupported);
-                return Ok(());
-            }
-            Err(refusal) => return Self::refuse(&peer, scope, &request, refusal),
+            Err(refusal) => return Self::refuse(state, &peer, scope, &request, refusal),
         };
         let place = queued(&request, &extensions).then(crate::directory::next_place);
         let Some(mut admission) = directory.admit(&peer, &mut request, true, place) else {
             return Ok(());
         };
         admission.left = left;
+        let next = Handoff::default();
+        if extensions.branch.is_none()
+            && matches!(&request, Request::View(ClientMessage::Subscribe(_), options) if options.once)
+        {
+            admission.outside = Some(Outside::new(next.clone()));
+        }
         let prepare = matches!(
             &request,
             Request::Source(commonfabric_core_abi::source::SourceMessage::SavePattern { .. })
@@ -832,7 +844,7 @@ impl Routing {
                 // compilation does not hold up a seal.
                 permit = match Self::admit(state, &peer, scope, &request) {
                     Ok(permit) => permit,
-                    Err(refusal) => return Self::refuse(&peer, scope, &request, refusal),
+                    Err(refusal) => return Self::refuse(state, &peer, scope, &request, refusal),
                 };
                 (request, extensions, compiled)
             } else {
@@ -890,6 +902,44 @@ impl Routing {
         } else {
             directory.route(&peer, &request, permit).await
         };
+        let work = (request, extensions, compiled);
+        Self::run(state, &peer, token, turn, admission, work).await?;
+        // A slow view that is read once goes on without the turn of its space.
+        while let Some(mut step) = next.take() {
+            let resumed = match step.wait(&directory).await {
+                Some(resumed) => resumed,
+                None => {
+                    let (host, reader) = (directory.clone(), peer.clone());
+                    let evaluated = state.lookup(move || step.evaluate(&host, &reader)).await;
+                    match evaluated.map_err(|_| Closing::Restart)? {
+                        Some(resumed) => resumed,
+                        None => return Ok(()),
+                    }
+                }
+            };
+            let (request, admission) = resumed.admission(next.clone());
+            let permit = match Self::admit(state, &peer, scope, &request) {
+                Ok(permit) => permit,
+                Err(refusal) => return Self::refuse(state, &peer, scope, &request, refusal),
+            };
+            let turn = directory.route(&peer, &request, permit).await;
+            let work = (request, Options::default(), Default::default());
+            Self::run(state, &peer, token, turn, admission, work).await?;
+        }
+        Ok(())
+    }
+
+    /// Runs a request in the turn of its space, on a thread that can wait.
+    async fn run(
+        state: &Arc<HttpState>,
+        peer: &Arc<Peer>,
+        token: [u8; 32],
+        turn: Option<Turn>,
+        admission: Admission,
+        (request, extensions, compiled): (Request, Options, Compilations),
+    ) -> Result<(), End> {
+        let directory = state.directory.shared.clone();
+        let peer = peer.clone();
         let sessions = state.auth.sessions();
         state
             .lookup(move || {
@@ -924,8 +974,7 @@ impl Routing {
                     })
             })
             .await
-            .map_err(|_| Closing::Restart)??;
-        Ok(())
+            .map_err(|_| Closing::Restart)?
     }
     async fn next_packet(&mut self) -> Result<Vec<u8>, Closing> {
         tokio::select! {
@@ -1078,6 +1127,11 @@ pub(crate) fn register(
     verified.live_edits = lease.live_edits;
     verified.restore_gap = lease.restore_gap;
     verified.mount_reuse = lease.mount_reuse;
+    verified.views = if lease.compact_views {
+        commonfabric_core_abi::ViewEncoding::Compact
+    } else {
+        commonfabric_core_abi::ViewEncoding::Base
+    };
     verified.failed_parts = lease.failed_parts;
     verified.list_reason = lease.list_reason;
     verified.parts = lease.parts;

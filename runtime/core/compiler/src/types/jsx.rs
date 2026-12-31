@@ -46,9 +46,12 @@ impl<'a> Checker<'a, '_> {
             return Err(self.error(x.span(), &kind.text()));
         }
         let inside = x.get_inner_expression();
-        let mapped = matches!(inside, Expression::CallExpression(call)
-            if call.callee.as_member_expression().and_then(|m| m.static_property_name())
-                == Some("map"));
+        let mapped = crate::frontend::called(inside).is_some_and(|call| {
+            call.callee
+                .as_member_expression()
+                .and_then(|m| m.static_property_name())
+                == Some("map")
+        });
         if let T::Array(item, _) = &value
             && item.shows_instance()
             && mapped
@@ -554,6 +557,12 @@ impl<'a> Checker<'a, '_> {
             ] {
                 props.insert(n.into(), Field::new(T::String.optional()));
             }
+            if matches!(tag, "button" | "cf-textarea" | "span") {
+                props.insert(
+                    "data-pending-scope".into(),
+                    Field::new(T::String.optional()),
+                );
+            }
             if matches!(tag, "button" | "cf-textarea") {
                 for key in ["data-pending-group", "data-pending-text"] {
                     props.insert(key.into(), Field::new(T::String.optional()));
@@ -748,9 +757,6 @@ impl<'a> Checker<'a, '_> {
                         );
                         return Err(c.error(a.span, &message));
                     }
-                    if tag == "cf-cfc-authorship" && k == "avatar" {
-                        return Err(c.error(a.span, "remove avatar, which draws nothing"));
-                    }
                     if tag == "cf-url-param"
                         && k == "name"
                         && !matches!(&a.value, Some(JSXAttributeValue::StringLiteral(l))
@@ -825,15 +831,7 @@ impl<'a> Checker<'a, '_> {
                                 }
                                 continue;
                             }
-                            if special.get(k) == Some(&"AuthorshipClaim") {
-                                let claim = T::record([
-                                    ("kind", T::Literal("authored-by".into())),
-                                    ("subject", T::Union(vec![T::String, T::Principal].into())),
-                                ]);
-                                c.expr(expr, Some(&claim))?
-                            } else {
-                                c.expr(expr, want)?
-                            }
+                            c.expr(expr, want)?
                         }
                         Some(JSXAttributeValue::StringLiteral(l)) => {
                             T::Literal(crate::frontend::jsx_attribute(l))
@@ -871,7 +869,10 @@ impl<'a> Checker<'a, '_> {
                     if let Some(w) = want {
                         c.require(&actual, w, a.span)?;
                         if tag == "cf-map" && !map_columns(k, &actual.present()) {
-                            return Err(c.error(a.span, "project map markers and positions to their declared fields"));
+                            return Err(c.error(
+                                a.span,
+                                "project map markers and positions to their declared fields",
+                            ));
                         }
                     } else if !match special.get(k) {
                         Some(&"readonly { id: number; value: string | number | boolean }[]") => {
@@ -880,14 +881,27 @@ impl<'a> Checker<'a, '_> {
                                 && fields.get("value").is_some_and(|f| matches!(f.ty.wide(),T::String | T::Number | T::Bool))
                             ))
                         }
-                        Some(&"CfcBinding") => matches!(&a.value, Some(JSXAttributeValue::ExpressionContainer(_)))
-                            && matches!(actual.wide(), T::String | T::Principal | T::Number | T::Bool | T::Record(_) | T::Row(..)),
-                        Some(&"AuthorshipClaim") => actual.policy_fields().is_some_and(|fields| {
-                            fields.len() == 2
-                                && matches!(fields.get("kind").map(|v| &v.ty), Some(T::Literal(k)) if k.index_key() == b"authored-by")
-                                && fields.get("subject").is_some_and(|v| matches!(v.ty.wide(), T::String | T::Principal))
-                        }),
-                        Some(&"link") => matches!(actual.present().wide(),T::String|T::Undefined|T::Instance(_)|T::Row(..)|T::Ref(_)|T::Record(_)),
+                        Some(&"CfcBinding") => {
+                            matches!(&a.value, Some(JSXAttributeValue::ExpressionContainer(_)))
+                                && matches!(
+                                    actual.wide(),
+                                    T::String
+                                        | T::Principal
+                                        | T::Number
+                                        | T::Bool
+                                        | T::Record(_)
+                                        | T::Row(..)
+                                )
+                        }
+                        Some(&"link") => matches!(
+                            actual.present().wide(),
+                            T::String
+                                | T::Undefined
+                                | T::Instance(_)
+                                | T::Row(..)
+                                | T::Ref(_)
+                                | T::Record(_)
+                        ),
                         Some(&"style") => {
                             matches!(actual.present().wide(), T::String | T::Record(_))
                         }
@@ -974,9 +988,11 @@ impl<'a> Checker<'a, '_> {
         {
             return Err(c.error(open.span, "principal controls have no children"));
         }
-        if tag == "cf-cfc-authorship" && supplied.contains("author") == supplied.contains("$author")
-        {
-            return Err(c.error(open.span, "supply one author claim"));
+        if tag == "cf-author" && !x.children.is_empty() {
+            return Err(c.error(
+                open.span,
+                "cf-author draws the author from the label and takes no children",
+            ));
         }
         if choices > 1 {
             // One binary region per internal node of the binding tree.
@@ -1334,6 +1350,10 @@ fn checkable(open: &JSXOpeningElement) -> Option<bool> {
 impl Ty {
     /// The four shapes of a membership display.
     pub(crate) fn access() -> Self {
+        Self::access_for(T::Principal)
+    }
+
+    fn access_for(subject: Ty) -> Self {
         let words = |names: &[&str]| {
             T::Union(
                 names
@@ -1348,13 +1368,13 @@ impl Ty {
             vec![
                 T::record([
                     ("act", words(&["give", "invite"])),
-                    ("subject", T::Principal),
+                    ("subject", subject.clone()),
                     ("role", role.clone()),
                     ("space", T::String),
                 ]),
                 T::record([
                     ("act", T::Literal("take".into())),
-                    ("subject", T::Principal),
+                    ("subject", subject.clone()),
                     ("space", T::String),
                 ]),
                 T::record([
@@ -1413,7 +1433,7 @@ fn attribute_type(tag: &str, text: &str) -> Option<Ty> {
             Some(T::Array(marker.into(), Mode::Readonly))
         }
         "Principal" if tag == "cf-space-act" => Some(T::space_subject()),
-        "Access" => Some(T::access()),
+        "Access" => Some(T::access_for(T::space_subject())),
         "Principal" => Some(T::Principal),
         "string[]" => Some(T::Array(T::String.into(), Mode::Readonly)),
         "boolean" | "boolean | CellLike<boolean>" => Some(T::Bool),

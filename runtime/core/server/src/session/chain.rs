@@ -91,7 +91,7 @@ impl Revocations for Local {
 }
 
 impl Policy {
-    pub(super) fn local() -> Self {
+    pub(crate) fn local() -> Self {
         Self {
             represents_ms: DEFAULT_LIFETIME_MS,
             acts_for_ms: DEFAULT_LIFETIME_MS,
@@ -126,13 +126,12 @@ impl Policy {
                 .is_some_and(|grant| revoked(&grant.issuer, grant.id, &grant.delegate))
     }
 
-    fn accepts(&self, link: &Delegation) -> bool {
+    fn exceeded_lifetime_limit(&self, link: &Delegation) -> Option<u64> {
         let cap = match link.kind {
             Kind::Represents => self.represents_ms,
             Kind::ActsFor => self.acts_for_ms,
         };
-        link.expires
-            .is_none_or(|end| end.saturating_sub(link.not_before) <= cap)
+        (link.expires?.saturating_sub(link.not_before) > cap).then_some(cap)
     }
 }
 
@@ -164,14 +163,146 @@ pub struct Event<'a> {
     pub evidence: Option<Gesture<'a>>,
 }
 
+/// What a session may do, kept for work that goes on without the session, such as
+/// what follows the answer to a request. It is no credential: it holds no key and
+/// no signature, and nobody can open a session with it.
+pub(crate) struct SessionLimits {
+    /// Sessions with the same limits share the name.
+    pub name: [u8; 32],
+    /// The stored form.
+    pub bytes: Vec<u8>,
+    stored: StoredLimits,
+}
+
+/// A change of the fields needs a new version, because a server that leaves out a
+/// limit would allow too much.
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StoredLimits {
+    /// The person. What they may do when the work runs limits it too.
+    issuer: PrincipalId,
+    principal: PrincipalId,
+    acts_for: bool,
+    #[serde(with = "serde_bytes")]
+    scope: Vec<u8>,
+    stated_reads: bool,
+    /// The delegations of the session, from the person to the session.
+    links: Vec<StoredLink>,
+    /// The grant with which the session could also read as another person. The
+    /// work cannot.
+    read_grant: Option<DelegationId>,
+}
+
+/// What tells whether a delegation has ended or was revoked.
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StoredLink {
+    id: DelegationId,
+    issuer: PrincipalId,
+    delegate: PrincipalId,
+    /// Whether the delegate is somebody else, and not a device of the person.
+    acts_for: bool,
+    expires: Option<u64>,
+}
+
+/// Starts the names of limits. The digest of a person's key does not start with
+/// it, except by a chance of 2^-64.
+const LIMITS: [u8; 8] = *b"\0limits\0";
+
+/// Whether `id` names the limits of a session, and not a session or a person.
+pub(crate) fn names_limits(id: &[u8; 32]) -> bool {
+    id.starts_with(&LIMITS)
+}
+
+impl SessionLimits {
+    const VERSION: u8 = 1;
+
+    fn new(stored: StoredLimits) -> Self {
+        let mut bytes = vec![Self::VERSION];
+        bytes.extend(rmp_serde::to_vec_named(&stored).expect("limits of a session"));
+        Self {
+            name: Self::name(&bytes),
+            bytes,
+            stored,
+        }
+    }
+
+    /// Reads the stored form. Limits that this server cannot read are not known,
+    /// and then nothing runs with them. The same holds for the limits of another
+    /// name: an earlier server can replace the writer of a waiting change, and
+    /// leave the limits of the writer before.
+    pub(crate) fn read(name: [u8; 32], bytes: Vec<u8>) -> Option<Arc<Self>> {
+        let stored = match bytes.split_first() {
+            Some((&Self::VERSION, stored)) => rmp_serde::from_slice(stored).ok(),
+            _ => None,
+        };
+        let Some(stored) = stored else {
+            crate::auth::log_error("Unknown form of a session's limits", "Work does not run");
+            return None;
+        };
+        (Self::name(&bytes) == name).then(|| {
+            Arc::new(Self {
+                name,
+                bytes,
+                stored,
+            })
+        })
+    }
+
+    fn name(bytes: &[u8]) -> [u8; 32] {
+        let mut name = commonfabric_core_identity::sha256(bytes);
+        name[..LIMITS.len()].copy_from_slice(&LIMITS);
+        name
+    }
+
+    /// The delegations to somebody else. What a device of the person began goes on
+    /// without the device.
+    fn delegations(&self) -> impl Iterator<Item = &StoredLink> {
+        self.stored.links.iter().filter(|link| link.acts_for)
+    }
+
+    /// Whether `person` has delegated to the session, so that their space knows of
+    /// a revocation.
+    pub(crate) fn delegated_by(&self, person: &[u8; 32]) -> bool {
+        self.delegations().any(|link| link.issuer.0 == *person)
+    }
+
+    fn expired(&self, time: u64) -> bool {
+        self.delegations()
+            .any(|link| link.expires.is_some_and(|end| time >= end))
+    }
+
+    /// Whether a delegation was revoked. None if nobody can say.
+    fn revoked(&self, policy: Option<&Policy>) -> Option<bool> {
+        let mut revoked = Some(false);
+        for link in self.delegations() {
+            let [issuer, delegate] =
+                [link.issuer, link.delegate].map(|id| MlDsa65Did::from_digest(id.0));
+            let ask = |p: &Policy| p.revocations.revoked(&issuer, link.id, &delegate);
+            match policy.and_then(ask) {
+                Some(true) => return Some(true),
+                Some(false) => (),
+                None => revoked = None,
+            }
+        }
+        revoked
+    }
+}
+
 /// No serialization or diagnostic dump of the chain.
 #[derive(Clone)]
 pub struct Verified {
+    /// Computed once. None where the session may do all that its person may.
+    limits: Arc<std::sync::OnceLock<Option<Arc<SessionLimits>>>>,
+    /// The answer of [`SessionLimits::revoked`] where only the limits are left. An
+    /// evaluation asks once. The commit checks again before it writes.
+    limits_revoked: Arc<std::sync::OnceLock<Option<bool>>>,
     pub(crate) invocation: Arc<std::sync::Mutex<Option<super::interaction::Evidence>>>,
     pub(crate) renders: Arc<std::sync::Mutex<super::interaction::Renders>>,
     pub(crate) live_edits: bool,
     pub(crate) restore_gap: bool,
     pub(crate) mount_reuse: bool,
+    pub(crate) views: commonfabric_core_abi::ViewEncoding,
     /// Whether the browser can show that a sub-pattern is not drawn.
     pub(crate) failed_parts: bool,
     pub(crate) list_reason: bool,
@@ -291,11 +422,14 @@ pub(crate) fn direct(
     let authority =
         verify_chain(&[], &signer, None, time, |_| false).map_err(|_| Refused::Authentication)?;
     Ok(Verified {
+        limits: Default::default(),
+        limits_revoked: Default::default(),
         invocation: Default::default(),
         renders: Default::default(),
         live_edits: false,
         restore_gap: false,
         mount_reuse: false,
+        views: Default::default(),
         failed_parts: false,
         list_reason: false,
         parts: false,
@@ -313,6 +447,24 @@ pub(crate) fn direct(
         links: vec![],
         policy: policy.cloned(),
     })
+}
+
+/// The access that a session with these limits had. It does not end with the
+/// session, but with its delegation: see [`Verified::live`].
+pub(crate) fn limited(
+    limits: &Arc<SessionLimits>,
+    policy: Option<&Policy>,
+    redaction: [u8; 32],
+) -> HostResult<Verified> {
+    let stored = &limits.stored;
+    let direct = direct(stored.issuer, policy, 0, redaction);
+    let mut verified = direct.map_err(|_| "Invalid person of a session's limits")?;
+    verified.authority.principal = MlDsa65Did::from_digest(stored.principal.0);
+    verified.authority.acts_for = stored.acts_for;
+    verified.authority.scope = Scope::decode(&stored.scope)?;
+    verified.stated_reads = stored.stated_reads;
+    verified.limits = Arc::new(Some(limits.clone()).into());
+    Ok(verified)
 }
 
 /// Verifies an `open` on a connection that has presented `keys`. On success
@@ -420,7 +572,10 @@ pub(crate) fn verify_delegated(
             }
             .map_err(|_| invalid)?;
             policy
-                .filter(|p| p.accepts(&link) && server.is_some_and(|s| link.holds_on(s)))
+                .filter(|p| {
+                    p.exceeded_lifetime_limit(&link).is_none()
+                        && server.is_some_and(|s| link.holds_on(s))
+                })
                 .map(|_| link)
                 .ok_or(invalid)
         })
@@ -489,11 +644,14 @@ pub(crate) fn verify_delegated(
         })
         .transpose()?;
     Ok(Verified {
+        limits: Default::default(),
+        limits_revoked: Default::default(),
         invocation: Default::default(),
         renders: Default::default(),
         live_edits: false,
         restore_gap: false,
         mount_reuse: false,
+        views: Default::default(),
         failed_parts: false,
         list_reason: false,
         parts: false,
@@ -530,7 +688,7 @@ pub(crate) fn redact_for_viewer(
             {
                 return;
             }
-            Atom::Expires(_) | Atom::Ttl(_) | Atom::Redacted { .. } => return,
+            Atom::Expires(_) | Atom::Ttl(_) | Atom::Redacted { .. } | Atom::Caveat { .. } => return,
             _ => {}
         }
         let mut mac = Hmac::<sha2::Sha256>::new_from_slice(secret).expect("fixed key");
@@ -687,6 +845,19 @@ impl Verified {
         Ok(commonfabric_core_identity::sha256(&bytes))
     }
 
+    /// The reader whose completed rule evaluations this session may reuse.
+    /// A grant belongs only to the live session. Its answers can differ from
+    /// those of a later evaluation that keeps the limits without that grant.
+    pub(crate) fn rule_reader(&self) -> HostResult<PrincipalId> {
+        if self.has_read_grant() {
+            return Ok(PrincipalId(SessionLimits::name(&self.read_authority()?)));
+        }
+        Ok(self.limits().map_or_else(
+            || self.access_principal(),
+            |limits| PrincipalId(limits.name),
+        ))
+    }
+
     pub(crate) fn has_read_grant(&self) -> bool {
         self.read.is_some()
     }
@@ -703,6 +874,43 @@ impl Verified {
 
     pub(crate) fn chain(&self) -> &[Delegation] {
         &self.links
+    }
+
+    /// The limits of this session, or None if it may do all that its person may.
+    /// The device of a person may do as much as they do (IDENT-10), and a session
+    /// that may also read as another person may do more (IDENT-24).
+    pub(crate) fn limits(&self) -> Option<&Arc<SessionLimits>> {
+        let limits = || {
+            if self.unrestricted() {
+                return None;
+            }
+            let digest = |id: &MlDsa65Did| PrincipalId(id.digest());
+            let scope = self.authority.scope.encode();
+            Some(Arc::new(SessionLimits::new(StoredLimits {
+                issuer: self.access_principal(),
+                principal: digest(self.principal()),
+                acts_for: self.acts_for(),
+                scope: scope.expect("the scope of a verified session"),
+                stated_reads: self.stated_reads,
+                links: Vec::from_iter(self.links.iter().map(|link| StoredLink {
+                    id: link.id,
+                    issuer: digest(&link.issuer),
+                    delegate: digest(&link.delegate),
+                    acts_for: link.kind == Kind::ActsFor,
+                    expires: link.expires,
+                })),
+                read_grant: self.read.as_ref().map(|(grant, _)| grant.id),
+            })))
+        };
+        self.limits.get_or_init(limits).as_ref()
+    }
+
+    /// The delegate of the last link, also where only the limits are left.
+    pub(crate) fn last_delegate(&self) -> Option<PrincipalId> {
+        match self.links.last() {
+            Some(link) => Some(PrincipalId(link.delegate.digest())),
+            None => Some(self.limits()?.stored.links.last()?.delegate),
+        }
     }
 
     pub(crate) fn publish(&self, record: &Revocation) -> HostResult<()> {
@@ -730,7 +938,15 @@ impl Verified {
     }
 
     pub(crate) fn accepts(&self, link: &Delegation) -> bool {
-        self.policy.as_ref().is_some_and(|p| p.accepts(link))
+        self.delegation_limit(link)
+            .is_ok_and(|limit| limit.is_none())
+    }
+
+    /// Returns the cap in milliseconds if the link exceeds it. A server
+    /// without a delegation policy accepts no link.
+    pub(crate) fn delegation_limit(&self, link: &Delegation) -> Result<Option<u64>, ReasonClass> {
+        let policy = self.policy.as_ref().ok_or(ReasonClass::Policy)?;
+        Ok(policy.exceeded_lifetime_limit(link))
     }
 
     /// What an answer tells this session of the lists of its tab.
@@ -741,6 +957,13 @@ impl Verified {
             true => Told::Rows,
             false => Told::Nothing,
         }
+    }
+
+    /// Creating a space makes the principal its first owner. The new space
+    /// must already be in scope before it has a member list.
+    pub(crate) fn permits_creation(&self) -> bool {
+        let scope = &self.authority.scope;
+        scope.spaces == Covered::All && scope.role == Ceiling::Owner
     }
 
     pub(crate) fn unrestricted(&self) -> bool {
@@ -814,6 +1037,7 @@ impl Verified {
     pub(crate) fn capped_at_reader(mut self) -> Self {
         let role = &mut self.authority.scope.role;
         *role = (*role).min(Ceiling::Reader);
+        self.limits = Default::default();
         self
     }
 
@@ -835,7 +1059,49 @@ impl Verified {
                 return Err(Closing::Authority);
             }
         }
+        // RULING-PENDING(IDENT-20) Work that goes on without its session ends with
+        // the session's delegation.
+        if self.kept_withdrawn(time) != Some(false) {
+            return Err(Closing::Authority);
+        }
         Ok(())
+    }
+
+    /// Restored work can begin on a connector answer or while a space opens.
+    /// A revocation can arrive during either evaluation. Check the home record
+    /// again when the sequencer decides the write. None means the home
+    /// cannot answer and the event must wait.
+    pub(crate) fn live_at_commit(&self, time: u64) -> Option<bool> {
+        if self.live(time).is_err() {
+            return (!self.undecided(time)).then_some(false);
+        }
+        if self.links.is_empty()
+            && let Some(Some(limits)) = self.limits.get()
+        {
+            return limits.revoked(self.policy.as_ref()).map(|revoked| !revoked);
+        }
+        Some(true)
+    }
+
+    /// Whether this stands for a session that has ended, and nobody can say now
+    /// whether its delegation was revoked. The work then waits.
+    pub(crate) fn undecided(&self, time: u64) -> bool {
+        self.kept_withdrawn(time).is_none()
+    }
+
+    /// Whether a delegation has ended or was revoked, where only the limits are
+    /// left. None if nobody can say. A session itself has the links.
+    fn kept_withdrawn(&self, time: u64) -> Option<bool> {
+        match self.limits.get() {
+            Some(Some(limits)) if self.links.is_empty() => {
+                if limits.expired(time) {
+                    return Some(true);
+                }
+                let revoked = || limits.revoked(self.policy.as_ref());
+                *self.limits_revoked.get_or_init(revoked)
+            }
+            _ => Some(false),
+        }
     }
 
     /// RULING-PENDING(IDENT-14) A delegate's own grants never enter the lookup.
@@ -1024,7 +1290,10 @@ impl Verified {
     pub(crate) fn provenance(&self) -> Option<Provenance> {
         self.authority.acts_for.then(|| Provenance {
             issuer: self.access_principal(),
-            delegations: self.links.iter().map(|l| l.id).collect(),
+            delegations: match self.limits() {
+                Some(limits) => limits.stored.links.iter().map(|l| l.id).collect(),
+                None => vec![],
+            },
         })
     }
 }

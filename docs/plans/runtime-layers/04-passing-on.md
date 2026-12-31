@@ -38,41 +38,41 @@ the value.
 | Where | Function | Integrity | Should be |
 | --- | --- | --- | --- |
 | `exec/src/runtime/machine.rs` | `operation_label` | drops | compute |
-| | `passed`, `with_branch`, `select`, `datum`; `transfer` | keep; drops for a mutable local | pass on |
+| | `passed`, `with_branch`, `select`, `datum`; `transfer` | keep | pass on |
 | `exec/src/runtime/machine/state.rs` | `read_field` with `overwrite_label` | keeps, own code | pass on |
-| | `write_field`, `create_row`, `join_write` | drops; `passed_authorship` adds the author back for `EventOrigin::Engine`, `copied_integrity` certificates if the handler has only field reads and writes | pass on |
-| `operations.rs`, `collaborative.rs` in the same folder | `Issue`, the event of a rule; `stage_editor`, a live edit | drops | pass on; compute |
+| | `write_field`, `create_row`, `join_write` | `passed_claims` keeps another person's authorship and the claims a firing passes on, `copied_integrity` keeps certificates for simple field copies | pass on |
+| `operations.rs`, `collaborative.rs` in the same folder | `Issue`, the event of a rule; `stage_editor`, a live edit | keeps; drops | pass on; compute |
 | `exec/src/cfc/mod.rs`, `exec/src/sources/mod.rs`, `exec/src/eval/mod.rs` | `project_field`, `project_label`; `observe`; `input`, `list_input` | keeps | read |
-| `exec/src/runtime/collaborative.rs`, `exec/src/members/interface.rs` | `project_text`; row check, `reproject` | drops | read |
+| `exec/src/runtime/collaborative.rs`, `exec/src/members/interface.rs` | `project_text`; row check, `reproject` | keep | read |
 | `exec/src/instances/query.rs`, `server/src/exec_core.rs` | the row loop; `RowAccess::effective` | differs, own code | read |
-| `server/src/directory/application/inputs.rs` | `Reference::label`, a link to a field of another instance | drops, own code | read |
+| `server/src/directory/application/inputs.rs` | `Reference::label`, a link to a field of another instance | keeps | read |
 | `exec/src/eval/query.rs` | `depend`, `share`, `observe` | limits only | observation |
-| | `guarded_parameter` | drops | pass on |
-| `exec/src/eval/query/aggregate.rs`, `exec/src/eval/member.rs` | `Min`, `Max`, `canonical_distinct`; `translate`, `Selection::finish` | drops | pass on |
+| | `guarded_parameter` | keeps | pass on |
+| `exec/src/eval/query/aggregate.rs`, `exec/src/eval/member.rs` | `Min`, `Max`, `canonical_distinct`; `translate`, `Selection::finish` | keeps | pass on |
 | `exec/src/eval/query/aggregate.rs`, `exec/src/eval/derived.rs` | `Count`, `Exists`, `Sum`, `Average`; `Group::label` | drops | compute |
-| `exec/src/render/composition.rs`, `render/targets.rs`, `client/views.rs`, `client/slots.rs` | unwrapping an optional value | drops | pass on |
+| `exec/src/render/composition.rs`, `render/targets.rs`, `client/views.rs`, `client/slots.rs` | unwrapping an optional value | keeps | pass on |
 | `exec/src/across/mod.rs`, `server/src/exec_core/mounts.rs` | `transfer_observing`; projected members | keeps | pass on |
-| `server/src/exec_core/composition/members.rs` | one exported value; redirects; shared text | drops; the first is restored if it is a direct copy of an input | pass on |
-| `exec/src/members/mod.rs`, `server/src/exec_core/composition/mod.rs` | `resolve_send` and its copy, the argument of a call; `first_rows` | drops, fields of an argument keep | pass on; write |
+| `server/src/exec_core/composition/members.rs` | one exported value; redirects; shared text | keep | pass on |
+| `exec/src/members/mod.rs`, `server/src/exec_core/composition/mod.rs` | `resolve_send` and its copy, the argument of a call; `first_rows` | keeps, first rows drop | pass on; write |
 
 Four functions join a value with its parts: `Datum::joined_label`, `joined`
 (`client/views.rs`), `result_label` (`client/outcome.rs`) and `disclosure`
 (`outbox/native.rs`).
 
-Within one instance, `map`, `filter`, conditions, loops, locals, `Map` lookups
-and field access keep the author. What loses or falsifies it:
+A value that another instance supplies keeps its author. A query passes on
+the chosen value, including the evidence common to equal keys. A record that
+`distinct` rebuilds is new and each field keeps its own evidence. A write
+adds no claim about the acting person to another person's unchanged text.
 
-1. A copy by a person's own event. If the field declares
-   `AuthoredByCurrentUser`, `attest` names the person who acts as the author of
-   the other person's text. `supplied_label` (`exec/src/client/mod.rs`) names
-   the sender for every event argument, also for a text of Ada's.
-2. A value or list of another instance, `min`, `max`, `distinct`, and first rows
-   of a new instance.
-3. A live edit of a shared text. `stage_editor` leaves the whole text without an
+Where an author can still be lost or misidentified:
+
+1. `supplied_label` (`exec/src/client/mod.rs`) names the sender for every
+   event argument, also for a text of Ada's.
+2. A live edit of a shared text. `stage_editor` leaves the whole text without an
    author, even if one person made every edit. A handler replaces the whole text
    (`text_write`) and its label. Neither names a false author. `attest` refuses
    a live edit if the field requires an author.
-4. A record or list in one field. The store has one label for the field, and
+3. A record or list in one field. The store has one label for the field, and
    `decode` (`exec/src/client/image.rs`) puts it on every part. Ada's quote,
    stored by Bea in a record in a field for one's own words, reads as Bea's.
 
@@ -154,32 +154,14 @@ of their text (LABEL-120, CFC §8.7.2). Another operation joins them only if no
 other value decides its result and a person reads the same characters in the same
 order. The operation decides this, and not whether the text changed.
 
-These no longer exist: `copied_integrity`, `passed_authorship`, `join_write`,
-`overwrite_label`, `without_authorship`, the repair of a direct
-copy in `composition/members.rs`, the private `join` functions, and three of the
+These no longer exist: `copied_integrity`, `passed_claims`, `join_write`,
+`overwrite_label`, the private `join` functions, and three of the
 four functions for nested values.
 
 ## Changes
 
-2. **Values from other instances, and choices in a query.** Replace the label
-   code for reads from other instances and `without_authorship` with
-   `passed_on`. Convert the rows
-   "pass on" of the table outside `state.rs`. `passed_on` is used only if the
-   result has the same stored encoding as its source. A record that
-   `canonical_distinct` rebuilds is a new record; its fields keep theirs. Remove
-   the repair of direct copies, and the code that takes the mark from a value of
-   another server (`resolve` and `remote_ingest` in `exec/src/remote/`, which
-   change 10 of plan 9 deletes; first find what drops or keeps the mark on the
-   path of `cf-peer/1`), so that a typed link opens there too. Tests:
-   `exec/tests/execution/authorship.rs` gets a table of operations, each with
-   one author, two authors, and a private choice that must keep the text from a
-   second person; `workloads/tests/pattern_test.rs` shows a text of another
-   instance. From this change on, `attest` adds nothing to a value that carries
-   another person's authorship. *A person notices:* an embedded board, and
-   "latest note", say who wrote each text. About +450, −250. Depends on
-   nothing.
 3. **A person's own copy.** `write_field`, `create_row`, `commit`, `stamp_field`
-   and `stage_editor` call `cfc::write`. Remove `passed_authorship`,
+   and `stage_editor` call `cfc::write`. Remove `passed_claims`,
    `join_write` and `copied_integrity`. `attest` looks for another person's
    authorship in the value and its parts. Without any, it states what it states
    today: `AuthoredBy` in a person's session, `AuthoredFor` in an agent's,
@@ -207,40 +189,11 @@ four functions for nested values.
    Keep `Row::index_label`, which works on class numbers, and test it against
    `read`. Test: one row, read by handler, view, reference, member, window,
    index and rule, gives one label. *A person notices:* a page and a button
-   agree on who may see a value. About +350, −550. Depends on 2 and 3.
+   agree on who may see a value. About +350, −550. Depends on 3.
 5. **Close the old way.** Make `join_ids`, `observe` and `declare` private.
    Convert `outbox/dialog.rs`, `client/presence.rs`, `client/local_model.rs` and
    `client/prediction.rs`. Keep `Datum::joined_label` alone. About +120, −250.
-   Depends on 4. Changes 2 to 5: about +1,270, −1,470.
-
-7. **One's own words can be edited.** `attest` in
-   `exec/src/runtime/machine/state.rs` refuses three things that no label
-   requires.
-   - A field that only says `AuthoredByCurrentUser`, `RepresentsCurrentUser` or
-     `AuthoredForCurrentUser` can be filled once and never edited, because it
-     "names no writer". `Task.text` in module 02 is such a field. An edit names
-     whoever makes it. A pattern in which only the first author may edit
-     declares the writers. `exec/tests/execution/authorship.rs` expects the
-     refusal today.
-   - `RepresentsCurrentUser` in an optional field is always refused, because
-     `attest` does not look into `Some`. `passed_claims` does.
-     `patterns/showcase/oven-2-is-lying` has a workaround, which goes.
-   - An input of an instance cannot be set to a value that records its author
-     (`binding` in `server/src/directory/admin.rs`). With this change it can.
-     The caller names the label of the value itself, so the server never takes
-     an author from there. For a link to a field, the author comes from the
-     field at each read (`reference` in `application/inputs.rs`), and the label
-     that the caller names adds only limits. For a value that the caller sends,
-     the server records the author as for a write of the same session.
-     `stamp_binding`, which adds the limits of an agent, keeps the author that
-     the server recorded.
-
-   Tests: Ada corrects a task; Ben edits the same task, which then names Ben,
-   and not if the field declares Ada as its writer; the optional field, empty
-   and filled; an input that is linked to a text by Ada names Ada, also when an
-   agent links it; a value that Ben sends with a label that claims Ada as its
-   author names Ben. *A person notices:* a typing mistake can be corrected.
-   About +220, −60. Depends on change 1 of plan 13, which edits `state.rs` too.
+   Depends on 4. Changes 3 to 5: about +820, −1,220.
 
 ## Open question: does the existence of a row take away a certificate?
 
@@ -319,28 +272,24 @@ which ones those are. Plans do not change.
   when they are read. `eval/query/rows.rs` groups by readers alone. Check that
   `ProviderIndexes` and shared views do.
 - *Measure* processor time and allocations for one event and one delivery with
-  1,000 rows by 1, 10 and 100 authors, before and after changes 2 and 3. Stop
+  1,000 rows by 1, 10 and 100 authors, before and after change 3. Stop
   if a delivery takes more than 3% longer.
 
 ## Risks
 
-- *A value gains an author that is not true.* The table test in change 2 fails
-  when an operation is added to the plan format without a case.
+- *A value gains an author that is not true.* Extend the table in
+  `exec/tests/execution/authorship.rs` with each new choice in a query.
 - *The value's own label counts as a reason for choosing it.* `read_field` adds
   it to the operands first. `passed_on` must get what was observed before that,
   as `select` does.
 - *An app copies another person's text into a field for one's own words.* It
   names the wrong author today. Run `bin/cf test patterns/` for change 3. Lunch
   Poll, Topics, Lobby and FabriChat declare such fields.
-- *A comparison of whole labels starts to fail* because one side now has an
-  author, for example in `same_visibility`.
 
 ## Specification
 
-- LABEL-116 already states the rule. Add: `min`, `max` and `distinct` choose a
-  value; equal values keep only common evidence; it holds for values of other
-  instances and for writes by any event. LABEL-108 and LABEL-112: a session's
-  copy keeps its author as a firing's does.
+- LABEL-108, LABEL-112 and LABEL-116: a session's copy keeps its author as a
+  firing's does, including the parts of a value.
 - The comment on `AuthoredByCurrentUser` in `base/api/cfc.ts` says that whoever
   stores a copy of another person's text is its author. It holds for text that
   they paste, and not for text that code moves. Correct it with change 3.

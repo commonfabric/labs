@@ -180,18 +180,15 @@ agent's work
   loopback address and requires the secret of an entry, presented the same way.
   A connection sees the sessions it opened those opened with a key it presents,
   and the children of both.
-- **RUN-26.** Whether a caller may give a direct command is a property of its
-  connection. The process that starts the harness gives it the agent's key and
-  its configuration, so it is trusted: on standard input and output, and through
-  `cf-harness run`, evidence is accepted for each surface and subject the
-  configuration names. On the socket, a connection's secret (RUN-12) belongs to
-  an entry of the configuration, and the entry lists the surfaces and subjects
-  the connection may give commands for. The list is empty where the entry states
-  none, so a secret alone lets a caller open sessions and nothing more. The
-  entry also lists the owners whose stored model credentials its sessions may
+- **RUN-26.** The process that starts the harness captures typed commands
+  on standard input and output or through `cf-harness run`. The subject is
+  the issuer of the session's delegation. An operator running without a
+  delegation speaks for themselves. A request from a pattern carries the
+  evidence of the press that started the run (RUN-15).
+  A socket entry supplies context even when the caller attaches evidence.
+  The entry lists the owners whose stored model credentials its sessions may
   use, none where it states none, and a session that names another owner is
-  refused when it is opened. Evidence for a surface or a subject the connection
-  may not speak for is not accepted, and its part is context (AGENT-50). A label
+  refused when it is opened. A label
   a caller states for a prompt part is joined with the default label the
   configuration gives the connection, so a caller can raise a part's label and
   cannot lower it.
@@ -252,7 +249,10 @@ and this section is built on its proposal.
      commits.
   2. It opens a session whose idempotency key is the request's key, and starts
      the turn the request holds. A request delivered twice opens one session.
-     A part is a direct command where its label holds the evidence of a press
+     A part with a caveat is quoted, including when the requester wrote it
+     or a delegate wrote it for the requester. The worker presents no command
+     evidence for that part. A part without a caveat is a direct command
+     where its label holds the evidence of a press
      (LABEL-129) with the requester as its subject and the digest of this
      part's bytes. The worker then presents its own evidence with the part
      (AGENT-50): its own name as the kernel, the subject and the surface of
@@ -293,6 +293,11 @@ and this section is built on its proposal.
      result is written once. The verb's guard admits only the claimant the
      row names, so a harness that has lost its claim cannot write a
      result, whether or not it has learned of the loss.
+
+     For a failed or canceled run, the same verb records the class and
+     caller's message (EFFECT-62). Both carry the conversation's limits.
+     The operator's detail stays in the run log. A missing profile gives
+     `configuration` even though no run started.
 
   The outbox in the space that asked holds the claim, lease and result.
 - **RUN-27.** A harness that restarts resumes the run of a request it had
@@ -507,10 +512,10 @@ and this section is built on its proposal.
 Each test runs through
 [the conformance kit](29-harness-targets-and-conformance.md#the-conformance-kit).
 
-- **T-RUN-1. One path.** The same profile and prompt, started by `run`,
-  by `session.open` and `turn.start` on a socket, and by a request from a
-  pattern, produce event logs that are equal apart from identifiers and
-  times, and exports that are equal apart from the same.
+- **T-RUN-1. One path.** Compare a command of `run` and a request from a
+  pattern each with the same profile, prompt and role given by `session.open`
+  and `turn.start` on standard input. The logs and exports agree apart from
+  identifiers, times and the source of the capture.
 - **T-RUN-2. Serial turns.** A second `turn.start` while a run is in flight
   is refused with a class. A `turn.message` during a run reaches the model
   with its next request, as context where it carries no evidence, and is

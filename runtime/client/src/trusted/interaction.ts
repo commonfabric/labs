@@ -255,8 +255,8 @@ function target(t: Target, exported = false) {
     w.bytes(fixed(t.instance));
     w.u32(t.handler);
     if (exported) {
-      check(!t.owningRow);
-      w.u8(2);
+      w.u8(t.owningRow ? 3 : 2);
+      if (t.owningRow) w.bytes(fixed(t.owningRow));
     } else option(w, t.owningRow, 32);
   });
 }
@@ -625,7 +625,7 @@ function unsigned(i: Interaction) {
   const a = i.authority;
   switch (a.kind) {
     case "export":
-      check(!i.target.owningRow && !i.afterBurstId && !i.sealedBurst);
+      check(!i.afterBurstId && !i.sealedBurst);
       w.u8(4);
       break;
     case "ordinary":
@@ -1030,6 +1030,7 @@ export const understoodFeatures = [
   "presence",
   "release-session",
   "mount-reuse",
+  "compact-views",
   "parts",
   "failed-parts",
   "list-reason",
@@ -1055,6 +1056,7 @@ export const pageFeatures = ["base", "presence", "parts"] as const;
 /** Features that change what the server sends and that a browser core reads. */
 const coreFeatures: readonly Feature[] = [
   "mount-reuse",
+  "compact-views",
   "failed-parts",
   "list-reason",
   "tab-list-changes",
@@ -1292,6 +1294,7 @@ export function templateEvidence(
   positions: { space: bigint; user?: bigint },
   json: string,
   path: readonly PatternStep[] = [],
+  acts: Act[] = [],
 ) {
   const e = JSON.parse(json);
   const inputs = Object.entries<string>(e.user_inputs).map(([k, v]) => ({
@@ -1321,7 +1324,7 @@ export function templateEvidence(
     snapshotDigest: snapshotDigest(render.bindings),
     disclosesDigest: disclosesDigest(render.bindings),
     inputsDigest: disclosesDigest(inputs),
-    acts: [],
+    acts,
   };
   return payload((w) => {
     w.u8(2);

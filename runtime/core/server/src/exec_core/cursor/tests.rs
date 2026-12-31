@@ -3,6 +3,7 @@
 use super::*;
 use crate::exec_core::{empty, fixture::*};
 use commonfabric_core_kernel::{Atom, ReadLimit, make_principal};
+use commonfabric_core_store::binding::RowScope;
 use commonfabric_core_store::{
     binding::{Reader, Store},
     log::EventOutcome,
@@ -636,7 +637,15 @@ fn seek(number: f64, private: bool, skipped: u8) -> Option<Vec<Row>> {
                 has_read_grant: false,
                 grant: None,
             };
-            window_rows(s, &viewer, key, &window(), 42, &[1; 32], &[])
+            window_rows(
+                s,
+                &viewer,
+                key,
+                &window(),
+                42,
+                RowScope::space([1; 32]),
+                &[],
+            )
         })
         .unwrap()
 }
@@ -867,7 +876,7 @@ fn reader_page(
                 key,
                 &window,
                 42,
-                &[1; 32],
+                RowScope::space([1; 32]),
                 &[Some(Value::number(1.))],
             )
         })
@@ -1222,7 +1231,9 @@ export const Feed=pattern((s:PatternState<{items:Default<Item[],[]>}>)=>({
                 }
                 let prefix = prefix.unwrap();
                 let (rows, seek) = store
-                    .read_counted(|s| window_rows(s, &viewer, key, window, 0, &owner, &prefix))
+                    .read_counted(|s| {
+                        window_rows(s, &viewer, key, window, 0, RowScope::space(owner), &prefix)
+                    })
                     .unwrap();
                 let rows = rows
                     .unwrap()
@@ -1545,7 +1556,7 @@ fn t_view_26_first_rows_complete_ties_and_replace_winners() {
         store
             .reader()
             .unwrap()
-            .read(|s| query.seek(s, key, &[1; 32], 42, &[], |_| true))
+            .read(|s| query.seek(s, key, RowScope::space([1; 32]), 42, &[], |_| true))
             .unwrap()
             .unwrap()
             .into_iter()
@@ -1600,7 +1611,7 @@ fn t_view_26_dominant_group_builds_once_and_decodes_only_the_window() {
     connection.take_work();
     for turn in 0..2 {
         let rows = connection
-            .read(|s| query.seek(s, key, &[1; 32], 42, &[], |_| true))
+            .read(|s| query.seek(s, key, RowScope::space([1; 32]), 42, &[], |_| true))
             .unwrap()
             .unwrap();
         assert_eq!(rows.len(), 50);
@@ -1619,7 +1630,7 @@ fn t_view_26_dominant_group_builds_once_and_decodes_only_the_window() {
     replacement.fields.insert(KEY.0, Value::number(1.));
     store.write(|w| w.upsert(key, &replacement)).unwrap();
     let rows = connection
-        .read(|s| query.seek(s, key, &[1; 32], 42, &[], |_| true))
+        .read(|s| query.seek(s, key, RowScope::space([1; 32]), 42, &[], |_| true))
         .unwrap()
         .unwrap();
     assert_eq!(rows[0].id, replacement.id);
@@ -1632,7 +1643,7 @@ fn t_view_26_dominant_group_builds_once_and_decodes_only_the_window() {
     commit(&mut store, key, arrival.id, Some(arrival.clone()));
     connection.take_work();
     let rows = connection
-        .read(|s| query.seek(s, key, &[1; 32], 42, &[], |_| true))
+        .read(|s| query.seek(s, key, RowScope::space([1; 32]), 42, &[], |_| true))
         .unwrap()
         .unwrap();
     assert_eq!([rows[0].id, rows[1].id], [arrival.id, replacement.id]);
@@ -1648,7 +1659,7 @@ fn t_view_26_dominant_group_builds_once_and_decodes_only_the_window() {
     for (row, first) in [(Some(arrival.clone()), arrival.id), (None, replacement.id)] {
         commit(&mut store, key, arrival.id, row);
         let rows = connection
-            .read(|s| query.seek(s, key, &[1; 32], 42, &[], |_| true))
+            .read(|s| query.seek(s, key, RowScope::space([1; 32]), 42, &[], |_| true))
             .unwrap()
             .unwrap();
         assert_eq!(rows[0].id, first);
@@ -1724,7 +1735,10 @@ fn check_first_rows(ranks: u64) -> [u64; 2] {
             for (kind, demand) in [demand.clone(), Default::default()].into_iter().enumerate() {
                 connection.take_work();
                 let found: Vec<_> = connection
-                    .read(|s| query(count, demand).seek(s, key, &[1; 32], 42, &[], |_| true))
+                    .read(|s| {
+                        query(count, demand)
+                            .seek(s, key, RowScope::space([1; 32]), 42, &[], |_| true)
+                    })
                     .unwrap()
                     .unwrap()
                     .into_iter()
@@ -1781,7 +1795,7 @@ fn check_group_walk(group: impl Fn(u64) -> Option<u64>) {
     }
     let groups = Groups {
         relation: key,
-        owner: &[1; 32],
+        scope: RowScope::space([1; 32]),
         time: 42,
         ordered: Index::Declared(2),
         grouped: Index::Declared(1),
@@ -1852,7 +1866,7 @@ fn an_oversized_group_fallback_is_discarded_after_serving_the_page() {
     connection.take_work();
     for _ in 0..2 {
         let rows = connection
-            .read(|s| query.seek(s, key, &[1; 32], 42, &[], |_| true))
+            .read(|s| query.seek(s, key, RowScope::space([1; 32]), 42, &[], |_| true))
             .unwrap()
             .unwrap();
         assert_eq!(rows.len(), 2);
@@ -1891,7 +1905,7 @@ fn t_view_26_first_rows_of_two_readable_classes_out_of_three() {
                 s,
                 Groups {
                     relation: key,
-                    owner: &[1; 32],
+                    scope: RowScope::space([1; 32]),
                     time: 42,
                     ordered,
                     grouped,
@@ -1912,7 +1926,10 @@ fn t_view_26_first_rows_of_two_readable_classes_out_of_three() {
     };
     assert!(
         store
-            .read(|s| strict.seek(s, key, &[1; 32], 42, &[], |class| class != 2))
+            .read(
+                |s| strict.seek(s, key, RowScope::space([1; 32]), 42, &[], |class| class
+                    != 2)
+            )
             .unwrap()
             .is_none()
     );
@@ -1950,7 +1967,7 @@ fn t_view_26_withheld_groups_spend_the_order_walk_budget() {
                 s,
                 Groups {
                     relation: key,
-                    owner: &[1; 32],
+                    scope: RowScope::space([1; 32]),
                     time: 42,
                     ordered: Index::Declared(2),
                     grouped,
@@ -2010,7 +2027,7 @@ fn windows_and_projection_admission_are_bounded_by_the_request() {
         let mut reader = cold(&store);
         assert!(
             reader
-                .read(|s| viewer.projection_admitted(s, key, &[2; 32], &def))
+                .read(|s| viewer.projection_admitted(s, key, RowScope::space([2; 32]), &def))
                 .unwrap()
         );
         let work = reader.take_work();
@@ -2051,4 +2068,25 @@ fn windows_and_projection_admission_are_bounded_by_the_request() {
                 .unwrap();
         }
     }
+}
+
+#[test]
+fn a_control_refresh_keeps_the_public_page_at_the_current_head() {
+    let mut report = commonfabric_core_store::sequencer::BatchReport::default();
+    let mut page = Some(SharedPage {
+        key: RelationKey {
+            lineage: fixture().header.lineage,
+            relation: REL,
+        },
+        index: Index::Declared(0),
+        count: 2,
+        generation: report.durable.generation,
+        batch: report.durable.batch,
+        rows: vec![],
+    });
+    SharedPage::advance(&mut page, &report);
+    assert!(page.is_some());
+    report.durable.batch += 2;
+    SharedPage::advance(&mut page, &report);
+    assert!(page.is_none());
 }

@@ -4885,8 +4885,10 @@ fn mixed_editor() -> ExecutablePlan {
     plan
 }
 
+/// Both presses send a value of a row of the tab, and the first one can change
+/// it. The second one repeats the first, so it ends with it.
 #[test]
-fn refusing_a_scalar_source_cancels_follow_up_gestures() {
+fn a_press_ends_with_the_refused_one_that_could_change_its_row() {
     let plan = mixed_editor();
     verify_plan(&plan).unwrap();
     let mut first = baseline(&plan);
@@ -4894,17 +4896,19 @@ fn refusing_a_scalar_source_cancels_follow_up_gestures() {
     let mut core = BrowserCore::default();
     core.first(first).unwrap();
     let instance = hole(&core.tick(0.).unwrap(), 7);
-    let a = core.submit(click(instance), 1.).unwrap().event.unwrap();
-    let b = core.submit(click(instance), 2.).unwrap().event.unwrap();
-    assert_eq!(b.dependencies, vec![a.id.clone()]);
-    core.frame(settled(2, a.id, refusal_outcome())).unwrap();
-    assert!(
-        core.tick(3.)
-            .unwrap()
-            .changes
-            .iter()
-            .any(|c| matches!(c,Change::Refused{event:Some(id), reason} if *id==b.id && reason.class() == commonfabric_core_store::schema::outcome::ReasonClass::Dependency))
-    );
+    let first = core.submit(click(instance), 1.).unwrap().event.unwrap();
+    let second = core.submit(click(instance), 2.).unwrap();
+    assert!(second.event.is_none());
+    let wait = second.wait.unwrap();
+    assert_eq!(wait.earlier, std::slice::from_ref(&first.id));
+    core.frame(settled(2, first.id, refusal_outcome())).unwrap();
+    core.tick(3.).unwrap();
+    let mode = GestureMode::Commit {
+        behind: 0,
+        waited: wait.number,
+    };
+    let again = core.gesture_with(click(instance), 4., mode, Ok).unwrap();
+    assert!(again.event.is_none() && again.wait.is_none());
 }
 
 /// The editor and the count belong to the same instance. Losing the target
@@ -7170,6 +7174,10 @@ mod session_draft;
 mod updated_pattern;
 
 #[cfg(not(target_arch = "wasm32"))]
+#[path = "execution/waiting_press.rs"]
+mod waiting_press;
+
+#[cfg(not(target_arch = "wasm32"))]
 #[path = "execution/arrays.rs"]
 mod arrays;
 
@@ -9067,8 +9075,14 @@ fn json_conversions_match_the_reference_in_value_label_fault_and_fuel() {
 #[path = "execution/failures.rs"]
 mod failures;
 #[cfg(not(target_arch = "wasm32"))]
+#[path = "execution/repeated_calls.rs"]
+mod repeated_calls;
+#[cfg(not(target_arch = "wasm32"))]
 #[path = "execution/row_events.rs"]
 mod row_events;
 #[cfg(not(target_arch = "wasm32"))]
 #[path = "execution/row_labels.rs"]
 mod row_labels;
+#[cfg(not(target_arch = "wasm32"))]
+#[path = "execution/stored_readers.rs"]
+mod stored_readers;

@@ -167,6 +167,10 @@ fn policy_label(policy: &PolicyDef) -> Result<Label> {
                 return Err(Error::Write("Unresolved policy constraints"));
             }
             atoms.push(match (atom.kind, atom.parameters.as_slice()) {
+                (atom_kind::CAVEAT, _) if clause.alternatives.len() == 1 => atom
+                    .caveat()
+                    .and_then(|(kind, source)| Atom::caveat(kind, source))
+                    .ok_or(Error::Write("Invalid caveat"))?,
                 (atom_kind::EXPIRES, [AtomParameter::Time { ticks }])
                     if clause.alternatives.len() == 1 =>
                 {
@@ -679,6 +683,14 @@ impl LabelStore {
     /// Joins two handles owned by the store's kernel dictionary.
     pub fn join(&mut self, left: &TimedLabel, right: &TimedLabel) -> Result<TimedLabel> {
         Ok(self.dictionary.join_ids(left, right)?)
+    }
+
+    /// The label of a stored value reached through a link or row.
+    pub fn passed_on(&mut self, value: &TimedLabel, through: &TimedLabel) -> Result<TimedLabel> {
+        let by = self.dictionary.observed(through)?;
+        Ok(self
+            .dictionary
+            .passed_on(&[value], commonfabric_core_kernel::LedBy::Data(&by))?)
     }
 
     /// Checks writer-fit with the store's kernel dictionary and memo position.

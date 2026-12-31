@@ -120,14 +120,17 @@ of a session of its own (AGENT-39).
   and, for a direct command, _evidence_: a `PromptSlotBound` record that binds
   the kernel's name, the subject who gave the command, the surface that captured
   it, the role, and a digest of the part's bytes (AH-CFC-3). The loop accepts
-  evidence only from a surface the session's configuration names (RUN-26), and
+  evidence from a capture of this request (RUN-26), and
   only when the digest is of the part it arrived with. Evidence names the
   surface's capture of the command by an identifier, and a capture authorizes
   one turn: the store records each capture a turn was started with, and a part
   that presents a capture another turn has used is context. Evidence with no
   such identifier is not accepted. A part is text or an image, and an image is
-  an attachment under AGENT-48. A part with no accepted evidence is context,
-  whatever role its sender stated. A part's label is tested against the ceiling
+  an attachment under AGENT-48. An unverified direct command becomes context.
+  A quote stays a quote. A part whose effective label carries a caveat is
+  quoted even with a matching command capture. The single-loop policy admits
+  the prompt concepts of §10.1 as data under §18.3. The conversation keeps
+  those constraints. The remaining clauses are tested against the ceiling
   before the part enters the context, and a part above the ceiling refuses the
   turn or the message that carried it.
 - **AGENT-49.** A session keeps, from one turn to the next, its model context,
@@ -413,7 +416,8 @@ word _provider_ alone always means a tool provider.
   deployment. Each native tool enabled for the model and each tool endpoint
   states its recipient. Sites and the open internet count as everyone
   ([specs#166](https://github.com/commonfabric/specs/pull/166), question 3).
-  Each destination decision records the recipient and the outgoing label.
+  Each destination decision records the recipient and the outgoing label. A
+  tool call refused by this check has the class `label`.
 - **AGENT-30.** A call whose effect class is not `read` passes the gate
   only when the turn holds accepted evidence of a direct command
   (AGENT-50, AH-TOOL-4, AH-CFC-3). Context, quoted material, a skill, a
@@ -756,7 +760,7 @@ tool endpoint (TOOL-39).
   full. The threshold and whether replacement is on are in `session.get`
   and in `describe` for the profile.
 - **T-AGENT-19. Prompt parts.** A part marked as a direct command with no
-  evidence, with evidence from a surface the configuration does not name,
+  evidence, with evidence supplied by a socket entry,
   and with evidence over other bytes is context in each case, and a
   changing call in that turn is refused. A command with accepted evidence
   in one turn authorizes no changing call in the next. A part whose label
@@ -807,8 +811,7 @@ for itself (IDENT-17). It adds these:
 | --- | --- | --- |
 | What confidentiality do the arguments of an event carry when the session acts for a person and an agent's model composed them? | At least the bound on reads the session stated, applied by the server, as the first row of [What this asks of the engine](#what-this-asks-of-the-engine) says. | It is a rule about what CFC decides. |
 | May a deployment name a harness's key as a mediator, so that the server takes the conversation's label the harness holds in place of that bound? | No, until the first question is ruled. An event would also need a part to carry it. | The same. |
-| Which surfaces may issue a `PromptSlotBound` record for a prompt that arrives over the control protocol or on a command line? | A surface the session's configuration names, checked by the kernel (AGENT-50, RUN-26). | AH-CFC-3 requires the record. What makes a surface trusted is CFC's. |
-| May a request from a pattern carry a direct command, and may a child act on its parent's? | A part of a request is one where the person the run is for gave exactly this text by a press (LABEL-129, RUN-15), which [specs#169](https://github.com/commonfabric/specs/pull/169) asks. Otherwise a person's command comes in through a surface the harness's configuration names (AGENT-50, RUN-26). A child acts under its parent turn's evidence within what its profile grants (AGENT-55). | AH-CFC-12 calls delegation a policy transition. What the transition grants is CFC's. |
+| May a request from a pattern carry a direct command, and may a child act on its parent's? | A part of a request is one where the person the run is for gave exactly this text by a press (LABEL-129, RUN-15), which [specs#169](https://github.com/commonfabric/specs/pull/169) asks. Otherwise a person's command comes in through the process that starts the harness (AGENT-50, RUN-26). A child acts under its parent turn's evidence within what its profile grants (AGENT-55). | AH-CFC-12 calls delegation a policy transition. What the transition grants is CFC's. |
 
 See the [conformance statement](conformance-statement.md) for implementation
 coverage and the [correspondence procedure](../../development/cfc-spec-correspondence.md)

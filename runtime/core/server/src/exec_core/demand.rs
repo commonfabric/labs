@@ -152,17 +152,30 @@ fn member_places(plan: &ExecutablePlan) -> impl Iterator<Item = bool> {
     })
 }
 
-/// The server composes a part that receives a collection or a writable
-/// stored field. A projected value alone cannot supply the row that the
-/// handler writes. A session field stays in the browser.
-///
-/// A projection has no values for the fields that a child keeps for itself, so
-/// a page with such a child stays with the browser.
+/// A row can select a declaration from the page, including one bound
+/// in a handler. A site that only creates instances supplies no part.
+fn choices<'a>(
+    plan: &'a ExecutablePlan,
+    made: &'a BTreeSet<SubPlanUseId>,
+) -> impl Iterator<Item = PlanHash> + 'a {
+    plan.sub_plans
+        .iter()
+        .filter_map(|(id, sub)| match sub.target {
+            SubPlanTarget::Plan { hash } if !made.contains(id) => Some(hash),
+            _ => None,
+        })
+}
+
+/// The server composes parts that receive a collection, a writable stored
+/// field or their own state. A projected value alone cannot supply the row
+/// that the handler writes.
 pub(crate) fn passes_storage<'a>(
     assets: &PlanAssets,
     plans: impl IntoIterator<Item = &'a ExecutablePlan>,
 ) -> bool {
     let mut passes = false;
+    let mut local = false;
+    let mut chosen = false;
     for plan in plans {
         for template in plan.templates.values() {
             for node in client::projected::sites(&template.root) {
@@ -200,16 +213,30 @@ pub(crate) fn passes_storage<'a>(
                     });
                 if let SubPlanTarget::Plan { hash } = site.target
                     && let Some(child) = assets.entries.get(&hash)
-                    && lookups::keeps_field(&child.installed.verified(), |id| {
-                        site.bindings.contains_key(id) || bindings.contains_key(id)
-                    })
                 {
-                    return false;
+                    let bound =
+                        |id: &InputId| site.bindings.contains_key(id) || bindings.contains_key(id);
+                    let child = child.installed.verified();
+                    for scope in lookups::kept_fields(&child, bound) {
+                        if scope == Scope::PerUser {
+                            return false;
+                        }
+                        local = true;
+                    }
+                    passes |= part_state::keeps(assets, &child, false, bound);
+                } else if !chosen && plan.interface.ref_sites.contains_key(sub_plan) {
+                    chosen = choices(plan, &lookups::made(plan)).any(|hash| {
+                        assets.entries.get(&hash).is_some_and(|child| {
+                            part_state::keeps(assets, &child.installed.verified(), true, |_| false)
+                        })
+                    });
                 }
             }
         }
     }
-    passes
+    // The server resolves a choice and its state together. In that case
+    // the same walk has to bind the session fields of the other parts too.
+    chosen || (passes && !local)
 }
 
 /// Why the server computes every view of a page, so that the browser gets
@@ -380,7 +407,7 @@ impl Demand {
     pub fn include_responses(&self, plan: &ExecutablePlan, relations: &mut BTreeSet<RelationId>) {
         if self.join_responses {
             for (&id, rule) in &plan.rules {
-                if plan.reply(id).is_some() {
+                if plan.response_field(id).is_some() {
                     relations.insert(RelationId(id.0));
                     relations.extend(collections(
                         plan,
@@ -649,14 +676,7 @@ impl Demand {
                         let sub = &plan.sub_plans[sub_plan];
                         places.insert(*sub_plan);
                         if plan.interface.ref_sites.contains_key(sub_plan) {
-                            children_plans.extend(plan.sub_plans.iter().filter_map(|(id, sub)| {
-                                match sub.target {
-                                    SubPlanTarget::Plan { hash } if !made.contains(id) => {
-                                        Some(hash)
-                                    }
-                                    _ => None,
-                                }
-                            }));
+                            children_plans.extend(choices(plan, &made));
                         } else {
                             children_plans.insert(match sub.target {
                                 SubPlanTarget::Plan { hash } => hash,
@@ -796,7 +816,6 @@ impl Demand {
         };
         // Only the server has the values and the plans of the instances that
         // references name, and can resolve a wish that the page leaves to a part.
-        // Only the browser has the fields that a part keeps.
         let parts = || drawn.iter().chain(&providers);
         let keeps_field = |hash: &PlanHash| {
             let asset = &assets.entries[hash];

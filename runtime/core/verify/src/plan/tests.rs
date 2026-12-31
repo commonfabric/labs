@@ -1787,6 +1787,99 @@ fn pure_functions_expose_transitive_reads_to_queries() {
     });
 }
 
+/// Only a verified executable supplies the call classifications. A stored
+/// predecessor supplies the schema even if its page cannot run.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn installing_a_stored_plan_checks_its_functions_before_reusing_calls() {
+    let mut plan = query_fixture();
+    let hash = executable_hash(&plan).unwrap();
+    let bytes = encode_executable(&plan).unwrap();
+    let stored = StoredPlan::read(&bytes, hash, &[]).unwrap();
+    let schema = stored.schema();
+    assert_eq!(schema.hash(), hash);
+    let installed = InstalledPlan::install(&bytes, schema.hash()).unwrap();
+    assert!(installed.verified().repeats(FunctionId(3)));
+
+    plan.templates.get_mut(&TEMPLATE).unwrap().root = TemplateNode::Hole { hole: HoleId(9) };
+    let bytes = encode_executable(&plan).unwrap();
+    let changed = executable_hash(&plan).unwrap();
+    assert!(StoredPlan::read(&bytes, hash, &[]).is_err());
+    let predecessor = StoredPlan::read(&bytes, changed, &[&stored]).unwrap();
+    assert_eq!(predecessor.schema().executable(), &plan);
+    let imports = [(hash, schema.executable().clone())];
+    let bundle = PlanSchema::stored_bundle(&plan, changed, &imports).unwrap();
+    assert_eq!(bundle.hash(), changed);
+    assert!(InstalledPlan::install(&bytes, changed).is_err());
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_call_repeats_only_if_all_that_it_reaches_follows_from_its_arguments() {
+    let mut plan = fixture();
+    add_read(&mut plan);
+    let field = FunctionId(3);
+    let compares = plan.functions[3].clone();
+    let mut add = |change: &dyn Fn(&mut Function)| {
+        let mut added = compares.clone();
+        change(&mut added);
+        plan.functions.push(added);
+        FunctionId(plan.functions.len() as u32 - 1)
+    };
+    let calls = |function| {
+        move |caller: &mut Function| {
+            caller.calls.insert(function);
+            caller.body.instructions = vec![instruction(
+                Some(BOOL),
+                Operation::Call {
+                    function,
+                    arguments: vec![ValueId(0)],
+                },
+            )];
+            caller.body.exit = Exit::Return {
+                value: Some(ValueId(1)),
+            };
+        }
+    };
+    let caller = add(&calls(field));
+    // These two come before the function that they reach.
+    let far = add(&calls(FunctionId(6)));
+    let near = add(&calls(FunctionId(7)));
+    let exists = add(&|function| {
+        function.body.instructions = vec![instruction(
+            Some(BOOL),
+            Operation::RowExists { row: ValueId(0) },
+        )];
+        function.body.exit = Exit::Return {
+            value: Some(ValueId(1)),
+        };
+    });
+    let twice = add(&|caller| {
+        calls(exists)(caller);
+        let again = caller.body.instructions[0].clone();
+        caller.body.instructions.push(again);
+    });
+    let labeled = add(&|function| {
+        function.effects = EffectSummary::default();
+        function.result_label = LabelExpr::Declared { policy: POLICY };
+        function.body.instructions[0].operation = Operation::Constant {
+            constant: ConstantId(0),
+        };
+    });
+    let of_labeled = add(&calls(labeled));
+
+    let verified = verify_plan(&plan).unwrap();
+    assert!(verified.static_result(labeled).is_some());
+    for function in [field, caller, labeled] {
+        assert!(verified.repeats(function), "{function:?}");
+    }
+    let handler = FunctionId(0);
+    let unknown = FunctionId(99);
+    for function in [far, near, exists, twice, of_labeled, handler, unknown] {
+        assert!(!verified.repeats(function), "{function:?}");
+    }
+}
+
 #[test]
 fn label_references_are_checked_and_classified_dynamic() {
     let mut plan = query_fixture();
@@ -7491,6 +7584,59 @@ fn reviewed_write_conditions_require_complete_mandatory_bindings() {
 }
 
 #[test]
+fn a_static_caveat_requires_a_canonical_kind_and_its_own_clause() {
+    let caveat = |kind: &str| PolicyAtom {
+        kind: atom_kind::CAVEAT,
+        parameters: vec![
+            AtomParameter::Text { value: kind.into() },
+            AtomParameter::Digest { bytes: [42; 32] },
+        ],
+        guards: Default::default(),
+        evidence: Default::default(),
+    };
+    let reader = |kind, name: &str| PolicyAtom {
+        kind,
+        parameters: vec![AtomParameter::Principal { value: name.into() }],
+        guards: Default::default(),
+        evidence: Default::default(),
+    };
+    let set = |p: &mut ExecutablePlan, clause: PolicyClause| {
+        let readers = PolicyClause {
+            alternatives: [
+                reader(atom_kind::DISPLAYABLE_TO_USER, "Ada"),
+                reader(atom_kind::SERVICE, "agent"),
+            ]
+            .into(),
+        };
+        p.policies.get_mut(&POLICY).unwrap().confidentiality.clauses = [clause, readers].into();
+    };
+    let mut plan = fixture();
+    let risk = caveat(commonfabric_core_kernel::PROMPT_RISK);
+    set(
+        &mut plan,
+        PolicyClause {
+            alternatives: [risk.clone()].into(),
+        },
+    );
+    mutation(&plan, InvalidPolicy, |p| {
+        set(
+            p,
+            PolicyClause {
+                alternatives: [caveat("prompt-injection-risk-unscreened")].into(),
+            },
+        )
+    });
+    mutation(&plan, InvalidPolicy, |p| {
+        set(
+            p,
+            PolicyClause {
+                alternatives: [risk, reader(atom_kind::USER, "Ada")].into(),
+            },
+        )
+    });
+}
+
+#[test]
 fn only_registered_reader_parameters_can_select_a_policy() {
     let reader = PolicyAtom {
         kind: atom_kind::USER,
@@ -8034,6 +8180,47 @@ fn t_client_26_a_plan_cannot_set_the_address_field_of_a_file_picker() {
     }
 }
 
+#[test]
+fn an_author_uses_a_different_hole_from_a_displayed_value() {
+    let hole = HoleId(0);
+    let component = |tag: &str, id| TemplateNode::Component {
+        component: tag.into(),
+        children: vec![],
+        events: PlanTable::new(),
+        properties: [(Text::from("value"), Attribute::Hole { hole: id })].into(),
+    };
+    let mut plan = plan_with_constants(&[], |_| component("cf-author", hole));
+    let slot = Hole {
+        field: FIELD,
+        ty: INT,
+        sink: SinkClass::ComponentProperty {
+            property: "value".into(),
+        },
+    };
+    let template = plan.templates.get_mut(&TEMPLATE).unwrap();
+    template.holes.insert(hole, slot.clone());
+    template.root = TemplateNode::Fragment {
+        children: vec![component("cf-author", hole), component("cf-input", hole)],
+    };
+    assert!(matches!(verify_plan(&plan), Err(InvalidTemplate)));
+    let template = plan.templates.get_mut(&TEMPLATE).unwrap();
+    let second = HoleId(1);
+    template.holes.insert(second, slot);
+    template.root = TemplateNode::Fragment {
+        children: vec![component("cf-author", hole), component("cf-input", second)],
+    };
+    verify_plan(&plan).unwrap().admit_new().unwrap();
+    let template = plan.templates.get_mut(&TEMPLATE).unwrap();
+    let TemplateNode::Fragment { children } = &mut template.root else {
+        unreachable!()
+    };
+    let TemplateNode::Component { properties, .. } = &mut children[0] else {
+        unreachable!()
+    };
+    properties.insert("author".into(), Attribute::Hole { hole: second });
+    assert!(matches!(verify_plan(&plan), Err(InvalidTemplate)));
+}
+
 /// A space verifies its stored plans whenever it opens, so a plan from an
 /// earlier compiler must verify even where a new one is refused.
 #[test]
@@ -8064,7 +8251,7 @@ fn a_stored_plan_verifies_with_attributes_that_a_new_plan_may_not_set() {
             &["value", "author", "avatar"][..],
             false,
         ),
-        ("cf-cfc-authorship", &["value", "author"][..], true),
+        ("cf-cfc-authorship", &["value", "author"][..], false),
     ] {
         let mut plan = plan_with_constants(&[], |_| TemplateNode::Component {
             component: tag.into(),

@@ -715,6 +715,9 @@ impl<'a> Checker<'a, '_> {
                 T::Blob if name == "type" => return Ok(T::String),
                 T::Blob if name == "size" => return Ok(T::Number),
                 T::Text if name=="version"=>return Ok(T::Number),
+                T::Builtin(owner) if owner == "space" => {
+                    return Ok(T::Method(obj.into(), name.into()));
+                }
                 T::Builtin(owner) if owner == "Temporal" => {
                     return Temporal::named(name)
                         .map(T::Constructor)
@@ -1673,7 +1676,10 @@ impl<'a> Checker<'a, '_> {
                 } else if op == "&&" && child && (b.placed_list() || b.nullable_view()) {
                     c.showable(&l.right, &b)?;
                     T::View
-                } else if op == "&&" && a.present().always_true() {
+                } else if op == "&&"
+                    && (a.present().always_true()
+                        || !child && a.shows_instance() && matches!(b.present(), T::Array(..)))
+                {
                     let mut parts = vec![b];
                     if let T::Optional(_) = a {
                         parts.push(T::Undefined)

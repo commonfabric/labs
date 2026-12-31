@@ -826,7 +826,7 @@ pub(crate) fn handler(
     seeks.retain(|(r, _)| {
         !mandatory.contains(r)
             && local_fields(plan, *r)
-            && plan.relations[r].scope == Scope::PerSpace
+            && matches!(plan.relations[r].scope, Scope::PerSpace | Scope::PerUser)
             && commonfabric_core_exec::eval::indexed::plain_columns(plan, &plan.relations[r])
     });
     for relation in sought.union(&used).copied() {
@@ -1017,13 +1017,22 @@ pub(crate) fn singleton_inputs(
     Some((input, writable))
 }
 
-pub(super) fn session_inputs(
+pub(crate) fn session_inputs(
     plan: &ExecutablePlan,
     lock: &PlanLock,
     inputs: &mut BTreeMap<InputId, FieldUse>,
 ) -> super::HostResult<()> {
+    part_inputs(plan, lock, inputs, true)
+}
+
+pub(super) fn part_inputs(
+    plan: &ExecutablePlan,
+    lock: &PlanLock,
+    inputs: &mut BTreeMap<InputId, FieldUse>,
+    session_only: bool,
+) -> super::HostResult<()> {
     for (root, number, relation, def) in singletons(plan, lock) {
-        if def.scope != Scope::PerSession {
+        if session_only && def.scope != Scope::PerSession {
             continue;
         }
         let fields = lock
@@ -1283,28 +1292,28 @@ impl Viewer<'_> {
         &self,
         snapshot: &Snapshot<'_>,
         key: RelationKey,
-        owner: &[u8; 32],
+        scope: commonfabric_core_store::binding::RowScope,
         def: &RelationDef,
     ) -> commonfabric_core_store::binding::Result<bool> {
         let reads = |id| def.fields.contains_key(&FieldId(id));
-        snapshot.projection_admitted(key, owner, reads, |id| self.admits_projection_class(id))
+        snapshot.projection_admitted(key, scope, reads, |id| self.admits_projection_class(id))
     }
 
     pub(crate) fn withheld_membership(
         &self,
         snapshot: &Snapshot<'_>,
         key: RelationKey,
-        owner: &[u8; 32],
+        scope: commonfabric_core_store::binding::RowScope,
         time: i64,
     ) -> commonfabric_core_store::binding::Result<Option<u32>> {
         use commonfabric_core_store::schema::Index;
         Ok(snapshot
-            .projection_classes(key, Index::Owner, time, owner)?
+            .projection_classes(key, Index::Owner, time, scope)?
             .into_iter()
             .find(|&class| !self.allows(class)))
     }
 
-    fn allows(&self, id: u32) -> bool {
+    pub(crate) fn allows(&self, id: u32) -> bool {
         let shape = resolved_class(self.store, id);
         portable_class(id, shape)
             && shape.is_some_and(|shape| {
@@ -1322,10 +1331,10 @@ pub(crate) fn window_rows(
     key: RelationKey,
     window: &SortedWindow,
     time: i64,
-    owner: &[u8; 32],
+    scope: commonfabric_core_store::binding::RowScope,
     prefix: &[Option<Value>],
 ) -> commonfabric_core_store::binding::Result<Option<Vec<Row>>> {
-    window.seek(snapshot, key, owner, time, prefix, |class| {
+    window.seek(snapshot, key, scope, time, prefix, |class| {
         viewer.allows(class)
     })
 }
@@ -1352,6 +1361,13 @@ impl SharedPage {
         report: &commonfabric_core_store::sequencer::BatchReport,
     ) {
         let Some(page) = slot else { return };
+        // A control refresh republishes the current head for one tab.
+        if report.changed.is_empty()
+            && page.generation == report.durable.generation
+            && page.batch == report.durable.batch
+        {
+            return;
+        }
         if page.generation != report.durable.generation
             || page.batch.checked_add(1) != Some(report.durable.batch)
             || report.changed.iter().any(|(key, _)| *key == page.key)
@@ -1657,9 +1673,19 @@ fn portable_class(id: u32, shape: Option<&FactoredLabel>) -> bool {
     shape.exchange_units().is_empty() && (id != 0 || label == Label::default())
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Turns the check on for the tests of this thread.
+    pub(crate) static CHECKS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 /// Whether `CF_CHECK_LOADS` asks each read to be computed a second time
 /// from every relation and compared.
 pub(crate) fn check_loads() -> bool {
+    #[cfg(test)]
+    if CHECKS.get() {
+        return true;
+    }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("CF_CHECK_LOADS").is_some())
 }

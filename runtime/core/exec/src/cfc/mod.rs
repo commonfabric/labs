@@ -42,13 +42,20 @@ impl Access {
                 None => own,
             }
         };
-        (resolve(&self.facts), resolve(&self.display))
+        // A projection checks both the session and its display. Both carry
+        // the label all the way to the receiving client.
+        (
+            resolve(&self.facts).for_labeled_delivery(),
+            resolve(&self.display).for_labeled_delivery(),
+        )
     }
 }
 
 use crate::runtime::{Run, RunFault};
 use commonfabric_core_ir::plan::{ContextValue, ParameterSource, Text};
-use commonfabric_core_kernel::{Clearance, KernelFault, LabelDictionary, Observed, TimedLabel};
+use commonfabric_core_kernel::{
+    Clearance, KernelFault, LabelDictionary, LedBy, Observed, TimedLabel,
+};
 
 use crate::{Datum, Refusal, RowKey, Value, World};
 
@@ -392,8 +399,9 @@ pub(crate) fn observe(
     if observation == &labels.public() {
         return Ok(value.clone());
     }
+    let by = labels.observed(observation).map_err(|_| Refusal::Refused)?;
     labels
-        .observe(value, observation)
+        .passed_on(&[value], LedBy::Data(&by))
         .map_err(|_| Refusal::Refused)
 }
 
@@ -407,7 +415,7 @@ pub(crate) fn declare(
         return Ok(value.clone());
     }
     labels
-        .declare(value, declared)
+        .passed_on(&[value], LedBy::Declared(declared))
         .map_err(|_| Refusal::Refused)
 }
 
@@ -607,6 +615,9 @@ pub fn lower_atom(atom: ir::PolicyAtom) -> Result<Option<Atom>, Refusal> {
     if !atom.guards.is_empty() || !atom.evidence.is_empty() {
         return Ok(None);
     }
+    if let Some((kind, source)) = atom.caveat() {
+        return Ok(Atom::caveat(kind, source));
+    }
     let atom = match (atom.kind, atom.parameters.as_slice()) {
         (
             kind @ (atom_kind::USER | atom_kind::SERVICE | atom_kind::DISPLAYABLE_TO_USER),
@@ -654,13 +665,9 @@ pub fn space_readers(
     policy: &ir::Confidentiality,
     principal: &str,
     space: [u8; 32],
+    roles: &ir::PlanTable<ir::InputId, Vec<String>>,
 ) -> Result<Vec<Vec<Atom>>, Refusal> {
-    readers(
-        policy,
-        principal,
-        &ir::PlanTable::new(),
-        Some((plan, space)),
-    )
+    readers(policy, principal, roles, Some((plan, space)))
 }
 
 fn readers(
@@ -748,6 +755,27 @@ pub(crate) fn check_roles(
         )?;
     }
     Ok(())
+}
+
+/// A page and a part use the same destination for a declared field. The
+/// caller supplies its resolved floor, including the existence of the owner.
+pub fn field_destination(
+    world: &World,
+    policies: &ir::RelationPolicies,
+    field: &ir::FieldDef,
+    declared: TimedLabel,
+) -> Result<crate::runtime::WritePolicy, Refusal> {
+    let ceiling = match field.write_ceiling.or(policies.write_ceiling) {
+        Some(id) => world.policies.get(&id).cloned().ok_or(Refusal::Refused)?,
+        None => declared,
+    };
+    let integrity = match field.ty.requires_integrity {
+        Some(id) => Some(world.integrity.get(&id).cloned().ok_or(Refusal::Refused)?),
+        None => field
+            .write_policy(policies)
+            .and_then(|id| world.integrity.get(&id).cloned()),
+    };
+    Ok(crate::runtime::WritePolicy { ceiling, integrity })
 }
 
 /// Resolves static declarations locally and dynamic declarations from the
@@ -857,19 +885,7 @@ pub fn resolve(
                     .field_labels
                     .insert((relation, field), declared.clone());
             }
-            let mut destination = write(definition.write_policy(p))?;
-            if definition.write_ceiling.is_none() && p.write_ceiling.is_none() {
-                destination.ceiling = declared;
-            }
-            if let Some(requirement) = definition.ty.requires_integrity {
-                destination.integrity = Some(
-                    world
-                        .integrity
-                        .get(&requirement)
-                        .ok_or(Refusal::Refused)?
-                        .clone(),
-                );
-            }
+            let destination = field_destination(world, p, definition, declared)?;
             world
                 .destinations
                 .insert(Destination::Field(relation, field), destination);
@@ -880,6 +896,9 @@ pub fn resolve(
     // The provider checks its own caller requirements on the labeled argument.
     for handler in plan.handlers.values() {
         for target in &handler.effects.sends {
+            if let ir::EventTarget::Space { .. } = target {
+                world.destinations.insert(Destination::Space, write(None)?);
+            }
             if let ir::EventTarget::Member { interface, verb } = *target {
                 world
                     .destinations

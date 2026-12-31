@@ -4,7 +4,10 @@
 
 #![forbid(unsafe_code)]
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, btree_map::Entry};
+use std::{
+    collections::{BTreeMap, BTreeSet, HashMap, btree_map::Entry},
+    sync::Arc,
+};
 
 use commonfabric_core_identity::MlDsa65Did;
 use commonfabric_core_ir::{
@@ -313,14 +316,30 @@ pub struct BranchView {
     pub recorded_effects_count: usize,
 }
 
+type PlanHistory = BTreeMap<LineageId, Vec<(u64, Option<Saved>)>>;
+type BindingHistory = BTreeMap<(Id, InputId), Vec<(u64, PrincipalId)>>;
+
+/// The plans that the lineages of a space have had.
+#[derive(Clone)]
+pub struct Code(pub(super) Arc<PlanHistory>);
+
+impl PartialEq for Code {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0) || self.0 == other.0
+    }
+}
+
+/// What the events of the space have installed and created. A copy for a read
+/// shares the maps that grow with the space. A change during the read copies the
+/// map that it touches once.
 #[derive(Default)]
 pub(super) struct Administration {
-    versions: BTreeMap<LineageId, Vec<(u64, Option<Saved>)>>,
+    pub(super) versions: Arc<PlanHistory>,
     receipts: HashMap<(PrincipalId, Hash), std::result::Result<Saved, SaveRefusal>>,
     creations: HashMap<(PrincipalId, Hash), (InstanceView, u64)>,
-    pub(super) instances: BTreeMap<Id, InstanceView>,
-    binders: BTreeMap<(Id, InputId), Vec<(u64, PrincipalId)>>,
-    removed: HashMap<Id, std::ops::Range<u64>>,
+    pub(super) instances: Arc<BTreeMap<Id, InstanceView>>,
+    binders: Arc<BindingHistory>,
+    removed: Arc<HashMap<Id, std::ops::Range<u64>>>,
     // The lineages whose plans no runtime update may loosen, by an owner's
     // statement. Removing an instance ends none, because anyone who made an
     // instance can remove it.
@@ -366,6 +385,23 @@ struct Pending {
 impl Administration {
     pub(super) fn removed_instance(&self, id: Id) -> bool {
         self.removed.contains_key(&id)
+    }
+
+    /// The state for a read. It lacks the receipts of saves and creations, which
+    /// only a repeated event looks up.
+    pub(super) fn reading_copy(&self) -> Self {
+        Self {
+            versions: self.versions.clone(),
+            receipts: Default::default(),
+            creations: Default::default(),
+            instances: self.instances.clone(),
+            binders: self.binders.clone(),
+            removed: self.removed.clone(),
+            never_relax: self.never_relax.clone(),
+            root_made: self.root_made,
+            root: self.root,
+            branches: self.branches.clone(),
+        }
     }
 
     // Once the first managed update replaces the configured head, neither
@@ -496,7 +532,7 @@ impl Administration {
                     revision,
                     position: p.batch,
                 };
-                self.versions
+                Arc::make_mut(&mut self.versions)
                     .entry(lineage)
                     .or_default()
                     .push((p.batch, Some(saved)));
@@ -520,7 +556,7 @@ impl Administration {
                 if is_root {
                     self.root = Some(instance_id);
                 }
-                self.instances.insert(
+                Arc::make_mut(&mut self.instances).insert(
                     instance_id,
                     InstanceView {
                         instance_id,
@@ -538,7 +574,7 @@ impl Administration {
                 }
             }
             Change::Bind(id, input) => {
-                self.binders
+                Arc::make_mut(&mut self.binders)
                     .entry((id, input))
                     .or_default()
                     .push((p.batch, actor));
@@ -546,17 +582,16 @@ impl Administration {
             Change::Remove(id) => {
                 // On reopen, removals replay before configured genesis instances
                 // are adopted. Those instances have no creation record.
-                let created = self
-                    .instances
+                let created = Arc::make_mut(&mut self.instances)
                     .remove(&id)
                     .map_or(0, |i| i.created_at_position);
-                self.removed.insert(id, created..p.batch);
+                Arc::make_mut(&mut self.removed).insert(id, created..p.batch);
                 // Branches based before removal still need the binding history.
             }
             Change::Forget(lineage) => {
                 self.receipts
                     .retain(|_, result| !matches!(result, Ok(saved) if saved.lineage==lineage));
-                self.versions
+                Arc::make_mut(&mut self.versions)
                     .entry(lineage)
                     .or_default()
                     .push((p.batch, None));
@@ -874,7 +909,7 @@ impl SpaceInstance {
             Ok((s.root_instance()?, s.has_root_event()?, instances))
         })?;
         if let Some(root) = root {
-            if let Some(existing) = self.admin.instances.get_mut(&root.id) {
+            if let Some(existing) = Arc::make_mut(&mut self.admin.instances).get_mut(&root.id) {
                 existing.is_root = true;
                 self.admin.root_made = true;
                 self.admin.root = Some(root.id);
@@ -1386,16 +1421,17 @@ impl SpaceInstance {
         Ok(self.admin.instances.values().copied().collect())
     }
 
+    /// Lists the retained batches. Reads only the header of each, not its
+    /// inputs or changes.
     pub fn history(&self, actor: PrincipalId) -> Result<Vec<HistoryView>> {
         self.owner(actor)?;
         Ok(self.store.read(|s| {
             let head = s.image_positions()?;
             (log::history_floor(s)?.max(1)..=head.batch)
                 .map(|position| {
-                    let record = log::read_batch(s, head.generation, position)?.ok_or(INVALID)?;
                     Ok(HistoryView {
                         position,
-                        time_ms: record.header.coarse_time_ms,
+                        time_ms: log::batch_time(s, position)?,
                     })
                 })
                 .collect()
@@ -2823,7 +2859,8 @@ impl SpaceInstance {
         })?;
         let accepted = matches!(outcome.disposition, Disposition::Committed { .. });
         if accepted {
-            self.admin.instances.get_mut(&id).unwrap().is_root = true;
+            let instances = Arc::make_mut(&mut self.admin.instances);
+            instances.get_mut(&id).unwrap().is_root = true;
             self.admin.root_made = true;
             self.admin.root = Some(id);
         }

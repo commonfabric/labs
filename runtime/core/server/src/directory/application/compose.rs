@@ -20,7 +20,7 @@ use crate::exec_core::{
 };
 #[cfg(test)]
 use commonfabric_core_kernel::Recipient;
-use commonfabric_core_kernel::{Label, ReadLimit};
+use commonfabric_core_kernel::{Label, LedBy, ReadLimit};
 use std::sync::Weak;
 
 type Space = [u8; 32];
@@ -219,12 +219,24 @@ impl Worker {
     /// Tells the operator, once, that an instance fails for those that refer to
     /// it. They show it as unavailable, which does not say why.
     fn unreadable(&self, id: Id, plan: PlanHash, reason: impl std::fmt::Display) {
+        let what = "The instances that refer to it cannot read it";
+        self.report_once(id, plan, what, reason);
+    }
+
+    /// Tells the operator what fails in an instance, once for as long as the
+    /// space is open.
+    pub(super) fn report_once(
+        &self,
+        id: Id,
+        plan: PlanHash,
+        what: &'static str,
+        reason: impl std::fmt::Display,
+    ) {
         // Nothing is wrong with an instance whose reader has left.
-        if !binding::is_unwanted() && self.unreadable.borrow_mut().insert((id, plan)) {
+        if !binding::is_unwanted() && self.unreadable.borrow_mut().insert((id, plan, what)) {
             let [id, plan] = [id.as_bytes(), &plan.0].map(|bytes| crate::auth::hex(bytes));
             let instance = format!("Instance {id} with plan {plan}");
-            let error = format!("The instances that refer to it cannot read it: {reason}");
-            crate::auth::log_error(&instance, error);
+            crate::auth::log_error(&instance, format!("{what}: {reason}"));
         }
     }
 }
@@ -256,7 +268,7 @@ impl ReadNotes {
     // Keep the first cut and retry through the edge the consumer watches.
     fn record_observation(
         &self,
-        directory: &Weak<crate::directory::Shared>,
+        directory: &super::Reach,
         provider: Space,
         observation: Observation,
     ) -> Option<()> {
@@ -356,12 +368,7 @@ impl ReadNotes {
 
     // A retry takes a local source at its latest cut. An image keeps its
     // cut until a newer one arrives, which also refreshes the view.
-    fn disagree(
-        &self,
-        directory: &Weak<crate::directory::Shared>,
-        provider: Space,
-        cuts: [&SourceCut; 2],
-    ) {
+    fn disagree(&self, directory: &super::Reach, provider: Space, cuts: [&SourceCut; 2]) {
         let mut remote = self.remote.borrow_mut();
         if remote.display
             && let Some(directory) = directory.upgrade()
@@ -378,7 +385,7 @@ impl ReadNotes {
     /// Records the image's own cut and every cut it was computed from.
     fn record_image(
         &self,
-        directory: &Weak<crate::directory::Shared>,
+        directory: &super::Reach,
         space: Space,
         image: &Arc<ExportImage>,
     ) -> Option<()> {
@@ -2546,7 +2553,9 @@ impl Execution<'_> {
         )?;
         let live = self.live?;
         live.attach_exports(peer, installed, written, &mut current, &trail.root, limit);
-        let composed = live.compose_handles(peer, installed, skip, &mut current, trail);
+        let composed = live
+            .compose_handles(peer, installed, skip, &mut current, trail)
+            .and_then(|()| live.compose_absent(installed, &mut current));
         if composed.is_none() {
             *labels = current.labels;
             self.notes.failed(current.dependencies);
@@ -2965,7 +2974,8 @@ pub(crate) fn passed_on(
     path: Label,
 ) -> Result<commonfabric_core_kernel::TimedLabel, commonfabric_core_kernel::KernelFault> {
     let path = labels.intern(path)?;
-    labels.observe(audience, &path)
+    let by = labels.observed(&path)?;
+    labels.passed_on(&[audience], LedBy::Data(&by))
 }
 
 pub(crate) fn unavailable_instance(
@@ -3191,8 +3201,11 @@ impl Live {
         &self,
         external: Option<commonfabric_core_store::instances::ExternalInstance>,
     ) -> UnavailableReason {
-        let (Some(target), Some(directory)) = (external, self.application.directory.upgrade())
-        else {
+        // An instance of this space needs nothing of the directory.
+        let Some(target) = external else {
+            return UnavailableReason::Refused;
+        };
+        let Some(directory) = self.application.directory.upgrade() else {
             return UnavailableReason::Refused;
         };
         let busy = self.notes.busy_sources.borrow();
@@ -3243,7 +3256,23 @@ impl Live {
             limit.as_ref(),
         );
         self.compose_handles(peer, installed, skip, &mut current, trail)?;
+        self.compose_absent(installed, &mut current)?;
         Some(current)
+    }
+
+    /// Supplies the lists that `current` reads from instances that are absent.
+    fn compose_absent(&self, installed: &InstancePlan, current: &mut Projection) -> Option<()> {
+        use crate::exec_core::composition::{absent_lists, lists_absent};
+        let plan = &installed.plan;
+        if !lists_absent(plan) {
+            return Some(());
+        }
+        let session = current.policy.session(&current.session, 0, &current.labels);
+        let (caller, _) = session.ok()?;
+        let (labels, world) = (&mut current.labels, &mut current.world);
+        let absent = absent_lists(plan, caller.clearance(), labels, world).ok()?;
+        current.home_inputs.extend(absent);
+        Some(())
     }
 
     /// Reads the values that `current` takes from the instances it refers to.
@@ -3770,7 +3799,8 @@ impl Live {
                             )? {
                                 value.occurrence = id;
                                 let label = &mut value.datum.label;
-                                *label = current.labels.observe(label, &audience)?;
+                                let by = current.labels.observed(&audience)?;
+                                *label = current.labels.passed_on(&[label], LedBy::Data(&by))?;
                                 exports.insert((id, interface, export), value);
                             }
                         }
@@ -3971,7 +4001,8 @@ impl Live {
                     }
                 };
                 let label = &mut value.datum.label;
-                *label = current.labels.observe(label, existence)?;
+                let by = current.labels.observed(existence)?;
+                *label = current.labels.passed_on(&[label], LedBy::Data(&by))?;
                 commonfabric_core_exec::eval::member::receive(
                     &mut host.world,
                     &host.session,
@@ -4024,12 +4055,21 @@ use commonfabric_core_store::{
 
 type PersonalColumn = (LineageId, SiteId, Id, Labeled);
 
+pub(super) struct PartText {
+    pub field: commonfabric_core_store::sequencer::text::Field,
+    pub plan: Arc<crate::plans::verified::PlanAsset>,
+    pub row: binding::Row,
+}
+
 #[derive(Default)]
 pub(super) struct Effects {
+    pub space_changes: Vec<(PlanHash, commonfabric_core_store::space::HandlerChange)>,
     /// Who signed for the person, if no session takes part in the commit.
     pub writer: Option<commonfabric_core_store::space::Provenance>,
-    /// Who created `child` for the person, if no session takes part.
+    /// Who created `children` for the person, if no session takes part.
     pub creator_delegate: Option<PrincipalId>,
+    /// The scan that continues an agent's chain when its answer commits.
+    pub agent_scan: Option<(u64, Vec<u8>)>,
     pub issue_result: Option<(
         Option<commonfabric_core_store::schema::Value>,
         commonfabric_core_kernel::FactoredLabel,
@@ -4037,19 +4077,26 @@ pub(super) struct Effects {
     pub issue_failure: Option<commonfabric_core_store::schema::outcome::ReasonClass>,
     pub external: BTreeMap<Id, commonfabric_core_store::instances::ExternalInstance>,
     pub basis: Vec<commonfabric_core_store::log::RemoteBasisEntry>,
-    pub membership: Vec<super::super::federation::Fence>,
     pub removed_owners: Vec<Id>,
     pub staged_labels: Vec<commonfabric_core_kernel::FactoredLabel>,
     pub session_columns: SessionColumns,
-    pub child: Option<Child>,
+    pub children: Vec<Child>,
+    /// Initial rows that a called verb replaced or removed in the same event.
+    pub changed_seeds: std::collections::BTreeSet<(RelationKey, [u8; 32])>,
+    /// A browser edit has one permanent target and one checked value class.
+    pub editor: Option<(Staged, commonfabric_core_store::sequencer::text::Field, u32)>,
     pub edits: Vec<commonfabric_core_exec::runtime::collaborative::durable::Write>,
+    pub part_text: Vec<PartText>,
     /// Full operation and value labels for the comparison of independent loads.
     pub edit_labels: Vec<commonfabric_core_kernel::FactoredLabel>,
     pub patterns: Vec<(LineageId, pattern::Configuration)>,
-    pub destination: Option<([u8; 32], InstancePlan)>,
+    /// The instances whose verbs this event calls, with their plans.
+    pub destinations: Vec<([u8; 32], InstancePlan)>,
     /// The other instances whose lists this event changes, with their plans.
     pub lenders: Vec<([u8; 32], InstancePlan)>,
-
+    /// The plans of the instances that own the lent lists which this event changes.
+    pub list_owners:
+        BTreeMap<LineageId, (std::sync::Arc<crate::plans::verified::PlanAsset>, PlanHash)>,
     /// How many requests the event makes for a person, by the limit that they
     /// count against.
     pub asked: BTreeMap<
@@ -4070,6 +4117,8 @@ pub(super) struct Effects {
     pub left: BTreeMap<RowKey, super::Place>,
     /// The instance that owns a list pays for its personal fields.
     flags: BTreeMap<[u8; 32], Vec<PersonalColumn>>,
+    pub shared_state: Vec<PersonalColumn>,
+    pub parts: Vec<(Id, SiteId, LineageId, [u8; 32], LineageId)>,
 }
 
 /// A checked creation staged for the parent invocation's transaction.
@@ -4078,12 +4127,14 @@ pub struct Child {
     label: u32,
     plan: ExecutablePlan,
     instance: Instance,
-    bindings: BTreeMap<InputId, Binding>,
+    pub(super) bindings: BTreeMap<InputId, Binding>,
     /// The first rows of the instance's own lists, by permanent column ID.
     /// Every value in them is public.
     rows: BTreeMap<RelationId, Vec<BTreeMap<u32, commonfabric_core_store::schema::Value>>>,
     /// The path of each relation in the source, for the log.
     paths: BTreeMap<RelationId, String>,
+    /// The place of each bound value that keeps readers (LABEL-130).
+    places: BTreeMap<InputId, FieldUse>,
 }
 
 #[test]
@@ -4126,39 +4177,63 @@ impl Effects {
     /// Append hints belong only to the selective loader. Every committed
     /// change, including edits outside the row overlay, must agree.
     pub(super) fn same_changes(&self, other: &Self) -> bool {
-        let destination = |effects: &Self| {
-            effects
-                .destination
-                .as_ref()
-                .map(|(id, plan)| (*id, plan.hash))
-        };
-        fn lenders(effects: &Effects) -> impl Iterator<Item = ([u8; 32], PlanHash)> {
-            effects.lenders.iter().map(|(id, plan)| (*id, plan.hash))
+        fn plans(
+            instances: &[([u8; 32], InstancePlan)],
+        ) -> impl Iterator<Item = ([u8; 32], PlanHash)> {
+            instances.iter().map(|(id, plan)| (*id, plan.hash))
         }
-        self.left == other.left
+        fn owners(effects: &Effects) -> impl Iterator<Item = (LineageId, PlanHash)> {
+            let owners = effects.list_owners.iter();
+            owners.map(|(&lineage, (_, hash))| (lineage, *hash))
+        }
+        // The two reads intern labels in separate dictionaries. Compare
+        // the edit and its permanent target here and the resolved labels
+        // in edit_labels, just as for edits made by a handler.
+        let editor = |effects: &Self| {
+            effects.editor.as_ref().map(|(entry, field, class)| {
+                let Change::Set(_, _, value) = &entry.change else {
+                    unreachable!("An editor sets one field")
+                };
+                (*field, *class, entry.text.clone(), value.value.clone())
+            })
+        };
+        self.space_changes == other.space_changes
+            && self.left == other.left
             && self.removed_owners == other.removed_owners
             && self.staged_labels == other.staged_labels
             && self.session_columns == other.session_columns
-            && self.child == other.child
+            && self.children == other.children
+            && self.changed_seeds == other.changed_seeds
+            && editor(self) == editor(other)
             && self.edits == other.edits
+            && self.part_text.len() == other.part_text.len()
+            && self.part_text.iter().zip(&other.part_text).all(|(a, b)| {
+                a.field == b.field
+                    && a.row == b.row
+                    && a.plan.verified().hash() == b.plan.verified().hash()
+            })
             && self.edit_labels == other.edit_labels
             && self.patterns == other.patterns
             && self.flags == other.flags
+            && self.parts == other.parts
+            && self.shared_state == other.shared_state
             && self.call == other.call
-            && destination(self) == destination(other)
-            && lenders(self).eq(lenders(other))
+            && plans(&self.destinations).eq(plans(&other.destinations))
+            && plans(&self.lenders).eq(plans(&other.lenders))
+            && owners(self).eq(owners(other))
     }
 
     /// The instances beside the event's own that it changes.
     pub(super) fn others(&self) -> impl Iterator<Item = &([u8; 32], InstancePlan)> {
-        self.destination.iter().chain(&self.lenders)
+        self.destinations.iter().chain(&self.lenders)
     }
 
-    /// The instance that this event creates, with its plan.
-    pub(super) fn created(&self) -> Option<([u8; 32], (&ExecutablePlan, PlanHash))> {
-        let child = self.child.as_ref()?;
-        let id = *child.instance.id.as_bytes();
-        Some((id, (&child.plan, child.instance.plan)))
+    /// The instances that this event creates, with their plans.
+    pub(super) fn created(&self) -> impl Iterator<Item = ([u8; 32], (&ExecutablePlan, PlanHash))> {
+        self.children.iter().map(|child| {
+            let id = *child.instance.id.as_bytes();
+            (id, (&child.plan, child.instance.plan))
+        })
     }
 
     /// The values that [`Self::commit`] stores outside the row overlay.
@@ -4166,7 +4241,7 @@ impl Effects {
         &self,
     ) -> impl Iterator<Item = &commonfabric_core_store::schema::Value> {
         let arguments = self
-            .child
+            .children
             .iter()
             .flat_map(|child| child.bindings.values())
             .filter_map(|binding| match &binding.source {
@@ -4176,6 +4251,7 @@ impl Effects {
         self.flags
             .values()
             .flatten()
+            .chain(&self.shared_state)
             .map(|(.., value)| &value.value)
             .chain(arguments)
     }
@@ -4187,17 +4263,26 @@ impl Effects {
         actor: PrincipalId,
         delegate: Option<PrincipalId>,
     ) -> binding::Result<()> {
-        if self.external.is_empty()
+        if self.space_changes.is_empty()
+            && self.external.is_empty()
             && self.flags.is_empty()
+            && self.shared_state.is_empty()
+            && self.part_text.is_empty()
+            && self.parts.is_empty()
             && self.removed_owners.is_empty()
-            && self.child.is_none()
+            && self.children.is_empty()
             && self.patterns.is_empty()
+            && self.agent_scan.is_none()
         {
             return Ok(());
         }
         let Some(batch) = writer.applied_batch(ingress, actor)? else {
             return Ok(());
         };
+        if let Some((ingress, scan)) = &self.agent_scan {
+            writer.keep_scan(*ingress, scan)?;
+        }
+        writer.apply_membership(actor, batch, &self.space_changes)?;
         for &target in self.external.values() {
             writer.bind_external_instance(target)?;
         }
@@ -4207,6 +4292,20 @@ impl Effects {
         for (lineage, pattern) in &self.patterns {
             pattern.save(writer, *lineage)?;
         }
+        for part in &self.part_text {
+            writer.own_text(Id::from_bytes(part.row.owner), part.field)?;
+        }
+        for &(owner, site, page, instance, child) in &self.parts {
+            writer.record_part(owner, site, page, instance, child)?;
+        }
+        for (lineage, site, owner, value) in &self.shared_state {
+            let key = StateKey {
+                lineage: *lineage,
+                site: *site,
+                partition: &[0],
+            };
+            writer.handle_state(key, *owner, value, |_, _| Ok(value.clone()))?;
+        }
         for (lineage, site, owner, value) in self.flags.values().flatten() {
             let key = StateKey {
                 lineage: *lineage,
@@ -4215,7 +4314,11 @@ impl Effects {
             };
             writer.handle_state(key, *owner, value, |_, _| Ok(value.clone()))?;
         }
-        if let Some(child) = &self.child {
+        let mut installed = std::collections::BTreeSet::new();
+        for child in &self.children {
+            if installed.insert(child.instance.plan) {
+                writer.install_child(&child.plan)?;
+            }
             child.install(writer, batch, actor, delegate)?;
         }
         Ok(())
@@ -4272,6 +4375,25 @@ fn paths(declaration: &Declaration) -> BTreeMap<RelationId, String> {
         .filter(|(id, _)| declaration.plan.relations.contains_key(id))
         .map(|(id, path)| (id, path.clone()))
         .collect()
+}
+
+/// The places of the bound values that belong to whoever stores them.
+fn places(
+    declaration: &Declaration,
+    bindings: &BTreeMap<InputId, Binding>,
+) -> HostResult<BTreeMap<InputId, FieldUse>> {
+    let plan = declaration.plan.executable();
+    let mut policies = plan.policies.values();
+    if !policies.any(|policy| policy.confidentiality.names_actor()) {
+        return Ok(BTreeMap::new());
+    }
+    let mut places =
+        super::input_columns(plan, declaration.lock, bindings).ok_or("Unknown child input")?;
+    places.retain(|input, place| {
+        let mut readers = plan.stored_readers(place.relation, Some(place.field));
+        bindings.contains_key(input) && readers.next().is_some()
+    });
+    Ok(places)
 }
 
 impl Child {
@@ -4393,6 +4515,7 @@ impl Child {
                     plan: hash,
                 },
                 plan: provider.plan.executable().clone(),
+                places: places(provider, &inputs)?,
                 bindings: inputs,
                 rows,
                 paths: paths(provider),
@@ -4409,11 +4532,13 @@ impl Child {
         actor: PrincipalId,
     ) -> binding::Result<()> {
         if let Some(batch) = writer.applied_batch(ingress, actor)? {
+            writer.install_child(&self.plan)?;
             self.install(writer, batch, actor, None)?;
         }
         Ok(())
     }
 
+    /// Records the instance. Its plan is installed already.
     fn install(
         &self,
         writer: &Writer<'_>,
@@ -4426,7 +4551,6 @@ impl Child {
                 "Starting rows require a top-level instance",
             ));
         }
-        writer.install_child(&self.plan)?;
         writer.create_linked(self.instance, &self.bindings)?;
         if self.label != 0 {
             writer.label_instance(self.instance.id, self.label)?;
@@ -4485,28 +4609,141 @@ impl Child {
     /// so that the event's limits, history and indexes cover them, or why the
     /// instance cannot have these inputs.
     pub fn prepare(
-        &self,
+        &mut self,
         store: &mut Store,
         actor: PrincipalId,
     ) -> binding::Result<Result<Vec<(RelationKey, binding::Row)>, crate::protocol::ReasonClass>>
     {
         let lineage = self.instance.lineage;
         let stored = store.read(|s| Ok(s.relations()))?;
-        if self
-            .rows
-            .keys()
-            .any(|&relation| !stored.contains(&RelationKey { lineage, relation }))
-        {
+        if self.plan.relations.iter().any(|(&relation, def)| {
+            def.scope != Scope::PerSession && !stored.contains(&RelationKey { lineage, relation })
+        }) {
             store.write(|writer| writer.install_child(&self.plan))?;
         }
         use commonfabric_core_exec::space_instance::AdminError;
-        let inputs = inputs::Inputs::owned(self.bindings.clone(), self.rows.clone());
-        match inputs.prepare(store, self.instance, &self.plan, actor) {
+        let prepared =
+            inputs::keep_readers(store, &self.plan, &self.places, &mut self.bindings, actor)
+                .and_then(|()| {
+                    let inputs = inputs::Inputs::owned(self.bindings.clone(), self.rows.clone());
+                    inputs.prepare(store, self.instance, &self.plan, actor)
+                });
+        match prepared {
             Ok(state) => Ok(Ok(state.rows)),
             Err(AdminError::Refused(class)) => Ok(Err(class)),
             Err(AdminError::Store(error)) => Err(error),
             Err(_) => Err(binding::Error::Format("Child labels")),
         }
+    }
+
+    /// Gives `state`, the new instance, the labels that `prepare` stored with
+    /// its bound values.
+    pub fn labeled(
+        &self,
+        state: crate::exec_core::composition::State,
+        classes: &commonfabric_core_store::labels::LabelStore,
+        labels: &mut LabelDictionary,
+    ) -> HostResult<crate::exec_core::composition::State> {
+        let mut stored = BTreeMap::new();
+        for &input in self.places.keys() {
+            if let Source::Value(value) = &self.bindings[&input].source {
+                let shape = classes.class_shape(value.label);
+                let label = labels.intern(shape.ok_or("Unknown child label")?.clone())?;
+                stored.insert(input, label);
+            }
+        }
+        Ok(state.with_stored_labels(stored))
+    }
+
+    pub(super) fn id(&self) -> Id {
+        self.instance.id
+    }
+
+    /// Resolves the verified executable and the existence label of a staged instance.
+    pub(super) fn installed(
+        &self,
+        live: &Live,
+        peer: &Peer,
+        classes: &LabelStore,
+        staged: &[commonfabric_core_kernel::FactoredLabel],
+    ) -> Option<InstancePlan> {
+        let hash = self.instance.plan;
+        let assets = live.application.assets(live.core.store(), hash).ok()?;
+        let plan = assets.entries.get(&hash)?.clone();
+        let shape = classes.class_shape(self.label).or_else(|| {
+            let first = classes.next_class(0).ok()?;
+            staged.get(self.label.checked_sub(first)? as usize)
+        })?;
+        if !live.admits(
+            peer,
+            peer.access(live).is_some(),
+            shape,
+            classes,
+            peer.reader(live),
+        ) {
+            return None;
+        }
+        Some(InstancePlan {
+            existence: bindings::portable(shape)?,
+            ui: None,
+            hash,
+            plan,
+            lock: live.core.instance_lock(self.instance.lineage, hash).ok()?,
+            branch: None,
+        })
+    }
+
+    /// Supplies the projection with the values of the creation. Class numbers
+    /// allocated on this snapshot belong only to the read. The event numbers
+    /// each label it writes in its own dictionary.
+    pub(super) fn initial(
+        &self,
+        live: &Live,
+        actor: PrincipalId,
+        classes: &mut LabelStore,
+        staged: &[commonfabric_core_kernel::FactoredLabel],
+        rows: &mut Vec<client::ConfirmedRow>,
+    ) -> Option<BTreeMap<InputId, Binding>> {
+        for label in staged {
+            classes.stage_class(label).ok()?;
+        }
+        let mut bindings = self.bindings.clone();
+        inputs::bind_readers(
+            &self.plan,
+            &self.places,
+            &mut bindings,
+            actor,
+            classes,
+            |classes, label| {
+                classes
+                    .stage_class(label)
+                    .map_err(|_| crate::protocol::ReasonClass::Policy.into())
+            },
+        )
+        .ok()?;
+        // DATA-32 admits first rows only in public lists with public fields.
+        for (&relation, seeds) in &self.rows {
+            if seeds.is_empty() {
+                continue;
+            }
+            let indexes = binding::Snapshot::creation_indexes(&self.plan, relation).ok()?;
+            for (index, values) in seeds.iter().enumerate() {
+                let row = commonfabric_core_exec::space_instance::initial_occurrence(
+                    &live.application.identity,
+                    self.instance,
+                    relation,
+                    index as u64,
+                    values.clone(),
+                    &indexes,
+                    0,
+                );
+                rows.push(client::ConfirmedRow {
+                    relation,
+                    row: row.into(),
+                });
+            }
+        }
+        Some(bindings)
     }
 
     /// Whether the creation writes rows that the whole space can read.
@@ -4522,6 +4759,10 @@ impl Effects {
     /// Writes that spend the person's allowance in this instance.
     pub(super) fn personal_columns(&self, instance: [u8; 32]) -> &[PersonalColumn] {
         self.flags.get(&instance).map_or(&[], Vec::as_slice)
+    }
+
+    pub(super) fn personal_state(&mut self, instance: [u8; 32], value: PersonalColumn) {
+        self.flags.entry(instance).or_default().push(value);
     }
 
     pub(super) fn flag(
@@ -4620,6 +4861,7 @@ pub(super) fn capture(
         )?,
         plan: child.plan.executable().clone(),
         instance: captured.instance,
+        places: places(&child, &captured.inputs)?,
         bindings: captured.inputs,
         rows: Default::default(),
         paths: paths(&child),
@@ -4698,6 +4940,7 @@ export const Note = pattern((s: PatternState<State>) => ({{
             plan,
             bindings: Default::default(),
             rows: Default::default(),
+            places: Default::default(),
         };
         let mut reported = Default::default();
         crate::auth::LOGGED.with_borrow_mut(Vec::clear);

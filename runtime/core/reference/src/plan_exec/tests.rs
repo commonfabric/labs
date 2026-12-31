@@ -503,6 +503,7 @@ impl SnapshotReader for TestReader {
                     components: vec![Component::new(1.0).unwrap(); 2],
                 }
             }
+            Read::Embedding { sink, .. } if sink == "failed" => Value::Text(text("unavailable")),
             Read::Embedding { .. }
             | Read::QueryRef(_, _, Cardinality::OptionalRow)
             | Read::Output(_, Cardinality::OptionalRow)
@@ -1134,6 +1135,61 @@ fn a_pattern_reference_keeps_each_argument_with_its_label() {
     assert_eq!(bound.label, fixture.secret);
     assert_eq!(twice.fault, RunFault::InvalidValue);
     assert_eq!(twice.label, fixture.secret);
+}
+
+#[test]
+fn a_caveat_survives_a_row_read_for_a_labeled_display() {
+    let mut fixture = Fixture::new();
+    let mut plan = plan();
+    let mut body = Body::new(&[OTHER]);
+    let read = body.add(
+        Operation::RowGet {
+            row: v(0),
+            field: FIELD,
+        },
+        Some(INT),
+    );
+    let main = handler(&mut plan, body.finish(ret(read.0)), &[]);
+    let risk = Atom::caveat(commonfabric_core_kernel::PROMPT_RISK, [42; 32]).unwrap();
+    let stored = fixture
+        .labels
+        .intern(Label {
+            confidentiality: vec![vec![risk]],
+            ..Label::default()
+        })
+        .unwrap();
+    fixture
+        .world
+        .rows
+        .get_mut(&fixture.row)
+        .unwrap()
+        .fields
+        .get_mut(&FIELD)
+        .unwrap()
+        .label = stored.clone();
+    fixture.reader = fixture.reader.for_labeled_delivery();
+    let mut run = fixture.run(&plan, main, vec![fixture.link()], 128);
+    assert_eq!(run.result.as_ref().unwrap().label, stored);
+    assert_eq!(fixture.view(&run).outcome, Visible::Refused);
+    // A public map can show its keys while each value keeps its source.
+    let field = run.result.unwrap();
+    let public = fixture.public.clone();
+    let entry = |value| {
+        Datum::new(
+            Value::Map(vec![(Datum::new(Value::Int(1), public.clone()), value)]),
+            public.clone(),
+        )
+    };
+    run.result = Ok(entry(field));
+    let strict = fixture.view(&run).outcome;
+    run.result = Ok(entry(Datum::new(Value::Int(17), stored)));
+    assert_eq!(fixture.view(&run).outcome, strict);
+    fixture.viewer = fixture.viewer.for_labeled_delivery();
+    assert_ne!(fixture.view(&run).outcome, strict);
+    assert!(matches!(
+        fixture.view(&run).outcome,
+        Visible::Readable(Ok(_))
+    ));
 }
 
 #[test]
@@ -1786,7 +1842,7 @@ fn secret_collection_admission_labels_success_refusal_and_the_whole_batch() {
 }
 
 #[test]
-fn uncertified_batch_admission_preserves_a_certified_field_for_later_reads() {
+fn a_refused_batch_keeps_a_certified_field_for_later_reads() {
     let mut fixture = Fixture::new();
     let mut plan = plan();
     let (certified, floor) = policy_certificate(&mut fixture, "field");
@@ -1874,26 +1930,26 @@ fn uncertified_batch_admission_preserves_a_certified_field_for_later_reads() {
     assert!(control.result.is_ok());
     assert_eq!(control.changes.len(), 2);
 
-    let mut views = Vec::new();
-    for id in [accepted, refused] {
-        let run = fixture.run(&plan, batch, inputs(id, &fixture.public), 128);
-        assert!(matches!(
-            run.result.as_ref().unwrap_err().fault,
-            RunFault::WriteRefused(_)
-        ));
-        assert!(run.changes.is_empty());
-        let mut snapshot = fixture.world.clone();
-        run.apply_rows(&mut snapshot);
-        let writer = std::mem::replace(&mut fixture.reader, floor.clone());
-        let later = fixture.run_in(&plan, read, vec![link.clone()], 96, &snapshot, false);
-        fixture.reader = writer;
-        assert_eq!(
-            later.result,
-            Ok(Datum::new(Value::Int(9), certified.clone()))
-        );
-        views.push(fixture.view(&later));
-    }
-    assert_eq!(views[0], views[1]);
+    // The field declares no requirement, so it takes a value without evidence.
+    let accepted = fixture.run(&plan, batch, inputs(accepted, &fixture.public), 128);
+    assert!(accepted.result.is_ok());
+    assert_eq!(accepted.changes.len(), 2);
+
+    let run = fixture.run(&plan, batch, inputs(refused, &fixture.public), 128);
+    assert!(matches!(
+        run.result.as_ref().unwrap_err().fault,
+        RunFault::WriteRefused(_)
+    ));
+    assert!(run.changes.is_empty());
+    let mut snapshot = fixture.world.clone();
+    run.apply_rows(&mut snapshot);
+    let writer = std::mem::replace(&mut fixture.reader, floor.clone());
+    let later = fixture.run_in(&plan, read, vec![link.clone()], 96, &snapshot, false);
+    fixture.reader = writer;
+    assert_eq!(
+        later.result,
+        Ok(Datum::new(Value::Int(9), certified.clone()))
+    );
 }
 
 #[test]
@@ -1990,16 +2046,14 @@ fn certified_overwrite_accepts_restricted_admission_that_fits_the_ceiling() {
         },
     );
 
-    let run = overwrite_field(&mut fixture, Datum::new(Value::Int(17), certified));
+    let replacement = Datum::new(Value::Int(17), restricted.clone());
+    let run = overwrite_field(&mut fixture, replacement.clone());
     assert!(run.result.is_ok(), "{:?}", run.result);
     assert_eq!(run.changes.len(), 1);
-    assert_eq!(run.changes[0].label, fixture.secret);
+    assert_eq!(run.changes[0].label, restricted);
     let mut snapshot = fixture.world.clone();
     run.apply_rows(&mut snapshot);
-    assert_eq!(
-        snapshot.rows[&fixture.row].fields[&FIELD],
-        Datum::new(Value::Int(17), restricted)
-    );
+    assert_eq!(snapshot.rows[&fixture.row].fields[&FIELD], replacement);
 }
 
 /// Checks admission and the stored label for a certified replacement.
@@ -2049,7 +2103,7 @@ fn overwrite_field(fixture: &mut Fixture, replacement: Datum) -> Run {
 }
 
 #[test]
-fn a_hidden_previous_field_witness_cannot_reveal_write_admission() {
+fn the_label_of_a_replaced_value_does_not_decide_a_write() {
     let mut fixture = Fixture::new();
     fixture.reader = fixture.viewer.clone();
     fixture
@@ -2087,7 +2141,7 @@ fn a_hidden_previous_field_witness_cannot_reveal_write_admission() {
     let inputs = vec![fixture.link(), fixture.public(Value::Int(17))];
 
     let mut views = Vec::new();
-    for (previous, admitted) in [(fixture.secret.clone(), true), (certified, false)] {
+    for previous in [fixture.secret.clone(), certified] {
         let mut world = fixture.world.clone();
         world
             .rows
@@ -2098,20 +2152,72 @@ fn a_hidden_previous_field_witness_cannot_reveal_write_admission() {
             .unwrap()
             .label = previous;
         let run = fixture.run_in(&plan, write, inputs.clone(), 128, &world, false);
-        if admitted {
-            assert_eq!(*run.result.as_ref().unwrap().value, Value::Int(17));
-            assert_eq!(run.changes.len(), 1);
-        } else {
-            let fault = run.result.as_ref().unwrap_err();
-            assert!(matches!(fault.fault, RunFault::WriteRefused(_)));
-            assert!(run.changes.is_empty());
-        }
+        assert_eq!(*run.result.as_ref().unwrap().value, Value::Int(17));
+        assert_eq!(run.changes.len(), 1);
         views.push(fixture.view(&run));
     }
     assert_eq!(views[0], views[1]);
-    assert_eq!(views[0].outcome, Visible::Refused);
-    assert!(views[0].changes.is_empty());
-    assert_eq!(views[0].fuel, Visible::Refused);
+    assert_ne!(views[0].outcome, Visible::Refused);
+}
+
+#[test]
+fn only_the_collaborative_text_edit_observes_the_previous_string() {
+    let mut fixture = Fixture::new();
+    fixture.reader = fixture.viewer.clone();
+    fixture
+        .world
+        .field_labels
+        .insert((RELATION, FIELD), fixture.secret.clone());
+    fixture
+        .world
+        .destinations
+        .get_mut(&Destination::Field(RELATION, FIELD))
+        .unwrap()
+        .ceiling = fixture.secret.clone();
+    let old = fixture.hidden(Value::Text(text("previous")));
+    fixture
+        .world
+        .rows
+        .get_mut(&fixture.row)
+        .unwrap()
+        .fields
+        .insert(FIELD, old);
+
+    for (storage, refused) in [
+        (StorageClass::Packed, false),
+        (StorageClass::CollaborativeText, true),
+    ] {
+        let mut plan = plan();
+        let field = FieldType {
+            ty: TEXT,
+            optional: false,
+            requires_integrity: None,
+        };
+        let TypeDef::Row { fields } = &mut plan.types[ROW.0 as usize] else {
+            panic!()
+        };
+        fields.insert(FIELD, field.clone());
+        let relation = plan.relations.get_mut(&RELATION).unwrap();
+        let column = relation.fields.get_mut(&FIELD).unwrap();
+        column.ty = field;
+        column.storage = storage;
+
+        let mut body = Body::new(&[OTHER, TEXT]);
+        body.add(
+            Operation::RowSet {
+                row: v(0),
+                field: FIELD,
+                value: v(1),
+            },
+            None,
+        );
+        let edit = handler(&mut plan, body.finish(Exit::Return { value: None }), &[]);
+        let next = fixture.public(Value::Text(text("replacement")));
+        let run = fixture.run(&plan, edit, vec![fixture.link(), next], 256);
+        assert!(run.result.is_ok(), "{:?}", run.result);
+        assert_eq!(run.changes.len(), 1);
+        assert_eq!(fixture.view(&run).outcome == Visible::Refused, refused);
+    }
 }
 
 /// Creates a witness and the clearance that requires it.
@@ -2880,6 +2986,132 @@ fn embeddings_check_the_bound_model_dimension_and_request_label() {
     );
     assert_eq!(*fields[&1].value, Value::Bool(false));
     assert!(!fields.contains_key(&2));
+}
+
+/// A declaration of readers that names the acting person is stored with the
+/// value. It limits neither the other writes of the event nor a later writer.
+#[test]
+fn a_value_keeps_the_acting_person_as_the_reader_of_its_place() {
+    const OWN: PolicyId = PolicyId(0);
+    const OPEN: FieldId = FieldId(1);
+    let mut fixture = Fixture::new();
+    let public = fixture.public.clone();
+    let other = Label {
+        confidentiality: vec![vec![Atom::User("other".into())]],
+        ..Label::default()
+    };
+    let other = fixture.labels.intern(other).unwrap();
+    let mut plan = plan();
+    let person = PolicyAtom {
+        kind: atom_kind::USER,
+        parameters: vec![AtomParameter::Context {
+            value: ContextValue::Principal,
+        }],
+        guards: BTreeMap::new(),
+        evidence: BTreeMap::new(),
+    };
+    plan.policies.insert(
+        OWN,
+        PolicyDef {
+            integrity: IntegrityExpr::None,
+            confidentiality: Confidentiality {
+                clauses: BTreeSet::from([PolicyClause {
+                    alternatives: BTreeSet::from([person]),
+                }]),
+            },
+            authorship: None,
+            represented_principal: None,
+            authorized_writers: None,
+        },
+    );
+    let TypeDef::Row { fields } = &mut plan.types[ROW.0 as usize] else {
+        panic!()
+    };
+    fields.insert(OPEN, fields[&FIELD].clone());
+    let relation = plan.relations.get_mut(&RELATION).unwrap();
+    let open = relation.fields[&FIELD].clone();
+    relation.fields.insert(OPEN, open);
+    let ceiling = |label: &TimedLabel| WritePolicy {
+        ceiling: label.clone(),
+        integrity: None,
+    };
+    let world = &mut fixture.world;
+    let place = |field| Destination::Field(RELATION, field);
+    world.destinations.insert(place(OPEN), ceiling(&public));
+
+    // The collection declares the readers.
+    let mut private = plan.clone();
+    let policies = &mut private.relations.get_mut(&RELATION).unwrap().policies;
+    policies.existence = Some(OWN);
+    policies.declared_floor = Some(OWN);
+    let mut body = Body::new(&[ROW]);
+    let row = body.add(
+        Operation::RowCreate {
+            relation: RELATION,
+            site: SiteId([2; 32]),
+            record: v(0),
+        },
+        Some(OTHER),
+    );
+    let create = handler(&mut private, body.finish(ret(row.0)), &[]);
+    let record = fixture.public(Value::Int(4));
+    let record = fixture.public(Value::Record(BTreeMap::from([(FIELD.0, record)])));
+    let owner = fixture.secret.clone();
+    for (name, readers) in [("other", &other), ("owner", &owner)] {
+        let principal = fixture.public(Value::Principal(text(name)));
+        fixture
+            .world
+            .context
+            .insert(ContextValue::Principal, principal);
+        fixture.world.policies.insert(OWN, readers.clone());
+        fixture.reader = Clearance::new(
+            &make_principal(0, &[Atom::User(name.into())]),
+            &[],
+            MemoPosition::default(),
+            None,
+        );
+        let run = fixture.run(&private, create, vec![record.clone()], 256);
+        let Change::Create(_, row) = &run.changes[0].change else {
+            panic!("{run:?}")
+        };
+        assert_eq!(&row.existence, readers);
+        assert_eq!(&row.fields[&FIELD].label, readers);
+        // The change itself was decided by public values.
+        assert_eq!(run.changes[0].label, public);
+    }
+
+    // One field declares them, and another person wrote its present value.
+    let relation = plan.relations.get_mut(&RELATION).unwrap();
+    relation.fields.get_mut(&FIELD).unwrap().floor = Some(OWN);
+    let world = &mut fixture.world;
+    world.destinations.insert(place(FIELD), ceiling(&owner));
+    for (field, declared, stored) in [(FIELD, &owner, other), (OPEN, &public, public.clone())] {
+        world
+            .field_labels
+            .insert((RELATION, field), declared.clone());
+        let row = world.rows.get_mut(&fixture.row).unwrap();
+        row.fields.insert(field, Datum::new(Value::Int(9), stored));
+    }
+    let mut body = Body::new(&[OTHER, INT]);
+    for field in [FIELD, OPEN] {
+        body.add(
+            Operation::RowSet {
+                row: v(0),
+                field,
+                value: v(1),
+            },
+            None,
+        );
+    }
+    let write = handler(&mut plan, body.finish(ret(1)), &[]);
+    let args = vec![fixture.link(), fixture.public(Value::Int(4))];
+    let run = fixture.run(&plan, write, args, 256);
+    assert!(run.result.is_ok(), "{:?}", run.result);
+    let labels = run.changes.iter().map(|entry| match &entry.change {
+        Change::Set(_, _, value) => value.label.clone(),
+        change => panic!("{change:?}"),
+    });
+    assert_eq!(labels.collect::<Vec<_>>(), [owner, public]);
 }
 
 #[test]

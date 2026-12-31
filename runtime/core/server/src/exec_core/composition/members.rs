@@ -4,8 +4,9 @@ use super::*;
 use crate::{directory::application::passed_on, exec_core::diagnostics};
 use commonfabric_core_exec::availability::Reason;
 use commonfabric_core_exec::eval::member::{self, FailedRead, Member, Rows};
-use commonfabric_core_exec::runtime::{ListingOmission, Staged, WithheldSource};
-use commonfabric_core_kernel::{Label, TimedLabel};
+use commonfabric_core_exec::eval::with_presence;
+use commonfabric_core_exec::runtime::{ArraySource, ListingOmission, Staged, WithheldSource};
+use commonfabric_core_kernel::{Clearance, Label, LedBy, TimedLabel};
 use commonfabric_core_verify::{MemberResult, StoredRow, Translation};
 
 /// Translating an export and projecting the rows it names share this allowance.
@@ -277,78 +278,217 @@ impl Declaration<'_> {
         labels: &mut LabelDictionary,
         world: &mut World,
     ) -> HostResult<BTreeMap<InputId, Datum>> {
-        let mut arguments = BTreeMap::new();
-        let mut missing = BTreeMap::new();
-        let mut withheld = BTreeMap::new();
+        let mut members = Vec::new();
         for (&export, required) in &self.plan.interface.requires[&interface].outputs {
             let name = String::from_utf16(&required.name.current.to_utf16())?;
-            let Some(&argument) = self
+            let argument = self
                 .lock
                 .exports
                 .active
-                .get(&format!("member:{}.{}.{}", self.name, input, name))
-            else {
-                continue;
-            };
-            let input = InputId(argument);
-            world.member_arrays.remove(&input);
-            if let Some(source) = world.withheld.source(&(id, interface, Some(export))) {
-                missing.insert(input, None);
-                world.withheld.input(input, source);
-                withheld.insert(input, source);
-                continue;
-            }
-            let mut value = projected_member(world, id, interface, export);
-            if let Some(value) = &mut value {
-                value.label = labels.observe(&value.label, mark)?;
-            }
-            // A list that failed is the source of its rows too, so that a view
-            // of them fails for the same reason.
-            if self.plan.array_type(required).is_some()
-                && value.as_ref().is_some_and(|value| {
-                    !matches!(*value.value, Value::Reason(reason) if reason != UnavailableReason::Error)
-                })
-            {
-                world.member_arrays.insert(
-                    input,
-                    commonfabric_core_exec::runtime::ArraySource::Member(
-                        id,
-                        interface,
-                        export,
-                        mark.clone(),
-                    ),
-                );
-            }
-            match value {
-                Some(value) if !matches!(*value.value, Value::Reason(_)) => {
-                    arguments.insert(input, value);
-                }
-                reason => {
-                    missing.insert(input, reason);
-                }
-            }
+                .get(&format!("member:{}.{}.{}", self.name, input, name));
+            members.extend(argument.map(|&input| (InputId(input), export)));
         }
-        for (&q, query) in &self.plan.queries {
-            for param in &query.parameters {
-                if let ParameterSource::Input { input } = param.source {
-                    let key = (q, param.id);
-                    match (arguments.get(&input), missing.get(&input)) {
-                        (Some(value), _) | (None, Some(Some(value))) => {
-                            world.query_parameters.insert(key, value.clone());
-                        }
-                        (None, Some(None)) => {
-                            world.query_parameters.remove(&key);
-                            if let Some(&source) = withheld.get(&input) {
-                                world.withheld.parameter(key, source);
-                            }
-                        }
-                        (None, None) => {}
-                    }
-                }
-            }
-        }
-        Ok(arguments)
+        supply_members(&self.plan, members, id, interface, mark, labels, world)
     }
+}
+
+/// Supplies the query parameters of the inputs that read exports of one instance
+/// from its checked projections. `mark` is the label of the reference to it.
+fn supply_members(
+    plan: &VerifiedPlan<'_>,
+    members: Vec<(InputId, ExportFieldId)>,
+    id: Id,
+    interface: InterfaceId,
+    mark: &TimedLabel,
+    labels: &mut LabelDictionary,
+    world: &mut World,
+) -> HostResult<BTreeMap<InputId, Datum>> {
+    let mut arguments = BTreeMap::new();
+    let mut missing = BTreeMap::new();
+    let mut withheld = BTreeMap::new();
+    for (input, export) in members {
+        let required = &plan.interface.requires[&interface].outputs[&export];
+        world.member_arrays.remove(&input);
+        if let Some(source) = world.withheld.source(&(id, interface, Some(export))) {
+            missing.insert(input, None);
+            world.withheld.input(input, source);
+            withheld.insert(input, source);
+            continue;
+        }
+        let mut value = projected_member(world, id, interface, export);
+        if let Some(value) = &mut value {
+            let by = labels.observed(mark)?;
+            value.label = labels.passed_on(&[&value.label], LedBy::Data(&by))?;
+        }
+        // A list that failed is the source of its rows too, so that a view
+        // of them fails for the same reason.
+        if plan.array_type(required).is_some()
+            && value.as_ref().is_some_and(|value| {
+                !matches!(*value.value, Value::Reason(reason) if reason != UnavailableReason::Error)
+            })
+        {
+            world.member_arrays.insert(
+                input,
+                ArraySource::Member(
+                    id,
+                    interface,
+                    export,
+                    mark.clone(),
+                ),
+            );
+        }
+        match value {
+            Some(value) if !matches!(*value.value, Value::Reason(_)) => {
+                let ty = plan.inputs[&input].ty;
+                // An optional instance makes the input for a field that its
+                // contract requires optional.
+                let value = match required.ty.optional {
+                    true => value,
+                    false => with_presence(plan, ty, value),
+                };
+                arguments.insert(input, value);
+            }
+            reason => {
+                missing.insert(input, reason);
+            }
+        }
+    }
+    for (&q, query) in &plan.queries {
+        for param in &query.parameters {
+            if let ParameterSource::Input { input } = param.source {
+                let key = (q, param.id);
+                match (arguments.get(&input), missing.get(&input)) {
+                    (Some(value), _) | (None, Some(Some(value))) => {
+                        world.query_parameters.insert(key, value.clone());
+                    }
+                    (None, Some(None)) => {
+                        world.query_parameters.remove(&key);
+                        if let Some(&source) = withheld.get(&input) {
+                            world.withheld.parameter(key, source);
+                        }
+                    }
+                    (None, None) => {}
+                }
+            }
+        }
+    }
+    Ok(arguments)
+}
+
+/// The lists that a plan reads from an instance that can be absent, each with the
+/// input that names the instance.
+fn optional_lists(plan: &ExecutablePlan) -> impl Iterator<Item = (InputId, InputId)> + '_ {
+    let members = plan.interface.member_inputs.iter();
+    members.filter_map(|(&list, member)| {
+        let ty = plan.inputs[&member.instance].ty;
+        matches!(plan.types[ty.0 as usize], TypeDef::Optional { .. })
+            .then_some((list, member.instance))
+    })
+}
+
+/// Whether a plan reads a list of an instance that can be absent.
+pub(crate) fn lists_absent(plan: &ExecutablePlan) -> bool {
+    optional_lists(plan).next().is_some()
+}
+
+/// Supplies the lists of instances that are absent: `undefined`, with the label
+/// of the field, because its absence tells as much as its value. A reference that
+/// this person may not read counts as absent. An empty field keeps the label with
+/// which it was emptied, so the two cannot be told apart.
+pub(crate) fn absent_lists(
+    plan: &ExecutablePlan,
+    clearance: &Clearance,
+    labels: &mut LabelDictionary,
+    world: &mut World,
+) -> HostResult<BTreeMap<InputId, Datum>> {
+    let mut arguments = BTreeMap::new();
+    for (list, instance) in optional_lists(plan) {
+        let Some((key, field)) = world.inputs.get(&instance).cloned() else {
+            continue;
+        };
+        let label = match checked(world.stored_label(&key, field, labels))? {
+            Some(label) => Some(label),
+            None => checked(world.place_label(&key, field, labels))?,
+        };
+        let Some(label) = label else {
+            continue;
+        };
+        let named = world.rows[&key].fields.get(&field);
+        let named = named.is_some_and(|datum| !matches!(*datum.value, Value::Undefined));
+        if named && labels.can_access_id(clearance, &label)? {
+            continue;
+        }
+        let value = Datum::new(Value::Undefined, label);
+        let source = ArraySource::Capture(key.id, value.clone());
+        world.member_arrays.insert(list, source);
+        for (&query, def) in &plan.queries {
+            for param in &def.parameters {
+                if param.source == (ParameterSource::Input { input: list }) {
+                    let key = (query, param.id);
+                    world.query_parameters.insert(key, value.clone());
+                }
+            }
+        }
+        arguments.insert(list, value);
+    }
+    Ok(arguments)
+}
+
+/// Supplies the lists of the instances that optional fields name. A field can get
+/// its instance after the page was created, and then no binding leads there. A
+/// list that has no projection is unavailable (VIEW-80).
+pub(crate) fn named_lists(
+    plan: &VerifiedPlan<'_>,
+    clearance: &Clearance,
+    labels: &mut LabelDictionary,
+    world: &mut World,
+) -> HostResult<BTreeMap<InputId, Datum>> {
+    let mut lists = BTreeMap::<_, Vec<_>>::new();
+    for (list, instance) in optional_lists(plan) {
+        let export = plan.interface.member_inputs[&list].export;
+        lists.entry(instance).or_default().push((list, export));
+    }
+    let mut arguments = BTreeMap::new();
+    for (instance, members) in lists {
+        let slot = &plan.inputs[&instance];
+        let interface = commonfabric_core_exec::space_instance::instance_interface(plan, slot);
+        let interface = interface.ok_or("Missing instance interface")?;
+        let Some((key, field)) = world.inputs.get(&instance).cloned() else {
+            continue;
+        };
+        let named = world.rows.get(&key).and_then(|row| row.fields.get(&field));
+        let Some(Value::Reference(Reference::Handle(id))) = named.map(|datum| &*datum.value) else {
+            continue;
+        };
+        let id = *id;
+        let Some(mark) = checked(world.stored_label(&key, field, labels))? else {
+            continue;
+        };
+        if !labels.can_access_id(clearance, &mark)? {
+            continue;
+        }
+        let unread = members.iter().filter(|(_, export)| {
+            let slot = (id, interface, Some(*export));
+            world.withheld.source(&slot).is_none()
+                && projected_member(world, id, interface, *export).is_none()
+        });
+        let unread: BTreeSet<_> = unread.map(|&(list, _)| list).collect();
+        arguments.extend(supply_members(
+            plan, members, id, interface, &mark, labels, world,
+        )?);
+        let reason = Datum::new(Value::Reason(UnavailableReason::Refused), mark);
+        for (&query, def) in &plan.queries {
+            for param in &def.parameters {
+                if let ParameterSource::Input { input } = param.source
+                    && unread.contains(&input)
+                {
+                    let key = (query, param.id);
+                    world.query_parameters.insert(key, reason.clone());
+                }
+            }
+        }
+    }
+    Ok(arguments)
 }
 
 /// The argument for an input that reads one projected member. VIEW-80 has a
@@ -717,7 +857,8 @@ impl Frame {
             match value {
                 Ok(mut value) => {
                     let status = unavailable(Some(&value), &audience, labels)?;
-                    value.label = labels.observe(&value.label, &audience)?;
+                    let by = labels.observed(&audience)?;
+                    value.label = labels.passed_on(&[&value.label], LedBy::Data(&by))?;
                     world.member_unavailable.insert(slot, status);
                     world.member_values.insert(slot, value);
                 }
@@ -906,7 +1047,7 @@ impl Frame {
                 if let LabelExpr::Declared { policy } = decl.plan.views[&view].label {
                     let floor = self.world.policies.get(&policy);
                     let floor = floor.ok_or("Missing export policy")?;
-                    datum.label = labels.join_ids(&datum.label, floor)?;
+                    datum.label = labels.passed_on(&[&datum.label], LedBy::Declared(floor))?;
                 }
                 return self.projection(view, datum, labels);
             }
@@ -961,42 +1102,11 @@ impl Frame {
             .ok_or("Unknown export")?;
         let mut datum = checked(row.field(column.field))?.clone();
         // The reader gets the value whole, so it keeps its integrity (LABEL-116).
-        for shape in [&row.record.label, &output.existence] {
-            datum.label = labels.observe(&datum.label, shape)?;
-        }
+        let mut by = labels.observed(&row.record.label)?;
+        labels.depend(&mut by, &output.existence)?;
+        datum.label = labels.passed_on(&[&datum.label], LedBy::Data(&by))?;
         if let Some(floor) = floor {
-            datum.label = labels.declare(&datum.label, floor)?;
-        }
-        // A direct singleton copy carries the original field's evidence. Comparing
-        // the resulting words alone cannot distinguish a copy from a computation.
-        if datum.reason().is_none()
-            && let Some(input) =
-                commonfabric_core_exec::eval::composition::direct(&decl.plan, view, column.field)
-            && let Some((row, field)) = self.world.inputs.get(&input)
-        {
-            let row = self.world.rows.get(row).ok_or("Missing direct export")?;
-            // The evaluator wraps the value of an optional input, and gives
-            // `undefined` for one that its row does not hold.
-            let copy = match &*datum.value {
-                Value::Some(inner) => &inner.value,
-                _ => &datum.value,
-            };
-            match row.fields.get(field) {
-                Some(source) if source.value == datum.value || source.value == *copy => {
-                    let observed = labels.join_ids(&datum.label, &source.label)?;
-                    let shape = labels.resolve(&observed)?;
-                    let certified = commonfabric_core_kernel::FactoredLabel::new(
-                        Label {
-                            confidentiality: shape.confidentiality().to_vec(),
-                            integrity: labels.resolve(&source.label)?.integrity().to_vec(),
-                        },
-                        shape.exchange_units().to_vec(),
-                    )?;
-                    datum.label = labels.intern(certified)?;
-                }
-                None if *datum.value == Value::Undefined => {}
-                _ => return Err("Changed direct export".into()),
-            }
+            datum.label = labels.passed_on(&[&datum.label], LedBy::Declared(floor))?;
         }
         self.projection(view, datum, labels)
     }
@@ -1435,8 +1545,9 @@ impl Frame {
             .and_then(|r| r.fields.get_mut(column))
             .ok_or("No stored value")?;
         let mut value = projection.datum.clone();
-        value.label = labels.join_ids(&reference.label, &value.label)?;
-        value.label = labels.join_ids(&old.label, &value.label)?;
+        let mut by = labels.observed(&reference.label)?;
+        labels.depend(&mut by, &old.label)?;
+        value.label = labels.passed_on(&[&value.label], LedBy::Data(&by))?;
         if !commonfabric_core_exec::cfc::readable(&value, self.session.clearance(), labels)? {
             return Err("Redirect unavailable".into());
         }
@@ -1637,7 +1748,8 @@ impl Frame {
             &provider.plan,
             address.clone(),
         ))?;
-        value.label = labels.join_ids(&target.label, &value.label)?;
+        let by = labels.observed(&target.label)?;
+        value.label = labels.passed_on(&[&value.label], LedBy::Data(&by))?;
         if !commonfabric_core_exec::cfc::readable(&value, self.session.clearance(), labels)? {
             return Err("Text unavailable".into());
         }

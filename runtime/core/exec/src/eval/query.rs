@@ -12,7 +12,7 @@ use commonfabric_core_ir::{
     identity::{Cause, Derivation, Id, SpaceIdentity, mint},
     plan::*,
 };
-use commonfabric_core_kernel::{Clearance, LabelDictionary, Observed, TimedLabel};
+use commonfabric_core_kernel::{Clearance, LabelDictionary, LedBy, Observed, TimedLabel};
 use commonfabric_core_oplib::{
     Fuel,
     collections::{MAX_ELEMENTS, MAX_VALUE_BYTES},
@@ -256,7 +256,10 @@ pub(super) fn evaluate(
             let fields = crate::map_vec(fields.keys(), |id| (id.0, failed.clone()));
             row.record = Datum::new(Value::Record(crate::table(fields)), failed.label.clone());
         }
-        cfc::include(read.labels, &read.shared, &mut row.record.label)?;
+        row.record.label = read
+            .labels
+            .passed_on(&[&row.record.label], LedBy::Data(&read.shared))
+            .map_err(|_| Refusal::Refused)?;
     }
     read.counts.rows_returned += rows.len() as u64;
     Ok(QueryOutput {
@@ -590,7 +593,9 @@ impl Read<'_, '_> {
             }
             // A list can hold a record of which one field failed.
             let isolated = self.evaluator.isolated;
-            super::types::check_bound(plan, parameter.ty, &value, None, isolated)?;
+            // Only the world knows the patterns that stored references name.
+            let world = Some(self.evaluator.world);
+            super::types::check_bound(plan, parameter.ty, &value, world, isolated)?;
             if let Some(reason) = self.evaluator.world.reasons.get(&parameter.id) {
                 if !matches!(*reason.value, Value::Reason(_)) {
                     return Err(Refusal::Refused);
@@ -816,7 +821,7 @@ impl Read<'_, '_> {
             }
         ) || !e.world.references.is_empty()
             || read.grouped.is_some()
-            || def.scope != Scope::PerSpace
+            || !mount.supports(def.scope)
             || plan.queries[&id].row_set_mode != RowSetMode::Strict
             || plan.interface.listing_reads.contains_key(&id)
             || source.relation().lineage != plan.header.lineage
@@ -1517,6 +1522,8 @@ impl Read<'_, '_> {
                         {
                             output[i].record = row.record.clone();
                         }
+                    } else {
+                        self.equal_key(&mut output[i].record, &group)?;
                     }
                 }
                 if compare.is_none() {
@@ -1661,6 +1668,9 @@ impl Read<'_, '_> {
                         match &*array.value {
                             Value::Some(value) => value,
                             Value::Undefined => return Ok(vec![]),
+                            // The list is required where the instance is
+                            // optional.
+                            Value::Array(_) if member => array,
                             _ => return Err(Refusal::InvalidInput),
                         }
                     } else {
@@ -1923,7 +1933,10 @@ impl Read<'_, '_> {
                 checked = (0..args.len()).collect();
             }
             for row in &mut output[start..] {
-                cfc::include(self.labels, &self.shared, &mut row.record.label)?;
+                row.record.label = self
+                    .labels
+                    .passed_on(&[&row.record.label], LedBy::Data(&self.shared))
+                    .map_err(|_| Refusal::Refused)?;
             }
             if !first {
                 self.shared = shared;
@@ -2626,8 +2639,8 @@ impl Read<'_, '_> {
         let ParameterSource::Input { input } = declaration.source else {
             return Ok(None);
         };
-        // The default is the part's own choice for a value that nobody passed. It
-        // needs no evidence, and its label gives none (§8.10.3.1).
+        // An input the page leaves out reads as the part's own default or
+        // as absent. Neither needs evidence or gives any (§8.10.3.1).
         // SPEC-PENDING https://github.com/commonfabric/specs/pull/176
         if self.evaluator.world.left_out.contains_key(&input) {
             return Ok(None);
@@ -2716,7 +2729,13 @@ impl Read<'_, '_> {
             ty = declared.ty;
             value = match fields.get(&field.0) {
                 Some(value) => value.clone(),
-                None if declared.optional => Datum::new(Value::Undefined, value.label),
+                None if declared.optional => {
+                    let by = self
+                        .labels
+                        .observed(&value.label)
+                        .map_err(|_| Refusal::Refused)?;
+                    Datum::new(Value::Undefined, self.labels.computed(&by))
+                }
                 None => return Err(Refusal::InvalidInput),
             };
             if let Value::Some(child) = &*value.value {
@@ -2725,7 +2744,10 @@ impl Read<'_, '_> {
             }
             value = self.guarded_integrity(declared.requires_integrity, value)?;
         }
-        cfc::include(self.labels, &self.shared, &mut value.label)?;
+        value.label = self
+            .labels
+            .passed_on(&[&value.label], LedBy::Data(&self.shared))
+            .map_err(|_| Refusal::Refused)?;
         Ok(value)
     }
 
@@ -3746,7 +3768,10 @@ impl Evaluator<'_> {
         let mut rows = rows?;
         // Which rows are inside the window depends on all of them.
         for row in &mut rows {
-            cfc::include(read.labels, &read.observation, &mut row.record.label)?;
+            row.record.label = read
+                .labels
+                .passed_on(&[&row.record.label], LedBy::Data(&read.observation))
+                .map_err(|_| Refusal::Refused)?;
         }
         Ok(QueryOutput {
             rows,

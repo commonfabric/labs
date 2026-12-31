@@ -4,6 +4,7 @@
  * published web page, on a new local server.
  */
 
+import { delay } from "@std/async/delay";
 import { parseArgs } from "@std/cli/parse-args";
 import { fromFileUrl, join, resolve } from "@std/path";
 import type { Browser, Page } from "playwright-core";
@@ -90,7 +91,7 @@ export function messageText(n: number): string {
 }
 
 /** Waits for a page, but not forever for one that never shows what it should. */
-async function within<T>(what: string, step: Promise<T>): Promise<T> {
+export async function within<T>(what: string, step: Promise<T>): Promise<T> {
   const failed = Promise.withResolvers<never>();
   const timer = setTimeout(
     () => failed.reject(new Error(`Nothing after a minute: ${what}`)),
@@ -106,13 +107,21 @@ async function within<T>(what: string, step: Promise<T>): Promise<T> {
 /** A person's or a device's page. */
 export class Tab {
   readonly #page: Page;
-  #bytes = 0;
+
+  /** The bytes of each socket that the page has opened, in order. */
+  readonly #sockets: { bytes: number }[] = [];
+
+  /** When the last socket message was sent or received. */
+  #last = 0;
 
   constructor(page: Page) {
     this.#page = page;
     page.on("websocket", (socket) => {
+      const counted = { bytes: 0 };
+      this.#sockets.push(counted);
       const count = ({ payload }: { payload: string | Uint8Array }) => {
-        this.#bytes += payload.length;
+        counted.bytes += payload.length;
+        this.#last = performance.now();
       };
       socket.on("framesent", count);
       socket.on("framereceived", count);
@@ -125,7 +134,33 @@ export class Tab {
 
   /** The bytes of the socket messages so far, in both directions. */
   get bytes() {
-    return this.#bytes;
+    return this.#bytesFrom(0);
+  }
+
+  /** The bytes of the sockets that were opened after the first `count`. */
+  #bytesFrom(count: number) {
+    return this.#sockets.slice(count)
+      .reduce((sum, { bytes }) => sum + bytes, 0);
+  }
+
+  /**
+   * Waits until the page's sockets have been quiet for a second. A page goes on
+   * loading in the background after it has drawn what a person waits for.
+   *
+   * The server sends a page's access policy again when it has changed, and the
+   * policy contains the time in whole seconds. After this wait, the answer to the
+   * next action always has a later time than the last message, so it always
+   * contains the policy.
+   */
+  async quiet() {
+    const from = performance.now();
+    const left = () => Math.max(from, this.#last) + 1000 - performance.now();
+    for (let ms = left(); ms > 0; ms = left()) {
+      if (performance.now() - from > 60_000) {
+        throw new Error("The page's sockets were not quiet for a minute");
+      }
+      await delay(ms);
+    }
   }
 
   /** Signs in with a key file at the server's front page. */
@@ -160,9 +195,12 @@ export class Tab {
     );
   }
 
-  /** Navigates, and times it until the armed target is drawn. */
+  /**
+   * Navigates, and times it until the armed target is drawn. The bytes are those
+   * of the new page's sockets until they are quiet.
+   */
   async navigate(act: () => Promise<unknown>): Promise<Timed> {
-    const before = this.#bytes;
+    const before = this.#sockets.length;
     await act();
     const ms = await within(
       "the opened page",
@@ -170,21 +208,23 @@ export class Tab {
         await document.rowBench.paint - performance.timeOrigin
       ),
     );
-    return { ms, bytes: this.#bytes - before };
+    await this.quiet();
+    return { ms, bytes: this.#bytesFrom(before) };
   }
 
   /**
    * Clicks a control, and times the page until it draws `target`. The bytes are
-   * those of all messages until the page has shown everything that it received.
+   * those of all messages until the page's sockets are quiet.
    */
   async press(act: () => Promise<unknown>, target: Target): Promise<Timed> {
     await this.#page.evaluate(arm, { ...target, event: "click" });
-    const before = this.#bytes;
+    const before = this.bytes;
     await act();
     const ms = await this.painted() -
       await this.#page.evaluate(() => document.rowBench.start);
     await this.settled();
-    return { ms, bytes: this.#bytes - before };
+    await this.quiet();
+    return { ms, bytes: this.bytes - before };
   }
 }
 
@@ -266,7 +306,7 @@ const row = (label: string): Target => ({
 });
 
 /** Types a message in FabriChat, and returns the button that sends it. */
-async function compose({ page }: Tab, text: string) {
+export async function compose({ page }: Tab, text: string) {
   await page.locator("footer cf-textarea textarea").fill(text);
   return page.getByRole("button", { name: "Send", exact: true });
 }
@@ -432,8 +472,14 @@ export interface Prepared {
   /** The directory of the server, which no run changes. */
   home: string;
 
-  /** The key files of the two people. */
-  files: [string, string];
+  /** The DID of the deployment. */
+  deployment: string;
+
+  /** The key files of the voters. The first two people fill the apps. */
+  files: string[];
+
+  /** The key file of a person who can create a Home and is in no app yet. */
+  watcher: string;
 
   installed: Record<AppName, Installed>;
 
@@ -463,7 +509,7 @@ export async function explained(browser: Browser, step: () => Promise<void>) {
 }
 
 /** Makes a profile in the person's Home. FabriChat takes the name from it. */
-async function makeProfile(tab: Tab, home: string, name: string) {
+export async function makeProfile(tab: Tab, home: string, name: string) {
   const { page } = tab;
   await page.goto(home);
   // The tab, not the shell's own button for the profile.
@@ -510,12 +556,14 @@ export async function prepareApps(
   const keys = await Promise.all(
     files.map(async (file) => new SigningKey(await Deno.readFile(file))),
   );
+  const watcher = join(dir, "watcher.key");
+  await output(binary, ["keygen", watcher]);
   const home = join(dir, "server");
   const { deployment } = z.object({ deployment: z.string() }).parse(
     JSON.parse(
       await output(binary, [
         ...["init", home, "--listen", "127.0.0.1:0"],
-        ...files.flatMap((file) => ["--creator-key", file]),
+        ...[...files, watcher].flatMap((file) => ["--creator-key", file]),
         ...["--creator-limit", "10"],
       ]),
     ),
@@ -593,7 +641,9 @@ export async function prepareApps(
   return {
     version,
     home,
-    files: [files[0], files[1]],
+    deployment,
+    files,
+    watcher,
     messages,
     installed: installed as Record<AppName, Installed>,
   };
@@ -616,6 +666,7 @@ async function round(
   await author.settled();
   const { target, event, act, undo, undone } = await app.change(author, n);
   await Promise.all([author.settled(), other.settled()]);
+  await Promise.all([author.quiet(), other.quiet()]);
   await author.page.evaluate(arm, { ...target, event });
   await other.page.evaluate(arm, target);
   const before = [author.bytes, other.bytes];
@@ -628,6 +679,7 @@ async function round(
     other.painted(),
   ]);
   await Promise.all([author.settled(), other.settled()]);
+  await Promise.all([author.quiet(), other.quiet()]);
   const [mine, theirs] = shown.map((at, i) => ({
     ms: at - start,
     bytes: [author, other][i].bytes - before[i],

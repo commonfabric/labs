@@ -55,10 +55,10 @@ are written when their plan starts.
 | 2 | specs#161, one option to choose | Only the person concerned may read the answer that they may not read a value | 1.5 for `isRefused` |
 | 3 | specs#157, as it is | A release removes a clause only if it covers every alternative | 3.2 |
 | 4 | specs#158, as it is | A press on a declared control publishes what the control showed, without an endorsement. The audience of a field without readers is the members of its space, and a member of X may lift `Space(X)` | 3.2, 3.4 |
-| 5 | A: specs#173, open | A field without readers has the label of its space, which no write changes. A value keeps its label. What decided a write has to fit. A declaration that names the acting person is bound at the write. Still to add: a space fits another one if everybody who reads the second reads the first (plan 2) | 2.5, 2.5b, 13.1 |
+| 5 | A: specs#173, open | A field without readers has the label of its space, which no write changes. A value keeps its label. What decided a write has to fit. A declaration that names the acting person is bound at the write. Still to add: a space fits another one if everybody who reads the second reads the first (plan 2) | 2.5, 13.1 |
 | 6 | specs#166, amended | One statement for every service, not only models. Typed text has the readers of its field | 6.2a, 6.5, 6.6 |
 | 7 | E | A refused list withholds its place and not the page (§8.17.2) | 1.6 |
-| 8 | specs#50, one sentence | The runtime names no second author for an unchanged value | 4.2 for `attest`, 4.3 |
+| 8 | specs#50, one sentence | The runtime names no second author for an unchanged value | 4.3 |
 | 9 | B | Members change by a press that showed person, role and space, or by what F accepts. An event may come from a person without a role if the code declares it | 10.2, 10.5 |
 | 10 | F | An agent's statement is evidence that its person asked for an act. It can release what the agent read, for now, with a reason, although §3.8.4 asks for more. It also releases that the agent acted, for this one act, and is accepted with an act that is not an event. It is weaker than a command, and the person's policy says for which acts it is enough (text in plan 8; §3.8.4, §4.9.6, §18.3.6) | 8.9 |
 | 11 | specs#169, amended | A declared control gives a command, also for acts outside the space | 8.5, 8.6, 8.8 |
@@ -89,12 +89,8 @@ already forbids needs neither a ruling nor a marker.
 
 2. **Specs pull requests** as ordered above, each with prose, pseudocode, Lean
    and paper. Depends on nothing.
-3. **Requirements that contradict the guide.** This change edits text only:
-   EFFECT-17 and LABEL-55 (no fixed delay; none is built), XSPACE-6 ("the role
-   of the viewer in the space, and the label of the row", not "the grant
-   check"), and DATA-57 (the owner of a space removes a statement if the pattern
-   declares it). Remove the repeats LANG-24, EFFECT-2, XSPACE-42 and VIEW-28.
-   The other texts change in the pull request that changes the code:
+3. This change has landed. The following requirements change with the code
+   that implements them.
 
    | With | Requirement | New text |
    | --- | --- | --- |
@@ -102,7 +98,6 @@ already forbids needs neither a ruling nor a marker.
    | 3.4 | LABEL-98 | A press on a declared control can release a wished value |
    | 6.5 | TOOL-8, TOOL-44 | A setting does not lower a label. The kernel decides from evidence |
    | 8.2 | LABEL-54 | An agent's session gets changes when a person's does |
-   | 8.3 | FOLLOW-4 | The signature of the release decides, not the kind of session |
    | 8.7 | AGENT-33, AH-CFC-9 | No mode in which labels do not decide. Only an act outside the space needs a command |
    | 8.7 | AGENT-30, 39, 49 and 55, AH-TOOL-4, T-AGENT-4, 7 and 19 | As plan 8 says under Specification |
    | 8.12 | TOOL-20, TOOL-48 to 50 | An agent lists what its person sees. A skill belongs to the person |
@@ -110,13 +105,8 @@ already forbids needs neither a ruling nor a marker.
    | 10.4 | CLIENT-73, CLIENT-126 | A declared control in the pattern suffices, without a surface of the shell |
    | 11.6 | LABEL-103 | The template belongs to the handler's plan. No deployment policy admits it |
 
-   REPLICA-38 stays until specs#143 says whether a device may keep rows; nothing
-   is built. +40 −90. Depends on nothing.
-4. **Postponed: citations.** 60 of the 116 requirements of module 08 say what a
-   label means. Each names its section, and the pull request lists them. One
-   without a section goes into a table "No section yet" at the end, with the
-   pull request that will say it, or "none". No specs pull request is opened for
-   a requirement alone, and no code waits for this.
+   REPLICA-38 follows the owner's ruling of December 31, 2026. [Keep the rows in
+   the browser](../client-row-store.md) builds it.
 5. This change has landed. "Today" describes the result.
 6. **The repeated check becomes a test, if the measurement says so.** First
    measure, with a local build that returns after the first loop of

@@ -311,9 +311,11 @@ engine collects the checked deliveries in session order before releasing the
 batch. Spaces without separate readers run on the engine thread.
 
 Set `CF_WORK_LOG` to a file path to record the store work of each request to a
-space. The server appends one JSON line for each request: its kind (`subscribe`,
-`window`, `event` or `other`), its time in `micros` from acquiring the worker
-with the space turn held to its outcome (including wake and any wait for an
+space. The server appends one JSON line per turn. A one-time read also records a
+`subscribe` line for each evaluation on a copy, even if the server has to
+evaluate it again. Sum the lines for the total work. Each line gives the kind
+(`subscribe`, `window`, `event` or `other`), the time in `micros` spent
+evaluating the copy or holding the turn (including wake and any wait for an
 engine worker, excluding waits for the turn and the lookup queue), the
 `rows_read`, `rows_decoded`, `pages_read` and `read_steps` (SQLite virtual
 machine instructions in read statements) that the store binding counted on the
@@ -387,6 +389,14 @@ page would change or end. The comparison deliberately scans relations and
 disables page reuse. Leave it unset when measuring indexed read costs. It does
 not apply to projections over already resident inputs. The server reads the
 setting once at startup. It has no field in the configuration file.
+
+Within one paint of a page, the server can reuse a pure call for the same viewer
+and label dictionary. The arguments, their labels, the control label and the
+label of work already done must match. Set `CF_CHECK_CALLS` to any value to
+compute these later calls too. The server panics if one of them differs from the
+kept result in its value, labels, fuel or allocation. A build with debug
+assertions, such as that of the tests, always does so. Leave it unset when
+measuring what a page costs. It also has no field in the configuration file.
 
 For a reverse proxy, terminate TLS at the proxy and set `CF_AUTHORITY` to the
 authority used in the signed exchange. For a loopback development proxy an exact

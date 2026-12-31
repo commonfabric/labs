@@ -969,16 +969,6 @@ fn text_typed_after_a_press_replaces_what_the_press_left_in_the_tab() {
             .unwrap()
             .value
     };
-    let delta = |session| ConfirmedDelta {
-        session,
-        window: None,
-        subscription: 1,
-        space_position: 2,
-        user_position: None,
-        request_id: None,
-        policy: None,
-        edits: vec![],
-    };
     let labels = LabelDictionary::new();
     let text = |text: &str| Datum::new(Value::Text(text.into()), labels.public());
 
@@ -993,16 +983,9 @@ fn text_typed_after_a_press_replaces_what_the_press_left_in_the_tab() {
             field: *field,
         };
         let left = views::Field::pack(&plan, ty, &text("Saved"), &labels).unwrap();
-        let result = SessionResult {
-            event: event.id.clone(),
-            plan: event.plan,
-            changes: TabChanges {
-                fields: Some(vec![(slot, left)]),
-                ..Default::default()
-            },
-        };
+        let change = session_change(2, &event, slot, left);
         let mut frame = settled(2, event.id, Outcome::Committed);
-        frame.deltas.push(delta(vec![result]));
+        frame.deltas.push(change);
 
         if typed_before_the_outcome {
             core.submit(typed(instance, "Eggs"), 4.).unwrap();
@@ -1017,7 +1000,7 @@ fn text_typed_after_a_press_replaces_what_the_press_left_in_the_tab() {
                 sequence: 3,
                 plans: vec![],
                 settlements: vec![],
-                deltas: vec![delta(vec![])],
+                deltas: vec![session_delta(2, vec![])],
             })
             .unwrap();
             core.tick(8.).unwrap();
@@ -1032,6 +1015,39 @@ fn text_typed_after_a_press_replaces_what_the_press_left_in_the_tab() {
         assert_eq!(core.resume_session(), [(id, fields)]);
         let next = press(&mut core, instance, 9.);
         assert_eq!(sent(next), text("Eggs").value);
+    }
+}
+
+/// A reply that leaves one value in the tab of the press.
+pub(super) fn session_change(
+    sequence: u64,
+    event: &Event,
+    slot: FieldUse,
+    left: views::Field,
+) -> ConfirmedDelta {
+    session_delta(
+        sequence,
+        vec![SessionResult {
+            event: event.id.clone(),
+            plan: event.plan,
+            changes: TabChanges {
+                fields: Some(vec![(slot, left)]),
+                ..Default::default()
+            },
+        }],
+    )
+}
+
+fn session_delta(sequence: u64, session: Vec<SessionResult>) -> ConfirmedDelta {
+    ConfirmedDelta {
+        session,
+        window: None,
+        subscription: 1,
+        space_position: sequence,
+        user_position: None,
+        request_id: None,
+        policy: None,
+        edits: vec![],
     }
 }
 
@@ -1186,6 +1202,46 @@ fn a_saved_plan_with_an_unused_input_types_locally_only_when_the_input_has_a_pub
             matches!(submit_with_kept_counter(ty), Err(Refusal::Refused)),
             "{ty}"
         );
+    }
+}
+
+/// An answer in memory keeps its labels. The viewer and the display must
+/// both still have their rights when the answer is released (CLIENT-144).
+#[test]
+fn a_lost_session_answer_is_checked_with_current_access() {
+    let plan = fixture();
+    let verified = verify_plan(&plan).unwrap();
+    let mut first = baseline(&plan);
+    let reader = Atom::User("other".into());
+    let label = Label {
+        confidentiality: vec![vec![reader.clone()]],
+        ..Default::default()
+    };
+    let slot = FieldUse {
+        relation: REL,
+        field: KEY,
+    };
+    let mut labels = LabelDictionary::new();
+    let value = Datum::new(Value::Int(3), labels.intern(label).unwrap());
+    let ty = &plan.relations[&REL].fields[&KEY].ty;
+    let packed = views::Field::pack(&plan, ty, &value, &labels).unwrap();
+    let result = SessionResult {
+        event: vec![1],
+        plan: first.subscription.plan,
+        changes: TabChanges {
+            fields: Some(vec![(slot, packed)]),
+            ..Default::default()
+        },
+    };
+    for (viewer, display) in [(true, true), (false, true), (true, false)] {
+        first.policy.access.facts = Vec::from_iter(viewer.then_some(reader.clone()));
+        first.policy.access.display = Vec::from_iter(display.then_some(reader.clone()));
+        let release = release::Release {
+            plan: &verified,
+            policy: &first.policy,
+            session: &first.session,
+        };
+        assert_eq!(release.may_hold(&result).unwrap(), viewer && display);
     }
 }
 

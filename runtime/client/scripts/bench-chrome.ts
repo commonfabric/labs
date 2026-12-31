@@ -12,6 +12,7 @@ import { decodeServerMessage, textHandler } from "../src/protocol/mod.ts";
 import { transfers } from "./browser-transfers.ts";
 import { discussion, mentionTarget, switches } from "./bench-discussion.ts";
 import type { Demo } from "./bench-fixtures.ts";
+import { quiet } from "./bench-quiet.ts";
 import { burst, tally } from "./bench-stress.ts";
 import type { Samples } from "./bench-stats.ts";
 import { saveSample } from "./bench-topics-save.ts";
@@ -219,6 +220,7 @@ export function arm(
     listing,
     article,
     exact,
+    every,
     count,
     total,
   }: {
@@ -230,6 +232,8 @@ export function arm(
     listing?: number[];
     article?: ReturnType<typeof discussion>;
     exact?: string[];
+    /** Texts that must all be shown, each by any matching element. */
+    every?: string[];
     count?: number;
     total?: number;
   },
@@ -332,6 +336,15 @@ export function arm(
           exact.some((value) => !values.includes(value))
         ) return;
       }
+      if (every) {
+        const values = Array.from(
+          document.querySelectorAll(selector),
+          (node) => content(node) ?? "",
+        );
+        if (!every.every((text) => values.some((v) => v.includes(text)))) {
+          return;
+        }
+      }
       if (
         mark &&
         ![...editor?.querySelectorAll("mark") ?? []].some((node) =>
@@ -412,7 +425,7 @@ async function viewer(
     ready.chat = { ...ready.chat, count: Math.min(50, scenario.size) };
   }
   await page.addInitScript(arm, ready[demo.name]);
-  let sent = 0, incoming = 0;
+  let sent = 0, incoming = 0, last = 0;
   let handler: number | undefined;
   let receipt:
     | ReturnType<typeof Promise.withResolvers<number>>
@@ -425,6 +438,7 @@ async function viewer(
         return fail(new Error("Expected binary request"));
       }
       sent += payload.length;
+      last = performance.now();
       if (!receipt || id || payload[5] !== 41) return;
       const msg = decodeSigned(new Uint8Array(payload));
       if (msg.kind === "event" && msg.target.handler === handler) {
@@ -436,6 +450,7 @@ async function viewer(
         return fail(new Error("Expected binary response"));
       }
       incoming += payload.length;
+      last = performance.now();
       const seq = index++;
       const msg = decodeServerMessage(new Uint8Array(payload));
       if (msg.kind === "refusal") fail(new Error(msg.reason));
@@ -453,6 +468,7 @@ async function viewer(
   return {
     page,
     bytes: () => ({ sentBytes: sent, payloadBytes: sent + incoming }),
+    quiet: () => quiet(() => last),
     async open(reload = false) {
       sent = incoming = 0;
       const response = reload
@@ -462,6 +478,7 @@ async function viewer(
       const ms = await page.evaluate(async () =>
         await document.rowBench.paint - performance.timeOrigin
       );
+      await quiet(() => last);
       const { resources, total } = await transfers(page);
       const size = (suffix: string) =>
         resources.filter((r) => r.name.endsWith(suffix)).reduce(
@@ -559,9 +576,11 @@ export async function browserSample(
   const samples: Samples = {};
   const prefix = demo.key + ".";
   const pages: Page[] = [];
+  const tabs: Awaited<ReturnType<typeof viewer>>[] = [];
   const open = async (i: number) => {
     const tab = await viewer(browser, demo, url, i, net, failed.reject);
     pages.push(tab.page);
+    tabs.push(tab);
     return tab;
   };
   async function exercise() {
@@ -614,6 +633,7 @@ export async function browserSample(
         })),
         peerTab?.page.evaluate(() => document.rowBench.paint),
       ]);
+      await Promise.all([alice.quiet(), peerTab?.quiet()]);
       const after = alice.bytes();
       const record = (
         suffix: string,
@@ -810,6 +830,8 @@ export async function browserSample(
           await tab.evaluate(arm, target);
           await act();
           await tab.evaluate(() => document.rowBench.paint);
+          // Leaves nothing of this step for the count of the next one.
+          await Promise.all(tabs.map((tab) => tab.quiet()));
         };
         const mode = (tab: Page, name: string) =>
           go(
@@ -939,13 +961,13 @@ export async function browserSample(
 }
 
 /** The server unloads a board that nobody has used for 30 seconds. */
-const QUIET_MS = 33_000;
+const UNUSED_MS = 33_000;
 
 /**
  * Opens the Topics board in the web shell, as a person who has signed in on this
  * device. The first opening also fetches the pattern's code and starts the
  * server's work on the space. The second one finds both ready. The third one
- * comes after nobody has used the board for `QUIET_MS`. Before that wait, the
+ * comes after nobody has used the board for `UNUSED_MS`. Before that wait, the
  * person saves two comments, and then a program without a page saves some. The
  * first save after a server starts also prepares the board for writing, so only
  * the person's second one is timed. The person then opens the largest topic in
@@ -963,14 +985,16 @@ export async function shellSample(
   page.on("console", (msg) => {
     if (msg.type() === "error") console.error("Web shell:", msg.text());
   });
-  let sent = 0, incoming = 0;
+  let sent = 0, incoming = 0, last = 0;
   let stage = "the page after sign-in";
   page.on("websocket", (socket) => {
     socket.on("framesent", ({ payload }) => {
       sent += payload.length;
+      last = performance.now();
     });
     socket.on("framereceived", ({ payload }) => {
       incoming += payload.length;
+      last = performance.now();
     });
   });
   const visit = async () => {
@@ -1001,6 +1025,7 @@ export async function shellSample(
       const ms = await page.evaluate(async () =>
         await document.rowBench.paint - performance.timeOrigin
       );
+      await quiet(() => last);
       return { ms, sentBytes: sent, payloadBytes: sent + incoming };
     };
     const samples: Samples = {
@@ -1022,6 +1047,7 @@ export async function shellSample(
     });
     await link(other).click();
     await page.evaluate(() => document.rowBench.paint);
+    await quiet(() => last);
     const act = async (
       target: Parameters<typeof arm>[0],
       step: () => Promise<void>,
@@ -1032,6 +1058,7 @@ export async function shellSample(
       const ms = await page.evaluate(async () =>
         await document.rowBench.paint - document.rowBench.start
       );
+      await quiet(() => last);
       const sentBytes = sent - before.sent;
       return {
         ms,
@@ -1062,7 +1089,7 @@ export async function shellSample(
     stage = "saves without a page";
     Object.assign(samples, await saveSample(demo, url));
     stage = "the board after a quiet time";
-    await new Promise((resolve) => setTimeout(resolve, QUIET_MS));
+    await new Promise((resolve) => setTimeout(resolve, UNUSED_MS));
     samples[demo.key + ".shellQuiet"] = await open();
     return samples;
   };
@@ -1071,7 +1098,7 @@ export async function shellSample(
       failed.reject(
         new Error(`${demo.key}: the web shell did not reach ${stage}`),
       ),
-    120_000 + QUIET_MS,
+    120_000 + UNUSED_MS,
   );
   try {
     return await Promise.race([visit(), failed.promise]);

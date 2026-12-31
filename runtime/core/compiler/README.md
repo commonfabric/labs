@@ -236,18 +236,18 @@ declared gesture. The
 optional handler fields and named event interfaces. Requesting a rendered
 property, an echoed value or an undeclared field is a compile error.
 
-The display controls `cf-text`, `cf-heading`, `cf-separator`, `cf-chip` and
-`cf-list-item` take plain values of the component's own types, such as a text's
-`variant` and `tone` from their named lists and a heading's numeric `level`. A
-name outside a list and a component attribute the table does not declare are
-each a compile error. The attributes every element takes, such as `className`,
-`slot`, `role` and `aria-label`, are accepted too. A handler bound to one of
-their events reads only fields the control sends. A control sends only what the
-person entered (CLIENT-30), not a property the pattern set, so a chip's
-`cf-click` and `cf-remove` and a list item's `cf-click` send nothing, and a list
-item's `cf-expand` sends `expanded`. A handler that takes `void` binds to any of
-them, and one that needs the label binds it from the view, as in
-`oncf-click={() => pick({ label: item.label })}`.
+The display controls `cf-text`, `cf-heading`, `cf-separator`, `cf-progress`,
+`cf-hover-reveal`, `cf-chip` and `cf-list-item` take plain values of the
+component's own types, such as a text's `variant` and `tone` from their named
+lists and a heading's numeric `level`. A name outside a list and a component
+attribute the table does not declare are each a compile error. The attributes
+every element takes, such as `className`, `slot`, `role` and `aria-label`, are
+accepted too. A handler bound to one of their events reads only fields the
+control sends. A control sends only what the person entered (CLIENT-30), not a
+property the pattern set, so a chip's `cf-click` and `cf-remove` and a list
+item's `cf-click` send nothing, and a list item's `cf-expand` sends `expanded`.
+A handler that takes `void` binds to any of them, and one that needs the label
+binds it from the view, as in `oncf-click={() => pick({ label: item.label })}`.
 
 `cf-keybind`, `cf-collapsible`, `cf-resizable-panel-group`, `cf-resizable-panel`
 and `cf-resizable-handle` follow the same rules. A keybind matches by `code`:
@@ -277,13 +277,12 @@ compiler leaves a case to the server when it cannot be sure, such as:
 Component registration does not add a browser control implementation or extend
 the event payload types the verifier accepts.
 
-The CFC components accept public bindings. `cf-cfc-label` observes `$value`.
-`cf-cfc-authorship` takes `$value`, one of `author` or `$author` and an optional
-`requiredTextIntegrity` claim. A claim requests a check. Only the runtime
-supplies integrity evidence. `cf-cfc-render-boundary` takes a static
-`maxConfidentiality={[]}` and allows static markup and public text holes.
-`cf-custody-answer` accepts `$terms`, `$policy` and `$output`. These bindings
-confer no authority to release a value or publish an answer.
+`cf-cfc-label` observes a public `$value`. `cf-author` displays who wrote a
+bound `$value` from its integrity label. Only the runtime supplies this
+information. `cf-cfc-render-boundary` takes a static `maxConfidentiality={[]}`
+and allows static markup and public text holes. `cf-custody-answer` accepts
+`$terms`, `$policy` and `$output`. These bindings confer no authority to release
+a value or publish an answer.
 
 ## Files in a compiled view
 
@@ -357,9 +356,9 @@ It declares a native `test` with two additional step forms.
   reviewed handler on the singleton row. The handler contract must match the
   action, trusted surface and required event integrity.
 
-For a principal claim, `.authorshipState` compares the delivered value's
-authorship evidence with the author. With `verifyTextIntegrity`, the test runner
-also checks the structured claim and descendant text bindings.
+On `cf-author`, `.textContent` gives the byline for the viewer. It comes from
+the integrity label of the bound value. Check the displayed text separately on
+the control that shows it.
 
 ## Linked patterns
 
@@ -414,10 +413,8 @@ Topics UI files a batch, selects a topic, posts a reply, and filters the
 displayed topics.
 
 The Topics `setSearch` handler changes a private query and a public mode
-atomically. The prior query label affects admission of the mode write, so the
-native test checks that the executor refuses this batch. It checks the search
-projection separately with a saved query and mode. The UI entry changes these
-inputs in separate handlers.
+atomically. The native test checks the search projection after the handler
+stores both values. The UI entry changes these inputs in separate handlers.
 
 ## Composite fixtures
 
@@ -516,8 +513,8 @@ request.
   normal completion's `admission` maps staged write indices to the kernel's
   verdicts with the final observations, including on early return. A fault
   abandons the batch and has no admission entries. The emitted verdict stays
-  live when the final label can change the result, including when overwrites
-  with different ceilings share a batch. Without a path history the compiler
+  live when the final label can change the result, including when a write can
+  depend on the value it replaces. Without a path history the compiler
   conservatively considers the final branch and all staged operands together.
 - The kernel compares the fixed parts of declared confidentiality labels.
   `Allowed` and `Refused` describe these pairs on the paths considered. A known

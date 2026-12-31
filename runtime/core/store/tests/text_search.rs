@@ -1132,6 +1132,49 @@ fn withheld_part_postings_and_rows_are_never_read() {
     assert_eq!(baseline.work, after_unrelated.work);
 }
 
+#[test]
+fn text_site_lookups_follow_publication_without_scanning_the_schema() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("text.sqlite");
+    let mut store = store(&path);
+    let mut reader = store.reader().unwrap();
+    let definition = [7; 32];
+    let mut check = |expected| {
+        reader.read(|_| Ok(())).unwrap();
+        reader.take_work();
+        reader
+            .read(|s| {
+                assert_eq!(s.text_site(&definition)?, expected);
+                assert_eq!(
+                    s.published_text_sites(&definition)?
+                        .get(definition.as_slice())
+                        .copied(),
+                    expected
+                );
+                assert_eq!(s.retired_directory_text_site(&definition)?, None);
+                assert!(s.unfinished_directory_text_sites(&definition)?.is_empty());
+                Ok(())
+            })
+            .unwrap();
+        let work = reader.take_work();
+        assert!(work.read_steps < 350, "{work:?}");
+    };
+    check(None);
+    store
+        .write(|w| w.directory_text_ordinal(&definition))
+        .unwrap();
+    check(None);
+    store
+        .write(|w| {
+            assert!(w.prepare_text_site(FIRST, &definition)?);
+            w.publish_text_site(FIRST, &definition)
+        })
+        .unwrap();
+    check(Some(FIRST.id));
+    store.write(|w| w.unpublish_text_site(FIRST)).unwrap();
+    check(None);
+}
+
 /// A row that a filter leaves out still counts in the answer, since the search
 /// tested a value of it. A strict search is refused where it may not read that
 /// value (SEARCH-39).

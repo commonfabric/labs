@@ -16,6 +16,7 @@ use crate::{
     fixed, json, now, parse_lenient, read::not_found, space, usage,
 };
 pub use commonfabric_core_protocol::admin::{Apply, Audience, Mode, Settings};
+pub use commonfabric_core_protocol::lifecycle::RootPurpose;
 
 /// The absence of a target denotes a standing follow.
 pub struct Source {
@@ -144,6 +145,7 @@ fn release(row: &Json, options: &Publish) -> Result<Action> {
 /// Reads and verifies every statement, controls included, before choosing a
 /// release by the publisher at the head of the chain.
 async fn verify_history(
+    installed: Option<Id>,
     source: Id,
     lineage: Id,
     mut page: impl AsyncFnMut(Option<Id>) -> Result<Json>,
@@ -192,7 +194,9 @@ async fn verify_history(
             }
             verify_statement(&signed, previous.as_ref(), &p.publisher, recorded)?;
             match &p.action {
-                Action::Release { base: 0, .. } => {
+                Action::Release { base, plan, .. }
+                    if installed.map_or(*base == 0, |hash| hash == *plan) =>
+                {
                     live.insert(p.number, p.publisher.digest());
                 }
                 Action::Retract { target, .. } => {
@@ -328,6 +332,37 @@ impl<A: Fn(&Json) -> bool> Search<A> {
 }
 
 impl Client {
+    /// Returns the publication for a purpose in the signed description.
+    /// An absent list selects the lineage-only setup protocol.
+    pub fn default_root(&self, purpose: RootPurpose) -> Result<Option<Source>> {
+        let Some(roots) = self
+            .system_patterns
+            .as_ref()
+            .and_then(|s| s.get("default_roots"))
+        else {
+            return Ok(None);
+        };
+        let root = &roots[json!(purpose).as_str().expect("purpose name")];
+        let source = &root["source"];
+        if source["publisher"] != self.deployment.as_str() || !root["inputs"].is_object() {
+            return Err("Invalid default root".into());
+        }
+        let space: MlDsa65Did = source["space"]
+            .as_str()
+            .ok_or("Missing root source")?
+            .parse()?;
+        Ok(Some(Source {
+            address: Address::new(
+                self.authority.clone(),
+                Some(space.to_string()),
+                None,
+                vec![],
+            )?,
+            lineage: fixed(root["lineage"].as_str().ok_or("Missing root lineage")?)?,
+            publisher: self.deployment.clone(),
+        }))
+    }
+
     /// Resolves a system publication at this session's signed deployment.
     pub fn system_source(&self, name: &str, lineage: Id) -> Option<Source> {
         let listing = self.system_patterns.as_ref()?;
@@ -416,10 +451,24 @@ impl Client {
     /// a new installation can use, as `number`. That release starts from no
     /// earlier plan and is not retracted. `number` is null when there is none.
     pub async fn initial_release(&mut self, base: &Address, lineage: Id) -> Result<Json> {
-        verify_history(space_id(base)?, lineage, async |after| {
+        verify_history(None, space_id(base)?, lineage, async |after| {
             self.release_page(base, lineage, after).await
         })
         .await
+    }
+
+    /// Checks an installed plan against the signed releases of the advertised
+    /// publisher. An owner can save unrelated code under the same lineage.
+    pub async fn published_plan(&mut self, source: &Source, plan: Id) -> Result<bool> {
+        let lineage = source.lineage;
+        let history = verify_history(
+            Some(plan),
+            space_id(&source.address)?,
+            lineage,
+            async |after| self.release_page(&source.address, lineage, after).await,
+        )
+        .await?;
+        Ok(history["publisher"] == source.publisher.as_str() && history["number"].is_u64())
     }
 
     /// Reads one row through a reference that this session received. The
@@ -494,6 +543,18 @@ impl Client {
         lineage: Id,
     ) -> Result<Option<Json>> {
         self.find_catalog_row(base, name, lineage, |_| true).await
+    }
+
+    /// Only an active follow of this publication can resume its installation.
+    pub async fn follows_source(&mut self, base: &Address, source: &Source) -> Result<bool> {
+        let address = hex::encode(space_id(&source.address)?);
+        let publisher = hex::encode(source.publisher.digest());
+        Ok(self
+            .find_catalog_row(base, "follows", source.lineage, |row| {
+                row["3"] == true && row["5"] == address && row["6"] == publisher
+            })
+            .await?
+            .is_some())
     }
 
     pub async fn root_instance(&mut self, base: &Address, lineage: Id) -> Result<Option<Json>> {
@@ -916,7 +977,7 @@ mod tests {
     async fn history(pages: Vec<Json>) -> (Result<Json>, Vec<Option<Id>>) {
         let mut cursors = Vec::new();
         let mut pages = pages.into_iter();
-        let result = verify_history(SOURCE, LINEAGE, async |after| {
+        let result = verify_history(None, SOURCE, LINEAGE, async |after| {
             cursors.push(after);
             Ok(pages.next().ok_or("Unexpected extra read")?)
         })

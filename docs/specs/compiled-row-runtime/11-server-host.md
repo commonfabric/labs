@@ -345,19 +345,25 @@ CREATE INDEX dep_by_source ON dep_edges (source_space, edge_kind, consumer_space
 
 - **SERVER-29.** The core decides how a space is opened. The host calls
   `open_space`, or an entry point that implies it, and never opens a space's
-  database itself.
+  database itself to serve it. The check of SERVER-30 reads the files of a
+  parked space and writes nothing.
 - **SERVER-30.** A space parks when it has no subscription, no queued event,
   no turn in progress, and no upgrade under a follow in progress
   ([FOLLOW-17](25-releases-and-following.md#learning-of-a-release)), and has
   been idle for the configured time. Under memory pressure the server first
   asks the core to drop relations nobody reads, then parks the least
   recently used spaces that have no subscription.
+  A session's request opens the parked space that it names only if the
+  session may have access. The server reads that from the space's files: a
+  role of the person or of everybody, or, where the request uses one, the
+  invitation or a publication for everybody. A request without any of them
+  gets the answer that a space which does not exist gives, and the space
+  stays parked. If the files leave it open who has access, the space opens
+  and decides.
 - **SERVER-31.** Parking writes the space's `next_due`: the earliest of its
   due rules, its expiries that fire rules, and its space-owned lease
-  renewals (peer `RuleWatch` registrations for parked cross-space rules are
-  renewed by the host's peer directory timer without waking the space,
-  [XSPACE-64](12-across-spaces-and-servers.md)). The timer loads the due
-  times at start and wakes a space when its time comes. Parking
+  renewals. The timer loads the due times at start and wakes a space when
+  its time comes. Parking
   also writes the source and the lineage of each follow of the space, which
   an operator's command reads to wake the spaces that follow a publication
   ([FOLLOW-54](25-releases-and-following.md#learning-of-a-release)).
@@ -449,10 +455,8 @@ CREATE INDEX dep_by_source ON dep_edges (source_space, edge_kind, consumer_space
   starts no `agent` call. An edge to the Home that a wish reads is not
   recorded yet. A space that returns from another server has no edges for its
   rules until something in it changes.
-  When `source_space` is on another server, the directory maintains a
-  server-level `RuleWatch` registration without keeping the parked consumer
-  space open in memory
-  ([XSPACE-64](12-across-spaces-and-servers.md#chains-diamonds-parked-rules-and-membership-across-servers)).
+  The directory tracks rule dependencies on this server. It does not
+  register a rule or renew a watch on another server.
 - **SERVER-63.** Operator observability (SERVER-40, SERVER-41) records
   cross-space graph and cold-chain metrics with no row field values:
   per-export hot and parked consumer counts, `export_rev` change rate,
@@ -473,7 +477,7 @@ CREATE INDEX dep_by_source ON dep_edges (source_space, edge_kind, consumer_space
 | Fault | What happens |
 | --- | --- |
 | A handler exhausts its fuel, traps, is refused, or makes a change that the writer running it does not support | The event gets its outcome, and the other events of its batch run. The host is not involved. |
-| The core panics during a space's turn | The panic is caught at the entry point. The space's memory is discarded and the space is reopened from its database, which holds the last commit because a batch writes in one transaction. The batch's events are run again one at a time. An event that panics again gets a `fault` outcome and is recorded as poisoned. |
+| The core panics during a space's turn | The panic is caught at the entry point. The space's memory is discarded and the space is reopened from its database, which holds the last commit because a batch writes in one transaction. The batch's events are run again one at a time. An event that panics again gets a `fault` outcome and is recorded as poisoned. If the turn sent requests or stored responses, the server goes on with the rest after five seconds, or earlier with the next event of the space. If a delivery of the space fails again, the wait doubles each time, to at most five minutes, until one succeeds. An answer to a request that makes the server panic closes the space in the same way, and the space takes it in again when it reopens. After the second panic the answer is given up: its row shows the error `Unknown`, and a handler that waits for it runs with a response of kind `unknown`. If that panics too, the event of the handler is refused and no rule runs for the answer. A restart of the server begins the count again. A request that was in flight is handled as EFFECT-12 says. |
 | The core panics during a read | The read gets a uniform `fault` result. The space is not reopened. |
 | A space cannot be opened, or its turn, its recovery, or its maintenance fails with an error, such as a full disk | The space is fenced: its files are closed and it serves nothing. The server reopens it from its files after a delay (SERVER-64), and its clients are told to repeat their requests (SERVER-65). |
 | SQLite reports corruption | The space is fenced until an operator repairs its files and restarts the server. The server's log names it as damaged. The server repairs nothing by itself. |

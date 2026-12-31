@@ -20,6 +20,10 @@ impl<'a> Lower<'a, '_> {
             matches!(shape.kind.index_key(), b"record" | b"literal" | b"union")
                 || shape.fields.iter().any(named)
         }
+        // This property receives the author's name, even for a record binding.
+        if (component, property) == ("cf-author", "value") {
+            return Ok(None);
+        }
         let shape = self.value_shape(f, ty, "".into(), false)?;
         // The engine's release check reads the text of Markdown, so the engine
         // itself delivers an enum there as the name of its case.
@@ -498,16 +502,17 @@ impl<'a> Lower<'a, '_> {
                     .find(|(_, slot)| slot.writable == Some(input))
                     .ok_or_else(|| f.fail("missing guest field"))?;
                 let relation = &self.plan.relations[&slot.relation];
-                let column = &relation.fields
-                    [&slot.field.ok_or_else(|| f.fail("expected a guest field"))?];
-                self.guest_writes.push(self.write_flow(
+                let field = slot.field.ok_or_else(|| f.fail("expected a guest field"))?;
+                let mut write = self.write_flow(
                     f,
                     x.span,
                     name,
                     trace.clone(),
                     &relation.policies,
-                    Some(column),
-                ));
+                    Some(&relation.fields[&field]),
+                );
+                write.observes_replaced = self.plan.observes_replaced(slot.relation, field);
+                self.guest_writes.push(write);
             }
             if let EventBindingTarget::Handler { handler } = event.target {
                 let function = self.plan.handlers[&handler].function;

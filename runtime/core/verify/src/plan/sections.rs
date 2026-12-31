@@ -158,7 +158,9 @@ impl Schema<'_> {
         }
         if !self.predecessor || writers != self.plan.interface.reviewed_writers {
             for (&id, handler) in &self.plan.handlers {
-                if handler.bound && !self.gestures(id).is_empty() {
+                if handler.bound
+                    && (!self.gestures(id).is_empty() || self.plan.reviews_membership(id))
+                {
                     writers.insert(id);
                 }
             }
@@ -679,9 +681,12 @@ impl Schema<'_> {
             require(interface.outputs.contains_key(view), InvalidBinding)?;
         }
         for (&id, member) in &interface.member_inputs {
-            let RefKind::Instance { interface } =
-                self.reference(self.input(member.instance)?.ty)?
-            else {
+            // An instance that can be absent has no value for its export then.
+            let (instance, absent) = match self.ty(self.input(member.instance)?.ty)? {
+                TypeDef::Optional { value } => (*value, true),
+                _ => (self.input(member.instance)?.ty, false),
+            };
+            let RefKind::Instance { interface } = self.reference(instance)? else {
                 return Err(InvalidReferenceKind);
             };
             // The engine projects only the contracts a plan requires.
@@ -696,9 +701,21 @@ impl Schema<'_> {
                 .ok_or(InvalidBinding)?
                 .ty;
             let input = self.input(id)?;
+            let (present, declared) = match self.ty(export.ty)? {
+                TypeDef::Optional { value } => (*value, true),
+                _ => (export.ty, false),
+            };
+            // An absent instance supplies only list inputs to the view.
+            if absent {
+                require(
+                    matches!(self.ty(present)?, TypeDef::Array { .. }),
+                    InvalidBinding,
+                )?;
+            }
+            let optional = export.optional || absent && !declared;
             let ty = match self.ty(input.ty)? {
-                TypeDef::Optional { value } if export.optional => *value,
-                _ if export.optional => return Err(InvalidBinding),
+                TypeDef::Optional { value } if optional => *value,
+                _ if optional => return Err(InvalidBinding),
                 _ => input.ty,
             };
             require(
@@ -1376,6 +1393,7 @@ impl Schema<'_> {
                     && bound("author")
                     && (attr("requiredTextIntegrity").is_none() || bound("requiredTextIntegrity"))
             }
+            b"cf-author" => bound("value") && children.is_empty(),
             b"cf-cfc-render-boundary" => {
                 self.public_children(template, children)?;
                 matches!(attr("maxConfidentiality").and_then(constant), Some(Constant::Value{value:Literal::Array{elements},..}) if elements.is_empty())
@@ -1408,6 +1426,7 @@ impl Schema<'_> {
                             | b"allowLiteralText"
                             | b"requiredTextIntegrity",
                     )
+                    | (b"cf-author", b"value")
             );
             require(allowed, InvalidTemplate)?;
         }
@@ -1663,7 +1682,16 @@ impl Schema<'_> {
                         require(
                             matches!(&slot.sink, SinkClass::ComponentProperty { property } if property == name)
                                 && match field {
-                                    b"accessSubject" => *ty == TypeDef::Principal,
+                                    // Literal text lowers to String. The displayed
+                                    // value must be everyone or a principal when
+                                    // reconstructing the signed terms.
+                                    b"accessSubject" => match ty {
+                                        TypeDef::Principal | TypeDef::String => true,
+                                        TypeDef::Enum { cases } => {
+                                            cases.values().all(|s| s.index_key() == b"everyone")
+                                        }
+                                        _ => false,
+                                    },
                                     b"accessMembers" | b"accessUntil" | b"accessLimit" => {
                                         *ty == TypeDef::Number
                                     }
@@ -1855,7 +1883,10 @@ impl Schema<'_> {
                     InvalidTemplate,
                 )?;
                 // No client draws this element. Stored plans can hold it.
-                self.list_attribute(tag.index_key() != b"cf-link-preview");
+                self.list_attribute(!matches!(
+                    tag.index_key(),
+                    b"cf-link-preview" | b"cf-cfc-authorship"
+                ));
                 if tag.index_key() == b"cf-file" {
                     // Progress and object locations belong exclusively to the browser host.
                     for (name, attribute) in attributes {
@@ -1945,6 +1976,7 @@ impl Schema<'_> {
                 let editor = self.editor(node);
                 let cfc = [
                     b"cf-cfc-label".as_slice(),
+                    b"cf-author",
                     b"cf-cfc-authorship",
                     b"cf-cfc-render-boundary",
                     b"cf-custody-answer",
@@ -1998,6 +2030,12 @@ impl Schema<'_> {
                         Attribute::Hole { hole } | Attribute::Named { hole, .. } => {
                             let id = *hole;
                             let hole = template.holes.get(&id).ok_or(UnknownHole(id))?;
+                            // A hole has one value at every destination. A byline
+                            // replaces its value with the author, so it cannot
+                            // also supply a control that shows the value itself.
+                            if tag.index_key() == b"cf-author" && name.index_key() == b"value" {
+                                require(!scene.shown.contains(&id), InvalidTemplate)?;
+                            }
                             if let Attribute::Named { shape, .. } = attribute {
                                 require(
                                     !native
@@ -2278,6 +2316,10 @@ impl Schema<'_> {
                                             true,
                                         )?
                                 }
+                                EventArgument::Compute { function } => self
+                                    .plan
+                                    .captured_principal(*function)
+                                    .is_some_and(|field| columns.contains(&field)),
                                 _ => false,
                             },
                             UndisclosedArgument(scene.id, *node),
@@ -2862,6 +2904,7 @@ impl Schema<'_> {
                                 | Operation::InstanceCreate { .. }
                                 | Operation::InstanceCreateRef { .. }
                                 | Operation::Send { .. }
+                                | Operation::Space { .. }
                                 | Operation::SendMember { .. }
                                 | Operation::SendVerb { .. }
                                 | Operation::Enqueue { .. }
@@ -2880,6 +2923,10 @@ impl Schema<'_> {
         for clause in &value.clauses {
             for atom in &clause.alternatives {
                 require(crate::reader_parameters(atom), InvalidPolicy)?;
+                if atom.kind == atom_kind::CAVEAT {
+                    require(clause.alternatives.len() == 1, InvalidPolicy)?;
+                    continue;
+                }
                 if let Some((module, symbol, digest)) = atom.module_reference() {
                     require(
                         self.plan
@@ -3115,12 +3162,13 @@ fn allowed_tag(tag: &Text, native: bool) -> bool {
         track u ul var video wbr
     ";
     const COMPONENTS: &str = "
-        cf-access cf-avatar cf-badge cf-button cf-card cf-cell-link cf-cfc-authorship cf-cfc-label
+        cf-access cf-author cf-avatar cf-badge cf-button cf-card cf-cell-link cf-cfc-authorship cf-cfc-label
         cf-cfc-render-boundary cf-checkbox cf-chip cf-code-editor cf-collapsible cf-copy-button
         cf-custody-answer cf-drag-source cf-drop-zone cf-empty-state cf-fab cf-file cf-heading
-        cf-hstack cf-image-input cf-input cf-keybind cf-link-preview cf-list-item
+        cf-hover-reveal cf-hstack cf-image-input cf-input cf-keybind cf-link-preview cf-list-item
         cf-map cf-markdown cf-message-input cf-pattern-install cf-people cf-person-input cf-principal
-        cf-principal-input cf-profile-badge cf-render cf-resizable-handle cf-resizable-panel
+        cf-principal-input cf-profile-badge cf-progress cf-render cf-resizable-handle
+        cf-resizable-panel
         cf-resizable-panel-group cf-screen cf-select cf-separator cf-space-act cf-submit-input
         cf-tab cf-tab-list cf-tab-panel cf-tabs cf-tags cf-text cf-textarea cf-theme cf-url-param
         cf-vscroll cf-vstack
@@ -3346,10 +3394,6 @@ fn listed_attribute(tag: &Text, name: &Text, sink: Option<&SinkClass>, native: b
     // an address.
     if key == b"src" {
         return sink == Some(&SinkClass::BlobSource);
-    }
-    // The address of a face, which nothing draws.
-    if tag.index_key() == b"cf-cfc-authorship" && key == b"avatar" {
-        return false;
     }
     if common_attribute(&key) || matches!(sink, Some(SinkClass::ComponentProperty { .. })) {
         return true;

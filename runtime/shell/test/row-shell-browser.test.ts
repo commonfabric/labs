@@ -28,6 +28,7 @@ import {
   type Page,
   type WebSocketRoute,
 } from "../../client/integration/browser.ts";
+import { board, show } from "../../client/integration/board.ts";
 import {
   createSpace,
   instantiate,
@@ -45,7 +46,9 @@ import { decodeSigned } from "../../client/src/trusted/interaction.ts";
 import { rowLocation } from "../src/row/mod.ts";
 import {
   installBuild,
+  installWorkerHold,
   invite,
+  releaseWorker,
   seedCounter,
   withDirectory,
 } from "./row-shell-directory.ts";
@@ -449,7 +452,7 @@ async function exerciseInstance(
     update: (edit: (text: string) => string) => Promise<void>,
     call: (verb: string) => Promise<void>,
     disconnects: () => number,
-  ) => Promise<void>,
+  ) => Promise<{ redrawn: number } | void>,
   standalone = false,
   imports: readonly string[] = [],
   otherQuota?: number,
@@ -489,7 +492,11 @@ async function exerciseInstance(
         });
         await page.goto(route.href);
         await page.getByLabel("Identity key file").setInputFiles(file);
-        await visit(page, file, update, async (verb) => {
+        let redrawn = 0;
+        page.on("console", (message) => {
+          if (message.text().includes("was drawn again")) redrawn++;
+        });
+        const expected = await visit(page, file, update, async (verb) => {
           const driver = await RowDriver.connectDirectory(
             deployment.url,
             owner.key,
@@ -508,6 +515,7 @@ async function exerciseInstance(
             await driver.close();
           }
         }, () => disconnects);
+        expect({ redrawn }).toEqual(expected ?? { redrawn: 0 });
         expect(closed).toEqual([]);
         if (await page.locator("cf-code-editor").count()) {
           expect(admitted).toBe(true);
@@ -818,10 +826,6 @@ describe("a page without its first content", { ignore: unavailable }, () => {
         const shown = await recordPage(page);
         let workers = 0;
         page.on("worker", () => workers++);
-        let redrawn = 0;
-        page.on("console", (message) => {
-          if (message.text().includes("was drawn again")) redrawn++;
-        });
         const core = Promise.withResolvers<void>();
         await page.route("**/*.wasm", async (route) => {
           await core.promise;
@@ -871,7 +875,7 @@ describe("a page without its first content", { ignore: unavailable }, () => {
         await page.getByRole("button", { name: "Save draft" }).click();
         await page.locator('p:text-is("Milk")').waitFor();
         expect(await kept.count()).toBe(1);
-        expect([opened.length, workers, redrawn]).toEqual([2, 1, 0]);
+        expect([opened.length, workers]).toEqual([2, 1]);
         expect(await page.getByText("Reload to try again.").count()).toBe(0);
         expect(await shown()).toEqual(["shell", "shell interrupted", "shell"]);
       });
@@ -931,6 +935,79 @@ describe("a page without its first content", { ignore: unavailable }, () => {
         await page.reload();
         await stored.waitFor();
         expect(await stored.allInnerTexts()).toEqual(["Milk"]);
+      });
+    });
+  }
+
+  for (const replaced of [false, true]) {
+    const change = replaced
+      ? "the worker draws another screen"
+      : "a new row comes before it";
+    it(`sends a press on the server's drawing to its own row if ${change}`, async () => {
+      const source = new URL("./newest-first.fixture.tsx", import.meta.url);
+      await exerciseInstance(source, async (page) => {
+        const add = page.getByRole("button", { name: "Add" });
+        const tasks = page.locator("p", { hasText: "Task" });
+        const press = page.getByRole("button", { name: "Press 2" });
+        await add.click();
+        await page.getByText("Task 1: 0").waitFor();
+        await add.click();
+        await page.getByText("Task 2: 0").waitFor();
+
+        let drawing: Uint8Array<ArrayBuffer> | undefined;
+        let old: Uint8Array<ArrayBuffer> | undefined;
+        let newer = Promise.withResolvers<void>();
+        await cutConnections(page, [], (bytes) => {
+          if (typeof bytes === "string") return bytes;
+          const message = decodeServerMessage(new Uint8Array(bytes));
+          if (message.kind === "frame" && message.deltas.length) {
+            newer.resolve();
+          }
+          if (message.kind !== "first" || !message.changes) return bytes;
+          drawing = message.changes;
+          return old
+            ? Buffer.from(encodeMessage({ ...message, changes: old }))
+            : bytes;
+        });
+        await page.reload();
+        await press.waitFor();
+        if (replaced) {
+          // The next drawing is older than its rows. In the worker's screen
+          // the new row has the number of the pressed one.
+          await add.click();
+          await page.getByText("Task 3: 0").waitFor();
+          old = drawing;
+        }
+        expect(drawing).toBeDefined();
+
+        const core = Promise.withResolvers<void>();
+        await page.route("**/*.wasm", async (route) => {
+          await core.promise;
+          await route.continue();
+        });
+        await page.reload();
+        await press.waitFor();
+        expect(await tasks.allInnerTexts()).toEqual(["Task 2: 0", "Task 1: 0"]);
+        if (!replaced) {
+          const other = await page.context().newPage();
+          await other.goto(page.url());
+          newer = Promise.withResolvers();
+          await other.getByRole("button", { name: "Add" }).click();
+          await other.getByText("Task 3: 0").waitFor();
+          await newer.promise;
+        }
+        await press.click();
+        core.resolve();
+        // The local press and the other tab's insertion can appear in either order.
+        await page.getByText("Task 2: 1").waitFor();
+        await page.getByText("Task 3: 0").waitFor();
+        expect(await tasks.allInnerTexts()).toEqual([
+          "Task 3: 0",
+          "Task 2: 1",
+          "Task 1: 0",
+        ]);
+        expect(await page.getByRole("alert").count()).toBe(0);
+        return { redrawn: replaced ? 1 : 0 };
       });
     });
   }
@@ -1433,12 +1510,13 @@ describe("a page without its first content", { ignore: unavailable }, () => {
           expect(await message.count()).toBe(0);
         }
         const bytes = await refusal.promise;
-        refused = true;
         sockets[sessions - 1].send(bytes);
         await message.waitFor();
         // The page learns about the first action, and can go on with the second
         // one, when the view is gone.
+        // Replies to reads triggered by the refusal follow the held frames.
         for (const next of held) sockets[sessions - 1].send(next);
+        refused = true;
         // Longer than the longest wait between two attempts.
         for (let i = 0; i < 12; i++) {
           await page.clock.runFor(5_000);
@@ -1466,6 +1544,91 @@ describe("a page without its first content", { ignore: unavailable }, () => {
       });
     });
   }
+
+  it("keeps an action of the earlier visit while the server refuses the view", async () => {
+    await exerciseInstance(
+      new URL("./session-list.fixture.tsx", import.meta.url),
+      async (page) => {
+        const input = page.locator("cf-input input");
+        await input.waitFor();
+        const earlier = await cutConnections(page);
+        await page.reload();
+        await input.pressSequentially("Milk");
+        await page.locator('span:text-is("Milk")').waitFor();
+
+        // The action waits for a connection. A new build then replaces the
+        // page, which saves the action for the next visit.
+        const back = Promise.withResolvers<void>();
+        await page.route("**/.well-known/cf-server", async (route) => {
+          await back.promise;
+          await route.continue();
+        });
+        let refusing = true;
+        const later = await cutConnections(page, [{
+          before: "welcome",
+          message: {
+            kind: "refused",
+            reason: "update-required",
+            features: [],
+          },
+        }], (bytes) => {
+          if (typeof bytes === "string" || bytes[5] !== 4 || !refusing) {
+            return bytes;
+          }
+          const first = decodeServerMessage(new Uint8Array(bytes));
+          if (first.kind !== "first") return bytes;
+          const { seq, subId, requestId } = first;
+          return Buffer.from(encodeMessage({
+            kind: "refusal",
+            seq,
+            subId,
+            requestId,
+            reason: "refused",
+          }));
+        });
+        await Promise.all(earlier.sockets.map((socket) => socket.close()));
+        await page.getByText("Connection interrupted.").waitFor();
+        await page.getByRole("button", { name: "Add item" }).click();
+        const reloaded = page.waitForEvent("load");
+        back.resolve();
+        await reloaded;
+        await page.getByText(viewRefusalMessage()).waitFor();
+
+        // The server shows the view again.
+        refusing = false;
+        await later.sockets.at(-1)!.close();
+        const item = page.locator('p:text-is("Milk")');
+        await item.waitFor();
+        expect(await item.count()).toBe(1);
+      },
+    );
+  });
+
+  it("keeps the press that the busy worker has when the session ends (CONN-21)", async () => {
+    await exerciseInstance(list, async (page) => {
+      const input = page.locator("cf-input input");
+      await input.waitFor();
+      await page.addInitScript(installWorkerHold);
+      const { sockets } = await cutConnections(page);
+      await page.reload();
+      await input.fill("Milk");
+      await page.locator('span:text-is("Milk")').waitFor();
+      await page.evaluate("worker.held = []");
+      await page.getByRole("button", { name: "Add item" }).click();
+      for (const socket of sockets) {
+        socket.send(Buffer.from(encodeControl({
+          kind: "closing",
+          reason: "features",
+        })));
+      }
+      const reloaded = page.waitForEvent("load");
+      await page.evaluate(releaseWorker);
+      await reloaded;
+      const item = page.locator('p:text-is("Milk")');
+      await item.waitFor();
+      expect(await item.count()).toBe(1);
+    });
+  });
 
   it("sends an action of the earlier visit once after a restart", async () => {
     await exerciseInstance(
@@ -1766,6 +1929,53 @@ async function pressWithoutConnection(
   return { later, found };
 }
 
+/**
+ * Installs a pattern and visits the root of its space, then another instance.
+ * With `shows`, each of them shows a third instance first.
+ */
+async function visitRootAndInstance(
+  source: string,
+  shows: boolean,
+  visit: (page: Page) => Promise<void>,
+) {
+  const owner = ownerWithSeed();
+  await withDirectory(
+    owner.key,
+    owner.key.did,
+    async ({ url, identity }, _, assets) => {
+      const key = join(dirname(assets), "owner.key");
+      await Deno.writeFile(key, owner.seed, { mode: 0o600 });
+      const own = await board(url, identity, owner, source);
+      const other = await own.create(false);
+      if (shows) {
+        const card = await own.create(false);
+        for (const page of [own.root, other]) {
+          await show(own.driver, page, card);
+        }
+      }
+      await own.driver.close();
+      const base = new URL(url);
+      const space = didFromDigest(Uint8Array.fromHex(own.space));
+      await chrome(async (page) => {
+        for (const instance of ["~root", `cfrow1:${other}`]) {
+          const address = `cf://${base.host}/${space}/${instance}`;
+          await page.goto(rowLocation(base, { address, embed: false }).href);
+          if (instance === "~root") {
+            await page.getByLabel("Identity key file").setInputFiles(key);
+          }
+          await visit(page);
+        }
+      });
+    },
+    installBuild("../shell/src/row/start.ts"),
+    false,
+    {},
+    "commonfabric-row-server",
+    // The directory's space, the page's one, and the home of the visitor.
+    3,
+  );
+}
+
 describe("directory instances", { ignore: unavailable }, () => {
   for (const standalone of [true, false]) {
     const location = standalone
@@ -1819,6 +2029,71 @@ describe("directory instances", { ignore: unavailable }, () => {
         await message.waitFor();
       },
     );
+  });
+  for (const shows of [false, true]) {
+    const beside = shows ? " beside an instance" : "";
+    it(`draws a part that keeps a session field${beside}`, async () => {
+      const source = `
+import {handler,pattern,UI,type Default,type InstanceRef,type PatternState,type PerSession} from "@commonfabric/pattern-language";
+type Entry = {card: InstanceRef<{title: string}>};
+type State = {title: Default<string,"Card">; cards: Default<Entry[],[]>};
+const add = handler<Entry,State>(({card},s)=>{s.cards.push({card});});
+type Open = {open: PerSession<Default<boolean,false>>};
+const toggle = handler<void,Open>((_,s)=>{s.open=!s.open;});
+const Details = pattern((s:PatternState<Open>)=>({
+  [UI]: <button onClick={toggle(s)}>{s.open ? "Close" : "Open"}</button>
+}));
+export const Page = pattern((s:PatternState<State>)=>({
+  title: s.title, add: add(s),
+  [UI]: <main><Details/>${
+        shows ? "{s.cards.map(({card})=><section>{card}</section>)}" : ""
+      }</main>
+}));`;
+      await visitRootAndInstance(source, shows, async (page) => {
+        const exact = true;
+        const closed = page.getByRole("button", { name: "Open", exact });
+        const open = page.getByRole("button", { name: "Close", exact });
+        // The card on the page draws the part once more.
+        await closed.nth(shows ? 1 : 0).waitFor();
+        await closed.first().click();
+        await open.waitFor();
+        expect(await closed.count()).toBe(shows ? 1 : 0);
+      });
+    });
+  }
+  it("keeps the session fields of two uses of a part apart", async () => {
+    const source = `
+import {handler,pattern,UI,type Default,type PatternState,type PerSession} from "@commonfabric/pattern-language";
+type Open = {open: PerSession<Default<boolean,false>>};
+type Count = {count: PerSession<Default<number,0>>};
+const toggle = handler<void,Open>((_,s)=>{s.open=!s.open;});
+const count = handler<void,Count>((_,s)=>{s.count+=1;});
+const Part = pattern((s:PatternState<Open & Count>)=>({
+  [UI]: <p>{s.open ? "open" : "closed"} {s.count}<button onClick={count(s)}>Count</button></p>
+}));
+const Own = pattern((_:PatternState<{}>)=>({[UI]: <section><Part/></section>}));
+export default pattern((s:PatternState<Open>)=>({
+  [UI]: <main><Part open={s.open}/><Own/><button onClick={toggle(s)}>Page</button></main>
+}));`;
+    await visitRootAndInstance(source, false, async (page) => {
+      const parts = page.locator("p").filter({ hasText: "Count" });
+      const shown = async (passed: string, own: string) => {
+        await parts.nth(0).getByText(passed).waitFor();
+        await parts.nth(1).getByText(own).waitFor();
+      };
+      const press = (name: string, nth = 0) =>
+        page.getByRole("button", { name, exact: true }).nth(nth).click();
+      await shown("closed 0", "closed 0");
+      await press("Count", 1);
+      await shown("closed 0", "closed 1");
+      await press("Page");
+      await shown("open 0", "closed 1");
+      await press("Count");
+      await press("Count");
+      await shown("open 2", "closed 1");
+      await press("Page");
+      await shown("closed 2", "closed 1");
+    });
   });
   it("commits a present or absent optional session draft", async () => {
     await exerciseInstance(

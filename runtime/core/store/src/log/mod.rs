@@ -5,6 +5,8 @@
 pub(crate) mod arguments;
 mod codec;
 mod history;
+mod rights;
+pub use rights::LaterRights;
 
 use std::collections::BTreeMap;
 
@@ -24,8 +26,9 @@ use crate::{
 pub use codec::CodecError;
 pub(crate) use history::rebuild_with_senders;
 pub use history::{
-    RebuiltState, RenderState, batch_header, batch_time, history_floor, last_time, read_batch,
-    rebuild_at_batch, rebuild_at_positions, rebuild_render, trim_batch_log,
+    BatchChanges, RebuiltState, RenderState, batch_changes, batch_header, batch_time,
+    history_floor, last_time, read_batch, rebuild_at_batch, rebuild_at_positions, rebuild_render,
+    trim_batch_log,
 };
 
 /// The identity and positions assigned to a committed batch.
@@ -127,35 +130,6 @@ impl EventOutcome {
                 _ => false,
             },
         }
-    }
-
-    /// This outcome with the class of [`ReasonClass::recorded`], if that is
-    /// another class than the one that the sender is told.
-    pub(crate) fn recorded(&self) -> Option<Self> {
-        let class = match self {
-            Self::Refused(RefusalReason::Denied(reason)) => reason.class(),
-            Self::Invocation { receipt, .. } => match &receipt.disposition {
-                Disposition::Refused { reason } => reason.class(),
-                _ => return None,
-            },
-            _ => return None,
-        };
-        let recorded = class.recorded();
-        if recorded == class {
-            return None;
-        }
-        let reason = RefusalReason::class(recorded);
-        Some(match self {
-            Self::Invocation { receipt, applied } => {
-                let mut receipt = receipt.clone();
-                receipt.disposition = reason.disposition();
-                Self::Invocation {
-                    receipt,
-                    applied: *applied,
-                }
-            }
-            _ => Self::Refused(reason),
-        })
     }
 
     /// Replaces a provisional decision after a failed commit check.
@@ -491,6 +465,8 @@ pub enum PlaneRecord {
         #[serde(with = "serde_bytes")]
         instance: [u8; 32],
     },
+    /// Member position just before a handler wrote the member relation.
+    Membership { previous: u64 },
 }
 
 /// The sole history record for a commit (STORE-31).
@@ -672,20 +648,17 @@ mod outcome_tests {
             applied: false,
         };
         outcome.record_invocation(Some(held));
-        let recorded = outcome.recorded().unwrap();
-        for (entry, expected) in [(outcome, class), (recorded, ReasonClass::Policy)] {
-            let EventOutcome::Invocation { receipt, applied } = entry else {
-                unreachable!()
-            };
-            assert!(!applied);
-            assert_eq!(
-                receipt.disposition,
-                RefusalReason::class(expected).disposition()
-            );
-            let shown = receipt.observation.unwrap();
-            assert_eq!(shown.id, 0);
-            assert_eq!(shown.label, decision);
-        }
+        let EventOutcome::Invocation { receipt, applied } = outcome else {
+            unreachable!()
+        };
+        assert!(!applied);
+        assert_eq!(
+            receipt.disposition,
+            RefusalReason::class(class).disposition()
+        );
+        let shown = receipt.observation.unwrap();
+        assert_eq!(shown.id, 0);
+        assert_eq!(shown.label, decision);
     }
 
     #[test]

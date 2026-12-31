@@ -1,7 +1,8 @@
 /**
- * Times FabriChat, Lunch Poll, Home and a new person's first visit in the web
- * page of this checkout against those of an accepted version on the same machine,
- * and fails when a step takes longer, or moves more bytes, than the limits allow.
+ * Times FabriChat, Lunch Poll and Home, a new person's first visit, writes by
+ * several people at once, and an edit that many people watch, against those of an
+ * accepted version on the same machine. Fails when a step takes longer, or moves
+ * more bytes, than the limits allow.
  */
 
 import { parseArgs } from "@std/cli/parse-args";
@@ -34,6 +35,19 @@ import {
   type VisitTimes,
 } from "./bench-first-visit.ts";
 import { summarize } from "./bench-stats.ts";
+import {
+  dataName as watchersData,
+  timeWatchersApart,
+  watcherCounts,
+  type WatcherTimes,
+} from "./bench-watchers.ts";
+import {
+  dataName as writersData,
+  type PreparedWriters,
+  prepareWriters,
+  timeWriters,
+  type WriterTimes,
+} from "./bench-writers.ts";
 
 const usage = `deno task bench-apps-guard [--baseline COMMIT] [--limit PERCENT]
   [--bytes-limit PERCENT] [--iterations 7] [--output FILE] [--report-only]
@@ -51,6 +65,18 @@ search builds and times versions between the baseline and this checkout, first
 the one that --passed names, and starts none that would exceed
 --search-minutes. A single commit that is left is timed once more, with the
 version before it. These two have time of their own.`;
+
+/** The edits that are timed for each number of watchers on each server. */
+const watchedEdits = 30;
+
+/**
+ * How many servers time the watched edits in one run. On some machines a server
+ * is faster or slower by a fifth for as long as it runs.
+ */
+const watchedServers = 3;
+
+/** Names the generated data of all programs. */
+const data = [dataName, writersData, watchersData].join(", ");
 
 /** What a report calls each step of the apps. */
 const appActions = Object.fromEntries(
@@ -82,12 +108,41 @@ const visitActions: Record<typeof visitSteps[number], string> = {
   enter: "Open a first FabriChat room",
 };
 
+/** What a report calls each end of the writes by several people. */
+const writeActions = {
+  "votes.saved": "Save 100 votes that ten people cast at once in Lunch Poll",
+  "votes.seen": "See 100 votes that ten people cast at once in Lunch Poll",
+  "messages.sent":
+    "See your own of eight messages that four people send at once in FabriChat",
+  "messages.seen":
+    "See eight messages that four other people send at once in FabriChat",
+  "edits.saved": "Save an edit while people steadily edit 20 shared notes",
+  "edits.seen":
+    "See another person's edit while people steadily edit 20 shared notes",
+};
+
+/** What a report calls each end of an edit that many people watch. */
+const watchActions = Object.fromEntries(
+  watcherCounts.flatMap((count) => [
+    [
+      `watchers${count}.saved`,
+      `Save an edit of a shared note that ${count} other people have open`,
+    ],
+    [
+      `watchers${count}.seen`,
+      `Show an edit of a shared note to all ${count} people who have it open`,
+    ],
+  ]),
+);
+
 /** What a report calls each step. The names identify the actions, so keep them. */
 const actions = {
   ...appActions,
   ...Object.fromEntries(
     visitSteps.map((step) => ["visit." + step, visitActions[step]]),
   ),
+  ...writeActions,
+  ...watchActions,
 };
 
 /** The middle time and byte count of some samples. */
@@ -99,7 +154,7 @@ const middle = (samples: Timed[]) => ({
 /** The middle time and byte count of each step of each app. */
 export function appsRun(times: AppTimes): Run {
   return {
-    data: dataName,
+    data,
     values: Object.fromEntries(
       Object.entries(times).flatMap(([name, samples]) =>
         steps.map((step) => [`${name}.${step}`, middle(samples[step])])
@@ -111,9 +166,48 @@ export function appsRun(times: AppTimes): Run {
 /** The middle time and byte count of each step of a first visit. */
 export function visitRun(times: VisitTimes): Run {
   return {
-    data: dataName,
+    data,
     values: Object.fromEntries(
       visitSteps.map((step) => ["visit." + step, middle(times[step])]),
+    ),
+  };
+}
+
+/** The middle time and byte count of each end of one load of writes. */
+export function writersRun<L extends keyof WriterTimes>(
+  load: L,
+  times: WriterTimes[L],
+): Run {
+  return {
+    data,
+    values: Object.fromEntries(
+      Object.entries<Timed[]>(times).map((
+        [end, samples],
+      ) => [`${load}.${end}`, middle(samples)]),
+    ),
+  };
+}
+
+/**
+ * The time and byte count of each end of the watched edits: the average over the
+ * servers of the middle of each server's samples.
+ */
+export function watchersRun(servers: WatcherTimes[]): Run {
+  const average = (samples: Timed[][]) => {
+    const middles = samples.map(middle);
+    const mean = (key: "ms" | "bytes") =>
+      middles.reduce((sum, value) => sum + value[key], 0) / middles.length;
+    return { ms: mean("ms"), bytes: mean("bytes") };
+  };
+  return {
+    data,
+    values: Object.fromEntries(
+      servers[0].flatMap(({ watchers }, i) =>
+        (["saved", "seen"] as const).map((end) => [
+          `watchers${watchers}.${end}`,
+          average(servers.map((times) => times[i][end])),
+        ])
+      ),
     ),
   };
 }
@@ -150,6 +244,7 @@ export function appsBenchmark(
 ): Benchmark {
   const prepared = new Map<string, Prepared>();
   const visited = new Map<string, PreparedVisit>();
+  const writers = new Map<string, PreparedWriters>();
   return {
     name: "Apps",
     actions,
@@ -167,20 +262,40 @@ export function appsBenchmark(
       ...["docs", "dashboard", "skills", ".github", "*.md"]
         .map((path) => ":!" + path),
     ],
-    versionMinutes: 30,
+    versionMinutes: 45,
     async prepare(root) {
       const version = {
         assets: await build(root, temp),
         binary: join(target(root), "release/cf"),
         patterns: join(root, "patterns"),
       };
-      prepared.set(root, await prepareApps(version, temp));
+      const filled = await prepareApps(version, temp);
+      prepared.set(root, filled);
       visited.set(root, await prepareVisit(version, temp));
+      writers.set(root, await prepareWriters(filled, temp));
     },
     programs: [
       async (root) => appsRun(await timeApps(prepared.get(root)!, iterations)),
       async (root) =>
         visitRun(await timeVisits(visited.get(root)!, iterations)),
+      // Both versions start each load together, so that both time it while the
+      // other one has the same work.
+      ...(["votes", "messages", "edits"] as const).map(
+        (load) => async (root: string) =>
+          writersRun(
+            load,
+            await timeWriters(load, writers.get(root)!, iterations),
+          ),
+      ),
+      async (root) => {
+        const servers: WatcherTimes[] = [];
+        for (let i = 0; i < watchedServers; i++) {
+          servers.push(
+            await timeWatchersApart(prepared.get(root)!.version, watchedEdits),
+          );
+        }
+        return watchersRun(servers);
+      },
     ],
   };
 }

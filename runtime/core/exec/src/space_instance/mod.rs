@@ -1,6 +1,8 @@
 //! The reserved space instance. The directory opens it under the space
 //! writer lock before routing any messages or evaluating stored plans.
 
+mod access;
+pub use access::{HandlerMembership, access_acts, captured_principal};
 pub mod admin;
 mod collections;
 pub use collections::{collection_defaults, initial_occurrence};
@@ -148,6 +150,32 @@ impl SpaceInstance {
         Ok(space)
     }
 
+    /// The space as it is now, for a read on `store`, which is a copy of this
+    /// space's store. What the space computes on demand is empty in it, because
+    /// a value from an earlier position must not reach the space.
+    pub fn reading_copy(&self, store: Store) -> Self {
+        Self {
+            store,
+            metadata: self.metadata,
+            founder: self.founder,
+            journal: None,
+            position: self.position,
+            admin: self.admin.reading_copy(),
+            settings: self.settings,
+            changes: OnceLock::new(),
+            releases: OnceLock::new(),
+            last_change: self.last_change,
+            call: None,
+            signer: None,
+            fenced: self.fenced,
+        }
+    }
+
+    /// The saved plans of the space, to compare with those of a later moment.
+    pub fn code(&self) -> Code {
+        Code(self.admin.versions.clone())
+    }
+
     /// Returns the store for reads made under the directory's writer turn.
     pub fn store(&self) -> &Store {
         &self.store
@@ -271,6 +299,7 @@ impl From<commonfabric_core_store::members::Change> for MembershipChange {
                 Cause::Redemption(id) => ChangeCause::Redemption(id),
                 Cause::Projection => ChangeCause::Projection,
             },
+            pattern: c.pattern,
             surface: c.evidence.map(|e| e.surface),
             evidence_digest: c.evidence.map(|e| e.digest),
         }

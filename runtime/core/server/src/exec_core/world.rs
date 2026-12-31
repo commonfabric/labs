@@ -280,6 +280,11 @@ pub(super) struct Hydration<'a, 'plan> {
     pub demand: &'a mut Demand,
 }
 
+/// How many threads load the rows of a plan's relations at most.
+pub(crate) fn loaders() -> usize {
+    std::thread::available_parallelism().map_or(1, |n| n.get().min(4))
+}
+
 pub(super) fn promote_with(
     dependencies: &engine::Dependencies,
     image: &mut MemoryImage,
@@ -317,7 +322,7 @@ pub(super) fn promote_with(
         false
     };
     let width = if parallel {
-        std::thread::available_parallelism().map_or(1, |n| n.get().min(4))
+        store.readers_for(loaders()).max(1)
     } else {
         1
     };
@@ -785,22 +790,25 @@ impl Projected<'_> {
         query.store.read_accounted(|s| {
             for r in relations {
                 let k = key(self.plan, r);
-                // The page may read only a window of these rows, so take the next
-                // expiry from the store. It can be that of another instance's row.
-                let end = s.next_expiry(k, (time as i64).saturating_sub(1))?;
+                let scope = directory.collection_scope(
+                    r,
+                    self.plan.relations[&r].scope,
+                    query.actor.principal,
+                );
+                // An expiry outside the page can change the next window.
+                let end = s.scoped_expiry(k, scope, (time as i64).saturating_sub(1))?;
                 expiry.include(ProviderExpiry::row(end, time));
-                let owner = directory.collection_instance(r);
-                if !s.uses_derived_labels(k, &owner)? {
+                if !s.uses_derived_labels(k, scope)? {
                     fallback.insert(r);
                     continue;
                 }
                 let fields = &self.plan.relations[&r].fields;
                 let reads = |id| fields.contains_key(&FieldId(id));
-                s.projection_admitted(k, &owner, reads, |id| {
+                s.projection_admitted(k, scope, reads, |id| {
                     classes.borrow_mut().insert(id);
                     true
                 })?;
-                counts.insert(r, query.collection_len(s, k, &owner)?);
+                counts.insert(r, query.collection_len(s, k, scope)?);
                 // A candidate-only page can hide a dangling reference on a
                 // rejected row. Check every required link before narrowing.
                 for (&id, field) in &self.plan.relations[&r].fields {
@@ -825,10 +833,14 @@ impl Projected<'_> {
                         )
                         || !s.collection_references(
                             k,
-                            &owner,
+                            scope,
                             id.0,
                             key(self.plan, target),
-                            &directory.collection_instance(target),
+                            directory.collection_scope(
+                                target,
+                                self.plan.relations[&target].scope,
+                                query.actor.principal,
+                            ),
                         )?
                     {
                         fallback.insert(r);
@@ -895,8 +907,9 @@ impl Projected<'_> {
         let mut failure = None;
         let result = query.store.read_accounted(|s| {
             for &r in relations.intersection(&targets) {
-                let owner = directory.collection_instance(r);
-                let ids = s.collection_ids(key(plan, r), &owner)?;
+                let scope =
+                    directory.collection_scope(r, plan.relations[&r].scope, query.actor.principal);
+                let ids = s.collection_ids(key(plan, r), scope)?;
                 for id in ids {
                     if projection.references.insert(id, r).is_some() {
                         return Err(binding::Error::Format("Duplicate row identity"));
@@ -904,9 +917,10 @@ impl Projected<'_> {
                 }
             }
             for &r in &relations {
-                let owner = directory.collection_instance(r);
+                let scope =
+                    directory.collection_scope(r, plan.relations[&r].scope, query.actor.principal);
                 let mut count = 0;
-                s.scan_selected(key(plan, r), Some(&owner), |batch| {
+                s.scan_selected(key(plan, r), Some(scope), |batch| {
                     count += batch.len();
                     let mut rows = Vec::with_capacity(batch.len());
                     for row in batch {
@@ -1000,10 +1014,11 @@ impl Worlds {
             return None;
         }
         let reader = read.host.reader(read.actor.principal, read.policy.instance);
-        if reader.selection.directory.is_none() {
-            // A configured page has no single owner to seek. Its complete
+        if reader.selection.directory.is_none() || plan.relations[&relation].scope == Scope::PerUser
+        {
+            // A configured page can have many owners. A personal input has a
+            // different owner from the shared collection. The complete
             // projection has already selected the reader's identifiers.
-            // Reuse that bounded set even if many sibling rows are loaded.
             if !entry.loaded.contains(&relation) {
                 return None;
             }
@@ -1232,7 +1247,7 @@ impl Worlds {
             let row = entry.pages.rows.get(&key)?;
             let count = *entry.inspected.get(&k.relation)?;
             let kept = entry.pages.rows.keys().filter(|(r, _)| *r == k).count();
-            (kept < count).then_some(row)
+            (row.partition == 0 && row.owner == instance && kept < count).then_some(row)
         })
     }
 
@@ -1245,6 +1260,9 @@ impl Worlds {
         k: RelationKey,
         before: image::Row,
     ) -> Option<ReleasedPage> {
+        if before.partition != 0 {
+            return None;
+        }
         let key = (k, before.id);
         let after = image::Row::from(store.read_accounted(|s| s.get(k, &before.id)).ok()??);
         if PageRows::cost(&after) > PageRows::cost(&before) {
@@ -1278,7 +1296,7 @@ impl Worlds {
                     pages: PageRows::default(),
                 });
                 for (&key, row) in &entry.pages.rows {
-                    if key.0 == k && row.owner == after.owner {
+                    if key.0 == k && row.partition == 0 && row.owner == after.owner {
                         page.pages.remember(key, row);
                     }
                 }

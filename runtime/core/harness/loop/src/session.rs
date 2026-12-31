@@ -1260,6 +1260,18 @@ impl Harness {
             })
     }
 
+    /// Only opened providers can speak for a person. An optional provider
+    /// left out at opening contributes no identity to a typed command.
+    pub fn delegation_issuers(&self, session: &SessionId) -> Result<Vec<String>, Failure> {
+        let live = self.live(session)?;
+        let issuers: BTreeSet<_> = live
+            .providers
+            .iter()
+            .filter_map(|opened| opened.provider.delegation_issuer())
+            .collect();
+        Ok(issuers.into_iter().map(str::to_owned).collect())
+    }
+
     /// The run in flight of a session this process holds, or `None`.
     pub fn view(&self, session: &SessionId) -> Option<RunView> {
         let live = self.live(session).ok()?;
@@ -1318,7 +1330,7 @@ impl Harness {
         let mut decisions = Vec::new();
         let mut refused = false;
         let mut check = |subject, label: &Label| {
-            if mode != EnforcementMode::Disabled && !labels::within(label, ceiling) {
+            if mode != EnforcementMode::Disabled && !labels::observable(label, ceiling) {
                 refused |= enforcing(mode);
                 decisions.push(Decision {
                     reason: None,
@@ -1362,6 +1374,9 @@ impl Harness {
                 Some(stated) => labels::join(stated, default),
                 None => default.clone(),
             };
+            if let Some(binding) = &part.evidence {
+                labels::include_caveats(&mut label, &binding.label);
+            }
             check(Subject::PromptPart(index as u32), &label);
             if let Some(prompt) = &prompt {
                 labels::include_inputs(&mut label, prompt);
@@ -1370,10 +1385,11 @@ impl Harness {
                 Some(prior) => labels::join(&prior, &label),
                 None => label.clone(),
             });
-            // A slot binding must come from a configured surface, cover the
+            // A slot binding must match a held capture, cover the
             // bytes of this part, and name a capture unused by other turns.
             let evidence = part
                 .evidence
+                .filter(|_| labels::accepts_role(&label, part.role))
                 .filter(|evidence| {
                     evidence
                         .capture()
@@ -1394,7 +1410,7 @@ impl Harness {
                         })
                 });
             accepted.push(RecordedPart {
-                role: labels::role(part.role, evidence.is_some()),
+                role: labels::role(&label, part.role, evidence.is_some()),
                 content: part.content,
                 raw: Some(RecordedPartRaw {
                     stated_role: part.role,

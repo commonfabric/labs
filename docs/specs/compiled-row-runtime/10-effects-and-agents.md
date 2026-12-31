@@ -44,7 +44,7 @@ A sink's declaration holds:
 | --- | --- |
 | Name and connector | Which connector handles a request |
 | Request and response types | What the core encodes and decodes at the boundary |
-| Recipient | Who learns what the sink receives: the service of the deployment alone, or everyone. It decides what a request may carry (EFFECT-2) |
+| Recipient | Who learns what the sink receives: the service of the deployment alone, or everyone. It decides what a request may carry (LABEL-8) |
 | Evidence | The integrity that a response carries. Its readers and its release rules are those of the request |
 | Repeatable | Whether issuing a request again changes nothing outside |
 | Idempotency | Whether the sink honors an idempotency key |
@@ -59,15 +59,6 @@ A sink's declaration holds:
   its value reads as an error. The identity of a sink is a digest of the
   service's name, its kind and the response headers it may return, so stored
   responses stay with the service when its address changes.
-- **EFFECT-2.** The recipient of a sink is a property of the sink, checked at
-  the boundary. The person who asks has to be allowed to read what the request
-  carries. That is enough where only the service of the deployment learns it. If
-  the recipient is everyone, everybody has to be allowed to read it too, for
-  example through a release rule of its label. The integrity of a request, such
-  as who typed a text in it, does not count. Data without declared readers has
-  no label that names the readers of its space. So a sink whose recipient is
-  everyone takes requests only from a space that everybody may read, at the
-  commit and again at each attempt.
 - **EFFECT-3.** The core holds no credential. The server host adds the
   credential to a request after the commit that enqueued it is durable.
 - **EFFECT-4.** A response is decoded against the sink's response type where
@@ -112,7 +103,7 @@ firings with no session-event ancestor).
   keeps its own writes.
 - **EFFECT-9.** The payload's label includes the handler's branch label
   (LABEL-30). If the person of the event may not send it to the sink
-  (EFFECT-2), the commit check refuses the event.
+  (LABEL-8), the commit check refuses the event.
 - **EFFECT-10.** The idempotency key is minted by the recipe of DATA-17 from
   the event's ingress identifier, the site, and the ordinal. An event
   delivered again produces the same request with the same key.
@@ -123,7 +114,7 @@ firings with no session-event ancestor).
   2. **Verify again.** At dispatch the dispatcher checks, against current
      state, that the payload matches its digest, that the principal may still
      send it to the sink and the sink still takes requests of this space
-     (EFFECT-2), that the request has not expired or been canceled, and for the
+     (LABEL-8), that the request has not expired or been canceled, and for the
      request of a handler that the principal still has the roles for the
      act and its answer (EFFECT-8).
   3. **Reserve.** An attempt record is written and synced (and journaled in
@@ -184,7 +175,13 @@ firings with no session-event ancestor).
   cannot. The last request, response or event of a turn can take longer. An event
   that waits for the space runs before the next of these turns, so it does not
   wait for all of them. A response counts until the space has recorded its
-  timeout, so none is lost because the space was busy at its deadline.
+  timeout, so none is lost because the space was busy at its deadline. Where a
+  turn runs the events of several responses or of a rule, one publication shows
+  their commits together, so the pages that show them are computed once. A commit
+  waits for this at most 50 ms and the step that is running then. The pages see
+  the commits in the order in which they were stored. The event of a single
+  response is published at once. If a rule of another space reads this one, each
+  commit has its own publication, which names the person who caused it.
 - **EFFECT-88.** The handler that receives a response has no state and no
   effects: it can pass the response on and do nothing else. The compiler writes
   this handler, and no author can name another one. A space refuses a new plan
@@ -197,9 +194,8 @@ firings with no session-event ancestor).
 - **EFFECT-16.** A handler can cancel a request that has no attempt reserved.
   Canceling a reserved attempt signals the connector and does not change what
   the egress record says was sent.
-- **EFFECT-17.** A request to a sink leaves on a tick. A sink that can
-  receive, in one wave, data whose label does not flow to it is given a fixed
-  delay, as LABEL-55 states.
+- **EFFECT-17.** A request to a sink leaves on a tick, without a fixed
+  delay (LABEL-55).
 - **EFFECT-18.** Handlers do not wait. A handler that needs a response ends
   after it enqueues the request, and the response's event runs another
   handler (EFFECT-88). Work that would be a long loop in a handler is a
@@ -259,7 +255,7 @@ declares one.
   that person's partition (LABEL-44). Whoever may read a request may ask for
   it, and exactly these people read its answer.
 - **EFFECT-23.** Whoever reads the value has to be allowed to send its request
-  to the sink (EFFECT-2). Otherwise the request is not issued, and the value
+  to the sink (LABEL-8). Otherwise the request is not issued, and the value
   reads as an error that says so. A session that reads for another person
   (IDENT-24) can ask with the access of either of the two. The request has the
   access of its own principal if that is enough, and otherwise that of the
@@ -513,13 +509,17 @@ leaves from a handler's commit.
   Without a command the request gives its run no authority to change anything
   ([AGENT-30](26-agent-harness.md)). The
   result the run supplies is checked against the result's type and becomes the
-  response row, and a run that fails or is canceled gives an error. A harness
-  that ends a request without a run records the reason as plain text, which is
-  no JSON and so no result, and the call reads it as its `error`. While no
-  harness holds the requester's chain, the request waits and the call reads as
-  pending. When the request expires after a day, the call explains that no
-  agent answered in time. A failed or canceled run supplies the caller's
-  reason as plain text, also for a request without a result type.
+  response row. A failure gives the pattern an `error` with the caller's
+  message and a `stopClass` under the same label. The classes are `limit` for
+  a run or output limit, `gateway` for a model service failure, `canceled`
+  for a canceled request or run, `configuration` for a missing profile or
+  unusable settings, `refused` for a refusal and `other` for the rest.
+  For a typed request the worker sends the class separately from the
+  message. A plain reason without a class gives `other`. A connector that
+  times out, closes or fails gives `gateway`. A request without a result
+  type receives the message alone. While no harness holds the requester's
+  chain the call stays pending. After a day the call explains that no agent
+  answered in time.
 - **EFFECT-63.** Where a request asks for progress, the run is offered
   `report_progress` ([AGENT-16](26-agent-harness.md)), and the harness writes
   each message it reports to the request's row by the verb `report-request`,
@@ -709,9 +709,14 @@ and the server treats its events as it treats any session's.
   | `claim-request` | `requestId`, `leaseMs?` | If the request waits or its lease has ended |
   | `renew-request` | `requestId`, `leaseMs?` | From the holder, before the lease ends |
   | `report-request` | `requestId`, `message` | From the holder, before the lease ends |
-  | `settle-request` | `requestId`, `result` | From the holder, before the lease ends |
+  | `settle-request` | `requestId`, `result`, `stopClass?` | From the holder, before the lease ends |
   | `cancel-request` | `requestId` | If the request waits or is claimed |
   | `remove-request` | `requestId` | Once the pattern that asked has applied the answer |
+
+  With `stopClass` (EFFECT-62), `result` holds the caller's message. The
+  lease and outbox store the byte 0xff, the class name, a newline and the
+  message in UTF-8. Without the class they store the UTF-8 result unchanged.
+  The `requests` view shows the message under the same label as the result.
 
   The holder is the session's signing key. `leaseMs` is 30,000 if absent and at
   most 300,000. The first of `cancel-request` and `settle-request` to commit
@@ -926,7 +931,7 @@ to them.
 
 | Failure | Prevented by | Found by | Evidence |
 | --- | --- | --- | --- |
-| A request is sent with a payload whose label exceeds what the destination may receive | EFFECT-2, EFFECT-9, step 2 of EFFECT-11 | T-EFFECT-1 | C-104 |
+| A request is sent with a payload whose label exceeds what the destination may receive | LABEL-8, EFFECT-9, step 2 of EFFECT-11 | T-EFFECT-1 | C-104 |
 | An attempt in flight is marked in memory only, so a new dispatcher over the same store sends it again | EFFECT-11, EFFECT-12 | T-EFFECT-2 | C-104, A-239 |
 | A transport that throws leaves a request stuck, with no record | EFFECT-13 | T-EFFECT-3 | C-104 |
 | A send of unknown outcome to a sink without idempotency is repeated | EFFECT-12 | T-EFFECT-2 | A-149, A-239 |
@@ -943,7 +948,7 @@ to them.
 | A stream's clearance is checked when a viewer subscribes and never again | EFFECT-33 | T-EFFECT-10 | C-166 |
 | Streaming is specified against a model of a stream, with no connector, no network, and no frame | T-EFFECT-10, T-EFFECT-17 | T-EFFECT-10 | C-166 |
 | The timing of a request reveals data that does not flow to its sink | EFFECT-17, LABEL-55 | T-EFFECT-8 | A-115 |
-| What each viewer may send is interned with data classes, and classes multiply with every set of viewers | EFFECT-2, LABEL-8 | T-LABEL-15 | A-019 |
+| What each viewer may send is interned with data classes, and classes multiply with every set of viewers | LABEL-8 | T-LABEL-15 | A-019 |
 | A value with no parsable destination is admitted to a sink | EFFECT-5 | T-EFFECT-1 | C-161 |
 | A response from outside is used with no check of its type | EFFECT-4 | T-EFFECT-14 | B-002 |
 | A sink response, a row per message, or a commit per token is stored as derived state | EFFECT-31, EFFECT-32 | T-EFFECT-10 | A-034 |
@@ -1024,6 +1029,9 @@ what they receive. The harness connector runs inside the server (EFFECT-55).
   chunks in front of its end, is stored also when its deadline passed before its
   turn. The timeout of one request does not take the place of a request that waits
   to be sent.
+  A handler adds ten rows, and each sends an event. The space publishes once
+  where a commit may wait an hour for the next one, and at least ten times where
+  it may not wait.
 - **T-EFFECT-10. Streaming.** During a stream of 500 parts the store's
   binding counts zero commits and no handler runs. A viewer who is not
   cleared receives no part. A grant revoked during the stream stops delivery

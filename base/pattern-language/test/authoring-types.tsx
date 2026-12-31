@@ -91,6 +91,17 @@ export type HasSeparateExpiry = Assert<Assignable<Confidentiality[1], Friday>>;
 // @ts-expect-error The expiry is a second clause, not a third alternative.
 export type ExpiryInOr = Assert<Assignable<Friday, Alternatives[number]>>;
 
+type Risk = {
+  type: "https://commonfabric.org/cfc/atom/Caveat";
+  kind: "prompt-injection-risk-unscreened";
+  source:
+    "cfrow1:2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a";
+};
+type Sheet = Confidential<AuthoredForCurrentUser<string>, readonly [Risk]>;
+export type SheetCaveat = Assert<
+  Assignable<Metadata<Sheet>["confidentiality"][0], Risk>
+>;
+
 type Authored = AuthoredByCurrentUser<string>;
 type AuthoredFor = AuthoredForCurrentUser<string>;
 type Represented = RepresentsCurrentUser<string>;
@@ -501,6 +512,14 @@ export function issuedTasks(
       key: { version: task.version },
       ceiling: [],
     });
+    const stopClass:
+      | "limit"
+      | "gateway"
+      | "configuration"
+      | "refused"
+      | "canceled"
+      | "other"
+      | undefined = run.stopClass;
     const message: string | undefined = run.progress?.message;
     const value: ConnectorRating | undefined = run.result;
     // @ts-expect-error A verb that accepts text cannot receive a number.
@@ -510,6 +529,7 @@ export function issuedTasks(
     return {
       pending: sent.pending || perUser.pending,
       error: run.error,
+      stopClass,
       message,
       value,
     };

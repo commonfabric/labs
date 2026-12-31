@@ -217,10 +217,12 @@ impl Places {
 /// all of them.
 #[derive(Default)]
 pub(crate) struct SharedParts {
+    parent: Option<part_state::Place>,
     /// A referenced program supplies the lock for all its nested parts.
     program: Option<Arc<Program>>,
     parts: BTreeMap<(PlanHash, BTreeSet<InputId>), SharedPart>,
     policies: BTreeMap<PlanHash, PartPolicies>,
+    fields: BTreeMap<PlanHash, BTreeMap<InputId, FieldUse>>,
     /// The session fields of each sub-pattern in the page's bundle.
     session: BTreeMap<PlanHash, BTreeMap<InputId, FieldUse>>,
     /// How many contexts the page keeps, including those of the parts of its
@@ -256,6 +258,27 @@ enum Found {
 
 /// Supplies authenticated provider state and destination checks at one cut.
 pub(crate) trait Source {
+    fn reader(&self) -> Option<PrincipalId> {
+        None
+    }
+
+    fn field(
+        &mut self,
+        _at: &part_state::Address,
+        _scope: Scope,
+        _field: &FieldUse,
+    ) -> Option<Option<(Stored, FactoredLabel)>> {
+        None
+    }
+    fn restore_part_text(
+        &mut self,
+        _world: &mut commonfabric_core_exec::World,
+        _plan: &ExecutablePlan,
+        _field: commonfabric_core_store::sequencer::text::Field,
+        _labels: &mut commonfabric_core_kernel::LabelDictionary,
+    ) -> Option<()> {
+        None
+    }
     fn checked_owners(&mut self) -> Option<Vec<Owner>> {
         None
     }
@@ -269,6 +292,18 @@ pub(crate) trait Source {
     /// The lock naming the fields of the sub-patterns of this instance.
     fn session_lock(&mut self, _id: [u8; 32]) -> Option<PlanLock> {
         None
+    }
+    /// A referenced declaration and its nested parts use the lock of
+    /// their source. The page supplies the lock for its own declarations.
+    fn part_lock<'a>(
+        &mut self,
+        program: Option<&'a Program>,
+        instance: &[u8],
+    ) -> Option<Cow<'a, PlanLock>> {
+        match program {
+            Some(program) => Some(Cow::Borrowed(program.declaration().lock)),
+            None => self.session_lock(instance.try_into().ok()?).map(Cow::Owned),
+        }
     }
     /// The address of an instance, wherever it is stored.
     fn part(&mut self, id: Id) -> Option<String>;
@@ -434,7 +469,7 @@ fn walk(
                     display,
                     labels,
                     parent,
-                    (template, row, slot),
+                    (&owner, slot),
                     node,
                     trail,
                     roster,
@@ -497,6 +532,8 @@ fn part(
 
 /// The same inputs and output that a delivery gives an applied pattern.
 pub(crate) struct Applied {
+    place: Option<part_state::Place>,
+    pub state: part_state::Rows,
     pub inputs: BTreeMap<InputId, Datum>,
     pub plan: Arc<crate::plans::verified::PlanAsset>,
     pub request: BrowserSubscription,
@@ -543,7 +580,7 @@ pub(crate) fn review_path(
             .ok()?
             .into_iter()
             .filter(|owner| owner.template == template && owner.row.id.as_bytes() == &step.row);
-        let row = owners.next()?.row;
+        let owner = owners.next()?;
         if owners.next().is_some() {
             return None;
         }
@@ -553,6 +590,10 @@ pub(crate) fn review_path(
             return None;
         }
         let mut found = None;
+        let mut parts = SharedParts {
+            parent: applied.as_ref().and_then(|part| part.place.clone()),
+            ..Default::default()
+        };
         mount(
             source,
             page,
@@ -560,16 +601,20 @@ pub(crate) fn review_path(
             display,
             labels,
             0,
-            (template, &row, slot),
+            (&owner, slot),
             node,
             &trail,
             roster,
-            &mut SharedParts::default(),
+            &mut parts,
             &Selection::default(),
             &mut Failure::new("mount", Refusal::Missing),
             Some(&mut found),
         )?;
-        applied = Some(found?);
+        let mut part = found?;
+        if let Some(parent) = applied {
+            part.state.extend(parent.state);
+        }
+        applied = Some(part);
         trail = trail.application()?;
     }
     applied
@@ -585,7 +630,7 @@ fn mount(
     display: &Clearance,
     labels: &mut LabelDictionary,
     parent: u32,
-    (template, row, slot): (TemplateId, &OutputRow, usize),
+    (owner, slot): (&Owner, usize),
     node: &TemplateNode,
     trail: &Trail,
     roster: &Roster,
@@ -596,6 +641,9 @@ fn mount(
 ) -> Option<()> {
     let host = eval.plan();
     let mut inputs = BTreeMap::new();
+    let (template, row) = (owner.template, &owner.row);
+    let mut place = None;
+    let mut state = part_state::Rows::new();
     let mut selection = Cow::Borrowed(selection);
     let def = &host.templates[&template];
     let mut context = None;
@@ -649,6 +697,7 @@ fn mount(
             let mut captures = site.bindings.clone();
             captures.extend(bindings.clone());
             let mut configured = BTreeMap::new();
+            let mut choice = None;
             let (hash, program) = match site.target {
                 SubPlanTarget::Plan { hash } => (hash, parts.program.clone()),
                 SubPlanTarget::Reference { interface } => {
@@ -658,6 +707,7 @@ fn mount(
                         return None;
                     };
                     let value = row.field(field).ok()?;
+                    choice = Some(value);
                     if source.opens_parts() {
                         selection.to_mut().chosen(value, labels);
                     }
@@ -704,6 +754,11 @@ fn mount(
                 hash
             })?;
             let child = assets.entries.get(&hash)?.installed.verified();
+            let Some(view) = drawn_view(host, *sub_plan, &child) else {
+                // A place that needs an output which the part lacks has failed.
+                let output = host.interface.ref_outputs.contains_key(sub_plan);
+                return (!output).then_some(());
+            };
             let (mut values, relations) =
                 captured(eval, &child, row, &captures, configured, labels)?;
             // A position whose child has a failed input shows nothing (LANG-92).
@@ -715,6 +770,44 @@ fn mount(
                     entry.insert(PartPolicies::new(&child, eval.session, space, labels))
                 }
             };
+            let mut kept = Default::default();
+            if source.reader().is_some() {
+                let instance = request.instance.as_slice().try_into().ok()?;
+                place = Some(part_state::Place::at(
+                    parts.parent.as_ref(),
+                    instance,
+                    host.header.lineage,
+                    site,
+                    owner,
+                    choice.map(|value| (child.header.lineage, view, value)),
+                    labels,
+                )?);
+            }
+            if let Some(here) = &place
+                && part_state::keeps(&assets, &child, true, |id| captures.contains_key(id))
+            {
+                let fields = match parts.fields.entry(hash) {
+                    Entry::Occupied(entry) => entry.into_mut(),
+                    Entry::Vacant(entry) => {
+                        let lock = source.part_lock(program.as_deref(), &request.instance)?;
+                        let mut fields = BTreeMap::new();
+                        cursor::part_inputs(&child, &lock, &mut fields, false).ok()?;
+                        entry.insert(fields)
+                    }
+                };
+                (state, kept) = part_state::bind(
+                    source,
+                    eval,
+                    &child,
+                    own,
+                    here.address.clone(),
+                    &here.existence,
+                    fields,
+                    &mut values,
+                    |id| captures.contains_key(id),
+                    labels,
+                )?;
+            }
             // The browser owns the session field. Draw its declared initial
             // value when the parent supplies none (CLIENT-41).
             for (&id, input) in &child.inputs {
@@ -735,17 +828,9 @@ fn mount(
                 let fields = match parts.session.entry(hash) {
                     Entry::Occupied(entry) => entry.into_mut(),
                     Entry::Vacant(entry) => {
-                        let bundle;
-                        let lock = match &program {
-                            Some(program) => program.declaration().lock,
-                            None => {
-                                bundle = source
-                                    .session_lock(request.instance.as_slice().try_into().ok()?)?;
-                                &bundle
-                            }
-                        };
+                        let lock = source.part_lock(program.as_deref(), &request.instance)?;
                         let mut fields = BTreeMap::new();
-                        cursor::session_inputs(&child, lock, &mut fields).ok()?;
+                        cursor::session_inputs(&child, &lock, &mut fields).ok()?;
                         entry.insert(fields)
                     }
                 };
@@ -879,23 +964,38 @@ fn mount(
             }
             let captured = (values, relations);
             let passed = |id: &InputId| captures.contains_key(id);
-            let world = application(eval, (found, own), &child, row.id, captured, passed, labels);
-            let Some(world) = world else {
+            let world = application(
+                eval,
+                (found, &*own),
+                &child,
+                row.id,
+                captured,
+                (own_program, passed),
+                labels,
+            );
+            let Some(mut world) = world else {
                 if matches!(site.target, SubPlanTarget::Reference { .. }) {
                     return Some(());
                 }
                 return None;
             };
+            if !kept.is_empty() {
+                part_state::enter(&mut world, &child, kept, own, source, labels)?;
+                part_state::refresh_positions(
+                    &mut world,
+                    &child,
+                    parts.fields.get(&hash)?,
+                    &state,
+                    &mut inputs,
+                    passed,
+                );
+            }
             // A lookup that fails empties only its own part (LANG-92).
             if matches!(found, Found::Failed) {
                 return Some(());
             }
             nested = &mut part.parts;
-            let Some(view) = drawn_view(host, *sub_plan, &child) else {
-                // A place that needs an output which the part lacks has failed.
-                let output = host.interface.ref_outputs.contains_key(sub_plan);
-                return (!output).then_some(());
-            };
+            nested.parent = place.clone();
             (
                 hash,
                 Id::from_bytes(request.instance.as_slice().try_into().ok()?),
@@ -938,6 +1038,7 @@ fn mount(
         &bindings,
         &authority,
     );
+    child.repeated_calls = eval.repeated_calls;
     let sub = BrowserSubscription {
         id: request.id,
         space: request.space.clone(),
@@ -969,6 +1070,7 @@ fn mount(
             && host.sub_plans[sub_plan].bindings.len()+bindings.len()==1);
     let shows_reasons = source.list_reasons();
     let cache = if trail.depth() == 0
+        && state.is_empty()
         && single_capture
         && !dynamic
         && !verified.reads_membership()
@@ -1024,6 +1126,8 @@ fn mount(
     source.release(&verified, &mut image);
     if let Some(review) = review {
         *review = Some(Applied {
+            place,
+            state,
             inputs,
             plan: assets.entries.get(&hash)?.clone(),
             request: sub,
@@ -1052,8 +1156,10 @@ fn mount(
     let addresses = walk(
         source, &child, &sub, display, &image, labels, ordinal, &next?, roster, nested, &selection,
     )?;
-    if !addresses.is_empty() {
-        views::release_parts(&mut image, &addresses);
+    views::release_parts(&mut image, &addresses);
+    let emptied =
+        source.draws_applications() && views::empty_captures(&verified, &mut image, labels);
+    if emptied || !addresses.is_empty() {
         let mount = &mut source.places().mounts[ordinal as usize - 1];
         mount.changes = views::diff(&Default::default(), &image).into();
     }
@@ -1098,7 +1204,7 @@ fn read_lookups(
     world.query_parameters.extend(parameters);
 }
 
-fn window(
+pub(super) fn window(
     eval: &Evaluator,
     sub: &BrowserSubscription,
     display: &Clearance,
@@ -1166,7 +1272,10 @@ fn captured(
                     )
                 {
                     let mut datum = eval.world.rows.get(row)?.fields.get(field)?.clone();
-                    datum.label = labels.join_ids(&datum.label, &value.label).ok()?;
+                    let by = labels.observed(&value.label).ok()?;
+                    datum.label = labels
+                        .passed_on(&[&datum.label], commonfabric_core_kernel::LedBy::Data(&by))
+                        .ok()?;
                     datum
                 } else {
                     value
@@ -1245,7 +1354,7 @@ fn application(
     row: Id,
     (mut values, mut relations): Captured,
     // Whether the page passes an input, also as a list that has no value here.
-    passed: impl Fn(&InputId) -> bool,
+    (named, passed): (bool, impl Fn(&InputId) -> bool),
     labels: &mut LabelDictionary,
 ) -> Option<World> {
     use commonfabric_core_exec::{
@@ -1268,8 +1377,18 @@ fn application(
         let Some(instance) = values.get(&member.instance) else {
             continue;
         };
+        let named = match &*instance.value {
+            Value::Some(named) => named,
+            // The list of an absent instance is absent as well.
+            Value::Undefined => {
+                let instance = instance.clone();
+                values.entry(id).or_insert(instance);
+                continue;
+            }
+            _ => instance,
+        };
         let (Value::Reference(Reference::Handle(handle)), Some(interface)) = (
-            &*instance.value,
+            &*named.value,
             instance_interface(child, child.inputs.get(&member.instance)?),
         ) else {
             return None;
@@ -1283,13 +1402,19 @@ fn application(
         let Some(mut value) = projected_member(context, *handle, interface, export) else {
             continue;
         };
-        value.label = labels.observe(&value.label, &instance.label).ok()?;
+        let mut by = labels.observed(&instance.label).ok()?;
+        if matches!(*instance.value, Value::Some(_)) {
+            labels.depend(&mut by, &named.label).ok()?;
+        }
+        value.label = labels
+            .passed_on(&[&value.label], commonfabric_core_kernel::LedBy::Data(&by))
+            .ok()?;
         if array_input(id)? && !matches!(*value.value, Value::Reason(_)) {
             arrays.insert(id, ArraySource::Passed(*handle, value.clone()));
         }
         values.entry(id).or_insert(value);
     }
-    let left_out = left_out(child, |id| passed(id) || values.contains_key(id))
+    let left_out = left_out(child, named, |id| passed(id) || values.contains_key(id))
         .map(|id| (id, row))
         .collect();
     let mut parameters = BTreeMap::new();
@@ -1496,7 +1621,183 @@ impl Windows<'_, '_, '_> {
     }
 }
 
+/// An editor rechecks an application path against the same owner rows as
+/// a gesture. It needs the installed static parts, without publishing views.
+pub(super) struct EditorSource<'a, 's> {
+    pub host: &'a BrowserBindings,
+    pub snapshot: &'a binding::Snapshot<'s>,
+    pub actor: ActingSession,
+    pub labels: &'a LabelStore,
+    pub places: Places,
+}
+
+impl Source for EditorSource<'_, '_> {
+    fn restore_part_text(
+        &mut self,
+        world: &mut commonfabric_core_exec::World,
+        plan: &ExecutablePlan,
+        field: commonfabric_core_store::sequencer::text::Field,
+        labels: &mut commonfabric_core_kernel::LabelDictionary,
+    ) -> Option<()> {
+        // The editor uses the accounted page snapshot or the commit
+        // snapshot of its event. Neither can be replaced by a later read.
+        collaborative::restore_field(
+            world,
+            plan,
+            self.labels,
+            self.snapshot,
+            field,
+            labels,
+            &mut None,
+            false,
+        )
+        .ok()
+    }
+
+    fn reader(&self) -> Option<PrincipalId> {
+        Some(self.actor.principal)
+    }
+    fn field(
+        &mut self,
+        at: &part_state::Address,
+        scope: Scope,
+        field: &FieldUse,
+    ) -> Option<Option<(Stored, FactoredLabel)>> {
+        let value = if scope == Scope::PerSession {
+            let key = at.tab(self.host.roots.space, field);
+            self.host
+                .directory_links
+                .get(&self.actor.id)
+                .and_then(|l| l.columns())
+                .and_then(|c| c.lock().expect("session columns").get(&key).cloned())
+        } else {
+            at.read(self.snapshot, self.actor.principal, scope, field)
+                .ok()?
+        };
+        let Some(value) = value else {
+            return Some(None);
+        };
+        self.labels.label(value.label)?;
+        Some(Some((
+            value.value,
+            self.labels.class_shape(value.label)?.clone(),
+        )))
+    }
+    fn opens_parts(&self) -> bool {
+        false
+    }
+    fn choice(&self, sub: u32) -> Choice {
+        self.host
+            .roots
+            .sessions
+            .get(&self.actor.id)
+            .map_or(Choice::Private, |s| s.choice(sub))
+    }
+    fn draws_applications(&self) -> bool {
+        true
+    }
+    fn session_lock(&mut self, id: [u8; 32]) -> Option<PlanLock> {
+        self.host.installations.get(&id)?.selection.part_lock()
+    }
+    fn part(&mut self, _: Id) -> Option<String> {
+        None
+    }
+    fn watchers(&mut self, _: Id) -> Option<Label> {
+        None
+    }
+    fn assets(&mut self, _: PlanHash) -> Option<Arc<PlanAssets>> {
+        Some(self.host.assets.clone())
+    }
+    fn member(&mut self, _: Id, _: &mut LabelDictionary, _: &Trail) -> Option<Member> {
+        None
+    }
+    fn program(&mut self, _: [u8; 32], _: SubPlanUseId) -> Option<Arc<Program>> {
+        None
+    }
+    fn look_up(
+        &mut self,
+        _: &VerifiedPlan,
+        _: &BTreeSet<InputId>,
+        _: &Handles,
+        _: &Evaluator,
+        _: &mut World,
+        _: &mut LabelDictionary,
+        _: &Trail,
+    ) -> Option<()> {
+        None
+    }
+    fn observe(&mut self, _: [u8; 32]) {}
+    fn expires(&mut self, _: &ExecutablePlan, _: ViewId) {}
+    fn release(&mut self, _: &ExecutablePlan, _: &mut views::Image) {}
+    fn deliver(&mut self, _: &PlanAssets, _: Id, _: PlanHash, _: bool) -> Option<()> {
+        Some(())
+    }
+    fn places(&mut self) -> &mut Places {
+        &mut self.places
+    }
+    fn list_reasons(&self) -> bool {
+        false
+    }
+}
+
 impl Source for Windows<'_, '_, '_> {
+    fn restore_part_text(
+        &mut self,
+        world: &mut commonfabric_core_exec::World,
+        plan: &ExecutablePlan,
+        field: commonfabric_core_store::sequencer::text::Field,
+        labels: &mut commonfabric_core_kernel::LabelDictionary,
+    ) -> Option<()> {
+        self.read
+            .store
+            .read_accounted(|snapshot| {
+                collaborative::restore_field(
+                    world,
+                    plan,
+                    self.read.labels,
+                    snapshot,
+                    field,
+                    labels,
+                    &mut None,
+                    false,
+                )
+            })
+            .ok()
+    }
+
+    fn reader(&self) -> Option<PrincipalId> {
+        Some(self.read.actor.principal)
+    }
+
+    fn field(
+        &mut self,
+        at: &part_state::Address,
+        scope: Scope,
+        field: &FieldUse,
+    ) -> Option<Option<(Stored, FactoredLabel)>> {
+        let read = self.read;
+        let value = if scope == Scope::PerSession {
+            let key = at.tab(read.host.roots.space, field);
+            read.host
+                .directory_links
+                .get(&read.actor.id)
+                .and_then(|link| link.columns())
+                .and_then(|values| values.lock().expect("session columns").get(&key).cloned())
+        } else {
+            read.store
+                .read_accounted(|s| at.read(s, read.actor.principal, scope, field))
+                .ok()?
+        };
+        let Some(value) = value else {
+            return Some(None);
+        };
+        read.labels.label(value.label)?;
+        Some(Some((
+            value.value,
+            read.labels.class_shape(value.label)?.clone(),
+        )))
+    }
+
     fn checked_owners(&mut self) -> Option<Vec<Owner>> {
         self.owners.take()
     }
@@ -1510,9 +1811,7 @@ impl Source for Windows<'_, '_, '_> {
     }
 
     fn session_lock(&mut self, id: [u8; 32]) -> Option<PlanLock> {
-        let install = self.read.host.installations.get(&id)?;
-        let bytes = install.selection.directory.as_ref()?.lock.as_deref()?;
-        PlanLock::parse(std::str::from_utf8(bytes).ok()?).ok()
+        self.read.host.installations.get(&id)?.selection.part_lock()
     }
 
     fn choice(&self, subscription: u32) -> Choice {

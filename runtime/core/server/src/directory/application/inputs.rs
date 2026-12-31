@@ -608,6 +608,24 @@ impl Inputs {
                 Some(layout.map_err(AdminError::Refused)?)
             };
             let label = rel.policies.existence.map_or(stamp(0), declared);
+            let mut field_labels = BTreeMap::new();
+            for (&id, column) in &rel.fields {
+                let floors = [rel.policies.declared_floor, column.floor];
+                let floors = floors.into_iter().flatten();
+                let mut declared = floors.map(declared).collect::<BTreeSet<_>>();
+                if declared.is_empty() && self.floor.is_some() {
+                    declared.insert(stamp(0));
+                }
+                if declared.is_empty() {
+                    continue;
+                }
+                let mut shape = FactoredLabel::default();
+                for class in declared {
+                    shape = shape.join(classes.class_shape(class).ok_or_else(invalid)?);
+                }
+                let class = stored_class(store, &mut classes, &shape)?;
+                field_labels.insert(id.0, class);
+            }
             for (i, fields) in seeds.iter().enumerate() {
                 let mut row = initial_occurrence(
                     &identity,
@@ -618,13 +636,7 @@ impl Inputs {
                     &indexes,
                     label,
                 );
-                for (&id, column) in &rel.fields {
-                    if let Some(p) = column.floor.or(rel.policies.declared_floor) {
-                        row.field_labels.insert(id.0, declared(p));
-                    } else if self.floor.is_some() {
-                        row.field_labels.insert(id.0, stamp(0));
-                    }
-                }
+                row.field_labels.extend(&field_labels);
                 let mut own = row.clone();
                 let mut table = rel;
                 if let Some(layout) = &layout {
@@ -636,12 +648,7 @@ impl Inputs {
                     let shape = row
                         .index_label(table, index, |id| classes.class_shape(id))
                         .ok_or_else(invalid)?;
-                    let id = match classes.find_class(&shape) {
-                        Some(id) => id,
-                        None => classes
-                            .write(store, |tx| tx.intern_class_shape(&shape))
-                            .map_err(refusal(ReasonClass::Policy))?,
-                    };
+                    let id = stored_class(store, &mut classes, &shape)?;
                     row.visibility.insert(index, id);
                 }
                 own.visibility.clone_from(&row.visibility);
@@ -654,8 +661,9 @@ impl Inputs {
         }
         let mut labels = LabelDictionary::new();
         let mut map = BTreeMap::new();
+        let fields = rows.iter().flat_map(|(_, row)| row.field_labels.values());
         let used = policy.bindings.values().chain(stored.values());
-        for &class in used.chain(raised.values()) {
+        for &class in used.chain(raised.values()).chain(fields) {
             let shape = classes
                 .class_shape(class)
                 .and_then(bindings::portable)
@@ -670,6 +678,103 @@ impl Inputs {
             rows,
         })
     }
+}
+
+/// Adds the readers that each of `places` declares through `actor`, who gives
+/// the values of a new instance.
+pub(super) fn keep_readers(
+    store: &mut Store,
+    plan: &ExecutablePlan,
+    places: &BTreeMap<InputId, FieldUse>,
+    bindings: &mut BTreeMap<InputId, Binding>,
+    actor: PrincipalId,
+) -> Result<()> {
+    if places.is_empty() {
+        return Ok(());
+    }
+    let mut classes = LabelStore::open(store).map_err(refusal(ReasonClass::Invalid))?;
+    bind_readers(
+        plan,
+        places,
+        bindings,
+        actor,
+        &mut classes,
+        |classes, label| stored_class(store, classes, label),
+    )
+}
+
+/// Applies the same readers while a creation is staged and when it commits.
+pub(super) fn bind_readers(
+    plan: &ExecutablePlan,
+    places: &BTreeMap<InputId, FieldUse>,
+    bindings: &mut BTreeMap<InputId, Binding>,
+    actor: PrincipalId,
+    classes: &mut LabelStore,
+    mut intern: impl FnMut(&mut LabelStore, &FactoredLabel) -> Result<u32>,
+) -> Result<()> {
+    for (input, place) in places {
+        let field = Some(place.field);
+        let readers = stored_readers(plan, None, place.relation, field, actor, || {
+            Ok(roles(plan, bindings, Some(classes)))
+        })?;
+        let class = match bindings.get_mut(input).map(|binding| &mut binding.source) {
+            Some(Source::Value(value)) => &mut value.label,
+            _ => continue,
+        };
+        let given = classes.class_shape(*class).ok_or_else(invalid)?;
+        let mut confidentiality = given.confidentiality().to_vec();
+        confidentiality.extend(readers.confidentiality);
+        let label = commonfabric_core_kernel::Label {
+            confidentiality,
+            integrity: given.integrity().to_vec(),
+        };
+        let label = FactoredLabel::new(label, given.exchange_units().to_vec());
+        let label = label.map_err(|_| invalid())?;
+        *class = intern(classes, &label)?;
+    }
+    Ok(())
+}
+
+/// The class of a label, which the store gets if it has none.
+fn stored_class(store: &mut Store, classes: &mut LabelStore, label: &FactoredLabel) -> Result<u32> {
+    if let Some(class) = classes.find_class(label) {
+        return Ok(class);
+    }
+    classes
+        .write(store, |tx| tx.intern_class_shape(label))
+        .map_err(refusal(ReasonClass::Policy))
+}
+
+/// The readers that a value keeps in a field, or a row if there is no `field`,
+/// because `actor` stores it (LABEL-130). `space` binds the policies of a
+/// module. `roles` is asked only for a place that declares such readers.
+pub(crate) fn stored_readers(
+    plan: &ExecutablePlan,
+    space: Option<[u8; 32]>,
+    relation: RelationId,
+    field: Option<FieldId>,
+    actor: PrincipalId,
+    roles: impl FnOnce() -> commonfabric_core_store::binding::Result<
+        Option<BTreeMap<InputId, Vec<String>>>,
+    >,
+) -> Result<commonfabric_core_kernel::Label> {
+    let mut label = commonfabric_core_kernel::Label::default();
+    let mut policies = plan.stored_readers(relation, field).peekable();
+    if policies.peek().is_none() {
+        return Ok(label);
+    }
+    let roles = roles()?.ok_or_else(invalid)?;
+    let name = did(&actor.0);
+    for policy in policies {
+        let declared = &plan.policies[&policy];
+        let audience = match space {
+            Some(space) => exec_core::space_audience(plan, space, declared, &name, &roles),
+            None => exec_core::audience(declared, &name, &roles),
+        };
+        let readers = audience.map_err(|_| invalid())?.confidentiality;
+        label.confidentiality.extend(readers);
+    }
+    Ok(label)
 }
 
 fn parameters(plan: &ExecutablePlan) -> impl Iterator<Item = &AtomParameter> {
@@ -952,7 +1057,10 @@ fn people_in(
             continue;
         }
         // An instance has one shared row of a relation that holds inputs.
-        let rows = snapshot.collection_ids(key, instance.as_bytes())?;
+        let rows = snapshot.collection_ids(
+            key,
+            commonfabric_core_store::binding::RowScope::space(*instance.as_bytes()),
+        )?;
         let row = rows.first().map(|id| snapshot.get(key, id)).transpose()?;
         let row = row.flatten().map(commonfabric_core_store::image::Row::from);
         if let Some(found) = row.and_then(|row| stored_people(&row, place.field)) {
@@ -1455,7 +1563,6 @@ pub(crate) fn reference(
             LabelPosition::RowDerived
         };
         let own = labels.row_label(snapshot, key, &stored, field).ok()?;
-        label = labels.join(&label, &own).ok()?;
         for position in [
             LabelPosition::RowDeclared,
             LabelPosition::RowExistence,
@@ -1464,6 +1571,7 @@ pub(crate) fn reference(
             let part = labels.row_label(snapshot, key, &stored, position).ok()?;
             label = labels.join(&label, &part).ok()?;
         }
+        let label = labels.passed_on(&own, &label).ok()?;
         let evidence = Label {
             confidentiality: vec![],
             integrity: labels.dictionary().resolve(&own).ok()?.integrity().to_vec(),
@@ -1519,10 +1627,21 @@ pub(crate) fn apply_references(
     Some(())
 }
 
+/// A bound value in this column keeps its readers when bind_columns
+/// puts it in the singleton row (LABEL-130).
+pub(crate) fn keeps_readers(plan: &ExecutablePlan, column: Option<&FieldUse>) -> bool {
+    column.is_some_and(|place| {
+        plan.stored_readers(place.relation, Some(place.field))
+            .next()
+            .is_some()
+    })
+}
+
 pub(crate) fn readable(
     binding: &Binding,
     labels: &LabelStore,
     admits: impl Fn(&FactoredLabel) -> bool,
+    keeps_readers: impl FnOnce() -> bool,
 ) -> Option<()> {
     let class = match &binding.source {
         Source::Value(value) => value.label,
@@ -1530,7 +1649,10 @@ pub(crate) fn readable(
         Source::Verb(edge) => edge.target.label,
         _ => return None,
     };
-    admits(labels.dictionary().resolve(labels.label(class)?).ok()?).then_some(())
+    let label = labels.dictionary().resolve(labels.label(class)?).ok()?;
+    // A private value with its own readers withholds just that field.
+    // A reference to a target still needs its reader here.
+    (admits(label) || matches!(binding.source, Source::Value(_)) && keeps_readers()).then_some(())
 }
 
 pub(crate) fn bind_roster(
@@ -1914,8 +2036,21 @@ impl Live {
         &self,
         peer: &Peer,
         person: &crate::resolve::PathReader,
+        id: [u8; 32],
+        name: &ExportName,
+    ) -> Result<Passed<([u8; 32], InstancePlan)>> {
+        self.member_owner_with(peer, person, id, name, None)
+    }
+
+    /// The first instance can be a creation in this event. Its captured
+    /// endpoints already name retained instances.
+    pub(super) fn member_owner_with(
+        &self,
+        peer: &Peer,
+        person: &crate::resolve::PathReader,
         mut id: [u8; 32],
         name: &ExportName,
+        mut creation: Option<(InstancePlan, &super::compose::Child, &[FactoredLabel])>,
     ) -> Result<Passed<([u8; 32], InstancePlan)>> {
         let failure = |error: Box<dyn std::error::Error + Send + Sync>| {
             match error.downcast::<commonfabric_core_store::binding::Error>() {
@@ -1927,7 +2062,12 @@ impl Live {
         let mut path = crate::resolve::ExportPath::new(person);
         let mut hidden = None;
         let owner = loop {
-            let Some(owner) = self.instance_plan(peer, id, None) else {
+            let (owner, initial) = if let Some((plan, child, staged)) = creation.take() {
+                path.enter(plan.existence.clone());
+                (plan, Some((&child.bindings, staged)))
+            } else if let Some(plan) = self.instance_plan(peer, id, None) {
+                (plan, None)
+            } else {
                 break None;
             };
             if owner.plan.interface.delegate.is_none() {
@@ -1942,7 +2082,18 @@ impl Live {
             if crate::resolve::lock::owns_member(&owner.plan, &locks, &token).map_err(failure)? {
                 break Some((id, owner));
             }
-            let next = path.next(self.core.store(), id, owner.hash, &owner.plan);
+            let next = if let Some((bindings, staged)) = initial {
+                path.created(
+                    self.core.store(),
+                    id,
+                    owner.hash,
+                    &owner.plan,
+                    bindings,
+                    staged,
+                )
+            } else {
+                path.next(self.core.store(), id, owner.hash, &owner.plan)
+            };
             let Some(next) = next.map_err(failure)? else {
                 hidden = path.hidden().then_some((id, owner));
                 break None;
@@ -2126,7 +2277,10 @@ pub(super) fn observe_instances(
     use commonfabric_core_exec::{Reference, Value as V};
     if let V::Reference(Reference::Handle(id)) = &*value.value {
         if let Some(existence) = protected.get(id) {
-            value.label = labels.observe(&value.label, existence).ok()?;
+            let by = labels.observed(existence).ok()?;
+            value.label = labels
+                .passed_on(&[&value.label], commonfabric_core_kernel::LedBy::Data(&by))
+                .ok()?;
         }
         return Some(());
     }

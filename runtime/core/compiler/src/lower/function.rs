@@ -1480,6 +1480,7 @@ impl<'a> Lower<'a, '_> {
         .collect();
         Sink {
             write: true,
+            observes_replaced: false,
             direct: None,
             destination: Trace::new(),
             site,
@@ -1489,6 +1490,8 @@ impl<'a> Lower<'a, '_> {
             branch: f.branch.clone(),
             earlier: f.earlier.clone(),
             ceiling,
+            // A collection's writers govern membership. Each field has its own.
+            writers: def.map_or(policies.authorized_writers, |field| field.write_ceiling),
             dynamic: policies.authorized_writers.is_some(),
         }
     }
@@ -1561,13 +1564,16 @@ impl<'a> Lower<'a, '_> {
             })?
             .id;
         let slot = &self.state[name];
-        let rel = &self.plan.relations[&slot.relation];
-        let def = rel.fields[&slot.field.ok_or_else(|| f.fail("use a singleton field"))?].clone();
-        let policies = rel.policies.clone();
+        let relation = slot.relation;
+        let field = slot.field.ok_or_else(|| f.fail("use a singleton field"))?;
+        let rel = &self.plan.relations[&relation];
+        let (def, policies) = (rel.fields[&field].clone(), rel.policies.clone());
         let ty = self.read_type(&def.ty);
         let value = self.cast_value(f, value, ty, span)?;
         self.graph.budget.charge(&f.file, 8 * f.calls.len())?;
+        let observes = self.plan.observes_replaced(relation, field);
         let sink = self.sink(f, span, name, value.trace, &policies, Some(&def))?;
+        sink.observes_replaced = observes;
         sink.direct = Some(flow::Assignment {
             span,
             field: name.into(),
@@ -3895,10 +3901,12 @@ impl<'a> Lower<'a, '_> {
         (name, span): (&str, Span),
         value: Value,
     ) -> Result<()> {
+        let observes = self.plan.observes_replaced(relation, field);
         let relation = &self.plan.relations[&relation];
         let (def, policies) = (relation.fields[&field].clone(), relation.policies.clone());
-        self.sink(f, span, name, value.trace, &policies, Some(&def))?
-            .destination = row.trace.clone();
+        let sink = self.sink(f, span, name, value.trace, &policies, Some(&def))?;
+        sink.observes_replaced = observes;
+        sink.destination = row.trace.clone();
         f.effect(Operation::RowSet {
             row: row.id,
             field,
@@ -4042,6 +4050,59 @@ impl<'a> Lower<'a, '_> {
                     one,
                 )?;
                 self.write(f, name, u.span, v)
+            }
+            Expression::CallExpression(c) if matches!(self.graph.operation(&f.file, c)?, Ty::Method(owner, _) if matches!(&**owner, Ty::Builtin(n) if n == "space")) =>
+            {
+                let Ty::Method(_, method) = self.graph.operation(&f.file, c)? else {
+                    unreachable!()
+                };
+                let action = match method.as_str() {
+                    "give" => match c.arguments[1]
+                        .as_expression()
+                        .map(Expression::get_inner_expression)
+                    {
+                        Some(Expression::StringLiteral(role)) if role.value == "reader" => {
+                            SpaceAction::GiveReader
+                        }
+                        Some(Expression::StringLiteral(role)) if role.value == "writer" => {
+                            SpaceAction::GiveWriter
+                        }
+                        Some(Expression::StringLiteral(role)) if role.value == "owner" => {
+                            SpaceAction::GiveOwner
+                        }
+                        _ => return Err(f.fail("give expects a literal role")),
+                    },
+                    "take" => SpaceAction::Take,
+                    "leave" => SpaceAction::Leave,
+                    "delete" => SpaceAction::Delete,
+                    _ => return Err(f.fail("expected a space verb")),
+                };
+                let subject = match c
+                    .arguments
+                    .first()
+                    .and_then(|a| a.as_expression())
+                    .map(Expression::get_inner_expression)
+                {
+                    None => None,
+                    Some(Expression::StringLiteral(name)) if name.value == "everyone" => None,
+                    Some(value) => Some(self.expr(f, value)?),
+                };
+                self.sink(
+                    f,
+                    c.span,
+                    "membership",
+                    subject
+                        .as_ref()
+                        .map(|s| s.trace.clone())
+                        .unwrap_or_default(),
+                    &RelationPolicies::default(),
+                    None,
+                )?;
+                f.effect(Operation::Space {
+                    action,
+                    subject: subject.map(|s| s.id),
+                });
+                Ok(())
             }
             Expression::CallExpression(c)
                 if matches!(self.graph.operation(&f.file, c)?, Ty::Verb(_)) =>
@@ -4305,11 +4366,18 @@ impl<'a> Lower<'a, '_> {
         Ok((field, self.read_type(&ty), default))
     }
 
-    fn command_column(&self, columns: Columns, field: FieldId) -> bool {
+    /// The runtime must distinguish an omitted default from an explicit write
+    /// of the same value for a command or a writer's readers (RUN-15, LABEL-130).
+    fn needs_presence(&self, columns: Columns, field: FieldId) -> bool {
         let Columns::Stored(relation) = columns else {
             return false;
         };
         let column = FieldUse { relation, field };
+        if let Some(policy) = self.plan.relations[&relation].fields[&field].floor
+            && self.plan.policies[&policy].confidentiality.names_actor()
+        {
+            return true;
+        }
         self.plan
             .interface
             .commands
@@ -4359,9 +4427,7 @@ impl<'a> Lower<'a, '_> {
                     ) {
                     let optional = self.optional(ty);
                     let value = self.expected(f, &p.value, optional)?;
-                    // Keep the presence of a command until the runtime knows
-                    // whether the handler supplied the text (RUN-15).
-                    if self.command_column(columns, FieldId(field)) {
+                    if self.needs_presence(columns, FieldId(field)) {
                         value
                     } else {
                         self.present_or(f, value, default)?
@@ -4453,7 +4519,7 @@ impl<'a> Lower<'a, '_> {
             let value = self
                 .convert_checked_value(f, value, target, Some(&source.ty))
                 .map_err(|error| self.locate(&f.file, span, error))?;
-            let value = if use_default && !self.command_column(columns, FieldId(field)) {
+            let value = if use_default && !self.needs_presence(columns, FieldId(field)) {
                 self.present_or(f, value, default)?
             } else {
                 value
@@ -4490,7 +4556,7 @@ impl<'a> Lower<'a, '_> {
                 // a handler write (LANG-120). A command declared on a list
                 // covers even a column without its own write condition.
                 if (def.write_ceiling.is_some()
-                    || self.command_column(Columns::Stored(relation), id))
+                    || self.needs_presence(Columns::Stored(relation), id))
                     && def.default.is_some()
                     && rel.owner_column != Some(id)
                 {

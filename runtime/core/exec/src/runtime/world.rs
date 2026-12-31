@@ -594,8 +594,8 @@ pub struct World {
     #[cfg(any(feature = "server", not(target_arch = "wasm32")))]
     pub wishes: crate::wish::Sources,
     pub inputs: PlanTable<InputId, (RowKey, FieldId)>,
-    /// The inputs of a part that read as their declared default, because its
-    /// page leaves them out. The elements of a list get their identity from the ID.
+    /// Inputs the page leaves out. They read as their default or as absent.
+    /// The elements of a default list get their identity from the ID.
     pub left_out: PlanTable<InputId, Id>,
     #[cfg(any(feature = "server", not(target_arch = "wasm32")))]
     pub embeddings: PlanTable<String, EmbeddingBinding>,
@@ -639,7 +639,7 @@ pub struct World {
 }
 
 /// The explicit fields and complete upstream order saved at a window cursor.
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 pub struct QueryCursor {
     pub fields: PlanTable<FieldId, Datum>,
     pub input_order: Rc<QueryOrder>,
@@ -647,7 +647,7 @@ pub struct QueryCursor {
 }
 
 /// The stable order position produced by an upstream query operator.
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 pub enum QueryOrder {
     Scan {
         occurrence: Option<u64>,
@@ -679,6 +679,7 @@ pub enum Destination {
     Membership(RelationId),
     Handler(HandlerId),
     Effect(EffectId),
+    Space,
     Member(InterfaceId, VerbId),
     Verb(commonfabric_core_ir::identity::Id),
     Collection(commonfabric_core_ir::identity::Id),
@@ -694,6 +695,7 @@ pub enum Change {
     MoveAfter(RowKey, RowKey),
     Send(HandlerId, Datum),
     Enqueue(EffectId, Datum),
+    Space(SpaceAction, Option<Datum>),
     SendMember(Datum, InterfaceId, VerbId, Datum),
     SendVerb(Datum, Datum),
     Collection(CollectionEdit),
@@ -726,6 +728,7 @@ impl Change {
             Self::Set(_, _, value) | Self::Send(_, value) | Self::Enqueue(_, value) => {
                 [Some(value), None, None, None]
             }
+            Self::Space(_, subject) => [subject.as_mut(), None, None, None],
             Self::SendMember(target, _, _, value)
             | Self::SendVerb(target, value)
             | Self::CreateInstance {
@@ -900,15 +903,32 @@ impl World {
         field: FieldId,
         labels: &mut LabelDictionary,
     ) -> Result<Option<TimedLabel>, crate::Refusal> {
-        let Some(row) = self.rows.get(key) else {
+        let Some(value) = self.rows.get(key).and_then(|row| row.fields.get(&field)) else {
             return Ok(None);
         };
-        let declared = self.field_labels.get(&(key.relation, field));
-        let (Some(value), Some(declared)) = (row.fields.get(&field), declared) else {
+        let Some(place) = self.place_label(key, field, labels)? else {
+            return Ok(None);
+        };
+        let label = labels.join_ids(&place, &value.label);
+        label.map(Some).map_err(|_| crate::Refusal::Refused)
+    }
+
+    /// The label of a field of a row, also where the field has no value. `None`
+    /// if there is no such row or field.
+    pub fn place_label(
+        &self,
+        key: &RowKey,
+        field: FieldId,
+        labels: &mut LabelDictionary,
+    ) -> Result<Option<TimedLabel>, crate::Refusal> {
+        let (Some(row), Some(declared)) = (
+            self.rows.get(key),
+            self.field_labels.get(&(key.relation, field)),
+        ) else {
             return Ok(None);
         };
         let mut label = crate::cfc::row_membership(self, key, labels)?;
-        for part in [&row.existence, declared, &value.label] {
+        for part in [&row.existence, declared] {
             label = labels
                 .join_ids(&label, part)
                 .map_err(|_| crate::Refusal::Refused)?;

@@ -126,7 +126,7 @@ impl SpaceInstance {
             .as_ref()
             .and_then(|c| c.provenance.as_ref())
             .is_some();
-        let refusal = if publishing && (event.session.acts_for || delegated || !role.is_owner()) {
+        let refusal = if publishing && !role.is_owner() {
             Some(ReasonClass::Guard)
         } else if !role.is_owner() {
             Some(ReasonClass::Role(Role::Owner))

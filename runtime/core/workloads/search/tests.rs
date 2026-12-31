@@ -43,6 +43,17 @@ fn nearest(
     target: Option<Vector>,
     limit: usize,
 ) -> vectors::Results {
+    search(space, rows, target, limit, RowMode::Strict, true)
+}
+
+fn search(
+    space: &Space,
+    rows: &[Entry],
+    target: Option<Vector>,
+    limit: usize,
+    mode: RowMode,
+    reads_private: bool,
+) -> vectors::Results {
     let mut image = Image::default();
     image.load(INDEX, rows).unwrap();
     let mut labels = LabelDictionary::new();
@@ -53,7 +64,7 @@ fn nearest(
             ..Default::default()
         })
         .unwrap();
-    let query = Query {
+    let mut query = Query {
         sources: vec![Source {
             index: INDEX,
             equality: vec![],
@@ -64,11 +75,15 @@ fn nearest(
         known_existence: [0].into(),
         readable: [(0, public.clone()), (space.secret_class, private.clone())].into(),
         key_labels: [(0, public), (space.secret_class, private)].into(),
-        mode: RowMode::Strict,
+        mode,
         after: None,
         offset: 0,
         limit,
     };
+    if !reads_private {
+        query.readable.remove(&space.secret_class);
+        query.key_labels.remove(&space.secret_class);
+    }
     let start = Instant::now();
     let result = query.search(Data::Loaded(&image), &mut labels).unwrap();
     let elapsed = start.elapsed();
@@ -276,4 +291,23 @@ fn t_search_9_index_writes_fire_without_a_viewer_and_deny_secret_text() {
         changed.outbox.len(),
         view.outbox.len()
     );
+}
+
+#[test]
+fn a_private_best_match_cannot_displace_a_readable_hit() {
+    let (mut space, mut outbox) = Space::new();
+    space.write(&mut outbox, 0, [row(0, "public", 0), row(1, "private", 0)]);
+    outbox = space.settle(outbox, 1);
+    let mut rows = space.entries(&outbox, 0..=1, 2);
+    let target = rows[1].key.clone();
+    rows[1].contribution = space.secret_class;
+    rows[1].key_label = space.secret_class;
+    let owner = search(&space, &rows, target.clone(), 1, RowMode::Skip, true);
+    assert_eq!(owner.hits[0].cursor.row, rows[1].row);
+    let reader = search(&space, &rows, target.clone(), 1, RowMode::Skip, false);
+    let absent = search(&space, &rows[..1], target, 1, RowMode::Skip, false);
+    assert_eq!(reader.work.vectors_read, 1);
+    assert_eq!(reader.hits.len(), 1);
+    assert_eq!(reader.hits[0].cursor, absent.hits[0].cursor);
+    assert_eq!(reader.hits[0].cursor.row, rows[0].row);
 }

@@ -10,10 +10,20 @@ use commonfabric_core_kernel::Label;
 use commonfabric_core_protocol::payload;
 use commonfabric_core_store::schema::projection::{Creation, Place};
 
+#[cfg(any(feature = "tooling", test))]
 pub(crate) fn write(
     out: &mut Writer,
     views: &Changes,
     expose: &dyn Fn(&Label) -> Label,
+) -> Result<()> {
+    write_views(out, views, expose, false)
+}
+
+pub(super) fn write_views(
+    out: &mut Writer,
+    views: &Changes,
+    expose: &dyn Fn(&Label) -> Label,
+    compact: bool,
 ) -> Result<()> {
     let mut classes = std::collections::BTreeMap::<Label, u32>::new();
     let mut label = |out: &mut Writer, value: &Label| {
@@ -33,7 +43,7 @@ pub(crate) fn write(
         out.u32(view.0)?;
         out.u32(*slot)?;
         count(out, edits.len())?;
-        for edit in edits {
+        for (index, edit) in edits.iter().enumerate() {
             match edit {
                 Edit::Existence(v) => {
                     out.byte(3)?;
@@ -58,8 +68,15 @@ pub(crate) fn write(
                     label: row,
                     fields,
                 } => {
-                    out.byte(if support.is_some() { 4 } else { 2 })?;
-                    out.bytes(id.as_bytes())?;
+                    if compact
+                        && support.is_none()
+                        && matches!(edits[..index].last(), Some(Edit::Place { id: placed, .. }) if placed == id)
+                    {
+                        out.byte(payload::PLACED_UPDATE)?;
+                    } else {
+                        out.byte(if support.is_some() { 4 } else { 2 })?;
+                        out.bytes(id.as_bytes())?;
+                    }
                     if let Some(relation) = support {
                         out.u32(relation.0)?;
                     }
@@ -70,6 +87,15 @@ pub(crate) fn write(
                     count(out, fields.len())?;
                     for (id, field) in fields {
                         out.u32(*id)?;
+                        if compact
+                            && let Some(field) = field
+                            && let [class] = field.labels.as_slice()
+                            && field.references.is_empty()
+                        {
+                            single_label(out, field)?;
+                            label(out, class)?;
+                            continue;
+                        }
                         out.byte(u8::from(field.is_some()))?;
                         if let Some(field) = field {
                             field_value(out, field)?;
@@ -89,6 +115,30 @@ pub(crate) fn write(
         }
     }
     Ok(())
+}
+
+/// Encodes each string independently. UTF-16 preserves unpaired surrogates
+/// and bounds the size of strings whose UTF-8 representation is longer.
+fn single_label(out: &mut Writer, field: &Field) -> Result<()> {
+    if field.reason.is_none()
+        && let Some(commonfabric_core_store::schema::Value::Text(bytes)) = &field.value
+        && let Ok(text) = std::str::from_utf8(bytes)
+    {
+        let units = text.encode_utf16().count();
+        if units > commonfabric_core_protocol::MAX_STRING_UNITS {
+            return Err(Error::Limit);
+        }
+        if bytes.len() <= units * 2 {
+            out.byte(if field.wrapped {
+                payload::WRAPPED_TEXT
+            } else {
+                payload::TEXT
+            })?;
+            return blob_out(out, bytes);
+        }
+    }
+    out.byte(payload::SINGLE_LABEL)?;
+    field_value(out, field)
 }
 
 /// Writes a field's value, or the reason that it has none.
@@ -402,6 +452,108 @@ fn ascending<K: Ord, V>(
         return Err(Error::Encoding);
     }
     Ok(entries)
+}
+
+#[test]
+fn compact_windows_keep_each_fields_own_value_and_label() {
+    use commonfabric_core_ir::identity::Id;
+    use commonfabric_core_kernel::Atom;
+    use commonfabric_core_store::schema::Value;
+
+    let id = Id::from_bytes([1; 32]);
+    let other = Id::from_bytes([2; 32]);
+    let secret = Label {
+        confidentiality: vec![vec![Atom::User("ada".into())]],
+        ..Default::default()
+    };
+    let field = |value, label, wrapped| {
+        Some(Field {
+            wrapped,
+            reason: None,
+            value: Some(value),
+            labels: vec![label],
+            references: Default::default(),
+        })
+    };
+    let encode = |guess: &[u8], compact| {
+        let text = "\u{feff}hello 🐸".as_bytes();
+        let mut reference = field(Value::Ref([3; 32]), secret.clone(), false).unwrap();
+        reference.references.insert([3; 32], RelationId(7));
+        let edits = vec![
+            Edit::Reason(Some(UnavailableReason::Pending)),
+            Edit::Reason(None),
+            Edit::Place { id, at: 0 },
+            Edit::Update {
+                support: None,
+                id,
+                label: Some(secret.clone()),
+                fields: [
+                    (0, field(Value::Text(text.to_vec()), secret.clone(), true)),
+                    (
+                        1,
+                        field(Value::Text(guess.to_vec()), Label::default(), false),
+                    ),
+                    (
+                        2,
+                        field(Value::Text(vec![0xed, 0xa0, 0x80]), secret.clone(), false),
+                    ),
+                    (
+                        3,
+                        field(
+                            Value::Text("東京".as_bytes().to_vec()),
+                            secret.clone(),
+                            false,
+                        ),
+                    ),
+                    (4, Some(reference)),
+                    (5, None),
+                ]
+                .into(),
+            },
+            Edit::Place { id: other, at: 1 },
+            Edit::Update {
+                support: None,
+                id,
+                label: None,
+                fields: [(5, field(Value::Bool(true), secret.clone(), false))].into(),
+            },
+        ];
+        let sent = Changes::from([((ViewId(1), 0), edits)]);
+        let mut out = Writer::payload();
+        out.u32(0).unwrap();
+        write_views(&mut out, &sent, &Label::clone, compact).unwrap();
+        let bytes = out.finish();
+        let mut input = Reader::payload(&bytes[4..]);
+        assert_eq!(read(&mut input).unwrap(), sent);
+        input.finish().unwrap();
+        #[cfg(feature = "tooling")]
+        assert_eq!(
+            commonfabric_core_protocol::resolve::released_rows(&bytes, false).unwrap(),
+            [[1; 32], [1; 32], [3; 32], [3; 32], [2; 32], [1; 32]]
+        );
+        bytes.len()
+    };
+    let same = "\u{feff}hello 🐸".as_bytes();
+    let different = "\u{feff}world 🐸".as_bytes();
+    assert_eq!(encode(same, true), encode(different, true));
+    assert!(encode(same, true) < encode(same, false));
+}
+
+#[test]
+fn a_placed_update_needs_a_placement_in_the_same_window() {
+    let mut out = Writer::payload();
+    for word in [2, 1, 0, 1] {
+        out.u32(word).unwrap();
+    }
+    out.byte(1).unwrap();
+    out.bytes(&[1; 32]).unwrap();
+    for word in [0, 2, 0, 1] {
+        out.u32(word).unwrap();
+    }
+    out.byte(payload::PLACED_UPDATE).unwrap();
+    out.byte(0).unwrap();
+    out.u32(0).unwrap();
+    assert!(read(&mut Reader::payload(&out.finish())).is_err());
 }
 
 #[test]
@@ -791,6 +943,12 @@ fn a_session_result_keeps_the_changes_of_the_lists_in_their_order() {
     };
     let bytes = encoded(&result);
     assert_eq!(decoded(&bytes).unwrap(), result);
+    // Two kept fields, one withheld field and one withheld list.
+    let mut label = Writer::payload();
+    evidence::encode(&mut label, &Label::default()).unwrap();
+    let label_bytes = label.finish().len();
+    let kept = bytes.len() + 4 * label_bytes;
+    assert_eq!(server::session_result_bytes(&result), Some(kept));
     assert!(decoded(&bytes[..bytes.len() - 1]).is_err());
     let mut turned = result.clone();
     turned.changes.lists.as_mut().unwrap().reverse();
@@ -832,6 +990,10 @@ fn a_session_result_keeps_the_changes_of_the_lists_in_their_order() {
     let mut alone = result.clone();
     alone.changes.lists = None;
     assert_eq!(decoded(&encoded(&alone)).unwrap(), alone);
+    assert_eq!(
+        server::session_result_bytes(&alone),
+        Some(encoded(&alone).len() + 2 * label_bytes)
+    );
     alone.changes.kept.reverse();
     assert!(matches!(decoded(&encoded(&alone)), Err(Error::Encoding)));
     // A withheld list says nothing about its rows.

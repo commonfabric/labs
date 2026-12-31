@@ -359,7 +359,9 @@ impl<'a> Provider<'a> {
                     labels,
                 )
                 .ok_or("Member order unavailable")?;
-                value.label = labels.join_ids(&value.label, &class)?;
+                let by = labels.observed(&class)?;
+                value.label = labels
+                    .passed_on(&[&value.label], commonfabric_core_kernel::LedBy::Data(&by))?;
                 existence = labels.join_ids(&existence, &value.label)?;
                 if !labels.can_access_id(evaluator.session.clearance(), &existence)? {
                     return Err("Member order unavailable".into());
@@ -447,7 +449,9 @@ impl<'a> Provider<'a> {
                         withhold();
                         continue;
                     };
-                    value.label = labels.join_ids(&value.label, &class)?;
+                    let by = labels.observed(&class)?;
+                    value.label = labels
+                        .passed_on(&[&value.label], commonfabric_core_kernel::LedBy::Data(&by))?;
                     fields.insert(field.0, value);
                     continue;
                 }
@@ -1072,29 +1076,39 @@ impl BrowserBindings {
             known.borrow_mut().insert(id, class != 0);
             Ok(class != 0)
         };
-        // A session with a read grant also reads what its other person may.
-        let granted = self.roots.has_read_grant(actor);
-        let limit = self.roots.limit(actor);
-        let own = move |labels: &LabelStore| {
-            crate::describe::clearance_at(actor.principal, labels, time, limit.as_ref())
-        };
-        let admits = move |label: &Label, labels: &LabelStore| {
-            FactoredLabel::try_from(label.clone()).is_ok_and(|shape| {
-                (granted || own(labels).allows(&shape))
-                    && self
-                        .roots
-                        .check_shapes(actor, labels, std::iter::once(Some(&shape)))
-                        .is_ok()
-            })
-        };
-        let person = subject(self.roots.current_person(actor));
         Reach {
             visible,
             protected: Box::new(protected),
-            reader: crate::resolve::PathReader::new(person, Box::new(admits)),
+            reader: self.roots.path_reader(actor, time),
             labels,
             time,
         }
+    }
+
+    /// Supplies the lists that `parent` reads from instances that can be absent.
+    /// A field with a handle gets its arguments in [`Self::compose_inputs`].
+    fn optional_lists(
+        &self,
+        parent: &mut world::Projection,
+        browser: &BrowserSession,
+        policy: &BrowserPolicy,
+    ) -> HostResult<BTreeMap<InputId, Datum>> {
+        let asset = parent
+            .plan
+            .and_then(|hash| self.assets.installed_plan(hash));
+        let Some(plan) = asset.map(|asset| asset.installed.verified()) else {
+            return Ok(BTreeMap::new());
+        };
+        if !composition::lists_absent(&plan) {
+            return Ok(BTreeMap::new());
+        }
+        let (caller, _) = checked(policy.session(browser, 0, &parent.dictionary))?;
+        let (labels, world) = (&mut parent.dictionary, &mut parent.world);
+        let lists = composition::absent_lists(&plan, caller.clearance(), labels, world)?;
+        // A nested query needs a reason even for an instance with no edge.
+        // Only a successful projection below may supply its list arguments.
+        composition::named_lists(&plan, caller.clearance(), labels, world)?;
+        Ok(lists)
     }
 
     /// Groups the members of a contract by the instance that declares each of
@@ -1270,6 +1284,14 @@ impl BrowserBindings {
                 (trail, true),
             )?;
         }
+        if composition::lists_absent(plan) {
+            composition::named_lists(
+                plan,
+                session.clearance(),
+                &mut source.dictionary,
+                &mut world,
+            )?;
+        }
         let frame = composition::Frame::directory(
             plan.hash(),
             provider,
@@ -1298,11 +1320,11 @@ impl BrowserBindings {
         read: Option<&projection::Read>,
         trail: &Trail,
     ) -> HostResult<BTreeMap<InputId, Datum>> {
-        let mut arguments = BTreeMap::new();
+        let (parent, worlds) = projection.split();
+        let mut arguments = self.optional_lists(parent, browser, policy)?;
         if !self.has_instances(policy.instance) {
             return Ok(arguments);
         }
-        let (parent, worlds) = projection.split();
         let identity = self.identity.as_ref().ok_or("Missing identity")?;
         let (caller, _) = checked(policy.session(browser, 0, &parent.dictionary))?;
         let reach = self.reach(actor, policy.time, labels, source, visible);
@@ -1326,7 +1348,10 @@ impl BrowserBindings {
             {
                 return Err("Mismatched instance interface".into());
             }
-            let Some(datum) = row.fields.get(field) else {
+            // A field that was emptied under a label keeps an `undefined` with it.
+            let value = row.fields.get(field);
+            let Some(datum) = value.filter(|datum| !matches!(*datum.value, Value::Undefined))
+            else {
                 if matches!(consumer.types[slot.ty.0 as usize], TypeDef::Optional { .. }) {
                     continue;
                 }
@@ -1705,7 +1730,10 @@ pub(crate) fn wished_handles(
 /// without the image.
 fn loads_alone(plan: &ExecutablePlan, relation: RelationId, input: bool) -> bool {
     !input
-        && plan.relations[&relation].scope == Scope::PerSpace
+        && matches!(
+            plan.relations[&relation].scope,
+            Scope::PerSpace | Scope::PerUser
+        )
         && plan.interface.field_scopes.is_empty()
         && !collaborative::enabled(plan)
 }

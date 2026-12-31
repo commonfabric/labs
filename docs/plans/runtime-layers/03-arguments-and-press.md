@@ -162,7 +162,7 @@ it in between. Otherwise composers store posts that nobody else can read.
 | 5. Use provenance, and remove rules 1 and 2 | 1, 4, and in this order change 2 of plan 4 and change 5 of plan 2. Change 3 of plan 4 follows | +670, −900 | What applies rules 1 and 2 (see [Today](#today)), and `drawn_properties`. `TextEditor` stays only to restore the cursor and the edit | With two people, in `server/tests/engine_verb_routing.rs`, `exec/tests/execution/row_events.rs` and `session_draft.rs`: private text in `cf-select`, `cf-textarea` and a chart; private text in a `cf-input` whose handler writes that field and others, also as one of two handlers that a condition chooses (SIDE-311); the same text passed by a click into an open field, which the other person cannot read; Ben's text in a field, whose argument names Ben if Ana sends it unedited, and nobody if Ana edits it; a button that exists only if a private value is true; an agent that sends `typed` | Private text is no longer blank in a menu, a form or a chart |
 | 6. Remove the page analysis | 5 | +60, −4,000 | `across/page.rs` with `Inputs`, `exec/tests/call_pages.rs`, `Given` and `Reads` in `event/calls.rs`. Change 4 of plan 2 has removed `returned` and `holds` there | The existing calls into another space give the same readers | nothing |
 | 7. Guest frames | 5 | +400, −450 | `Guest::can_write` and the `RULING-PENDING(LABEL-92)` of `GuestRow` in `prediction.rs`, `client/src/trusted/guest.ts`, `guest_can_write`, `Public` | `guest.test.ts`. `t-client-16.browser.test.ts` with a private input that comes back in an event, and in Chrome with a host name that is not looked up | Games and charts show their own data |
-| 8. A release through a call | 4, 6, change 4a of plan 5. Before change 5 of plan 9 | +300, −20 | nothing | As 4, with a verb of another instance in the same space, in another space and on another server | "Order" sends the bakery what the button showed |
+| 8. A release through a call | 4, 6. Before change 5 of plan 9 | +300, −20 | nothing | As 4, with a verb of another instance in the same space, in another space and on another server | "Order" sends the bakery what the button showed |
 | 10. A sudden change does not take over a press | Later. Nothing | +200 | nothing | In the browser: a disclosed value that stood for a second changes 100 ms before the press, and the press does not count; a page, a row and a value that have just appeared take a press at once; so does text that the person typed | nothing |
 | 11. A cursor reaches whoever may read it | 1, change 2 of plan 2 | +150, −40 | The comparison with the declared label of the room in `exec/src/client/presence.rs` and `server/src/presence/dispatch.rs` | Ana selects a private line in a shared list: Ana's other tab gets the entry, and Ben gets the entry without that field; an entry of a public line reaches both | "Ana is here" stays while Ana works on something private |
 
@@ -202,13 +202,13 @@ plan 5 lands first, `exec_core.rs` drops out.
    apply `release` to each disclosed argument, and to `trigger` if each of its
    clauses is a clause of a disclosed value. All other reads keep their labels,
    and the ordinary write check follows. Until change 5 of plan 2, `commit` in
-   both copies of the machine also joins the label of each value that a write
-   replaces (`previous_field_label`). For a disclosed field that still has the
-   displayed value, use the released label there. Without that, a handler that
-   posts a draft and clears it would be refused if the draft was filled from
-   another private field. After change 5b of plan 2, only a draft of type `Text`
-   needs this. The browser predicts with the same function. In
-   `cf test`, `.presses()` releases and `.sends()` does not.
+   both copies of the machine also joins the label of a value that a write
+   replaces, if it is a `Text` or can belong to another person
+   (`observes_replaced`). For a disclosed `Text` that still has the displayed
+   value, use the released label there. Without that, a handler that posts a
+   draft and clears it would be refused if the draft was filled from another
+   private field. The browser predicts with the same function. In `cf test`,
+   `.presses()` releases and `.sends()` does not.
    _Converted:_ the composers under `patterns/`,
    `patterns/examples/cfc-staged-publish` and
    `docs/common/patterns/compiled.md`.
